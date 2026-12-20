@@ -11,7 +11,7 @@
 //   it, apart from its work, and said in words;
 // - `now`: the line for now in every row, where the running bars end, kept up as time passes
 //   (drawn again every 30 s by the page's clock, while it shows); none once the plan ended,
-//   whose axis ends when it did;
+//   whose axis ends when it did; a step that ended as Lost contact ends there too;
 // - `waiting`: the steps not started say what they wait for: the steps before them, a pause,
 //   the plan's wait: lines, or to start; skipped and cancelled ones say so; a step under way
 //   that only waits has its bar, its wait striped on it.
@@ -24,7 +24,7 @@ const { loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, fire } = require("./fake-page.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
-const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("const dayWords"));
+const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console });
 for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
@@ -234,13 +234,13 @@ async function barsCases() {
     design: ["done", 0, 25],
     impl: ["failed", 25, 25],
     review: ["running", 75, 25],
-    ship: ["waiting", 50, 50],
+    ship: ["needs_you", 50, 50],
   });
   // Colored by its status as the cards' stripes are: done green, failed red, running in the
-  // accent, paused amber, resumed teal, and waiting, skipped and cancelled gray.
+  // accent, paused and cancelled amber, resumed teal, and waiting and skipped gray.
   for (const [status, token] of [
     ["done", "--success"], ["failed", "--danger"], ["running", "--accent"], ["paused", "--warn"], ["resumed", "--info"],
-    ["waiting", "--muted"], ["skipped", "--muted"], ["cancelled", "--muted"],
+    ["waiting", "--muted"], ["skipped", "--muted"], ["cancelled", "--warn"],
   ]) {
     assert.ok(rulesFor(`.ptl-bar[data-status="${status}"]`).includes(`background: var(${token})`), `a ${status} bar is ${token}`);
     assert.ok(rulesFor(`.pg-node[data-status="${status}"] .pg-bar`).includes(`fill: var(${token})`), `as a ${status} card's stripe is`);
@@ -252,7 +252,7 @@ async function barsCases() {
     "Done · w1 · 20 min · waited 5 min for a free slot",
     "Failed · w2 · 20 min · check lint failed",
     "Running · w3 · 20 min so far",
-    "Waiting · w · 40 min so far · waited 15 min for CI, waiting for a person for 25 min",
+    "Needs you · w · 40 min so far · waited 15 min for CI, waiting for a person for 25 min",
   ]);
   assert.equal(row("impl").textContent, "implFailed · w2 · 20 min · check lint failed");
   for (const id of ["design", "impl", "review", "ship"]) {
@@ -350,6 +350,18 @@ async function nowCases() {
   assert.ok(!timeline.querySelector(".ptl-key").textContent.includes("now"));
   page.box.remove();
 
+  // A step that ended as its peer went away keeps Lost contact, yet ended: its bar stops when it
+  // did and the plan's axis doesn't run on to now (#2620). One that hasn't ended goes on.
+  const T = vm.runInContext("planTimeline", sandbox);
+  const lostStep = (more) => ({ id: "impl", status: "lost_contact", peer: "w2", startedMs: ago(40), failure: "w2 went away", ...more });
+  const lost = T.of([lostStep({ endedMs: ago(30) })], { now: NOW });
+  assert.equal(lost.going, false);
+  assert.equal(lost.end, ago(30));
+  assert.equal(lost.rows[0].label, "Lost contact · w2 · 10 min · w2 went away");
+  const still = T.of([lostStep({})], { now: NOW });
+  assert.equal(still.going, true);
+  assert.equal(still.rows[0].label, "Lost contact · w2 · 40 min so far · w2 went away");
+
   // Drawn as of the page's clock (no set time), a Timeline that shows a running plan is drawn
   // again every 30 s as the clock moves on, with the strip over it, until the plan ends.
   const timers = [];
@@ -445,7 +457,7 @@ async function waitingCases() {
     docs: "Waiting for impl to finish",
     review: "Waiting for impl and docs to finish",
     notes: "Waiting to start",
-    held: "Waiting: alice paused it",
+    held: "Paused: alice paused it",
     dropped: "Skipped",
     gone: "Cancelled",
   });
@@ -485,7 +497,7 @@ async function waitingCases() {
   // Its owner paused the plan.
   const paused = pageOf([task(51, "later", "waiting", { paused: { plan: { by: "alice", at_ms: ago(9) } } })]);
   await paused.open();
-  assert.equal(paused.row("later").querySelector(".ptl-not-started").textContent, "Waiting: alice paused the plan");
+  assert.equal(paused.row("later").querySelector(".ptl-not-started").textContent, "Paused: alice paused the plan");
   paused.box.remove();
 }
 

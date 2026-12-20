@@ -1,13 +1,16 @@
 //! The owner's routes for the Inbox (#2192, see [`crate::inbox`]): its requests, where each
-//! was asked with the link there, its triage and why, and its state; ignoring one and having it
-//! triaged again; the owner's grades of triage and how often it was right, per kind; each
+//! was asked with the link there, its triage and why, and its state, and its sources' failed
+//! looks; ignoring one, snoozing it and having it triaged again, one at a time or many in one
+//! call (see [`bulk`]); the owner's grades of
+//! triage and how often it was right, per kind; each
 //! connected repository's Inbox settings; the daily digest; and the handlers the owner
 //! configures for the kinds triage names, with their runs on each request (#2188, see
 //! [`crate::inbox::actions`]). Like every route of the web UI's API but the sign-in ones, they
 //! answer only the owner's own session: no peer, and no agent connected over MCP or A2A, reads
 //! or changes the Inbox. A digital worker has none: its owner's agent has it.
 //!
-//! Nothing here acts on a request: ignoring, triaging again and grading change only the Inbox,
+//! Nothing here acts on a request: ignoring, snoozing, triaging again and grading change only
+//! the Inbox,
 //! and the handlers' settings only the handlers. The handlers act on their own proposals, by
 //! their policies (see [`crate::inbox::actions::policies`]); the owner grades their practice
 //! drafts (see [`grade_proposal`]), edits, signs off or declines the changes that wait for her
@@ -22,13 +25,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::inbox_changes::Listing;
 use super::standin::{list, object, only, refused, text};
+use super::versioned::Since;
 use super::{ApiError, AppState, Shared, internal};
 use crate::audit::AuditLog;
 use crate::inbox::actions::{
@@ -37,11 +43,11 @@ use crate::inbox::actions::{
     Runs, Started, Tools, Until, Where, act, assigned_work, builtin, follows,
 };
 use crate::inbox::{
-    self, ChannelRef, InboxRepos, RepoChange, Requests, State as RequestState, WorkItems, digest,
-    repos, triage, view,
+    self, ChannelRef, InboxRepos, RepoChange, Requests, WorkItems, digest, repos, triage, view,
 };
 use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccounts};
+use crate::settings_history::Origin;
 use crate::standin::practice::Grade;
 use crate::tracker::WorkRepos;
 use crate::workiq::audit::SystemClock;
@@ -80,43 +86,87 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 }
 
 /// The requests, those waiting for the owner first, each with its newest message's sender and
-/// text, not all its messages; how many are in
-/// each state; how often triage was right per kind, by the owner's grades; whether the Inbox
-/// is on; why a request not triaged yet waits, when the next look can't triage it
+/// text, not all its messages; how many are in each state (those done elsewhere left out); how
+/// often triage was right per kind, by the owner's grades; whether the Inbox is on; why a request not triaged yet waits, when the next look can't triage it
 /// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
 /// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts; the
-/// verdicts only, with why, `kinds_error`, when the catalog can't be read).
-pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// verdicts only, with why, `kinds_error`, when the catalog can't be read). Those the owner
+/// snoozed are left out of the requests and the counts until their snooze ends, and listed
+/// apart (`snoozed`, #2621). Each source says whether it is on, when it last looked and why
+/// that look failed (`sources`, see [`sources_json`]), so a source that can't be read never
+/// shows as an empty Inbox.
+///
+/// The requests are a collection with a version (#3181, see [`super::versioned`] and
+/// [`super::inbox_changes`]): `?since=<version>` answers only the requests added, changed and
+/// removed since, with the other fields as they are now, and `If-None-Match` with the answer's
+/// `ETag` answers `304 Not Modified` while nothing changed. Each change also tells the open
+/// pages on `/api/events`, in an event of type `collection` named `inbox`.
+pub(super) async fn list_requests(
+    State(s): State<AppState>,
+    Query(query): Query<Since>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let since = query.version()?;
+    let turn = s.inbox_changes.turn();
     let profile = owners(&s)?;
-    let requests = Requests::load(&profile).map_err(failed)?;
-    let domain = inbox::sources::mail::domain(&profile);
-    let listed: Vec<Value> = view::sorted(&requests.requests)
-        .into_iter()
-        .map(|request| view::request_json(request, false, domain.as_deref()))
-        .collect();
-    let mut counts = Map::new();
-    for state in [
-        RequestState::Waiting,
-        RequestState::New,
-        RequestState::Triaged,
-        RequestState::Ignored,
-    ] {
-        let count = requests
-            .requests
-            .iter()
-            .filter(|r| r.state == state)
-            .count();
-        counts.insert(view::state_name(state).to_owned(), json!(count));
+    let answer = s.inbox_changes.sync(turn, listing(&profile)?, since);
+    if let Some(event) = answer.event.clone() {
+        s.send(event);
     }
-    let on = inbox_on(&profile)?;
-    let status = triage::status::TriageStatus::load(&profile).map_err(failed)?;
+    if let Some(res) = answer.reading.not_modified(&headers) {
+        return Ok(res);
+    }
+    Ok(answer.reading.respond(answer.body()))
+}
+
+/// Reads the Inbox now and tells the open pages what changed since its last read (see
+/// [`super::inbox_changes`]). Answers why it couldn't read it.
+pub(super) fn sync(s: &AppState) -> Result<(), String> {
+    let turn = s.inbox_changes.turn();
+    let read = owners(s).and_then(|profile| listing(&profile));
+    let listing = read.map_err(|(_, Json(e))| e["error"].as_str().unwrap_or("").to_owned())?;
+    if let Some(event) = s.inbox_changes.sync(turn, listing, None).event {
+        s.send(event);
+    }
+    Ok(())
+}
+
+/// A route changed a request: the open pages hear of it now, not at the watch's next look.
+fn changed(s: &AppState) {
+    if let Err(why) = sync(s) {
+        eprintln!("Inbox: reading its changes failed: {why}");
+    }
+}
+
+/// The Inbox as [`list_requests`] answers it: each request, in the Inbox's order, and the
+/// answer's other fields.
+fn listing(profile: &Profile) -> Result<Listing, ApiError> {
+    let requests = Requests::load(profile).map_err(failed)?;
+    let domain = inbox::sources::mail::domain(profile);
+    let now = crate::runs::unix_now();
+    let items: Vec<(String, Value)> = view::sorted(&requests.requests)
+        .into_iter()
+        .map(|request| {
+            let json = view::request_json(request, false, domain.as_deref());
+            (request.id.clone(), json)
+        })
+        .collect();
+    let snooze_ends = requests
+        .requests
+        .iter()
+        .filter_map(|request| request.snoozed_at(now)?.until)
+        .min();
+    let counts = view::counts(&requests.requests, now);
+    let (sources, sources_error) = sources_json(profile);
+    let on = inbox_on(profile)?;
+    let status = triage::status::TriageStatus::load(profile).map_err(failed)?;
     let triage_error = status
         .failed
         .as_ref()
         .map(|failure| json!({ "error": failure.error, "at_ms": failure.at.saturating_mul(1000) }));
     // A catalog that can't be read leaves the verdicts only, with why (`kinds_error`, secrets
     // redacted): the list still loads.
-    let (catalogs, kinds_error) = match triage::Catalogs::load(&profile) {
+    let (catalogs, kinds_error) = match triage::Catalogs::load(profile) {
         Ok(catalogs) => (catalogs, None),
         Err(e) => (
             triage::Catalogs::default(),
@@ -129,16 +179,63 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
         .map(|action| action.kind.as_str())
         .chain(triage::VERDICT_KINDS)
         .collect();
-    Ok(Json(json!({
-        "on": on,
-        "requests": listed,
-        "counts": counts,
-        "tallies": triage::tallies(&requests),
-        "untriaged": status.untriaged(on),
-        "triage_error": triage_error,
-        "kinds": kinds,
-        "kinds_error": kinds_error,
-    })))
+    let fields: Map<String, Value> = [
+        ("on", json!(on)),
+        ("counts", json!(counts)),
+        ("tallies", json!(triage::tallies(&requests))),
+        ("untriaged", json!(status.untriaged(on))),
+        ("triage_error", json!(triage_error)),
+        ("kinds", json!(kinds)),
+        ("kinds_error", json!(kinds_error)),
+        ("sources", json!(sources)),
+        ("sources_error", json!(sources_error)),
+    ]
+    .into_iter()
+    .map(|(field, value)| (field.to_owned(), value))
+    .collect();
+    Ok(Listing {
+        items,
+        fields,
+        snooze_ends,
+        handled: super::inbox_changes::handled(profile),
+    })
+}
+
+/// Each of the Inbox's sources (#2621), in the order they look: `{source, name, on,
+/// checked_ms, error}`, `checked_ms` when it last looked, and `error`, `{error, at_ms,
+/// partial}`, why that look failed, or read only part of it (`partial`), until a look reads all
+/// of it (see [`inbox::sources::Failing`]). When their settings or checkpoints can't be read,
+/// none, with why (secrets redacted): never an Inbox that seems to read them all.
+fn sources_json(profile: &Profile) -> (Vec<Value>, Option<String>) {
+    use inbox::sources::{SOURCES, Settings, State as Looked};
+    let read = Settings::load(profile).and_then(|settings| Ok((settings, Looked::load(profile)?)));
+    let (settings, looked) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            return (Vec::new(), Some(crate::redact::redact(&format!("{e:#}")).0));
+        }
+    };
+    let listed = SOURCES
+        .into_iter()
+        .map(|source| {
+            let checked = looked.checked(source);
+            let error = checked.failed.map(|failed| {
+                json!({
+                    "error": failed.why,
+                    "at_ms": failed.at.saturating_mul(1000),
+                    "partial": failed.partial,
+                })
+            });
+            json!({
+                "source": source,
+                "name": source.name(),
+                "on": settings.get(source).on,
+                "checked_ms": checked.last.map(|at| at.saturating_mul(1000)),
+                "error": error,
+            })
+        })
+        .collect();
+    (listed, None)
 }
 
 /// One request in full, with its messages, its handlers' runs and their follows, newest first.
@@ -154,7 +251,12 @@ pub(super) async fn get_request(
             let follows = Follows::load(&profile).map_err(failed)?;
             let domain = inbox::sources::mail::domain(&profile);
             let mut value = view::request_json(request, true, domain.as_deref());
-            value["runs"] = runs.of_request(&id).into_iter().map(run_json).collect();
+            let drafts = Drafts::of(&profile)?;
+            value["runs"] = runs
+                .of_request(&id)
+                .into_iter()
+                .map(|run| run_json(run, &drafts))
+                .collect();
             value["follows"] = follows
                 .of_request(&id)
                 .into_iter()
@@ -182,6 +284,7 @@ fn change_request(
         Ok(requests.clone())
     })
     .map_err(|e| refused("id", format!("{e:#}")))?;
+    changed(s);
     let Some(request) = requests.get(id) else {
         return Err(no_request(id));
     };
@@ -201,7 +304,8 @@ pub(super) async fn ignore(
 }
 
 /// Stops ignoring the request, as `proofkin inbox unignore` does: it goes back to where its
-/// triage put it (#2669). Refuses one that isn't ignored.
+/// triage put it (#2669). Brings back one done elsewhere the same way, until something new
+/// happens to what it is about. Refuses one that is neither.
 pub(super) async fn unignore(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -216,6 +320,126 @@ pub(super) async fn retriage(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     change_request(&s, &id, |requests| requests.retriage(&id))
+}
+
+/// The most requests one bulk call acts on.
+const MAX_BULK: usize = 1_000;
+
+/// What a bulk call does to each of its requests, as its single-request route does.
+#[derive(Clone, Copy)]
+enum BulkAction {
+    Ignore,
+    Unignore,
+    Triage,
+    /// Until a time, in seconds since the Unix epoch, or until something new comes.
+    Snooze(Option<u64>),
+    Unsnooze,
+}
+
+/// Acts on the requests a body `{"action": "ignore" | "unignore" | "triage" | "snooze" |
+/// "unsnooze", "ids": [...]}` names (#2893), as their single-request routes do: ignores them,
+/// stops ignoring them (the Inbox's Undo), or has them triaged again. `snooze` (#2621) takes
+/// them out of the Inbox's list until `until`, a time to come in milliseconds since the Unix
+/// epoch, or `"activity"`, until something new comes to each; `unsnooze` (its Undo) brings
+/// them back. Each ID is acted on once, however often it is given, and none but those given.
+/// Answers `{"results": [{"id", "ok", "error"}]}`, one for each ID, in the order first given:
+/// one not in the Inbox, or that can't be so changed (such as one not ignored to stop
+/// ignoring), is refused on its own, with why, and the others go on. Refuses another body,
+/// naming the field, and changes nothing.
+pub(super) async fn bulk(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let fields = object("bulk", &body)?;
+    only("bulk", fields, &["action", "ids", "until"])?;
+    let now = crate::runs::unix_now();
+    let action = match fields.get("action").and_then(Value::as_str) {
+        Some("ignore") => BulkAction::Ignore,
+        Some("unignore") => BulkAction::Unignore,
+        Some("triage") => BulkAction::Triage,
+        Some("snooze") => BulkAction::Snooze(snooze_until(fields.get("until"), now_ms())?),
+        Some("unsnooze") => BulkAction::Unsnooze,
+        _ => {
+            return Err(refused(
+                "action",
+                "action is ignore, unignore, triage, snooze or unsnooze",
+            ));
+        }
+    };
+    if fields.contains_key("until") && !matches!(action, BulkAction::Snooze(_)) {
+        return Err(refused("until", "only snooze takes until"));
+    }
+    let Some(Value::Array(given)) = fields.get("ids") else {
+        return Err(refused("ids", "ids is a list of request IDs"));
+    };
+    let mut ids: Vec<String> = Vec::with_capacity(given.len());
+    for id in given {
+        let id = text("ids", id)?.trim().to_owned();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > MAX_BULK {
+        return Err(refused(
+            "ids",
+            format!("one call acts on {MAX_BULK} requests at most"),
+        ));
+    }
+    let results = Requests::update(&profile, |requests| {
+        let results = ids
+            .iter()
+            .map(|id| {
+                let done = match action {
+                    BulkAction::Ignore => requests.ignore(id),
+                    BulkAction::Unignore => requests.unignore_at(id, now),
+                    BulkAction::Triage => requests.retriage_at(id, now),
+                    BulkAction::Snooze(until) => requests.snooze_at(id, until, now),
+                    BulkAction::Unsnooze => requests.unsnooze_at(id, now),
+                };
+                match done {
+                    Ok(()) => json!({ "id": id, "ok": true, "error": null }),
+                    Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(results)
+    })
+    .map_err(failed)?;
+    changed(&s);
+    Ok(Json(json!({ "results": results })))
+}
+
+/// The end of a bulk snooze, `until` (#2621): a time to come after `now_ms`, in milliseconds
+/// since the Unix epoch, as seconds; or none for `"activity"`, until something new comes.
+fn snooze_until(until: Option<&Value>, now_ms: u64) -> Result<Option<u64>, ApiError> {
+    const WHAT: &str = "until is a time to come, in milliseconds since the Unix epoch, or \
+                        \"activity\"";
+    match until {
+        Some(Value::String(word)) if word == "activity" => Ok(None),
+        Some(Value::Number(ms)) => match ms.as_u64() {
+            Some(ms) if ms > now_ms => Ok(Some(ms.div_ceil(1000))),
+            _ => Err(refused("until", WHAT)),
+        },
+        _ => Err(refused("until", WHAT)),
+    }
+}
+
+/// The owner's Context choice for the request's reply drafts, `{"off": [keys], "left_out":
+/// [IDs], "added": [keys]}` (see [`crate::draft_context::Choice`]): kept with the request,
+/// which is triaged again so its handlers draft again with it. Refuses another body, naming
+/// the field.
+pub(super) async fn choose_context(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let fields = object("context", &body)?;
+    only("context", fields, &["off", "left_out", "added"])?;
+    let choice: crate::draft_context::Choice = serde_json::from_value(body.clone())
+        .map_err(|_| refused("context", "off, left_out and added are lists of text"))?;
+    choice.check().map_err(|why| refused("context", why))?;
+    change_request(&s, &id, |requests| requests.choose_context(&id, choice))
 }
 
 /// The owner's grade of the request's triage, `{"kind_right": bool, "repo_right": bool}`, and,
@@ -426,14 +650,33 @@ const HANDLER_FIELDS: [&str; 12] = [
     "settings",
 ];
 
+/// What [`run_json`] tells of a draft: its handler now, and as whom a live one posts.
+struct Drafts {
+    handlers: Handlers,
+    live: Option<actions::live::Live>,
+}
+
+impl Drafts {
+    fn of(profile: &Profile) -> Result<Self, ApiError> {
+        Ok(Self {
+            handlers: Handlers::load(profile).map_err(failed)?,
+            live: actions::live::Live::of(profile).ok(),
+        })
+    }
+}
+
 /// A handler's run as the API answers it: its outcome, its proposals with their policies and
 /// what Proofkin did with each (with the SHA-256 of the change it drafted, which a sign-off
-/// names, and for a change made, whether it can be undone, or why not), what was dropped and
-/// left out and why, when it ran, and the model and the calls it used.
-fn run_json(run: &Run) -> Value {
+/// names, what its sign-off is bound to, whether it is practice, which sends nothing, and when
+/// it is live, the account it posts as, from `drafts`; for one that waits for its sign-off,
+/// whether a standing approval may be granted with it now, see [`actions::standing::offer`];
+/// and for a change made, whether it can be undone, or why not), what was dropped and left out
+/// and why, when it ran, and the model and the calls it used.
+fn run_json(run: &Run, drafts: &Drafts) -> Value {
     let mut value = serde_json::to_value(run).unwrap_or(Value::Null);
     value["at_ms"] = json!(run.at.saturating_mul(1000));
     let actions = act::all();
+    let handler = drafts.handlers.get(&run.handler);
     if let Some(shown) = value["proposals"].as_array_mut() {
         for (shown, proposal) in shown.iter_mut().zip(&run.proposals) {
             let Some(acted) = &proposal.acted else {
@@ -443,6 +686,17 @@ fn run_json(run: &Run) -> Value {
                 continue;
             };
             shown["acted"]["digest"] = json!(change.digest());
+            shown["acted"]["bound"] = change.bound();
+            let practice = actions::live::practices(acted, handler);
+            shown["acted"]["practice"] = json!(practice);
+            if !practice
+                && let Some(posts_as) = drafts.live.as_ref().and_then(|l| l.posts_as(change))
+            {
+                shown["acted"]["posts_as"] = json!(posts_as);
+            }
+            if acted.status == actions::Status::Asking {
+                shown["acted"]["standing"] = actions::standing::offer(handler, proposal);
+            }
             if acted.status == actions::Status::Done {
                 let made = acted
                     .ended
@@ -477,12 +731,34 @@ pub(super) async fn list_handlers(State(s): State<AppState>) -> Result<Json<Valu
     Ok(Json(handlers_of(&profile)?))
 }
 
-/// The handlers' latest runs, newest first: at most 100.
+/// The handlers' latest runs, newest first: at most 100, and any older one with a change that
+/// waits for the owner's sign-off or a practice draft for their grade, so the Inbox and the
+/// Needs you strip still show it.
 pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let runs = Runs::load(&profile).map_err(failed)?;
-    let listed: Vec<Value> = runs.runs.iter().rev().take(100).map(run_json).collect();
+    let drafts = Drafts::of(&profile)?;
+    let listed: Vec<Value> = listed_runs(&runs.runs)
+        .map(|run| run_json(run, &drafts))
+        .collect();
     Ok(Json(json!({ "runs": listed })))
+}
+
+/// The runs [`list_runs`] lists of `runs` (oldest first), newest first.
+fn listed_runs(runs: &[Run]) -> impl Iterator<Item = &Run> {
+    let waits = |run: &Run| {
+        run.proposals.iter().any(|p| {
+            p.acted.as_ref().is_some_and(|acted| {
+                acted.status == actions::Status::Asking
+                    || (acted.status == actions::Status::Practice && acted.graded.is_none())
+            })
+        })
+    };
+    runs.iter()
+        .rev()
+        .enumerate()
+        .filter(move |(i, run)| *i < 100 || waits(run))
+        .map(|(_, run)| run)
 }
 
 /// The number of the proposal a route names, from 1, or refused naming the field `n`.
@@ -533,9 +809,10 @@ impl Kit {
 /// is now, `proposal`, and its run as [`list_runs`] lists it.
 fn answered(profile: &Profile, run: &str, proposal: &Proposal) -> Result<Json<Value>, ApiError> {
     let runs = Runs::load(profile).map_err(failed)?;
+    let drafts = Drafts::of(profile)?;
     Ok(Json(json!({
         "proposal": proposal,
-        "run": runs.get(run.trim()).map(run_json),
+        "run": runs.get(run.trim()).map(|run| run_json(run, &drafts)),
     })))
 }
 
@@ -649,7 +926,16 @@ pub(super) async fn decline_proposal(
 /// why) and its run. Refused, changing nothing: a run or a proposal that isn't there (404); one
 /// that doesn't wait for her sign-off, whose change isn't the one she was shown any more, or
 /// whose handler has no Work IQ calls left today (409); and a sign-off that names no SHA-256
-/// (400).
+/// (400). A change that isn't the one she was shown, and a sign-off naming none, say so with
+/// `"reason": "changed"` (#2623, see [`crate::approval_bound`]). So does one whose pull request
+/// moved since its card showed its head (409): nothing of it is made, and it ends not made, as
+/// making it would have.
+///
+/// With `"always": true`, her sign-off also grants the standing approval its card offered (see
+/// [`actions::standing`]): its handler's action in its repository, for 30 days. A digest that
+/// isn't the change's is refused as changed first, as without it; then one the server doesn't
+/// let it have (a merge to the default branch, a new audience or wider access) is refused
+/// (409), changing nothing. The answer's `standing` is the standing approval granted.
 pub(super) async fn sign_off(
     State(s): State<AppState>,
     Path((run, n)): Path<(String, String)>,
@@ -658,13 +944,22 @@ pub(super) async fn sign_off(
     let profile = owners(&s)?;
     let n = proposal_number(&n)?;
     let body = object("sign-off", &body)?;
-    only("sign-off", body, &["digest"])?;
+    only("sign-off", body, &["digest", "always"])?;
+    let always = match body.get("always") {
+        None | Some(Value::Null) => false,
+        Some(always) => switch("always", always)?,
+    };
     let Some(digest) = optional_text(body, "digest")?.filter(|d| !d.trim().is_empty()) else {
-        return Err(refused(
+        let (status, Json(mut error)) = refused(
             "digest",
             "name the change you sign off by its SHA-256 (digest), as you were shown it",
-        ));
+        );
+        error["reason"] = json!(crate::approval_bound::REASON);
+        return Err((status, Json(error)));
     };
+    if always {
+        actions::standing::grantable(&profile, &run, n, &digest).map_err(refusal)?;
+    }
     let connect = crate::standin::away::connect(&profile);
     let client = connect().ok();
     let kit = Kit::new(&profile);
@@ -672,7 +967,46 @@ pub(super) async fn sign_off(
         actions::policies::sign_off(&profile, client.as_ref(), &kit.tools(), &run, n, &digest)
             .await
             .map_err(refusal)?;
-    answered(&profile, &run, &signed)
+    let Json(mut answer) = answered(&profile, &run, &signed)?;
+    if always {
+        let now = crate::runs::unix_now();
+        answer["standing"] = match actions::standing::grant(&profile, &run, n, now) {
+            Ok(granted) => granted.to_json(),
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        };
+    }
+    Ok(Json(answer))
+}
+
+/// The owner's standing approvals that still stand (see [`actions::standing`]), those that end
+/// first first, for Settings: each with its handler, action, repository, when it was granted
+/// and when it ends.
+pub(super) async fn list_standing(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    Ok(Json(standing_of(&profile)?))
+}
+
+/// `{"standing": [...], "days"}`: `profile`'s standing approvals that still stand.
+fn standing_of(profile: &Profile) -> Result<Value, ApiError> {
+    let now = crate::runs::unix_now();
+    let listed = actions::standing::list(profile, now).map_err(failed)?;
+    let listed: Vec<Value> = listed.iter().map(|approval| approval.to_json()).collect();
+    Ok(json!({ "standing": listed, "days": actions::standing::DAYS }))
+}
+
+/// Revokes the owner's standing approval `id` at once: from its very next use on, it makes
+/// nothing (see [`actions::standing::revoke`]). Answers it as `revoked`, and those that still
+/// stand. Refused: one that isn't there, or ended (404).
+pub(super) async fn revoke_standing(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let now = crate::runs::unix_now();
+    let revoked = actions::standing::revoke(&profile, &id, now).map_err(refusal)?;
+    let mut answer = standing_of(&profile)?;
+    answer["revoked"] = revoked.to_json();
+    Ok(Json(answer))
 }
 
 /// An answer to a proposal refused, as the API says it: 404 for a run or a proposal that isn't
@@ -681,6 +1015,7 @@ pub(super) async fn sign_off(
 fn refusal(e: anyhow::Error) -> ApiError {
     match e.downcast_ref::<Refusal>() {
         Some(Refusal::Unknown(why)) => (StatusCode::NOT_FOUND, Json(json!({ "error": why }))),
+        Some(Refusal::Changed(why)) => super::changed_since(why),
         Some(Refusal::Conflict(why)) => (StatusCode::CONFLICT, Json(json!({ "error": why }))),
         Some(Refusal::Bad(field, why)) => refused(field, why),
         None => failed(e),
@@ -897,8 +1232,25 @@ fn no_handler(kind: &str) -> ApiError {
     )
 }
 
-/// A refusal of a handler's change, naming its field.
+/// A refusal of a handler's change, naming its field. One that takes a handler live unconfirmed
+/// (see [`actions::live::Unconfirmed`]) also answers where its real posts go now, as
+/// `destination`: 400 when no destination was confirmed, 409 when another one was.
 fn refused_handler((field, e): actions::Refused) -> ApiError {
+    if let Some(unconfirmed) = e.downcast_ref::<actions::live::Unconfirmed>() {
+        let status = if unconfirmed.stale() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (
+            status,
+            Json(json!({
+                "error": unconfirmed.to_string(),
+                "field": field,
+                "destination": unconfirmed.destination,
+            })),
+        );
+    }
     refused(field, format!("{e:#}"))
 }
 
@@ -1170,7 +1522,8 @@ pub(super) async fn add_handler(
     let kind = text("kind", kind)?;
     let builtins = builtin::all();
     let handler = drafted(body, &kind, &builtins)?;
-    let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused_handler)?;
+    let added = actions::handlers::add_by(&profile, handler, &builtins, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": added.handler.to_json(&builtins),
         "notice": added.notice,
@@ -1229,7 +1582,10 @@ pub(super) async fn rule_of_two(
 /// [`HANDLER_FIELDS`] given is set, the others stay, and of a built-in's own settings only
 /// those given change. Checked as [`add_handler`] checks it. A change that turns on approving
 /// on its own in a repository answers the notice to show (see
-/// [`Handler::auto_approve_notice`]).
+/// [`Handler::auto_approve_notice`]). A change that takes a practicing handler live is refused
+/// unless `destination` names where its real posts go then, as the owner was shown it (see
+/// [`actions::live`]): 400 when it is missing, 409 when it no longer matches, each with the
+/// current `destination`.
 pub(super) async fn set_handler(
     State(s): State<AppState>,
     Path(kind): Path<String>,
@@ -1237,15 +1593,25 @@ pub(super) async fn set_handler(
 ) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let body = object("handler", &body)?;
-    only("handler", body, &HANDLER_FIELDS)?;
+    let mut fields = HANDLER_FIELDS.to_vec();
+    fields.push("destination");
+    only("handler", body, &fields)?;
     let handlers = Handlers::load(&profile).map_err(failed)?;
     let Some(current) = handlers.get(&kind) else {
         return Err(no_handler(&kind));
     };
     let change = handler_change(body, current)?;
+    let confirmed = optional_text(body, "destination")?;
     let builtins = builtin::all();
-    let set =
-        actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused_handler)?;
+    let set = actions::handlers::set_confirmed_by(
+        &profile,
+        &kind,
+        change,
+        confirmed.as_deref(),
+        &builtins,
+        &Origin::web_ui(),
+    )
+    .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": set.handler.to_json(&builtins),
         "notice": set.notice,
@@ -1269,7 +1635,8 @@ pub(super) async fn remove_handler(
         return Err(no_handler(&kind));
     }
     let at = now_ms();
-    let removed = actions::handlers::remove_at(&profile, &kind, at).map_err(refused_handler)?;
+    let removed = actions::handlers::remove_at_by(&profile, &kind, at, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "removed": removed.to_json(&builtin::all()),
         "handlers": handlers_of(&profile)?,
@@ -1300,10 +1667,61 @@ pub(super) async fn restore_handler(
         ));
     }
     let builtins = builtin::all();
-    let restored =
-        actions::handlers::restore(&profile, &kind, &builtins, at).map_err(refused_handler)?;
+    let restored = actions::handlers::restore_by(&profile, &kind, &builtins, at, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": restored.to_json(&builtins),
+        "handlers": handlers_of(&profile)?,
+    })))
+}
+
+/// `POST /api/inbox/actions/{kind}/reset` (#2622): `{action, repo}` removes `repo`'s own policy
+/// of `action`, so that it takes the handler's policy for other repositories again; `{action}`
+/// alone gives that policy its default (see [`actions::handlers::reset_policy`]). Answers the
+/// handler, with where each policy comes from now (`policy_origins`), as [`set_handler`] does.
+pub(super) async fn reset_handler_policy(
+    State(s): State<AppState>,
+    Path(kind): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let body = object("reset", &body)?;
+    only("reset", body, &["action", "repo"])?;
+    let name = match body.get("action") {
+        Some(action) => text("action", action)?,
+        None => return Err(refused("action", "say which action's policy to reset")),
+    };
+    let Some(action) = ActionKind::named(&name) else {
+        let known = ActionKind::ALL.map(ActionKind::name).join(", ");
+        return Err(refused(
+            "action",
+            format!("{name:?} isn't an action (they are {known})"),
+        ));
+    };
+    let repo = match body.get("repo") {
+        None | Some(Value::Null) => None,
+        Some(repo) => Some(text("repo", repo)?),
+    };
+    if Handlers::load(&profile)
+        .map_err(failed)?
+        .get(&kind)
+        .is_none()
+    {
+        return Err(no_handler(&kind));
+    }
+    let builtins = builtin::all();
+    let set = actions::handlers::reset_policy_by(
+        &profile,
+        &kind,
+        action,
+        repo.as_deref(),
+        &builtins,
+        &Origin::web_ui(),
+    )
+    .map_err(refused_handler)?;
+    Ok(Json(json!({
+        "handler": set.handler.to_json(&builtins),
+        "notice": set.notice,
         "handlers": handlers_of(&profile)?,
     })))
 }
@@ -1392,6 +1810,41 @@ mod tests {
         agent.shutdown().await;
     }
 
+    /// #2619: past the latest 100 runs, an older one still listed is one whose change waits
+    /// for the owner's sign-off or whose practice draft waits for their grade, so the Inbox and
+    /// the Needs you strip don't lose it.
+    #[test]
+    fn older_runs_that_wait_on_the_owner_are_still_listed() {
+        let run = |id: usize, acted: Value| -> Run {
+            serde_json::from_value(json!({
+                "id": format!("{id:08x}"), "handler": "deploy", "request": format!("r{id}"),
+                "revision": 1, "triaged": 1, "at": id, "outcome": "proposed", "why": "",
+                "proposals": [{ "action": "reply", "target": "the thread", "policy": "ask",
+                    "text": "Done.", "acted": acted }],
+            }))
+            .unwrap()
+        };
+        let done = json!({ "status": "done", "policy": "auto", "at": 1 });
+        let mut runs = vec![
+            run(0, json!({ "status": "asking", "policy": "ask", "at": 1 })),
+            run(
+                1,
+                json!({ "status": "practice", "policy": "practice", "at": 1 }),
+            ),
+            run(
+                2,
+                json!({ "status": "practice", "policy": "practice", "at": 1,
+                "graded": { "grade": "good", "at": 2 } }),
+            ),
+            run(3, done.clone()),
+        ];
+        runs.extend((4..104).map(|id| run(id, done.clone())));
+        let listed: Vec<&str> = listed_runs(&runs).map(|run| run.request.as_str()).collect();
+        assert_eq!(listed.len(), 102, "{listed:?}");
+        assert_eq!((listed[0], listed[99]), ("r103", "r4"));
+        assert_eq!(&listed[100..], ["r1", "r0"]);
+    }
+
     /// #2672: removing a handler through the API answers how long it can be brought back, and
     /// `POST /api/inbox/actions/{kind}/restore` brings it back, once: then it answers 404, as
     /// it does once the window ends (see the handlers' own test of that).
@@ -1448,6 +1901,277 @@ mod tests {
             gone["error"],
             "the handler \"deploy\" can't be brought back: a removed handler can be for 10 \
              minutes"
+        );
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// A UI server for `profile`'s owner, and its agent.
+    async fn serve(home: &std::path::Path, profile: Profile) -> (super::super::UiServer, Agent) {
+        let mut config = AgentConfig::new("owner", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: home.to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        (server, agent)
+    }
+
+    /// Adds a request to `profile`'s Inbox as a source's look would, outside the web UI's
+    /// routes, with a text of about 1,500 characters; answers its ID.
+    fn arrive(profile: &Profile, n: usize) -> String {
+        let now = crate::runs::unix_now();
+        let arrived = inbox::Arrived {
+            id: format!("note-{n}"),
+            at: now,
+            sender: inbox::Sender {
+                id: "ada@example.com".into(),
+                name: "Ada".into(),
+            },
+            place: "contoso-labs/widgets".into(),
+            subject: format!("Widget part {n}"),
+            text: format!(
+                "Please look at widget part {n}. {}",
+                "Details. ".repeat(160)
+            ),
+            ..Default::default()
+        };
+        let item = inbox::Item::keep(inbox::Source::Github, arrived, now);
+        Requests::update(profile, |requests| Ok(requests.add(item).id().to_owned())).unwrap()
+    }
+
+    /// `GET /api/inbox` with `since`, and `If-None-Match` set to `etag`: its status, `ETag`,
+    /// body and the body's length.
+    async fn read_inbox(
+        s: &AppState,
+        since: Option<u64>,
+        etag: Option<&str>,
+    ) -> (StatusCode, String, Value, usize) {
+        let query: Since =
+            serde_json::from_value(json!({ "since": since.map(|v| v.to_string()) })).unwrap();
+        let mut headers = HeaderMap::new();
+        if let Some(etag) = etag {
+            headers.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
+        }
+        let res = list_requests(State(s.clone()), Query(query), headers)
+            .await
+            .unwrap();
+        let status = res.status();
+        let tag = res.headers()[axum::http::header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, tag, body, bytes.len())
+    }
+
+    /// The next `collection` event of the Inbox the open pages hear.
+    async fn inbox_event(events: &mut tokio::sync::broadcast::Receiver<String>) -> Value {
+        let next = async {
+            loop {
+                match events.recv().await {
+                    Ok(msg) => {
+                        let msg: Value = serde_json::from_str(&msg).unwrap();
+                        if msg["type"] == "collection" && msg["collection"] == "inbox" {
+                            return msg;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("the events ended: {e}"),
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), next)
+            .await
+            .expect("an Inbox event within 20 s")
+    }
+
+    fn ids(list: &Value) -> Vec<&str> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().or_else(|| v["id"].as_str()).unwrap())
+            .collect()
+    }
+
+    /// #3181: a request a source adds outside the web UI's routes is one event naming it, and
+    /// `GET /api/inbox?since=` answers that request alone, not the whole Inbox; one removed
+    /// likewise. The answer's `ETag` is the Inbox's version: `If-None-Match` with it answers
+    /// `304 Not Modified` until a request changes, with or without `since`.
+    #[tokio::test]
+    async fn a_new_inbox_request_is_one_event_and_a_since_answer_of_that_request_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let first: Vec<String> = (0..10).map(|n| arrive(&profile, n)).collect();
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+        let mut events = s.tx.subscribe();
+
+        let (status, etag, whole, whole_len) = read_inbox(&s, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let version = whole["version"].as_u64().unwrap();
+        assert_eq!(etag, format!("W/\"inbox-{version}\""));
+        assert_eq!(
+            (&whole["collection"], &whole["full"]),
+            (&json!("inbox"), &json!(true))
+        );
+        assert_eq!(whole["requests"].as_array().unwrap().len(), 10);
+        assert_eq!(whole["snoozed"], json!([]));
+        assert_eq!(whole["counts"]["new"], 10, "the other fields as before");
+        for since in [None, Some(version)] {
+            let (status, same, body, _) = read_inbox(&s, since, Some(&etag)).await;
+            assert_eq!(
+                (status, same, body),
+                (StatusCode::NOT_MODIFIED, etag.clone(), Value::Null)
+            );
+        }
+        let (_, _, current, _) = read_inbox(&s, Some(version), None).await;
+        assert_eq!(
+            (&current["added"], &current["changed"], &current["removed"]),
+            (&json!([]), &json!([]), &json!([]))
+        );
+
+        let new = arrive(&profile, 10);
+        let event = inbox_event(&mut events).await;
+        assert_eq!(event["version"], json!(version + 1));
+        assert_eq!(event["changes"], json!([{ "id": new, "kind": "added" }]));
+        assert_eq!(event["truncated"], false);
+        let (status, _, stale, _) = read_inbox(&s, Some(version), Some(&etag)).await;
+        assert_eq!(status, StatusCode::OK, "changed: no longer 304");
+        assert_eq!(stale["full"], false);
+        assert_eq!(ids(&stale["added"]), [new.as_str()]);
+        assert_eq!(
+            (&stale["changed"], &stale["removed"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(stale["counts"]["new"], 11);
+        assert_eq!((stale.get("requests"), stale.get("items")), (None, None));
+        let (_, _, _, delta_len) = read_inbox(&s, Some(version), None).await;
+        assert!(
+            delta_len * 4 < whole_len,
+            "one request's data, not the whole Inbox's: {delta_len} of {whole_len} bytes"
+        );
+
+        Requests::update(&profile, |requests| {
+            requests.requests.retain(|request| request.id != first[3]);
+            Ok(())
+        })
+        .unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(
+            event["changes"],
+            json!([{ "id": first[3], "kind": "removed" }])
+        );
+        let (_, _, gone, _) = read_inbox(&s, Some(version + 1), None).await;
+        assert_eq!(gone["version"], json!(version + 2));
+        assert_eq!(gone["removed"], json!([first[3]]));
+        assert_eq!((&gone["added"], &gone["changed"]), (&json!([]), &json!([])));
+        let (_, _, both, _) = read_inbox(&s, Some(version), None).await;
+        assert_eq!(
+            (ids(&both["added"]), ids(&both["removed"])),
+            (vec![new.as_str()], vec![first[3].as_str()])
+        );
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// #3181: a route that changes a request tells the open pages at once, and a snooze that
+    /// ends is a change too, as the request comes back to the list: `?since=` answers it
+    /// changed, no longer snoozed.
+    #[tokio::test]
+    async fn inbox_routes_and_snoozes_that_end_tell_the_pages_what_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let (one, two) = (arrive(&profile, 1), arrive(&profile, 2));
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+        let mut events = s.tx.subscribe();
+        let (_, _, whole, _) = read_inbox(&s, None, None).await;
+        let version = whole["version"].as_u64().unwrap();
+
+        let _ = ignore(State(s.clone()), Path(one.clone())).await.unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(event["changes"], json!([{ "id": one, "kind": "changed" }]));
+        let (_, _, ignored, _) = read_inbox(&s, Some(version), None).await;
+        assert_eq!(ids(&ignored["changed"]), [one.as_str()]);
+        assert_eq!(ignored["changed"][0]["state"], "ignored");
+        assert_eq!(ignored["counts"]["ignored"], 1);
+
+        let until = now_ms() + 1_000;
+        let body = json!({ "action": "snooze", "ids": [two], "until": until });
+        let _ = bulk(State(s.clone()), Json(body)).await.unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(event["changes"], json!([{ "id": two, "kind": "changed" }]));
+        let snoozed_at = event["version"].as_u64().unwrap();
+        let (_, _, legacy, _) = read_inbox(&s, None, None).await;
+        assert_eq!(ids(&legacy["snoozed"]), [two.as_str()]);
+
+        let event = inbox_event(&mut events).await;
+        assert_eq!(
+            event["changes"],
+            json!([{ "id": two, "kind": "changed" }]),
+            "the snooze ended"
+        );
+        let (_, _, back, _) = read_inbox(&s, Some(snoozed_at), None).await;
+        assert_eq!(ids(&back["changed"]), [two.as_str()]);
+        assert_eq!(back["changed"][0]["snoozed"], Value::Null);
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// #3181: what the handlers did (`/api/inbox/runs` and `/api/inbox/follows`, which have no
+    /// event of their own) moves the Inbox's version with no request listed, so the open pages
+    /// read them again at once, not at their 5-minute refresh: a run a handler records outside
+    /// the web UI's routes is one event, and the old `ETag` no longer answers 304.
+    #[tokio::test]
+    async fn a_handlers_new_run_moves_the_inbox_version_so_pages_read_the_runs_again() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        arrive(&profile, 1);
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+        let mut events = s.tx.subscribe();
+        let (_, etag, whole, _) = read_inbox(&s, None, None).await;
+        let version = whole["version"].as_u64().unwrap();
+
+        std::fs::write(Runs::path(&profile), r#"{"runs":[]}"#).unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(
+            (&event["version"], &event["changes"], &event["truncated"]),
+            (&json!(version + 1), &json!([]), &json!(false))
+        );
+        let (status, _, since, _) = read_inbox(&s, Some(version), Some(&etag)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the old version's ETag no longer matches"
+        );
+        assert_eq!(
+            (&since["added"], &since["changed"], &since["removed"]),
+            (&json!([]), &json!([]), &json!([]))
         );
         drop(server);
         agent.shutdown().await;

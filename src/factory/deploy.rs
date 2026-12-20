@@ -82,12 +82,38 @@ pub struct Pinned {
     pub delegate: bool,
     /// The most access its tasks get.
     pub access: Access,
+    /// The verified release it is: its manifest, signer and publisher, as tasks pinned to a
+    /// release must name it exactly and its evidence records it (#3048).
+    pub release: crate::plan::AgentRelease,
 }
 
 impl Pinned {
     /// How the agent is named in evidence, the audit and the hello: `fin-analyst@1.2.0`.
     pub fn label(&self) -> String {
         format!("{}@{}", self.agent, self.version)
+    }
+
+    /// Why a task pinned to agent release `asked` can't run on this release: it is another
+    /// release, or the same name and version with another manifest, signer or publisher.
+    pub fn refuses(&self, asked: &crate::plan::AgentRelease) -> Option<String> {
+        if self.release == *asked {
+            return None;
+        }
+        Some(if self.release.label() == asked.label() {
+            format!(
+                "runs only its deployed release {} ({}), not agent release {} ({})",
+                self.label(),
+                self.release.provenance(),
+                asked.label(),
+                asked.provenance()
+            )
+        } else {
+            format!(
+                "runs only its deployed release {}, not agent release {}",
+                self.label(),
+                asked.label()
+            )
+        })
     }
 
     /// `task` with the release's instructions first.
@@ -160,6 +186,7 @@ pub fn read_pin(dir: &Path, owner: Option<&EndpointId>) -> Result<Option<Pinned>
     crate::factory::store::read_tree(&copy.join(release::FILES_DIR), "", &mut files)?;
     let build = crate::factory::build::Build::of(&pin.agent, files);
     let blueprint = runner::blueprint_of(&build)?;
+    let identity = crate::plan::AgentRelease::of(&release);
     Ok(Some(Pinned {
         instructions: release::instructions(&build, &pin.version)?,
         agent: pin.agent,
@@ -169,6 +196,7 @@ pub fn read_pin(dir: &Path, owner: Option<&EndpointId>) -> Result<Option<Pinned>
         routes: ordered_routes(release.manifest.model),
         delegate: blueprint.capabilities.delegate,
         access: blueprint.capabilities.access,
+        release: identity,
     }))
 }
 
@@ -1281,6 +1309,14 @@ mod tests {
             routes: Vec::new(),
             delegate: false,
             access: Access::ReadOnly,
+            release: crate::plan::AgentRelease {
+                name: "fin-analyst".into(),
+                version: "1.2.0".into(),
+                manifest_sha256: "ab".repeat(32),
+                signer: "alice".into(),
+                signer_id: "11".repeat(32),
+                imported: None,
+            },
         };
         let deployed = Deployed::fixed(pinned.clone());
         let task = LlmTask::new(Provider::Copilot, "hi");

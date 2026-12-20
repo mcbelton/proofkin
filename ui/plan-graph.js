@@ -50,6 +50,8 @@ const planGraph = (() => {
     availability: "Availability step",
     workiq: "Microsoft 365 step",
   };
+  /// Each status's word, as the one set says it (ui/app/12-status.js; tests/status_set.test.cjs
+  /// holds them to it).
   const STATUSES = {
     waiting: "Waiting",
     running: "Running",
@@ -59,22 +61,32 @@ const planGraph = (() => {
     skipped: "Skipped",
     cancelled: "Cancelled",
     resumed: "Resumed",
+    timed_out: "Timed out",
+    lost_contact: "Lost contact",
+    needs_you: "Needs you",
+    cancelling: "Cancelling…",
   };
   /// The zoom levels + and − go through: never below 100%, so no text is under 12 px.
   const ZOOMS = [1, 1.25, 1.5, 2, 3];
   /// The width a graph is laid out for while its view can't be measured (it isn't shown yet).
   const WIDTH = 760;
-  /// A status's icon beside its word, in 12 × 12: a check, a cross, a play mark, a clock, a
-  /// pause mark, a skip mark, a struck circle, a turning arrow, and a dot for any other.
+  /// A status's icon beside its word, in 12 × 12, the shape of its chip's glyph (ui/app/12-status.js):
+  /// a check, a cross, a play mark, three dots, a pause mark, a skip mark, a struck circle, a
+  /// turning arrow, a clock run a quarter, a broken line, an exclamation mark, a dashed circle,
+  /// and a dot for any other.
   const ICONS = {
     done: "M2.5 6.5 L5 9 L9.5 3.5",
     failed: "M3 3 L9 9 M9 3 L3 9",
     running: "M3.5 2.5 L9.5 6 L3.5 9.5 Z",
-    waiting: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 3.5 V6 L8 7.5",
+    waiting: "M2.5 6 h0.01 M6 6 h0.01 M9.5 6 h0.01",
     paused: "M4.5 2.5 V9.5 M7.5 2.5 V9.5",
     skipped: "M2.5 3 L5.5 6 L2.5 9 M6.5 3 L9.5 6 L6.5 9",
     cancelled: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M2.8 9.2 L9.2 2.8",
     resumed: "M10 6 A4 4 0 1 1 8.8 3.2 M9.2 1 V3.6 H6.6",
+    timed_out: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 1.5 V6 H10.5",
+    lost_contact: "M7 1.5 L4 6 H8 L5 10.5",
+    needs_you: "M6 2 V7.5 M6 9.5 V10",
+    cancelling: "M6 1.5 A4.5 4.5 0 0 1 9.2 2.8 M10.5 6 A4.5 4.5 0 0 1 9.2 9.2 M6 10.5 A4.5 4.5 0 0 1 2.8 9.2 M1.5 6 A4.5 4.5 0 0 1 2.8 2.8",
     other: "M5 6 H7",
   };
   /// How CI stands on a pull request's head (a step's card.pull.ci), in words.
@@ -85,7 +97,7 @@ const planGraph = (() => {
   /// How each check of a step under way is going (its progress's activity.checks).
   const CHECKING = { running: "running", passed: "passed", failed: "failed", no_result: "no result" };
   /// The statuses of a step that hasn't ended: the steps after it wait for it.
-  const GOING = new Set(["waiting", "running", "paused"]);
+  const GOING = new Set(["waiting", "running", "paused", "needs_you", "lost_contact", "cancelling"]);
   /// What a step under way only waits for (the kind of its card's last wait, or what its
   /// progress says), as its card says it: `t` is its task.
   const WAITS = {
@@ -185,6 +197,7 @@ const planGraph = (() => {
       apply: appliedOf(n.apply),
       checks: n.checks ?? [],
       checkResults: n.checkResults ?? [],
+      notAffected: n.notAffected ?? [],
       checkLive: n.checkLive ?? [],
     }));
     const first = new Map();
@@ -270,7 +283,7 @@ const planGraph = (() => {
         model: runsModel ? (planText.valuesOf(s, "model")[0] ?? plan.model ?? null) : null,
         modelOf: chosen("model", plan.model),
         effortOf: chosen("effort", plan.effort),
-        checks: planText.valuesOf(s, "verify"),
+        checks: [...new Set([...planText.valuesOf(s, "verify"), ...planText.valuesOf(s, "force")])],
         after: s.after,
         apply: planText.valuesOf(s, "apply"),
         todo,
@@ -292,15 +305,17 @@ const planGraph = (() => {
       checks: s.checks ?? [],
       after: s.after ?? [],
       apply: s.apply ?? null,
-      status: s.status ?? null,
+      status: s.state ?? s.status ?? null,
       activity: s.activity ?? null,
       issue: s.issue ?? null,
     })));
   }
 
-  /// Where a running plan's step is, as its card shows it: a step its paused peer holds
-  /// back is paused, and one that only waits for something outside its peer is waiting.
+  /// Where a running plan's step is, as its card shows it (its status in the one set,
+  /// ui/app/12-status.js): a step its paused peer holds back is paused, and one that only waits
+  /// for something outside its peer is waiting.
   function liveStatus(t) {
+    if (typeof statusOfTask === "function") return statusOfTask(t);
     if (t.status === "waiting" && t.progress?.phase === "peer_paused") return "paused";
     if (t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued")) return "waiting";
     return t.status;
@@ -338,6 +353,7 @@ const planGraph = (() => {
         effortOf: card.effort ?? null,
         checks: t.shape?.checks ?? [],
         checkResults: card.checks ?? [],
+        notAffected: card.not_affected ?? [],
         checkLive: ["running", "waiting"].includes(t.status) ? progress.activity?.checks ?? [] : [],
         after: t.after ?? [],
         apply: t.shape?.apply ?? null,
@@ -422,7 +438,7 @@ const planGraph = (() => {
   /// still hold it, else for the steps before it that haven't ended. One whose merge is held
   /// says who held it, since when, and what then merges it (`then`, #2424).
   function waitOf(t, status, statuses) {
-    if (status !== "waiting") return null;
+    if (!["waiting", "needs_you", "paused"].includes(status)) return null;
     if (t.approval_wait?.kind === "redo" && t.approval_wait.text) return { text: `Waiting: it ${t.approval_wait.text}`, since: null };
     const last = t.card?.waits?.at(-1);
     const open = last && last.until_ms == null ? last : null;
@@ -509,10 +525,14 @@ const planGraph = (() => {
       const took = n.startedMs != null && n.finishedMs != null ? ` in ${span(n.finishedMs - n.startedMs)}` : "";
       return { text: `${word}${where}${took}`, timed: false };
     }
-    if (n.status === "failed" && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
-    if (n.status === "waiting" && n.wait) {
+    if (["failed", "timed_out", "lost_contact"].includes(n.status) && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
+    if (["waiting", "needs_you", "paused"].includes(n.status) && n.wait) {
       const since = n.wait.since != null ? ` for ${elapsed(now - n.wait.since)}` : "";
-      return { text: `${n.wait.text}${since}${n.wait.then ? `: ${n.wait.then}` : ""}`, timed: Boolean(since) };
+      // Under a chip other than Waiting, its word leads: "Paused: alice paused it".
+      const said = n.status === "waiting" ? n.wait.text
+        : n.wait.text.startsWith("Waiting: ") ? `${word}: ${n.wait.text.slice(9)}`
+        : `${word} · ${n.wait.text.charAt(0).toLowerCase()}${n.wait.text.slice(1)}`;
+      return { text: `${said}${since}${n.wait.then ? `: ${n.wait.then}` : ""}`, timed: Boolean(since) };
     }
     return { text: word, timed: false };
   }
@@ -525,15 +545,22 @@ const planGraph = (() => {
     return n.activity && n.status !== "resumed" ? `${line}: ${n.activity}` : line;
   }
 
-  /// Node `n`'s checks in words: how each ended once its step has ("test passed (3.0 s)"), how
-  /// each is going while they run ("lint running"), else the ones it asks for.
+  /// Node `n`'s checks in words: how each that ran ended once its step has ("test passed
+  /// (3.0 s)"), none when none ran, how each is going while they run ("lint running"), else the
+  /// ones it asks for.
   function checksWords(n) {
     if (n.checkResults.length) {
       return n.checkResults.map((c) => `${c.name} ${c.passed ? "passed" : "failed"}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`).join(", ");
     }
+    if (n.notAffected.length) return "";
     if (n.checkLive.length) return n.checkLive.map((c) => `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}`).join(", ");
     return n.checks.join(", ");
   }
+
+  /// Node `n`'s checks its worker didn't run because its change touches none of their files
+  /// (#2884), in words: "clippy: not affected (Markdown only)", never as passed.
+  const unaffectedWords = (n) => n.notAffected
+    .map((c) => `${c.name}: not affected${c.why ? ` (${c.why})` : ""}`).join(", ");
 
   /// Node `n`'s model and reasoning effort in words, each saying where it comes from when it
   /// is a default: ["model gpt-5.1 (plan default)", "effort high (peer default)"].
@@ -582,7 +609,7 @@ const planGraph = (() => {
   /// step that ended without one, or, for a done step whose record didn't keep its number (a
   /// run saved before #2468), how it ended, if its card says.
   function notOpen(n) {
-    if (["failed", "skipped", "cancelled"].includes(n.status)) return "No pull request opened";
+    if (["failed", "timed_out", "lost_contact", "skipped", "cancelled"].includes(n.status)) return "No pull request opened";
     if (n.status !== "done") return "Pull request not open yet";
     return `Pull request ${pullWords(n) ?? "ended"}, its number not kept`;
   }
@@ -644,11 +671,12 @@ const planGraph = (() => {
   /// (under its status's words), why the boss sent it there and what became of it when the boss
   /// restarted, the change a model suggests (`mark`), the plan check's
   /// `problems` with it, the steps it joins as a fan-in (`fan.joins`) and those it runs in
-  /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, its
-  /// model and effort, and its issue and pull request (a running plan's pull request step says
-  /// when it has none yet).
+  /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, those
+  /// its change didn't affect on a line of their own, its model and effort, and its issue and
+  /// pull request (a running plan's pull request step says when it has none yet).
   function cardLines(n, problems, mark, fan = {}) {
     const checks = checksWords(n);
+    const unaffected = unaffectedWords(n);
     const model = modelWords(n).join(" · ");
     return [
       n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
@@ -659,6 +687,7 @@ const planGraph = (() => {
       fan.joins?.length ? { role: "fan-in", text: `Fan-in: joins the work of ${andList(fan.joins)}` } : null,
       fan.parallel?.length ? { role: "parallel", text: `In parallel with ${andList(fan.parallel)}` } : null,
       checks ? { role: "checks", text: `Checks: ${checks}` } : null,
+      unaffected ? { role: "unaffected", text: unaffected } : null,
       model ? { role: "model", text: `${model.charAt(0).toUpperCase()}${model.slice(1)}` } : null,
       ...linksOf(n).map((l) => ({ role: l.role, text: l.text })),
       n.live && n.kind === "pr" && !n.pull?.url ? { role: "pull-state", text: notOpen(n) } : null,
@@ -1102,6 +1131,7 @@ const planGraph = (() => {
     "fan-in": "pg-line pg-fan-in",
     parallel: "pg-line pg-parallel",
     checks: "pg-line pg-checks",
+    unaffected: "pg-line pg-unaffected",
     model: "pg-line pg-model",
     "pull-state": "pg-line pg-pull-state",
   };

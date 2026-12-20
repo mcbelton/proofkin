@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-TRASH-RACES-3357",
+      "area": "agent-factory",
+      "claim": "A draft edit or a release that lands after its unreleased agent was deleted is refused as not found under the agent's lock, rather than making the agent again around it: nothing of it is left in place and Undo still restores it unchanged. A release's folder and its state change are kept under the same lock, so a deletion can't move a first release to the trash before its version is listed. A deletion for good (proofkin factory delete) is in the factory's audit log, read from where the last read ended, so the web UI's watch tells open pages of an agent made and deleted between two of its looks (issue #3357).",
+      "tests": [
+        "lib::factory::store::an_edit_or_release_after_a_delete_is_refused_and_the_deletion_is_audited"
+      ]
+    },
+    {
+      "id": "FACTORY-DELETE-UNDO-FOCUS-3357",
+      "area": "agent-factory",
+      "claim": "In the web UI, Delete gives focus to its Undo only after the agent's dialog has fired close (a browser fires it as a task of its own), so the dialog's close handler doesn't move focus to New agent; and the Undo lasts until the server's undo_until, counted from the deletion rather than from its answer, or undo_ms when there is none (issue #3357).",
+      "tests": [
+        "ui::factory_agents_never_released_are_deleted_with_undo_and_open_pages_follow"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1327 @@
+# Pull request steps: opening the pull request from the plan
+
+A plan can end with the pull request its work goes in with: a `pr` step, done by the agent
+that holds the [repository's clone](lifecycle.md#github-repositories). Its owner lets peers do that per
+folder, in a repository linked to its profile:
+
+```powershell
+proofkin share pull-requests shop --profile alice   # --off stops it; share list shows it
+proofkin share pull-requests shop --approve --profile alice   # you approve each one first
+proofkin share pull-requests shop --checks fmt,clippy,claims --profile alice   # see below
+proofkin share pull-requests shop --review-from carol,dave --profile alice   # see below
+proofkin share pull-requests shop --merge-without-ci --profile alice   # no CI: see below
+```
+
+or in the web UI, under **This agent > Shared folders > Takes pull request steps** (and
+**Ask me to approve each one**, and **Without CI, let the boss merge on this agent's
+checks**: see [Repositories without CI](lifecycle.md#repositories-without-ci)). To review the commits
+the boss's maintenance rounds add
+to a pull request (CI fixes, review rounds, merges of `main`), see
+[Commits the boss adds to a pull request](troubleshooting.md#commits-the-boss-adds-to-a-pull-request).
+The boss can then open a pull request from the plan:
+
+```text
+claim: F-1 Reports can be exported as CSV
+feature @alice:shop verify=test claims=F-1 Add CSV export to the report page
+review after feature #qa:shop apply=feature verify=test claims=F-1 Review the change
+ok after review approve @carol claims=F-1 Ship the CSV export?
+ship after ok pr @alice:shop
+```
+
+- A pull request step opens only the work it waits for in its folder that an earlier
+  pull request step hasn't already covered. It uses the branch with all that work: use
+  `apply=` to combine several work steps ([`apply=a,b`](evidence-driven-development.md#fan-in-steps) joins steps that ran
+  in parallel), or put a pull request step between them. The plan check refuses a pull
+  request step with no new work or with work on separate branches. For work on separate
+  branches it suggests the fan-in step that joins it, or a pull request for each:
+  `join after core,docs @bob:app apply=core,docs Join the work of core and docs, with ship after join`.
+  An attempt that leaves the branch with no changes fails at the model step,
+  before checks. A title after the folder names the pull request; without one it takes
+  the title of the step that started the work (a fan-in's work starts with the first step it
+  applies).
+- After a [fan-in](evidence-driven-development.md#fan-in-steps), a pull request step opens one pull request with all the
+  work the fan-in joins: from the fan-in's branch, which has the work of each step it
+  applies. The pull request closes the issue of each of those steps too, on a
+  [tracked run](lifecycle.md#tracked-work).
+- **Run the tests a step adds before its pull request opens.** In a Rust folder, a model
+  step whose work goes to a pull request uses `verify=fmt,clippy,changed`: its worker runs
+  `fmt`, `clippy` and the tests the change adds or edits, with the unit tests of the source
+  files it changes ([the `changed` check](evidence-driven-development.md#the-changed-check)), so no pull request opens
+  with new tests that never ran, while the whole suite stays with CI. Once it is open, a
+  conflict round pushes once `fmt` and `clippy` accept its merge and lets CI run the tests
+  (see **A conflict round pushes once fmt and clippy accept its merge** below).
+- To build another feature in the same folder, make its work step run `after` the earlier
+  pull request step, not `apply=` it. It waits for the merge, fetches the latest commit
+  before creating its worktree, and names that commit in progress. Its own pull request
+  then contains only the new feature. If the earlier pull request is closed without
+  merging, the steps that depend on it are skipped. For example, add to the plan above:
+
+  ```text
+  options after ship @alice:shop verify=test Add export options to the CSV report
+  ok-options after options approve @carol Ship the export options?
+  ship-options after ok-options pr @alice:shop
+  ```
+
+- A squad can open it with `ship after work pr #devs:shop`. The boss routes a squad
+  step making the branch to a member that can also open the pull request, so the
+  same peer holds and signs the branch. CI fixes (including when GitHub requires
+  no checks), conflict updates and review fixes need Proofkin v0.35.0. For a squad,
+  the boss skips members that report an older version and lack any enabled feature,
+  explaining why in the plan check and on the step's card. The plan check refuses the
+  step if no member can both make the branch and maintain its pull request. A step making
+  the branch that is pinned to a peer makes it there, or on a member of the squad it goes
+  to while that peer is away: its `or #squad`, else the squad it
+  [follows](plans.md#plan-move) (#2063). So the plan check passes while that peer is asleep, and
+  the pull request opens from the member that made the branch. If the
+  step names an old peer instead, the boss sends it anyway and warns there, for example:
+  **belton-devbox runs v0.34.0: its pull request step won't fix CI (v0.35.0 does)**.
+- The folder's agent first checks that the branch is work it did for you, as it was done:
+  the branch's head is the commit the step's signed record names, and the commit's record
+  (its git note) is its own, signed for you. It then pushes the branch and opens the pull
+  request with its owner's GitHub account: the one its owner connected the repository to,
+  else the profile's ([Repository accounts](repository-accounts.md#after-it-is-connected)).
+  The pull request closes the issues the work is
+  for (`Closes #N`: on a [tracked run](lifecycle.md#tracked-work), and the `issue=` of each step whose
+  work it holds on any run), carries the commit's
+  [proof](lifecycle.md#pull-request-proof), and says who asked for it and who did the work (#1208):
+  - **who asked**: the asking agent, by the name the folder's allowlist has for it, with the
+    name its owner gave themselves beside it only as code, if its agent said one (#1890), and
+    the GitHub account it [proved](security-model.md#linked-repositories-follow-githubs-permissions) it signs
+    in with (#1204), as a link that notifies no one;
+  - **the plan run**: the plan and the evidence run the step is part of;
+  - **who did it**: the agent that signed the work, the agent release it worked as (if
+    any), and the AI agent and model that made the change, as the work's commit names
+    them (on the route it fell back to, if it did).
+
+  For example:
+
+  ```text
+  Opened by Proofkin for **boss**, as a pull request step of their plan 136 (run `20261205-235915-688d4`).
+  **boss** proved they sign in to GitHub as [boss-gh](https://github.com/boss-gh).
+  Done by **worker** with Copilot, model `gpt-5.1`.
+  ```
+
+  The sign-offs and the proof follow. Tests:
+  `lib::pulls::a_pull_requests_description_names_who_asked_their_github_account_and_who_did_the_work`
+  and `agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged`.
+- **Commits by the folder's owner, marked as an AI agent's.** Task commits, and the commits
+  the step's rounds push (CI fixes, review fixes, merges of the base and conflict
+  resolutions), are authored and committed by the folder owner's GitHub account (the one the
+  folder's repository was connected to, else the profile's), never as
+  `proofkin@localhost`, so commit-email rules accept them. The email is the owner's git
+  `user.email` when GitHub verified it for the account, else the account's public email,
+  else its `ID+login@users.noreply.github.com` address, which GitHub links to the account
+  without showing an email. The name is the one on the account's profile, else the owner's
+  git `user.name`, else the login. (Reading the verified emails needs the token's
+  `user:email` scope; without it, commits use the public or noreply address.) A folder whose
+  profile has no GitHub account uses the owner's git name and email, or
+  `Proofkin <noreply@proofkin.invalid>` without them. Each commit's last lines say which AI
+  agent and model made the change:
+
+  ```text
+  Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+  AI-Model: gpt-5.1
+  ```
+
+  Claude's say `Co-authored-by: Claude <noreply@anthropic.com>` and Codex's
+  `Co-authored-by: Codex <noreply@openai.com>`.
+- **Signed commits.** When the folder owner's git is set to sign commits
+  (`commit.gpgsign=true`, or `gpg.format=ssh` with `user.signingkey`), task and round
+  commits are signed with that key, as the owner's own commits are; otherwise they aren't
+  signed. `proofkin doctor --profile P` reads each linked repository's base branch rules (a
+  ruleset's `required_signatures` rule, or classic branch protection) and warns when they
+  require signed commits and git isn't set to sign:
+
+  ```text
+    MISS github shop (signed commits) acme/shop's rules require signed commits on main, and git isn't set to sign in its clone, so GitHub would refuse its pull requests' commits: set commit.gpgsign=true with your GPG key, or gpg.format=ssh with user.signingkey
+  ```
+
+  Tests: `lib::authorship::a_commit_is_authored_with_the_owners_verified_public_or_noreply_github_email`,
+  `lib::authorship::commits_are_signed_as_the_owners_git_signing_settings_say`,
+  `lib::authorship::ai_trailers_name_the_agent_and_model_and_the_model_reads_back`,
+  `lib::worktree::task_and_round_commits_are_by_the_owner_and_signed_when_their_git_signs`,
+  `agents::a_task_with_skills_commits_with_its_title_as_the_subject`,
+  `lib::pulls::approvals::signed_commits_are_required_by_rulesets_or_branch_protection` and
+  `lib::setup::doctor_warns_when_rules_require_signed_commits_and_git_doesnt_sign`.
+- If GitHub refuses a push with no reason (`(failed)`), an Internal Server Error or
+  other HTTP 5xx, a connection reset or refused, a timeout (a TLS handshake's too), a host
+  name that doesn't resolve or a secondary rate limit, the step says why and tries again
+  up to three times, waiting 5, 15 and 45 seconds. Non-fast-forward updates, stale
+  leases, protected branches, denied permissions, failed sign-ins and declined hooks
+  aren't retried.
+  Pushes that update an open pull request keep the same lease on every try: they won't
+  overwrite a branch that moved while the step waited.
+- With `--approve` (**Ask me to approve each one**), the folder's owner approves each pull
+  request before anything is pushed: the request waits under their **Waiting for your
+  approval**, saying who asks, the title, the branch and commit (the GitHub card's task
+  branches show its changes), the sign-offs, the reviewers and the issues it closes. The
+  pull request says they approved it, with their note; a rejection fails the step with
+  their reason. A pull request an earlier try opened isn't asked about again. Peers see
+  that the folder asks (the run's card says so).
+- The pull request lists the plan's **sign-offs** before it: for each sign-off step it
+  comes after, who approved it, with their agent's key, when, and their note. Each comes
+  from the record the approver's agent signed. The folder's agent lists only approvals
+  that verify for exactly their words and that you asked for, and says how many it left
+  out. They are in the run's evidence too, which `proofkin runs verify` checks again.
+- The people who signed off are **asked to review** the pull request, by their GitHub
+  accounts: yours (the account your profile's repositories use, `proofkin github login`)
+  for your own sign-offs, and for a peer's, the account it proved to your agent
+  ([Proven GitHub accounts](internet-p2p.md#proven-github-accounts)); a login typed for it isn't used.
+  `reviewers=` names others instead: `me`, a peer on your allowlist, a squad (`#reviewers`,
+  its members) or any GitHub login (`reviewers=me,carol,#reviewers,octocat`, at most 10);
+  `reviewers=none` asks no one. On Azure Repos it also takes Azure DevOps users by email,
+  optional reviewers, or required ones with a `!` after the email
+  (`reviewers=ada@example.com,bo@example.com!`; see
+  [Reviewers and tags](azure-devops.md#reviewers-and-tags)). The plan check
+  warns about each one it can't ask, saying why. The folder's agent
+  asks GitHub for each one when it opens the pull request (never again for one it opened
+  before); GitHub only asks the repository's collaborators, and never the pull request's
+  author (the agent's owner). The step's result says who was asked, and who wasn't and
+  why.
+- <a id="pull-request-labels"></a>**Labels** (#1646). `labels=windows,ci` names labels the
+  folder's agent adds to the pull request with its owner's GitHub account as soon as it
+  opens it, so that the workflows that run when a label is added run before the merge, as
+  this repository's Windows tests do for `windows`. Repeat `labels=` to add more: at most
+  10, each at most 50 characters, with no comma. A repository's
+  [plan conventions](plan-conventions.md#labels-for-pull-requests) can label the pull
+  requests of every pull request step in its folders with a `pr_labels:` line, such as
+  `pr_labels: windows`: the boss adds them after the step's own when it sends the step,
+  each once whatever its case. A pull request an earlier try opened isn't labeled again,
+  and on Azure Repos the labels are the pull request's tags
+  ([Reviewers and tags](azure-devops.md#tags)). If GitHub refuses the labels, the step
+  goes on: its result says which labels it added, and which it didn't and why. A peer on a
+  release before 0.56.6 opens the pull request without them: the plan check warns about
+  such peers for a step with `labels=`, and the step's card says so when the boss sends it
+  to one, for example **old (v0.56.5) would open its pull request without the label
+  windows: peers before v0.56.6 don't add labels**.
+- <a id="labeled-checks"></a>**The checks a label starts** (#1646). With automatic merges
+  on, the boss waits for a check run from each workflow the step's labels start to pass on
+  the ready head before it merges the pull request, even where GitHub doesn't require it.
+  Such a workflow runs on `pull_request` events of type `labeled`, as the repository's
+  default branch has it; one that reads the label's name counts only for the labels it
+  names. The check runs of jobs in other workflows that call it count too, such as `ci`'s
+  `windows / test-windows` on later pushes, but a skipped one, as for another label,
+  doesn't. Only the labels the pull request has count, so a label the agent didn't add
+  holds nothing.
+  - **Up to 5 minutes for a check run to appear.** While one is missing or in progress on
+    the ready head, the boss doesn't merge. It waits up to 5 minutes for one to appear,
+    then for it to finish, as for any other check. If none has appeared by then, the
+    step's card says so, for example **no check run from `windows.yml` (label `windows`)
+    appeared on `abc1234` in 5 minutes: the boss merges without it**, and the boss merges
+    once the head's other checks passed.
+  - **A failed one gets a CI-fix round.** It stops the merge of that head, and the folder's
+    agent fixes it with its job's log, like any failed check (see the CI fixes below).
+  - **A cancelled one counts for nothing once another run of its job replaced it** (#1717),
+    as windows.yml's own `test-windows` replaces `ci`'s cancelled `windows / test-windows`;
+    until one does, it holds the merge, and the step re-runs its job once
+    ([cancelled checks](cancelled-checks.md)).
+  - **Until its run finishes** (#2059). GitHub adds the check run of a job that needs others
+    only once they finished, as windows.yml's `test-windows` needs `fmt-clippy` and the three
+    parts of the Windows tests, `test-windows (part 1)` to `test-windows (part 3)`. So
+    while a run of such a workflow, or of the workflow that calls it, hasn't finished, the
+    boss waits for another check run to appear, for up to 5 minutes after its last one
+    finished, and then for it to finish, as for any other: for `windows`, it waits for every
+    part and then for `test-windows` before it merges. windows.yml also keeps a check
+    running until `test-windows` starts (`wait-for-test-windows`), so a boss on an earlier
+    release waits for it too.
+  - A pull request the boss merges in a merge-queue batch, or without its peer, isn't held
+    for a check run that hasn't appeared yet, nor while its run hasn't finished; one in
+    progress or failed still holds it, as `wait-for-test-windows` does until `test-windows`
+    starts.
+- The step then waits until the pull request is merged (done) or closed without being
+  merged (failed), asking GitHub every minute. While its repository's GitHub event
+  subscription listens, an event about the pull request (its CI completing, a push, a
+  review or a review comment or thread, or it being closed, reopened, marked ready or
+  retargeted) makes it ask at once, and it asks only every 5 to 10 minutes otherwise; it
+  asks every minute again once the subscription drops. Its card links the pull request
+  while it waits, and on a tracked run its issue is **In review**. Branch protection still
+  decides what merging needs, whether a person merges or the boss does. A
+  `timeout=` on the step stops the wait; the pull request stays open.
+- **GitHub events wake it** (#2522, [#2803](https://github.com/mcbelton/proofkin/issues/2803)).
+  For a pull request on github.com, the boss's one subscription to the repository's events
+  (`gh webhook forward`, which needs no public URL) wakes the step that owns the pull request
+  when a check suite, check run or workflow run
+  completes, when the pull request is pushed to, closed, reopened, made ready for review or
+  has its base edited, and when a review, a review comment or a review thread changes. The
+  step then reads its pull request at once; an event for another pull request doesn't wake it.
+  A step that runs on a worker is woken too: the boss holds the repository's one forward and
+  relays the events the step needs to the worker over the peer channel, matched by pull request
+  number, head or branch. What an event says is never kept nor given to a model. The
+  subscription counts as listening only once the forward prints its ready line; it has 30
+  seconds to, and the step looks every minute until it does (a late line counts from then). If
+  the subscription drops, the step
+  looks every minute again, and reads everything again after it reconnects. If another agent
+  holds the forward (`Hook already exists`), the step looks every minute, and the forward
+  tries again about every 10 minutes. The extension
+  must be installed on the boss (`gh extension install cli/gh-webhook`, which `proofkin doctor` offers) and
+  the repository's account must be able to manage its webhooks; GHE.com and Azure Repos
+  aren't supported, and there is no public receiver (a classic repository webhook or a GitHub
+  App's), which would need an anonymous public endpoint a private Dev Tunnel isn't. Those
+  repositories keep the 60 s look.
+- **Approvals: what is still needed, by whom.** When the step opens or finds the pull
+  request, and again on each new head, it reads the approval policy of its base branch:
+  - the base branch's rulesets (`GET /repos/{o}/{r}/rules/branches/{branch}`): the
+    approving reviews required, code owner review, last push approval and whether a push
+    dismisses stale approvals;
+  - classic branch protection, where the account can read it;
+  - when code owners must approve, the `CODEOWNERS` file of the base branch
+    (`.github/`, the root or `docs/`), matched against the pull request's changed paths
+    as GitHub matches it (the last matching rule wins). A team's members are read where
+    the account can read them.
+
+  On each poll it also reads the pull request's `reviewDecision`, its review requests and
+  each reviewer's latest review. From these it works out what's missing:
+  - the approvals still needed (the author's don't count);
+  - each code-owned path no owner approved yet, and its owners;
+  - approvals a newer push made stale;
+  - whether the last push still needs an approval from someone other than its pusher.
+    The pusher is the step's own account for heads it pushed, else the head commit's
+    committer.
+
+  The step asks GitHub to request reviews from the owners of the paths not yet approved
+  and from the plan's `reviewers=` who haven't approved, each once per head. It never
+  asks the author or the last pusher, since GitHub doesn't count their approvals, nor
+  anyone whose review is already requested. Requests GitHub refuses are shown with its
+  reason and not repeated.
+
+  **A push after an approval.** When the base branch requires an approval of the most
+  recent push (`require_last_push_approval`), GitHub doesn't count an approval of an
+  earlier head, nor one from the account that pushed. So when one of the step's rounds
+  pushes after someone approved (whether the push dismissed their approval or not), the
+  step asks those who approved an earlier head to review the new push, once per head, and
+  says why once on the pull request:
+
+  ```text
+  Proofkin pushed `1a2b3c4` after @alice approved an earlier commit. The base branch requires an approval of the most recent push from someone other than the account that pushed it, so Proofkin asked @alice to review the new push; this pull request waits for that review.
+  ```
+
+  Its card then waits for "a review of the new push from @alice", and the approvals line
+  says `last push by @worker: waits for a review of the new push from @alice`. A head
+  someone else pushed asks no one again. Test:
+  `lib::pulls::approvals::a_push_after_an_approval_asks_its_approvers_again_and_says_why`.
+
+  The card shows it on an approvals line, for example `Approvals: 1 of 2 · src/: needs
+  @alice or @bob (asked 12 min ago) · docs/: ✓ @carol`. The line also lists stale
+  approvals, the last push, whom GitHub couldn't ask and what couldn't be read. The
+  step's wait names the same things instead of a bare "waiting", e.g. "waiting for
+  1 of 2 approving reviews still needed; code owners (@alice or @bob) must approve src/".
+  You can print the line with
+  `proofkin pr approvals <number|url> --profile boss`, which needs the boss's web UI
+  running, or with `POST /api/pr/approvals` and `{"pr": "1126"}`.
+
+  When GitHub blocks the merge, the step reads the base branch's rulesets, branch protection
+  and merge settings and names the rules that aren't met: unresolved conversations with
+  links, approvals, required checks and how they start, signed commits and more. The boss
+  merges only as those rules allow: with a method they allow (a squash keeps the commits'
+  trailers), through GitHub's merge queue when they require it, and never by bypassing them.
+  On Azure Repos, the step names what each blocking branch policy still needs (unresolved
+  comments, reviewers, builds, linked work items), and the boss completes the pull request
+  with a merge type the branch's policy allows, never bypassing a policy. The step's card and
+  **Settings › Merging** › *Waiting for the base branch's rules* show those unmet rules and
+  the merge method the boss uses. There is no bypass button: you can bypass the rules on
+  GitHub or Azure DevOps yourself. On github.com, an event for a ruleset, a branch protection
+  rule or a merge queue group wakes the steps on that repository, which read the rules again
+  at once ([GitHub events](github-events.md)).
+  See [docs/merge-rules.md](merge-rules.md).
+
+  A pull request is only **ready** once it has the approvals the policy requires: GitHub's
+  `reviewDecision` is `APPROVED`, or there is none (no review required) and nothing the
+  readable policy requires is missing. A policy the account can't read (for example,
+  classic protection without admin rights) is reported on the line ("couldn't read
+  classic branch protection: …"); GitHub's `reviewDecision` and merge state still decide.
+  Tests: `lib::pulls::approvals::*`,
+  `pull_reviews::a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_once_approved`,
+  `lib::ui::plan_controls::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
+  `ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom` and
+  `ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile`.
+- **Peers that review.** A teammate's agent can review a repository's pull requests for
+  you, with its own GitHub account, once its owner opts in. It is off by default, and on
+  only for the peers and repository its owner names:
+
+  ```
+  proofkin share reviews <folder|owner/repo> on|off --for boss[,carol] [--engine skill:code-review|skill:<custom>|agent:<role>|copilot-review] [--model M] --profile P
+  ```
+
+  or, in its web UI, **Settings › This agent › Pull request reviews**. The repository is
+  a shared folder linked to it (`proofkin github link`), whose reviews can run the
+  folder's checks in a worktree of the pull request's head, or just `owner/repo`, for
+  reviews of the diff through the peer's own GitHub access. `off` stops it for the peers
+  named. The engine is a model with the built-in `code-review` skill (the default) or a
+  custom skill, an agent role, or GitHub's Copilot code review requested with the peer's
+  account; `--model` picks the model (empty: the peer's default).
+
+  The peer tells each peer it allows which repositories it reviews, with what engine and
+  its GitHub login (its `proofkin github login`); never a token. The boss takes the login
+  only once the peer proved that account to it, and none from a peer paused until it proves
+  its account again ([Proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The boss's Peers card
+  badges such peers (**reviews PRs**, with the details in its title).
+
+  When a `pr` step's pull request is open, the boss picks its reviewers among the peers
+  that review its repository: the plan's `reviewers=` (peers, or the members of a
+  `#squad`), or by default one of them, a code owner of the changed paths if there is one.
+  It leaves out the agents whose work it is (the step's and the steps' before it) while
+  another can review. It sends each a review request (the pull request, base, head
+  commit, changed paths and their owners, the plan's evidence summary and a deadline) and
+  has GitHub request that peer's GitHub account's review.
+
+  The peer checks that it reviews that repository for that boss, fetches the exact head,
+  and reviews it with its engine. The diff and every text in the request are untrusted
+  content in its prompt. It posts one review with its own account: a comment on the line
+  for each finding (review threads) and `COMMENT` or `REQUEST_CHANGES`, never `APPROVE`.
+  It answers the boss with the outcome and the review's link, and its feed and audit log
+  record the review.
+
+  The step's review rounds then handle the threads as for anyone's review. After a round
+  pushes, the boss asks the same reviewer to look at the new head, once per round, within
+  the rounds' limit. The step's card shows each reviewer and where it stands, e.g.
+  `belton-devbox reviewing (claude-opus-5.5, code-review), 3 min`, then
+  `reviewed: changes requested, 2 comments` with a link to the review.
+  Tests: `lib::pulls::peer_review::*`, `lib::plan::peer_reviews::*`,
+  `ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer`,
+  `ui::the_peers_card_badges_peers_that_review_pull_requests`,
+  `ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state` and
+  `ui::the_audit_log_shows_each_review_done_for_a_peer`.
+- **Peers that approve.** Where a repository requires approving reviews (a count, code
+  owners per path, an approval of the last push), a teammate's agent can approve for you,
+  with its own GitHub account, on rules its owner sets. It is off by default and comes on
+  top of reviewing (above): it approves only where it reviews, per peer and repository.
+
+  ```
+  proofkin share reviews <folder|owner/repo> on --for boss[,carol] --approve off|ask|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS] --profile P
+  proofkin share approve-auto [allowed|forbidden] --profile P
+  ```
+
+  or, in its web UI, **Approve** in **Settings › This agent › Pull request reviews**, with
+  **Stop approving** on each repository that approves. Turning approving off (or reviews)
+  declines the requests waiting for its owner at once.
+  - `ask`: each request waits in the owner's **Approvals**, with what code checked on the
+    head, its review and a link to the pull request, until **Approve** or **Decline** (a
+    note optional).
+  - `auto`: the peer approves only when every condition holds, each checked by code on
+    the exact head the request names:
+    1. **requester and head**: the boss is allowed for that repository, and GitHub reports
+       that head;
+    2. **required checks**: they passed there, with at least one check run;
+    3. **review threads**: none that counts is unresolved;
+    4. **its review**: its own review of that head (above) found nothing blocking;
+    5. **paths and size**: no never-approve path is touched (always `.github/**`,
+       `CODEOWNERS`, `**/CODEOWNERS`, `.proofkin/**`, `evidence/claims.json` and
+       `evidence/claims/**`, plus `--never-approve`), and the change is within
+       `--max-lines` (default 1,000 changed lines);
+    6. **hourly limit**: fewer than `--per-hour` approvals (default 10) in the last hour,
+       counted while the agent runs (a restart starts the count again);
+    7. **Proofkin evidence**: the request's signed work is in the head, and its sign-offs
+       are approved.
+
+    The model's review can only find problems; it never waives a condition. `ask` checks
+    the same and shows the owner what held and what didn't.
+
+  An approval is an `APPROVE` review with the peer's own account. One its owner agreed to
+  says so, and on what: the checks, its review, the model and skill, and the evidence run.
+  An automatic one is marked, so that readers and audits can tell it from a person's. Its
+  body starts `Automated approval by Proofkin for <login>: its conditions held.` (the
+  peer's GitHub login), says that no person decided it, and names each of the seven
+  conditions as code found it on that head. Then it links the evidence: the head commit and
+  its checks, its own review, each signed step's commit and the evidence run. A decline
+  says which condition failed. All of them go to the peer's audit log and feed. The boss's
+  Peers card badges peers that approve (**approves PRs** automatically, **approves if
+  asked** when their owner decides).
+  - **Comment-only**: with `--comment-only` (only with `--approve auto`; in the web UI,
+    **Post a comment, not an approval**), the peer posts its automatic decisions as a
+    `COMMENT` review, never `APPROVE`, with the same marked body and a line that says so.
+    A comment counts toward no required review, so a person still approves. The boss asks
+    such a peer last (with `approvers=auto`, once per head, when no peer that approves is
+    left to ask), and doesn't make people wait for it. The step's card says `commented,
+    not an approval`, the audit log `Commented on … automatically`, and the Peers card
+    doesn't badge it as approving.
+
+  For each approval its pull request still needs (code-owned paths first, then the count
+  and the last push), the boss asks, once the head's checks are green:
+  1. code owners whose peers approve automatically;
+  2. other peers that approve automatically (only for the count and the last push);
+  3. code owners whose peers ask their owners;
+  4. people, as above, once peers had 15 minutes on that head.
+
+  It never asks the author or the last pusher, and leaves out the agents whose work it is
+  while another can approve. After a decline, or no answer within 15 minutes, it asks the
+  next. When new commits make approvals stale, it asks again once the new head is green.
+  The step's card says who approves what and how it stands, e.g. `src/: belton-devbox
+  approves automatically: reviewing, 2 min`, then `approved` with a link, or the reason.
+  `approvers=` on the `pr` step chooses: `auto` (the default where a peer offers
+  approving, else people), `ask` (only peers that ask their owners, then people),
+  `people` (people only) or `none` (no one is asked to approve).
+
+  Some organizations forbid automated approvals, or require a person's: check yours
+  before you turn `auto` on, and use `ask` or `--comment-only`, or keep it off, where they
+  do.
+  - **Forbidding `auto`**: `proofkin share approve-auto forbidden` forbids this profile's
+    automatic approvals. `allowed`, the default, lets you choose `auto` again, and without
+    a value it shows whether they are allowed and what forbids them. An enterprise forbids
+    them for every profile on a machine with the environment variable
+    `PROOFKIN_APPROVE_AUTO=forbidden`, or a managed settings file holding
+    `{"approve_auto": "forbidden"}`: the one `PROOFKIN_MANAGED_SETTINGS` names,
+    `%ProgramData%\Proofkin\managed-settings.json` on Windows,
+    `/Library/Application Support/Proofkin/managed-settings.json` on macOS or
+    `/etc/proofkin/managed-settings.json` elsewhere. A digital worker follows its owner's
+    profile too. Any of them that forbids it wins, and one that can't be read forbids it.
+    While it is forbidden, `auto` is refused in the CLI, in the web UI (**Approve
+    automatically** can't be chosen, and the form says what forbids it) and in its API
+    (`POST /api/reviews` answers `automatic approvals are forbidden by …: choose ask or
+    off`). Every `auto` setting becomes `ask`, keeping its limits, with a feed item for
+    each change. A running agent does that at once, since it watches the profiles and the
+    managed settings files; otherwise `share approve-auto` does it and prints each change.
+    Requests then wait in the owner's **Approvals**, which say that automatic approvals
+    are forbidden and by what.
+  - **Another person's agent**: a peer whose GitHub login you set (`proofkin peers github`)
+    is that person's agent, unless the login is your own. With no login set, it is also
+    treated as another person's agent rather than as your own, and `auto` stays refused
+    until `proofkin peers github <peer> <login>` identifies that person. Approving its pull
+    requests automatically posts approvals of that person's changes with your account,
+    which can meet a two-person review rule though no person read the change. So turning
+    `auto` on for it needs a confirmation that names that person: `--confirm-person <login>`
+    in the CLI, **Approve automatically for @login's agent?** in the web UI, and
+    `"confirm_person": ["<login>"]` in its API. Without it the change is refused, naming
+    the person and how to confirm.
+
+  Tests: `lib::pulls::peer_approve::*`, `lib::plan::peer_approvals::*`,
+  `lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them`,
+  `lib::agent::peer_approvals::forbidden_auto_approvals_ask_the_owner_instead`,
+  `lib::plan::parsing::approvers_say_who_a_pull_request_step_asks_to_approve`,
+  `ui::the_pull_request_reviews_setting_sets_approving_per_repository_and_peer`,
+  `ui::the_pull_request_card_says_who_approves_what_and_the_state`,
+  `ui::the_peers_card_badges_peers_that_approve_automatically_or_by_asking`,
+  `ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline`,
+  `ui::the_audit_log_shows_each_approval_and_decline_for_a_peer`,
+  `ui::the_cli_forbids_auto_approvals_and_confirms_another_persons_agent`,
+  `ui::the_api_refuses_forbidden_auto_and_confirms_another_persons_agent` and
+  `ui::the_reviews_form_refuses_forbidden_auto_offers_comment_only_and_confirms_other_people`.
+  The marked body and its evidence links:
+  `lib::pulls::peer_approve::approving::all_conditions_holding_approves_with_the_peers_account_and_an_explaining_body`;
+  comment-only:
+  `lib::pulls::peer_approve::approving::comment_only_posts_a_comment_never_an_approval` and
+  `lib::pulls::peer_approve::choosing::comment_only_peers_are_asked_last`; the policy:
+  `lib::pulls::peer_approve::opt_in::forbidding_auto_turns_it_into_ask_keeping_the_limits` and
+  `lib::pulls::peer_approve::modes::the_enterprise_or_profile_forbidding_auto_wins_and_a_broken_setting_forbids`;
+  the confirmation:
+  `lib::pulls::peer_approve::opt_in::auto_for_another_persons_agent_needs_a_confirmation_naming_them`.
+- If someone pushes to the pull request branch (including GitHub's **Update branch**),
+  the step fetches it and checks that it still contains the signed commit. If it does,
+  progress names the adopted commit and its author, and the step continues handling
+  conflicts, failing checks and review comments from there. Maintenance comments name
+  the commit they build on and say that later commits aren't covered by the sign-offs.
+  If the branch no longer contains the signed work, the step says so and waits for a person.
+- Bringing the task's work up to date before checks doesn't cover commits that land
+  during checks or sign-off. If GitHub says the open pull request has conflicts,
+  the folder's agent fetches its base branch and tries to merge the fetched tip into
+  the pull request's branch. A completed round isn't repeated automatically while
+  both the head and the fetched base commit stay the same.
+  A clean merge is committed as `Merge <base> into <branch>` and pushed. If Git finds
+  conflicts, the agent gives its model just those files to resolve, with two attempts
+  and the `verify=` checks of the step that made the branch's work. It won't commit
+  conflict markers, and the merge commit holds only the conflicts' resolution. If the
+  resolution fails those checks (often in a file without conflicts, such as a struct
+  literal missing a field the base added), or the model changed other files, the agent
+  keeps the merge commit and asks its model for a separate fix commit,
+  `Fix the merge of <base> into <branch>`, which may change any file, with two attempts
+  and the same checks. Both commits are pushed together, and the comment lists the fix
+  commit's files on their own, with the model's `Reason:`. When both sides only added
+  claims to `evidence/claims.json`, no model is needed: the merge keeps the base's file
+  and moves the claims the pull request added to a new
+  `evidence/claims/<issue>-<name>.json` (the issue from the work's `Refs:` trailer, else
+  the pull request's number), renumbering a claim whose id is already used; the claims
+  gate still checks for duplicate ids. **A conflict round pushes once fmt and clippy
+  accept its merge** (issue #1319): when the round's checks include the folder's lint
+  checks (named `fmt` or `clippy`, or whose command only runs `cargo fmt` or
+  `cargo clippy`), the resolution and a fix commit after it run only those, the
+  built-in checks that run no tests and the folder's pull request checks (`--checks`,
+  which every round runs), and leave the rest (`test`, `claims`, the suite) to the pull
+  request's CI, which judges the merge as it judges a CI fix. The model is told
+  so: it doesn't build or run the tests, nor try other toolchains or other ways to run
+  them. The round's comment says "CI verifies the merge: this round left `test` to the
+  pull request's CI, which runs the tests on the new head." A round in a folder without
+  lint checks runs its checks as before; no merge round runs `changed`, since a merge's
+  changes are its base's. It rechecks the pull request
+  before pushing so it doesn't update a branch for a conflict that's out of date.
+  The step's progress and a pull request comment name the fetched base commit and say
+  what happened. For a model resolution, the comment names the files, the model and
+  the checks that passed. If the resolution or its fix fails, or the agent serves no
+  model provider, they say which conflicts need resolving by hand, and the comment lists
+  what failed in each attempt (`Attempt 1`, then `Fix attempt 1` and `Fix attempt 2`),
+  including the failing tests named in the check output. The wait names the files changed
+  outside the conflicts and the failing checks, so a person knows where to start. After
+  the note, the comment and the card say why the round gave up and whether another round
+  can help: when the model failed or the machine stopped it, they offer
+  `proofkin pr retry <PR> --profile <boss>` or **Try another round**; when the resolution
+  changed files outside the conflicts (which a conflict round may not change), they name
+  those files and say to resolve the conflicts by hand. The step
+  waits
+  for the head or base to change, or for a person to resolve the conflicts. When a running
+  step needs a person after failed conflict resolution, a failed CI fix, failed checks once
+  its rounds are used up (one CI fix per head, below), review threads it couldn't
+  address or a cancelled check whose re-run was cancelled too or refused (it then re-runs the
+  job, [cancelled checks](cancelled-checks.md)),
+  its card offers **Try another round** (and, for review threads,
+  **Address review comments**, below). There is no button while
+  the model works or while the step is only waiting for checks or a merge. You can also
+  run `proofkin pr retry <PR> --profile <boss>`; give the pull request's URL if its number
+  matches more than one repository. If the step stopped, **Try again** or `proofkin pr retry`
+  resumes its saved run and follows the same pull request.
+  The signed work is still the earlier commit: the comment makes clear that the base
+  update came after the sign-offs. Updating the branch doesn't itself merge the pull
+  request. Use `update=off` on the `pr` step to leave conflicts to a person.
+- **CI on a conflicting head is cancelled.** A head that conflicts can't merge: the
+  conflict round's merge replaces it, and CI runs again there. So when GitHub reports the
+  pull request conflicting (`mergeable` `CONFLICTING`), whether the step starts a conflict
+  round or waits for a person to resolve it (`update=off`), the folder's agent cancels
+  that head's queued and running GitHub Actions runs of the `pull_request` event, with the
+  step's GitHub credentials, once per head, so they don't hold runners other pull
+  requests' CI is waiting for. The step's progress and the pull request's `proofkin`
+  status say so, e.g. "CI on `177bed4` cancelled: the pull request conflicts with main".
+  Runs it cancelled aren't failures: no CI-fix round starts for them, and the step waits
+  for CI on the new head. While the pull request conflicts, no CI-fix round starts for a
+  failure on that head either: the conflict is resolved first, and CI runs again on the
+  result. A run a person or GitHub cancelled gets no CI-fix round either. Once another run of
+  its job on the head replaced it, it counts for nothing; until one does, the step re-runs its
+  GitHub Actions job once, and waits for a person only if the re-run is cancelled too, GitHub
+  refuses it or the check isn't a GitHub Actions job; its card names the check and the head
+  ([cancelled checks](cancelled-checks.md), #1717). The switch is the
+  boss's, on by default: `proofkin plans cancel-ci-on-conflict off --profile boss` (or
+  **Cancel CI on conflicts** in Settings, under GitHub) leaves the CI running, for a
+  repository whose required checks come from elsewhere; `on` turns it back on. The
+  settings API is `GET`/`PUT /api/plans/cancel-ci-on-conflict` with `{"enabled": true}`
+  or `{"enabled": false}`.
+- While it waits, the step reads GitHub review threads. It only acts on unresolved threads
+  started by someone with write, maintain or admin access to the repository, or by Copilot's
+  code reviewer. A thread is new if its latest comment is from one of those accounts and
+  isn't a reply marked by Proofkin. The owner and workers can share one GitHub account.
+  Older unmarked replies from the step's account are still skipped if they immediately
+  follow a comment that a previous round recorded as tried. The step reports how many
+  other unresolved threads it left alone.
+- **Whose comments a round acts on.** Most colleagues may have write access, so by default
+  a round acts only on comments from Copilot's code reviewer, the step's own GitHub account,
+  the person whose plan asked for the pull request (the boss's GitHub account, and the one
+  the folder's agent's allowlist gives the boss with `peers github`), the step's reviewers
+  (its `reviewers=`, those it asked to review and the peers asked to approve it) and the
+  accounts the folder's owner names: `proofkin share pull-requests shop --review-from
+  carol,dave` (`--review-from ""` clears them; on Azure Repos, name reviewers by their Azure
+  DevOps user names, such as `ada@example.com`; `share list` and the folder's line under
+  **This agent > Shared folders** show them). A thread with a comment from any other
+  collaborator goes to no model: it stays unresolved, so the pull request isn't ready, and
+  the step waits for a person. Its card lists each such thread under **Review comments for
+  you to act on**, by file and line with whose comments it has (`src/lib.rs:2 from @carol`),
+  until a person resolves it.
+- Before a review round, the step checks that GitHub still reports the same head. If it
+  can't confirm the head, it polls again without setting a pending status or spending a round.
+  The folder's agent gives all new threads to its model together, in a worktree of the pull
+  request's branch. It gets two attempts and reruns the original work's `verify=` checks.
+  If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
+  only if the remote head is unchanged. The step replies with the short commit SHA and resolves
+  fixed threads. It replies to declined threads too. A round resolves each thread it answers,
+  declined ones included; a reply on a declined thread brings it back for another round
+  ([challenging a declined thread](#challenging-a-declined-thread)). If all threads are
+  declined, nothing is pushed. A summary names the model and checks and says that any new commit came
+  after the sign-offs and is not covered by them. Replies and summaries are redacted.
+- **A comment after a resolved thread** (#3363). A reply that resolves its thread (the
+  round's, or the boss's when it upholds a decline) carries a second hidden marker,
+  `<!-- proofkin-review-resolved -->`. Any later comment on that thread without Proofkin's
+  reply marker is new, whoever wrote it, even the step's own account: comments are told
+  apart by the marker, as Proofkin posts as the owner. The marker counts only on a comment
+  whose author can write to the repository, as every account a step posts with can; a
+  marked comment from an account that can't is new too. Just before it merges, the boss reads the pull
+  request's review threads. If one has such a comment, the boss doesn't merge: it opens the
+  thread again (unresolves it), the card says *the boss held the merge: a comment came on
+  &lt;link&gt; after a round resolved it…*, and the step's next review round takes the
+  thread. If the boss can't read the threads, it doesn't merge either: the card says *the
+  boss couldn't read the review threads, so it didn't merge*, and the boss reads them again
+  on its next pass. When the step's maintenance rounds are used up, its card waits for a
+  person and names each such thread by its comment's link (or the thread's ID when GitHub
+  gives no link). A thread a person resolves again after the boss opened it isn't held
+  again for the same comment while the boss keeps running; after a restart, the boss holds it
+  once more. Azure Repos pull requests don't get this check.
+- **Each comment is judged first** (#1388). The round's model takes each comment in turn and
+  reads it against the code and the tests: is it right, would the change break something that
+  works, is it already done on the branch? It fixes only what holds and runs the checks and the
+  tests the fix touches (where the pull request's CI runs its checks, only the tests it adds
+  or changes: see **Which tests a review round or CI fix runs** below); a change that breaks
+  the round's checks isn't pushed, and the model declines it, naming the check or test it
+  breaks. It answers each thread `fixed`,
+  `already_fixed` (naming the commit on the branch that fixed the cause and the check that
+  proves it) or `declined` (with its reasons and evidence). The step enforces this where it
+  applies the answer: a person's thread is resolved only for a pushed, checked fix, or when
+  the commit the answer names is on the pull request's branch and came after the thread's
+  latest comment from a person, so isn't the commit GitHub says they commented on (its
+  `originalCommit`, which the model sees) or an older one (the reply says `Already fixed in
+  <sha>, as <check> shows`). Any other `already_fixed` answer counts as declined, saying why:
+  `Not changed: … (commit <sha> isn't on this branch)`, `… predates the comment)`, or `… isn't
+  shown to come after the comment)` when GitHub doesn't report the comment's commit or the
+  clone lacks it. Its thread stays open for a person or the boss's delegated judgment.
+  Threads shown already fixed don't count as declined, so the step's `proofkin` status is
+  success without a new commit.
+- <a id="challenging-a-declined-thread"></a>**Challenging a declined thread**
+  (#3363). GitHub doesn't reopen a resolved thread when someone replies on it, so a round
+  that declined a comment and resolved its thread would leave the reply unseen. The owner
+  or a reviewer who disagrees with a decline only needs to reply on the thread: that is
+  enough, and nobody has to reopen it by hand.
+  - **A new comment on a thread a round resolved**, from the owner or a reviewer and
+    later than the round's reply, makes the boss reopen the thread and hold the merge. The
+    next round handles the comment like any open thread. If the pull request has used all
+    its rounds, its card says it needs a person and names the thread.
+  - **Before it merges**, the boss checks every thread a round resolved for a comment newer
+    than the round's reply. A merge never goes ahead past one.
+  - **A round's own replies never hold a merge.** Each is marked
+    `<!-- proofkin-review-reply -->`. The boss tells them from other comments by that
+    marker, not by the author: a reply the boss posts as the owner counts only when it
+    isn't a round's. The marker counts only from an account that can write to the
+    repository, so someone without write access can't pass a comment off as a round's
+    reply. A thread whose newest comment is a round's own reply holds nothing.
+  - **If the boss can't read the review threads before merging**, it holds the merge and
+    says so on the card. It tries again on its next pass.
+- **Address review comments** (#1388). When the step's handling of its review threads doesn't
+  go on by itself (it waits for a person, for example for threads a round declined; its rounds
+  are used up or stopped; or the boss's judgment of a decline failed), its card offers
+  **Address review comments**, beside **Try another round**. `POST /api/pr/address-reviews`
+  with `{"pr": "<number or URL>"}` does the same; a pull request no running step follows is
+  refused. The step runs one round at once, past the round limit, on every open thread its
+  rounds act on, the declined ones included, and judges each comment as above: one that holds
+  is fixed, checked, pushed and resolved; one whose cause a commit on the branch already fixed
+  is resolved, naming that commit and the check; one that doesn't hold is answered with its
+  reasons and stays open for a person or the boss. Threads with comments from collaborators
+  its rounds don't act on stay for a person. Unlike **Try another round**, it starts no
+  conflict or CI round. A step with `comments=off` says it did nothing.
+- A failed round says why a person is needed and the pull request stays open. The step tries
+  a thread automatically only once per new reviewer comment, with at most three automatic
+  rounds per pull request shared with CI fixes. It counts earlier rounds from its own summary
+  comments. If the agent serves no model or the limit is reached, it leaves the remaining
+  threads to people. If it serves a model, you can ask for another round for open threads, or
+  use **Address review comments** to have one round judge them all, declined ones included.
+  The step's progress names the waiting threads by file and line and says why it can't answer.
+  Use `comments=off` to leave review comments to people; unresolved threads that count
+  still block readiness, and merge conflict handling is unchanged.
+- If a required CI check fails on the pull request's current head, and that head doesn't
+  conflict with its base, the folder's agent gives
+  its model the failed job's name and its GitHub Actions failure log (redacted, as external
+  content) in a worktree of the pull request's branch: the whole log up to 400 lines, else an
+  excerpt of its first failures, each error once with how many tests hit it, and its last 200
+  lines ([what a CI-fix round shows its model](ci-fix-logs.md)). It saves the whole log,
+  redacted, in the worktree as `.proofkin-tmp/ci/<check>.log` for the model to search. For a
+  GitHub Actions job of the pull request's own repository, it also saves the text files
+  (`.md`, `.json`, `.txt`, `.log`, `.xml`, up to 1 MiB each) of the run's artifacts, redacted,
+  in `.proofkin-tmp/ci/artifacts/<artifact>/`. It downloads the artifacts the smallest first,
+  up to 10 MiB in all, and the prompt names what it skipped, such as bigger artifacts and
+  files that aren't text (screenshots, traces, zips). The model has no `gh` and no GitHub
+  credentials, and its prompt says so: what it shows and saves is everything Proofkin read
+  from CI. A check of another CI app (Jenkins, CircleCI, Buildkite, Azure Pipelines building
+  the repository) has no job log Proofkin reads: the round reads what GitHub keeps of it
+  instead, a check run's output and annotations or a commit status's description, and never
+  opens its details URL ([other CI apps](ci-fix-logs.md#other-ci-apps)). If GitHub
+  requires no checks on the pull request (as in a repository without branch protection),
+  every check must pass for it to be ready, so any failed check is fixed the same way. So
+  is a failed check run from a workflow the step's labels start, such as `test-windows` on
+  a pull request labeled `windows`, even when GitHub requires only other checks
+  ([the checks a label starts](#labeled-checks)). A cancelled check run isn't a failure: it
+  gets no CI-fix round ([cancelled checks](cancelled-checks.md)).
+  The task is to fix the cause and change nothing else, never skipping or deleting a
+  failing test.
+  It gets two attempts and reruns the original work's `verify=` checks. If they pass,
+  Proofkin commits `Fix CI: <job>` (with several failed checks, each one's name) and pushes
+  only if the remote head is unchanged. The
+  comment and progress note name the files the fix changed (up to 30, then how many
+  more) and give the model's one-sentence reason (with secrets redacted, cut to 300
+  characters, and through the [outbound filter](security-model.md#outbound-markdown), so an image in it
+  loads nothing). If the model gave no reason, they say so. They also name the job, model
+  and passed checks and say the commit came after the sign-offs.
+  If it can't make a checked fix, it comments
+  `CI needs a person: <job>` and keeps waiting.
+  It reads the failed job's own log as soon as that job ends, even while other jobs of its
+  run still go, and sends a test failure to the model at once. While the log can't be read
+  yet because the job's run is still in progress, the round waits as long as the run's other
+  jobs run, bounded by the workflow's timeout, not for a fixed 10 minutes
+  (issue #2968, [when the failed job's run is still going](ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)).
+  It tries again on a refused or empty answer. Only if the log still can't be read once the
+  run has completed does it use the failed tests (`TEST FAILED` lines and their output) of
+  the `evidence-report` artifact CI uploads (scripts/evidence.py's report.json), and save no
+  log or artifacts for the model; only if that names none does it ask for a person, saying
+  why. The progress note and comment say which source it read, e.g. "read the failed job's
+  log on the 2nd try" or "used the evidence report: the job's log wasn't available". While it
+  waits, the step's progress says what for: the failed job's log, or the run's other jobs to
+  finish before it re-runs a job that failed for GitHub's reasons.
+  On Azure Repos, the round reads a failed build validation's Azure Pipelines build the same
+  way: the logs of its failed tasks, which get the same excerpt and saved log, but no
+  artifacts; the model has no `az` and no Azure DevOps credentials
+  ([Azure Repos](azure-repos.md#azure-pipelines)).
+  No change fixes a failure of GitHub's, so before the model sees the log, the step checks
+  whether the job failed for GitHub's reasons (issue #1267): the first error GitHub Actions
+  marked in it (`##[error]`) is a GitHub server error (an HTTP 5xx, "Server Error", "Internal
+  Server Error"), a runner that lost contact with GitHub or shut down, or an action or tool
+  download that failed. A failed build or test step's marked error is its exit code, so such a
+  failure goes to the model at once, even if its output names a server error. For GitHub's
+  reasons, the step waits for the run to complete, since GitHub can't re-run failed jobs while
+  the run goes on, then re-runs the run's failed jobs once instead (GitHub's "re-run failed
+  jobs"), without a model, without counting a CI round and without asking a person, and its
+  card says so, e.g. "re-ran
+  `changes`: it failed for GitHub's reasons (Server Error)". It waits for the re-run like for
+  any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
+  once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
+  re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
+  say the re-run was tried. A CI fix that waited for a free slot reads the head's checks again
+  once it has one, by the latest attempt of each check run, and fixes the checks failing then.
+  It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more
+  ([the checks failing once it has its slot](ci-fix-logs.md#the-checks-failing-once-it-has-its-slot)).
+  It tries a failed head only once automatically
+  and uses at most two of the three shared rounds for CI. You can ask for another round on the
+  failed head. Once the three rounds are used up (#1680), failed checks on the head wait for a
+  person, whatever made the head, a review round's commit included: no CI fix starts by
+  itself. The card says why, with how the rounds were used, which check failed on which
+  commit, and what its **Try another round** button does, e.g. "waiting for a person: its 3
+  rounds are used up (review rounds 2, CI fixes 1) and `test` failed on `abc1234`; Try
+  another round starts one more CI fix".
+  **Try another round** (`POST /api/pr/retry`) then starts one CI fix on that head (here
+  `CI fix 2, asked for`), and the step records it for that head. If that fix fails, the
+  card says "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2,
+  CI fixes 2), and `test` still fails on `abc1234` after the CI fix Try another round
+  started", no longer offers **Try another round**, and another **Try another round** on the same head
+  starts no CI fix.
+  A fix whose every try stopped for the machine or GitHub's connection doesn't count: the
+  card offers **Try another round** again.
+  A new head, such as one a person pushes, gets its own **Try another round**. The folder's agent keeps
+  that record only while it runs: after a restart, **Try another round** can start one more
+  CI fix on the head. Use `ci=off` (the builder's **Leave
+  failing checks to a person**) to turn off CI fixes without turning off other maintenance.
+- **The model a round runs on** (#2269). A CI fix or review round picks its model and
+  reasoning effort by what it is about, among the models the folder's agent offers: a fix of
+  the claims alone, where only CI's claims gate failed, runs on the smallest capable model at
+  low effort, and a fix of a build or test failure on the strongest coding model at high; a
+  review round whose threads are all on documentation runs on the docs model, and one with a
+  thread on code on the strongest coding model. A repository's `models:`
+  [plan convention](plan-conventions.md#the-owners-models) holds over these picks. A
+  round runs on its model's normal context window (`context=default`) where its model also
+  offers a long-context tier, which costs more. The round's comment names the model, its
+  effort and why ([pull request rounds](model-policy.md#pull-request-rounds)).
+- **Checks of a maintenance round.** A review round, a conflict resolution and a CI fix
+  run the `verify=` checks of the step that made the branch's work. Their owner can name
+  more of the folder's checks that every such round runs too, as the repository's CI does:
+  `proofkin share pull-requests shop --checks fmt,clippy,claims` (each must be one of the
+  folder's checks; `--checks ""` clears them; `share list` shows them). Each check runs
+  once. Without them, a CI fix also runs the folder's check named like the failed CI
+  check, if there is one: a failed job `test` (or `ci / test`) adds the folder's check
+  `test`. The round's progress and comment name every check it ran, and which passed.
+- **Checks left to the pull request's CI.** A folder's owner can say
+  which of its checks its pull requests' CI also runs:
+  `proofkin share checks shop --ci claims,test` (each must be one of the folder's checks,
+  and the folder must take pull request steps; `--ci ""` clears them). Peers see them with
+  the folder's checks (`share list` and the folder choices in the web UI say "its pull
+  requests' CI also runs"). The boss then chooses where a step runs those checks, when the
+  step's work goes to a pull request step:
+  - `local` (the default): on the worker, before the pull request, as without this setting.
+  - `ci`: left to the pull request's CI. The worker doesn't run them.
+  - `auto`: whichever finished them faster in the last runs. It compares the median of the
+    worker's last passing runs of the check in that folder with the median time of the CI
+    job named like the check (else the longest job) on that folder's last merged pull
+    requests whose CI passed. While either time is unknown, it picks `ci`.
+
+  Set it per profile with `proofkin plan checks local|ci|auto` or **Where CI's checks run**
+  in the web UI's Settings, under **Shared folders and checks** (`#settings/folders`;
+  `GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
+  per folder with `PUT /api/plans/checks` and `{"mode": "ci", "folder": "app"}`, which the
+  folder's steps take over the profile's,
+  and per plan with a `checks: local|ci|auto` line, which overrides both. `GET` answers each
+  folder with the `mode` its steps take and its `origin`: set for that folder, or inherited
+  from Where CI's checks run (#2622). `POST /api/plans/checks/reset` with `{"folder": "app"}`
+  removes the folder's own setting; without a folder it puts Where CI's checks run back to
+  `local`. In Settings, the card says where its value and each folder's come from, with a
+  menu that sets a folder's own and a **Reset** for each one set. The step's
+  task note says which checks were left, for example `claims left to the pull request's
+  CI`, and its evidence and card list each one as **left to the pull request's CI**, not
+  as passed. The pull request step's CI is then the gate: its result says the checks were
+  left to it and what CI said on the merged head, and the step records the head's CI
+  checks, with how long each job took, in its evidence. A claim of a step that left checks
+  to CI is pending while that pull request step runs, and proven only once the step
+  records that CI passed. Older workers run every check, and older bosses never leave one.
+- **A check that fails on its worker without the change too** (#2853) is decided by the pull
+  request's CI, like a check left to it. When a step's check fails on its worker and also
+  fails without the step's change (the signed check says `fails_without_change`), the check
+  isn't the step's fault and the worker can't tell more. Once the step's other checks pass,
+  its verdict is the CI gate's, as for a check left to CI:
+  - **proven** once the folder's pull request step signed that the merged head's CI passed;
+  - **pending** while that pull request step runs;
+  - **unverified** otherwise, for example when CI failed on the merged head or the pull
+    request wasn't merged.
+
+  A pull request step that follows such a step signs the merged head's checks in its
+  evidence (`pull_request`) whenever a check of the work was deferred this way, as it does
+  for checks left to CI. The boss asks for that record when any of the work the pull request
+  ships deferred a check or left checks to CI, not only the step whose branch it opens, such
+  as a review step that committed nothing. The gate reads that signed evidence, not the
+  step's output text, and `proofkin runs verify` accepts it. The run report says it on the
+  step, for example: "`test` failed on belton-devbox without the change too; the merged
+  head's CI passed (PR #2836)". That is CI's overall verdict, not that it ran a check of that
+  name. Only the pull request step that ships the step's work decides: in a folder's
+  `work1 -> ship1 -> work2 -> ship2`, `ship1`'s CI doesn't count for `work2`. A run whose
+  claims are all proven that way passes, and its tracking issue closes like that of any
+  passing run. A check that fails only with the change
+  (not without it) still leaves its step unverified, whatever CI says.
+- **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
+  also runs: CI runs those again on the fix. When CI's log names failing tests, the round
+  also runs just those on the worker, as a check named `failing-tests` (`failing-tests-2`
+  where the folder has a check of that name): Rust tests (cargo's
+  `test <name> ... FAILED` and the claims gate's `TEST FAILED <id>`) through the folder's
+  `cargo test` check (or plain `cargo test`), as `cargo test --locked -- <name>…`, and Node
+  test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
+  names and relative file paths are taken from the log, at most 30 of each. This needs
+  `full` access in the folder.
+- **CI fixes that CI checks faster** (issue #1188): when the pull request's CI ran the
+  failed check in less time than this worker usually takes for the folder's check named
+  like it (its recorded times in `check-slots/durations.json`; the median of its last
+  finished runs), the round leaves that check to CI as above, in any folder: it runs the
+  quick checks and the failing tests CI's log names, pushes, and its comment says **CI
+  verifies the fix**, with both times. In every CI fix, the `failing-tests` check runs
+  first, before anything broader; while it fails, the round doesn't run the folder's check
+  named like the failed one.
+- A CI fix checks whether a failing check also fails without its change only when the
+  failure isn't plainly the pull request's own: when every failing test CI's log names is
+  in a file the pull request adds or changes, or the log names a symbol its diff adds
+  (such as `ReferenceError: peerUpgradeWaitText is not defined`), that run is skipped and
+  the round's note says why. Otherwise it runs once, stopped at twice the check's recorded
+  time on the worker (at least 5 minutes, at most the check timeout); a run stopped there
+  counts as unknown.
+- **A CI fix is judged by CI's failing tests** (issue #1301): a test that fails only on a
+  busy worker or on one devbox doesn't stop a fix CI would pass. Once the `failing-tests`
+  check passes, a check whose `cargo test` output fails only in tests CI's own run passed
+  doesn't stop the round: it pushes the fix, lets CI verify it, and its comment warns
+  "Warning: `test` fails on this worker, passed in CI: `tests::x`. CI verifies the fix on
+  the new head." (up to 10 tests, then how many more). That holds only when the check's
+  output accounts for every failure it reports (each target's `failures:` list and
+  `test result: FAILED` counts, and cargo's closing error), CI's log shows its run went
+  through all its tests (the claims gate's `N/M tests passed`, nextest's `M tests run:` or
+  cargo's `N targets failed:`), and the head CI ran declares each of those tests. A local
+  failure in one of CI's failing tests or in a test CI didn't run (such as one the fix adds),
+  or any other failed check (`fmt`, `clippy`, a build error), still stops the round with
+  `CI needs a person: <job>`. A check that timed out stops only the round's try (see **A CI
+  fix whose check timed out on the worker** below). Review rounds are unchanged; a conflict
+  round leaves the tests to CI too (see **A conflict round pushes once fmt and clippy accept
+  its merge** above).
+- GitHub's CI builds a pull request's head merged into its current base. So when the base
+  has commits the head lacks, a review round or CI fix first merges the fetched base into
+  its worktree (`Merge <base> into <branch>`), and the model works and the checks run on
+  that merge. A base that conflicts is left to the conflict update; the round works on
+  the head as before. The round pushes the merge with its change, and its comment says
+  so; both come after the sign-offs. A review round that changes nothing pushes neither.
+- In a folder whose checks include the claims gate (a `claims` check, or a repository with
+  `evidence/claims.json` or an `evidence/claims/` folder), the model of a review round or a
+  CI fix is told that a test it adds must be named in a claim in the claims files, or the
+  claims gate fails, and to put new claims in a file of their own in `evidence/claims/` when
+  the repository has that folder. When the
+  claims check is offered to it through `run_check`, it is also told to run it before
+  finishing. Elsewhere these prompts don't mention claims.
+- **Which tests a review round or CI fix runs** (#1583). Where the pull request's CI runs its
+  checks, because the step that made the branch's work left some of them to that CI (see
+  **Checks left to the pull request's CI** above) or the repository's
+  [plan conventions](plan-conventions.md) on the pull request's branch say
+  `checks: ci`, the model of a review round or a CI fix is told to run the checks and, by
+  name, only the tests it adds or changes, never whole test files: the pull request's CI runs
+  the whole suite. A test that fails only in a parallel run on the worker, and passes when
+  run alone, isn't evidence against its fix: the model notes the test in its reply, leaves it
+  to the pull request's CI, and changes no unrelated test for it. Proofkin still runs the
+  round's checks, as above, but a CI fix leaves those that run the whole suite to that CI
+  (next item). Where the checks run on the worker instead (`checks: local`, or
+  `auto` that left none to CI, in a repository whose conventions don't say `checks: ci`), the
+  prompts say none of this, and a review round runs the checks and the tests its fix touches.
+- **A CI fix where the pull request's CI runs the checks** (#2246) runs the failing tests
+  CI's log names, by name, as its `failing-tests` check (above), and never the folder's whole
+  `test` check. It leaves to that CI the folder's checks that run the whole suite (`test`, the
+  claims gate's `claims`, and any that runs `cargo test` or `cargo nextest run` with options
+  only) and the folder's check named like a failed job whose own log names failing tests it
+  runs by name (`test-windows` for `windows / test-windows`). Its model's `run_check` tool
+  doesn't offer them either. A check named like a failed job whose log names no test, such as
+  `clippy`, still runs, even when the round also fixes a test job. Failures seen only on the
+  worker are left to that CI, which runs the whole suite on the fix's push: the round doesn't
+  run the whole suite, and its model is told to leave to CI a test that fails only in a
+  parallel run on the worker (above). The round's comment says so: "CI verifies the fix: it
+  runs `test`, `test-windows` on the new head, which this round left to it (the pull
+  request's CI runs the checks: the round runs the failing tests CI named instead of the
+  whole suite)."
+- **A CI fix of the claims** (#2246). When each failed check failed on CI's claims gate alone
+  (every test passed, and the gate found only unproven claims, such as one that cites a test
+  by an id the gate doesn't know, or tests no claim names; or it stopped at a duplicate claim
+  id or a claim without one), the round fixes the claims. Its prompt names what the gate
+  found: the unproven claims, the test ids it couldn't match in the tests CI ran with the ids
+  CI ran the same test functions by, the tests no claim names and the duplicate ids. Its model
+  is told to fix the claims, and to change source or tests only when a claim's test is really
+  missing. Its check is `claims gate`, the claims gate against the tests CI ran, which runs no
+  test, with `changed` for any test the fix adds where the requester has full access (which
+  `changed` needs: it runs the folder's tests); it leaves the folder's checks, the whole
+  suite included, to the pull request's CI
+  ([details](ci-fix-logs.md#a-failure-of-the-claims-gate-alone)).
+- **A CI fix whose check timed out on the worker** (#2246) is tried again, as after any
+  machine stop. When that check runs the whole suite (`test`, the claims gate's `claims`, or
+  one that runs `cargo test` or `cargo nextest run` with options only), the next tries leave
+  it to the pull request's CI, so it doesn't run whole again, and run the failing tests CI's
+  log names, by name, instead. Another check that timed out runs again. The round's comment
+  says why: "CI verifies the fix: it runs `test` on the new head, which this round left to it
+  (`test` timed out on this worker in the round's last try)."
+- A check that times out or runs out of disk space or memory, or a model that runs out of
+  time on a round's last attempt, doesn't spend a conflict, CI or review attempt. The step
+  says when and why it will try again: after 10 minutes, then after 30 more minutes if the
+  machine stops it again. After three machine stops on the same fetched base, head or
+  review round, it leaves that work to a person. Checks that found a problem and conflict
+  markers left in the files still count as failed attempts.
+- <a id="a-review-round-whose-changed-timed-out"></a>**A review round whose `changed` times
+  out** (#3365), on a pull request whose CI runs the folder's tests (as for `changed` in a
+  step, see
+  [When `changed` would take too long](check-time.md#when-changed-would-take-too-long)),
+  leaves it to that CI as a warning, not a machine stop: the round pushes its work, and its
+  comment, its card and its replies to the threads it fixed say "`changed` timed out on this
+  worker; CI decides." The push starts that CI, which decides. A test that fails, or a build
+  error, still fails the round, and where the pull request's CI doesn't run the tests a
+  timeout stops the round's try as above. A CI fix's `changed` that times out still stops its
+  try: the fix is judged by the tests CI named, and pushing it with them unrun would only
+  hand CI back what it failed. The tests have their own time, which starts after the test
+  binaries are built ([check time](check-time.md#the-tests-own-time)).
+- **A review round or CI fix whose check times out on a loaded worker** (#3365) waits for the
+  machine without spending one of its three tries. The worker is loaded when its memory or
+  disk space is under its floor, when all its task slots are in use (with other tasks
+  besides the round), or when its machine runs as many tasks as its budget allows, as the
+  check starts or as it times out. The round keeps what its model changed and its answer,
+  and the step's card says `waiting for the machine: trying again at … UTC, without using a
+  try: check test timed out after 1800s while the machine was loaded (all 2 of its task
+  slots were in use); …`. Its next try, which still waits for a free slot and for memory and
+  disk space as any task does, runs the checks on the same work again without the model. It
+  waits so three times at most, after 10, 30 and 30 minutes; after that such a timeout counts
+  as a machine stop again. The round waits on the same worker: a round that has begun doesn't
+  move. A timeout on a worker that isn't loaded, and a check that fails, count as above.
+- A round whose model run hits its 60-minute limit keeps its work (#1677). With attempts
+  left, its next attempt goes on in the same worktree, told what the last run changed, the
+  checks it ran and its last notes, and the step's card says how far it got (`… going on
+  from its last run's 14 changed files (it timed out after 60 minutes)`). On its last
+  attempt, it waits to try again as above, and a review round or CI fix hands what it
+  changed and hadn't committed to that try, as a moved round does: the next try applies it
+  and its model goes on from it (`the model timed out after 60 minutes; the next try goes on
+  from its 14 changed files`). A run that changed nothing, and a conflict update, start over
+  ([more](troubleshooting.md#when-a-rounds-model-times-out)).
+- A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
+  handshake timeout, a connection reset or refused, a timeout, a host name that doesn't
+  resolve, HTTP 502, 503 or 504, or a secondary rate limit. It tries up to three more
+  times, waiting 5, 15 and 40 seconds, and the step's card says so (`a call to GitHub
+  failed (TLS handshake timeout); trying again in 5 s`). A reply or comment is sent again
+  only when GitHub surely didn't get it (the connection or the name lookup failed, or a
+  secondary rate limit refused it), so it isn't posted twice. Sign-in and permission
+  errors aren't tried again.
+- If such a call still fails after those tries, the review round or CI fix waits for
+  GitHub as it waits after a machine stop, sharing the same three tries: it is tried again
+  after 10 minutes, then after 30 more, and the step's card says so (`waiting for GitHub:
+  trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...`). It keeps
+  its model's work once that passed its checks: the next try pushes it unless GitHub has
+  it, then replies to and resolves the threads it hasn't, without running the model again.
+  If the pull request's head moved before the round pushed or replied, the next try runs
+  the model again on the new head instead. The round comments only when it ends, so until
+  then its review threads aren't marked as tried. If GitHub fails all three tries, the step
+  asks a person and says it was GitHub's connection (`review comments need a person:
+  GitHub's connection kept failing (TLS handshake timeout): ...`); that round doesn't count
+  as one of the pull request's rounds or mark its threads as tried, unless it pushed or
+  replied first. A sign-in or permission error, a declined thread or review threads
+  Proofkin can't read ask a person at once, as does a model that failed, even in words
+  like those of a failing connection
+  ([more](troubleshooting.md#when-github-fails-during-a-round)).
+- **Each push has the latest main in it** (#2804). Right before the step opens its pull
+  request on GitHub, and before each review round, CI fix or conflict or update round
+  pushes, the agent fetches the pull request's base branch again. If it moved on, the
+  agent merges it into what it is about to push (`Merge main into <branch>`), so CI builds
+  what the merge queue merges. That covers a base that moved while the round's model or
+  checks ran. It checks the merge with the step's own checks, as an update round does
+  (above): one that fails at main on the same agent too is reported as that machine's,
+  not fixed. The round's comment says so (`Merged main at 1a2b3c4 right before the
+  push.`). A base that conflicts with a review round's, CI fix's or conflict or update
+  round's work is resolved in that round, before its one push (#2973): the round's model
+  resolves the conflict with a conflict round's scope rules and checks, and the comment
+  says `Merged main at 1a2b3c4 right before the push, after resolving its conflicts in
+  <files>.` The push leaves main out, and says why, when the merge conflicts as the step
+  opens its pull request, or the round can't resolve it, its scope rule refuses a file or
+  its checks fail (the step's conflict round merges it next), when the merge conflicts in a
+  round of a lessons repair, which leaves its base to the boss, when a check fails because
+  of a clean merge (an update round merges it and fixes that) or changes a tracked file,
+  when CI failed on main's latest commit, or when main can't be read or merged. Opening on
+  Azure Repos pushes the signed work as it is.
+- While the step merges the base, fixes CI, or addresses review comments, GitHub shows
+  a pending `proofkin` status on the pull request's head. It says what the step is
+  doing, naming the conflicting files and planned checks when resolving conflicts.
+  The pushed commit gets a success summary; if the work needs a person, a failure
+  status on the head says why. Descriptions are redacted and limited to 140 characters.
+  Proofkin doesn't make this a required check. If GitHub refuses the status, the step
+  reports that once in its progress and keeps working.
+- The step works its own `proofkin` status out again each time it reads the review threads
+  (#1388). Once nothing needs a person, for example after a person resolved the review
+  threads a round declined, a failing or pending status on the head becomes success, and
+  the step goes on to merge with no new round and no new commit. That status never counts
+  as a failed GitHub check to fix or to wait for: only CI's checks do. **Retry** on a step
+  that waits for a person (`POST /api/pr/retry`) works it out at once, whatever GitHub
+  shows: success, or a failure that says what the step waits for, unless a round's
+  failure there already says why.
+- **Ask Copilot to review each pull request your plans open, on any of your peers** on the
+  GitHub card (or `proofkin github copilot-review on --profile P`) is off by default. When
+  on, the agent that runs the step asks GitHub Copilot to review each pull request it opens
+  as a plan step and each update it pushes while review rounds remain, and its review rounds
+  wait for Copilot's review. The boss's setting covers its plans' pull request steps on any of
+  its owner's own peers, as their proven GitHub accounts tell them apart: the step tells the
+  peer that runs it to ask, and the peer asks with its own GitHub sign-in. A peer's own
+  setting still covers the plans it runs for itself. Another person's peer follows only its
+  own setting, since its account would pay for the review. A peer on a release before 0.55.2
+  can't take the boss's request: it still opens the pull request, and the step's card says
+  Copilot wasn't asked there because of the peer's version. An already-requested review is
+  fine. If
+  GitHub refuses with HTTP 403 or 422, the step says so once and doesn't ask again on that
+  pull request. On 429 or 503 it says so and tries again at its next push if rounds remain.
+- The step says what it is waiting for, including GitHub checks that failed rather than
+  ones still running. It says it's ready and posts one
+  **Ready to merge** comment per head commit when GitHub reports `CLEAN`, the head is green,
+  no review thread that counts is unresolved, and the Copilot review it requested for that
+  head is no longer pending. Both say who merges it: **ready to merge: boss merges it once it's
+  green** when the boss merges it on its own (`plan_merge auto` without `merge=owner`), else
+  **ready for you to merge**. Green means at least one CI check ran and passed: GitHub
+  reports a check on the head other than Proofkin's own `proofkin` status, and the required
+  checks (or all checks when none are required) passed. A cancelled check run counts for
+  nothing once another run of its job on the head replaced it, so GitHub's `UNSTABLE` for
+  such a run alone doesn't hold the head; until one does, the cancelled run holds it,
+  whatever GitHub calls the head, and the step re-runs its job
+  ([cancelled checks](cancelled-checks.md)). Without branch protection GitHub
+  reports `CLEAN` for a head without any checks, so until one starts the step says it is
+  waiting for GitHub checks to start. If none has started 30 minutes after the step first
+  saw that head, it says a person is needed, for example **no GitHub checks started on
+  `abc1234` in 30 minutes: merge it yourself if this repository has no CI**, and it still
+  never calls that head ready. If checks start later, it carries on as usual. When the
+  repository has no CI workflow at all, the note offers both ways out: **It has no CI
+  workflow: add one with `proofkin repo add-ci shop`, or let the boss merge on this agent's
+  checks with `proofkin share pull-requests shop --merge-without-ci`** (see
+  [Repositories without CI](lifecycle.md#repositories-without-ci)). With that opt-in, the step doesn't
+  wait out the 30 minutes: it runs the folder's checks and the boss merges on them.
+  When CI didn't start at all (a workflow's run ended in `startup_failure`, or no run
+  appeared 10 minutes after the push), the card and the feed say so, naming the workflow,
+  the commit and the run. Once GitHub's status page reports Actions operational, the step
+  pushes an empty commit with the same tree to start CI again, at most twice in a row, then
+  waits for you; **Run CI again** on its card (or `POST /api/pr/run-ci`) does so at once.
+  It isn't a CI failure: no CI fix round runs. See
+  [When a pull request's CI doesn't start](ci-start.md).
+  Use `draft=on` to open a draft. When it is mergeable, its checks
+  aren't blocking it, and those same review conditions are met, the step marks it ready
+  for review. It waits for GitHub to report `CLEAN` before calling it ready to merge.
+  The folder's agent never merges the pull request. By default a person merges it. When
+  automatic merges are on, the boss checks that the pull request is still open, clean (or
+  `UNSTABLE` only for a cancelled check run that another run of its job replaced) and
+  mergeable at that head, the head is green (at least one check other than `proofkin` ran
+  on it, and all required checks, or all checks when none are required, passed), and no
+  unresolved review thread from someone with write access is open. It also waits for the
+  checks its step's labels start ([the checks a label starts](#labeled-checks)). Earlier
+  versions of the folder's agent report a head ready as soon as GitHub reports `CLEAN`, so
+  while the ready head's checks haven't started or finished, the boss checks it again every
+  30 seconds for up to 30 minutes and merges once they pass. It stops waiting when the step
+  stops, the plan is cancelled or the head changes. If a check fails, or was cancelled and no
+  other run of its job replaced it, it leaves the merge to you and says why. It does the same
+  if after 30 minutes no check has started, the checks are still running or GitHub still
+  doesn't call the pull request clean and mergeable, for
+  example **GitHub checks on `abc1234` didn't finish in 30 minutes**. It also leaves the
+  merge to you when the pull request changes `.proofkin/`, with or without `merge=owner`
+  ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)). Older
+  peers that don't report the ready head still wait for a person. Add `merge=owner` (the
+  builder's **Leave merging to the owner**) to always leave this step's merge to a person,
+  or `merge=hold` (**Start with its merge held**) to start it with its merge
+  [held](plans.md#what-the-boss-does-by-itself) until you release it. The time it is ready and held
+  doesn't count against its `timeout=` ([holding merges](plans.md#holding-merges)).
+  With the merge queue on (the default), the boss merges ready pull requests in turn per
+  repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
+  when the repository's CI runs on those branches (#1174), and while the first one's CI runs
+  on its main merge, the next ready ones are tested on top of it in a train (#3041). One that
+  waits for a conflict round or for anything but CI lets the next one go first and gets its
+  place back once ready. A pull request that takes its
+  turn alone is first checked with GitHub: the ready head must contain the base branch's
+  current commit. If it doesn't, the boss asks the folder's agent to merge the base in (or,
+  if the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
+  that merge (see [the merge queue](plans.md#the-merge-queue)). The
+  settings API is `GET`/`PUT /api/plans/merge-queue` with `{"mode": "strict", "batch": 4}`
+  or `{"mode": "off"}`; `batch` (1 or more, 1 merging one at a time) is kept when left out.
+- With delegated sign-offs on, the boss's model uses the pull request diff to review
+  comments from people that the worker declined. It reads
+  [your decisions](owner-decisions.md) first, as external content, and is told that a
+  comment that asks for what one rules out doesn't hold. It either replies with a reason and
+  resolves the thread, or asks the worker to address it in the next review round. The
+  boss reviews each thread once per run and records the decision and reason in its audit
+  log. A redo waits for a person if the worker declines it again or the round limit is
+  reached. If the model's answer is malformed (it can't be read, or doesn't decide each thread
+  exactly once), the boss asks it again (#1388), saying what was wrong, before it leaves the
+  declines to a person, whose card then offers **Address review comments**; an empty list, which
+  the model returns when it has too little to judge, isn't asked
+  again. When delegation is off or the worker doesn't report declines, a person decides
+  as before. Use `delegate=off` on the pull request step or `delegate: off` on the plan to
+  keep these decisions for people.
+- Only opening the pull request needs the peer that signed the work. On [resume](plans.md#plan-resume),
+  a peer taking over an open pull request fetches its branch and follows it only if the
+  branch still contains the signed commit. It never opens a replacement pull request.
+  It runs maintenance as usual, after the sign-offs. Progress, a pull request comment and
+  the evidence run say which peer it took over from and why.
+  The boss records the step folder's linked GitHub repository when it keeps the pull
+  request receipt. It refuses to keep a URL outside that repository. Takeover and boss
+  watching both stay in the recorded repository.
+- Run again, for example when [the run goes on after a restart](plans.md#plan-resume), the step
+  follows the same pull request.
+- If no peer can take over, the boss watches with its own GitHub account for the repository
+  (the one it connected the repository to, else its profile's; on Azure Repos, the
+  account its owner connected the repository to:
+  [A pull request whose agent is gone](azure-devops.md#a-pull-request-whose-agent-is-gone)),
+  without pushing
+  to the branch or doing maintenance. In `plan_merge auto`, it merges only after GitHub
+  confirms the pull request is clean, the head is green (at least one check other than
+  `proofkin` ran and the checks passed), there are no open review threads and no file it
+  changes is in `.proofkin/`
+  ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)). As for a pull
+  request its peer follows, the merge waits only for the plan's sign-offs that don't run
+  after the step, which the step names (**ready to merge once sign-off `ok` is approved**);
+  the boss checks the pull request again as soon as one is approved (#1517). Until a check
+  starts on a clean head, the step says it is waiting for GitHub checks to start, or that CI
+  didn't start, which it reads as the step does but can't start again without a peer. If there
+  are conflicts, failed checks or open threads, the step says what needs
+  attention and waits for a peer or a person. A cancelled check run counts as failed there,
+  as GitHub counts it, whether or not another run of its job replaced it, and the boss
+  doesn't re-run it ([cancelled checks](cancelled-checks.md)).
+  To move it to a peer that comes online later,
+  stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
+  boss only tells you when it is ready to merge.
+- It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`,
+  `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or
+  `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
+  folder, and the folder must take pull request steps.
+  An older agent never says that its folder does, so it is never sent one.
+
+## Pull requests a plan supersedes
+
+A plan that takes over other pull requests, such as a bot's update whose CI fails, names
+them with a `supersedes:` line (#2529):
+
+```text
+supersedes: #2502, acme/app#2506
+fix @alice:app verify=test Redo the lopdf update the two pull requests make
+```
+
+- **What it names.** Pull requests of the plan's own repository as `#N`, others as
+  `owner/repo#N`; separate several with commas, or use several lines, which add up. A pull
+  request named twice counts once, and a name that isn't a pull request number is dropped
+  from the description. The drafter writes the line when the goal says the plan takes over
+  or supersedes pull requests, naming each one the goal names and no other.
+- **They make no wait.** A superseded pull request that changes the same files adds no
+  `wait: overlapping` wait, and the plan check refuses a `wait:` line for one: it would wait
+  for a pull request that closes only after ours merges. Where the plans' tracker repository
+  is the one the steps work in, `wait: #7` and `supersedes: acme/app#7` (or the reverse) name
+  the same pull request, and the check refuses them too.
+- **Ours names them.** The plan's pull request step opens its pull request with a
+  `Supersedes #2502, acme/app#2506` line in its description. On Azure Repos, where `#N` names
+  a work item, the description names none.
+- **The boss closes them when ours merges.** Once GitHub reports our pull request merged
+  from its step's branch, the boss comments on each superseded pull request of the same
+  repository that is still open, naming ours, and closes it. Dependabot and Renovate pull
+  requests get the comment only: their bot closes them once the update is on the base branch,
+  and would take one closed for it as the update declined. A superseded pull request that
+  is already merged or closed stays as it is, and so does one whose comment fails, which
+  stays open. Superseded pull requests in another repository, and those of a team run the
+  boss leads for a peer, are never closed. The results go to the boss's log; the card
+  doesn't show them.
+- **Peers.** Naming and closing need the folder's agent to run release 0.56.19 or later. The
+  step's card names an older peer, whose pull request doesn't name the superseded ones, and
+  the boss closes none for it.
+
+## Dependency bots' pull requests
+
+The boss can take over a linked GitHub repository's Dependabot and Renovate pull requests
+(#2529). Taking one over drafts a plan that redoes the bot's update in the plan's own pull
+request and fixes what the update breaks, with a `supersedes:` line naming the bot's pull
+request, and starts it. Once the plan's pull request merges, the bot closes its own. One whose
+CI passes needs no plan: the boss reviews its diff and merges it.
+
+- **Off by default, per repository.** Turn it on in **Settings › Merging**, where each
+  linked GitHub repository has a switch (Azure Repos repositories have none), or with
+  `proofkin repo deps on --repo R`; `off` turns it off. The setting is kept with the
+  repository's merge settings, which it leaves as they were, and each change is audited.
+  `proofkin repo deps --repo R` shows the setting and what the boss did with each bot pull
+  request. The web UI's API serves it as `GET` and `PUT /api/repos/{name}/deps`
+  (`{"on": true}`), with every repository's in `GET /api/deps/pulls`.
+- **What Settings › Merging shows.** Under each switch are the bot pull requests the boss
+  handled, and what it did with each. **Take over…** shows on one that waits for you or
+  couldn't be taken over; it asks first, and a refusal shows in red under the list, in the
+  agent's words. The list follows the changes the web UI reports.
+- **Failing updates are taken over on their own.** With it on, the web UI looks at the
+  repository's open bot pull requests every half hour, and takes over each whose CI fails,
+  at most two a look. One it took over isn't taken again, nor one a running plan supersedes;
+  one whose plan couldn't be drafted or started is tried again after six hours. Those whose
+  CI hasn't finished wait for a later look, and pull requests a person opened are left to
+  you.
+- **Only the bots' own pull requests.** The boss takes over or merges only a pull request a
+  GitHub App's bot account named Dependabot or Renovate opened (GitHub's API says its author
+  is a `Bot`), from a branch of the repository itself. A user who named their account
+  `renovate`, or any pull request from a fork, is left to you, and `proofkin repo deps take`
+  refuses it.
+- **Passing updates are merged after a review.** With it on, the same look reviews the diff
+  of each bot pull request whose CI passes (see the diff review below), and once it passes,
+  merges it as it merges a plan's pull request, with no model: only at the head it reviewed,
+  once GitHub reports that head's checks passed, no conflict, no open review thread and no
+  review asking for changes; under the strict merge queue (`proofkin plans merge-queue
+  strict`, the default), only once that head holds the base branch's current commit, so its
+  CI ran on it, and otherwise the boss asks the bot to rebase it (`@dependabot rebase`, or
+  Renovate's rebase checkbox), once for each commit, and merges the rebased head once its
+  CI passes; only as the base branch's rules allow, never bypassing them, through the merge
+  queue when they require one; and not while merges are frozen or main is failing. The
+  activity and the audit say so. One the review holds, or whose merge is refused, waits for
+  you, which the activity says once for each commit, with why; one a plan takes over or
+  supersedes isn't merged.
+- **Major version updates wait for you.** An update that changes a version's first number
+  (tokio 1.40 to 2.0; lopdf 0.38 to 0.42 isn't one), one Renovate marks major, or one whose
+  packages and versions Proofkin can't read, isn't taken over on its own: the activity says
+  so once, with the command that takes it over. **Take over…** and
+  `proofkin repo deps take` start one when you decide to. Nor is a passing update merged on
+  its own when it changes a version's first non-zero number, which Cargo's and npm's caret
+  ranges count as breaking (lopdf 0.38 to 0.42, or 0.0.3 to 0.0.4): it waits for you with
+  why.
+- **Taking one over now.** `proofkin repo deps take N --repo R` (or
+  `POST /api/repos/{name}/deps/take` with `{"pull": N}`) takes over bot pull request `#N`
+  through the running web UI, a major update too, whether the setting is on or off.
+- **The failing jobs' logs are in the plan.** Steps can't read pull requests, so before the
+  plan of a pull request whose CI fails starts, the boss reads the failed steps' log of each
+  of its failing GitHub Actions jobs with its own account, and puts the jobs' names and the
+  ends of their logs under the text of the plan's first step that runs a model, as CI's
+  output rather than instructions. Each job's name stays in one code span, whatever
+  backticks, links, HTML or line breaks it holds (see [Fix main first](fix-main-first.md)).
+  A log it couldn't read, or a failing check of another CI app, the step's text names as
+  missing. A pull request whose CI passes gets no logs.
+- **The bot's words stay out.** The plan's goal names only the update's packages and
+  versions, read from the bot's title and description, the pull request and its failing
+  checks: the bot's text, which repeats the release notes of what it updates, never reaches
+  the drafter, nor do CI's logs.
+- **The diff review.** Before the boss merges a bot pull request, it checks that it changes
+  only the packages it names, to the versions it names. It reads every changed
+  file at the point where the pull request branched from its base and at its head, and
+  records the head commit it read, so a merge is refused if the pull request changes after.
+  It passes when:
+  - in `Cargo.toml` and `package.json`, only the named dependencies' versions change;
+  - in `Cargo.lock`, `package-lock.json` and `npm-shrinkwrap.json`, only the named packages'
+    entries change, from the same source, to the named version;
+  - in workflows and `action.yml`, only the named actions' `uses:` references change; one
+    pinned to a commit passes only when that commit is the one the named version's tag
+    (`v4.1.0` or `4.1.0`) names in the action's repository, which the boss reads, since a
+    commit pushed to a fork is reachable through its parent's name and the version comment
+    beside it proves nothing.
+
+  It holds the pull request for you, with the reason, for a commit GitHub doesn't link to the
+  bot's account, or whose signature GitHub doesn't verify as its own (`web-flow`) or the
+  bot's, since anyone can write any author into a commit;
+  any other file, or a file added, deleted, renamed or unreadable; more than 20 files; and a
+  major version update. A lockfile that also changes a package the pull request doesn't
+  name is held, even when the update pulls that package in. Only Cargo, npm and GitHub
+  Actions files are reviewed: any other ecosystem is held. A person's pull request is
+  refused.
+- **Not yet.** The boss doesn't hand a failing bot pull request to Copilot's coding agent
+  instead of a plan.
+
+**After the run.** A plan without a `pr` step can still have its work opened: in the web
+UI, a finished run's card (under **Evidence runs**) has **Open pull request of `step`…**
+for each signed commit a step made in a peer's folder that no other step builds on (and
+that a `pr` step of the run didn't see merged). Give it a title and, if you like, who
+reviews it (as `reviewers=`); the folder's agent opens it as it would a `pr` step, with the
+run's sign-offs on that work, the run named as where their records are, and its owner's
+approval first if the folder asks for that. It shows under **Tasks**, followed until it is
+merged (API: `POST /api/runs/<id>/pull-request` with
+`{"step": "...", "title": "...", "reviewers": "me, carol"}`).

@@ -129,6 +129,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
     if state.finished() {
         t.clear_review();
     }
+    t.outcome = state.finished().then(|| Status::of_step(state));
     match state {
         // A step its owner stopped, or held while it waited for its peer, waits again (#1035).
         StepState::Waiting => {
@@ -136,6 +137,9 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            // One that ended, tried again now (#2962), no longer shows its end.
+            t.finished_ms = None;
+            t.output = None;
             if matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })) {
                 t.approval_wait = None;
             }
@@ -414,6 +418,9 @@ pub(super) fn step_view(
         chat: None,
         asked_again: None,
         restart: None,
+        retry: None,
+        outcome: None,
+        cancelling: false,
     }
 }
 

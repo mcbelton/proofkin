@@ -258,6 +258,26 @@ impl Alice {
         std::fs::write(path, state.to_string()).unwrap();
     }
 
+    /// Adds `more` to what the fake gh serves, keeping the rest: the pull requests and issues
+    /// GraphQL reads (`things`), or a failure of it (`graphqlFail`).
+    fn github_also(&self, more: Value) {
+        let path = format!("{}.github.json", self.gh_log.display());
+        let kept = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_owned());
+        let mut state: Value = serde_json::from_str(&kept).unwrap();
+        for (key, value) in more.as_object().unwrap() {
+            state[key] = value.clone();
+        }
+        std::fs::write(path, state.to_string()).unwrap();
+    }
+
+    /// The fake gh's GraphQL calls: their arguments, and the GH_TOKEN they got.
+    fn graphql_calls(&self) -> Vec<(Vec<String>, Option<String>)> {
+        self.gh_calls()
+            .into_iter()
+            .filter(|(args, _)| args.last().map(String::as_str) == Some("graphql"))
+            .collect()
+    }
+
     /// Sets the fake az's state.
     fn azure(&self, state: Value) {
         std::fs::write(self.az_dir.join("state.json"), state.to_string()).unwrap();
@@ -1104,6 +1124,540 @@ async fn a_new_github_review_request_brings_an_ignored_request_back_and_a_commen
     assert_eq!(back.at, u64::try_from(utc("2026-12-15 09:08")).unwrap());
 }
 
+/// Serves `threads` to gh-octo-token on github.com, last modified at `last`, keeping what else
+/// the fake gh serves.
+fn serve(alice: &Alice, last: &str, threads: &[Value]) {
+    alice.github_also(
+        json!({ "notifications": { "github.com": { "gh-octo-token": {
+            "lastModified": last, "pollInterval": 60, "threads": threads,
+        }}}}),
+    );
+}
+
+/// [`utc`] as seconds, as requests keep times.
+fn secs_at(time: &str) -> u64 {
+    u64::try_from(utc(time)).unwrap()
+}
+
+/// Done elsewhere (#2892): an hour after a look made requests of GitHub review requests, one
+/// GraphQL query, with the repository's account, reads their pull requests. Those merged or
+/// closed, or that no longer request Alice's review, move to done elsewhere, with why, what
+/// and when, as the API names them; one that still requests it, through a team she is in or
+/// her own name, stays. Nothing is read before the hour; the query is in the audit log.
+#[tokio::test]
+async fn pull_requests_merged_closed_or_no_longer_asking_move_their_requests_to_done_elsewhere() {
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let threads: Vec<Value> = (12..=16)
+        .map(|n| {
+            let id = n.to_string();
+            thread(
+                &id,
+                "review_requested",
+                widgets,
+                "PullRequest",
+                n,
+                "2026-12-15 08:55",
+            )
+        })
+        .collect();
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &threads);
+    alice.github_also(json!({ "things": {
+        "contoso-labs/widgets#12": {
+            "type": "PullRequest", "state": "MERGED",
+            "mergedAt": iso("2026-12-15 09:30"), "closedAt": iso("2026-12-15 09:30"),
+        },
+        "contoso-labs/widgets#13": {
+            "type": "PullRequest", "state": "CLOSED", "closedAt": iso("2026-12-15 09:40"),
+        },
+        "contoso-labs/widgets#14": { "type": "PullRequest", "reviewers": ["ben"] },
+        "contoso-labs/widgets#15": {
+            "type": "PullRequest", "reviewers": ["ben", { "team": ["ben", "octo"] }],
+        },
+        "contoso-labs/widgets#16": { "type": "PullRequest", "reviewers": ["octo"] },
+    }}));
+    alice.at("2026-12-15 09:00").await;
+    assert_eq!(alice.requests().len(), 5);
+    // As triage would leave them: each waits for Alice.
+    Requests::update(&alice.profile, |requests| {
+        for request in &mut requests.requests {
+            request.state = crate::inbox::State::Waiting;
+        }
+        Ok(())
+    })
+    .unwrap();
+    alice.at("2026-12-15 09:30").await;
+    assert!(alice.graphql_calls().is_empty(), "not read within the hour");
+
+    alice.at("2026-12-15 10:00").await;
+    let calls = alice.graphql_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1.as_deref(), Some("gh-octo-token"));
+    let hostname = calls[0]
+        .0
+        .windows(2)
+        .any(|pair| pair == ["--hostname", "github.com"]);
+    assert!(hostname, "{calls:?}");
+    let shown = |n| crate::inbox::view::request_json(&alice.about(&pull(WIDGETS, n)), false, None);
+    let done = |reason: &str, n: u64, at: &str| json!({ "reason": reason, "ref": format!("{WIDGETS}#{n}"), "at": at });
+    for (n, reason, at) in [
+        (12, "merged", "2026-12-15T09:30:00Z"),
+        (13, "closed", "2026-12-15T09:40:00Z"),
+        (14, "review_not_requested", "2026-12-15T10:00:00Z"),
+    ] {
+        let json = shown(n);
+        assert_eq!(json["state"], "done_elsewhere", "{json:#}");
+        assert_eq!(json["done_elsewhere"], done(reason, n, at));
+    }
+    for n in [15, 16] {
+        let json = shown(n);
+        assert_eq!(json["state"], "waiting", "{json:#}");
+        assert!(json["done_elsewhere"].is_null());
+        let read = alice.about(&pull(WIDGETS, n)).elsewhere.read;
+        assert_eq!(read, Some(secs_at("2026-12-15 10:00")));
+    }
+    let query = alice
+        .inbox_calls()
+        .into_iter()
+        .find(|call| call.call == "gh api graphql")
+        .unwrap();
+    assert_eq!(
+        (query.target.as_str(), query.outcome, query.items),
+        (WIDGETS, InboxCallOutcome::Ok, 5)
+    );
+    let said = alice.lines();
+    assert!(
+        said.contains(&"inbox: 3 requests were done elsewhere".to_owned()),
+        "{said:?}"
+    );
+}
+
+/// Done elsewhere's reads (#2892): one GraphQL query for each repository, with its account,
+/// reads all its requests due; a failed query changes nothing, isn't counted as a read, and
+/// waits its backoff before it is tried again; a request read is not read again within the
+/// hour, nor is one whose pull request the answer couldn't find.
+#[tokio::test]
+async fn done_elsewhere_reads_each_repository_once_at_most_hourly_and_a_failed_read_changes_nothing()
+ {
+    use crate::inbox::State as RequestState;
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.connect(GADGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let threads = [
+        thread(
+            "12",
+            "review_requested",
+            widgets,
+            "PullRequest",
+            12,
+            "2026-12-15 08:55",
+        ),
+        thread(
+            "13",
+            "review_requested",
+            widgets,
+            "PullRequest",
+            13,
+            "2026-12-15 08:54",
+        ),
+        // GitHub can't find it any more: the answer names it in an error.
+        thread(
+            "17",
+            "review_requested",
+            widgets,
+            "PullRequest",
+            17,
+            "2026-12-15 08:52",
+        ),
+        thread(
+            "4",
+            "assign",
+            "contoso-labs/gadgets",
+            "Issue",
+            4,
+            "2026-12-15 08:53",
+        ),
+    ];
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &threads);
+    alice.github_also(json!({
+        "graphqlFail": 502,
+        "things": {
+            "contoso-labs/widgets#12": {
+                "type": "PullRequest", "state": "MERGED", "mergedAt": iso("2026-12-15 09:30"),
+            },
+            "contoso-labs/widgets#13": { "type": "PullRequest", "reviewers": ["octo"] },
+            "contoso-labs/gadgets#4": { "type": "Issue", "assignees": ["octo"] },
+        },
+    }));
+    alice.at("2026-12-15 09:00").await;
+    assert_eq!(alice.requests().len(), 4);
+    let issue = Ref::Issue {
+        repo: GADGETS.into(),
+        number: 4,
+    };
+
+    // Failed: nothing changes, nor counts as a read.
+    alice.at("2026-12-15 10:00").await;
+    assert_eq!(alice.graphql_calls().len(), 2, "one for each repository");
+    for request in alice.requests() {
+        assert_eq!(request.state, RequestState::New);
+        assert_eq!(request.done_elsewhere, None);
+        assert_eq!(request.elsewhere.read, None);
+    }
+    let queries = |alice: &Alice| {
+        let mut queries: Vec<(String, InboxCallOutcome)> = alice
+            .inbox_calls()
+            .into_iter()
+            .filter(|call| call.call == "gh api graphql")
+            .map(|call| (call.target, call.outcome))
+            .collect();
+        queries.sort_by(|a, b| a.0.cmp(&b.0));
+        queries
+    };
+    let failed = |target: &str| (target.to_owned(), InboxCallOutcome::Failed);
+    assert_eq!(queries(&alice), [failed(GADGETS), failed(WIDGETS)]);
+    // Within its backoff, it isn't tried again.
+    alice.at("2026-12-15 10:05").await;
+    assert_eq!(alice.graphql_calls().len(), 2);
+
+    // Once it answers: still one query for each repository, of all its requests.
+    alice.github_also(json!({ "graphqlFail": null }));
+    alice.at("2026-12-15 10:10").await;
+    let calls = alice.graphql_calls();
+    assert_eq!(calls.len(), 4);
+    assert!(
+        calls
+            .iter()
+            .all(|(_, token)| token.as_deref() == Some("gh-octo-token"))
+    );
+    let merged = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(merged.state, RequestState::DoneElsewhere);
+    let read = Some(secs_at("2026-12-15 10:10"));
+    assert_eq!(alice.about(&pull(WIDGETS, 13)).elsewhere.read, read);
+    assert_eq!(alice.about(&issue).elsewhere.read, read);
+    assert_eq!(alice.about(&issue).state, RequestState::New);
+    let unfound = alice.about(&pull(WIDGETS, 17));
+    assert_eq!(
+        (unfound.state, unfound.elsewhere.read),
+        (RequestState::New, read)
+    );
+
+    // Not again within the hour, the one GitHub couldn't find either; then the requests still
+    // asking only.
+    alice.at("2026-12-15 10:40").await;
+    assert_eq!(alice.graphql_calls().len(), 4);
+    alice.at("2026-12-15 11:10").await;
+    assert_eq!(alice.graphql_calls().len(), 6);
+    let read = Some(secs_at("2026-12-15 11:10"));
+    assert_eq!(alice.about(&issue).elsewhere.read, read);
+    let merged_read = alice.about(&pull(WIDGETS, 12)).elsewhere.read;
+    assert_eq!(merged_read, Some(secs_at("2026-12-15 10:10")));
+}
+
+/// Done elsewhere for issues and work items (#2892): a GitHub issue assigned to Alice that
+/// closed moves with issue_closed, one no longer assigned to her with unassigned; one still
+/// hers, or one that only mentioned her, stays. An Azure Boards work item that closed moves
+/// with work_item_closed and one reassigned with unassigned, read in one WIQL query of the
+/// project with the repository's az login account.
+#[tokio::test]
+async fn closed_or_unassigned_issues_and_work_items_move_their_requests_to_done_elsewhere() {
+    use crate::inbox::State as RequestState;
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let threads = [
+        thread("4", "assign", widgets, "Issue", 4, "2026-12-15 08:55"),
+        thread("5", "assign", widgets, "Issue", 5, "2026-12-15 08:55"),
+        thread("6", "assign", widgets, "Issue", 6, "2026-12-15 08:55"),
+        thread("7", "mention", widgets, "Issue", 7, "2026-12-15 08:55"),
+    ];
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &threads);
+    alice.github_also(json!({ "things": {
+        "contoso-labs/widgets#4": {
+            "type": "Issue", "state": "CLOSED", "closedAt": iso("2026-12-15 09:20"),
+            "assignees": ["octo"],
+        },
+        "contoso-labs/widgets#5": { "type": "Issue", "assignees": ["ben"] },
+        "contoso-labs/widgets#6": { "type": "Issue", "assignees": ["octo"] },
+        "contoso-labs/widgets#7": { "type": "Issue", "assignees": ["ben"] },
+    }}));
+    alice.at("2026-12-15 09:00").await;
+    alice.at("2026-12-15 10:00").await;
+    let issue = |number| {
+        let about = Ref::Issue {
+            repo: WIDGETS.into(),
+            number,
+        };
+        crate::inbox::view::request_json(&alice.about(&about), false, None)
+    };
+    let done = &issue(4)["done_elsewhere"];
+    assert_eq!(
+        (&done["reason"], &done["at"]),
+        (&json!("issue_closed"), &json!("2026-12-15T09:20:00Z"))
+    );
+    assert_eq!(issue(5)["done_elsewhere"]["reason"], "unassigned");
+    for number in [6, 7] {
+        assert_eq!(issue(number)["state"], "new");
+    }
+
+    let mut ada_side = Alice::new(600);
+    let ada = RepoAccount::AzLogin {
+        user: "ada@contoso.com".into(),
+    };
+    ada_side.connect(APP, ada, RepoChange::default());
+    ada_side.only(&[Source::AzureBoards], 10);
+    let (ada_mail, ben_mail) = ("ada@contoso.com", "ben@contoso.com");
+    ada_side.azure(json!({ "user": ada_mail, "prs": [], "boards": { "items": [] } }));
+    ada_side.at("2026-12-15 09:00").await;
+    let mut items = [
+        work_item(9, ada_mail, "2026-12-15 09:05", ben_mail),
+        work_item(12, ada_mail, "2026-12-15 09:06", ben_mail),
+        work_item(14, ada_mail, "2026-12-15 09:06", ben_mail),
+    ];
+    ada_side.azure(json!({ "user": ada_mail, "prs": [], "boards": { "items": items } }));
+    ada_side.at("2026-12-15 09:10").await;
+    assert_eq!(ada_side.requests().len(), 3);
+    items[0]["state"] = json!("Closed");
+    items[0]["closed"] = json!(iso("2026-12-15 09:40"));
+    items[1]["assignedTo"] = json!(ben_mail);
+    ada_side.azure(json!({ "user": ada_mail, "prs": [], "boards": { "items": items } }));
+    ada_side.at("2026-12-15 10:10").await;
+    let work_item_json = |id| {
+        let about = Ref::WorkItem {
+            organization: Some("acme".into()),
+            id,
+        };
+        crate::inbox::view::request_json(&ada_side.about(&about), false, None)
+    };
+    assert_eq!(
+        work_item_json(9)["done_elsewhere"],
+        json!({ "reason": "work_item_closed", "ref": "acme/app#9", "at": "2026-12-15T09:40:00Z" })
+    );
+    assert_eq!(
+        work_item_json(12)["done_elsewhere"],
+        json!({ "reason": "unassigned", "ref": "acme/app#12", "at": "2026-12-15T10:10:00Z" })
+    );
+    assert_eq!(work_item_json(14)["state"], "new");
+    let states = ada_side
+        .az_calls()
+        .into_iter()
+        .filter(|(args, _)| args[..2] == ["boards", "query"] && args[2].contains("[System.State]"))
+        .map(|(args, _)| args[2].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert!(
+        states[0].contains("[System.Id] IN (9, 12, 14)"),
+        "{states:?}"
+    );
+    assert!(!states[0].contains("@Me"), "{states:?}");
+    let moved = ada_side
+        .requests()
+        .iter()
+        .filter(|r| r.state == RequestState::DoneElsewhere)
+        .count();
+    assert_eq!(moved, 2);
+}
+
+/// Done-elsewhere requests (#2892) are left out of the Inbox's counts: the digest's, triage's,
+/// and the list's by default; a new direct ask about it, made after the read that moved it,
+/// brings one back to wait for Alice, and a later read of its still-merged pull request
+/// leaves it there.
+#[tokio::test]
+async fn done_elsewhere_requests_are_left_out_of_counts_and_a_new_direct_ask_brings_one_back() {
+    use crate::inbox::State as RequestState;
+    use crate::inbox::digest::Digest;
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let threads = [
+        thread(
+            "12",
+            "review_requested",
+            widgets,
+            "PullRequest",
+            12,
+            "2026-12-15 08:55",
+        ),
+        thread(
+            "13",
+            "review_requested",
+            widgets,
+            "PullRequest",
+            13,
+            "2026-12-15 08:56",
+        ),
+    ];
+    serve(&alice, "Tue, 15 Dec 2026 08:56:00 GMT", &threads);
+    alice.github_also(json!({ "things": {
+        "contoso-labs/widgets#12": {
+            "type": "PullRequest", "state": "MERGED", "mergedAt": iso("2026-12-15 09:30"),
+        },
+        "contoso-labs/widgets#13": { "type": "PullRequest", "reviewers": ["octo"] },
+    }}));
+    alice.at("2026-12-15 09:00").await;
+    alice.at("2026-12-15 10:00").await;
+    let merged = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(merged.state, RequestState::DoneElsewhere);
+    assert!(merged.put_away() && !merged.needs_triage());
+    let requests = Requests::load(&alice.profile).unwrap();
+    let digest = Digest::build(&requests, 0, false, secs_at("2026-12-15 10:00"));
+    assert_eq!((digest.arrived, digest.untriaged), (1, 1));
+    let listed: Vec<String> = crate::inbox::view::sorted(&requests.requests)
+        .into_iter()
+        .filter(|r| !r.put_away())
+        .map(|r| r.id.clone())
+        .collect();
+    assert_eq!(listed, [alice.about(&pull(WIDGETS, 13)).id]);
+    // The panel's counts and the Inbox's badge (its waiting count) leave it out.
+    let counts = crate::inbox::view::counts(&requests.requests, secs_at("2026-12-15 10:00"));
+    let total: u64 = counts.values().filter_map(Value::as_u64).sum();
+    assert_eq!(total, 1);
+    assert!(!counts.contains_key("done_elsewhere"));
+
+    // A new review request, after the read that moved it.
+    let mut again = thread(
+        "12",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 10:20",
+    );
+    let url = again["subject"]["url"].clone();
+    again["subject"]["latest_comment_url"] = url;
+    serve(&alice, "Tue, 15 Dec 2026 10:20:00 GMT", &[again]);
+    alice.at("2026-12-15 10:25").await;
+    let back = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(back.id, merged.id);
+    assert_eq!(back.state, RequestState::Waiting);
+    assert_eq!(back.done_elsewhere, None);
+    assert!(back.needs_triage());
+    let asked = back.back.as_ref().unwrap();
+    assert_eq!(
+        (asked.kind, asked.at),
+        (Ask::ReviewRequest, secs_at("2026-12-15 10:20"))
+    );
+
+    // Read again, its pull request merged before it came back: it stays.
+    let before = alice.graphql_calls().len();
+    alice.at("2026-12-15 11:30").await;
+    assert_eq!(alice.graphql_calls().len(), before + 1);
+    let still = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(still.state, RequestState::Waiting);
+    assert_eq!(still.elsewhere.read, Some(secs_at("2026-12-15 11:30")));
+}
+
+/// Bringing a request back from done elsewhere (#2892), through the unignore path, holds: reads
+/// of its pull request closed before then leave it, and so does one that finds it reopened.
+/// Only what happens after it came back, its pull request merging after the reopen, moves it
+/// again.
+#[tokio::test]
+async fn bringing_a_request_back_from_done_elsewhere_holds_until_something_new_happens() {
+    use crate::inbox::State as RequestState;
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let asked = thread(
+        "12",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 08:55",
+    );
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &[asked]);
+    let pull_request = |state: &str, more: Value| {
+        let mut thing = json!({ "type": "PullRequest", "state": state, "reviewers": ["octo"] });
+        for (key, value) in more.as_object().unwrap() {
+            thing[key] = value.clone();
+        }
+        json!({ "things": { "contoso-labs/widgets#12": thing } })
+    };
+    let closed_at = json!({ "closedAt": iso("2026-12-15 09:30") });
+    alice.github_also(pull_request("CLOSED", closed_at.clone()));
+    alice.at("2026-12-15 09:00").await;
+    alice.at("2026-12-15 10:00").await;
+    let id = alice.about(&pull(WIDGETS, 12)).id;
+    assert_eq!(
+        alice.about(&pull(WIDGETS, 12)).state,
+        RequestState::DoneElsewhere
+    );
+
+    Requests::update(&alice.profile, |requests| {
+        requests.unignore_at(&id, secs_at("2026-12-15 10:05"))
+    })
+    .unwrap();
+    let brought = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(brought.state, RequestState::New);
+    assert_eq!(brought.done_elsewhere, None);
+    assert_eq!(brought.elsewhere.back, Some(secs_at("2026-12-15 10:05")));
+
+    // Still closed, as when it moved: it stays.
+    alice.at("2026-12-15 11:10").await;
+    let request = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(request.state, RequestState::New);
+    assert_eq!(request.elsewhere.read, Some(secs_at("2026-12-15 11:10")));
+
+    // Reopened: it stays; then merged after it came back: it moves again.
+    alice.github_also(pull_request("OPEN", json!({})));
+    alice.at("2026-12-15 12:15").await;
+    assert_eq!(alice.about(&pull(WIDGETS, 12)).state, RequestState::New);
+    let merged_at = json!({ "mergedAt": iso("2026-12-15 12:30") });
+    alice.github_also(pull_request("MERGED", merged_at));
+    alice.at("2026-12-15 13:20").await;
+    let moved = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(moved.state, RequestState::DoneElsewhere);
+    let done = moved.done_elsewhere.unwrap();
+    assert_eq!(
+        (done.reason, done.at),
+        (crate::inbox::Reason::Merged, secs_at("2026-12-15 12:30"))
+    );
+    assert_eq!(moved.elsewhere.back, None);
+}
+
+/// A request whose first GitHub notification is a comment on a review request (#2892) asks
+/// for the review all the same: the comment doesn't ask again, but once the review request is
+/// gone, the request moves with review_not_requested.
+#[tokio::test]
+async fn a_comment_on_a_review_request_counts_the_review_done_elsewhere_reads() {
+    use crate::inbox::State as RequestState;
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let mut commented = thread(
+        "12",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 08:55",
+    );
+    commented["subject"]["latest_comment_url"] =
+        json!("https://api.github.com/repos/contoso-labs/widgets/issues/comments/7");
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &[commented]);
+    alice.github_also(json!({ "things": {
+        "contoso-labs/widgets#12": { "type": "PullRequest", "reviewers": ["ben"] },
+    }}));
+    alice.at("2026-12-15 09:00").await;
+    let request = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(request.items[0].ask, None);
+    assert_eq!(request.items[0].standing_ask, Some(Ask::ReviewRequest));
+
+    alice.at("2026-12-15 10:00").await;
+    let moved = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(moved.state, RequestState::DoneElsewhere);
+    let reason = moved.done_elsewhere.unwrap().reason;
+    assert_eq!(reason, crate::inbox::Reason::ReviewNotRequested);
+}
+
 /// A work item of the fake az's Azure Boards, assigned to `assigned`, changed at `changed` by
 /// `by`.
 fn work_item(id: u64, assigned: &str, changed: &str, by: &str) -> Value {
@@ -1431,6 +1985,33 @@ fn looks_come_more_often_while_away_and_less_often_after_a_quiet_while() {
     assert_eq!(pace(1, true, false), 60);
     assert_eq!(pace(30, false, true), 3600);
     assert_eq!(pace(120, false, true), 7200);
+}
+
+/// A source's failed look is kept with why and when (#2621), so the Inbox's list shows it apart
+/// from an empty Inbox, and the next look that reads it all forgets it.
+#[tokio::test]
+async fn a_failed_look_is_kept_until_a_look_reads_the_source_again() {
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    alice.at("2026-12-15 09:00").await;
+    let state = alice.state();
+    let checked = state.checked(Source::Github);
+    assert_eq!(checked.last, Some(secs_at("2026-12-15 09:00")));
+    let failed = checked.failed.expect("the failed look is kept");
+    assert_eq!(
+        (failed.at, failed.partial),
+        (secs_at("2026-12-15 09:00"), false)
+    );
+    assert!(!failed.why.is_empty());
+    assert_eq!(state.checked(Source::Teams).failed, None);
+
+    serve(&alice, "Tue, 15 Dec 2026 09:30:00 GMT", &[]);
+    alice.at("2026-12-15 09:30").await;
+    let state = alice.state();
+    let checked = state.checked(Source::Github);
+    assert_eq!(checked.last, Some(secs_at("2026-12-15 09:30")));
+    assert_eq!(checked.failed, None);
 }
 
 /// Teams: Alice's own message in a chat, and her reply in a channel's thread, answer what was

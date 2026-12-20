@@ -20,8 +20,13 @@ Two labels mark a rule that isn't the whole story yet:
 
 - **Proposed**: the research disagrees with how Proofkin works today and the owner hasn't
   decided. The rule is written as proposed, the rule it would replace stays in force, and
-  nothing changes until the owner decides. They are gathered under
-  [Proposed rules](#proposed-rules).
+  nothing changes until the owner decides. No rule is proposed now: the three from
+  [#2565](https://github.com/mcbelton/proofkin/issues/2565) were adopted on 2026-12-14. A busy
+  button `aria-disabled` with its focus kept, and an incomplete form's primary action left
+  enabled (#2670), are in [Components](#components), [Live data](#live-data) and
+  [Forms](#forms); the plan editor as a routed page of its own, `#plan/edit` (#2671), is in
+  [Layout](#layout) and [Forms](#forms); friction tiered by recoverability (#2672) is
+  [Principle 3](#principles) and [Security-sensitive UX](#security-sensitive-ux).
 - **To follow**: the rule needs a control or a state the UI doesn't have yet (each is a
   follow-up issue). Build it to this rule when it lands, and until then don't describe it as
   there.
@@ -193,23 +198,49 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     the rest are. `tests/button_icons.test.cjs` fails on a name the stylesheet doesn't draw
     (which would show a filled square), on an icon nothing uses, and on an icon on a words-only
     button.
-- **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
-  Skipped, Cancelled. Text always, color second. Running means work happens for it now
-  (a model or a check). A step that hasn't started says Waiting in gray. When a step
-  is underway but only waits, its badge and the chip's accessible name say what it waits
-  for: teal for GitHub, the merge, a retry, another peer, or a free slot; amber for a
-  person or a sign-off. The badge's tooltip keeps the details.
+- **Status chips** (`.status`, drawn only by `statusNode()` in `ui/app/12-status.js`): each
+  is an icon and its status's word, in its color. Text always, color second. Running means
+  work happens for it now (a model or a check). A step that hasn't started says Waiting in
+  gray. When a step is underway but only waits, the words beside its chip
+  (`.status-detail`) say what it waits for: GitHub, the merge, a retry, another peer, or a
+  free slot. The chip's tooltip keeps the details. A label that isn't a status (a check's
+  result, a kind, an access level) is a `.tag`, never a `.status`.
   - **One closed vocabulary.** Keep what a part is doing (its lifecycle: Waiting, Running,
     Paused) apart from how it ended (its outcome: Done, Failed, Skipped, Cancelled), with one
     word, one icon and one color per state, the same on a card, the summary strip, the graph
     and the feed. A new word is a new state, never a synonym: two words make the owner wonder
-    whether they are two states. *To follow:* Paused (it
-    resumes) and Skipped (it won't run) share a chip today; give them their own, and add
-    **Needs you**, **Timed out**, **Cancelling** and **Lost contact**. Lost contact is never
-    Failed: the work may be running still, and calling it failed invites a second run.
+    whether they are two states. The server gives each task, graph step and run summary its
+    `state` in this set (`src/status.rs`), and a run's steps rolled up as `{worst, text}`;
+    the page defines it once (`statusSet()` in `ui/app/12-status.js`), worst first:
+
+    | State | Word | Icon | Color | It means |
+    |---|---|---|---|---|
+    | `failed` | Failed | ✕ | danger | It ended with an error of its own. |
+    | `timed_out` | Timed out | ◔ | danger | Its `timeout=` stopped it. Never shown as Failed. |
+    | `lost_contact` | Lost contact | ↯ | warn | Its peer went away (the connection dropped, or it stopped or went offline), and the work may be running still. Never shown as Failed. |
+    | `needs_you` | Needs you | ! | warn | It waits for its owner: a sign-off, a person's look at its pull request, a merge left to them, held, or theirs to make, a question. |
+    | `cancelling` | Cancelling… | ◌ | warn | A stop was asked for and the peers running its work haven't all confirmed it. |
+    | `paused` | Paused | ‖ | warn | It doesn't run now and resumes: its owner paused it or its plan, or it waits for its peer to resume. |
+    | `running` | Running | ▸ | accent | Work happens for it now (a model or a check). |
+    | `waiting` | Waiting | ⋯ | gray | It hasn't started, or it is underway but only waits (GitHub, a slot, a peer). |
+    | `resumed` | Resumed | ↻ | info | The page's own: a later run of its plan took the step up. |
+    | `cancelled` | Cancelled | ⊘ | warn | A person or its plan stopped it. |
+    | `skipped` | Skipped | » | gray | It won't run: a step it needed didn't succeed. |
+    | `done` | Done | ✓ | success | It finished. |
+
+    Paused (it resumes) and Skipped (it won't run) are two chips. Timed out and Lost contact
+    are never Failed: lost contact means the work may be running still, and calling it failed
+    invites a second run. The chip's tooltip keeps the details. In forced colors a chip keeps
+    its icon, its word and a border: the text and the icon stay when the colors go. The
+    status in Tasks, the feed, the Inbox and the step and plan cards is always this chip. The
+    UX check's rule 7 (`e2e/ux/status-vocabulary.mjs`) gates: it fails a chip whose state
+    isn't in the set, whose words aren't its state's word or whose icon isn't its state's, a
+    word drawn in two colors or with two icons on one screen, and two words sharing an icon.
   - **Roll up to the worst child, in words, most severe first.** A plan's card says "1 failed
-    · 2 need sign-off · 5 done", not "Running" because one part is. A count with no word,
-    or only a color, says nothing to a screen reader or a colorblind owner.
+    · 2 need you · 5 done", not "Running" because one part is (`statusRollUp()` on the page,
+    `roll_up()` in `src/status.rs` on the server). The parts are counted in the table's
+    order, worst first. A count with no word, or only a color, says nothing to a screen reader
+    or a colorblind owner.
   - **Failures first, recovery beside them.** A plan that finished or paused opens with its
     failed and needs-action steps expanded and the passed ones collapsed. Each failed step
     shows its error, one recovery button and a link to itself, so the owner can paste it to
@@ -220,11 +251,11 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     keeps moving can't be read, and one that keeps the wheel traps the page.
   - **Cancel, Hold and Re-run are staged.** Say what stops and what is kept, and offer the
     gentler option first (**Hold** before **Cancel**). A stop that has to reach several
-    peers reads "Cancelling…" per part until each confirms, names those still stopping, and
-    offers **Force stop** after a stated time. Resume says what it keeps: "Resume from
-    step 4 · 3 finished steps kept". Why: a stop that says "Cancelled" while a peer still works
-    invites a second run. *To follow:* the per-part "Cancelling…" and **Force
-    stop**.
+    peers reads "Cancelling…" (its status chip) until each confirms, names those still
+    stopping, and offers **Force stop** after a stated time. Resume says what it keeps:
+    "Resume from step 4 · 3 finished steps kept". Why: a stop that says "Cancelled" while a
+    peer still works invites a second run. *To follow:* naming the parts still stopping, and
+    **Force stop**.
   - **An approval gate shows its policy, its reason, its consequence and its lifecycle
     before its buttons.** Name the buttons by their outcome ("Approve and merge"), show a
     deadline or "no deadline", and then say "Timed out" when it
@@ -484,8 +515,8 @@ deserves. The policies are in [docs/inbox.md](inbox.md#policies) and the Stand-i
   `practice`, `ask`, `auto`), per repository and per action: "review: ask · approve: auto in
   contoso-labs/widgets". Why: a policy the owner can't see on the thing it governs is a policy
   they forget. A new repository or handler starts at `practice` or `ask`, and raising a level
-  is a deliberate step (see [Settings](#settings)). `practice` is a dry run: its draft says
-  "Practice: nothing is posted".
+  is a deliberate step (see [Settings](#settings)). `practice` is a dry run: its draft carries
+  the ribbon "PRACTICE – nothing is sent" (see [8.9](#security-sensitive-ux)).
 - **Every `auto` path has a stop and a log, and the stop reaches sub-work.** *To follow:* a
   **Stop all auto handlers** control in the Inbox's head and in Settings; Cancel and Hold
   that reach every peer and squad step; **What your handlers did**, a list of every
@@ -508,17 +539,20 @@ deserves. The policies are in [docs/inbox.md](inbox.md#policies) and the Stand-i
   likely first, or queue it for the owner. Never guess a consequential action: a wrong guess
   acts in the owner's name.
 - **Label AI authorship where it is read and where it is sent, and make a draft look unlike
-  a sent item.** A draft says "Draft – nothing sent" and shows its audience. A posted item
+  a sent item.** A draft says "Draft – nothing sent" and shows its audience; a practice draft
+  says "PRACTICE – nothing is sent" and a live place "LIVE – posts as *name*". A posted item
   says "Posted by Stand-in for you, 09:41" with its AI label (the label
-  [docs/inbox.md](inbox.md) promises on everything a handler posts). Words and an icon, never
-  only color or position: the failure to prevent is a draft read as sent, or a sent message
-  read as a draft.
+  [docs/inbox.md](inbox.md) promises on everything a handler posts). Words and an icon in an
+  element of their own (`trustLabel` in `ui/app/10-core.js`), never only color or position
+  and never part of the drafted text: the failure to prevent is a draft read as sent, or a
+  sent message read as a draft.
 - **Make correction cheap.** **Edit**, **Undo** and **Retry** sit next to generated content.
   Acknowledge feedback and say what it changes: a grade says "Counts toward triage accuracy;
   doesn't change triage". An error is repaired in plain words, not apologised for. Why: once
   correcting costs more than doing it by hand, the owner stops correcting.
 - **Design review as a task, and expect over-trust.** A sign-off card inlines the diff
-  summary, the check results and the source links, and marks what it couldn't verify. Why: a
+  summary, the check results and the source links, and marks what it couldn't verify. It
+  shows what the approval is bound to (see [8.5](#security-sensitive-ux)). Why: a
   card that only asks "Approve?" gets approved unread. *To
   follow:* count how often an approval is given unchanged and untouched, and treat a rate
   near 100% as a warning, not a success.
@@ -577,11 +611,15 @@ what the page shows true, still while someone reads it, and honest when it can't
   comes from `busyButton()` and stays the same across retries until one succeeds. The agent
   acts once for a key: a repeat with it gets the first answer, and one sent while the first
   still runs is refused with 409 (`src/ui/idempotency.rs`).
-- **Needs you is a state of its own.** *To follow:* work that waits for the owner is pinned
-  above everything else, says in itself what it is, where, why, since when and what to
-  decide, and can't be dismissed until it is resolved. Tasks groups it under **Needs you**
-  today; the follow-up makes it a lifecycle state and a strip. Why: what waits for the owner
-  is the one thing the page must not let them miss.
+- **Needs you is a state of its own.** Its chip says **Needs you** wherever the work waits for
+  the owner. The **Needs you** strip (`ui/app/27-needs-you.js`, #2619) pins it at the top of
+  the tasks pane, above the approvals, the Inbox and Tasks, headed "N need you": approvals,
+  merge holds, merges left to you or yours to make, steps that need a person, plans whose start
+  waits on you, and Inbox requests, sign-offs and drafts to grade. Each row says what, where, why and since when, with the Needs you chip
+  (never Failed), and goes to it; sign-offs and merges first, then questions, then grading,
+  each oldest first, and past five the rest fold under "N more". It has no dismiss and no
+  collapse: a row goes once it is resolved. Tasks still groups such work under **Needs you**.
+  Why: what waits for the owner is the one thing the page must not let them miss.
 - **Layer background completion, quietly.** An in-page summary first; a count in the tab's
   title while the tab is hidden; a system notification only for **Needs you** and for work
   that finished, with permission asked from a click, never on load. Hidden tabs close the
@@ -595,21 +633,26 @@ what the page shows true, still while someone reads it, and honest when it can't
   approval changes while it is open, say "Updated 12:04 · Review changes" and don't swap it
   silently: a click on the old button must not approve the new content (the Inbox's sign-off
   already names the change's SHA-256 and refuses another).
-- **A real pause for live updates.** *To follow:* a **Pause live updates** button
-  (`aria-pressed`) that covers the feed, Tasks and the run stats, and reads "Paused · 3
-  updates waiting" (WCAG 2.2.2: information that updates by itself for more than 5 seconds
-  needs a way to pause it).
+- **A real pause for live updates.** The top bar's **Pause live updates** button
+  (`aria-pressed`) holds what the event stream brings the feed, Tasks and the evidence runs,
+  a reconnect's new state too, and stops the Tasks pane's running times; while it is pressed,
+  the bar and each part read "Paused · 3 updates waiting". The owner's own message and the Ask
+  conversation still show. Resume applies what waited in the order it came, with no toasts
+  (WCAG 2.2.2: information that updates by itself for more than 5 seconds needs a way to
+  pause it).
 - **Announce transitions, not ticks.** A polite status says only that a part finished or
   failed, that something entered or left **Needs you**, or that the connection was lost or
   came back, and joins a burst ("4 steps finished"). A live region holds no elapsed time, no
   percentage and no button. A newest-first feed is `role="feed"`. Why: a screen reader that
   says every tick can't say anything else.
-- **Stale data and a lost connection are visible states.** Show how fresh a view is ("Live ·
-  updated 12:04:31"). On a lost event stream keep the cards, mark them "last seen" and show
-  one banner, "Reconnecting…", that clears itself (the header's connection pill says
-  "Reconnecting…" today). Work out elapsed time from timestamps, not from a counter that
-  stopped with the stream. Why: an old view that looks live is believed. *To follow:* the
-  "last seen" marks and the freshness stamp.
+- **Stale data and a lost connection are visible states.** Show how fresh a view is: the
+  feed, Tasks and Evidence runs each say "Live · updated just now", then the time (through
+  `stamp()`), and a hidden tab shown again reads its state and says "updated just now". On a
+  lost event stream keep the cards, mark them "Last seen 12:04" and show one banner, with the
+  **Lost contact** status (never Failed) and "Reconnecting…", that clears itself once the page
+  has the agent's state again (the header's connection pill announces the change; the banner
+  isn't a second live region). Work out elapsed time from timestamps, not from a counter that
+  stopped with the stream. Why: an old view that looks live is believed.
 - **Reduce motion without freezing the "alive" signal.** Under `prefers-reduced-motion`, a
   running part shows a still icon and ticking elapsed text rather than nothing. Keep about
   3 animations running on a screen at most. Why: a still screen reads as a stuck run.
@@ -620,26 +663,61 @@ The Inbox ([docs/inbox.md](inbox.md)) is a queue of what people ask the owner fo
 risk is a queue that hides what matters or looks emptier than it is.
 
 - **Queue by who must act.** Sections: **Needs you**, **Handlers working**, **Snoozed**,
-  **Ignored**. Only **Needs you** drives badges and the tab title. Rank it by what it blocks:
-  sign-offs and merges, then replies, then grading. New arrivals show "3 new – show" and never
-  reorder rows under the pointer or focus. Why: a badge that counts everything stops meaning
-  anything. *To follow:* **Handlers working** and **Snoozed**;
-  today the Inbox has the requests' states (`waiting`, `new`, `triaged`, `ignored`).
+  **Ignored**. Only **Needs you** drives badges and the tab title, and it is also in the "N
+  need you" strip above the Inbox (see [Live data](#live-data)). Rank it by what it blocks:
+  sign-offs and merges, then replies, then grading. A request done elsewhere has left
+  **Needs you**: it shows an outcome chip with its reason ("Done elsewhere: merged") and
+  counts in no badge or count. Why: a badge that counts everything stops meaning
+  anything. *To follow:* **Handlers working**; today the Inbox has the requests' states
+  (`waiting`, `new`, `triaged`, `done_elsewhere`, `ignored`), and **Snoozed** folds those
+  snoozed apart.
+- **Rows stay compact; a request reads in its pane**
+  ([#2893](https://github.com/mcbelton/proofkin/issues/2893)). A row is one line or two: what
+  it is about, a reason chip, where, when and how many messages, and its state or outcome chip.
+  Selecting it opens one reading pane beside the list on a wide panel and under its row on a
+  narrow one, with everything else, as the stand-in's Messages workspace does. The arrow keys
+  move between rows only while a row has focus; Enter opens the pane and Escape goes back to
+  the row. Why: a queue of full cards shows a handful of requests at a time, and the owner
+  scans before they read.
 - **Every row says why it is there and what became of it.** A reason chip ("Mentions you in
   #widgets", "Review requested") and an outcome chip ("practice draft", "auto – done
   09:41"), both words, both filterable. Why: the owner decides faster, and checks what a
-  handler did without opening it.
+  handler did without opening it. Today a request's row has its reason chip and, done
+  elsewhere, its outcome ("Done elsewhere: merged"). *To follow:* a handler's outcome on the
+  row, and filters by reason and outcome.
+- **Fold like requests into a group, and fix the cause there.** Requests with the same reason,
+  repository or place, state and triage outcome show as one row saying how many and why ("110
+  review requests in widgets · no handler takes pull request reviews there"), newest first
+  inside, folded while it holds more than three. It offers the fix of their cause where one
+  exists, which opens the form filled in and saves nothing until the owner saves ("Add a
+  pr-review handler for widgets…"), **Snooze all N…**, and **Ignore all N**, which asks first,
+  naming the count, and leaves **Undo** where the group was. Why: a hundred alike rows hide the
+  few that differ, and they share one cause the owner can fix once.
 - **Snooze before Ignore, and let an ignored request return on a new direct ask.** A
   request the owner ignored comes back when someone asks them directly again (a new
   @mention, a new review request, a new 1:1 message about it or a new assignment), is
   triaged again, and says so ("Back: Bob asked you again, 09:41"); ordinary chatter doesn't
-  bring it back ([docs/inbox.md](inbox.md#requests)). *To follow:* **Snooze**. Either way,
-  **Undo** stays inline on the row that was ignored or snoozed, not in a toast alone. Why:
-  most of what the owner puts off they mean to come back to, and Ignore is for good.
+  bring it back ([docs/inbox.md](inbox.md#requests)). **Snooze** puts a request off until a
+  time, or until there's new activity, and it comes back on its own
+  ([#2621](https://github.com/mcbelton/proofkin/issues/2621),
+  [docs/inbox.md](inbox.md#a-snoozed-request)). Either way, **Undo** stays inline on the row
+  that was ignored or snoozed, not in a toast alone. Why: most of what the owner puts off they
+  mean to come back to, and Ignore is for good.
 - **Bulk actions act only on rows that are both selected and visible, and say how many.**
-  "Ignore 4 requests"; "4 of 12 shown selected · 3 hidden by filters". A filter that hides
-  a selected row deselects it. A list of rows with buttons in them is a list, not an ARIA
-  listbox. Why: acting on rows the owner can't see is acting without their knowing.
+  "Ignore 4 requests"; "Triage 4 again"; "4 of 12 shown selected · 3 hidden by filters". A
+  filter that hides a selected row deselects it. One call takes the IDs and answers for each,
+  so the bar says what was acted on and what wasn't, and why. A bulk Ignore of more than one
+  asks first, naming the count, as it settles requests the owner may not have opened, and
+  leaves **Undo** inline in the bar. A list of rows with
+  buttons in them is a list, not an ARIA listbox. Why: acting on rows the owner can't see is
+  acting without their knowing.
+- **A long list is paged, and live updates don't move it.** The list shows the first 50 rows
+  or groups, then **Show 50 more**, which keeps the focus. A live update shows "3 new – show"
+  and never reorders or removes the rows under the pointer or the focus. Why: a row that moves
+  as the owner clicks is the wrong row acted on.
+- **Up and Down move between rows while focus is in the list.** **Enter** opens the reading
+  pane and **Escape** goes back to its row. These keys are scoped to the list, as the next
+  rule says.
 - **Single-key shortcuts are scoped, or can be turned off, and are listed.** A key that
   types a character (WCAG 2.1.4, level A) only works while focus is in the control it
   belongs to, or can be turned off or remapped. List them in a "?" dialog and in
@@ -649,9 +727,9 @@ risk is a queue that hides what matters or looks emptier than it is.
 - **Four different empty states: loading, empty, nothing found, and a source that failed.**
   An error is never "inbox zero". "Nothing waits for you · checked 09:42 · Teams, GitHub OK"
   is not "Teams couldn't be read: Retry", and the second is an alert that names the source.
-  A filter that finds nothing says so and offers **Clear**. Why: an empty list after a failed
-  read says all is well when nothing was checked. *To follow:* the Inbox's four
-  states in full.
+  A filter that finds nothing says so and offers **Clear filters**. Why: an empty list after a
+  failed read says all is well when nothing was checked. The Inbox shows each of the four
+  ([docs/inbox.md](inbox.md#what-the-panel-says-when-it-lists-nothing)).
 
 ## Forms
 
@@ -834,10 +912,25 @@ acts in the owner's name, so each says what it changes and how to take it back.
   and offers **Undo**; making things safer applies at once. Shortening a retention period
   says what it deletes ("Deletes 214 entries on Save") and offers **Export** first. Why: more
   power is where a slip costs most, and less costs nothing to apply.
-- **Show where a value comes from.** *To follow:* wherever a value can be overridden, say
-  **Inherited** ("Default: ask") or **Modified** ("Set for this repo"), offer **Reset**,
-  and give settings search a Modified filter. Why: a value the owner didn't set and can't
-  trace is one they can't trust.
+- **Show where a value comes from.** Wherever a value can be overridden, say where it comes
+  from: its default ("Default: ask"), **Set for this repository** (or peer, folder, handler,
+  agent) with what Reset gives it and a **Modified** badge when it differs, or **Inherited
+  from** the setting named. Each set value has its own **Reset**, and Settings search has a
+  **Modified only** filter. They show on Where CI's checks run and each folder's (with a menu
+  that sets that folder's own), on each allowlist entry's grants, and under each Inbox
+  handler's facts, from the origins the API serves (#2622, `src/overrides.rs`): an Inbox
+  handler's `policy_origins`, an allowlist entry's `origins` and each folder's in
+  `GET /api/plans/checks`, each with its `source` (`default`, `set` or `inherited`),
+  `fallback`, `modified` and `shown` words; and their Reset endpoints
+  (`POST /api/inbox/actions/{kind}/reset`, `/api/trust/{id}/reset`,
+  `/api/plans/checks/reset`). A Reset that lowers what is allowed applies at once; one that
+  raises it (its default gives more than the value set) asks first, naming the effect. The
+  filter applies when it is ticked or the search changes, not after a Reset, so the setting
+  just reset keeps its place and the focus. Why: a value the owner didn't set and can't trace
+  is one they can't trust. *Followed* (5.3, [#2622](https://github.com/mcbelton/proofkin/issues/2622)):
+  each override says "Default: ask", "Set for this repository" or "Inherited from Merging",
+  has its own **Reset**, and the Settings search has a **Modified** filter
+  ([Settings](settings.md#inherited-modified-and-reset)).
 - **State the precedence.** For a preference the most specific scope wins (a repository's
   over the handler's); for a safety limit the most restrictive wins (a forbidden approval
   beats a repository's `auto`: [docs/inbox.md](inbox.md#approvals)). Say what limits a
@@ -851,12 +944,21 @@ acts in the owner's name, so each says what it changes and how to take it back.
   touches new items or existing ones too, and whether it can be undone: "Approves pull
   requests in contoso-labs/widgets while you are away. Applies to new requests only." Why: a
   name alone doesn't say what turning it on will do.
-- **A readable history of changes.** *To follow:* each change with who and where ("Changed by
-  you yesterday 09:00 · UI") and **Restore**. Why: "who turned this on?" is the first
-  question after a surprise.
-- **Remote access is visible and revocable.** *To follow:* a list of connected devices with
-  **Revoke**, a step-up re-authentication to turn it on, and a banner that stays while it
-  is exposed. Why: a forgotten device is an open door to everything that acts as the owner.
+- **A readable history of changes.** Each change with who and where ("Changed by
+  you yesterday, 09:00 · web UI") and **Restore previous value**, refused with why once the
+  setting changed again since: Settings shows the last change on each Inbox handler, the
+  stand-in and each allowlisted peer, with **History…** to list and restore
+  ([Settings history](web-ui.md#settings-history)).
+  Why: "who turned this on?" is the first question after a surprise. *Followed* (5.7,
+  #2622): the last 20 changes per setting are kept ([The change history](settings.md#the-change-history)).
+- **Remote access is visible and revocable.** Settings › Remote access › **Signed-in
+  devices** lists each device signed in, with how it signed in, when it was first and last
+  seen, and **This device** marked; **Revoke** on a row and **Revoke all others** sign out at
+  once on the agent, ask first as neither can be undone, and the list then shows what the
+  agent says is left (#2622). *Followed in part* (5.8): the device list is described in
+  [Remote access devices](settings.md#remote-access-devices); *to follow:* a step-up
+  re-authentication to turn remote access on, and a banner that stays while it is exposed.
+  Why: a forgotten device is an open door to everything that acts as the owner.
 
 ## Sections
 
@@ -1000,9 +1102,9 @@ WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
   and the designer's on the focused graph or node. A shortcut that works
   anywhere on the page needs a switch (see [Inbox and triage](#inbox-and-triage)).
 - **2.2.2 Pause, stop, hide (A):** what moves or updates by itself for more than 5 seconds
-  (the feed, a running part's animation, live stats) can be paused, stopped or hidden. The
-  pause is *to follow* (see [Live data](#live-data)); reduced motion is the floor, not the
-  answer.
+  (the feed, a running part's animation, live stats) can be paused, stopped or hidden: the
+  top bar's **Pause live updates** (see [Live data](#live-data)); reduced motion is the floor,
+  not the answer.
 - **2.4.11 Focus not obscured (minimum):** a focused control is never entirely hidden by
   something sticky or floating: the form footer, a toast, the sticky header of the table, an
   open dialog. Give scrolling areas `scroll-padding` for what sticks over them, and test
@@ -1021,9 +1123,14 @@ WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
   remembering, transcribing or solving something. Allow paste and a password manager in
   those fields. The keys and tokens typed into Settings for other services stay
   `autocomplete="off"` (see [Forms](#forms)): they aren't the owner's own sign-in.
-- The e2e UX check (`e2e/ux/`) checks what it can by machine, including rule 12 (untrusted
-  rendering, see [Security-sensitive UX](#security-sensitive-ux)), which gates. The rest is
-  checked by hand against the definition of done below.
+- The e2e UX check (`e2e/ux/`) checks what it can by machine. These rules gate: rule 5 (the
+  pause for live updates) and rule 11 (stale and disconnected states, see
+  [Live data](#live-data); `e2e/ux/live-data.mjs`), rule 7 (status vocabulary, see [Components](#components)),
+  rule 12 (untrusted rendering, see [Security-sensitive UX](#security-sensitive-ux)), rule 13
+  (AI, draft, practice and live labels; `e2e/ux/trust-labels.mjs`) and rule 14 (a stale
+  approval refused; `e2e/ux/stale-approvals.mjs`), both under
+  [Security-sensitive UX](#security-sensitive-ux). The rest
+  is checked by hand against the definition of done below.
 
 ## Security and trust in the UI
 
@@ -1051,7 +1158,9 @@ the owner. These rules assume the text is hostile and the owner is hurried.
     when the window ends, after which the action is final. An action is recoverable when the
     agent can restore it now, or with a short restore window that is simple to add (10
     minutes, like a deleted conversation). Where it lacks a restore path, add the window on the
-    server, not a confirm.
+    server, not a confirm. One exception: **Ignore all** on a group, and a bulk **Ignore** of
+    more than one selected request, ask first, naming the count and opening on **Cancel**,
+    because they settle requests the owner hasn't opened; their **Undo** still shows inline.
   - **An unrecoverable action, or one that leads to a merge,** keeps one in-page confirm
     that names the object and says what is lost and what stays, with the contract under
     [Dialogs](#dialogs). Releasing a hold is one.
@@ -1069,14 +1178,30 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   Settings › Stand-in shows the legs with the same chips and says how to drop one (see
   [docs/stand-in.md](stand-in.md#the-where-it-listens-tab)). Why: with all three, one message
   from a stranger can make Proofkin leak data or act in the owner's name.
-- **An approval is bound to what the owner saw.** The Inbox's sign-off names the change's
-  SHA-256 and is refused for another (see [docs/inbox.md](inbox.md#policies)); *to follow:*
-  the page says so where the owner signs off ("Approves exactly this text, from 09:41"), and
-  a change since then shows as changed, not as the same. Why: what is approved can change
-  between reading it and clicking.
-- **Standing approvals are scoped, shown and revocable.** *To follow:* an approval that
-  lasts ("Always allow X in repo Y") names its scope and its end, never comes pre-ticked,
-  and lists in one place where it can be taken back. Why: an approval nobody remembers giving
+- **8.5 An approval is bound to what the owner saw.** The sign-off, merge and send cards show
+  what the approval is bound to: the head SHA, or the exact text, its destination and its
+  audience. The card's data says so (`bound`), the page sends back the digest it showed, and
+  the server refuses one that is missing or changed with `"reason": "changed"`. The page then
+  says "Changed since you looked — review again", shows the card as changed, and offers no
+  **Retry**: nothing is approved until the owner has looked again (see
+  [docs/inbox.md](inbox.md#policies), [docs/trust.md](trust.md#showing-and-posting),
+  [docs/work-iq.md](work-iq.md) and [docs/plans.md](plans.md)). The card says what its
+  approval is bound to, in a label of its own next to the button, which the button's
+  description names: "Approves exactly head `1a2b3c4`: a newer push needs a new look" on a
+  sign-off or **Try the merge again**, "Approves exactly this text, to *where*, for *who*: any
+  change needs a new look" on a send. The e2e UX check's rule 14 gates the refusal: on any
+  screen where the agent refuses an approval as changed, an alert must say so, and the card
+  must not offer to **Retry** it. Why: what is approved can change between reading it
+  and clicking.
+- **8.4 Standing approvals are narrow, shown and revocable.** A sign-off card may offer
+  "Approve and always allow *action* in *repo* for 30 days". It is shown only where the server
+  offers it, never pre-ticked, and it names its action, its repository and its end. Each time
+  a standing approval is used, the server checks its action, its repository and its expiry;
+  one that has expired, or that names another action or repository, is not used. None is ever
+  offered, or accepted by the server, for merging to the default branch, for a new audience or
+  for wider access. Settings › Inbox › Standing approvals lists each with its action,
+  repository and end, and **Revoke**, which takes effect at once: its next use is refused
+  (see [docs/inbox.md](inbox.md#standing-approvals)). Why: an approval nobody remembers giving
   can't be taken back.
 - **8.7 Render untrusted request and peer text as inert.** Text from a request or a peer is
   third-party text that can carry prompt injection or exfiltration markup, such as a
@@ -1106,10 +1231,16 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   shows, and the CSP header is present. Follow-up of
   [#2565](https://github.com/mcbelton/proofkin/issues/2565), tracked in
   [#2624](https://github.com/mcbelton/proofkin/issues/2624).
-- **Practice and live look different.** *To follow:* a ribbon that stays on the screen while
-  the owner is in a place that acts live ("Live – acts in your name") or one that only
-  drafts ("Practice – nothing is posted"). Why: the same screen can do either, and the
-  owner must know which before they press.
+- **8.9 Practice and live look different.** A ribbon of words and an icon says which a card or
+  handler is: "PRACTICE – nothing is sent" on a practice draft and a practice handler, "LIVE –
+  posts as *account*" on a draft that posts once signed off, and "LIVE – posts to *where*" on a
+  live handler. A practice draft has no sign-off, and the server never sends a practice draft,
+  whatever the page shows. Taking a handler live asks first, naming where its real posts go and
+  opening on **Cancel**; the page sends that destination back, and if the agent's has changed
+  since, asks again with the new one. The e2e UX check's rule 13 gates the labels: words and an
+  icon, outside the drafted text, on every card that waits on the owner, and no practice card's
+  sign-off that can be pressed. Why: the same screen can do either, and the owner must know
+  which before they press.
 - **Raising a level is deliberate** (see [Settings](#settings)): no default, nested toggle
   or "apply to all" raises autonomy, and `approve=auto` for every repository stays refused.
   Why: autonomy raised by accident acts before anyone notices.
@@ -1155,6 +1286,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Remove host | Unrecoverable | Tabs at that host stop working |
 | Make a new token; stop connections | Unrecoverable | The old token is dead |
 | Replace or remove the Dev Tunnel | Unrecoverable | The tunnel is deleted |
+| Revoke a signed-in device; revoke all others | Unrecoverable | The device's session ends on the agent; it must sign in again |
 | Remove plugin; stop offering a server; remove skill; remove agent | Unrecoverable | Files or config are deleted |
 | Draft again; discard a draft; stop using; learn (a repository's skill) | Unrecoverable | Edits are lost, or the repository is read by the model |
 | Remove peer from the allowlist | Unrecoverable | It disconnects, and needs a new ticket to come back |
@@ -1162,6 +1294,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Let another person's peer act as you | Unrecoverable | Its tasks act with your sign-ins, and what they do can't be taken back |
 | Delete digital worker | Unrecoverable | Its profile goes: key, allowlist, shares and audit log |
 | Retire an agent; cancel an evaluation | Unrecoverable | It can't be made active again; the runs still out stop |
+| Delete a retired agent's releases, reports and builds 90 days from now | Unrecoverable | Opens on **Cancel**; nothing goes now, but the date can't be taken back |
 | Roll an agent forward or back | Unrecoverable | Its deployments restart and plans use the new release; going back is another roll, not a restore |
 | Accept a published report for an agent | Unrecoverable | It becomes active without an evaluation on your accounts |
 | Upgrade a peer now; take a peer offline now | Unrecoverable | The tasks it runs for peers stop |
@@ -1171,7 +1304,9 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Action | Tier | Why |
 | --- | --- | --- |
 | Remove handler | Recoverable | New 10-minute window: `POST /api/inbox/actions/{kind}/restore` puts it back where it was, after the same checks as adding one (a follow that stopped meanwhile stays stopped) |
+| Ignore all N (a group's, or the selected requests) | Recoverable | Asks first, naming the count and opening on **Cancel**, as it settles requests the owner hasn't opened; inline **Undo** on the group or bar sends `unignore` for the same IDs through `POST /api/inbox/bulk` |
 | Stop following; stop follow-through | Unrecoverable | No resume path |
+| Take a handler live | Unrecoverable | Opens on **Cancel** and names where its real posts go; a post can't be taken back |
 | Undo a handler's change | Unrecoverable | Undone once, never made again |
 | Remove a never-answer subject; remove a topic; remove a source | Unrecoverable | No restore path |
 | Replace a topic | Unrecoverable | The knowledge is lost |
@@ -1188,27 +1323,12 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Discard changes (closing a changed form dialog) | Unrecoverable | What was typed is lost; see principle 4 |
 | Close New from an idea | Unrecoverable | What was typed is lost if the tab is reloaded or closed |
 | Create repository and start (from an idea) | Unrecoverable | It is published |
+| Use a Factory agent's release for a session's work | Unrecoverable | The choice is recorded for the session; no restore path |
 | Reload Proofkin | Unrecoverable | Unsaved text in the tab is lost |
 
-A forgotten memory item and a deleted conversation have no confirm: they already have their
-inline **Restore** and **Undo**.
-
-## Proposed rules
-
-The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
-current design in two places the owner hasn't decided yet. Each is written above as
-**proposed**, changes no behaviour, and leaves the rule it would replace in force until the
-owner decides:
-
-| Proposed | Rule that stays for now |
-| --- | --- |
-
-The owner adopted two proposals on 2026-12-14, and they are no longer here: a busy button
-`aria-disabled` with its focus kept, and an incomplete form's primary action left enabled
-(#2670, in [Buttons](#components), [Live data](#live-data) and [Forms](#forms)), and friction
-tiered by recoverability (#2672, Principle 3 and [Security-sensitive UX](#security-sensitive-ux)).
-The full-size plan editor as a routed page of its own (`#plan/edit`, in [Layout](#layout) and
-[Forms](#forms)) was adopted too, and is no longer here either.
+A forgotten memory item, a deleted conversation and a deleted factory agent that was never
+released have no confirm: they already have their inline **Restore** and **Undo** (the agent's
+in the list row it left, for 10 minutes: `POST /api/factory/drafts/{name}/restore`).
 
 ## Theming
 
@@ -1245,10 +1365,11 @@ The full-size plan editor as a routed page of its own (`#plan/edit`, in [Layout]
 - [ ] A failed submit keeps what was typed and shows its error where the field is, and in a
       summary for a form of several fields.
 - [ ] What acts in the owner's name shows its policy as a chip; a draft says "Draft – nothing
-      sent", and what was posted says by whom and when, with its AI label.
+      sent" (a practice draft "PRACTICE – nothing is sent", a live place "LIVE – posts as
+      *name*"), and what was posted says by whom and when, with its AI label.
 - [ ] Live data doesn't move under the pointer, focus or an open decision, and announces
       transitions, not ticks. Anything that updates itself for more than 5 seconds can be
-      paused once the pause exists, and keeps a still signal under reduced motion.
+      paused with **Pause live updates**, and keeps a still signal under reduced motion.
 - [ ] Errors, warnings and completions are on the page, not only in a toast; a toast lasts at
       least 7 seconds and pauses on hover and focus.
 - [ ] Text from a request, a message or a peer is rendered with `textContent` and shown as

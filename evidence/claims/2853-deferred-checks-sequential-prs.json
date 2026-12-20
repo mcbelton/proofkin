@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "DEFERRED-CHECKS-SEQUENTIAL-PRS-2853",
+      "area": "evidence",
+      "claim": "A check that failed on its worker without the change too, or a check left to the pull request's CI, is decided only by the pull request step that ships its step's work: one of its folder that waits for it, with no earlier pull request step of that folder it waits for shipping it. In a folder's `work1 -> ship1 -> work2 -> ship2`, `ship1`'s passing CI leaves `work2`'s claims pending while `ship2` runs and unverified when `ship2`'s CI fails.",
+      "tests": [
+        "lib::runs::a_deferred_check_is_decided_only_by_the_pull_request_that_ships_its_work"
+      ]
+    }
+  ]
+}

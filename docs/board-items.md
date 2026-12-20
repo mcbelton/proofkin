@@ -5,7 +5,7 @@ profile's tracker by their status on the board, so you can plan from it: take th
 order, and start a plan on each with **Plan it** or **Draft with a model…**. This page covers
 what each row shows, the order of the rows, the filter, **Close…**, **Suggest next**, and the
 API behind them (#2812). How an item's sub-issues and needs are read, and what **Plan it**
-makes of them, are in the [README](../README.md#the-lifecycle-from-a-fresh-project-to-operations).
+makes of them, are in [The lifecycle](lifecycle.md).
 
 ## Labels on every row
 
@@ -43,6 +43,38 @@ it needs.
 type (*P1*, *bug*, *Sev2*), as before at once and from the items shown. The groups' counts
 follow it. Its hint says that it matches labels too.
 
+## Plan it and the plan conventions
+
+**Plan it** applies the plan conventions of the folder it plans in
+([`.proofkin/plan-conventions.md`](plan-conventions.md)) as it writes the plan, as **Draft with
+a model…** does, so the plan passes the plan check without a convention warning:
+
+- each step runs on the conventions' `squad:` (`#devboxes:proofkin`), else on
+  `#any:<folder>`, as before;
+- each model step gets the conventions' `verify:` checks;
+- the plan gets the `checks:` line the conventions set;
+- the conventions' `pr_labels:` go on the pull request ([Labels for pull
+  requests](plan-conventions.md#labels-for-pull-requests));
+- when the conventions ship through pull requests (`checks: ci` or `pr_labels:`), the plan
+  ends with one `ship after <its last steps> pr <squad:folder> <title>` step, so the work
+  reaches a pull request instead of staying on the workers' branches.
+
+With `squad: devboxes`, `checks: ci`, `verify: fmt, clippy` and `pr_labels: windows` in
+folder `app`, a bug item's step runs on `#devboxes:app` with `verify=fmt,clippy`, the plan
+gets `checks: ci` and a comment that names the conventions it applied, and it ends with one
+step after it, `pr #devboxes:app labels=windows`, titled from the issue. It is the plan the
+plan check's **Apply the conventions** gives for the plan **Plan it** wrote before (#2890).
+
+In a folder with no plan conventions, the plan is the one **Plan it** wrote before: steps on
+`#any:<folder>`, with no `verify=`, `checks:` line or pull request step. While the agent
+applies the conventions, the button is busy and ignores another click; if the request fails,
+the error shows in the item's row and the dialog stays open. The conventions shape the first
+plan only: the toast that opens it still asks you to review who does each step and how it is
+checked, followed by any notes, such as a squad the conventions name that the profile doesn't
+have, and the plan check
+([How the plan check warns](plan-conventions.md#how-the-plan-check-warns)) keeps comparing
+what you change with the conventions.
+
 ## Close… when nothing is left to plan
 
 An item still open whose sub-issues are all done, as listed under **All sub-issues done (N)**,
@@ -78,8 +110,8 @@ have written, so it is untrusted: the dialog shows it as plain text and never ac
 
 ## API
 
-Both calls answer errors as JSON `{"error": "…"}`, with the status code that says what was
-wrong.
+Both tracker calls answer errors as JSON `{"error": "…"}`, with the status code that says what
+was wrong.
 
 ### `POST /api/tracker/suggest`
 
@@ -135,3 +167,15 @@ Response: `{"closed": true, "repo": "owner/name", "number": N, "url": "…"}`.
 It answers **409** while any of the issue's sub-issues is open, and closes nothing. Close or
 plan those first. It answers 409 too when the issue has no sub-issues (close it on GitHub)
 or is closed already.
+
+### `POST /api/plans/conventions`
+
+What **Plan it** calls to apply the plan conventions to the plan it wrote. It changes nothing
+but the text it answers with.
+
+Request: `{"text": "…"}`, a plan.
+
+Response: `{"text": "…", "notes": ["…"]}`: the plan with the conventions of its steps'
+folders applied, read from the boss's clones once they are up to date, and what applying them
+couldn't do (a squad the profile doesn't have, conventions it left out). A plan that doesn't
+parse, or whose folders have no conventions, comes back as it was, with no notes.

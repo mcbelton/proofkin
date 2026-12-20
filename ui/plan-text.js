@@ -25,21 +25,23 @@ const planText = (() => {
   ];
   // Step options (before what to do), by the option they set. Repeating a list
   // option adds to it; the others take one value.
-  const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
+  const LISTS = new Map([["verify", "verify"], ["force", "force"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"], ["labels", "labels"], ["os", "os"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin", "access"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
-  // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system or search.
-  const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os"]);
+  // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system, search or access.
+  const NOT_IN_SIGNOFF = new Set(["verify", "force", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os", "access"]);
   // A team step is done and proven by the lead's team plan.
-  const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os"]);
+  const NOT_IN_TEAM = new Set(["verify", "force", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os", "access"]);
+  // A step that only reads (access=read) has its model read its folder: nothing it applies, runs or reaches.
+  const NOT_WITH_ACCESS = ["verify", "force", "attempts", "apply", "base", "mcp"];
   const IN_PR = new Set(["timeout", "issue", "reviewers", "approvers", "labels", "update", "comments", "ci", "draft", "merge", "delegate"]);
   // A @workiq step asks Microsoft 365 for an answer: context, never proof. Its agent= is a Work IQ
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
   const WORKIQ = "@workiq";
-  const NOT_IN_WORKIQ = new Set(["verify", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os"]);
+  const NOT_IN_WORKIQ = new Set(["verify", "force", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os", "access"]);
   /// Whether `target` is Microsoft 365 Copilot (@workiq; with a folder, which it can't have).
   const isWorkiq = (target) => target === WORKIQ || Boolean(target?.startsWith(`${WORKIQ}:`));
   // The options only a pull request step takes.
@@ -69,6 +71,7 @@ const planText = (() => {
     },
     options: {
       verify: "checks run after the step as signed proof of its work",
+      force: "checks it runs even when its change touches none of their files (not signed as not affected)",
       mcp: "MCP servers of the folder the step's model may use",
       skill: "skills the step's model follows",
       skills: "the same as skill=: skills the step's model follows",
@@ -100,6 +103,7 @@ const planText = (() => {
       "move-after": "minutes a pinned step waits on its peer before it moves to its squad (or #squad)",
       pin: "pin=strict keeps a pinned step on its peer: it never moves to a squad",
       os: "systems its runs need (linux, windows, macos): the plan check warns if no member runs one",
+      access: "access=read: its member runs its model read-only, with no shell and no writes",
     },
     kinds: {
       approve: "a sign-off: a person approves the work so far before the steps after it go on",
@@ -186,6 +190,8 @@ const planText = (() => {
     moveAfterOption: "move-after= is for a model step pinned to a peer (@peer:folder move-after=N): how long it waits on its peer before it moves to its squad.",
     pinOption: "pin=strict is for a model step pinned to a peer (@peer:folder), without or #squad or move-after=.",
     pinValue: "Use pin=strict to keep the step on its peer.",
+    accessOption: "access=read is for a model step that only reads its folder: without verify=, attempts=, apply=, base= or mcp=.",
+    accessValue: "Use access=read to have the step's model only read its folder.",
     fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
     ownStep: (id) => `Step ${id} can't wait for itself.`,
   };
@@ -399,6 +405,11 @@ const planText = (() => {
         if (!movesFromPeer(step) || step.fallback || valuesOf(step, "move-after").length) return { error: ERRORS.pinOption };
         if (valueOf(part) !== "strict") return { error: ERRORS.pinValue };
       }
+      if (optionOf(part) === "access") {
+        if (valueOf(part) !== "read") return { error: ERRORS.accessValue };
+        if (NOT_WITH_ACCESS.some((o) => valuesOf(step, o).length)) return { error: ERRORS.accessOption };
+      }
+      if (NOT_WITH_ACCESS.includes(optionOf(part)) && valuesOf(step, "access").length) return { error: ERRORS.accessOption };
       if (optionOf(part) === "delegate") {
         if (!step.approve && !step.pr) return { error: "Only a sign-off or pull request step can use delegate=off." };
         if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to leave this review to a person." };
@@ -471,10 +482,34 @@ const planText = (() => {
     return placeLine(text, at, kind, line, select);
   }
 
+  /// Step line `line` with a peer target named by a shown-as name of several words
+  /// (`@Office 2:app`, src/peer_names.rs) as one word, for a fix that sets who runs the step:
+  /// such a name has no `:`, so the target runs to the word that names its folder, with no
+  /// option or other target before it. Any other line is as it was.
+  function oneWordTarget(line) {
+    const words = [...line.matchAll(/\S+/g)];
+    let i = NAME.test(words[0]?.[0] ?? "") && !KEYWORDS.has(words[0][0]) ? 1 : 0;
+    if (words[i]?.[0] === "after") i += 2;
+    if (["approve", "team", "pr", ...AVAILABILITY].includes(words[i]?.[0])) i++;
+    const target = words[i];
+    if (!target || !/^@[^:]+$/.test(target[0])) return line;
+    const rest = words.slice(i + 1);
+    const folder = rest.findIndex((w) => w[0].includes(":"));
+    const name = rest.slice(0, folder + 1).map((w) => w[0]);
+    if (folder < 0 || name.some((w) => /[=@#]/.test(w)) || !/^[^:]+:./.test(name.at(-1))) return line;
+    const end = rest[folder].index + rest[folder][0].length;
+    return `${line.slice(0, target.index)}${target[0]}${name.join("")}${line.slice(end)}`;
+  }
+
   /// Makes a plan check fix's edits (Fix in src/plan.rs) on `text`: add or remove a
-  /// step's option, add a line after a step's, remove a claim, or set or add a header.
+  /// step's option, set who runs a step, add a line after a step's, remove a claim, set or
+  /// add a header, or replace the plan the check read with the plan it gives.
   function applyFix(text, edits) {
     for (const edit of edits) {
+      if (edit.do === "set_text") {
+        if (text === edit.from) text = edit.text;
+        continue;
+      }
       if (edit.do === "set_header") {
         text = setHeader(text, edit.header, edit.value);
         continue;
@@ -498,8 +533,13 @@ const planText = (() => {
         text = `${text.slice(0, at.blockEnd)}\n${edit.line}${text.slice(at.blockEnd)}`;
         continue;
       }
-      const step = parseStep(at.line);
-      (edit.do === "add" ? setOption : removeOption)(step, edit.option);
+      const step = parseStep(edit.do === "set_target" ? oneWordTarget(at.line) : at.line);
+      if (edit.do === "set_target") {
+        setTarget(step, edit.target);
+        if (edit.target.startsWith("#")) step.fallback = null;
+      } else {
+        (edit.do === "add" ? setOption : removeOption)(step, edit.option);
+      }
       const line = at.line.match(/^\s*/)[0] + formatStep(step);
       text = text.slice(0, at.start) + line + text.slice(at.end);
     }
@@ -771,6 +811,9 @@ const planText = (() => {
       if (valuesOf(s, "move-after").length && (!movesFromPeer(s) || pins.length)) need("step", i, "target", ERRORS.moveAfterOption);
       if (pins.length && (!movesFromPeer(s) || s.fallback)) need("step", i, "target", ERRORS.pinOption);
       else if (pins.some((v) => v !== "strict")) need("step", i, "target", ERRORS.pinValue);
+      const access = valuesOf(s, "access");
+      if (access.some((v) => v !== "read")) need("step", i, "target", ERRORS.accessValue);
+      else if (access.length && NOT_WITH_ACCESS.some((o) => valuesOf(s, o).length)) need("step", i, "target", ERRORS.accessOption);
       if (s.fallback && (s.approve || s.team || s.pr || !/^@[^:]+/.test(s.target ?? "") || s.target.split(":")[0] === "@me"
         || isWorkiq(s.target))) need("step", i, "target", ERRORS.fallbackTarget);
       // A pull request step without a title takes that of the work it opens; one that makes the
@@ -779,7 +822,8 @@ const planText = (() => {
       if (!s.pr && !makesChanges && blank(taskOf(s), TODO)) {
         need("step", i, "todo", s.approve ? "Say what to check before signing off" : "Say what this step should do");
       }
-      if (!s.approve && !s.team && !s.pr && s.target !== WORKIQ && valuesOf(s, "claims").length && !valuesOf(s, "verify").length) {
+      if (!s.approve && !s.team && !s.pr && s.target !== WORKIQ && valuesOf(s, "claims").length
+        && !valuesOf(s, "verify").length && !valuesOf(s, "force").length) {
         need("step", i, "claims", "Without a check, this step can't prove a claim: pick a check, or let a sign-off prove it");
       }
     });

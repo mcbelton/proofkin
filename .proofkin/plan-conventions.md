@@ -21,9 +21,10 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   with `model=claude-sonnet-5.5`. Steps that change code, the web UI or tests, and review steps,
   keep the default model: each claude-opus-5.5 run costs 15 premium requests.
 - This repository has no CHANGELOG.md, and no step adds one: release notes are written from the
-  merged pull requests and their issues (`proofkin release notes`). A docs step changes `README.md`
-  and the pages in `docs/`. (`shared:` still names CHANGELOG.md so that plans drafted before this
-  rule don't wait on each other.)
+  merged pull requests and their issues (`proofkin release notes`). A docs step changes the page
+  in `docs/` of the area it documents, or adds a page for a new area. It changes `README.md`, the
+  short front page, only to add a new area's entry and its link (#3205). (`shared:` still names
+  CHANGELOG.md so that plans drafted before this rule don't wait on each other.)
 - Each step is sized to finish within about an hour of the model's time: one Copilot run stops
   after an hour and goes on in another attempt, which costs again. Split a large change into
   steps by area or by part, and give a step that may still run longer `attempts=3`.
@@ -44,7 +45,8 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   one pull request that don't need each other's work (code in one area, the web UI, the docs)
   get a step each with no `after` between them, then a fan-in step on a light model
   (`after a,b,c apply=a,b,c model=claude-haiku-5.5 effort=low`) joins their work in one
-  branch (#2309). The review applies the fan-in, and the pull request step follows the review.
+  branch (#2309). A fan-in escalates to the code model only after a failed check.
+  The review applies the fan-in, and the pull request step follows the review.
   Steps that build on each other's work stay in order (`after`, with `apply=`).
 - An overlap only in shared files (`shared:`: README.md, the docs in `docs/`, and
   `tests/settings.test.cjs`, whose dialog list every web UI change adds to) holds no plan: updating

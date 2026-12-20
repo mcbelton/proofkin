@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-AGENT-USABLE-RELEASES",
+      "area": "plans",
+      "claim": "Plans take only factory releases #3046's rules stand as usable here (#3048): signed by the owner's key, with a report the owner's agent signed. A release another key signed, or an import released on its publisher's report alone without an evaluation here, is never recommended, and accepting or changing to it is refused with a conflict. A step pinned to one (agent=name@version) isn't resolved by the plan check and fails at run time before it is sent, saying why the release is unavailable and that the step doesn't run on another; so does a pin where the factory's owner isn't known.",
+      "tests": [
+        "lib::plan::agent_picks::a_release_another_key_signed_or_an_import_not_evaluated_here_is_never_recommended",
+        "lib::plan::releases::a_pin_to_a_release_another_key_signed_or_an_import_not_evaluated_here_is_refused"
+      ]
+    }
+  ]
+}

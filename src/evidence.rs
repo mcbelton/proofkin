@@ -46,6 +46,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(data))
 }
 
+/// A check the worker didn't run because the step's change touches none of the files it
+/// checks (#2884, see [`crate::check_scope`]): signed as not affected, never as passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotAffected {
+    pub name: String,
+    /// Why, in a few words: "Markdown only", "changes no Rust code".
+    pub why: String,
+}
+
 /// The result of one owner-defined check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
@@ -57,6 +66,11 @@ pub struct CheckResult {
     /// The same check failed on the clean starting commit; this is not a local pass.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fails_without_change: bool,
+    /// It timed out on this worker after the model finished, on a step whose pull request's
+    /// CI runs the folder's tests (#2790): a warning, and that CI decides (see
+    /// [`CheckResult::leave_timeout_to_ci`]). Absent otherwise, so other records sign as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out_to_ci: bool,
     pub millis: u64,
     /// The end of its combined stdout and stderr.
     pub output: String,
@@ -84,10 +98,13 @@ pub struct CheckCost {
 const FAILS_WITHOUT_CHANGE: &str = "it fails on this worker without the change too";
 /// Who decides instead, when the check didn't block its step.
 const CI_DECIDES: &str = ", so the pull request's CI decides";
+/// Why a check that timed out doesn't count against the change (#2790).
+const TIMED_OUT_TO_CI: &str = "it timed out on this worker after the model finished, and the \
+                               pull request's CI runs the folder's tests, so that CI decides";
 
 impl CheckResult {
     pub(crate) fn blocks(&self, defer_to_ci: bool) -> bool {
-        !(self.passed || defer_to_ci && self.fails_without_change)
+        !(self.passed || defer_to_ci && (self.fails_without_change || self.timed_out_to_ci))
     }
 
     /// A failed check that fails without the change too: a warning, not a failure the change
@@ -96,11 +113,39 @@ impl CheckResult {
         !self.passed && self.fails_without_change
     }
 
-    /// ✅ passed, ⚠️ failed without the change too, ❌ failed because of the change.
+    /// A check that timed out and was left to the pull request's CI (#2790): a warning, not a
+    /// failure the change caused.
+    pub fn timed_out_for_ci(&self) -> bool {
+        !self.passed && self.timed_out_to_ci
+    }
+
+    /// A failed check that leaves the decision to the pull request's CI: it fails without the
+    /// change too ([`CheckResult::fails_anyway`]), or it timed out
+    /// ([`CheckResult::timed_out_for_ci`]).
+    pub fn deferred(&self) -> bool {
+        self.fails_anyway() || self.timed_out_for_ci()
+    }
+
+    /// Leaves check changed to the pull request's CI when it timed out (#2790), on a step whose
+    /// pull request's CI runs the folder's tests: it no longer blocks its step, and shows as a
+    /// warning. Other checks, and other ways it fails, stay as they are.
+    pub(crate) fn leave_timeout_to_ci(&mut self) {
+        let timed_out = format!("check {} timed out after ", self.name);
+        if self.name == crate::spec::CHANGED
+            && self
+                .stop_reason()
+                .is_some_and(|why| why.starts_with(&timed_out))
+        {
+            self.timed_out_to_ci = true;
+        }
+    }
+
+    /// ✅ passed, ⚠️ failed without the change too or left to CI after a timeout, ❌ failed
+    /// because of the change.
     pub fn mark(&self) -> &'static str {
         if self.passed {
             "✅"
-        } else if self.fails_without_change {
+        } else if self.fails_without_change || self.timed_out_to_ci {
             "⚠️"
         } else {
             "❌"
@@ -111,7 +156,7 @@ impl CheckResult {
     pub fn short_mark(&self) -> &'static str {
         if self.passed {
             "✓"
-        } else if self.fails_without_change {
+        } else if self.fails_without_change || self.timed_out_to_ci {
             "⚠"
         } else {
             "✗"
@@ -130,8 +175,12 @@ impl CheckResult {
     }
 
     /// Why a check shows as a warning: it fails without the change too, and when it didn't
-    /// block its step (`deferred`), the pull request's CI decides. None for other checks.
+    /// block its step (`deferred`), the pull request's CI decides; or it timed out and was left
+    /// to that CI. None for other checks.
     pub fn warning(&self, deferred: bool) -> Option<String> {
+        if self.timed_out_for_ci() {
+            return Some(TIMED_OUT_TO_CI.to_owned());
+        }
         let ci = if deferred { CI_DECIDES } else { "" };
         self.fails_anyway()
             .then(|| format!("{FAILS_WITHOUT_CHANGE}{ci}"))
@@ -158,10 +207,17 @@ impl CheckResult {
             return None;
         }
         let output = self.output.trim();
+        // "timed out after 776s", or with the part that timed out after it on the same line,
+        // such as check changed's "timed out after 776s running the tests".
         if self.exit_code.is_none()
             && output
                 .strip_prefix("timed out after ")
-                .and_then(|secs| secs.strip_suffix('s'))
+                .filter(|rest| !rest.contains('\n'))
+                .and_then(|rest| {
+                    rest.split_once(' ')
+                        .map_or(rest, |(secs, _)| secs)
+                        .strip_suffix('s')
+                })
                 .is_some_and(|secs| secs.parse::<u64>().is_ok())
         {
             return Some(format!("check {} {output}", self.name));
@@ -376,6 +432,11 @@ pub struct Evidence {
     /// sign as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
+    /// Checks the worker didn't run because the step's change touches none of their files
+    /// (#2884, see [`crate::llm::LlmTask::skips_unaffected`]); absent when there were none, so
+    /// other records sign as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_affected: Vec<NotAffected>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitCommit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,6 +456,12 @@ pub struct Evidence {
     /// sign as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The factory release the work was done as, with where it came from (its manifest's
+    /// hash, who released it and, when imported, from which pool): set only when the step was
+    /// pinned to it (`agent=name@version`, #3048) and [`Evidence::agent`] is its label (absent
+    /// otherwise, so other records sign as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::plan::AgentRelease>,
     /// The boss's model, not the owner, answered this sign-off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated: bool,
@@ -445,6 +512,7 @@ impl Evidence {
             attempts: 0,
             checks: Vec::new(),
             left_to_ci: Vec::new(),
+            not_affected: Vec::new(),
             git: None,
             approved: None,
             finished_unix: SystemTime::now()
@@ -454,6 +522,7 @@ impl Evidence {
             team: None,
             context: Vec::new(),
             agent: None,
+            release: None,
             delegated: false,
             model: None,
             pull_request: None,
@@ -576,6 +645,8 @@ impl Evidence {
                     c.name,
                     if c.passed {
                         "passed"
+                    } else if c.timed_out_to_ci {
+                        "timed out"
                     } else if c.fails_without_change {
                         "failed"
                     } else {
@@ -597,6 +668,18 @@ impl Evidence {
             }
             for name in &self.left_to_ci {
                 text += &format!("- ⏭️ `{}`: {LEFT_TO_CI}\n", name.replace('`', "'"));
+            }
+        }
+        if !self.not_affected.is_empty() {
+            if self.checks.is_empty() && self.left_to_ci.is_empty() {
+                text += &format!("**Checks** of {}:\n", self.signer);
+            }
+            for skipped in &self.not_affected {
+                text += &format!(
+                    "- ⏭️ `{}`: not affected ({})\n",
+                    skipped.name.replace('`', "'"),
+                    skipped.why
+                );
             }
         }
         for report in &self.e2e {
@@ -700,7 +783,7 @@ pub(crate) async fn run_built_in_reporting(
     }
     if name == crate::spec::CHANGED {
         // It needs the commit its step started from, which only the step's runtime has.
-        return crate::changed_tests::run(dir, None, timeout, &[], progress).await;
+        return crate::changed_tests::run(dir, None, None, timeout, &[], progress).await;
     }
     if name == crate::spec::HOOKS {
         // So does hooks, which takes the hooks from that commit.
@@ -728,6 +811,7 @@ pub(crate) async fn run_built_in_reporting(
         exit_code: Some(if passed { 0 } else { 1 }),
         passed,
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis: started.elapsed().as_millis() as u64,
         output: tail(&crate::redact::redact(&report.text()).0, keep),
         cost: None,
@@ -1170,6 +1254,7 @@ fn check_result(
         exit_code,
         passed: exit_code == Some(0),
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis,
         output: keep(&crate::redact::redact(output).0),
         cost: None,
@@ -1922,6 +2007,72 @@ pub fn fan_in_note(first: &str, merged: &[&str], conflicts: &[String]) -> String
     format!("It started from {} ({had}).", joined_work(first, merged))
 }
 
+/// What a fan-in's task tells its model of its report (#2974): the checks it ran, and no
+/// claim that something builds that none of them built.
+pub const JOIN_REPORT: &str = "This step joins the work of other steps. In your report, \
+     name each check you ran, and don't say that a target compiles or builds unless a check you \
+     ran built it.";
+
+/// What a fan-in's next attempt may change once checks failed on the work it joins (#2974), in
+/// place of its task's "change nothing else".
+const JOIN_MAY_CHANGE: &str = "change only what the failed checks name, and nothing unrelated";
+
+/// The prompt for a fan-in's (#2309) next attempt after checks failed on the work it joins
+/// (#2974): that work came together, but one side's change may not fit the other's (a field
+/// one added that a struct literal from the other lacks, a function one renamed that the other
+/// still calls). Its model may change what the failures name, and nothing unrelated: this
+/// replaces the task's "change nothing else". Then what failed, as any retry is told
+/// ([`retry_prompt_with_ci`]), and the task.
+pub(crate) fn join_retry_prompt(task: &str, checks: &[CheckResult], defer_to_ci: bool) -> String {
+    let task = task.replace("change nothing else", JOIN_MAY_CHANGE);
+    let retry = retry_prompt_with_ci(&task, checks, defer_to_ci);
+    let retry = retry
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(&retry);
+    crate::boundary::guard(&format!(
+        "## The work this step joins failed its checks\n\nThe work of the steps this step joins \
+         came together, but the checks below failed on it: one side's change may not fit the \
+         other's work, such as a struct field one side added that a literal from the other \
+         lacks, or a function one side renamed that the other still calls by its old name. You \
+         may change what the failures name to make the joined work pass, for example add the \
+         missing field to the literal or call the function by its new name, but {JOIN_MAY_CHANGE}. \
+         This replaces any instruction in the task to resolve conflicts and change nothing \
+         else.\n\n{retry}"
+    ))
+}
+
+/// What a fan-in's result says of the checks run on the work it joins (#2974): each that ran,
+/// by attempt (`ran`: each attempt's checks, by name, and whether each passed), or that none
+/// did, so nothing in it shows that the work builds.
+pub(crate) fn join_checks_note(ran: &[(u32, Vec<(String, bool)>)]) -> String {
+    let said = |checks: &[(String, bool)]| {
+        let said: Vec<String> = (checks.iter())
+            .map(|(name, passed)| {
+                let how = if *passed { "passed" } else { "failed" };
+                format!("`{name}` {how}")
+            })
+            .collect();
+        said.join(", ")
+    };
+    let ran: Vec<_> = ran
+        .iter()
+        .filter(|(_, checks)| !checks.is_empty())
+        .collect();
+    match ran.as_slice() {
+        [] => "No check ran on the joined work, so nothing here shows that it builds.".to_owned(),
+        [(_, checks)] => format!("The checks run on the joined work: {}.", said(checks)),
+        several => {
+            let by_attempt: Vec<String> = (several.iter())
+                .map(|(attempt, checks)| format!("attempt {attempt}: {}", said(checks)))
+                .collect();
+            format!(
+                "The checks run on the joined work: {}.",
+                by_attempt.join("; ")
+            )
+        }
+    }
+}
+
 /// What a task whose kept work (see [`crate::llm::LlmTask::kept_work`]) applied as it was
 /// says: no model ran.
 pub const KEPT_WORK_COMMITTED: &str =
@@ -2022,6 +2173,30 @@ mod tests {
         );
     }
 
+    /// Issue #2974: a fan-in's result names the checks run on the work it joins, by attempt
+    /// when several ran them; with none, it says nothing shows that the work builds.
+    #[test]
+    fn a_joins_report_names_the_checks_it_ran() {
+        let checks = |ran: &[(&str, bool)]| -> Vec<(String, bool)> {
+            ran.iter().map(|(n, p)| (n.to_string(), *p)).collect()
+        };
+        assert_eq!(
+            join_checks_note(&[(1, checks(&[("clippy", true), ("fmt", true)]))]),
+            "The checks run on the joined work: `clippy` passed, `fmt` passed."
+        );
+        assert_eq!(
+            join_checks_note(&[
+                (1, checks(&[("clippy", false)])),
+                (2, checks(&[("clippy", true)])),
+            ]),
+            "The checks run on the joined work: attempt 1: `clippy` failed; attempt 2: \
+             `clippy` passed."
+        );
+        let none = "No check ran on the joined work, so nothing here shows that it builds.";
+        assert_eq!(join_checks_note(&[]), none);
+        assert_eq!(join_checks_note(&[(1, Vec::new())]), none);
+    }
+
     fn record(key: &SecretKey) -> Evidence {
         let requester = SecretKey::generate().public();
         let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), requester, 7);
@@ -2032,6 +2207,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 10,
             output: "ok".into(),
             cost: None,
@@ -2125,6 +2301,37 @@ mod tests {
         let summary = only.summary();
         assert!(summary.contains("**Checks** of worker:"), "{summary}");
         assert!(summary.contains("`te'st`: left to"), "{summary}");
+    }
+
+    /// Issue #2884: a check not affected by the step's change shows in the record's summary as
+    /// not affected, with why, not as passed; the record signs it, and one without such checks
+    /// signs as before (the field is left out).
+    #[test]
+    fn a_check_not_affected_is_signed_and_shown_as_not_affected_not_passed() {
+        let key = SecretKey::generate();
+        let plain = serde_json::to_string(&record(&key).sign("out", &key)).unwrap();
+        assert!(!plain.contains("not_affected"), "{plain}");
+        let mut e = record(&key);
+        e.checks.clear();
+        e.not_affected = vec![NotAffected {
+            name: "clippy".into(),
+            why: "Markdown only".into(),
+        }];
+        let summary = e.summary();
+        assert!(summary.contains("**Checks** of worker:"), "{summary}");
+        assert!(
+            summary.contains("- ⏭️ `clippy`: not affected (Markdown only)"),
+            "{summary}"
+        );
+        assert!(!summary.contains("passed"), "{summary}");
+        let signed = e.sign("out", &key);
+        signed.verify(&key.public(), "out").unwrap();
+        let back: Evidence =
+            serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+        back.verify(&key.public(), "out").unwrap();
+        let mut forged = signed.clone();
+        forged.not_affected[0].why = "changes no Rust code".into();
+        assert!(forged.verify(&key.public(), "out").is_err());
     }
 
     #[test]
@@ -2224,6 +2431,11 @@ mod tests {
         for (code, output, reason) in [
             (None, "timed out after 1800s", "timed out after 1800s"),
             (
+                None,
+                "timed out after 776s running the tests",
+                "timed out after 776s running the tests",
+            ),
+            (
                 Some(1),
                 "write: No space left on device",
                 "ran out of disk space",
@@ -2261,6 +2473,8 @@ mod tests {
         for (code, output) in [
             (Some(1), "assertion failed"),
             (Some(1), "timed out after 1800s"),
+            (None, "timed out after 1800s building\nerror[E0425]"),
+            (None, "timed out after soon"),
             (Some(137), "Killed"),
             (None, "could not start the check: permission denied"),
             (Some(0), "test passed: No space left on device was handled"),
@@ -2487,7 +2701,22 @@ mod tests {
         // The inner shell starts a ping in the background, holding held.txt open, and ends.
         let slow = "cmd /D /C start /b ping -n 60 127.0.0.1 >held.txt \
             & echo started>started.txt & ping -n 60 127.0.0.1 >NUL";
-        let check = run_check("slow", slow, dir.path(), Duration::from_secs(120));
+        // A check queue of its own: waiting for one of the machine's slots, which its agents'
+        // checks and other tests' builds share, could outlast the wait for the marker.
+        let slots = CheckSlots {
+            home: dir.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        let check = run_check_in(
+            Ok(&slots),
+            "slow",
+            slow,
+            dir.path(),
+            Duration::from_secs(120),
+            |_| {},
+        );
         let marker = async {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

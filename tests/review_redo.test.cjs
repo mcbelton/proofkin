@@ -69,14 +69,14 @@ assert.equal(byClass(signoff, "status").textContent, "Waiting");
 assert.equal(byClass(signoff, "task-progress").textContent, waiting);
 assert.doesNotMatch(signoff.textContent, /Running/i);
 assert.equal(byClass(signoff, "spinner"), undefined);
-assert.equal(byClass(plan, "plan-bar").attrs["aria-valuetext"], "0 of 2 steps done · 1 running · 1 waiting");
+assert.equal(byClass(plan, "plan-bar").attrs["aria-valuetext"], "1 running · 1 waiting");
 assert.equal(byClass(fixChip, "chip-review").textContent, redo);
 assert.equal(byClass(signoffChip, "chip-review").textContent, `Waiting · ${waiting}`);
 assert.doesNotMatch(signoffChip.attrs["aria-label"], /Running/i);
 for (const c of [fixChip, signoffChip]) namedAsShown(c);
 
 const again = render(askedAgain);
-assert.equal(byClass(again.signoff, "status").textContent, "Waiting for you");
+assert.equal(byClass(again.signoff, "status").textContent, "Needs you");
 assert.equal(byClass(again.signoffChip, "chip-review").textContent, "Waiting for you");
 assert.doesNotMatch(again.signoff.textContent, /Running/i);
 assert.equal(byClass(again.fix, "evidence").textContent, "Signed ✓");

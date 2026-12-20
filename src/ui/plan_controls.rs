@@ -267,6 +267,185 @@ pub(super) struct HoldPullRequest {
     pr: String,
 }
 
+/// Who asks to merge a pull request step's `.proofkin/` change as its owner (#3040): only the
+/// owner may, and never by what someone else's request says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OwnerAsker {
+    /// The owner: on this computer ("you"), or signed in with their own GitHub account.
+    Owner { by: String },
+    /// Someone else signed in with a GitHub account the owner allowed in the web UI.
+    Peer(String),
+    /// The agent's link, or a session it made, at an allowed host: it doesn't say who opened it.
+    LinkSession,
+    /// The owner's stand-in, which answers for them but never approves such a change.
+    #[cfg_attr(not(test), allow(dead_code))]
+    StandIn,
+}
+
+/// Who asks, for a request that came straight from this computer (`local`), or signed in with
+/// GitHub account `login`, where the profile's own account is `own`.
+pub(super) fn owner_asker(local: bool, login: Option<&str>, own: Option<&str>) -> OwnerAsker {
+    if local {
+        return OwnerAsker::Owner { by: "you".into() };
+    }
+    match (login, own) {
+        (Some(login), Some(own)) if login.eq_ignore_ascii_case(own) => OwnerAsker::Owner {
+            by: login.to_owned(),
+        },
+        (Some(login), _) => OwnerAsker::Peer(login.to_owned()),
+        (None, _) => OwnerAsker::LinkSession,
+    }
+}
+
+/// The `.proofkin/` change its owner approves: as their card showed it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergeAsOwner {
+    files: Vec<String>,
+    diff_hash: String,
+}
+
+/// The most a Merge as owner request may send: room for the 3,000 files a host lists of a pull
+/// request (see [`crate::pulls::MergeHost::changed_files`]), at over 1 KiB a path.
+const MERGE_AS_OWNER_BODY: usize = 4 * 1024 * 1024;
+
+/// Merge as owner (#3040): its owner approves the `.proofkin/` change of a pull request step
+/// whose merge the boss left to them, as their card showed it, and the boss merges it through
+/// its merge queue.
+pub(super) async fn merge_as_owner_route(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(u64, String)>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let local = super::is_local_request(&s, &req);
+    let caller = req.extensions().get::<super::sessions::Caller>().cloned();
+    let login = super::sessions::github_login_of(&s, caller).await?;
+    // The profile's account now: its owner may have connected another since the start.
+    let own = s.info.profile.reload().map_err(internal)?.github_com_user();
+    let asker = owner_asker(local, login.as_deref(), own.as_deref());
+    let body = axum::body::to_bytes(req.into_body(), MERGE_AS_OWNER_BODY)
+        .await
+        .map_err(|_| bad_request("the request's body is too large"))?;
+    let ask: MergeAsOwner = serde_json::from_slice(&body)
+        .map_err(|error| bad_request(format!("give the files and diff_hash: {error}")))?;
+    let message = merge_as_owner(&s, id, &step, &asker, &ask)?;
+    Ok(Json(json!({ "message": message })))
+}
+
+/// Approves for `asker` the `.proofkin/` change of pull request step `step` of running plan
+/// `plan` that `ask` names: audited, kept with the run, and said in the activity. What to tell
+/// the owner, who may approve the same change again to no effect; a 403 for anyone but the
+/// owner, a 404 for a plan that isn't running here or an unknown step, and a 409 when the boss
+/// hasn't left such a change to its owner or it differs from the one asked.
+fn merge_as_owner(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    asker: &OwnerAsker,
+    ask: &MergeAsOwner,
+) -> Result<String, ApiError> {
+    let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
+    let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
+    let OwnerAsker::Owner { by } = asker else {
+        let who = match asker {
+            OwnerAsker::Peer(login) => format!("{login} isn't its owner"),
+            OwnerAsker::LinkSession => "a link's session doesn't say who opened it".to_owned(),
+            _ => "the stand-in doesn't approve changes to .proofkin/".to_owned(),
+        };
+        let error = format!(
+            "only the plan's owner may merge a .proofkin/ change as owner, from this computer \
+             or signed in with their own GitHub account: {who}"
+        );
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": error }))));
+    };
+    let control = shared
+        .plans
+        .lock()
+        .unwrap()
+        .get(&plan)
+        .cloned()
+        .ok_or_else(|| not_found(format!("plan {plan} isn't running here")))?;
+    let task = *control
+        .steps
+        .get(step)
+        .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
+    let left = shared
+        .tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
+        .and_then(|t| {
+            let change = t.progress.as_ref()?.owner_merge.as_deref()?.clone();
+            Some((change, t.pull.clone()))
+        });
+    let Some((change, pull)) = left else {
+        return Err(conflict(format!(
+            "the boss hasn't left a .proofkin/ change of step {step} to you"
+        )));
+    };
+    if change.head.is_empty() || change.base.is_empty() || change.base_commit.is_empty() {
+        return Err(conflict(format!(
+            "wait for the boss to check the head and base of step {step} again"
+        )));
+    }
+    let mut files = ask.files.clone();
+    files.sort();
+    files.dedup();
+    if files != change.files || ask.diff_hash != change.diff_hash {
+        return Err(conflict(format!(
+            "the .proofkin/ change of step {step} differs from the one you looked at: look at \
+             it again ({})",
+            change.files.join(", ")
+        )));
+    }
+    let approval = crate::plan::OwnerMergeApproval {
+        by: by.clone(),
+        at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        head: change.head.clone(),
+        base: change.base.clone(),
+        base_commit: change.base_commit.clone(),
+        files: change.files.clone(),
+        diff_hash: change.diff_hash.clone(),
+    };
+    let files = change.files.join(", ");
+    // The same change, approved already (from another tab, say): nothing more to note.
+    if !control.pauses.approve_owner_merge(step, approval.clone()) {
+        return Ok(format!(
+            "The .proofkin/ change of step {step} ({files}) is approved already: the boss merges \
+             it through its merge queue once its turn comes."
+        ));
+    }
+    AuditLog::new(shared.info.profile.audit_path()).record_owner_merge(
+        crate::audit::OwnerMergeRecord {
+            ts_ms: 0,
+            owner_merge: crate::audit::OwnerMergeEvent::Approved,
+            by: by.clone(),
+            run: control.run.clone(),
+            step: step.to_owned(),
+            pull: pull.as_ref().map(|pull| pull.url.clone()),
+            head: approval.head,
+            base: approval.base,
+            base_commit: approval.base_commit,
+            files: approval.files,
+            diff_hash: approval.diff_hash,
+        },
+    );
+    shared.system(
+        "info",
+        format!(
+            "Merge as owner: {by} approved the .proofkin/ change of step {step} ({files}): the \
+             boss merges it through its merge queue"
+        ),
+    );
+    Ok(format!(
+        "Approved the .proofkin/ change of step {step} ({files}): the boss merges it through its \
+         merge queue once its turn comes."
+    ))
+}
+
 /// A hold or release of pull request `pr`: `from` is `command_line` from `proofkin pr`, and
 /// left out by other clients of the API (#1198).
 #[derive(Deserialize)]
@@ -393,21 +572,39 @@ pub(super) async fn pull_request_approvals(
 
 /// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left
 /// to its owner (#1132): it checks the pull request and merges it as it would have done
-/// itself. A 409 if the boss hasn't left that merge to its owner.
+/// itself. A 409 if the boss hasn't left that merge to its owner. The ask names the head its
+/// card showed (`head`): one that names none, or a head that isn't the pull request's ready
+/// head now, is refused with `"reason": "changed"` (#2623, see [`crate::approval_bound`]).
 pub(super) async fn merge_pull_request(
     State(s): State<AppState>,
-    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<MergePullRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
-    let message = retry_merge(&s, plan, &step)?;
+    let message = retry_merge(&s, plan, &step, ask.head.as_deref())?;
     Ok(Json(json!({ "message": message })))
 }
 
+/// An ask to try a merge left to its owner again: pull request `pr`, of the head its card
+/// showed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergePullRequest {
+    pr: String,
+    #[serde(default)]
+    head: Option<String>,
+}
+
 /// Asks the boss to try again the merge of pull request step `step` of running plan `plan`
-/// that it left to its owner: what to tell the owner, or a 404 for a plan that isn't running
-/// here or an unknown step, and a 409 when the boss hasn't left that merge to its owner.
-fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiError> {
+/// that it left to its owner, of head `head`, as its card showed it: what to tell the owner,
+/// or a 404 for a plan that isn't running here or an unknown step, and a 409 when the boss
+/// hasn't left that merge to its owner, or when `head` is missing or isn't its ready head now.
+fn retry_merge(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    head: Option<&str>,
+) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let control = shared
         .plans
@@ -420,15 +617,18 @@ fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErro
         .steps
         .get(step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    let pull = shared
+    let left = shared
         .tasks
         .lock()
         .unwrap()
         .iter()
         .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
         .filter(|t| t.progress.as_ref().is_some_and(|p| p.merge_left))
-        .and_then(|t| t.pull.clone());
-    let Some(pull) = pull else {
+        .and_then(|t| {
+            let ready = t.progress.as_ref()?.ready_pull_request.as_ref();
+            Some((t.pull.clone()?, ready.map(|ready| ready.head.clone())))
+        });
+    let Some((pull, ready)) = left else {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -436,10 +636,32 @@ fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErro
             })),
         ));
     };
-    control.pauses.retry_merge(step);
+    let number = pull.number;
+    let Some(ready) = ready else {
+        return Err(super::changed_since(format!(
+            "{}: pull request #{number} has no head ready to merge now",
+            crate::approval_bound::CHANGED_SINCE
+        )));
+    };
+    match crate::approval_bound::check(&ready, head) {
+        Ok(()) => {}
+        Err(crate::approval_bound::Stale::Missing) => {
+            return Err(super::changed_since(format!(
+                "name the head of pull request #{number} you merge, as its card shows it (or \
+                 --head of proofkin pr merge): its head is {ready} now"
+            )));
+        }
+        Err(crate::approval_bound::Stale::Changed) => {
+            return Err(super::changed_since(format!(
+                "{}: pull request #{number}'s head is {ready} now, not {}",
+                crate::approval_bound::CHANGED_SINCE,
+                head.unwrap_or_default().trim()
+            )));
+        }
+    }
+    control.pauses.retry_merge_of(step, &ready);
     Ok(format!(
-        "Asked the boss to check pull request #{} and merge it again.",
-        pull.number
+        "Asked the boss to check pull request #{number} and merge it again."
     ))
 }
 
@@ -2103,16 +2325,21 @@ mod tests {
         });
         card.progress = Some(crate::protocol::Progress::default());
         s.tasks.lock().unwrap().push(card);
-        let ask = |pr: &str| {
+        let shown = "c".repeat(40);
+        let ask_at = |pr: &str, head: Option<&str>| {
             let s = s.clone();
-            let pr = pr.to_owned();
+            let ask = MergePullRequest {
+                pr: pr.to_owned(),
+                head: head.map(str::to_owned),
+            };
             async move {
-                match merge_pull_request(State(s), Ok(Json(HoldPullRequest { pr }))).await {
+                match merge_pull_request(State(s), Ok(Json(ask))).await {
                     Ok(Json(answer)) => (200, answer),
                     Err((status, Json(error))) => (status.as_u16(), error),
                 }
             }
         };
+        let ask = |pr: &str| ask_at(pr, Some(&shown));
 
         let (status, answer) = ask(url).await;
         assert_eq!(status, 409, "{answer}");
@@ -2120,12 +2347,21 @@ mod tests {
             answer["error"],
             "the boss hasn't left the merge of step ship to you"
         );
-        assert!(!pauses.take_merge_retry("ship"));
+        assert!(pauses.take_merge_retry("ship").is_none());
         assert_eq!(ask("1116").await.0, 404);
         assert_eq!(ask("nope").await.0, 400);
 
         for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
-            t.progress.as_mut().unwrap().merge_left = true;
+            let progress = t.progress.as_mut().unwrap();
+            progress.merge_left = true;
+            progress.ready_pull_request = Some(crate::protocol::ReadyPullRequest {
+                url: url.to_owned(),
+                number: 1115,
+                head: shown.clone(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
+                without_ci: None,
+            });
         }
         let (status, answer) = ask("1115").await;
         assert_eq!(status, 200, "{answer}");
@@ -2133,19 +2369,22 @@ mod tests {
             answer["message"],
             "Asked the boss to check pull request #1115 and merge it again."
         );
-        assert!(pauses.take_merge_retry("ship"), "the boss takes the ask");
-        assert!(!pauses.take_merge_retry("ship"), "once");
+        let taken = pauses.take_merge_retry("ship");
+        assert_eq!(taken, Some(Some(shown.clone())), "the boss takes the ask");
+        assert!(pauses.take_merge_retry("ship").is_none(), "once");
         // `proofkin pr merge` asks the running web UI the same.
-        let said = merge_pull_in_running_ui(&profile, url).await.unwrap();
+        let said = merge_pull_in_running_ui(&profile, url, Some(&shown))
+            .await
+            .unwrap();
         assert_eq!(
             said.as_deref(),
             Some("Asked the boss to check pull request #1115 and merge it again.")
         );
-        assert!(pauses.take_merge_retry("ship"));
+        assert!(pauses.take_merge_retry("ship").is_some());
         for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
             t.progress.as_mut().unwrap().merge_left = false;
         }
-        let refused = merge_pull_in_running_ui(&profile, "1115")
+        let refused = merge_pull_in_running_ui(&profile, "1115", Some(&shown))
             .await
             .unwrap_err();
         assert_eq!(
@@ -2154,6 +2393,340 @@ mod tests {
         );
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// The `.proofkin/` change of step ship's pull request #1115 of running plan 5 (run-5), as
+    /// its card shows it when the boss left its merge to the owner (#3040).
+    const OWNER_FILES: [&str; 2] = [".proofkin/plan-conventions.md", ".proofkin/skills/x.md"];
+
+    /// A boss's web UI with plan 5 running, whose step ship's card shows a `.proofkin/` change
+    /// left to its owner when `left`, and the run's pauses.
+    async fn owner_merge_setup(
+        left: bool,
+    ) -> (
+        tempfile::TempDir,
+        Profile,
+        Agent,
+        UiServer,
+        crate::plan::RunPauses,
+    ) {
+        use crate::agent::AgentConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse("ship @worker Ship it").unwrap();
+        let pauses = crate::plan::RunPauses::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: pauses.clone(),
+                moves: crate::plan::RunMoves::new(Default::default()),
+                plan: Arc::new(plan.clone()),
+                steps: HashMap::from([("ship".to_owned(), 77)]),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Ship it".to_owned(),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(plan),
+                waits_for: Vec::new(),
+                wait_repo: None,
+                order: Default::default(),
+            },
+        );
+        let mut card = task(77, "running", Some(5));
+        card.step = Some("ship".to_owned());
+        card.pull_request = true;
+        card.pull = Some(crate::pulls::retry::PullRef {
+            number: 1115,
+            url: "https://github.com/acme/app/pull/1115".to_owned(),
+        });
+        card.progress = Some(crate::protocol::Progress {
+            merge_left: left,
+            owner_merge: left.then(|| {
+                Box::new(crate::protocol::OwnerMerge {
+                    head: "abc123".to_owned(),
+                    base: "main".into(),
+                    base_commit: "b".repeat(40),
+                    files: OWNER_FILES.map(str::to_owned).to_vec(),
+                    diff: ".proofkin/plan-conventions.md (modified)\n+merge=owner\n".to_owned(),
+                    diff_hash: "hash-1".to_owned(),
+                    approved: false,
+                    approval_dropped_on_base_change: false,
+                    by: None,
+                })
+            }),
+            ..Default::default()
+        });
+        s.tasks.lock().unwrap().push(card);
+        (root, profile, agent, server, pauses)
+    }
+
+    /// The owner-merge records in `profile`'s audit log.
+    fn owner_merge_records(profile: &Profile) -> Vec<crate::audit::OwnerMergeRecord> {
+        AuditLog::read_records(&profile.audit_path(), 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                crate::audit::AuditRecord::OwnerMerge(record) => Some(*record),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn owner_ask(files: &[&str], diff_hash: &str) -> MergeAsOwner {
+        MergeAsOwner {
+            files: files.iter().map(|f| (*f).to_owned()).collect(),
+            diff_hash: diff_hash.to_owned(),
+        }
+    }
+
+    /// Merge as owner (#3040) approves only the `.proofkin/` change the card showed: a 409
+    /// before the boss left one to its owner, and for other files or another hash; the same
+    /// files in another order are the same change, and approving it again changes nothing. The
+    /// approval is kept in the run's pauses with who, the head, the files and the hash, and
+    /// audited once with the run, step and pull request.
+    #[tokio::test]
+    async fn owner_merge_refuses_changed_diff() {
+        let owner = owner_asker(true, None, Some("octo"));
+        assert_eq!(owner, OwnerAsker::Owner { by: "you".into() });
+        assert_eq!(
+            owner_asker(false, Some("Octo"), Some("octo")),
+            OwnerAsker::Owner { by: "Octo".into() },
+            "the profile's own GitHub account, in any case"
+        );
+
+        let (_root, _, agent, server, _) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let (status, Json(error)) =
+            merge_as_owner(&s, 5, "ship", &owner, &owner_ask(&OWNER_FILES, "hash-1")).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(
+            error["error"],
+            "the boss hasn't left a .proofkin/ change of step ship to you"
+        );
+        let missing = merge_as_owner(&s, 6, "ship", &owner, &owner_ask(&OWNER_FILES, "hash-1"));
+        assert_eq!(missing.unwrap_err().0, StatusCode::NOT_FOUND);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(true).await;
+        let s = server.shared.clone();
+        // Progress saved before #3366 can't be confirmed until the boss re-reads the diff.
+        let set_base = |base: &str| {
+            let mut tasks = s.tasks.lock().unwrap();
+            let card = tasks.iter_mut().find(|t| t.id == 77).unwrap();
+            let progress = card.progress.as_mut().unwrap();
+            progress.owner_merge.as_mut().unwrap().base = base.to_owned();
+        };
+        set_base("");
+        let stale = merge_as_owner(&s, 5, "ship", &owner, &owner_ask(&OWNER_FILES, "hash-1"));
+        assert_eq!(stale.unwrap_err().0, StatusCode::CONFLICT);
+        set_base("main");
+        for ask in [
+            owner_ask(&OWNER_FILES, "hash-2"),
+            owner_ask(&OWNER_FILES[..1], "hash-1"),
+            owner_ask(
+                &[".proofkin/plan-conventions.md", ".proofkin/other.md"],
+                "hash-1",
+            ),
+        ] {
+            let (status, Json(error)) = merge_as_owner(&s, 5, "ship", &owner, &ask).unwrap_err();
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("the .proofkin/ change of step ship differs"),
+                "{error}"
+            );
+        }
+        assert!(pauses.owner_merge("ship").is_none(), "nothing approved");
+        assert!(owner_merge_records(&profile).is_empty(), "nothing audited");
+
+        let shuffled = [OWNER_FILES[1], OWNER_FILES[0], OWNER_FILES[1]];
+        let said = merge_as_owner(&s, 5, "ship", &owner, &owner_ask(&shuffled, "hash-1")).unwrap();
+        assert!(
+            said.starts_with("Approved the .proofkin/ change of step ship"),
+            "{said}"
+        );
+        let approval = pauses.owner_merge("ship").expect("kept with the run");
+        assert_eq!(approval.by, "you");
+        assert_eq!(approval.head, "abc123");
+        assert_eq!(approval.base, "main");
+        assert_eq!(approval.base_commit, "b".repeat(40));
+        assert_eq!(approval.files, OWNER_FILES);
+        assert_eq!(approval.diff_hash, "hash-1");
+        let records = owner_merge_records(&profile);
+        assert_eq!(records.len(), 1, "audited once");
+        assert_eq!(
+            records[0].owner_merge,
+            crate::audit::OwnerMergeEvent::Approved
+        );
+        assert_eq!(records[0].by, "you");
+        assert_eq!(records[0].run, "run-5");
+        assert_eq!(records[0].step, "ship");
+        assert_eq!(
+            records[0].pull.as_deref(),
+            Some("https://github.com/acme/app/pull/1115")
+        );
+        assert_eq!(records[0].diff_hash, "hash-1");
+        assert_eq!(records[0].base, approval.base);
+        assert_eq!(records[0].base_commit, approval.base_commit);
+
+        let again = merge_as_owner(&s, 5, "ship", &owner, &owner_ask(&OWNER_FILES, "hash-1"));
+        let said = again.expect("the same change again is no refusal");
+        assert!(said.contains("is approved already"), "{said}");
+        assert_eq!(owner_merge_records(&profile).len(), 1, "audited once");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Asks `asker` to merge the card's own `.proofkin/` change as owner, and checks that it
+    /// gets a 403 that says why, with nothing approved or audited.
+    async fn refused_as_owner(asker: OwnerAsker, why: &str) {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(true).await;
+        let ask = owner_ask(&OWNER_FILES, "hash-1");
+        let (status, Json(error)) =
+            merge_as_owner(&server.shared, 5, "ship", &asker, &ask).unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        let error = error["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("only the plan's owner may merge a .proofkin/ change as owner"),
+            "{error}"
+        );
+        assert!(error.ends_with(why), "{error}");
+        assert!(pauses.owner_merge("ship").is_none(), "nothing approved");
+        assert!(owner_merge_records(&profile).is_empty(), "nothing audited");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A merge left to its owner is approved for the head its card showed (#2623): once the
+    /// pull request's ready head changed, that ask is refused as changed since the owner looked,
+    /// and so is one naming no head, both with `"reason": "changed"`, asking nothing of the
+    /// boss. The head it shows now is accepted.
+    #[tokio::test]
+    async fn a_changed_head_refuses_the_merge_approval() {
+        let (_root, profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let url = "https://github.com/acme/app/pull/1115";
+        let (shown, now) = ("c".repeat(40), "d".repeat(40));
+        for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+            let progress = t.progress.as_mut().unwrap();
+            progress.merge_left = true;
+            progress.ready_pull_request = Some(crate::protocol::ReadyPullRequest {
+                url: url.to_owned(),
+                number: 1115,
+                head: now.clone(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
+                without_ci: None,
+            });
+        }
+        let ask = |head: Option<&str>| {
+            let s = s.clone();
+            let ask = MergePullRequest {
+                pr: "1115".to_owned(),
+                head: head.map(str::to_owned),
+            };
+            async move {
+                match merge_pull_request(State(s), Ok(Json(ask))).await {
+                    Ok(Json(answer)) => (200, answer),
+                    Err((status, Json(error))) => (status.as_u16(), error),
+                }
+            }
+        };
+
+        let (status, stale) = ask(Some(&shown)).await;
+        assert_eq!(
+            (status, &stale["reason"]),
+            (409, &json!("changed")),
+            "{stale}"
+        );
+        let error = stale["error"].as_str().unwrap_or_default();
+        assert!(
+            error.starts_with(crate::approval_bound::CHANGED_SINCE) && error.contains(&now),
+            "{error}"
+        );
+        let (status, unnamed) = ask(None).await;
+        assert_eq!(
+            (status, &unnamed["reason"]),
+            (409, &json!("changed")),
+            "{unnamed}"
+        );
+        assert!(
+            pauses.take_merge_retry("ship").is_none(),
+            "nothing was asked"
+        );
+        let refused = merge_pull_in_running_ui(&profile, url, None)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains(&now), "{refused}");
+
+        let (status, answer) = ask(Some(&now.to_uppercase())).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(pauses.take_merge_retry("ship"), Some(Some(now.clone())));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Someone signed in with another GitHub account the owner allowed in the web UI can't
+    /// merge a `.proofkin/` change as owner (#3040), nor can anyone signed in to a profile that
+    /// doesn't know its own account.
+    #[tokio::test]
+    async fn owner_merge_refuses_peer_request() {
+        let peer = owner_asker(false, Some("mallory"), Some("octo"));
+        assert_eq!(peer, OwnerAsker::Peer("mallory".into()));
+        assert_eq!(
+            owner_asker(false, Some("octo"), None),
+            OwnerAsker::Peer("octo".into()),
+            "not the owner when the profile doesn't know its account"
+        );
+        refused_as_owner(peer, "mallory isn't its owner").await;
+    }
+
+    /// The agent's link, or a session it made, at an allowed host doesn't say who opened it,
+    /// so it can't merge a `.proofkin/` change as owner (#3040).
+    #[tokio::test]
+    async fn owner_merge_refuses_link_session() {
+        let link = owner_asker(false, None, Some("octo"));
+        assert_eq!(link, OwnerAsker::LinkSession);
+        refused_as_owner(link, "a link's session doesn't say who opened it").await;
+    }
+
+    /// The owner's stand-in, which answers some questions for them, never merges a
+    /// `.proofkin/` change as owner (#3040).
+    #[tokio::test]
+    async fn owner_merge_refuses_stand_in() {
+        refused_as_owner(
+            OwnerAsker::StandIn,
+            "the stand-in doesn't approve changes to .proofkin/",
+        )
+        .await;
     }
 
     /// `POST /api/pr/approvals` and `proofkin pr approvals` say what a running pull request

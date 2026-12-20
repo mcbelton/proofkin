@@ -1,6 +1,6 @@
 # What a question carries of its conversation
 
-A question asked in a kept [chat conversation](../README.md#chat-conversations) never takes
+A question asked in a kept [chat conversation](web-ui.md#chat-conversations) never takes
 the conversation whole to anyone. The context engine (`src/chats/context.rs`,
 [#2064](https://github.com/mcbelton/proofkin/issues/2064)) decides, for the responder you ask,
 which earlier turns it may see, packs the latest of them within a token budget, and says in

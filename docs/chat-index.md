@@ -2,7 +2,7 @@
 
 Phase 4 of the chat memory ([#2066](https://github.com/mcbelton/proofkin/issues/2066), from
 [#2062](https://github.com/mcbelton/proofkin/issues/2062)) keeps one search index of a profile's
-[chat conversations](../README.md#chat-conversations): `chats/index.db`, a SQLite database with
+[chat conversations](web-ui.md#chat-conversations): `chats/index.db`, a SQLite database with
 one FTS5 table, and the chunks' vectors when you name a [local embedding model](#embeddings).
 The module is `src/chats/index.rs`. The **Search conversations** box of the Conversations list
 reads it, instead of reading every conversation's files, and [recall](#recall) reads it for a

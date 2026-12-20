@@ -72,6 +72,7 @@ use crate::llm::{Access, Executor, ExecutorConfig, LlmTask, Provider, SdkExecuto
 use crate::mcp::{McpServer, valid_tool};
 use crate::plan::{parse_timeout, timeout_text};
 use crate::profile::Profile;
+use crate::settings_history::{self, Origin};
 use crate::shares::ShareStore;
 use crate::trust::{M365Grant, M365GrantError};
 use crate::workiq::content::UNKNOWN;
@@ -87,6 +88,7 @@ pub mod digest;
 pub mod drafting;
 pub mod drafts;
 pub mod going_live;
+pub mod history;
 mod judging;
 pub mod learning;
 pub mod listening;
@@ -417,21 +419,38 @@ impl StandIn {
     /// Loads the configuration at `path`, changes it with `change` and saves it, holding its
     /// lock, so changes from separate processes never overwrite each other. Returns it as
     /// saved; when `change` fails, nothing is saved. A change that leaves the stand-in off
-    /// deletes the Teams chat watcher's checkpoints (see [`chats`]).
+    /// deletes the Teams chat watcher's checkpoints (see [`chats`]). The settings history
+    /// records what it changed as Proofkin's own change: [`StandIn::update_from`] says who
+    /// made it.
     pub fn update(path: &Path, change: impl FnOnce(&mut StandIn) -> Result<()>) -> Result<Self> {
-        Self::update_with(path, change, |standin, _| standin.save(path))
+        Self::update_from(path, &Origin::automatic(), change)
+    }
+
+    /// [`StandIn::update`], recording each setting it changes in the settings history as made
+    /// by `origin` (see [`history`]).
+    pub fn update_from(
+        path: &Path,
+        origin: &Origin,
+        change: impl FnOnce(&mut StandIn) -> Result<()>,
+    ) -> Result<Self> {
+        Self::update_with(path, origin, change, |standin, _| standin.save(path))
             .map(|(standin, ())| standin)
     }
 
     fn update_with<T>(
         path: &Path,
+        origin: &Origin,
         change: impl FnOnce(&mut Self) -> Result<T>,
         save: impl FnOnce(&Self, Option<&str>) -> Result<()>,
     ) -> Result<(Self, T)> {
         let _lock = crate::store::FileLock::acquire(path)?;
         let (mut standin, text) = Self::load_with_text(path)?;
+        let before = history::values(&standin);
         let result = change(&mut standin)?;
         save(&standin, text.as_deref())?;
+        if let Some(dir) = path.parent() {
+            settings_history::record(dir, origin, &before, &history::values(&standin));
+        }
         if !standin.enabled {
             chats::forget(&path.with_file_name(chats::FILE))?;
         }
@@ -446,7 +465,17 @@ impl StandIn {
         keys: &[&str],
         change: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<(Self, T)> {
-        Self::update_with(path, change, |standin, text| {
+        Self::update_keys_from(path, &Origin::automatic(), keys, change)
+    }
+
+    /// [`StandIn::update_keys`], recording each setting it changes as made by `origin`.
+    pub fn update_keys_from<T>(
+        path: &Path,
+        origin: &Origin,
+        keys: &[&str],
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        Self::update_with(path, origin, change, |standin, text| {
             let Some(text) = text else {
                 return standin.save(path);
             };
@@ -1662,11 +1691,16 @@ mod tests {
         assert!(refused.is_err());
         assert_eq!(read(&path), expected, "a refused change was saved");
 
-        let names: Vec<_> = std::fs::read_dir(dir.path())
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(names, [FILE], "a temporary or lock file was left behind");
+        names.sort();
+        assert_eq!(
+            names,
+            [settings_history::FILE, FILE],
+            "a temporary or lock file was left behind"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2356,8 +2390,10 @@ mod tests {
             at: NOW,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         }
     }
 

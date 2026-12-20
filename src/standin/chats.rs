@@ -84,6 +84,7 @@ use super::conversations;
 use super::listening::{Listen, Mode, Place, PlaceStatus, UnlistedChats, When};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
+use super::teams_html;
 use super::{
     Asker, Away, Decision, Judgment, Owner, Question, Reply, Said, StandIn, stand_in_label,
 };
@@ -96,8 +97,8 @@ use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
 
 pub(super) use addressed::{Listener, is_question};
-pub(super) use deciding::post_owner_answer;
 pub use deciding::{Decide, Decider, NotPosted, Poster, post_reply};
+pub(super) use deciding::{post_owner_answer, post_owner_reaction};
 pub use watcher::Watcher;
 
 /// The file in the profile's folder that keeps the start of the away period, a checkpoint per
@@ -139,10 +140,17 @@ pub fn path(profile: &Profile) -> PathBuf {
     profile.dir.join(FILE)
 }
 
-/// The messages of the chat `chat`, as the watcher fetches them: without `$select`, so their
-/// mentions come back, and without `$top` or a date filter.
+/// The messages of the chat `chat`: without `$select`, so their mentions come back, and
+/// without `$top` or a date filter.
 pub fn messages(chat: &str) -> String {
     format!("/chats/{chat}/messages")
+}
+
+/// [`messages`], newest sent first, as the watcher fetches them: Microsoft Graph lists them by
+/// when they last changed unless asked, which puts an old message edited lately before newer
+/// ones.
+pub fn newest_sent(chat: &str) -> String {
+    format!("{}?$orderby=createdDateTime%20desc", messages(chat))
 }
 
 /// Deletes the checkpoints at `path`, if there are any.
@@ -283,15 +291,22 @@ pub struct Asked {
     /// chat, where everyone who can is in it, and for a question the owner has read.
     pub outsiders: Option<Outsiders>,
     /// The messages before it in its chat, or in its thread in a channel, oldest first, as
-    /// the watcher read them with it (see [`thread_before`]): context for the model, held in
+    /// the watcher read them with it (see [`thread_around`]): context for the model, held in
     /// memory only and never kept (see [`Question::before`]).
     pub before: Vec<Said>,
+    /// The messages after it there that the same read found, oldest first (see
+    /// [`Question::after`]).
+    pub after: Vec<Said>,
     /// Whether the stand-in hears it only as the answer its clarifying question awaits there
     /// from its asker (see [`log::awaiting`]), not as a question it hears otherwise.
     pub awaited: bool,
     /// The chat or channel, named for the owner to read (see [`names`]); none where nothing
     /// names it.
     pub chat_name: Option<String>,
+    /// The message's formatting, for the owner's reading pane: its Teams HTML through the
+    /// sanitizer (see [`teams_html::question_html`]); none for a message in plain text. Never
+    /// given to the model, which reads [`Asked::text`].
+    pub html: Option<String>,
 }
 
 impl Asked {
@@ -317,8 +332,10 @@ impl Asked {
             at: u64::try_from(self.at / 1000).unwrap_or_default(),
             outsiders: self.outsiders,
             before: self.before.clone(),
+            after: self.after.clone(),
             clarifies: None,
             chat_name: self.chat_name.clone(),
+            html: self.html.clone(),
         }
     }
 }
@@ -558,9 +575,20 @@ pub(super) fn question(
         read: false,
         outsiders: None,
         before: Vec::new(),
+        after: Vec::new(),
         awaited,
         chat_name: None,
+        html: body_html(message),
     })
+}
+
+/// The formatting of `message`'s body for the owner's reading pane, when Teams gave it as
+/// HTML: through the sanitizer (see [`teams_html::question_html`]), if anything is left.
+fn body_html(message: &Value) -> Option<String> {
+    let body = message.get("body")?;
+    let html = str_of(body, "contentType").is_some_and(|t| t.eq_ignore_ascii_case("html"));
+    let content = body.get("content")?.as_str().filter(|_| html)?;
+    Some(teams_html::question_html(content)).filter(|kept| !kept.trim().is_empty())
 }
 
 /// The text of `message`'s body in plain text that reads like the message (see
@@ -582,7 +610,7 @@ fn body_text(message: &Value) -> Option<String> {
 /// sent, in milliseconds since the Unix epoch, if it is a message (not a system event), not
 /// deleted, with text: whoever sent it, the owner, a bot or a stand-in included, by the name
 /// they show.
-pub(super) fn said(message: &Value) -> Option<(i64, Said)> {
+pub(crate) fn said(message: &Value) -> Option<(i64, Said)> {
     if str_of(message, "messageType") != Some("message") {
         return None;
     }
@@ -604,14 +632,12 @@ pub(super) fn said(message: &Value) -> Option<(i64, Said)> {
     Some((at, Said { by, text }))
 }
 
-/// The thread before the question `asked` among `messages`, those of its chat or thread the
-/// watcher read with it, each with when it was sent (see [`said`]): those sent before it,
-/// oldest first, as the model gets them (see [`Said::thread`]).
-pub(super) fn thread_before(asked: &Asked, messages: &[(i64, Said)]) -> Vec<Said> {
-    let mut earlier: Vec<&(i64, Said)> = messages.iter().filter(|(at, _)| *at < asked.at).collect();
-    earlier.sort_by_key(|(at, _)| *at);
-    let earlier: Vec<Said> = earlier.into_iter().map(|(_, said)| said.clone()).collect();
-    Said::thread(&earlier)
+/// The thread around the question `asked` among `messages`, those of its chat or thread the
+/// watcher read with it, each with when it was sent (see [`said`]): those sent before it and
+/// those sent after it, each oldest first, as the model gets them (see [`Said::thread`]).
+pub(super) fn thread_around(asked: &Asked, messages: &[(i64, Said)]) -> (Vec<Said>, Vec<Said>) {
+    let read = crate::draft_context::ThreadRead::around(asked.at, messages);
+    (Said::thread(&read.before()), Said::thread(&read.later()))
 }
 
 /// Whether `message` @mentions the user `owner`.
@@ -1447,8 +1473,8 @@ pub(crate) mod tests {
             message("one-1", adele(), "2026-12-15 09:00:20", &read, &[]),
             message("one-0", adele(), "2026-12-15 08:59", &private, &[]),
         ];
-        // It reached the checkpoint: the next page isn't read (it would be a 404).
-        alice.serve(&messages(ONE), list(one, Some(&next_page(ONE, 2))));
+        // It reached the checkpoint, and the chat starts there: a read before it is empty.
+        alice.serve(&newest_sent(ONE), list(one, None));
         let owner = OWNER.to_uppercase();
         let build =
             format!("<p>Hi <at id=\"0\">Alice Smith</at>, {QUESTION} is the build green?</p>");
@@ -1464,7 +1490,7 @@ pub(crate) mod tests {
             ),
             message("group-0", megan(), "2026-12-15 08:50", &private, &[OWNER]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let mut deck = message("meeting-2", megan(), "2026-12-15 09:01:55", "", &[OWNER]);
         deck["body"] = json!({
             "contentType": "text",
@@ -1474,7 +1500,17 @@ pub(crate) mod tests {
             deck,
             message("meeting-1", adele(), "2026-12-15 09:01:15", &private, &[]),
         ];
-        alice.serve(&messages(MEETING), list(meeting, None));
+        alice.serve(&newest_sent(MEETING), list(meeting, None));
+        // Each chat with a question starts with the messages read: a read of those sent before
+        // the oldest of them comes back empty.
+        for (chat, oldest) in [
+            (ONE, "2026-12-15 08:59"),
+            (GROUP, "2026-12-15 08:50"),
+            (MEETING, "2026-12-15 09:01:15"),
+        ] {
+            let before = crate::draft_context::before_url(chat, ms(oldest)).unwrap();
+            alice.serve(&before, list(Vec::new(), None));
+        }
     }
 
     /// Work IQ refusing the call by policy, quoting `text`.

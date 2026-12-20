@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUPERSEDING-PER-ISSUE",
+      "area": "tracker",
+      "claim": "Superseding goes issue by issue (#2975). A plan that passed with its pull requests merged finished only the issues of its work it closed as completed, which its run record keeps. A failed run's step issue closes as not planned only once the issue it was made for (the run's issue when a person named it with track: #N, else every issue of the run's work, those its steps name with issue=#N) was finished so by that plan or an earlier one; a step with issue=#N works on that issue itself, which stays as it is. A run on #10 and #20 whose #10 a later plan finished keeps its step issues for #20 open, and is superseded whole, with its own issue settled, only once #20 is finished too. A plan that passes but leaves its issue open finished nothing and supersedes nothing. A plan that passed, saved before #2975 without what it finished, counts as having finished every issue of its work, as the tracker took it then.",
+      "tests": [
+        "lib::tracker::superseding::a_plan_that_finishes_one_of_a_failed_runs_issues_closes_only_that_issues_step_issues",
+        "lib::tracker::superseding::a_plan_that_passes_but_leaves_its_issue_open_supersedes_nothing",
+        "lib::tracker::superseding::only_ended_runs_on_the_issue_that_didnt_pass_are_superseded",
+        "lib::tracker::superseding::a_plan_saved_before_issue_by_issue_superseding_still_supersedes_its_failed_runs",
+        "lib::tracker::cleanup::the_first_sync_closes_superseded_step_issues_and_moves_stale_in_progress_issues_back"
+      ]
+    },
+    {
+      "id": "UI-SUPERSEDED-IN-PART-STILL-NEEDS-YOU",
+      "area": "web UI",
+      "claim": "A failed run leaves Needs you only once later plans finished every issue it worked on (#2975). Until then its card says which issues a later plan finished and which are still to do (\"#2698 finished by plan 90 (#2707); still to do: #2699\"), each linked, and its Resume… doesn't ask first; the run lists name the issues still left.",
+      "tests": [
+        "ui::a_failed_plan_another_plan_fixed_is_no_longer_needed_and_leaves_needs_you",
+        "lib::ui::the_run_lists_name_the_plan_that_superseded_a_stopped_run"
+      ]
+    }
+  ]
+}

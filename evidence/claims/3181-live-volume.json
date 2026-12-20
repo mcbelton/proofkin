@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LIVE-VOLUME-3181",
+      "area": "web UI",
+      "claim": "At today's volume (116 Inbox requests, 42 stand-in log messages, 17 waiting in the queue and a 14 KB digest), a page shown and idle for 60 s reads none of the Inbox, the stand-in's log, queue or digest, and under 50 KB in all, counting each request's body and each event. One new stand-in question is one event for each collection it changes (the log and the queue) and one read of each, which holds that entry alone, and the stand-in card shows it under Waiting for you; one new Inbox request is one read of what changed, about one request's bytes. Back after 5 minutes with the tab hidden, the stream's open reads each collection once, with since and If-None-Match, and a 304 where nothing changed (issue #3181).",
+      "tests": [
+        "ui::an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed"
+      ]
+    }
+  ]
+}

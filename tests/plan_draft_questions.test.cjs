@@ -20,6 +20,16 @@
 // - `none`: a draft that asks nothing, or an agent that answers no list, leaves Describe as it
 //   was: no questions, no answers in the next request, the plan shown in the view it is edited
 //   in, and Replace the plan in the editor? asked before a draft without a note replaces it.
+// - `restart` (#2894): a clear break starts a new drafting session, whose next draft sends none
+//   of the earlier answers, Describe saying so until it finishes: another issue named, or the
+//   issue cleared, the goal emptied before a new one is typed (after a draft from the issue
+//   alone too), or Start over; a break while a draft runs leaves the questions it comes back
+//   with unsent; a What should change? note left from before a break goes with the old session,
+//   so the next draft sends neither it nor the old plan; changing the goal's words, or an issue
+//   field naming no issue, keeps them;
+// - `discard` (#2894): drafted from Board items for an issue, with an older draft kept in the
+//   browser naming another, then Discard changes: Describe and the kept draft keep the Board
+//   item's issue, and the older one never comes back;
 // - `run`: Run plan in the editor starts the plan whatever mode the message box is in, Chat (new)
 //   as after a page reload too: it puts the box in Plan, then sends the plan, and the editor's
 //   page closes for Tasks, which shows the plan's card. A plan it can't run now (none, or the
@@ -421,6 +431,266 @@ async function noneCases() {
   assert.deepEqual(requests.at(-1).body, { goal: GOAL, provider: "copilot", model: "planner-1" });
 }
 
+// ---------- a new drafting session on a clear break (#2894) ----------
+async function restartCases() {
+  const page = describeView();
+  const { sandbox, requests, asked } = page;
+  // Signed in to GitHub, so Describe takes an issue.
+  const SIGNED = { ...OPTIONS, github_signed_in: true, tracker: "acme/app" };
+  const note = () => $("#plan-draft-session-note");
+  const restart = () => $("#plan-draft-restart");
+  const ask = { goal: GOAL, provider: "copilot", model: "planner-1" };
+  // Opens the editor on Describe, a new session, with `issue` in its issue field.
+  const open = async (issue) => {
+    page.answer = () => ({ body: SIGNED });
+    sandbox.openPlanDraft();
+    await tick();
+    $("#plan-draft-issue").value = issue;
+    $("#plan-draft-goal").value = GOAL;
+  };
+  // Draft plan, answered with `answer`: what Describe's note said while the request ran.
+  const draftSaying = async (answer) => {
+    let said = null;
+    page.answer = () => {
+      said = note().textContent;
+      return { body: answer };
+    };
+    await draft();
+    return said;
+  };
+  // The session's first draft asks two questions, the first answered and drafted again, the
+  // second answered and still on show: one earlier answer, one on show.
+  const answerTwice = async (issue) => {
+    assert.equal(await draftSaying(drafted(PLAN, QUESTIONS)), "");
+    assert.deepEqual(requests.at(-1).body, issue ? { ...ask, issue } : ask);
+    assert.equal(restart().hidden, false, "Start over shows with the draft's questions");
+    fields()[0].value = "w3, which has the docs folder";
+    await draftSaying(drafted(REVIEWED, [QUESTIONS[1]]));
+    assert.deepEqual(requests.at(-1).body.answers, [{ question: QUESTIONS[0], answer: "w3, which has the docs folder" }]);
+    fields()[0].value = "No: open orders only";
+    assert.deepEqual(earlierShown()[0], "Your earlier answers (1)");
+  };
+  const leave = () => sandbox.planEditorLeave();
+
+  // A draft for #1, its questions answered; then #2 named and Draft plan pressed: a new session.
+  // The request carries neither #1's earlier answers nor those on show, nor the plan drafted for
+  // #1, which it replaces (asked first); while it runs, Describe says why, until it finishes.
+  await open("#1");
+  await answerTwice("#1");
+  $("#plan-draft-issue").value = "#2";
+  const said = await draftSaying(drafted(PLAN, QUESTIONS));
+  assert.equal(said, "Your answers to the draft for #1 aren't sent with this one");
+  assert.deepEqual(requests.at(-1).body, { ...ask, issue: "#2" });
+  assert.deepEqual(asked, ["Replace the plan in the editor?"]);
+  assert.equal(note().textContent, "", "until the next draft finishes");
+  assert.deepEqual(earlierShown(), []);
+  assert.deepEqual(questionsShown(), QUESTIONS.map((q) => [q, ""]));
+  leave();
+
+  // A note in What should change? after a draft for #1, then #2 named and Draft plan pressed:
+  // the note asked to change #1's plan, so it goes with the old session, and the request carries
+  // neither the note nor #1's plan with its `// decision:` lines; replacing it is asked first.
+  await open("#1");
+  await answerTwice("#1");
+  $("#plan-draft-note").value = "Add a review by #qa";
+  $("#plan-draft-issue").value = "#2";
+  const askedBefore = asked.length;
+  await draftSaying(drafted(PLAN, []));
+  assert.deepEqual(requests.at(-1).body, { ...ask, issue: "#2" });
+  assert.deepEqual(asked.slice(askedBefore), ["Replace the plan in the editor?"]);
+  leave();
+
+  // #2 named while the draft for #1 runs: the plan and questions it comes back with are #1's,
+  // so answers to them don't go with the next draft, for #2, either; the note stays till then.
+  await open("#1");
+  await answerTwice("#1");
+  page.answer = () => {
+    $("#plan-draft-issue").value = "#2";
+    $("#plan-draft-issue").dispatchEvent(newEvent("change"));
+    return { body: drafted(OPEN_ONLY, QUESTIONS) };
+  };
+  await draft();
+  assert.equal(requests.at(-1).body.issue, "#1");
+  assert.equal(note().textContent, "Your answers to the draft for #1 aren't sent with this one");
+  assert.deepEqual([earlierShown(), questionsShown().length], [[], 2]);
+  fields()[0].value = "w2";
+  assert.equal(await draftSaying(drafted(PLAN, [])), "Your answers to the draft for #1 aren't sent with this one");
+  assert.deepEqual(requests.at(-1).body, { ...ask, issue: "#2" });
+  assert.equal(note().textContent, "");
+  leave();
+
+  // The issue field cleared after a draft for #1: a new session as soon as it changes, Describe
+  // saying so, Start over and the earlier answers gone; the next draft carries none of them.
+  await open("#1");
+  await answerTwice("#1");
+  $("#plan-draft-issue").value = "";
+  await fire($("#plan-draft-issue"), "change");
+  assert.equal(note().textContent, "Your answers to the draft for #1 aren't sent with this one");
+  assert.equal(note().getAttribute("role"), "status");
+  assert.deepEqual([earlierShown(), questionsShown(), restart().hidden], [[], [], true]);
+  assert.equal(await draftSaying(drafted(PLAN, [])), "Your answers to the draft for #1 aren't sent with this one");
+  assert.deepEqual(requests.at(-1).body, ask);
+  assert.equal(note().textContent, "");
+  leave();
+
+  // With no issue, changing the goal's words keeps the session: the next draft still carries
+  // the earlier answers, and those on show.
+  await open("");
+  await answerTwice(null);
+  const reworded = `${GOAL}, and as JSON too`;
+  $("#plan-draft-goal").value = reworded;
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(await draftSaying(drafted(PLAN, QUESTIONS)), "");
+  const EARLIER = [
+    { question: QUESTIONS[0], answer: "w3, which has the docs folder" },
+    { question: QUESTIONS[1], answer: "No: open orders only" },
+  ];
+  assert.deepEqual(requests.at(-1).body, {
+    ...ask, goal: reworded, plan: REVIEWED.trim(), answers: [EARLIER[1]], earlier_answers: [EARLIER[0]],
+  });
+  assert.deepEqual(earlierShown()[0], "Your earlier answers (2)");
+
+  // The goal emptied, then a new one typed: a new session, Describe saying so from the moment
+  // it is empty; the next draft carries no earlier answers.
+  fields()[0].value = "Yes";
+  $("#plan-draft-goal").value = "";
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(note().textContent, "Your answers to the earlier draft aren't sent with this one");
+  $("#plan-draft-goal").value = "Import the orders from CSV";
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(await draftSaying(drafted(PLAN, QUESTIONS)), "Your answers to the earlier draft aren't sent with this one");
+  assert.deepEqual(requests.at(-1).body, { ...ask, goal: "Import the orders from CSV" });
+  assert.equal(note().textContent, "");
+
+  // Start over, a button by Describe's others: a new session, the goal focused for the next.
+  assert.deepEqual([restart().localName, restart().getAttribute("type"), restart().className, restart().textContent],
+    ["button", "button", "btn", "Start over"]);
+  fields()[0].value = "w2";
+  await fire(restart(), "click");
+  assert.equal(note().textContent, "Your answers to the earlier draft aren't sent with this one");
+  assert.deepEqual([earlierShown(), questionsShown(), restart().hidden], [[], [], true]);
+  assert.equal(document.activeElement, $("#plan-draft-goal"));
+  assert.equal(await draftSaying(drafted(PLAN, [])), "Your answers to the earlier draft aren't sent with this one");
+  assert.deepEqual(requests.at(-1).body, { ...ask, goal: "Import the orders from CSV" });
+  assert.equal(note().textContent, "");
+  leave();
+
+  // An issue field that names no issue keeps the session: Draft plan refuses it, sending
+  // nothing, and once #1 is named again the next draft carries every answer.
+  await open("#1");
+  await answerTwice("#1");
+  const sentBefore = requests.length;
+  $("#plan-draft-issue").value = "#oops";
+  await fire($("#plan-draft-issue"), "change");
+  await draft();
+  assert.equal(requests.length, sentBefore);
+  assert.match($("#plan-draft-error").textContent, /^Name the issue as #N/);
+  assert.deepEqual([note().textContent, earlierShown()[0], questionsShown().length], ["", "Your earlier answers (1)", 1]);
+  $("#plan-draft-issue").value = "#1";
+  await fire($("#plan-draft-issue"), "change");
+  await draftSaying(drafted(PLAN, []));
+  assert.deepEqual([requests.at(-1).body.issue, requests.at(-1).body.answers.length, requests.at(-1).body.earlier_answers.length], ["#1", 1, 1]);
+  leave();
+
+  // Drafted from the issue alone, then a goal typed and emptied: a new session too.
+  await open("#1");
+  $("#plan-draft-goal").value = "";
+  await draftSaying(drafted(PLAN, QUESTIONS));
+  fields()[0].value = "w3";
+  $("#plan-draft-goal").value = "Export the orders";
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(note().textContent, "");
+  $("#plan-draft-goal").value = "";
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(note().textContent, "Your answers to the draft for #1 aren't sent with this one");
+  assert.deepEqual(questionsShown(), []);
+  leave();
+
+  // A break while a draft runs, with no issue (the goal emptied and a new one typed) or by
+  // Start over: the questions that draft comes back with belong to the ended session, so their
+  // answers, and the plan they would change, go with no later draft.
+  for (const breakWith of [
+    () => {
+      for (const goal of ["", "Import the orders from CSV"]) {
+        $("#plan-draft-goal").value = goal;
+        $("#plan-draft-goal").dispatchEvent(newEvent("input"));
+      }
+    },
+    () => restart().dispatchEvent(newEvent("click")),
+  ]) {
+    await open("");
+    await answerTwice(null);
+    page.answer = () => {
+      breakWith();
+      return { body: drafted(OPEN_ONLY, QUESTIONS) };
+    };
+    await draft();
+    assert.equal(note().textContent, "Your answers to the earlier draft aren't sent with this one");
+    assert.deepEqual([earlierShown(), questionsShown().length], [[], 2]);
+    fields()[0].value = "w2";
+    const goal = $("#plan-draft-goal").value;
+    assert.equal(await draftSaying(drafted(PLAN, [])), "Your answers to the earlier draft aren't sent with this one");
+    assert.deepEqual(requests.at(-1).body, { ...ask, goal });
+    assert.equal(note().textContent, "");
+    leave();
+  }
+}
+
+// ---------- Discard after a draft from Board items (#2894) ----------
+async function discardCases() {
+  const page = describeView();
+  const { sandbox, asked } = page;
+  const KEY = "p2pagents-plan-draft";
+  const items = new Map();
+  sandbox.localStorage = {
+    getItem: (key) => (items.has(key) ? items.get(key) : null),
+    setItem: (key, value) => items.set(key, String(value)),
+    removeItem: (key) => items.delete(key),
+  };
+  const kept = () => JSON.parse(items.get(KEY) ?? "null");
+  // Board items' dialog, and the issue's tree as it would send it.
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("id", "tracker-items-dialog");
+  body.append(dialog);
+  sandbox.planTree = { outline: () => "#3 Export the orders" };
+  // The editor keeps its work as it changes, as the page wires it.
+  editor().addEventListener("input", sandbox.planDraftKeep);
+  $("#plan-describe").addEventListener("input", sandbox.planDraftKeep);
+  // Kept from a draft many drafts earlier: one for #2812.
+  const OLD = { goal: "Export the archived orders", note: "", issue: "#2812" };
+  items.set(KEY, JSON.stringify({ text: "", view: "describe", describe: OLD, base: { text: "", describe: OLD } }));
+
+  // Draft with a model… from Board items for #3: Describe names #3, and the kept draft follows.
+  page.answer = () => ({ body: { ...OPTIONS, github_signed_in: true } });
+  sandbox.draftFromItem({ number: 3, title: "Export the orders" }, [], "acme/app");
+  await tick();
+  assert.equal($("#plan-draft-issue").value, "#3");
+  assert.equal(kept().describe.issue, "#3");
+  assert.equal(kept().base.describe.issue, "#3");
+  $("#plan-draft-goal").value = "Plan #3";
+  page.answer = () => ({ body: drafted(PLAN, []) });
+  await draft();
+  assert.equal(page.requests.at(-1).body.issue, "#3");
+  assert.equal(editor().value, PLAN);
+
+  // Back to the conversation › Discard changes: the editor goes back to how it opened, #3
+  // named, and so does the kept draft; the older one never comes back.
+  assert.equal(await sandbox.planDraftMayLeave(), true);
+  assert.deepEqual(asked, ["Discard your changes to the plan?"]);
+  assert.equal(editor().value, "");
+  assert.equal($("#plan-draft-issue").value, "#3");
+  assert.deepEqual([kept().text, kept().describe.issue, kept().base.describe.issue], ["", "#3", "#3"]);
+  sandbox.planEditorLeave();
+  assert.ok(!(items.get(KEY) ?? "").includes("#2812"));
+
+  // Opened again, Describe names #3, never #2812.
+  page.answer = () => ({ body: OPTIONS });
+  sandbox.openPlanDraft();
+  await tick();
+  assert.equal($("#plan-draft-issue").value, "#3");
+  assert.ok(!(items.get(KEY) ?? "").includes("#2812"));
+}
+
 // ---------- Run plan, whatever mode the message box is in (#2459) ----------
 async function runCases() {
   // The message box with its mode switch as the page has it, and the plan editor; app.js's own
@@ -516,7 +786,9 @@ async function runCases() {
   assert.equal(requests.length, 3);
 }
 
-const sections = { questions: questionsCases, session: sessionCases, none: noneCases, run: runCases };
+const sections = {
+  questions: questionsCases, session: sessionCases, none: noneCases, restart: restartCases, discard: discardCases, run: runCases,
+};
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
   for (const name of chosen) {

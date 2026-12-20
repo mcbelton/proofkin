@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-LAST-REFUSAL-READS",
+      "area": "repo_lessons",
+      "claim": "A lessons repair request or record without the last round's refusal (#3032), as older bosses send and store it, still reads, with none, and is sent as before; one with a refusal keeps it.",
+      "tests": [
+        "lib::pulls::lessons_repair_without_last_refusal_parses"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-NEXT-ROUND-TOLD-REFUSAL",
+      "area": "repo_lessons",
+      "claim": "When a lessons repair round's change is refused by its worker (#3032), the boss keeps the refusal, which names the lesson, its length and the limit, and its row says it. The next round, automatic or Address now, carries it in its repair request and prompt, a restart rejoins that round with the same request, and the worker tells that round's model the refusal in its guidance. Once a round pushes, the next round isn't told it.",
+      "tests": [
+        "lib::repo_lessons::repair::lessons_next_round_told_last_refusal",
+        "pull_reviews::lessons_round_model_told_last_rounds_refusal"
+      ]
+    },
+    {
+      "id": "LESSONS-ROW-IGNORES-OWN-PROOFKIN-STATUS",
+      "area": "repo_lessons",
+      "claim": "A lessons pull request head whose only failure is the boss's own `proofkin` status, as a refused repair round leaves it (#3032), isn't reported as failed GitHub checks, and that status isn't named as a failing check to its owner or a repair round; CI checks that fail are still counted.",
+      "tests": [
+        "lib::repo_lessons::lessons_row_ignores_own_proofkin_status"
+      ]
+    }
+  ]
+}

@@ -1392,7 +1392,7 @@ fn plural(n: u64, what: &str) -> String {
 /// token, as GitHub says it, for a token), and the profile's GitHub account on that host. On
 /// Azure Repos: the user az signed in as the repository's account, and the owner's address,
 /// their Microsoft 365 sign-in, which their organization's Azure DevOps names them by.
-async fn owners_accounts(profile: &Profile, repository: &Repository) -> Vec<String> {
+pub(super) async fn owners_accounts(profile: &Profile, repository: &Repository) -> Vec<String> {
     let mut mine: Vec<String> = Vec::new();
     if repository.on_github() {
         match repository.login() {

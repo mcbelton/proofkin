@@ -156,6 +156,12 @@ pub struct Entry {
     pub root_id: Option<String>,
     /// The question.
     pub question: String,
+    /// The question's formatting, for the owner's reading pane: its Teams HTML through the
+    /// sanitizer (see [`Question::html`]), with secrets redacted; none for a question in plain
+    /// text, and in entries logged before the log kept it. The API sanitizes it again before
+    /// it gives it (see [`super::teams_html::question_html`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_html: Option<String>,
     /// What the stand-in decided.
     pub decision: Decision,
     /// The rule that decided it, 0 to 8 (see [`Judgment::rule`]).
@@ -245,6 +251,27 @@ pub struct Entry {
     /// any other entry, and in entries logged before the log kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<Held>,
+    /// For a question waiting in the queue, the questions the stand-in's draft asked the owner
+    /// about it, oldest first, each with the owner's answer once given (see
+    /// [`super::drafting`]); kept across drafts until the question is answered or done, then
+    /// dropped (see [`keep_asked`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_owner: Vec<AskedOwner>,
+}
+
+/// A question the stand-in's draft asked the owner about a message in the queue, before
+/// drafting a response to it (see [`super::drafting`]), and the owner's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedOwner {
+    /// The question, on one line.
+    pub question: String,
+    /// The message it comes from, as the draft's prompt shows it, like `[before] Megan
+    /// Bowen`, or `the question`; empty for a question the owner gave.
+    #[serde(default)]
+    pub from: String,
+    /// The owner's answer, their own words; none while the question is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -350,6 +377,7 @@ impl Entry {
             team_id: thread.map(|thread| redacted(&thread.team)),
             root_id: thread.map(|thread| redacted(&thread.root)),
             question: redacted(&question.text),
+            question_html: question.html.as_deref().map(redacted),
             decision: judged.decision,
             rule: judged.rule,
             reason: redacted(&judged.reason),
@@ -377,6 +405,7 @@ impl Entry {
                 .as_ref()
                 .and_then(|draft| draft.held_by.clone())
                 .map(redacted_held),
+            asked_owner: Vec::new(),
         }
     }
 
@@ -556,12 +585,13 @@ fn redacted_source(source: &Source) -> Source {
     }
 }
 
-/// `draft` with secrets redacted from its topic, answer, sources, who it names for the rest
-/// and whether it was sent.
+/// `draft` with secrets redacted from its topic, answer and the answer's HTML, sources, who it
+/// names for the rest and whether it was sent.
 fn redacted_draft(draft: Draft) -> Draft {
     Draft {
         topic: redacted(&draft.topic),
         answer: redacted(&draft.answer),
+        html: draft.html.as_deref().map(redacted),
         sources: draft.sources.iter().map(redacted_source).collect(),
         ask_for_rest: draft.ask_for_rest.as_deref().map(redacted),
         sent: draft.sent.map(Posting::redacted),
@@ -741,6 +771,28 @@ fn log_entry(
     Ok(entry)
 }
 
+/// Test only: logs `entry`, a question as the stand-in would have decided it, under a new ID,
+/// and notes its decision in the audit log, as [`record`] does, without a question to judge.
+/// The web UI's performance fixture (`e2e/perf/`, issue #3185) streams new queue items with it.
+/// Returns the entry as logged.
+#[cfg(any(test, feature = "test-peers"))]
+pub fn record_entry(profile: &Profile, entry: Entry) -> Result<Entry> {
+    let path = profile.standin_log_path();
+    let entry = {
+        let _lock = lock(&path)?;
+        let mut entries = read(&path)?;
+        let entry = Entry {
+            id: new_id(&entries),
+            ..entry
+        };
+        entries.push(entry.clone());
+        write(&path, &entries)?;
+        entry
+    };
+    AuditLog::new(profile.audit_path()).record_standin(entry.decision);
+    Ok(entry)
+}
+
 /// Adds `posting`, whether the reply to the question `id` was posted, to its entry in
 /// `profile`'s stand-in log, with secrets redacted. Returns the entry as changed.
 pub fn record_posting(profile: &Profile, id: &str, posting: Posting) -> Result<Entry> {
@@ -881,6 +933,26 @@ pub(super) fn add_model_use(profile: &Profile, id: &str, used: &ModelUse) -> Res
     })
 }
 
+/// Keeps `asked`, the questions a draft asked the owner about the question `id` in
+/// `profile`'s queue and the owner's answers (see [`Entry::asked_owner`]), with secrets
+/// redacted, in place of those it had; nothing for a question already done, whose questions
+/// are dropped. Returns the entry as changed.
+pub(super) fn keep_asked(profile: &Profile, id: &str, asked: &[AskedOwner]) -> Result<Entry> {
+    change(profile, id, |entry| {
+        if entry.done.is_none() {
+            entry.asked_owner = asked
+                .iter()
+                .map(|asked| AskedOwner {
+                    question: redacted(&asked.question),
+                    from: redacted(&asked.from),
+                    answer: asked.answer.as_deref().map(redacted),
+                })
+                .collect();
+        }
+        Ok(())
+    })
+}
+
 /// Changes the draft held for the owner in the entry `id` of `profile`'s stand-in log with
 /// `edit`, holding the log's lock, then redacts secrets from what it changed. Fails for an
 /// entry without a draft. Returns the entry as changed; when `edit` fails, nothing is saved.
@@ -960,7 +1032,8 @@ pub(super) fn all(profile: &Profile) -> Result<Vec<Entry>> {
 }
 
 /// Changes the entry `id` (trimmed) in `profile`'s stand-in log with `edit`, holding the log's
-/// lock. Returns it as changed; when `edit` fails, nothing is saved.
+/// lock; an entry it leaves done (answered or marked done) drops the questions its drafts
+/// asked the owner. Returns it as changed; when `edit` fails, nothing is saved.
 fn change(
     profile: &Profile,
     id: &str,
@@ -979,6 +1052,9 @@ fn change(
         .find(|entry| entry.id == id)
         .ok_or_else(missing)?;
     edit(entry)?;
+    if entry.done.is_some() {
+        entry.asked_owner.clear();
+    }
     let entry = entry.clone();
     write(&path, &entries)?;
     Ok(entry)
@@ -1346,8 +1422,10 @@ mod tests {
             at: now - age,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         }
     }
 

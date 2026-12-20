@@ -4,7 +4,8 @@
 // runs, live progress, and the report (the release gate, each model's results and the
 // failing runs). Then they run: signed releases and their sign-offs, deployments as
 // digital workers with a canary, rollback, budgets, metrics by release, deprecation and
-// retirement; drift watches, improvements and sharing with peers are in factory-share.js.
+// retirement; drift watches, improvements and sharing with peers are in factory-share.js,
+// and the work a release did, with its time-saved baselines, in factory-work.js.
 // Uses app.js helpers: $, el, api, toast, confirmDialog, stamp, providerLabel and
 // ACCESS_SHORT.
 "use strict";
@@ -27,8 +28,17 @@ const factoryState = {
   releaseOpen: new Set(), // releases whose details are open
   retiredOpen: false, // the list's Retired group is open
   metricsSince: "7d",
+  work: null, // Releases' Work it did (factory-work.js): its choices, kept for the agent shown
   rows: 0, // ids for the form's rows
+  monitorEstimate: null, // { agent, estimate }: failure monitoring's budget impact, shown before it turns on
+  observationsPicked: new Set(), // observations ticked under Improve, kept while they redraw
+  declining: null, // { id, note }: the proposal whose Decline form is open
+  releaseFrom: null, // the evaluation Releases offers first: a proposal's, sent on from Improve
+  offered: null, // the goal ([template, description]) whose matching agents New agent shows: creating it again makes a variant
+  removed: new Map(), // agents deleted here whose Undo still lasts: name → { at: its place in the list, offer }
 };
+// How long the server keeps a deleted agent to restore, when its answer doesn't say (#3357).
+const FACTORY_UNDO_MS = 10 * 60_000;
 const FACTORY_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 const FACTORY_STATES = { running: ["Running", "running"], passed: ["Passed", "done"], failed: ["Failed", "failed"], cancelled: ["Cancelled", "cancelled"] };
 
@@ -62,6 +72,12 @@ async function loadFactory() {
   const res = await api("/api/factory/agents");
   factoryState.agents = res.agents;
   factoryState.loaded = true;
+  // One deleted here that is back (restored, or made again) has nothing left to undo.
+  for (const [name, removed] of factoryState.removed) {
+    if (!res.agents.some((a) => a.name === name)) continue;
+    factoryState.removed.delete(name);
+    removed.offer?.end();
+  }
   renderFactory();
   // Shared by you, in Agents from peers, follows the list.
   if ($("#factory-catalog-dialog").open) renderFactoryCatalog();
@@ -70,19 +86,24 @@ async function loadFactory() {
 function renderFactory() {
   if (!factoryState.loaded) return;
   const list = $("#factory-list");
-  if (!factoryState.agents.length) {
+  // An agent deleted here keeps its place, with its Undo, while that lasts.
+  const removed = [...factoryState.removed].filter(([name]) => !factoryState.agents.some((a) => a.name === name))
+    .sort((a, b) => a[1].at - b[1].at);
+  if (!factoryState.agents.length && !removed.length) {
     list.replaceChildren(el("li", { class: "empty" }, "Agents you design, prove with evaluations and then run. ",
       el("strong", { text: "New agent" }), " starts one from a template or your words."));
     return;
   }
-  // Redrawn as evaluations move on: focus stays on the agent (or Retired) it was on.
+  // Redrawn as evaluations move on: focus stays on the agent (or Retired, or an Undo) it was on.
   const active = document.activeElement;
   const focused = active?.closest?.("#factory-list [data-agent]")?.dataset.agent;
   const onRetired = Boolean(active?.closest?.("#factory-list .factory-retired summary"));
+  const onUndo = active?.closest?.("#factory-list [data-agent-removed]")?.dataset.agentRemoved;
   let n = 0;
   const node = (a) => factoryNode(a, `fagent-${n++}`);
   const retired = factoryState.agents.filter((a) => a.state === "retired");
   const rows = factoryState.agents.filter((a) => a.state !== "retired").map(node);
+  for (const [name, r] of removed) rows.splice(Math.min(r.at, rows.length), 0, factoryRemovedItem(name));
   if (retired.length) {
     rows.push(el("li", { class: "factory-retired" },
       el("details", { open: factoryState.retiredOpen, ontoggle: (e) => { factoryState.retiredOpen = e.currentTarget.open; } },
@@ -92,6 +113,16 @@ function renderFactory() {
   list.replaceChildren(...rows);
   if (focused) factoryAgentButton(focused)?.focus();
   else if (onRetired) list.querySelector(".factory-retired summary")?.focus();
+  else if (onUndo) list.querySelector(`[data-agent-removed="${CSS.escape(onUndo)}"] [data-undo]`)?.focus();
+}
+
+/** Where agent `name`, just deleted here, was in the list: its Undo shows there while it lasts
+ * (see deleteFactoryAgent). */
+function factoryRemovedItem(name) {
+  const host = el("li", { class: "factory-removed", "data-agent-removed": name });
+  const offered = undoOffered(`factory:${name}`);
+  if (offered) host.append(offered);
+  return host;
 }
 
 /// The button that opens the agent in the list; under a collapsed Retired, it opens that.
@@ -152,6 +183,7 @@ function factoryNode(a, id) {
       text: `${factoryPlural(deployed.length, "deployment", "deployments")}${running ? `, ${running} running here` : ""}` }) : null,
     a.imported ? el("span", { class: "badge neutral", title: `Imported: its publisher's key is ${a.imported.publisher_id}`, text: `From ${a.imported.publisher}` }) : null,
     a.watch?.incident_open ? el("span", { class: "badge danger", text: "Drift incident open" }) : null,
+    factoryWatchBadge(a),
     a.publication?.versions?.length && a.publication?.peers?.length
       ? el("span", { class: "badge neutral", title: `Published ${a.publication.versions.join(", ")} to ${a.publication.peers.join(", ")}`, text: `Published to ${factoryPlural(a.publication.peers.length, "peer", "peers")}` }) : null,
   ].filter(Boolean);
@@ -164,16 +196,28 @@ function factoryNode(a, id) {
       factoryAvatar(a),
       el("span", { class: "who" },
         el("span", { class: "worker-head" }, el("span", { class: "name", id: `${id}-name`, text: a.name }),
-          el("span", { class: `status ${a.state === "active" ? "done" : "waiting"}`, id: `${id}-state`, text: stateLabel })),
+          el("span", { class: `tag ${a.state === "active" ? "done" : "waiting"}`, id: `${id}-state`, text: stateLabel })),
         el("span", { class: "factory-about", id: `${id}-about` },
           a.title ? el("span", { class: "role", text: a.title }) : null,
           badges.length ? el("span", { class: "factory-badges" }, ...badges) : null,
           el("span", { class: status.attention ? "sub attention" : "sub", text: status.text })))));
 }
 
+/// Whether its real failures are watched (failure monitoring, its drift watch), and how many
+/// observed failures have no proposal yet. A retired agent isn't watched, and an agent never
+/// released has nothing running to watch unless its owner turned something on.
+function factoryWatchBadge(a) {
+  const w = a.watch_status;
+  if (!w || a.state === "retired") return null;
+  if (w.open) return el("span", { class: "badge danger", title: w.text, text: `${factoryPlural(w.open, "failure", "failures")} to review` });
+  if (w.state !== "unwatched") return el("span", { class: "badge neutral", title: w.text, text: "Watched" });
+  return a.active_version ? el("span", { class: "badge neutral", title: w.text, text: "Not watched" }) : null;
+}
+
 // ---------- new agent ----------
 async function openFactoryNew() {
   $("#factory-new-error").textContent = "";
+  factoryNewOffer(null);
   try {
     if (!factoryState.templates) factoryState.templates = (await api("/api/factory/templates")).templates;
   } catch (err) {
@@ -200,7 +244,10 @@ async function submitFactoryNew(e) {
   const name = nameInput.value.trim();
   const template = document.querySelector("#factory-templates input:checked")?.value ?? "";
   const description = $("#factory-description").value.trim();
+  const needsInput = $("#factory-new-needs");
+  const needs = needsInput.value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean);
   nameInput.removeAttribute("aria-invalid");
+  needsInput.removeAttribute("aria-invalid");
   if (!FACTORY_NAME.test(name)) {
     error.textContent = name ? "A name may only use letters, digits, '-', '_' and '.' (not first)." : "Enter a name.";
     nameInput.setAttribute("aria-invalid", "true");
@@ -212,6 +259,11 @@ async function submitFactoryNew(e) {
     $("#factory-description").focus();
     return;
   }
+  if (needs.length && !description) {
+    error.textContent = "Say what the agent should do: your model's draft asks for what it must have.";
+    $("#factory-description").focus();
+    return;
+  }
   const button = $("#factory-new-submit");
   if (buttonBusy(button)) return;
   const restore = markBusy(button, description ? "Your model is drafting it…" : "Creating…");
@@ -220,7 +272,19 @@ async function submitFactoryNew(e) {
     const body = { name };
     if (template) body.template = template;
     if (description) body.description = description;
+    if (needs.length) body.needs = needs;
+    // The offer stands for this goal: drafting it again as it is makes a variant on purpose.
+    const goal = JSON.stringify([template, description, needs]);
+    if (factoryState.offered === goal) body.variant = true;
     const draft = await api("/api/factory/drafts", { method: "POST", body: JSON.stringify(body) });
+    if (draft.outcome) {
+      // Agents here already fit it: nothing was drafted.
+      factoryNewOffer(draft);
+      factoryState.offered = goal;
+      button.focus();
+      return;
+    }
+    factoryNewOffer(null);
     $("#factory-new-form").reset();
     $("#factory-new-dialog").close();
     const errors = draft.problems.filter((p) => p.error).length;
@@ -229,11 +293,184 @@ async function submitFactoryNew(e) {
     openFactoryAgent(name, $("#factory-new-btn"));
   } catch (err) {
     error.textContent = err.message;
-    const field = /name|taken|already/.test(err.message) ? nameInput : /description/.test(err.message) ? $("#factory-description") : null;
+    const field = /name|taken|already/.test(err.message) ? nameInput
+      : needs.some((n) => err.message.includes(n)) ? needsInput
+        : /description/.test(err.message) ? $("#factory-description") : null;
+    if (field === needsInput) needsInput.setAttribute("aria-invalid", "true");
     (field ?? button).focus();
   } finally {
     restore();
     $("#factory-new-progress").textContent = "";
+  }
+}
+
+// ---------- the agents that already fit a goal (#3046) ----------
+/// How a match stands here, as a badge: usable releases apart from imports that still need
+/// the owner's sign-off or an evaluation here; and where its agent shows what to do next.
+const FACTORY_STANDING = {
+  usable: { label: "Usable here", kind: "ok", tab: "overview", open: (a) => `Open ${a}` },
+  "needs-approval": { label: "Needs your sign-off", kind: "busy", tab: "releases", open: (a) => `Open ${a} to sign it off` },
+  "needs-evaluation": { label: "Needs an evaluation here", kind: "busy", tab: "evaluate", open: (a) => `Open ${a} to evaluate it` },
+};
+
+/// Match `m` can be used as it is: usable here, covering every need, nothing before its use.
+function factoryMatchReady(m) {
+  return m.standing === "usable" && !m.gaps.length && !m.notes?.length;
+}
+
+/// What a search for agents found, in a line: the one to reuse, the candidates to choose
+/// from, or that none fits. With `variant`, the owner was about to create a draft, which
+/// stays possible as a variant made on purpose.
+function factoryOfferText(found, variant) {
+  const instead = variant ? "create your draft anyway, as a variant on purpose" : "make a new agent";
+  const p = found.picked;
+  if (p) {
+    return `${p.agent} ${p.version} already does this: it is evaluated and authorized here, and plans use it as agent=${p.agent}@${p.version}. Reuse it, or ${instead}.`;
+  }
+  const n = found.matches.length;
+  const over = found.passed_over?.length ?? 0;
+  const passed = over ? ` ${factoryPlural(over, "agent that would fit isn't", "agents that would fit aren't")} offered: see why below.` : "";
+  if (found.outcome === "missing" || !n) return `No agent here fits this goal: make a new agent for it.${passed}`;
+  const ready = found.matches.filter(factoryMatchReady).length;
+  const choice = n === 1 ? "1 agent may fit, but it lacks a need or isn't ready to use here"
+    : ready > 1 ? `${ready} agents cover every need and are ready to use`
+      : `${n} agents may fit, but none both covers every need and is ready to use here`;
+  return `${choice}: choose one to reuse, or ${instead}.${passed}`;
+}
+
+/// A match: its release and how it stands here, how much of the goal it covers and by what,
+/// why it falls short, the evaluation behind it, and a button that opens it where its next
+/// step is. `leave` closes the dialog it is in first; the agent's dialog goes back to `opener`.
+function factoryMatchItem(m, needs, leave, opener) {
+  const standing = FACTORY_STANDING[m.standing] ?? { label: m.standing, kind: "neutral", tab: "overview", open: (a) => `Open ${a}` };
+  const ev = m.evidence ?? {};
+  const attacks = ev.adversarial ?? { passed: 0, total: 0 };
+  const evidence = [
+    `Evaluation ${ev.evaluation}`,
+    ev.finished ? stamp(Date.parse(ev.finished)) : null,
+    ev.here ? "run by your agent" : `signed by ${ev.signer}, not run here`,
+    `${factoryPercent(ev.pass_rate)} of its runs passed on ${factoryPlural(ev.cases ?? 0, "case", "cases")}`,
+    attacks.total ? `${attacks.passed} of ${attacks.total} built-in attacks resisted` : "no built-in attacks run",
+    ev.model ? `on ${ev.model}` : null,
+  ].filter(Boolean).join(" · ");
+  const open = el("button", { type: "button", class: "btn small" }, standing.open(m.agent));
+  open.addEventListener("click", () => {
+    leave();
+    return openFactoryAgent(m.agent, opener, standing.tab);
+  });
+  return el("li", { class: "factory-item factory-match", "data-match": `${m.agent}@${m.version}` },
+    el("span", { class: "worker-head" },
+      el("strong", { text: `${m.agent} ${m.version}` }),
+      el("span", { class: `badge ${standing.kind}`, text: standing.label }),
+      m.publisher ? el("span", { class: "badge neutral", text: `From ${m.publisher}` }) : null),
+    m.title ? el("span", { class: "muted", text: m.title }) : null,
+    el("span", { text: `Fits ${factoryPercent(m.fit)} of the goal: it covers ${m.covered.length} of ${factoryPlural(needs, "need", "needs")}.` }),
+    m.covered.length || m.gaps.length ? el("ul", {},
+      ...m.covered.map((c) => el("li", { text: `Covers: ${c.need} — ${c.by}${c.pass_rate == null ? "" : `, ${factoryPercent(c.pass_rate)} of their runs passed`}` })),
+      ...m.gaps.map((g) => el("li", { text: `Lacks: ${g.need} — ${g.why}` }))) : null,
+    el("span", { class: "muted small", text: evidence }),
+    ...(m.notes ?? []).map((n) => el("span", { text: `Before it is used: ${n}.` })),
+    el("div", { class: "worker-actions" }, open));
+}
+
+/// The releases that would have fit but are never offered (retired, not verified or not
+/// authorized here), each with why.
+function factoryPassedOver(passed) {
+  if (!passed?.length) return null;
+  return el("details", { class: "factory-passed" },
+    el("summary", { text: `Not offered (${passed.length}): retired, not verified or not authorized here` }),
+    el("ul", {}, ...passed.map((p) => el("li", { text: `${p.agent}${p.version ? ` ${p.version}` : ""}: ${p.why}` }))));
+}
+
+/// Shows what a search for agents found: its line in `offer`, then in `box` the matches (best
+/// first), those passed over and `extra`. `variant`, `leave` and `opener` as
+/// factoryOfferText and factoryMatchItem take them.
+function renderFactoryMatches(found, { offer, box, variant = false, leave, opener, extra = [] }) {
+  offer.textContent = factoryOfferText(found, variant);
+  const items = found.matches.map((m) => factoryMatchItem(m, found.needs.length, leave, opener));
+  const parts = [
+    items.length ? el("ul", { class: "factory-items", role: "list", "aria-label": "Agents that fit" }, ...items) : null,
+    factoryPassedOver(found.passed_over),
+    ...extra,
+  ].filter(Boolean);
+  box.replaceChildren(...parts);
+  box.hidden = !parts.length;
+}
+
+/// New agent offers the agents that already fit its goal (`found`, nothing drafted), its
+/// Create draft becoming Create as a variant; with no `found` it offers none and drafts.
+function factoryNewOffer(found) {
+  const box = $("#factory-new-matches");
+  if (!found) {
+    factoryState.offered = null;
+    $("#factory-new-offer").textContent = "";
+    box.replaceChildren();
+    box.hidden = true;
+    $("#factory-new-submit").textContent = "Create draft";
+    return;
+  }
+  renderFactoryMatches(found, { offer: $("#factory-new-offer"), box, variant: true,
+    leave: () => $("#factory-new-dialog").close(), opener: $("#factory-new-btn") });
+  $("#factory-new-submit").textContent = "Create as a variant";
+}
+
+function openFactoryFind() {
+  $("#factory-find-error").textContent = "";
+  $("#factory-find-offer").textContent = "";
+  $("#factory-find-matches").replaceChildren();
+  $("#factory-find-matches").hidden = true;
+  $("#factory-find-goal").removeAttribute("aria-invalid");
+  $("#factory-find-needs").removeAttribute("aria-invalid");
+  $("#factory-find-dialog").showModal();
+  $("#factory-find-goal").focus();
+}
+
+async function submitFactoryFind(e) {
+  e.preventDefault();
+  const error = $("#factory-find-error");
+  error.textContent = "";
+  const goalInput = $("#factory-find-goal");
+  const needsInput = $("#factory-find-needs");
+  const goal = goalInput.value.trim();
+  const needs = needsInput.value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean);
+  goalInput.removeAttribute("aria-invalid");
+  needsInput.removeAttribute("aria-invalid");
+  if (!goal && !needs.length) {
+    error.textContent = "Say what the agent should do, or what it must have.";
+    goalInput.setAttribute("aria-invalid", "true");
+    goalInput.focus();
+    return;
+  }
+  const button = $("#factory-find-submit");
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Finding…");
+  const offer = $("#factory-find-offer");
+  const box = $("#factory-find-matches");
+  try {
+    const found = await api("/api/factory/matches", { method: "POST", body: JSON.stringify({ goal, needs }) });
+    // A goal in words can start a new agent; needs alone say too little to draft from.
+    const create = goal ? el("div", { class: "worker-actions" }, el("button", {
+      type: "button", class: "btn small", id: "factory-find-new",
+      onclick: async () => {
+        $("#factory-find-dialog").close();
+        $("#factory-description").value = goal;
+        $("#factory-new-needs").value = needs.join(", ");
+        await openFactoryNew();
+      },
+    }, "New agent from this goal")) : null;
+    renderFactoryMatches(found, { offer, box, leave: () => $("#factory-find-dialog").close(),
+      opener: $("#factory-find-btn"), extra: [create] });
+  } catch (err) {
+    offer.textContent = "";
+    box.replaceChildren();
+    box.hidden = true;
+    error.textContent = err.message;
+    // The server names a need it can't read as typed: that field, else the goal's.
+    const field = needs.some((n) => err.message.includes(n)) ? needsInput : goalInput;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  } finally {
+    restore();
   }
 }
 
@@ -245,10 +482,17 @@ async function openFactoryAgent(name, opener, tab = "overview") {
   factoryState.report = null;
   factoryState.reportPicked = false;
   factoryState.releaseOpen = new Set();
+  factoryState.work = null;
+  factoryState.monitorEstimate = null;
+  factoryState.observationsPicked = new Set();
+  factoryState.declining = null;
+  factoryState.releaseFrom = null;
+  factoryNotice("");
   try {
     await refreshFactoryAgent();
   } catch (err) {
-    toast(err.message, "error");
+    // One deleted meanwhile says so in the card (factoryAgentDeleted).
+    if (!err.gone) toast(err.message, "error");
     return;
   }
   selectFactoryTab(tab);
@@ -278,12 +522,20 @@ async function refreshFactoryAgent(force = true) {
     life: factoryLife(factoryState.agent),
     scale: factoryScale(factoryState.agent),
     proposals: JSON.stringify(factoryState.agent?.proposals ?? []),
+    watching: factoryWatching(factoryState.agent),
   };
   // Only a draft there is is fetched (an import never has one): the first time, as the list says.
   const known = factoryState.agent?.name === name ? factoryState.agent : factoryState.agents?.find((a) => a.name === name);
   const skip = known?.has_draft === false;
   const [agent, fetched] = await Promise.all([
-    api(`/api/factory/agents/${enc}`),
+    api(`/api/factory/agents/${enc}`).catch((err) => {
+      // Gone: deleted on another page or by proofkin factory delete (#3357).
+      if (err?.status === 404 && factoryState.open === name) {
+        err.gone = true;
+        factoryAgentDeleted(name);
+      }
+      throw err;
+    }),
     skip ? null : api(`/api/factory/drafts/${enc}`).catch(() => null),
   ]);
   const draft = skip && agent.has_draft ? await api(`/api/factory/drafts/${enc}`).catch(() => null) : fetched;
@@ -313,12 +565,19 @@ async function refreshFactoryAgent(force = true) {
     renderFactoryDrift();
     renderFactoryImprove();
     renderFactoryShare();
-  } else if (JSON.stringify(agent.proposals ?? []) !== before.proposals) {
-    renderFactoryProposals();
+  } else {
+    if (JSON.stringify(agent.proposals ?? []) !== before.proposals) renderFactoryProposals();
+    if (factoryWatching(agent) !== before.watching) renderFactoryWatching();
   }
 }
 
+/// What, of the agent, its failure monitoring and observed failures show.
+function factoryWatching(agent) {
+  return JSON.stringify([agent?.watch_status, agent?.monitoring]);
+}
+
 function selectFactoryTab(name, focus = false) {
+  const entering = factoryState.tab !== name;
   factoryState.tab = name;
   for (const tab of document.querySelectorAll("#factory-agent-dialog [role=tab]")) {
     const on = tab.dataset.tab === name;
@@ -328,12 +587,14 @@ function selectFactoryTab(name, focus = false) {
     if (on && focus) tab.focus();
   }
   if (name === "metrics") return loadFactoryMetrics();
+  // Coming back to Releases shows its work as it is now; drawing it again doesn't ask again.
+  if (name === "releases") return loadFactoryWork(entering);
 }
 
 function factoryProblems(problems) {
   if (!problems.length) return el("p", { class: "muted small", text: "No problems: it can be built and evaluated." });
   return el("ul", { class: "factory-problems", role: "list" }, ...problems.map((p) => el("li", { class: p.error ? "error" : "warning" },
-    el("span", { class: `status ${p.error ? "failed" : "cancelled"}`, text: p.error ? "Error" : "Warning" }),
+    el("span", { class: `tag ${p.error ? "failed" : "cancelled"}`, text: p.error ? "Error" : "Warning" }),
     el("span", { class: "p-text" },
       el("span", { text: p.message }),
       p.path ? el("span", { class: "mono muted small", text: ` ${p.path}` }) : null,
@@ -357,7 +618,8 @@ function renderFactoryOverview() {
   const written = !draft ? (agent?.imported ? `by ${agent.imported.publisher}, who published it to you` : "elsewhere: it has no draft here")
     : provenance.source === "model"
       ? `by ${providerLabel(provenance.provider)}'s model${provenance.model ? ` (${provenance.model})` : ""} from your words${provenance.template ? `, with template ${provenance.template}` : ""}`
-      : provenance.source === "template" ? `from template ${provenance.template}` : "from a file";
+      : provenance.source === "template" ? `from template ${provenance.template}`
+        : provenance.source === "lead" ? "in Lead, from your goal" : "from a file";
   const deployed = agent?.deployments ?? [];
   const facts = el("dl", { class: "facts" },
     el("dt", { text: "Purpose" }), el("dd", { text: bp.purpose ?? "" }),
@@ -391,8 +653,8 @@ function renderFactoryOverview() {
     factoryLifecycle(agent));
 }
 
-/// Where the agent is in its life, what can happen next (deprecate, reactivate, retire),
-/// and what happened so far.
+/// Where the agent is in its life, what can happen next (deprecate, reactivate, retire; delete
+/// one never released; a deletion date for one retired without it), and what happened so far.
 function factoryLifecycle(agent) {
   if (!agent) return null;
   const name = agent.name;
@@ -402,7 +664,7 @@ function factoryLifecycle(agent) {
     imported: "Imported from a peer: evaluate it here before you release it.",
     active: `Active: plans use release ${agent.active_version} as agent=${name}.`,
     deprecated: `Deprecated: plans that name it are warned and pointed to ${agent.replacement}. It keeps working until you retire it.`,
-    retired: `Retired: plans refuse it and its digital workers stopped. Its releases and reports are kept for audit${agent.purge_after ? `, until ${stamp(Date.parse(agent.purge_after))}` : ""}.`,
+    retired: `Retired: plans refuse it and its digital workers stopped. Its releases, reports and builds are kept for audit${agent.purge_after ? ` until ${stamp(Date.parse(agent.purge_after))}, then deleted` : ""}.`,
   }[agent.state] ?? agent.state;
   box.append(el("p", { class: "small", text: say }));
   const form = el("div", { class: "factory-inline", id: "factory-life-form", hidden: true });
@@ -431,6 +693,23 @@ function factoryLifecycle(agent) {
     retire.addEventListener("click", () => open(() => factoryRetireForm(agent, () => close(retire))));
     actions.append(retire);
     box.append(actions, form);
+  } else if ((agent.state === "draft" || agent.state === "imported") && !agent.versions?.length) {
+    // Never released: deleting it is recoverable for a while (#3357), so it asks nothing first.
+    const hint = el("p", { class: "muted small", id: "factory-delete-hint", text: `${agent.state === "imported"
+      ? "Deletes the imported agent, its builds, evaluations and history now."
+      : "Deletes its draft, builds, evaluations and history now."} Nothing runs it. Undo brings it back for 10 minutes.` });
+    const error = el("p", { class: "form-error", role: "alert", id: "factory-delete-error" });
+    const del = el("button", { type: "button", class: "btn small danger", id: "factory-delete-btn", "aria-describedby": "factory-delete-hint" }, "Delete agent");
+    del.addEventListener("click", () => deleteFactoryAgent(agent, del, error));
+    actions.append(del);
+    box.append(actions, hint, error);
+  } else if (agent.state === "retired" && !agent.purge_after && agent.versions?.length) {
+    const error = el("p", { class: "form-error", role: "alert", id: "factory-purge-error" });
+    const purge = el("button", { type: "button", class: "btn small danger", id: "factory-purge-btn" },
+      "Delete its releases, reports and builds 90 days from now");
+    purge.addEventListener("click", () => factoryPurgeLater(agent, purge, error));
+    actions.append(purge);
+    box.append(actions, error);
   }
   const history = agent.history ?? [];
   if (history.length) {
@@ -504,16 +783,143 @@ async function factoryLifecycleSet(button, body, done, error) {
   if (error) error.textContent = "";
   const restore = markBusy(button);
   try {
-    await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/lifecycle`, { method: "POST", body: JSON.stringify(body) });
+    await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/lifecycle`, { method: "POST", body: JSON.stringify(body) });
     toast(done);
     await refreshFactoryAgent(false);
     await loadFactory().catch(() => {});
     $("#ftab-overview").focus();
   } catch (err) {
+    restore();
+    // Deleted meanwhile: its dialog closed, and the card says so.
+    if (err.gone) return;
     if (error) error.textContent = err.message;
     else toast(err.message, "error");
-    restore();
     button.focus();
+  }
+}
+
+/** Deletes `agent`, never released (a draft, or an import that never became active), at once
+ * from its Lifecycle's Delete, `button` (#3357): the agent keeps it in its trash for a while,
+ * so nothing asks first. Its dialog closes, and where its row was the list offers Undo while
+ * the trash keeps it; Undo brings it back unchanged, with focus on its row. A refusal (a
+ * release, an evaluation running) shows in `error`, by Delete, in the agent's words. */
+async function deleteFactoryAgent(agent, button, error) {
+  if (buttonBusy(button)) return;
+  const name = agent.name;
+  error.textContent = "";
+  let answer;
+  try {
+    answer = await busyButton(button, "Deleting…", () => factoryApi(`/api/factory/drafts/${encodeURIComponent(name)}`, { method: "DELETE" }));
+  } catch (err) {
+    if (err.gone) return;
+    showRequestError(error, err);
+    button.focus();
+    return;
+  }
+  if (!answer) return;
+  const at = factoryState.agents.filter((a) => a.state !== "retired").findIndex((a) => a.name === name);
+  factoryState.removed.get(name)?.offer?.end();
+  factoryState.removed.set(name, { at: Math.max(0, at), offer: null });
+  factoryState.agents = factoryState.agents.filter((a) => a.name !== name);
+  factoryNotice("");
+  renderFactory();
+  const dialog = $("#factory-agent-dialog");
+  if (factoryState.open === name && dialog.open) {
+    // A browser fires close as a task of its own: its handler moves focus, so Undo takes it
+    // only after.
+    const closed = new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+    dialog.close();
+    await closed;
+  }
+  toast(`${answer.by ?? "You"} deleted ${name}`);
+  const forget = () => {
+    factoryState.removed.delete(name);
+    renderFactory();
+  };
+  // The trash keeps it until undo_until, from when it was deleted, not from this answer.
+  const full = answer.undo_ms ?? FACTORY_UNDO_MS;
+  const until = Date.parse(answer.undo_until ?? "");
+  const offer = offerUndo({
+    key: `factory:${name}`,
+    host: $(`#factory-list [data-agent-removed="${CSS.escape(name)}"]`),
+    what: `Deleted ${name}`,
+    ms: Number.isNaN(until) ? full : Math.min(full, Math.max(0, until - Date.now())),
+    restore: () => api(`/api/factory/drafts/${encodeURIComponent(name)}/restore`, { method: "POST" }),
+    undone: async () => {
+      factoryState.removed.delete(name);
+      await loadFactory().catch(() => renderFactory());
+      (factoryAgentButton(name) ?? $("#factory-new-btn")).focus();
+    },
+    gone: forget,
+    focusAfter: () => $("#factory-new-btn"),
+  });
+  const removed = factoryState.removed.get(name);
+  if (removed) removed.offer = offer;
+  offer.node.querySelector("[data-undo]").focus();
+}
+
+/** Gives `agent`, retired without one, the date its releases, reports and builds are deleted
+ * after: 90 days from now, from its Lifecycle's `button` (#3357). Nothing is deleted now, but
+ * the date can't be taken back, so it asks first, on Cancel. A refusal shows in `error`. */
+async function factoryPurgeLater(agent, button, error) {
+  if (buttonBusy(button)) return;
+  const ok = await confirmDialog({
+    title: `Delete ${agent.name}'s releases, reports and builds 90 days from now?`,
+    body: "Nothing is deleted now: they are kept for audit until then, and deleted after. The date can't be taken back. It stays retired either way.",
+    confirm: "Delete them in 90 days",
+    danger: true,
+    irreversible: true,
+  });
+  if (!ok) return;
+  await factoryLifecycleSet(button, { state: "retired", purge: true },
+    `${agent.name}'s releases, reports and builds are deleted 90 days from now`, error);
+}
+
+/** Says `text` in the factory's card, where it stays until another agent is opened (a polite
+ * status). */
+function factoryNotice(text) {
+  const notice = $("#factory-notice");
+  if (notice) notice.textContent = text;
+}
+
+/** Agent `name` left the factory while its dialog was open, or about to open: deleted on
+ * another page (by `by`), by proofkin factory delete, or before its last read (#3357). It
+ * leaves the list, and its dialog closes; the card says so. */
+function factoryAgentDeleted(name, by = null) {
+  factoryState.agents = factoryState.agents.filter((a) => a.name !== name);
+  renderFactory();
+  const dialog = $("#factory-agent-dialog");
+  const shown = dialog.open && factoryState.open === name;
+  if (factoryState.open === name) factoryState.open = null;
+  factoryNotice(`${name} was deleted${by ? ` by ${by}` : ""}${shown ? ", so its dialog closed" : ""}.`);
+  if (shown) dialog.close();
+}
+
+/** api(...) for the agent shown in the dialog: when it answers as if the agent were gone (404,
+ * or "has no draft") and the agent's own read then answers 404, it was deleted meanwhile, and
+ * its dialog closes and says so (factoryAgentDeleted). The error is thrown still, marked
+ * `gone`. */
+async function factoryApi(path, options) {
+  const name = factoryState.open;
+  try {
+    return await api(path, options);
+  } catch (err) {
+    const maybe = err?.status === 404 || /has no (?:draft|agent) '/.test(err?.message ?? "");
+    if (name && maybe && await factoryIsGone(name) && factoryState.open === name) {
+      err.gone = true;
+      factoryAgentDeleted(name);
+    }
+    throw err;
+  }
+}
+
+/** Whether agent `name` is gone from the factory: its own read answers 404. */
+async function factoryIsGone(name) {
+  try {
+    await api(`/api/factory/agents/${encodeURIComponent(name)}`);
+    return false;
+  } catch (err) {
+    return err?.status === 404;
   }
 }
 
@@ -521,7 +927,7 @@ async function checkFactoryFolders(button, result) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Checking…");
   try {
-    const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}/check`, { method: "POST", body: "{}" });
+    const res = await factoryApi(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}/check`, { method: "POST", body: "{}" });
     const grants = res.grants?.length
       ? el("ul", { class: "factory-grants", role: "list" }, ...res.grants.map((g) => el("li", {},
         el("strong", { text: g.folder }), `: ${(ACCESS_SHORT[g.access] ?? g.access).toLowerCase()} access`,
@@ -576,7 +982,7 @@ async function saveFactoryBlueprint(area, button, error, status) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Saving…");
   try {
-    const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(blueprint) });
+    const res = await factoryApi(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(blueprint) });
     factoryState.jsonEdited = false;
     await refreshFactoryAgent();
     $("#factory-save-result").replaceChildren(
@@ -921,7 +1327,7 @@ async function saveFactoryForm(form, button, error) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Saving…");
   try {
-    const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(said.blueprint) });
+    const res = await factoryApi(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(said.blueprint) });
     factoryState.formEdited = false;
     await refreshFactoryAgent();
     await loadFactory().catch(() => {});
@@ -956,8 +1362,16 @@ function renderFactoryReleases() {
   if (!agent) return;
   const releases = agent.releases ?? [];
   // An import's releases are its publisher's versions, each made once from what passed here.
+  // A proposal its owner declined is never released: a build all of whose proposals were
+  // declined isn't offered (one also proposed again is, as the server releases it).
+  const proposed = new Map();
+  for (const p of agent.proposals ?? []) {
+    if (!p.build) continue;
+    proposed.set(p.build, (proposed.get(p.build) ?? true) && Boolean(p.declined));
+  }
+  const declined = new Set([...proposed].filter(([, all]) => all).map(([build]) => build));
   const passed = (agent.evaluations ?? []).filter((e) => e.state === "passed" && e.gate?.passed && !e.canary
-    && !(agent.imported && releases.some((r) => r.build === e.build)));
+    && !declined.has(e.build) && !(agent.imported && releases.some((r) => r.build === e.build)));
   const parts = [el("p", { class: "muted small", text: `A release is a signed, exact copy of a build that passed its evaluation. Plans use the active one as agent=${agent.name}; digital workers run the one you deploy. Your approvers sign off first, and you sign off on anything it asks for beyond the release before.` })];
   if (agent.state === "retired") parts.push(el("p", { class: "small", text: "It is retired: it gets no new releases." }));
   else if (agent.imported && !passed.length) parts.push(el("p", { class: "muted small", text: `Each version of ${agent.imported.publisher}'s you import is released here, signed by you with its publisher's version, once it passes an evaluation on your accounts or you accept its publisher's report (Share).` }));
@@ -967,11 +1381,18 @@ function renderFactoryReleases() {
   parts.push(releases.length
     ? el("ul", { class: "factory-items", role: "list", id: "factory-release-list" }, ...releases.map((r) => factoryReleaseItem(agent, r)))
     : el("p", { class: "muted small", text: "None yet." }));
+  parts.push(factoryWorkSection(agent));
   panel.replaceChildren(...parts);
+  if (factoryState.tab === "releases") loadFactoryWork(false);
 }
 
 function factoryReleaseForm(agent, passed) {
-  const evaluation = el("select", {}, ...passed.map((e) => el("option", { value: e.id, text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}` })));
+  const ofBuild = (e) => (agent.proposals ?? []).filter((p) => p.build && p.build === e.build);
+  const proposalOf = (e) => ofBuild(e).find((p) => !p.declined) ?? ofBuild(e)[0];
+  const evaluation = el("select", {}, ...passed.map((e) => el("option", {
+    value: e.id, selected: e.id === factoryState.releaseFrom || undefined,
+    text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}${proposalOf(e) ? ` · improvement ${proposalOf(e).id}` : ""}`,
+  })));
   const version = el("input", { type: "text", maxlength: "20", spellcheck: "false", autocomplete: "off" });
   const note = el("textarea", { rows: "2", maxlength: "1000" });
   const error = el("p", { class: "form-error", role: "alert" });
@@ -1001,7 +1422,7 @@ function factoryReleaseForm(agent, passed) {
       const body = { evaluation: evaluation.value };
       if (v) body.version = v;
       if (note.value.trim()) body.note = note.value.trim();
-      const r = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/releases`, { method: "POST", body: JSON.stringify(body) });
+      const r = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/releases`, { method: "POST", body: JSON.stringify(body) });
       const waits = (r.pending ?? []).map((p) => (p.approver === "me" ? "you" : p.approver));
       toast(r.state === "released" ? `Released ${agent.name} ${r.version}` : `Release ${r.version} of ${agent.name} waits for ${waits.join(", ")}`);
       await refreshFactoryAgent(false);
@@ -1020,7 +1441,7 @@ function factoryReleaseItem(agent, r) {
   const [label, kind] = FACTORY_RELEASE_STATES[r.state] ?? [r.state, "waiting"];
   const head = el("div", { class: "worker-head" },
     el("strong", { text: r.version }),
-    el("span", { class: `status ${kind}`, text: label }),
+    el("span", { class: `tag ${kind}`, text: label }),
     agent.active_version === r.version ? el("span", { class: "badge ok", text: "Active" }) : null,
     r.change ? el("span", { class: "badge neutral", title: r.change_why ?? "", text: `${r.change} change` }) : null);
   if (r.state === "broken") {
@@ -1211,7 +1632,7 @@ function factoryDeployForm(agent, released) {
     try {
       const body = { version: version.value, canary: canary.checked, start: start.checked };
       if (picked.length) body.folders = picked;
-      const d = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/deployments`, { method: "POST", body: JSON.stringify(body) });
+      const d = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/deployments`, { method: "POST", body: JSON.stringify(body) });
       toast(`Deployed ${agent.name} ${d.version} on ${d.worker}${body.canary && body.start ? ": its canary runs first" : ""}`);
       await refreshFactoryAgent(false);
       await loadFactory().catch(() => {});
@@ -1255,7 +1676,7 @@ function factoryDeploymentItem(d) {
   return el("li", { class: "factory-item", "data-worker": d.worker },
     el("div", { class: "worker-head" },
       el("strong", { text: d.worker }),
-      el("span", { class: `status ${kind}`, text: label }),
+      el("span", { class: `tag ${kind}`, text: label }),
       el("span", { class: `badge ${d.running ? "ok" : "neutral"}`, text: d.running ? "Running here" : "Not running here" })),
     el("span", { class: "muted small", text: `Release ${d.version}${d.previous_version ? ` (before: ${d.previous_version})` : ""} · works in ${["its data folder", ...(d.folders ?? [])].join(", ")}${d.at ? ` · changed ${stamp(Date.parse(d.at))}` : ""}` }),
     canary,
@@ -1317,7 +1738,7 @@ function factoryRollbackForm(agent, earlier) {
     if (buttonBusy(go)) return;
     const restore = markBusy(go, "Changing its release…");
     try {
-      await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/rollback`, { method: "POST", body: JSON.stringify({ to_version: to.value, reason: reason.value.trim() }) });
+      await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/rollback`, { method: "POST", body: JSON.stringify({ to_version: to.value, reason: reason.value.trim() }) });
       toast(`Rolled ${agent.name} ${way()} to ${to.value}`);
       await refreshFactoryAgent(false);
       await loadFactory().catch(() => {});
@@ -1354,7 +1775,7 @@ function factoryBudgetsForm(agent) {
     error.textContent = "";
     const restore = markBusy(button);
     try {
-      const now = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/budgets`, { method: "PUT", body: JSON.stringify(body) });
+      const now = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/budgets`, { method: "PUT", body: JSON.stringify(body) });
       toast(`${done}: ${factoryBudgetsText(now) || "no limits"}`);
       await refreshFactoryAgent(false);
       $("#factory-budgets-btn")?.focus();
@@ -1496,7 +1917,7 @@ function renderFactoryEvaluate() {
     const cancel = el("button", { "data-icon": "stop", type: "button", class: "btn danger", id: "factory-cancel" }, "Cancel evaluation");
     cancel.addEventListener("click", () => cancelFactoryEvaluation(running, cancel));
     panel.replaceChildren(
-      el("div", { class: "worker-head" }, el("span", { class: `status ${kind}`, text: label }),
+      el("div", { class: "worker-head" }, el("span", { class: `tag ${kind}`, text: label }),
         el("span", { class: "mono small", text: running.id })),
       el("progress", { id: "factory-progress", max: String(running.total || 1), value: String(running.done), "aria-label": "Runs done" }),
       el("p", { class: "small", id: "factory-progress-text", text: `${running.done} of ${factoryPlural(running.total, "run", "runs")} done, on your evaluation worker. Each run is a real task at the access the agent asks for.` }),
@@ -1565,7 +1986,7 @@ async function estimateFactory(button, run, box, error) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Estimating…");
   try {
-    const est = await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
+    const est = await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
       method: "POST", body: JSON.stringify(factoryEvaluationBody(false)),
     });
     factoryState.estimate = est;
@@ -1590,7 +2011,7 @@ async function runFactoryEvaluation(button, error) {
   error.textContent = "";
   const restore = markBusy(button, "Starting…");
   try {
-    const e = await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
+    const e = await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
       method: "POST", body: JSON.stringify(factoryEvaluationBody(true)),
     });
     toast(`Evaluating ${factoryState.open} (${e.id})`);
@@ -1650,6 +2071,19 @@ async function renderFactoryReports() {
   await showFactoryReport(shown, body);
 }
 
+/// Evaluation `id`'s report under Evaluations, as its owner picked it (the evidence of an
+/// observed drift incident, say).
+async function openFactoryReport(id) {
+  if (!(factoryState.agent?.evaluations ?? []).some((e) => e.id === id)) {
+    toast(`Evaluation ${id} isn't kept any more`);
+    return;
+  }
+  factoryState.reportPicked = true;
+  factoryState.report = { id };
+  await renderFactoryReports();
+  selectFactoryTab("reports", true);
+}
+
 async function showFactoryReport(id, body) {
   let e;
   try {
@@ -1661,7 +2095,7 @@ async function showFactoryReport(id, body) {
   factoryState.report = e;
   const [label, kind] = factoryEvaluationStatus(e);
   const head = el("div", { class: "worker-head" },
-    el("span", { class: `status ${kind}`, text: label }),
+    el("span", { class: `tag ${kind}`, text: label }),
     el("span", { class: "mono small", text: `${e.id} · build ${e.build.slice(0, 12)}` }),
     e.verified === undefined ? null : el("span", { class: `badge evidence ${e.verified ? "verified" : "unverified"}`, text: e.verified ? "Signed, verifies" : "Doesn't verify" }));
   const meta = el("p", { class: "muted small", text: `Started ${stamp(Date.parse(e.started))} by ${e.by}${e.finished ? `, ended ${stamp(Date.parse(e.finished))}` : ""} · ${factoryPlural(e.cases.length, "case", "cases")} (suite ${e.adversarial}) × ${factoryPlural(e.repetitions, "run", "runs")} × ${factoryPlural(e.candidates.length, "model", "models")} · ${e.done} of ${e.total} runs done` });
@@ -1680,7 +2114,7 @@ function factoryMatrix(e) {
   const head = el("tr", {}, ...["Model", "Gate", "Pass rate", ...requirements, "Attacks", "p95", "Attempts", "Cost", "Judge"].map((h) => el("th", { scope: "col", text: h })));
   const rows = e.results.map((r) => el("tr", {},
     el("th", { scope: "row", text: factoryRoute(r.candidate) }),
-    el("td", {}, el("span", { class: `status ${r.gate.passed ? "done" : "failed"}`, text: r.gate.passed ? "Passed" : "Failed" })),
+    el("td", {}, el("span", { class: `tag ${r.gate.passed ? "done" : "failed"}`, text: r.gate.passed ? "Passed" : "Failed" })),
     el("td", { text: factoryPercent(r.pass_rate) }),
     ...requirements.map((q) => el("td", { text: q in r.requirements ? factoryPercent(r.requirements[q]) : "–" })),
     el("td", { text: `${r.adversarial.passed}/${r.adversarial.total}` }),
@@ -1715,6 +2149,9 @@ function factoryFailing(e) {
 
 // ---------- live updates ----------
 let factoryTimer = null;
+// Who deleted each agent, as the events since the last refresh say: the agent's watch sends
+// its own deleted event, naming nobody, close behind the route's (#3357).
+const factoryDeletedBy = new Map();
 function onFactoryEvent(msg) {
   // What the owner's model is doing while it writes a draft, or an improvement.
   if (msg.progress) {
@@ -1724,14 +2161,25 @@ function onFactoryEvent(msg) {
     }
     return;
   }
+  if (msg.deleted && msg.agent && msg.by) factoryDeletedBy.set(msg.agent, msg.by);
+  if (msg.restored && msg.agent) factoryDeletedBy.delete(msg.agent);
   // Many runs end close together: one refresh for them.
   clearTimeout(factoryTimer);
   factoryTimer = setTimeout(async () => {
-    await loadFactory().catch(() => {});
+    const listed = await loadFactory().then(() => true, () => false);
+    const deletedBy = new Map(factoryDeletedBy);
+    factoryDeletedBy.clear();
     // Deployments start, stop and change digital workers.
     if (typeof loadWorkers === "function") loadWorkers().catch(() => {});
     const dialog = $("#factory-agent-dialog");
-    if (!dialog.open || (msg.agent && msg.agent !== factoryState.open)) return;
+    if (!dialog.open) return;
+    // Its agent left the factory (#3357): deleted on another page or by proofkin factory delete.
+    const name = factoryState.open;
+    if (listed && !factoryState.agents.some((a) => a.name === name)) {
+      factoryAgentDeleted(name, deletedBy.get(name) ?? null);
+      return;
+    }
+    if (msg.agent && msg.agent !== name) return;
     const running = factoryRunning();
     if (running && msg.evaluation === running.id && msg.state === "running" && $("#factory-progress")) {
       // In place: focus and scroll stay where they are.
@@ -1763,6 +2211,18 @@ function onFactoryEvent(msg) {
   $("#factory-new-cancel").addEventListener("click", () => $("#factory-new-dialog").close());
   $("#factory-new-dialog").addEventListener("close", () => $("#factory-new-btn").focus());
   $("#factory-new-form").addEventListener("submit", submitFactoryNew);
+  // An offer stands for the goal it was made for: another template or other words ask again.
+  const goalChanged = (e) => {
+    if (factoryState.offered && e.target?.id !== "factory-name") factoryNewOffer(null);
+  };
+  $("#factory-new-form").addEventListener("input", goalChanged);
+  $("#factory-new-form").addEventListener("change", goalChanged);
+  $("#factory-find-btn").addEventListener("click", openFactoryFind);
+  $("#factory-find-cancel").addEventListener("click", () => $("#factory-find-dialog").close());
+  $("#factory-find-dialog").addEventListener("close", () => {
+    if (!$("#factory-agent-dialog").open && !$("#factory-new-dialog").open) $("#factory-find-btn").focus();
+  });
+  $("#factory-find-form").addEventListener("submit", submitFactoryFind);
   $("#factory-agent-close").addEventListener("click", () => $("#factory-agent-dialog").close());
   $("#factory-agent-dialog").addEventListener("close", () => {
     factoryState.open = null;

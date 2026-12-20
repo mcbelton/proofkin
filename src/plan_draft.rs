@@ -77,7 +77,7 @@ mod related;
 mod tidy;
 
 pub use crate::factory::draft::TRIES;
-pub use decisions::MAX_EARLIER_ANSWERS;
+pub use decisions::{MAX_EARLIER_ANSWERS, PREFIX as DECISION_PREFIX};
 pub use questions::{Answer, MAX_ANSWERS, MAX_QUESTION, MAX_QUESTIONS};
 pub use related::{OpenIssue, open_issues};
 
@@ -865,6 +865,9 @@ pub struct Drafted {
     /// for the owner to answer (#2277): the questions the model asked after the plan, and those
     /// of the placeholders it left, taken out of the plan. Empty when nothing is open.
     pub questions: Vec<String>,
+    /// The proven factory agents its model steps could act as, and the steps whose `agent=`
+    /// it keeps (#3048): the owner accepts, changes or declines each on the page.
+    pub agents: crate::plan::agent_picks::Picks,
 }
 
 impl Drafted {
@@ -1815,6 +1818,20 @@ pub(crate) async fn write(
             tracker::guard_problems(profile, plan, &available.peers, &available.squads).await,
         );
     }
+    // The proven factory agents its model steps could act as (#3048).
+    let agents = match (parsed.as_ref(), &available.profile) {
+        (Ok(plan), Some(profile)) => {
+            let store = crate::factory::store::FactoryStore::of(profile);
+            crate::plan::agent_picks::recommend(
+                plan,
+                &crate::plan::agent_picks::candidates_of(profile, &store),
+                &available.peers,
+                &crate::plan::agent_picks::Declines::of(&store),
+            )
+            .with_releases(&profile.skills())
+        }
+        _ => Default::default(),
+    };
     let mut problems = with_offers(
         available.problems(parsed),
         &plan,
@@ -1853,6 +1870,7 @@ pub(crate) async fn write(
         goal_chars: request.goal.trim().chars().count(),
         images: Vec::new(),
         questions,
+        agents,
     })
 }
 
@@ -3018,6 +3036,87 @@ mod tests {
             assert!(asked.contains(said), "{said:?} in {asked}");
         }
         assert!(!asked.contains("## What the plan should do"), "{asked}");
+    }
+
+    /// Issue #2835: folder app's repository, acme/app, leaves the whole suite to the pull
+    /// request's CI (`checks: ci`, `verify: lint`, "never the whole suite"). The model gave
+    /// its steps `verify=test`, as plan 2470's review got it: the draft gives no step `test`,
+    /// keeps their other checks, gives the review the conventions' `lint`, and the model was
+    /// told so.
+    #[tokio::test]
+    async fn a_draft_gives_no_step_the_whole_suite_where_the_plan_conventions_leave_it_to_ci() {
+        let mut f = fixture();
+        let share = &mut f.available.peers[0].shares[0];
+        share.access = Access::Full;
+        share.repo = Some("acme/app".into());
+        share.pull_requests = true;
+        share.worktrees = true;
+        let clone = f.dir.path().join("clones").join("app");
+        std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+        std::fs::write(
+            clone.join(crate::plan::conventions::FILE),
+            "---\nchecks: ci\nverify: lint\n---\n\
+             - Each step runs only the tests it adds or changes, by name, never the whole suite.\n",
+        )
+        .unwrap();
+        let repos = RepoStore {
+            repos: vec![crate::github::Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: clone,
+                branch: "main".into(),
+            }],
+        };
+        f.available.conventions = Linked::load(&repos);
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix @alice:app verify=lint,test claims=C-1 Change src/parser.rs: keep \
+                       empty lines\n\
+                       review after fix @alice:app apply=fix verify=test attempts=2 Review the \
+                       whole change, and fix what it finds\n\
+                       ship after review pr @alice:app";
+        let model = Scripted::new(&[fenced(written)]);
+        let request = Request {
+            goal: "Keep empty lines in the parser".into(),
+            ..Request::default()
+        };
+        let drafted = write(&model, default_model(), &request, &f.available, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        let plan = Plan::parse(&drafted.plan).unwrap();
+        let checks: Vec<(&str, &[String])> = plan
+            .steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.checks.as_slice()))
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("fix", &["lint".to_owned()][..]),
+                ("review", &["lint".to_owned()][..]),
+                ("ship", &[][..]),
+            ],
+            "{}",
+            drafted.plan
+        );
+        assert!(
+            drafted.plan.contains(
+                "\nreview after fix @alice:app verify=lint apply=fix attempts=2 Review the whole"
+            ),
+            "{}",
+            drafted.plan
+        );
+        let asked = &model.asked()[0].0.prompt;
+        assert!(
+            asked.contains(
+                "- The pull request's CI runs the whole suite (`checks: ci`): a model step runs \
+                 only the checks these conventions name (`verify=lint`), with `changed`"
+            ),
+            "{asked}"
+        );
+        assert!(asked.contains("never `test` or `claims`"), "{asked}");
     }
 
     /// Issue #2490: a draft's review steps with checks get `attempts=2` before their task text

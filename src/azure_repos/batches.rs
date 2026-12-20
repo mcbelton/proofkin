@@ -21,11 +21,9 @@ use crate::plan::merge_queue::BATCH_BRANCHES;
 
 impl AzureRepos {
     /// The base branch of pull request `number`, which a merge queue batch is built on.
-    pub(super) async fn pull_base(&self, number: u64) -> Result<String> {
+    pub(super) async fn pull_base(&self, number: u64) -> Result<PullBase> {
         let pr = self.show(number).await?;
-        branch_of(&pr["targetRefName"])
-            .map(str::to_owned)
-            .context("Azure DevOps didn't report the pull request's base branch")
+        self.live_base(&pr).await
     }
 
     /// Why CI doesn't run on the repository's batch branches, and what to add, as its default

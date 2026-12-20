@@ -24,12 +24,13 @@
 //! each citing its evidence: the pull request, the round and the round's commit. It changes
 //! nothing. Code refuses a lesson that cites evidence missing from the facts, one that only
 //! repeats an instruction from a review thread, one longer than [`MAX_LESSON`] characters
-//! whose whole sentences that fit don't say it (see [`fitted`]), and one that says what the
-//! development skill, a lesson kept already or one its owner rejected says; the others are
-//! kept on the boss for the repository, with their evidence, until a lessons pull request
-//! proposes them to the repository (see [`proposals`]). Each gathering is audited: the pull
-//! request, the rounds and commits it used, and each lesson kept or refused with why, named by
-//! its id: never a secret, a thread's text or a lesson's.
+//! whose whole sentences that fit don't say it (see [`fitted`]), one quoting link, image or
+//! HTML syntax that can't be put in a code span (see [`proposals::spanned`]), and one that says
+//! what the development skill, a lesson kept already or one its owner rejected says; the
+//! others are kept on the boss for the repository, with their evidence, until a lessons pull
+//! request proposes them to the repository (see [`proposals`]). Each gathering is audited: the
+//! pull request, the rounds and commits it used, and each lesson kept or refused with why,
+//! named by its id: never a secret, a thread's text or a lesson's.
 //!
 //! Only the repository's own artifacts feed it: its CI logs, its pull requests' threads and
 //! its commits, and the checks of the plan's steps in its folder. A step that saw Microsoft 365
@@ -76,13 +77,19 @@ pub(crate) use merge::{Readiness, merge_hold};
 pub(crate) use proposals::audit as audit_repo;
 pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
-    line_of, listing, set_on, tend_all,
+    line_of, listing, repair_now, set_on, tend_all,
 };
+pub(crate) use repair::request as repair_request;
 pub use repair::{
-    BACKOFF, MAX_ROUNDS, MAX_TRIES, Repair, RepairState, Worker, Workers, ended as repair_ended,
-    progress as repair_progress,
+    AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
+    Repair, RepairAsk, RepairMode, RepairState, Worker, Workers, ended as repair_ended,
+    progress as repair_progress, repair_candidates, repairs_of, set_repairs,
+    waited as waited_repairs,
 };
-pub use scope::{lessons_branch, refusal as repair_refusal, skill_file};
+pub use scope::{
+    Refusal as RepairRefusal, RefusalKind as RepairRefusalKind, lessons_branch,
+    line_rules as repair_line_rules, refusal as repair_refusal, skill_file,
+};
 
 /// The longest error line a fact keeps, in characters: redacted first, then cut.
 pub const MAX_LINE: usize = 300;
@@ -785,16 +792,33 @@ impl Github for Account {
             .creds
             .pull_request_state(&repo.slug, pull.number)
             .await?;
-        let data = crate::pulls::reviews::confirmed(state)?;
-        let pr = &data["repository"]["pullRequest"];
-        if let Some(readiness) = Readiness::before_reviews(pr, &repo.branch) {
-            return Ok(readiness);
+        let mut data = crate::pulls::reviews::confirmed(state)?;
+        // Which of its checks failed needs all of them, past GitHub's first page (#3032).
+        if let Some(pr) = data.pointer_mut("/repository/pullRequest") {
+            self.creds
+                .read_whole_rollup(&repo.slug, pull.number, pr)
+                .await?;
         }
+        let pr = &data["repository"]["pullRequest"];
         let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
+        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let failing = ci_failing(rollup);
+        let own_failed = own_status_wait(pr);
+        match Readiness::before_reviews(pr, &repo.branch) {
+            // Its owner hears of its failed CI even though the boss updates its branch first.
+            Some(Readiness::Outdated(_)) => {
+                return Ok(Readiness::Outdated(
+                    failing.map(|checks| (head.clone(), checks)),
+                ));
+            }
+            Some(readiness) => return Ok(readiness),
+            None => {}
+        }
         let repair = |why: &str| {
             Readiness::Repair(repair::Needs {
                 head: head.clone(),
                 why: why.to_owned(),
+                failing: failing.clone(),
             })
         };
         if self
@@ -804,12 +828,8 @@ impl Github for Account {
         {
             return Ok(repair("a review asks for changes"));
         }
-        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        if matches!(
-            crate::pulls::rollup_state(rollup).as_deref(),
-            Some("FAILURE" | "ERROR")
-        ) {
-            return Ok(repair("failed GitHub checks need to be fixed"));
+        if failing.is_some() {
+            return Ok(repair(crate::github::CHECKS_FAILED));
         }
         // Its head must hold the boss's last commit on it, as a plan's must hold the signed
         // work: one opened before the boss kept its commit holds its base.
@@ -853,6 +873,11 @@ impl Github for Account {
                         .unwrap_or(false);
                 if threads {
                     repair("an open review thread needs to be resolved")
+                } else if let Some(wait) = own_failed
+                    && format!("{error:#}") == crate::github::CHECKS_FAILED
+                {
+                    // Only the boss's own status failed (#3032): its CI passed, or hasn't yet.
+                    Readiness::Waiting(wait.into())
                 } else {
                     Readiness::Waiting(line(&format!("{error:#}")))
                 }
@@ -878,6 +903,12 @@ impl Github for Account {
             url: pull.url.clone(),
             number: pull.number,
             head: head.to_owned(),
+            base: repo.branch.clone(),
+            base_commit: self
+                .creds
+                .plan_pull_base(&repo.slug, pull.number)
+                .await?
+                .commit,
             without_ci: None,
         };
         let start = self.creds.merge_plan_pull(&repo.slug, id, &ready).await?;
@@ -896,6 +927,64 @@ impl Github for Account {
         self.creds.comment_on_pull_request(id, comment).await?;
         self.creds.close_pull_request(id).await
     }
+}
+
+/// Why a lessons pull request whose CI passed waits, when only the boss's own `proofkin`
+/// status failed on its head, as when a repair round's change was refused (#3032).
+const OWN_STATUS_FAILED: &str = "its GitHub checks passed, but the boss's own `proofkin` status \
+     failed on its head: push a commit to it for the boss to check it again";
+
+/// When CI failed on a head, as its rollup (`statusCheckRollup`) says: the names of its
+/// failing checks (see [`failing_checks`]). The boss's own `proofkin` status, which a refused
+/// repair round sets, is none of them (#3032): alone, it isn't a failed GitHub check to fix.
+fn ci_failing(rollup: &Value) -> Option<Vec<String>> {
+    matches!(
+        crate::pulls::ci_state(rollup).as_deref(),
+        Some("FAILURE" | "ERROR")
+    )
+    .then(|| failing_checks(rollup))
+}
+
+/// Why lessons pull request `pr`, as GitHub's state of it has it, waits when only the boss's
+/// own `proofkin` status fails its head's rollup, its CI apart (#3032): that it passed CI and
+/// needs a push for the boss to check it again ([`OWN_STATUS_FAILED`]), or, while its CI hasn't
+/// started or finished, that it waits for it. None when its CI failed too, or nothing did.
+fn own_status_wait(pr: &Value) -> Option<&'static str> {
+    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+    let failed = |state: &Option<String>| matches!(state.as_deref(), Some("FAILURE" | "ERROR"));
+    let ci = crate::pulls::ci_state(rollup);
+    if !failed(&crate::pulls::rollup_state(rollup)) || failed(&ci) {
+        return None;
+    }
+    Some(if !crate::pulls::ci_started(pr) {
+        "waiting for GitHub checks to start"
+    } else if ci.as_deref() == Some("SUCCESS") {
+        OWN_STATUS_FAILED
+    } else {
+        "waiting for GitHub checks to finish"
+    })
+}
+
+/// The names of the checks that failed in a head's rollup (`statusCheckRollup`), each on one
+/// line without hidden characters, for its owner, who sees each in a code span: a check with
+/// several runs counts by its best (see [`crate::pulls::head_checks`]), and the boss's own
+/// `proofkin` status isn't one. None named when the rollup doesn't list them all.
+fn failing_checks(rollup: &Value) -> Vec<String> {
+    use crate::pulls::merge_rules::CheckState;
+    crate::pulls::head_checks(rollup)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|check| check.state == CheckState::Failed && !crate::pulls::own_status(&check.name))
+        .map(|check| {
+            let name = name(&check.name);
+            crate::hidden::strip(&name)
+                .text
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        })
+        .filter(|name| !name.trim().is_empty())
+        .collect()
 }
 
 /// Gathers development lessons from each pull request of run `run` (of the prepared plan
@@ -1094,7 +1183,10 @@ fn task() -> String {
          Give at most {MAX_LESSONS} lessons, each one plain-text line of at most {MAX_LESSON} \
          characters that a model can follow when it changes this repository, and that would \
          have prevented one of these failures. A longer lesson is refused, or shortened to its \
-         first whole sentences that fit, so put what to do first. \
+         first whole sentences that fit, so put what to do first. Put code, file paths, \
+         commands and syntax such as Markdown or HTML in code spans, between backticks (as in \
+         `src/lib.rs` or `<img>`): the line goes in a Markdown file, where it must render as \
+         plain text and code spans only, never as a link, an image or an HTML tag. \
          Each cites its evidence from the facts: the pull request's number, the round's id \
          (such as ci-1) and that round's commit. Give no lesson the facts don't support, none \
          the repository's development skill below says already, and none about this pull \
@@ -1416,6 +1508,8 @@ fn judge(
         } else if repeats_thread(&text, &threads) {
             Some(REPEATS)
         } else if let Some(why) = merge::unsafe_instruction(&text) {
+            Some(why)
+        } else if let Err(why) = proposals::spanned(&text) {
             Some(why)
         } else if says(&skill.body, &text) {
             Some(IN_SKILL)
@@ -1786,6 +1880,10 @@ struct Store {
     /// Who merges its lessons pull requests (#2462): `ask` unless its owner chose otherwise.
     #[serde(skip_serializing_if = "MergeMode::is_ask")]
     merge: MergeMode,
+    /// Whether the boss starts its lessons pull request repairs by itself (#2889):
+    /// `automatic` unless its owner chose otherwise.
+    #[serde(skip_serializing_if = "RepairMode::is_automatic")]
+    repairs: RepairMode,
     /// Its owner let the boss take over its Dependabot and Renovate pull requests (#2529, see
     /// [`crate::repo_deps`]): off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1885,6 +1983,61 @@ mod tests {
         test\tRun cargo test\t2026-12-06T22:49:12.5Z ##[error]Process completed with exit code \
         101.";
 
+    /// A head whose only failure is the boss's own `proofkin` status, as a refused repair round
+    /// leaves it (#3032), isn't said to have failed GitHub checks: no repair is needed for
+    /// them, and none is named to its owner or a round as failing. Its row says CI passed once
+    /// it did, and waits for CI while it hasn't started or finished. A failed run of a check
+    /// that a later run of it passed doesn't count. Failed CI checks still count, without that
+    /// status among them.
+    #[test]
+    fn lessons_row_ignores_own_proofkin_status() {
+        let rollup = |state: &str, nodes: Value| json!({"state": state, "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": nodes}});
+        let pr = |rollup: &Value| json!({"headRefOid": "h1", "commits": {"nodes": [{"commit": {"oid": "h1", "statusCheckRollup": rollup}}]}});
+        let run = |name: &str, conclusion: &str| json!({"name": name, "status": "COMPLETED", "conclusion": conclusion});
+        let own = json!({"context": "proofkin", "state": "FAILURE"});
+
+        let only_own = rollup("FAILURE", json!([run("build", "SUCCESS"), own.clone()]));
+        assert_eq!(
+            crate::pulls::rollup_state(&only_own).as_deref(),
+            Some("FAILURE")
+        );
+        assert_eq!(ci_failing(&only_own), None);
+        assert_eq!(own_status_wait(&pr(&only_own)), Some(OWN_STATUS_FAILED));
+        assert!(!OWN_STATUS_FAILED.contains(crate::github::CHECKS_FAILED));
+        let rerun = rollup(
+            "FAILURE",
+            json!([
+                run("build", "FAILURE"),
+                run("build", "SUCCESS"),
+                own.clone()
+            ]),
+        );
+        assert_eq!(ci_failing(&rerun), None);
+        assert_eq!(own_status_wait(&pr(&rerun)), Some(OWN_STATUS_FAILED));
+        let pending = json!({"name": "build", "status": "IN_PROGRESS"});
+        let running = rollup("FAILURE", json!([pending, own.clone()]));
+        assert_eq!(ci_failing(&running), None);
+        assert_eq!(
+            own_status_wait(&pr(&running)),
+            Some("waiting for GitHub checks to finish")
+        );
+        let unstarted = rollup("FAILURE", json!([own.clone()]));
+        assert_eq!(ci_failing(&unstarted), None);
+        assert_eq!(
+            own_status_wait(&pr(&unstarted)),
+            Some("waiting for GitHub checks to start")
+        );
+
+        let both = rollup("FAILURE", json!([run("build", "FAILURE"), own]));
+        assert_eq!(ci_failing(&both), Some(vec!["build".to_owned()]));
+        assert_eq!(own_status_wait(&pr(&both)), None);
+        let ci = rollup("FAILURE", json!([run("build", "FAILURE")]));
+        assert_eq!(ci_failing(&ci), Some(vec!["build".to_owned()]));
+        let passed = rollup("SUCCESS", json!([run("build", "SUCCESS")]));
+        assert_eq!(ci_failing(&passed), None);
+        assert_eq!(own_status_wait(&pr(&passed)), None);
+    }
+
     /// GitHub, as development lessons ask it: each pull request's state and the commit it
     /// merged as, the repository's branch, and the branches pushed and pull requests opened.
     #[derive(Default)]
@@ -1900,6 +2053,9 @@ mod tests {
         opened: Mutex<Vec<Opened>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
+        /// The checks GitHub names failing on each pull request whose CI fails, `failing` or
+        /// `outdated`: one a test doesn't name them for has no CI failure told.
+        failing_checks: Mutex<BTreeMap<u64, Vec<String>>>,
         /// It refuses pushes on a pull request's branch.
         refuses_updates: Mutex<bool>,
         /// What happens, once, while it reads a pull request's readiness: what its owner does
@@ -1955,6 +2111,13 @@ mod tests {
         /// `outdated` (behind or in conflict with its base), else waiting for its checks.
         pub(super) fn ready(&self, number: u64, state: &'static str) {
             self.readiness.lock().unwrap().insert(number, state);
+        }
+
+        /// Pull request `number`'s CI fails on its branch's head, with checks `checks` failing.
+        pub(super) fn ci_fails(&self, number: u64, checks: &[&str]) {
+            self.ready(number, "failing");
+            let checks = checks.iter().map(|check| (*check).to_owned()).collect();
+            self.failing_checks.lock().unwrap().insert(number, checks);
         }
 
         /// The commit branch `branch` is at.
@@ -2053,7 +2216,14 @@ mod tests {
                     id: format!("PR_{}", pull.number),
                     head: self.branch(&pull.branch).unwrap_or_default(),
                 },
-                Some("outdated") => Readiness::Outdated,
+                Some("outdated") => {
+                    Readiness::Outdated(self.failing_checks.lock().unwrap().get(&pull.number).map(
+                        |checks| {
+                            let head = self.branch(&pull.branch).unwrap_or_default();
+                            (head, checks.clone())
+                        },
+                    ))
+                }
                 Some(why @ ("failing" | "threads")) => Readiness::Repair(super::repair::Needs {
                     head: self.branch(&pull.branch).unwrap_or_default(),
                     why: if why == "failing" {
@@ -2061,6 +2231,13 @@ mod tests {
                     } else {
                         "an open review thread needs to be resolved".into()
                     },
+                    failing: self
+                        .failing_checks
+                        .lock()
+                        .unwrap()
+                        .get(&pull.number)
+                        .filter(|_| why == "failing")
+                        .cloned(),
                 }),
                 _ => Readiness::Waiting("waiting for GitHub checks to finish".into()),
             })
@@ -2586,6 +2763,21 @@ mod tests {
     /// A fact goes to the boss's model, and its lessons to GitHub: as from what the tracker posts
     /// there, local paths (which name accounts) are taken out of it with its secrets.
     #[test]
+    fn the_lessons_prompt_asks_for_code_spans_around_code_paths_and_syntax() {
+        let task = task();
+        assert!(
+            task.contains(
+                "Put code, file paths, commands and syntax such as Markdown or HTML in code spans"
+            ),
+            "{task}"
+        );
+        assert!(
+            task.contains("never as a link, an image or an HTML tag"),
+            "{task}"
+        );
+    }
+
+    #[test]
     fn local_paths_are_taken_out_of_a_fact_as_for_github() {
         let output = "running 1 test\nthread 'tests::sums' panicked at \
                       C:\\Users\\alice\\app\\src\\lib.rs:4:9:\nleft 1, right 2";
@@ -2782,6 +2974,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 101 }),
             passed,
             fails_without_change: without_change,
+            timed_out_to_ci: false,
             millis: 10,
             output: output.into(),
             cost: None,

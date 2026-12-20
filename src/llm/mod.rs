@@ -152,12 +152,40 @@ pub struct LlmTask {
     /// send them, and older workers change nothing there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<String>,
+    /// The files of `.proofkin/` the patch [`LlmTask::patch`] may change: those the steps whose
+    /// work it is, along the chain of earlier work it holds (the step it applies and those that
+    /// one applied, or this step's own and those it applied, for its own earlier work), changed
+    /// in their own commits and named as files they change, each file by every step that
+    /// changed it, as the requester recorded their work and the plan allowed them to (#2795,
+    /// #2899). What the model changes itself is still checked against [`LlmTask::changes`].
+    /// Older requesters don't send them (None): then the patch is checked against
+    /// [`LlmTask::changes`], as older workers do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_changes: Option<Vec<String>>,
     /// Of the folder's checks its pull requests' CI also runs, those the requester leaves to
     /// that CI instead of [`LlmTask::checks`]: the worker doesn't run them, and its signed
     /// evidence says so (see [`crate::evidence::Evidence::left_to_ci`]). Only peers whose
     /// folder names such checks are sent them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
+    /// The requester knows a check its worker leaves to the pull request's CI when it times
+    /// out after the model finished ([`crate::evidence::CheckResult::timed_out_to_ci`], #2790),
+    /// and a check changed that leaves its selection to that CI, which the worker records in
+    /// [`crate::evidence::Evidence::left_to_ci`]; it verifies records that say so. Older
+    /// requesters don't send it, so their workers fail such a step as before; older workers
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timeouts_to_ci: bool,
+    /// The requester verifies a record that signs a check as not affected, unrun because the
+    /// step's change touches none of the files it checks (#2884, see [`crate::check_scope`]
+    /// and [`crate::evidence::Evidence::not_affected`]). Older requesters don't send it, and
+    /// their workers run every check as before; older workers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skips_unaffected: bool,
+    /// Of [`LlmTask::checks`], those that run whatever the step changes (`force=`, or the plan
+    /// conventions' `force:`, #2884): never signed as not affected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced: Vec<String>,
     /// A patch (e.g. from another peer's step) applied in the task's own worktree
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +203,12 @@ pub struct LlmTask {
     /// placement doesn't send them such a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_in: Option<FanIn>,
+    /// A fan-in step's join (`apply=a,b`, #2974): each attempt after one whose checks failed
+    /// runs on the plan's code model ([`JoinRetry`]), told the failures and that it may change
+    /// what they name. Its result names the checks run on the joined work. Older workers ignore
+    /// it: their retries run on the step's own model, told the failures as any step's are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_retry: Option<JoinRetry>,
     /// Names of the folder's owner-defined MCP servers the model may use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
@@ -227,6 +261,13 @@ pub struct LlmTask {
     /// workers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The factory release the task's plan step is pinned to (`agent=name@version`, #3048),
+    /// as its requester checked it before sending: [`LlmTask::agent`] is its label. The worker
+    /// refuses the task if it runs another release of its own, and its signed evidence
+    /// records this one ([`crate::evidence::Evidence::release`]). Older requesters don't send
+    /// it, so their records sign as before; older workers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::plan::AgentRelease>,
     /// The skills the task's step follows, as its requester resolved them (`skill=` on a plan
     /// step, and its agent's): with any, the worker leaves out the skill its owner saved for
     /// the folder (see [`crate::repo_skill`]). Older requesters don't send them.
@@ -249,6 +290,12 @@ pub struct LlmTask {
     /// them (see [`crate::protocol::Message::LeadCall`]). Older workers aren't sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<LeadTurn>,
+    /// The task only reads (a plan step's `access=read`, such as an Inbox answer's): the worker
+    /// runs its model read-only in the folder, whatever its requester may do there, with read
+    /// tools only, no shell and no writes, and refuses it with MCP servers, checks or earlier
+    /// work. Workers before [`READ_ONLY_SINCE`] ignore it, so placement doesn't send them one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Checks run on demand: the worker runs [`LlmTask::checks`] in the folder, on its
     /// default branch or a pull request's branch, with no model, and signs their results
     /// (see [`crate::check_run`]). Older workers aren't sent one.
@@ -269,6 +316,10 @@ pub const KEPT_WORK_SINCE: &str = "0.56.14";
 /// first's ([`LlmTask::fan_in`]): the release after 0.56.16, which shipped without it.
 pub const FAN_IN_SINCE: &str = "0.56.17";
 
+/// The first release whose workers run a task that only reads ([`LlmTask::read_only`])
+/// read-only, whatever their requester may do in its folder.
+pub const READ_ONLY_SINCE: &str = "0.56.26";
+
 /// What a step that applies the work of several earlier steps (`apply=a,b`, #2309) merges onto
 /// the first one's work, [`LlmTask::patch`]: each other step's, in the order the step names
 /// them (see [`crate::worktree::Worktree::merge_work`]).
@@ -278,6 +329,18 @@ pub struct FanIn {
     pub first: String,
     /// The other steps' work, merged onto it in this order.
     pub merges: Vec<StepWork>,
+}
+
+/// The model and reasoning effort a fan-in's attempts after one whose checks failed run on
+/// ([`LlmTask::join_retry`], #2974): the plan's code model, one of the task's own provider,
+/// never the light one the join was written with. None: the worker's default for the task's
+/// provider, which its result names as such.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct JoinRetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The work of one of the steps a [`FanIn`] merges.
@@ -291,6 +354,12 @@ pub struct StepWork {
     /// adds to it is merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<String>,
+    /// The files of `.proofkin/` `patch` may change: those this step and the chain of earlier
+    /// work in `patch` changed in their own commits and named, each file by every step that
+    /// changed it (as [`LlmTask::patch_changes`] for the first's). None from older requesters:
+    /// then it is checked against [`LlmTask::changes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<String>>,
 }
 
 /// Where checks run on demand run: the folder's default branch, or a branch (a pull
@@ -365,10 +434,15 @@ impl LlmTask {
             work_required_by: None,
             for_pull_request: false,
             changes: Vec::new(),
+            patch_changes: None,
             left_to_ci: Vec::new(),
+            timeouts_to_ci: false,
+            skips_unaffected: false,
+            forced: Vec::new(),
             patch: None,
             kept_work: false,
             fan_in: None,
+            join_retry: None,
             mcp: Vec::new(),
             team: None,
             title: None,
@@ -380,10 +454,12 @@ impl LlmTask {
             record_pull_request_checks: false,
             record_ci_times: false,
             agent: None,
+            release: None,
             skills: Vec::new(),
             skill_sections: Vec::new(),
             shared: Vec::new(),
             lead: None,
+            read_only: false,
             check_run: None,
             images: Vec::new(),
         }

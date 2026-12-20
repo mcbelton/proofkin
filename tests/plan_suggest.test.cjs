@@ -755,14 +755,14 @@ function grammarCases() {
     "verify= | checks run after the step as signed proof of its work",
     "claims= | the claims the step's checks or sign-off prove",
   ]);
-  assert.deepEqual(ids("a @bob:app "), ["verify=", "claims=", "skill=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq=", "os=", "move-after=", "pin="]);
+  assert.deepEqual(ids("a @bob:app "), ["verify=", "claims=", "skill=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=",     "workiq=", "os=", "access=", "move-after=", "pin=", "force="]);
   assert.deepEqual(ids("p after a pr @bob:app "), ["timeout=", "issue=", "delegate=", "reviewers=", "approvers=", "labels=", "update=", "comments=", "ci=", "draft=", "merge="], "a pr step: only what it takes");
   assert.deepEqual(ids("ok after a approve @me "), ["claims=", "skill=", "mcp=", "timeout=", "issue=", "context=", "changes=", "delegate="]);
   assert.deepEqual(ids("l team #q:app "), ["claims=", "skill=", "timeout=", "issue=", "context=", "save=", "workiq=", "levels="]);
   assert.deepEqual(ids("w @workiq "), ["timeout=", "issue=", "apply=", "save=", "agent="]);
   assert.deepEqual(ids("o offline @bob "), [], "an availability step takes no options");
   // A pinned step with a fallback squad (#1050) takes how long it waits on its peer, too.
-  assert.deepEqual(ids("f @bob:app or #q ").slice(-1), ["move-after="], "a fallback step: move-after= too");
+  assert.deepEqual(ids("f @bob:app or #q ").slice(-2), ["move-after=", "force="], "a fallback step: move-after= too");
   // One without (#1943) takes how long it waits while its peer is away, or pin=strict; a squad
   // step neither.
   assert.ok(!ids("a #q:app ").some((k) => k === "move-after=" || k === "pin="), "a squad step: no move-after= or pin=");
@@ -772,7 +772,9 @@ function grammarCases() {
   assert.deepEqual(ids("a @bob:app M"), ["mcp=", "model=", "move-after="]);
   assert.deepEqual(ids("a @bob:app fy"), [], "a key fits only from its start");
   assert.deepEqual(ids("p pr @bob:app d"), ["delegate=", "draft="]);
-  assert.deepEqual(ids("a @bob:app verify=test skills=adr |Do it"), ["claims=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=", "agent=", "workiq=", "os=", "move-after=", "pin="]);
+  assert.deepEqual(ids("a @bob:app verify=test skills=adr |Do it"), ["claims=", "mcp=", "model=", "effort=", "attempts=", "timeout=", "issue=", "apply=", "base=", "context=", "save=",   "agent=", "workiq=", "os=", "move-after=", "pin=", "force="]);
+  // A step that only reads takes nothing it would apply, run or reach (#2618).
+  assert.deepEqual(ids("a @bob:app access=read |Do it"), ["claims=", "skill=", "model=", "effort=", "timeout=", "issue=", "context=", "save=", "agent=", "workiq=", "os=", "move-after=", "pin="]);
   assert.deepEqual(ids("a @bob:app Fix it"), [], "what to do has begun");
   // Every option (not another way to write one) is offered to some step, with its meaning.
   const keys = new Set(["a @bob:app ", "p pr @bob:app ", "ok approve @me ", "l team #q:app ", "f @bob:app or #q "].flatMap(ids));
@@ -856,7 +858,7 @@ function ctrlSpaceCases() {
   assert.deepEqual(did, []);
   assert.equal(list.hidden, false);
   assert.equal(labels()[0], "verify=");
-  assert.match(status.textContent, /^18 suggestions for the options this step takes:/);
+  assert.match(status.textContent, /^20 suggestions for the options this step takes:/);
   // ...staying open as the caret moves in the list, and choosing one opens its values.
   key("ArrowDown");
   key("ArrowUp");

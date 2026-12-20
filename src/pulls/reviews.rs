@@ -19,6 +19,10 @@ pub(crate) const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+/// What a reply that resolves its review thread carries besides [`REPLY_MARKER`] (#3363): the
+/// record that it resolved the thread. Any later comment on the thread without the reply marker
+/// is new, and the boss opens the thread again before it merges.
+const RESOLVED_MARKER: &str = "<!-- proofkin-review-resolved -->";
 pub(crate) const DECLINED_THREADS: &str = "declined review threads from people are still open";
 pub(crate) const DECLINED_STATUS: &str =
     "review comments need a person: declined review threads from people are still open";
@@ -105,6 +109,11 @@ pub(crate) struct ReviewThread {
     pub(crate) copilot: bool,
     #[serde(skip)]
     latest_from_worker: bool,
+    /// The lowercase logins whose comments marked as Proofkin's own count as its replies
+    /// (#3363, see [`new_since_resolved`]): those of its authors that can write to the
+    /// repository. None on a host other than GitHub: anyone's.
+    #[serde(skip)]
+    mark_writers: Option<HashSet<String>>,
 }
 
 impl ReviewThread {
@@ -146,6 +155,23 @@ impl ReviewThread {
                             .any(|login| login.eq_ignore_ascii_case(&author.login))
                 })
             })
+    }
+
+    /// The comment that opened this thread again after a reply resolved it (#3363), if one
+    /// did and no reply answered it since (see [`new_since_resolved`]).
+    pub(crate) fn reopened(&self) -> Option<Reopened> {
+        let new = new_since_resolved(&self.comments, |login| {
+            self.mark_writers
+                .as_ref()
+                .is_none_or(|writers| writers.contains(&login.to_ascii_lowercase()))
+        })?;
+        Some(Reopened {
+            id: self.id.clone(),
+            location: self.location(),
+            url: new.url.clone(),
+            latest: self.latest().to_owned(),
+            resolved: false,
+        })
     }
 
     pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
@@ -210,6 +236,65 @@ pub(crate) enum Since {
     Changed,
 }
 
+/// A review thread someone commented on after a reply resolved it (#3363).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reopened {
+    pub(crate) id: String,
+    pub(crate) location: String,
+    /// The link of its first comment after that reply, when the host gave it.
+    pub(crate) url: Option<String>,
+    /// Its latest comment's ID.
+    pub(crate) latest: String,
+    /// Whether it is resolved still: the boss opens it again.
+    pub(crate) resolved: bool,
+}
+
+impl Reopened {
+    /// The thread as a card names it: by the link of its new comment, else by its ID.
+    pub(crate) fn named(&self) -> String {
+        match &self.url {
+            Some(url) => format!("{url} (`{}`)", self.location),
+            None => format!("review thread `{}` (`{}`)", self.id, self.location),
+        }
+    }
+}
+
+/// A round's reply `body` that resolves its thread, marked so (see [`RESOLVED_MARKER`]). The
+/// marker comes after the outbound filter, which takes out HTML comments.
+pub(crate) fn resolving_body(body: &str) -> String {
+    format!("{body}\n\n{RESOLVED_MARKER}")
+}
+
+/// The first comment of `comments` that came after the reply that resolved their thread
+/// (#3363): a reply marked as Proofkin's own carries [`RESOLVED_MARKER`], and a comment follows
+/// their last marked reply, without the reply marker by definition. That last reply needn't be
+/// the resolving one: a thread a round once resolved stays out of the rounds' sight whenever it
+/// is resolved again. Comments are told apart by the marker, as Proofkin posts as the owner,
+/// but a marked comment counts only when `writes` says its author can write to the repository:
+/// every account a step posts with can, and one without write access can't pass its comment
+/// off as a round's reply.
+fn new_since_resolved(
+    comments: &[ReviewComment],
+    writes: impl Fn(&str) -> bool,
+) -> Option<&ReviewComment> {
+    let marked = |comment: &&ReviewComment| {
+        comment.body.trim_end().ends_with(REPLY_MARKER)
+            && comment
+                .author
+                .as_ref()
+                .is_some_and(|author| writes(&author.login))
+    };
+    let at = comments.iter().rposition(|comment| marked(&comment))?;
+    if !comments[..=at]
+        .iter()
+        .filter(marked)
+        .any(|comment| comment.body.contains(RESOLVED_MARKER))
+    {
+        return None;
+    }
+    comments.get(at + 1)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Author {
     login: String,
@@ -235,14 +320,56 @@ impl Author {
         if self.copilot() {
             return Ok(true);
         }
-        let login = self.login.to_ascii_lowercase();
-        if let Some(ok) = checked.get(&login) {
-            return Ok(*ok);
-        }
-        let ok = creds.collaborator_can_write(slug, &login).await?;
-        checked.insert(login, ok);
-        Ok(ok)
+        can_write(slug, creds, &self.login, checked).await
     }
+}
+
+/// Whether GitHub account `login` can write to repository `slug`, as `checked` remembers it or
+/// else as GitHub says.
+async fn can_write(
+    slug: &str,
+    creds: &GithubCredentials,
+    login: &str,
+    checked: &mut HashMap<String, bool>,
+) -> Result<bool> {
+    let login = login.to_ascii_lowercase();
+    if let Some(ok) = checked.get(&login) {
+        return Ok(*ok);
+    }
+    let ok = creds.collaborator_can_write(slug, &login).await?;
+    checked.insert(login, ok);
+    Ok(ok)
+}
+
+/// The authors of `comments`' replies marked as Proofkin's own who can write to repository
+/// `slug` (#3363), as lowercase logins: only their marks count (see [`new_since_resolved`]).
+/// None needs reading when no reply resolved the thread.
+async fn mark_writers(
+    slug: &str,
+    creds: &GithubCredentials,
+    comments: &[ReviewComment],
+    checked: &mut HashMap<String, bool>,
+) -> Result<HashSet<String>> {
+    let mut writers = HashSet::new();
+    if !comments
+        .iter()
+        .any(|comment| comment.body.contains(RESOLVED_MARKER))
+    {
+        return Ok(writers);
+    }
+    for comment in comments
+        .iter()
+        .filter(|comment| comment.body.trim_end().ends_with(REPLY_MARKER))
+    {
+        let Some(author) = &comment.author else {
+            continue;
+        };
+        let login = author.login.to_ascii_lowercase();
+        if !writers.contains(&login) && can_write(slug, creds, &login, checked).await? {
+            writers.insert(login);
+        }
+    }
+    Ok(writers)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -344,6 +471,21 @@ const THREADS: &str = "query ReviewThreads($id: ID!, $after: String) {
     } }
 }";
 
+/// [`THREADS`], as the boss reads them right before it merges (#3363).
+const REOPENED_THREADS: &str = "query ReopenedReviewThreads($id: ID!, $after: String) {
+    node(id: $id) { ... on PullRequest {
+        reviewThreads(first: 50, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes { id isResolved isOutdated path line
+                comments(first: 20) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id author { login __typename } body diffHunk originalCommit { oid } url }
+                }
+            }
+        }
+    } }
+}";
+
 const THREAD_COMMENTS: &str = "query ReviewThreadComments($id: ID!, $after: String) {
     node(id: $id) { ... on PullRequestReviewThread {
         comments(first: 100, after: $after) {
@@ -418,6 +560,73 @@ pub(crate) async fn has_open_thread(
     }
 }
 
+/// Every comment of review thread `thread`: its `first` page and those after it.
+async fn all_comments(
+    api: &GhApi,
+    thread: &str,
+    first: Page<ReviewComment>,
+) -> Result<Vec<ReviewComment>> {
+    let mut comments = first.nodes;
+    let mut after = first.page_info.next(None)?;
+    while let Some(previous) = after.as_deref() {
+        let more: Page<ReviewComment> =
+            page(api, thread, Some(previous), THREAD_COMMENTS, "comments").await?;
+        comments.extend(more.nodes);
+        after = more.page_info.next(Some(previous))?;
+    }
+    Ok(comments)
+}
+
+/// The review threads of pull request `id` of repository `slug` someone commented on after a
+/// reply resolved them (#3363), as the boss reads them with `creds` right before it merges:
+/// those still resolved, which it opens again, and those open again whose new comment no reply
+/// answered yet. A marked reply counts only when its author can write to the repository; when
+/// that can't be read, nor can the threads.
+pub(crate) async fn reopened_threads(
+    creds: &GithubCredentials,
+    slug: &str,
+    id: &str,
+) -> Result<Vec<Reopened>> {
+    let api = GhApi::new(creds.clone());
+    let mut found = Vec::new();
+    let mut checked = HashMap::new();
+    let mut cursor = None;
+    loop {
+        let threads: Page<ThreadNode> = page(
+            &api,
+            id,
+            cursor.as_deref(),
+            REOPENED_THREADS,
+            "reviewThreads",
+        )
+        .await?;
+        for thread in threads.nodes {
+            let comments = all_comments(&api, &thread.id, thread.comments).await?;
+            let writers = mark_writers(slug, creds, &comments, &mut checked).await?;
+            let Some(new) = new_since_resolved(&comments, |login| {
+                writers.contains(&login.to_ascii_lowercase())
+            }) else {
+                continue;
+            };
+            let location = match thread.line {
+                Some(line) => format!("{}:{line}", thread.path),
+                None => thread.path.clone(),
+            };
+            found.push(Reopened {
+                url: new.url.clone(),
+                latest: comments.last().map(|c| c.id.clone()).unwrap_or_default(),
+                id: thread.id,
+                location,
+                resolved: thread.is_resolved,
+            });
+        }
+        cursor = threads.page_info.next(cursor.as_deref())?;
+        if cursor.is_none() {
+            return Ok(found);
+        }
+    }
+}
+
 pub(crate) async fn read(
     slug: &str,
     creds: &GithubCredentials,
@@ -472,20 +681,7 @@ pub(crate) async fn read(
             reviews.unresolved += 1;
             let copilot = first.copilot();
             let person = first.kind == "User";
-            let mut comments = thread.comments.nodes;
-            let mut after = thread.comments.page_info.next(None)?;
-            while let Some(previous) = after.as_deref() {
-                let more: Page<ReviewComment> = page(
-                    &api,
-                    &thread.id,
-                    Some(previous),
-                    THREAD_COMMENTS,
-                    "comments",
-                )
-                .await?;
-                comments.extend(more.nodes);
-                after = more.page_info.next(Some(previous))?;
-            }
+            let comments = all_comments(&api, &thread.id, thread.comments).await?;
             // A person's thread the step declined waits for its author to resolve it.
             let declined = comments.len() >= 2
                 && person
@@ -502,6 +698,7 @@ pub(crate) async fn read(
                 && author.counts(slug, creds, &mut checked).await?
             {
                 let replied = last.body.trim_end().ends_with(REPLY_MARKER);
+                let writers = mark_writers(slug, creds, &comments, &mut checked).await?;
                 let thread = ReviewThread {
                     id: thread.id,
                     path: thread.path,
@@ -509,6 +706,7 @@ pub(crate) async fn read(
                     is_outdated: thread.is_outdated,
                     copilot,
                     latest_from_worker: author.login.eq_ignore_ascii_case(&creds.user),
+                    mark_writers: Some(writers),
                     comments,
                 };
                 if replied {
@@ -656,6 +854,7 @@ impl ReviewThreads {
                 is_outdated: false,
                 copilot: false,
                 latest_from_worker,
+                mark_writers: None,
                 comments,
             };
             if replied {
@@ -701,7 +900,7 @@ pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Res
     let body = decline_reply(answer);
     match answer.decision {
         DeclineDecision::Uphold => {
-            reply(api, thread, &body).await?;
+            reply(api, thread, &resolving_body(&body)).await?;
             resolve(api, thread).await
         }
         DeclineDecision::Redo => post_reply(api, thread, &body).await,
@@ -730,10 +929,26 @@ pub(super) async fn resolve(api: &GhApi, thread: &str) -> Result<()> {
     Ok(())
 }
 
+/// Opens review thread `thread` again: a comment came on it after a reply resolved it (#3363).
+pub(crate) async fn unresolve(api: &GhApi, thread: &str) -> Result<()> {
+    let data = confirmed(api.graphql(
+        "mutation UnresolveReviewThread($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }",
+        json!({ "id": thread }),
+    ).await?)?;
+    if data["unresolveReviewThread"]["thread"]["isResolved"].as_bool() != Some(false) {
+        bail!("GitHub didn't confirm that it opened the review thread again");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct ReviewRound {
     id: String,
     tried: Vec<String>,
+    /// Why its lessons repair's change was refused and not pushed, as its comment says
+    /// (#3188): it answered none of the threads it lists as tried.
+    #[serde(skip)]
+    refused: Option<String>,
 }
 
 impl ReviewRound {
@@ -744,7 +959,8 @@ impl ReviewRound {
             .strip_prefix(MARKER)?
             .strip_suffix(" -->")?;
         let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
-        let round: Self = serde_json::from_slice(&bytes).ok()?;
+        let mut round: Self = serde_json::from_slice(&bytes).ok()?;
+        round.refused = lessons_refusal(body);
         (!round.tried.is_empty() && uuid::Uuid::parse_str(&round.id).is_ok()).then_some(round)
     }
 
@@ -752,6 +968,15 @@ impl ReviewRound {
         let bytes = serde_json::to_vec(self).expect("a round's ids serialize");
         format!("{MARKER}{} -->", BASE64URL_NOPAD.encode(&bytes))
     }
+}
+
+/// Why a lessons repair round's change was refused and not pushed, as its comment `body` says
+/// after [`super::LESSONS_BLOCKED`] and [`super::LESSONS_REFUSED`], to the end of that line.
+fn lessons_refusal(body: &str) -> Option<String> {
+    let said = format!("{}{}", super::LESSONS_BLOCKED, super::LESSONS_REFUSED);
+    let at = body.find(&said)?;
+    let why = body[at + said.len()..].lines().next().unwrap_or_default();
+    Some(why.trim().to_owned()).filter(|why| !why.is_empty())
 }
 
 #[derive(Default)]
@@ -772,6 +997,9 @@ pub(crate) struct MaintenanceRounds {
     review_retries: HashMap<Vec<String>, RetryRound>,
     pub(crate) loaded: bool,
     pub(crate) ready: HashSet<String>,
+    /// Why the latest review round of a lessons repair whose comment says its change was
+    /// refused and not pushed was refused (#3188), unless a review round came after it.
+    refused: Option<String>,
 }
 
 type RoundLock = tokio::sync::Mutex<MaintenanceRounds>;
@@ -804,8 +1032,19 @@ impl MaintenanceRounds {
 
     fn remember(&mut self, round: &ReviewRound) {
         if self.ids.insert(round.id.clone()) {
-            self.tried.extend(round.tried.iter().cloned());
+            // A lessons repair round whose change was refused answered none of its threads,
+            // though its comment lists them (#3188): the next round tries them again.
+            if round.refused.is_none() {
+                self.tried.extend(round.tried.iter().cloned());
+            }
+            self.refused.clone_from(&round.refused);
         }
+    }
+
+    /// Why the latest review round of a lessons repair was refused and not pushed, as its
+    /// comment says (#3188), unless a review round came after it.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -849,8 +1088,9 @@ impl MaintenanceRounds {
     }
 
     /// What failed checks `checks` on `head` wait for, when they wait for a person. Once the
-    /// rounds are used up, it says how they were used and what Retry does, or that a person
-    /// pushes a fix once the head's Retry is used (#1680).
+    /// rounds are used up, it says how they were used and what the card's button does, or that
+    /// a person pushes a fix once the head's Retry is used; both name the button by its card's
+    /// words, [`super::TRY_ANOTHER_ROUND`] (#1680, #2979).
     pub(crate) fn ci_person_wait(&self, head: &str, checks: &[String]) -> String {
         if !self.exhausted() {
             return "a person to fix CI".to_owned();
@@ -865,13 +1105,15 @@ impl MaintenanceRounds {
         if self.can_ask_ci(head) {
             let failed = if checks.len() == 1 { "failed" } else { "fail" };
             format!(
-                "a person: {used} and {named} {failed} on `{short}`; Retry starts one more CI fix"
+                "a person: {used} and {named} {failed} on `{short}`; {} starts one more CI fix",
+                super::TRY_ANOTHER_ROUND
             )
         } else {
             let fails = if checks.len() == 1 { "fails" } else { "fail" };
             format!(
                 "a person to push a fix: {used}, and {named} still {fails} on `{short}` after \
-                 the CI fix Retry started"
+                 the CI fix {} started",
+                super::TRY_ANOTHER_ROUND
             )
         }
     }
@@ -952,7 +1194,17 @@ impl MaintenanceRounds {
         self.review_retries
             .values()
             .filter_map(|retry| retry.kept.as_ref())
-            .any(|kept| kept.commit.as_deref() == Some(head))
+            .any(|kept| kept.tip().is_some_and(|tip| tip == head))
+    }
+
+    /// Whether a CI fix or review round waits to try again with work whose checks passed, which
+    /// an earlier try kept (#1588): only this step's memory has that work, so an upgrade waits
+    /// for that try rather than restarting the step without it (#2782).
+    pub(crate) fn holds_kept_work(&self) -> bool {
+        self.ci_retries
+            .values()
+            .chain(self.review_retries.values())
+            .any(|retry| retry.kept.is_some() && retry.waiting().is_some())
     }
 
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
@@ -971,6 +1223,7 @@ impl MaintenanceRounds {
         let round = ReviewRound {
             id: uuid::Uuid::new_v4().simple().to_string(),
             tried,
+            refused: None,
         };
         self.remember(&round);
         round
@@ -1239,6 +1492,7 @@ mod tests {
             comments: Vec::new(),
             copilot: true,
             latest_from_worker: false,
+            mark_writers: None,
         }
     }
 
@@ -1347,6 +1601,90 @@ mod tests {
         assert!(replied.written_by_trusted(&trusted));
     }
 
+    /// Issue #3363: a comment after a round's resolving reply opens its thread again, whoever
+    /// wrote it, even this agent's own account; only Proofkin's marked replies don't, and only
+    /// from an account that can write to the repository: a marked comment from one that can't
+    /// is new too.
+    #[test]
+    fn a_comment_after_a_resolving_reply_is_new_by_its_marker_not_its_author() {
+        let resolving = reply_body(&resolving_body("Not changed: the README already says so."));
+        let plain = reply_body("Fixed in `abc1234`: Done.");
+        let with = |comments: &[(&str, &str)]| ReviewThread {
+            comments: comments
+                .iter()
+                .map(|(login, body)| comment(Some(login), body))
+                .collect(),
+            mark_writers: Some(["owner", "worker"].map(str::to_owned).into()),
+            ..thread("t")
+        };
+
+        // The worker's own account, writing without the marker, opens the thread again.
+        let mut disputed = with(&[
+            ("owner", "Please change this."),
+            ("Worker", &resolving),
+            ("Worker", "I disagree: please do change it."),
+        ]);
+        disputed.comments[2].url = Some("https://github.com/acme/app/pull/7#r3".to_owned());
+        let reopened = disputed.reopened().expect("a comment came after");
+        assert_eq!(
+            reopened.url.as_deref(),
+            Some("https://github.com/acme/app/pull/7#r3")
+        );
+        assert_eq!(reopened.latest, "C_Worker");
+        assert_eq!(
+            reopened.named(),
+            "https://github.com/acme/app/pull/7#r3 (`docs/a.md:2`)"
+        );
+        let no_link = with(&[("owner", "x"), ("Worker", &resolving), ("owner", "No.")]);
+        assert_eq!(
+            no_link.reopened().unwrap().named(),
+            "review thread `t` (`docs/a.md:2`)"
+        );
+        // A round once resolved it: a comment after a later marked reply that didn't resolve
+        // it opens it again too.
+        let challenged = with(&[
+            ("owner", "x"),
+            ("Worker", &resolving),
+            ("owner", "Why?"),
+            ("Worker", &plain),
+            ("owner", "Still no."),
+        ]);
+        assert!(challenged.reopened().is_some());
+        // An account that can't write marks its comment after the owner's challenge: the
+        // challenge still opens the thread again.
+        let spoofed = with(&[
+            ("owner", "x"),
+            ("Worker", &resolving),
+            ("owner", "Why?"),
+            ("stranger", &reply_body("Never mind.")),
+        ]);
+        assert_eq!(spoofed.reopened().unwrap().latest, "C_stranger");
+        // On a host other than GitHub, anyone's marked reply counts.
+        let elsewhere = ReviewThread {
+            mark_writers: None,
+            ..spoofed
+        };
+        assert_eq!(elsewhere.reopened(), None);
+
+        for quiet in [
+            // Nothing came after the resolving reply, whoever's account wrote it.
+            with(&[("owner", "Please change this."), ("owner", &resolving)]),
+            // A later marked reply answered the comment.
+            with(&[
+                ("owner", "x"),
+                ("Worker", &resolving),
+                ("owner", "Why?"),
+                ("Worker", &resolving),
+            ]),
+            // The last marked reply didn't resolve the thread: a round still has it.
+            with(&[("owner", "x"), ("Worker", &plain), ("owner", "No.")]),
+            // No marked reply at all.
+            with(&[("owner", "x"), ("someone", "y")]),
+        ] {
+            assert_eq!(quiet.reopened(), None, "{:?}", quiet.comments);
+        }
+    }
+
     /// Issue #1588: a later try of a review round tells what became of each of its threads
     /// since the round read it: nothing (GitHub may have marked it outdated after the round's
     /// push), only this agent's reply (one GitHub took though its answer was lost), or a
@@ -1418,6 +1756,7 @@ mod tests {
                 .map(|n| ReviewRound {
                     id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                     tried: vec![format!("earlier-{n}")],
+                    refused: None,
                 })
                 .collect(),
             ci_heads: vec![earlier],
@@ -1428,7 +1767,7 @@ mod tests {
         assert_eq!(
             rounds.ci_person_wait(&head, &test),
             "a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` \
-             failed on `bbbbbbb`; Retry starts one more CI fix"
+             failed on `bbbbbbb`; Try another round starts one more CI fix"
         );
         assert!(rounds.can_ask_ci(&head));
         assert!(rounds.ask_ci(&head).requested);
@@ -1441,8 +1780,51 @@ mod tests {
         assert_eq!(
             rounds.ci_person_wait(&head, &test),
             "a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), \
-             and `test` still fails on `bbbbbbb` after the CI fix Retry started"
+             and `test` still fails on `bbbbbbb` after the CI fix Try another round started"
         );
+    }
+
+    /// Issue #2979: both used-up statuses name the card's button, Try another round, not a Retry
+    /// the card doesn't show: the one that says it starts one more CI fix, and the one that says
+    /// a person pushes a fix once that CI fix failed.
+    #[test]
+    fn the_used_up_status_names_the_cards_try_another_round_button() {
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&ReviewThreads {
+            rounds: (1..=2)
+                .map(|n| ReviewRound {
+                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                    tried: vec![format!("earlier-{n}")],
+                    refused: None,
+                })
+                .collect(),
+            ci_heads: vec!["a".repeat(40)],
+            ..ReviewThreads::default()
+        });
+        let head = "b".repeat(40);
+        let test = ["test".to_owned()];
+        assert!(rounds.exhausted() && rounds.can_ask_ci(&head));
+        let status = rounds.ci_person_wait(&head, &test);
+        assert!(status.contains("rounds are used up"), "{status}");
+        let names = format!("{} starts one more CI fix", crate::pulls::TRY_ANOTHER_ROUND);
+        assert!(status.contains(&names), "{status}");
+        assert!(status.contains("Try another round"), "{status}");
+        assert!(!status.contains("Retry"), "{status}");
+
+        rounds.ask_ci(&head);
+        let retry = rounds.ci_retries.get_mut(&head).unwrap();
+        (retry.done, retry.needs_person) = (true, true);
+        rounds.end_ci(&head, false);
+        let status = rounds.ci_person_wait(&head, &test);
+        assert!(status.starts_with("a person to push a fix: "), "{status}");
+        assert!(status.contains("rounds are used up"), "{status}");
+        let names = format!(
+            "after the CI fix {} started",
+            crate::pulls::TRY_ANOTHER_ROUND
+        );
+        assert!(status.ends_with(&names), "{status}");
+        assert!(status.contains("Try another round"), "{status}");
+        assert!(!status.contains("Retry"), "{status}");
     }
 
     /// Issue #1680: once the rounds are used up, a CI fix Retry started whose every try stopped
@@ -1457,6 +1839,7 @@ mod tests {
                 .map(|n| ReviewRound {
                     id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                     tried: vec![format!("earlier-{n}")],
+                    refused: None,
                 })
                 .collect(),
             ci_heads: vec!["a".repeat(40)],
@@ -1474,6 +1857,52 @@ mod tests {
         assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
         rounds.ask_ci(&head);
         assert!(rounds.can_fix_ci(&head) && !rounds.can_ask_ci(&head));
+    }
+
+    /// #3188: a lessons repair round whose comment says its change was refused and not pushed
+    /// lists its threads as tried, though it answered none: they count as not tried, and the
+    /// refusal is read from its comment, until a review round comes after it. Another round's
+    /// threads stay tried.
+    #[test]
+    fn a_refused_lessons_rounds_comment_leaves_its_threads_untried() {
+        let marker = |n: u32, tried: &ReviewThread| {
+            ReviewRound {
+                id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                tried: vec![tried.latest().to_owned()],
+                refused: None,
+            }
+            .marker()
+        };
+        let (link, wrong) = (
+            thread_by("link", &[Some("writer")]),
+            thread_by("wrong", &[Some("alice")]),
+        );
+        let refusal = "lesson 4's new line has 412 characters; the limit is 300";
+        let refused = format!(
+            "review comments need a person: {}{}{refusal}\n\nBased on `abc`.\n\n{}",
+            crate::pulls::LESSONS_BLOCKED,
+            crate::pulls::LESSONS_REFUSED,
+            marker(2, &link)
+        );
+        let read = |bodies: &[String]| {
+            let mut rounds = MaintenanceRounds::default();
+            rounds.sync(&ReviewThreads {
+                rounds: bodies
+                    .iter()
+                    .map(|body| ReviewRound::from_comment(body).unwrap())
+                    .collect(),
+                ..ReviewThreads::default()
+            });
+            rounds
+        };
+        let rounds = read(&[marker(1, &wrong), refused.clone()]);
+        assert!(!rounds.tried(&link) && rounds.tried(&wrong));
+        assert_eq!(rounds.refused(), Some(refusal));
+        assert!(!rounds.exhausted());
+
+        let later = read(&[refused, marker(3, &wrong)]);
+        assert!(!later.tried(&link) && later.tried(&wrong));
+        assert_eq!(later.refused(), None);
     }
 
     /// Issue #1588: the round whose try stopped after it replied to some of its threads goes
@@ -1509,6 +1938,7 @@ mod tests {
                 })
                 .collect(),
             fact: None,
+            late: None,
         };
         let mut rounds = MaintenanceRounds::default();
         rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), false));
@@ -1527,6 +1957,40 @@ mod tests {
         let mut declined = kept(None, true);
         assert_eq!(declined.on_head(&head), KeptOn::GoesOn);
         assert_eq!(declined.on_head(&commit), KeptOn::Has(head.clone()));
+    }
+
+    /// Issue #2782: a CI fix whose try GitHub stopped after its checks passed waits to try
+    /// again with the fix it kept: until then the step holds off an upgrade, which would
+    /// restart it without that fix; not once the retry is due, nor for a retry with nothing kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_waiting_to_try_again_with_its_checked_work_holds_off_an_upgrade() {
+        use crate::llm::Access;
+        use crate::pulls::maintenance::{KeptRound, RETRY_DELAYS};
+
+        let head = "a".repeat(40);
+        let github = anyhow::anyhow!("the GitHub CLI failed: net/http: TLS handshake timeout");
+        let mut rounds = MaintenanceRounds::default();
+        let retry = rounds.ci_retries.entry(head.clone()).or_default();
+        assert!(retry.put_off(&github, RETRY_DELAYS));
+        assert!(!rounds.holds_kept_work());
+
+        rounds.ci_retries.get_mut(&head).unwrap().kept = Some(KeptRound {
+            head: head.clone(),
+            check: Some("test".to_owned()),
+            merged: None,
+            commit: Some("b".repeat(40)),
+            pushed: false,
+            access: Access::Full,
+            status: "Fixed CI: test".to_owned(),
+            report: String::new(),
+            replies: Vec::new(),
+            fact: None,
+            late: None,
+        });
+        assert!(rounds.holds_kept_work());
+
+        tokio::time::advance(RETRY_DELAYS[0]).await;
+        assert!(!rounds.holds_kept_work());
     }
 
     /// Issue #1588: a review round's later try matches its replies with its threads as GitHub
@@ -1581,6 +2045,7 @@ mod tests {
                     })
                     .collect(),
                 fact: None,
+                late: None,
             };
             let (replied, candidates): (Vec<_>, Vec<_>) = now
                 .into_iter()

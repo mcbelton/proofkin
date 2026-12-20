@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-CHECK-STOPS-ON-TURN-LOSS-3042",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, when the boss's check right before a merge waits for CI and the pull request loses its turn meanwhile, the check stops at once instead of holding the repository's merges: the pull request waits for its turn again, without a merge out of turn, and the boss merges it once its turn comes.",
+      "tests": [
+        "pull_reviews::the_check_before_a_strict_merge_stops_waiting_for_ci_once_its_turn_passed"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-TURNED-ON-JOINS-3042",
+      "area": "pull-requests",
+      "claim": "When the strict merge queue is turned on while the boss waits for the CI of a pull request it merges off the queue, the boss doesn't merge it ahead of the queue: the pull request joins the queue's end and merges in its turn.",
+      "tests": [
+        "pull_reviews::a_pull_request_checked_before_the_strict_queue_was_turned_on_joins_it_before_its_merge"
+      ]
+    },
+    {
+      "id": "PR-MERGE-HAND-MERGE-BEFORE-TRY-3042",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, a pull request merged by hand with the boss's account after the boss's check and before its first merge try is found merged, and the boss doesn't record that merge as its own: no audit record and no merge comment.",
+      "tests": [
+        "pull_reviews::a_merge_by_hand_before_the_boss_tried_is_not_recorded_as_the_boss_merge"
+      ]
+    }
+  ]
+}

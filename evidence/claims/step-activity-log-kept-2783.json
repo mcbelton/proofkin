@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ACTIVITY-LOG-KEPT",
+      "area": "plans",
+      "claim": "A step's activity log loses no event (#2783). The model's events its live report held back reach the requester before its task ends, stopped or not, once. The boss keeps each log its member reports as it comes, with that member, even when the run takes in the step's end before its last progress; it writes a log it couldn't write again when that log comes again; and a run that resumes another keeps the logs it took up as its own at once, so a run that resumes it in turn has them though it logged nothing. The card of each step a resumed run reuses as it ended shows that step's activity log from the run it resumes.",
+      "tests": [
+        "lib::agent::connections::an_attempts_unreported_events_reach_the_requester_before_its_task_ends",
+        "lib::step_activity::a_delegations_report_keeps_its_attempts_log_with_its_peer_as_it_comes",
+        "lib::step_activity::a_log_not_written_is_written_when_it_comes_again",
+        "lib::step_activity::a_resumed_runs_logs_are_kept_under_it_before_it_logs_anything",
+        "ui::a_resumed_runs_reused_step_shows_its_activity_log_from_the_run_it_resumes"
+      ]
+    }
+  ]
+}

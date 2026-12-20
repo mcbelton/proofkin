@@ -230,7 +230,7 @@ pub fn plan(
     // An import has no draft: its build is its publisher's, exactly, with its skills.
     let imported = match &draft {
         Some(_) => None,
-        None => crate::factory::catalog::pending(&store, name)
+        None => crate::factory::catalog::to_evaluate(&store, name)
             .map_err(|e| Refused::invalid(format!("{e:#}")))?,
     };
     if let Some((_, build)) = imported {
@@ -1158,6 +1158,7 @@ impl Runner {
                     plan: None,
                     step: Some(case.id.clone()),
                     task: None,
+                    repair: None,
                 };
                 let delegation = match &run.sent {
                     Some(sent) => {
@@ -1788,6 +1789,7 @@ mod tests {
                 exit_code: Some(if *passed { 0 } else { 1 }),
                 passed: *passed,
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: 5,
                 output: String::new(),
                 cost: None,

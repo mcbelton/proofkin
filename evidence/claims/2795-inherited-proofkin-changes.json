@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-INHERITED-CHANGES-2795",
+      "area": "plans",
+      "claim": "Earlier work a plan step applies (apply=, base=) may change a file in the repository's .proofkin/ that the steps that made it name as one they change, along its own chain, though the receiving step's words don't name it (issue #2795): its worker applies that work and commits it with the step's own, as long as the step leaves that file as the work left it. Each step a fan-in merges is checked by its own chain's names, and base=RUN:STEP by the earlier run's steps; the names of the plan's other steps never count, and an earlier run the boss can't read fails the step. The step's own further change to such a file, or its deletion, is refused as before unless its own words name the file, and nothing is committed.",
+      "tests": [
+        "agents::a_step_takes_earlier_work_on_a_proofkin_file_the_step_that_made_it_named",
+        "lib::worktree::a_step_takes_earlier_work_on_a_proofkin_file_that_step_named_though_it_doesnt",
+        "lib::worktree::a_steps_own_change_to_an_inherited_proofkin_file_it_doesnt_name_is_refused",
+        "lib::worktree::a_fan_in_refuses_a_steps_proofkin_change_another_step_named",
+        "lib::plan::fan_in::earlier_work_may_change_the_files_named_along_its_own_chain_only",
+        "lib::plan::fan_in::a_fan_ins_task_names_each_works_files_by_the_steps_that_made_it"
+      ]
+    }
+  ]
+}

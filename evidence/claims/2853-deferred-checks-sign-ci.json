@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PR-SIGNS-CI-FOR-DEFERRED-2853",
+      "area": "pull-requests",
+      "claim": "When the work a pull request step ships deferred a check to the pull request's CI because it fails on its worker without the change too, the step signs the merged head's passing checks into its evidence (pull_request), whether a peer follows the pull request or the boss watches it without its peer, even when nobody asked for CI evidence and no check was left to CI. Its output says what that CI decided, as before, and proofkin runs verify accepts the saved record.       A check that fails only with the change, or a failing CI, signs no checks. The boss also asks the pull request step for that signed record when any of the work it ships deferred such a check or left checks to CI, not only the step whose branch it opens (such as a review step that committed nothing); work in another folder asks for nothing.",
+      "tests": [
+        "lib::agent::pull_requests::a_pull_request_step_signs_the_merged_heads_checks_for_work_that_only_deferred_checks",
+              "lib::plan::merges::a_watched_pull_request_signs_the_merged_heads_checks_for_work_that_only_deferred_checks",
+              "lib::plan::pull_requests::a_pull_request_signs_its_ci_when_any_work_it_ships_deferred_a_check"
+      ]
+    }
+  ]
+}

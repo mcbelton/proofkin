@@ -51,6 +51,85 @@ pub fn base_patch(runs_dir: &Path, base: &str) -> Result<String> {
         .with_context(|| format!("evidence run {run_id} kept no patch of step {step}"))
 }
 
+/// What the boss kept of the work `base=RUN:STEP` names, as evidence run RUN in `runs_dir` keeps
+/// its steps: its patch ([`base_patch`]), and the files of `.proofkin/` that patch may change,
+/// those that step STEP and the chain of earlier work it holds changed and named, the earlier
+/// runs it started from too ([`super::fan_in::may_change`], #2795, #2899). What each of the
+/// run's steps changed is its patch as the run keeps it, whose hash its signed record checks.
+pub(super) fn base_work(runs_dir: &Path, base: &str) -> Result<super::fan_in::EarlierWork> {
+    base_work_after(runs_dir, base, &[])
+}
+
+/// [`base_work`], from the earlier work `on` names (`RUN:STEP`, each starting from the
+/// next): a chain of records that comes back to one of them fails, as it never ends.
+fn base_work_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<super::fan_in::EarlierWork> {
+    let (run_id, step) = base
+        .split_once(':')
+        .context("base= names an evidence run and its step: RUN:STEP")?;
+    if on.contains(&base) {
+        bail!("base={base} starts from work that starts from it");
+    }
+    let run = crate::runs::RunRecord::load(runs_dir, run_id)
+        .with_context(|| format!("there is no evidence run {run_id} in this profile"))?;
+    let plan = plan_of(&run);
+    if !plan.steps.iter().any(|s| s.id == step) {
+        bail!("evidence run {run_id} has no step {step}");
+    }
+    let (checked, _) = run.reverified(Some(&runs_dir.join(&run.id)));
+    let mut on = on.to_vec();
+    on.push(base);
+    let patch = |id: &str| kept_patch(runs_dir, &checked, id);
+    let earlier = |base: &str| base_work_after(runs_dir, base, &on);
+    let recorded = super::fan_in::Recorded {
+        patch: &patch,
+        base: &earlier,
+    };
+    let may_change = super::fan_in::may_change(&plan, step, &recorded)?;
+    Ok(super::fan_in::EarlierWork {
+        may_change: may_change.into_iter().collect(),
+        patch: base_patch(runs_dir, base)?,
+    })
+}
+
+/// The patch of the commit step `id` of `run` (checked again, [`RunRecord::reverified`]) made,
+/// as the run keeps it; none if its record says it made none and the run kept no patch of it.
+/// An error, so that the work that holds it may change nothing in `.proofkin/`, when the run
+/// has no record of it or the record doesn't check out, or the run kept no patch of the commit
+/// its signed record names, or kept one no signed record names.
+///
+/// [`RunRecord::reverified`]: crate::runs::RunRecord::reverified
+fn kept_patch(runs_dir: &Path, run: &crate::runs::RunRecord, id: &str) -> Result<Option<String>> {
+    let path = runs_dir.join(&run.id).join(format!("{id}.patch"));
+    let record = (run.steps.iter())
+        .find(|s| s.step.id == id)
+        .with_context(|| format!("evidence run {} has no record of step {id}", run.id))?;
+    match &record.state {
+        StepState::Done {
+            verified: true,
+            evidence: Some(e),
+            ..
+        } if e.git.as_ref().is_some_and(|g| g.commit.is_some()) => {
+            let patch = std::fs::read_to_string(&path);
+            patch
+                .map(Some)
+                .with_context(|| format!("reading {}", path.display()))
+        }
+        StepState::Done { evidence, .. }
+            if !evidence
+                .as_ref()
+                .is_some_and(|e| e.git.as_ref().is_some_and(|g| g.commit.is_some()))
+                && !path.exists() =>
+        {
+            Ok(None)
+        }
+        StepState::Done { .. } => bail!(
+            "the record of step {id} of evidence run {} doesn't check out",
+            run.id
+        ),
+        _ => bail!("step {id} of evidence run {} isn't done", run.id),
+    }
+}
+
 /// Work of a finished run that a pull request can be opened from, as [`run_work`] finds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunWork {
@@ -240,7 +319,7 @@ mod tests {
     use crate::evidence::Evidence;
     use crate::llm::Access;
     use crate::trust::{GithubAccount, TrustStore};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn a_step_starts_from_an_earlier_runs_work_as_its_record_has_it() {
@@ -506,5 +585,148 @@ mod tests {
         );
         let steps: Vec<String> = run_work(&run).into_iter().map(|w| w.step).collect();
         assert_eq!(steps, ["docs"]);
+    }
+
+    /// #2795, #2899: the files the work `base=RUN:STEP` may change in `.proofkin/` are found
+    /// along its whole chain of earlier runs, however long, each by what its step changed and
+    /// named, and a chain that comes back to work it holds fails rather than going round.
+    #[test]
+    fn base_work_names_the_files_of_its_whole_chain_of_earlier_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bob, own) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+        // Run `id`'s step s, its work `patch` signed by bob.
+        let save = |id: &str, text: &str, patch: Option<&str>| {
+            let plan = Plan::parse(text).unwrap();
+            let states: BTreeMap<String, StepState> = patch
+                .map(|patch| {
+                    let mut e = Evidence::new(
+                        crate::evidence::EvidenceKind::Task,
+                        "bob",
+                        bob.public(),
+                        own.public(),
+                        1,
+                    );
+                    e.share = Some("app".into());
+                    e.git = Some(crate::evidence::GitCommit {
+                        branch: format!("p2p/boss/{id}"),
+                        base: "base".into(),
+                        commit: Some("c1".into()),
+                        files: Vec::new(),
+                        patch_sha256: Some(crate::evidence::sha256_hex(patch.as_bytes())),
+                        merged: None,
+                        left_out: Vec::new(),
+                    });
+                    let state = StepState::Done {
+                        peer: "bob".into(),
+                        output: "did it".into(),
+                        evidence: Some(e.sign("did it", &bob)),
+                        verified: true,
+                        patch: Some(patch.into()),
+                        model: None,
+                        note: None,
+                        pull: None,
+                        built_on: None,
+                    };
+                    ("s".to_owned(), state)
+                })
+                .into_iter()
+                .collect();
+            let boss = own.public().to_string();
+            let mut run = crate::runs::RunRecord::new("boss", &boss, text, &plan, &states, 0);
+            run.id = id.into();
+            run.save(dir.path()).unwrap();
+        };
+        let adds = |k: usize| {
+            format!(
+                "diff --git a/docs/{k}.md b/docs/{k}.md\nnew file mode 100644\n\
+                 --- /dev/null\n+++ b/docs/{k}.md\n@@ -0,0 +1 @@\n+{k}\n"
+            )
+        };
+        let mut patch = adds(0);
+        save("run-0", "s @bob:app Change docs/0.md.", Some(&patch));
+        for k in 1..20 {
+            patch += &adds(k);
+            let text = format!("s @bob:app base=run-{}:s Change docs/{k}.md.", k - 1);
+            save(&format!("run-{k}"), &text, Some(&patch));
+        }
+        let work = base_work(dir.path(), "run-19:s").unwrap();
+        assert_eq!(work.patch, patch);
+        let named = work.may_change;
+        assert_eq!(named.len(), 20, "{named:?}");
+        assert!(named.contains("docs/0.md") && named.contains("docs/19.md"));
+
+        save("loop-a", "s @bob:app base=loop-b:s Change docs/a.md.", None);
+        save("loop-b", "s @bob:app base=loop-a:s Change docs/b.md.", None);
+        let err = format!("{:#}", base_work(dir.path(), "loop-a:s").err().unwrap());
+        assert!(
+            err.contains("base=loop-a:s starts from work that starts from it"),
+            "{err}"
+        );
+    }
+
+    /// Review of #2899: in an earlier run, `a` changed `.proofkin/x.md` without naming it and
+    /// `b`, which applied a's work, named it. Whether a's patch the run keeps is intact, changed
+    /// since its signed record, or gone, b's work may not change x: one the boss can't read back
+    /// as signed lets it change nothing, never counting a's change as b's.
+    #[test]
+    fn earlier_work_whose_chains_patch_is_gone_or_changed_may_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bob, own) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+        let done = |id: &str, patch: &str| {
+            let mut e = Evidence::new(
+                crate::evidence::EvidenceKind::Task,
+                "bob",
+                bob.public(),
+                own.public(),
+                1,
+            );
+            e.share = Some("app".into());
+            e.git = Some(crate::evidence::GitCommit {
+                branch: format!("p2p/boss/{id}"),
+                base: "base".into(),
+                commit: Some(format!("c-{id}")),
+                files: Vec::new(),
+                patch_sha256: Some(crate::evidence::sha256_hex(patch.as_bytes())),
+                merged: None,
+                left_out: Vec::new(),
+            });
+            let state = StepState::Done {
+                peer: "bob".into(),
+                output: "did it".into(),
+                evidence: Some(e.sign("did it", &bob)),
+                verified: true,
+                patch: Some(patch.into()),
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            };
+            (id.to_owned(), state)
+        };
+        let adds = |path: &str| {
+            format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n\
+                 --- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{path}\n"
+            )
+        };
+        let x = ".proofkin/x.md";
+        let a = adds(x);
+        let b = format!("{a}{}", adds("docs/b.md"));
+        let text = "a @bob:app Change README.md.\n\
+                    b after a @bob:app apply=a Change .proofkin/x.md. Change docs/b.md.";
+        let plan = Plan::parse(text).unwrap();
+        let states: BTreeMap<String, StepState> = [done("a", &a), done("b", &b)].into();
+        let boss = own.public().to_string();
+        let mut run = crate::runs::RunRecord::new("boss", &boss, text, &plan, &states, 0);
+        run.id = "run-1".into();
+        run.save(dir.path()).unwrap();
+        let may_change = || base_work(dir.path(), "run-1:b").unwrap().may_change;
+        assert_eq!(may_change(), BTreeSet::from(["docs/b.md".to_owned()]));
+
+        let a_patch = dir.path().join("run-1").join("a.patch");
+        std::fs::write(&a_patch, adds("README.md")).unwrap();
+        assert!(may_change().is_empty());
+        std::fs::remove_file(&a_patch).unwrap();
+        assert!(may_change().is_empty());
     }
 }

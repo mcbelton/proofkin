@@ -116,7 +116,22 @@ pub(crate) struct RetryRound {
     /// of this CI fix: its later tries leave them to the pull request's CI, and run the failing
     /// tests CI named (#2246).
     pub(crate) timed_out: Vec<String>,
+    /// How many times a lessons repair round's model ran again, told why, after its change
+    /// broke a lesson line rule (#3032): a try put off for the machine or GitHub goes on with
+    /// the same count.
+    pub(crate) lessons_retried: u32,
+    /// Why the machine was loaded when the try that is failing now stopped as a check timed out
+    /// (#3365): set by that try, taken by [`Self::put_off`], which then waits for the machine
+    /// without counting a stop, [`LOAD_WAITS`] times at most.
+    pub(crate) loaded: Option<String>,
+    /// The waits for the machine so far ([`Self::loaded`]).
+    load_waits: usize,
 }
+
+/// How many times a round waits for a loaded machine after its check timed out there (#3365),
+/// before such a timeout counts as a stop again: a machine that stays loaded can't hold a
+/// round off forever.
+pub(crate) const LOAD_WAITS: usize = 3;
 
 /// A review round's or CI fix's work whose checks passed, kept when a failure after them
 /// stopped the round's try (#1588): reading the pull request or its review threads, pushing,
@@ -146,6 +161,27 @@ pub(crate) struct KeptRound {
     /// The development fact of `commit`, for the boss once the round pushed it (#1550): the
     /// failed check a CI fix fixed, or the threads a review round fixed. None without a commit.
     pub(crate) fact: Option<crate::repo_lessons::Observed>,
+    /// What merging the latest base into `commit` right before its push did (#2804), once a
+    /// try did it: a later try pushes the same.
+    pub(crate) late: Option<LateMerge>,
+}
+
+/// What merging the latest commit of a pull request's base into the commit a round, or the
+/// step opening the pull request, is about to push did (#2804).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LateMerge {
+    /// The merge commit, on the commit, that the push publishes as the branch's head: none
+    /// when the commit had the base already, or when the push leaves the base out.
+    pub(crate) commit: Option<String>,
+    /// What the round's report says of it: the base it took and what its checks found, or why
+    /// it left it out.
+    pub(crate) note: Option<String>,
+    /// The base commit the merge took: a later try, whose push failed, pushes the same merge
+    /// while the base is still there.
+    pub(crate) base: Option<String>,
+    /// What `note` says of a check changed the merge's checks left to the pull request's CI
+    /// after it timed out on this worker (#3365): a review round's replies say it too.
+    pub(crate) timed_out: Option<String>,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).
@@ -195,14 +231,23 @@ impl KeptRound {
         self.replies.iter().any(|reply| reply.replied)
     }
 
+    /// The commit its push publishes as the branch's head: the merge of the latest base made
+    /// right before it (#2804), else the work's commit.
+    pub(crate) fn tip(&self) -> Option<&String> {
+        self.late
+            .as_ref()
+            .and_then(|late| late.commit.as_ref())
+            .or(self.commit.as_ref())
+    }
+
     /// What a try on the pull request's head `head` does with the work. A head that is the
-    /// work's commit shows that GitHub has it, though the push's answer was lost.
+    /// commit its push publishes shows that GitHub has it, though the push's answer was lost.
     pub(crate) fn on_head(&mut self, head: &str) -> KeptOn {
-        if self.commit.as_deref() == Some(head) {
+        if self.tip().is_some_and(|tip| tip == head) {
             self.pushed = true;
             return KeptOn::GoesOn;
         }
-        let on = match &self.commit {
+        let on = match self.tip() {
             Some(commit) if self.pushed => commit,
             _ => &self.head,
         };
@@ -258,6 +303,8 @@ pub(crate) struct RetryWait {
     at: u64,
     why: String,
     stop: Stop,
+    /// It waits for a loaded machine, without counting a stop (#3365).
+    loaded: bool,
 }
 
 impl RetryWait {
@@ -266,10 +313,15 @@ impl RetryWait {
     }
 
     /// What the step's card says while the round waits: when it tries again, and why. A try
-    /// that GitHub's connection stopped waits for GitHub (#1588).
+    /// that GitHub's connection stopped waits for GitHub (#1588), and one whose check timed out
+    /// on a loaded machine waits for the machine (#3365).
     pub(crate) fn message(&self) -> String {
         let at = crate::runs::utc(self.at);
         match self.stop {
+            Stop::Machine if self.loaded => format!(
+                "waiting for the machine: trying again at {at} UTC, without using a try: {}",
+                self.why,
+            ),
             Stop::Machine => format!(
                 "trying again at {at} UTC: the last try stopped for the machine: {}",
                 self.why,
@@ -317,14 +369,17 @@ impl RetryRound {
     }
 
     pub(crate) fn already_tried(&self) -> bool {
-        self.done || self.stops > 0
+        self.done || self.stops > 0 || self.load_waits > 0
     }
 
     /// Puts the round off after its try failed with `error`, when that stopped the try before
     /// it finished ([`Stop::of`]): the round is tried again after the next of `delays`. There
-    /// are three tries in all: the first try and two delayed retries. False when `error` isn't
-    /// a stop, or once every try stopped: then the round is done.
+    /// are three tries in all: the first try and two delayed retries. A try whose check timed
+    /// out on a loaded machine ([`Self::loaded`]) waits for the machine instead, without
+    /// counting toward them, [`LOAD_WAITS`] times at most (#3365). False when `error` isn't a
+    /// stop, or once every try stopped: then the round is done.
     pub(crate) fn put_off(&mut self, error: &anyhow::Error, delays: [Duration; 2]) -> bool {
+        let loaded = self.loaded.take();
         let Some(stop) = Stop::of(error) else {
             return false;
         };
@@ -332,13 +387,21 @@ impl RetryRound {
             Some(machine) => machine.0.clone(),
             None => format!("{error:#}"),
         };
-        let delay = delays.get(self.stops);
-        self.stops += 1;
+        let loaded = loaded.filter(|_| stop == Stop::Machine && self.load_waits < LOAD_WAITS);
+        let delay = if loaded.is_some() {
+            self.load_waits += 1;
+            delays.get(self.load_waits - 1).or(delays.last())
+        } else {
+            let delay = delays.get(self.stops);
+            self.stops += 1;
+            delay
+        };
         self.wait = delay.map(|delay| RetryWait {
             deadline: Instant::now() + *delay,
             at: crate::runs::unix_now().saturating_add(delay.as_secs()),
             why: crate::runs::one_line(&crate::redact::redact(&why).0),
             stop,
+            loaded: loaded.is_some(),
         });
         self.done = self.wait.is_none();
         !self.done
@@ -484,6 +547,54 @@ mod tests {
         assert_eq!(retry.failures, ["the previous resolution failed"]);
     }
 
+    /// Issue #3365: a try whose check timed out on a loaded machine waits for the machine
+    /// without counting a stop, three times at most, after the same delays and then the last
+    /// one again; then such a timeout counts as a stop, and the round still has its three
+    /// tries. Only a machine stop waits so: GitHub's waits for GitHub and counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_on_a_loaded_machine_waits_for_it_three_times_without_a_try() {
+        let stop: anyhow::Error = MachineStop("check test timed out after 1800s".to_owned()).into();
+        let mut retry = RetryRound::default();
+        for seconds in [600, 1800, 1800] {
+            retry.loaded = Some("all 2 of its task slots were in use".to_owned());
+            assert!(retry.put_off(&stop, RETRY_DELAYS));
+            let note = retry.scheduled().message();
+            assert!(
+                note.starts_with("waiting for the machine: trying again at ")
+                    && note
+                        .ends_with(" UTC, without using a try: check test timed out after 1800s"),
+                "{note}"
+            );
+            assert!(retry.loaded.is_none(), "taken");
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            assert!(retry.waiting().is_some());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(retry.waiting().is_none() && !retry.done);
+        }
+        for _ in 0..2 {
+            retry.loaded = Some("all 2 of its task slots were in use".to_owned());
+            assert!(retry.put_off(&stop, RETRY_DELAYS));
+            let note = retry.scheduled().message();
+            assert!(note.starts_with("trying again at "), "{note}");
+        }
+        assert!(!retry.put_off(&stop, RETRY_DELAYS) && retry.stops_exhausted());
+
+        let github = anyhow::anyhow!("the GitHub CLI failed: net/http: TLS handshake timeout");
+        let mut retry = RetryRound {
+            loaded: Some("all 2 of its task slots were in use".to_owned()),
+            ..RetryRound::default()
+        };
+        assert!(retry.put_off(&github, RETRY_DELAYS));
+        assert!(
+            retry
+                .scheduled()
+                .message()
+                .starts_with("waiting for GitHub: ")
+        );
+        assert!(retry.put_off(&github, RETRY_DELAYS));
+        assert!(!retry.put_off(&github, RETRY_DELAYS));
+    }
+
     /// Issue #1588: a try whose call to GitHub kept failing for a moment, through the call's
     /// own retries, is put off as a machine stop is, after the same delays, and the step's
     /// card says it waits for GitHub. Once the tries ran out, the round says it was GitHub's
@@ -570,6 +681,7 @@ mod tests {
             report: String::new(),
             replies: Vec::new(),
             fact: None,
+            late: None,
         };
         assert_eq!(kept.on_head(&head), KeptOn::GoesOn);
         assert_eq!(kept.on_head(&moved), KeptOn::Redo);
@@ -608,6 +720,7 @@ mod tests {
             report: String::new(),
             replies: Vec::new(),
             fact: None,
+            late: None,
         };
         assert!(kept().fixes("test", &head));
         assert!(!kept().fixes("lint", &head));

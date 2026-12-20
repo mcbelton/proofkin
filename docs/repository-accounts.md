@@ -19,7 +19,7 @@ A connected repository on GitHub uses one of:
   store (Windows Credential Manager, macOS Keychain, Linux Secret Service) under the
   profile's service, as entry `<profile>/repo-token/<host>/<owner>/<repo>`. It is never
   written to a file: a profile whose secrets are kept in files (see
-  [Accounts and profiles](../README.md#accounts-and-profiles)) can't keep a repository
+  [Accounts and profiles](accounts-and-profiles.md)) can't keep a repository
   token, and uses gh auth instead.
 
 A connected repository on Azure Repos uses one of:
@@ -45,7 +45,7 @@ clones the repository with it.
 The repository is then reached with its account, on its own host (issue #2191): a pull request
 step's pushes (git gets the token as an HTTP header for that host only), its pull request and
 review and CI-fix rounds, its clone's updates, the author of the commits made in its folder
-(see [pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)),
+(see [pull request steps](pull-request-steps.md)),
 and the boss's merges, which stop if the account changes meanwhile. So one profile can work on
 repositories of several accounts and hosts, such as one on github.com with its own GitHub
 account and one on a GHE.com host with another. A digital worker reaches a repository with the
@@ -76,7 +76,7 @@ own issues, a shared tracker, an Azure DevOps project's Azure Boards, or off
 (`proofkin tracker link <tracker> --repo <repository>`; `proofkin tracker list` shows them). A
 plan's `tracker:` line may name `owner/repo`, on the profile's GitHub host, or
 `host/owner/repo` on another, such as `tracker: corp.ghe.com/acme/tracking`. See
-[Tracked work](../README.md#trackers-mapped-to-repositories) for the four rules that pick a
+[Tracked work](lifecycle.md#trackers-mapped-to-repositories) for the four rules that pick a
 run's tracker, in order; a repository on another host than the profile's tracker link, with no
 mapping of its own, isn't tracked.
 
@@ -93,7 +93,7 @@ says. A tracker on a host where its repository has no account isn't used: the ru
 untracked, and says to connect it. Azure Boards act with the account of a repository connected
 in that project.
 
-The [privacy guard](../README.md#the-trackers-privacy-guard) refuses a tracker more people can
+The [privacy guard](lifecycle.md#the-trackers-privacy-guard) refuses a tracker more people can
 read than a repository the run works in, or one on another host than the repository's that it
 isn't mapped to: at the plan check, as an error with its fixes, and again, with who can read
 both read again, when the run starts, resumes or goes on after a restart.
@@ -113,10 +113,12 @@ repository connected to none uses it.
 repository's runs are tracked. The profile's tracker link (the **Tracker** card) tracks the runs
 of the repositories on its host that have no tracker of their own.
 
-**GitHub events** shows, for each linked github.com repository, whether the agent
-[listens to its events](github-events.md#what-settings-and-proofkin-doctor-show): since when
-and the events heard, or that it looks instead and why (no gh webhook extension, the account
-can't manage the repository's webhooks, GHE.com or Azure Repos).
+**GitHub events** shows, for each linked github.com repository, whether the boss
+[listens to its events](github-events.md#what-settings-and-proofkin-doctor-show) (one forward
+for the whole boss and its workers): since when, from the forward's ready line, and the events
+heard, or that it looks instead and why (no gh webhook extension, the account
+can't manage the repository's webhooks, another agent holds the forward, the forward isn't
+ready yet, GHE.com or Azure Repos).
 **Change** on a repository's account sets it. It offers the accounts of the repository's host and
 a token. The account must reach the repository first, as Connect checks it
 ([The reach check](#the-reach-check)). If it can't, Change is refused with the reason, and the

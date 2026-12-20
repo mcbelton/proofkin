@@ -99,9 +99,8 @@ function promptNode(t) {
   return el("div", { class: "task-prompt-box" }, text, more);
 }
 const openPlans = new Map();
-const STATUS_TEXT = {
-  running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", waiting: "Waiting", skipped: "Skipped",
-};
+// Each status's word by its key, from the one set (ui/app/12-status.js).
+const STATUS_TEXT = statusWords();
 // What a running step waits for outside its peer (`progress.waiting`), for the badge's title.
 const WAITING_ON = {
   github: "Waiting on GitHub: its checks, a review or what it reports",
@@ -120,10 +119,6 @@ const WAITING_ON = {
  * running. */
 function shownStatus(t) {
   return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
-}
-
-function waitKind(t) {
-  return taskWait(t)?.kind ?? null;
 }
 
 function taskWait(t) {
@@ -151,14 +146,16 @@ function waitingTitle(progress) {
   return WAITING_ON[progress?.waiting] ?? "Waiting for something outside its peer";
 }
 
-function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined, wait = null) {
-  return el("span", { class: `status ${status}`, title, "data-wait": wait },
-    status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, label);
+function taskStatusText(t) {
+  return taskWait(t)?.text ?? statusEntry(statusOfTask(t)).word;
 }
 
-function taskStatusText(t) {
-  const status = shownStatus(t);
-  return taskWait(t)?.text ?? STATUS_TEXT[status] ?? status;
+/** What task `t` waits for, beside its status chip, which says only its status ("on GitHub"
+ * beside Waiting), after a space so the card's text reads as one ("Waiting on GitHub"); null
+ * when it waits for nothing more than its chip says. */
+function statusDetailNode(t) {
+  const text = taskWait(t)?.text.replace(/^Waiting (?=on |to |for )/, "");
+  return text && text !== "for you" ? [" ", el("span", { class: "status-detail", text })] : null;
 }
 
 const openRounds = new Set();
@@ -317,6 +314,147 @@ function mergeMethodNode(method) {
   return el("p", { class: "task-progress merge-method" }, `Merge method: ${method}`);
 }
 
+/** Merge as owner… (#3040), by `plan:step`: the approvals under way, whose button stays busy
+ * and says so while the cards are drawn again, and the last refusal of each ({ hash, text }), in
+ * the agent's words, shown while the card shows the diff it refused until the next try. */
+const ownerMerges = { going: new Set(), errors: new Map() };
+
+/** The `.proofkin/` files a merge left to its owner changes (`progress.owner_merge.files`). */
+function ownerMergeFiles(om) {
+  return Array.isArray(om?.files) ? om.files.map(String) : [];
+}
+
+/** The revision the boss read this diff against, not a possibly newer pull request update. */
+function ownerMergeScope(om) {
+  const scope = [];
+  if (om.head) scope.push(" at head ", el("span", { class: "mono", text: om.head.slice(0, 7) }));
+  if (om.base) {
+    scope.push(" on base branch ", el("bdi", { class: "mono", text: om.base }));
+    if (om.base_commit) scope.push(` (${om.base_commit.slice(0, 7)})`);
+  }
+  return scope;
+}
+
+/** What pull request step `t`'s card shows of the `.proofkin/` change the boss leaves to its
+ * owner (#3040, #3366), from `progress.owner_merge`: while
+ * it waits, its files and their diff, as text only (a model or a peer wrote them), with Merge
+ * as owner… while its plan runs and a refusal in the agent's words; once approved, that the
+ * pull request waits its turn in the merge queue. None for another step. */
+function ownerMergeNode(t, planGoing) {
+  const om = t.progress?.owner_merge;
+  if (!om || !t.pull_request || t.plan == null || t.for_peer || t.status !== "running") return null;
+  if (!om.head || !om.base || !om.base_commit) {
+    return el("p", { class: "task-progress" },
+      "Waiting for the boss to check the .proofkin/ change against the current head and base.");
+  }
+  const files = ownerMergeFiles(om);
+  if (om.approved) {
+    return el("p", { class: "task-progress owner-merge-approved" },
+      el("span", { class: "badge", text: "Approved" }),
+      " Your approval covers this .proofkin/ change", ...ownerMergeScope(om), " in ",
+      ...files.flatMap((f, i) => [i ? ", " : "", el("span", { class: "mono", text: f })]),
+      ". The pull request waits its turn in the merge queue like any other.");
+  }
+  const key = `${t.plan}:${t.step}`;
+  const going = ownerMerges.going.has(key);
+  const error = ownerMerges.errors.get(key);
+  const refused = error?.hash === om.diff_hash ? error.text : null;
+  const said = going ? "Approving…" : "Merge as owner…";
+  return el("div", { class: "owner-merge" },
+    el("p", { class: "task-progress" },
+      om.approval_dropped_on_base_change
+        ? "The base changed. The boss dropped your approval because it couldn't confirm the same .proofkin/ change. Review it before you approve it again."
+        : "Left to you: the boss never merges a .proofkin/ change on its own. Review the change before approving it.",
+      " Approval is for this change", ...ownerMergeScope(om), "."),
+    el("ul", { class: "owner-merge-files", "aria-label": `The .proofkin/ files step ${t.step} changes` },
+      ...files.map((f) => el("li", { class: "mono", text: f }))),
+    el("pre", {
+      class: "check-live owner-merge-diff", role: "region", tabindex: "0", "aria-label": `The diff of step ${t.step}'s .proofkin/ change`,
+      text: String(om.diff ?? ""),
+    }),
+    planGoing ? el("div", { class: "task-actions" }, el("button", {
+      type: "button", class: "btn small", "data-owner-merge": key,
+      title: "Asks first: approves this .proofkin/ change, and the pull request then merges through the merge queue",
+      "aria-label": `${said} step ${t.step}`,
+      ...drawnBusy(going),
+      onclick: () => mergeAsOwner(t),
+    }, said)) : null,
+    refused ? el("p", { class: "form-error", role: "alert", text: refused }) : null);
+}
+
+/** Asks the owner to approve step `t`'s `.proofkin/` change `om` (#3040), in the Merge as owner
+ * dialog, which names its files: resolves true once confirmed. It starts on Cancel, as for any
+ * action that leads to a merge. */
+function ownerMergeAsk(t, om) {
+  const dialog = $("#owner-merge-dialog");
+  const ok = $("#owner-merge-ok");
+  const no = $("#owner-merge-cancel");
+  const name = mergeHoldName(t);
+  $("#owner-merge-h").textContent = `Merge ${name} as its owner?`;
+  $("#owner-merge-scope").replaceChildren(...ownerMergeScope(om));
+  $("#owner-merge-files").replaceChildren(...ownerMergeFiles(om).map((f) => el("li", { class: "mono", text: f })));
+  ok.textContent = `Merge ${name} as owner`;
+  return new Promise((resolve) => {
+    let yes = false;
+    const confirm = () => {
+      yes = true;
+      dialog.close();
+    };
+    const cancel = () => dialog.close();
+    ok.addEventListener("click", confirm);
+    no.addEventListener("click", cancel);
+    dialog.addEventListener("close", () => {
+      ok.removeEventListener("click", confirm);
+      no.removeEventListener("click", cancel);
+      resolve(yes);
+    }, { once: true });
+    dialog.showModal();
+    $("#owner-merge-details").scrollTop = 0;
+    no.focus();
+  });
+}
+
+/** Merge as owner… (#3040): once confirmed, approves step `t`'s `.proofkin/` change as its card
+ * showed it (its files and the hash of its diff), and the boss then merges the pull request
+ * through its merge queue. A refusal, such as a change that changed since, shows on the card. */
+async function mergeAsOwner(t) {
+  const om = t.progress?.owner_merge;
+  const key = `${t.plan}:${t.step}`;
+  if (!om || ownerMerges.going.has(key)) return;
+  const button = () => document.querySelector(`[data-owner-merge="${CSS.escape(key)}"]`);
+  const back = () => (button() ?? document.querySelector(`[data-task="${t.id}"]`))?.focus();
+  if (!(await ownerMergeAsk(t, om))) {
+    back();
+    return;
+  }
+  if (ownerMerges.going.has(key)) return;
+  ownerMerges.going.add(key);
+  ownerMerges.errors.delete(key);
+  renderTasks();
+  button()?.focus();
+  // The same key for each try of this change until the agent answers: a retry after a lost
+  // answer can't approve it twice.
+  const request = `merge-as-owner:${key}:${om.diff_hash}`;
+  try {
+    const result = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/merge-as-owner`, {
+      method: "POST", headers: { "Idempotency-Key": requestKey(request) },
+      body: JSON.stringify({ files: om.files, diff_hash: om.diff_hash }),
+    });
+    requestKey(request, true);
+    if (result?.message) toast(result.message);
+  } catch (err) {
+    if (err.status) requestKey(request, true);
+    // Kept for the change the card shows now, which may be newer than the one sent: the
+    // refusal (that it differs, say) shows at least once, and goes with the next change.
+    const shown = state.tasks.find((s) => s.id === t.id)?.progress?.owner_merge?.diff_hash;
+    ownerMerges.errors.set(key, { hash: shown ?? om.diff_hash, text: err.message });
+  } finally {
+    ownerMerges.going.delete(key);
+    renderTasks();
+    back();
+  }
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -324,8 +462,12 @@ function stepRetryChoice(task, progress, runs) {
   if (task.status === "running") {
     const pr = progress?.pull?.url ?? task.pull?.url;
     if (!task.pull_request || !pr) return null;
-    // The boss left the merge to its owner, who may ask it to try again (#1132).
-    if (progress?.merge_left === true) return { kind: "merge", url: "/api/pr/merge", body: { pr } };
+    // The boss left the merge to its owner, who may ask it to try again (#1132), of the head
+    // the card shows (#2623): a head that moved on since is refused as changed.
+    if (progress?.merge_left === true) {
+      const head = progress?.ready_pull_request?.head;
+      return { kind: "merge", url: "/api/pr/merge", body: head ? { pr, head } : { pr } };
+    }
     // Its CI didn't start on the head: its owner may start it again now (#1367).
     if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
@@ -341,7 +483,7 @@ function stepRetryChoice(task, progress, runs) {
       outcome: typeof outcome === "string" ? outcome : null };
   }
   if (task.for_peer) return { kind: "unavailable", reason: `${task.for_peer} can resume the plan that this team step is in.` };
-  if (task.planGoing) return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
+  if (task.planGoing) return stepRetryWhileGoing(task);
   if (!run) return { kind: "unavailable", reason: "This run has no saved record to resume." };
   if (task.pull_request) return { kind: "resume", url: "/api/pr/retry", body: { run: run.id } };
   const url = `/api/runs/${encodeURIComponent(run.id)}/resume`;
@@ -351,6 +493,199 @@ function stepRetryChoice(task, progress, runs) {
   const findings = task.status === "failed" && task.shape?.changes_nothing === true
     ? { kind: "resume", url, body: { steps: { [task.step]: { how: "send_back" } } }, fix: true } : null;
   return { kind: "resume", url, body: {}, ...(findings ? { findings } : {}) };
+}
+
+/** What a failed step does while its run goes on (#2961), from its `retry` ({ kind, run,
+ * waits_for, mode, time_factor, timeout_secs, next_timeout_secs, send_back, automatic_n,
+ * automatic_of }): an automatic resume follows it, a resume its owner queued does, or it offers
+ * Try again when the run stops, which queues one. The run is the retry's own, as a step card
+ * of a run still going has no saved run yet. */
+function stepRetryWhileGoing(task) {
+  const retry = task.retry;
+  const run = stepRetryRun(task);
+  const url = run ? `/api/runs/${encodeURIComponent(run)}/queued-resume` : undefined;
+  if (retry?.kind === "automatic") return { kind: retry.kind, retry, run };
+  if (retry?.kind === "queued") return { kind: retry.kind, retry, run, url };
+  if (retry?.kind === "offer" && run) return { kind: "queue", retry, run, url };
+  return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
+}
+
+/** The run a failed step's retry resumes: the one going, which its card has no link to yet. */
+function stepRetryRun(task) {
+  return task.retry?.run ?? task.run;
+}
+
+/** Steps `ids` as parts of a line, each in code: "a", "a and b", "a, b and c". */
+function stepRetryNames(ids) {
+  return ids.flatMap((id, i) => [
+    i === 0 ? null : i === ids.length - 1 ? " and " : ", ",
+    el("span", { class: "mono", text: id }),
+  ]).filter((part) => part != null);
+}
+
+/** When a retry of a failed step starts, as parts of a line: "when add ends", "when add and
+ * b end", or "when the run stops" once no step is said to run. */
+function stepRetryWhen(retry) {
+  const ids = retry.waits_for ?? [];
+  if (!ids.length) return ["when the run stops"];
+  return ["when ", ...stepRetryNames(ids), ids.length === 1 ? " ends" : " end"];
+}
+
+/** The more time a retry gives its step, from the timeout it runs again with against the one
+ * it timed out after: ", with twice the time", ", with timeout=2d" when that isn't a whole
+ * multiple (as with the 7 day cap); none for the same time. */
+function stepRetryMoreTime(retry) {
+  const next = Number(retry.next_timeout_secs);
+  const before = Number(retry.timeout_secs);
+  const factor = next > 0 && before > 0 ? next / before : Number(retry.time_factor);
+  if (!(factor > 1)) return "";
+  if (Number.isInteger(factor)) {
+    const words = { 2: "twice", 3: "three times", 4: "four times" }[factor] ?? `${factor} times`;
+    return `, with ${words} the time`;
+  }
+  return typeof resumeTimeoutText === "function" ? `, with timeout=${resumeTimeoutText(next)}` : "";
+}
+
+/** What a retry does: the step runs again, or sends its work back to the steps before it. */
+function stepRetryVerb(retry) {
+  return retry.mode === "send_back" ? "sends its work back" : "tries again";
+}
+
+/** A failed step's line while its run goes on (#2961), as parts: "Tries again when add ends
+ * (automatic resume 1 of 2), with twice the time", "Queued: tries again when add ends", or
+ * "The run goes on while add runs". */
+function stepRetryWhileGoingParts(choice) {
+  const retry = choice.retry;
+  const verb = stepRetryVerb(retry);
+  if (choice.kind === "automatic") {
+    const which = retry.automatic_n != null && retry.automatic_of != null
+      ? ` (automatic resume ${retry.automatic_n} of ${retry.automatic_of})` : " (automatic resume)";
+    return [verb.charAt(0).toUpperCase() + verb.slice(1), " ", ...stepRetryWhen(retry), which,
+      stepRetryMoreTime(retry)];
+  }
+  if (choice.kind === "queued") return ["Queued: ", verb, " ", ...stepRetryWhen(retry), stepRetryMoreTime(retry)];
+  const ids = retry.waits_for ?? [];
+  return ids.length
+    ? ["The run goes on while ", ...stepRetryNames(ids), ids.length === 1 ? " runs" : " run"]
+    : ["The run is stopping"];
+}
+
+/** The line and actions of a failed step while its run goes on (#2961): an automatic resume
+ * says when it follows; a queued one names the steps it waits for and what runs then, with
+ * Cancel retry; else Try again when the run stops opens the Resume dialog to queue one. A step
+ * its timeout cancelled after it made progress also offers Try again now (#2962), as its
+ * `retry.now` says. */
+function stepRetryWhileGoingNode(t, choice) {
+  const line = el("p", { class: "task-meta step-retry-line", role: "status" }, ...stepRetryWhileGoingParts(choice));
+  const now = stepRetryNowButton(t, choice);
+  const error = el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) });
+  if (choice.kind === "automatic") {
+    return now ? el("div", { class: "step-retry-going" }, line, el("div", { class: "task-actions" }, now, error)) : line;
+  }
+  const key = `queued:${choice.run}`;
+  const busy = stepRetryRequests.has(key);
+  const button = choice.kind === "queued"
+    ? el("button", {
+      type: "button", class: "btn small", "data-step-retry": key, ...drawnBusy(busy),
+      "aria-label": busy ? `Cancelling the retry of step ${t.step}` : `Cancel retry of step ${t.step}`,
+      title: "Proofkin doesn't resume the run when it stops; you can try again then, or queue it again",
+      onclick: () => cancelQueuedRetry(t, choice),
+    }, busy ? "Cancelling…" : "Cancel retry")
+    : el("button", {
+      type: "button", class: "btn small", "data-icon": "refresh", "data-step-retry": key,
+      "aria-label": `Try again when the run stops, step ${t.step}`,
+      title: "Choose how this step goes on: Proofkin resumes the run with it as soon as the run's last step ends",
+      onclick: (e) => openQueuedResumeDialog(t, choice, e.currentTarget),
+    }, "Try again when the run stops");
+  return el("div", { class: "step-retry-going" }, line,
+    el("div", { class: "task-actions" }, button, now, error));
+}
+
+/** Failed step `t`'s Try again now (#2962), where its `retry.now` offers it: it runs the step
+ * again now, in its run going on, from its kept work, with twice its time. None otherwise, as
+ * for a step that failed its check. */
+function stepRetryNowButton(t, choice) {
+  if (choice.retry?.now !== true || !choice.run) return null;
+  const key = `now:${choice.run}:${t.step}`;
+  const busy = stepRetryRequests.has(key);
+  const before = Number(choice.retry.timeout_secs);
+  const more = before > 0
+    ? stepRetryMoreTime({ timeout_secs: before, next_timeout_secs: Math.min(before * 2, 7 * 86400) })
+    : ", with twice the time";
+  return el("button", {
+    type: "button", class: "btn small", "data-icon": "run", "data-step-retry": key, ...drawnBusy(busy),
+    "aria-label": busy ? `Trying again now, step ${t.step}` : `Try again now${more}, step ${t.step}`,
+    title: `Run this step again now, in its run, from the work it kept${more}: the steps skipped behind it wait again`,
+    onclick: () => retryStepNow(t, choice),
+  }, busy ? "Trying again…" : `Try again now${more}`);
+}
+
+/** Tries failed step `t` again now, in its run going on (#2962), with Try again now busy
+ * meanwhile; the agent's refusal, which says why, shows on the card. */
+async function retryStepNow(t, choice) {
+  const run = choice.run ?? stepRetryRun(t);
+  const key = `now:${run}:${t.step}`;
+  if (stepRetryRequests.has(key)) return;
+  const focused = document.activeElement?.getAttribute?.("data-step-retry") === key;
+  // The focus stays on the button, or on the card's other action once it is gone, or else
+  // on the card itself.
+  const refocus = () => {
+    if (!focused) return;
+    const card = document.getElementById(`task-${t.id}`);
+    (card?.querySelector(`[data-step-retry="${CSS.escape(key)}"]`)
+      ?? card?.querySelector("[data-step-retry]") ?? card)?.focus();
+  };
+  // The retry this asks about: a newer word from the agent on the step is kept as it is.
+  const asked = choice.retry;
+  stepRetryRequests.add(key);
+  stepRetryErrors.delete(t.id);
+  renderTasks();
+  refocus();
+  try {
+    const path = `/api/runs/${encodeURIComponent(run)}/steps/${encodeURIComponent(t.step)}/retry-now`;
+    const result = await api(path, { method: "POST" });
+    // Until the agent's next word on the step: it isn't offered again.
+    for (const s of state.tasks ?? []) {
+      if (s.id === t.id && s.retry && s.retry === asked) s.retry = { ...s.retry, now: false };
+    }
+    toast(result?.message ?? `Trying step ${t.step} again now, with twice its time.`);
+  } catch (err) {
+    stepRetryErrors.set(t.id, err.message);
+  } finally {
+    stepRetryRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
+}
+
+/** Cancels the resume queued for failed step `t`'s run (#2961), with Cancel retry busy
+ * meanwhile; the agent's refusal shows on the card. */
+async function cancelQueuedRetry(t, choice) {
+  const run = choice.run ?? stepRetryRun(t);
+  const key = `queued:${run}`;
+  if (stepRetryRequests.has(key)) return;
+  const focused = document.activeElement?.getAttribute?.("data-step-retry") === key;
+  const refocus = () => {
+    if (focused) document.querySelector(`[data-step-retry="${CSS.escape(key)}"]`)?.focus();
+  };
+  stepRetryRequests.add(key);
+  stepRetryErrors.delete(t.id);
+  renderTasks();
+  refocus();
+  try {
+    const result = await api(choice.url ?? `/api/runs/${encodeURIComponent(run)}/queued-resume`, { method: "DELETE" });
+    // Until the agent's next word on its steps: the run's queued retries are offered again.
+    for (const s of state.tasks ?? []) {
+      if (stepRetryRun(s) === run && s.retry?.kind === "queued") s.retry = { ...s.retry, kind: "offer" };
+    }
+    toast(result?.message ?? `Cancelled the retry of step ${t.step}: plan ${t.plan}'s run isn't resumed when it stops.`);
+  } catch (err) {
+    stepRetryErrors.set(t.id, err.message);
+  } finally {
+    stepRetryRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 /** Address review comments on a running pull request step whose handling of its review
@@ -393,6 +728,7 @@ function stepRetryNode(t, choice) {
       choice.outcome ? ` · ${choice.outcome}` : null);
   }
   if (choice.kind === "unavailable") return el("p", { class: "task-meta", text: choice.reason });
+  if (["automatic", "queued", "queue"].includes(choice.kind)) return stepRetryWhileGoingNode(t, choice);
   const round = choice.kind === "round";
   const merge = choice.kind === "merge";
   const ci = choice.kind === "ci";
@@ -410,11 +746,14 @@ function stepRetryNode(t, choice) {
     : round ? "Ask this pull request step to try another round"
     : choice.findings ? "Resume the run and run the same review again: it changes nothing, so its checks fail again while the work is as it is"
     : "Resume the run this step is in";
+  // What Try the merge again approves (#2623): the head the card shows, nothing pushed after,
+  // in a label of its own that the button's description names.
+  const boundId = merge && choice.body.head ? `step-merge-bound-${t.id}` : null;
   return el("div", { class: "task-actions" },
     el("button", {
       type: "button", class: "btn small", title, ...drawnBusy(busy), "data-step-retry": stepRetryKey(t, choice),
       // Each asks for its work again (#1874), but addressing review comments, which isn't a retry.
-      "data-icon": reviews ? null : "refresh",
+      "data-icon": reviews ? null : "refresh", "aria-describedby": boundId,
       onclick: () => retryStep(t, choice),
     }, label),
     ...(choice.findings ? [el("button", {
@@ -423,7 +762,8 @@ function stepRetryNode(t, choice) {
       title: "Resume the run sending what the review found, with its failing checks' output, back to the steps whose work it reviewed; then it reviews their new work",
       onclick: () => retryStep(t, choice.findings),
     }, fixing ? "Resuming…" : "Fix with these findings")] : []),
-    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }));
+    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }),
+    boundId ? approvalBound({ kind: "head", head: choice.body.head }, { id: boundId }) : null);
 }
 
 function reviewText(t) {
@@ -433,12 +773,13 @@ function reviewText(t) {
 
 /** A team run's steps as its lead reports them: each one's status, who runs it and
  * what it is doing, as text from outside (#2624); a team step's own team run nested a level
- * further down. */
+ * further down. Its status is the closed set's (`state`, #2620), or from an older lead its
+ * `status`. */
 function teamStepsNode(steps, label) {
   return el("ol", { class: "team-steps", "aria-label": label },
     ...steps.map((s) => el("li", { class: `team-step ${s.status}` },
       el("div", { class: "team-step-top" },
-        statusNode(s.status),
+        statusNode(statusEntry(s.state) ? s.state : s.status),
         el("span", { class: "mono", text: s.id }),
         el("span", { class: "muted small", text: `on ${s.target}${s.signed ? " · signed ✓" : ""}` })),
       s.text ? el("div", { class: "team-step-text" }, renderMarkdown(s.text, { untrusted: true })) : null,
@@ -465,6 +806,113 @@ function progressParts(text) {
   }
   parts.push(...wholeWords(text.slice(at)));
   return parts.filter((p) => p !== "");
+}
+
+/** The move a part of a step's progress line says (#2783): "moved by you from w1: why", or that
+ * its pull request step took over, or was asked to follow, the pull request of the peer its
+ * owner moved it from ("took over the pull request from w1: moved by you: why"). Null for any
+ * other part. */
+function stepMoveOf(part) {
+  const took = part.match(/^(?:took over|asked to follow) the pull request from (\S+): moved by (.+?)(?:: (.+))?$/);
+  if (took) return { by: took[2], from: took[1], why: took[3] ?? null };
+  const moved = part.match(/^moved by (.+?) from (.+?)(?:: (.+))?$/);
+  return moved ? { by: moved[1], from: moved[2], why: moved[3] ?? null } : null;
+}
+
+/** The parts of a step's progress line `text`, with the parts that say the same move folded
+ * into one `move` (see stepMoveOf); a move from elsewhere stays a part of its own. */
+function stepMoveFolded(text) {
+  let move = null;
+  const parts = [];
+  for (const part of text.split("; ")) {
+    const said = stepMoveOf(part);
+    if (said && (!move || (said.from === move.from && said.by === move.by))) {
+      move = move ? { ...move, why: move.why ?? said.why } : said;
+    } else {
+      parts.push(part);
+    }
+  }
+  return { move, parts };
+}
+
+/** Failed checks `names` in short (#2783): each named, but several of one workflow, such as
+ * `windows / …`, counted: "`test` and 3 Windows checks". */
+function checksSummary(names) {
+  const OS = { windows: "Windows", linux: "Linux", macos: "macOS", ubuntu: "Ubuntu" };
+  const kindOf = (name) => name.includes(" / ") ? name.slice(0, name.indexOf(" / ")) : null;
+  const counts = new Map();
+  for (const name of names) {
+    const kind = kindOf(name);
+    if (kind !== null) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  const said = [];
+  const counted = new Set();
+  for (const name of names) {
+    const kind = kindOf(name);
+    if (kind === null || counts.get(kind) < 2) {
+      said.push(`\`${name}\``);
+    } else if (!counted.has(kind)) {
+      counted.add(kind);
+      said.push(`${counts.get(kind)} ${OS[kind.toLowerCase()] ?? `\`${kind}\``} checks`);
+    }
+  }
+  return said.length < 2 ? said.join("") : `${said.slice(0, -1).join(", ")} and ${said[said.length - 1]}`;
+}
+
+/** What a round does, as its progress line's part says it after the round (#2783): "the model
+ * is fixing failed checks `test`, `windows / a`, `windows / b`" in short, "fixing `test` and 2
+ * Windows checks"; anything else as it is. */
+function stepRoundDoes(text) {
+  const fixing = text.match(/^(?:the model is )?fixing failed checks? /);
+  if (!fixing) return text;
+  let rest = text.slice(fixing[0].length);
+  const names = [];
+  for (let code = rest.match(/^`([^`]*)`/); code; code = rest.match(/^`([^`]*)`/)) {
+    names.push(code[1]);
+    rest = rest.slice(code[0].length);
+    if (!rest.startsWith(", `")) break;
+    rest = rest.slice(2);
+  }
+  return names.length ? `fixing ${checksSummary(names)}${rest}` : text;
+}
+
+/** A pull request step's round as a part of its progress line says it, each fact once and
+ * apart (#2783): "CI fix 3, asked for · attempt 1 of 2: the model is fixing failed check `test`"
+ * as "CI fix 3 (asked for) · attempt 1 of 2 · fixing `test`". Null for a part that names no
+ * round. */
+function stepRoundLine(part) {
+  const lead = part.match(/^pull request #\d+: /)?.[0] ?? "";
+  const rest = part.slice(lead.length);
+  if (!/^(?:review round|CI fix|conflict update with|update with) /.test(rest)) return null;
+  const at = rest.indexOf(": ");
+  const head = at < 0 ? rest : rest.slice(0, at);
+  const said = head.split(" · ").map((fact) => fact.replace(/^(.+), asked for$/, "$1 (asked for)"));
+  if (at >= 0) said.push(stepRoundDoes(rest.slice(at + 2)));
+  return lead + said.join(" · ");
+}
+
+/** A running step's progress line, each fact once (#2783): its round, why it ran, its attempt and
+ * what it fixes, then the peer `peer` it runs on with who moved it there, from where and why,
+ * however many parts of `text` say that move: "CI fix 3 (asked for) · attempt 1 of 2 · fixing
+ * `test` and 3 Windows checks · on w2 (moved by you from w1)". */
+function stepStatusLine(text, peer) {
+  const { move, parts } = stepMoveFolded(text);
+  const round = parts.findIndex((part) => stepRoundLine(part) !== null);
+  if (round >= 0) parts[round] = stepRoundLine(parts[round]);
+  if (move) {
+    const moved = `moved by ${move.by} from ${move.from}${move.why ? `: ${move.why}` : ""}`;
+    const on = peer ? `on ${peerShown(peer)} (${moved})` : moved;
+    if (round >= 0) parts[round] += ` · ${on}`;
+    else parts.unshift(on);
+  }
+  return parts.join("; ");
+}
+
+/** The peer running step task `t` runs on, as its card names it; null for a squad's step its
+ * card doesn't name a member of. */
+function stepRunsOn(t) {
+  const peer = t.card?.peer ?? String(t.target ?? "").split(":")[0].replace(/^@/, "");
+  return peer && !peer.startsWith("#") ? peer : null;
 }
 
 /** `ms` in words, as the CLI says it: "3.1 s", "12 s", "4 min 5 s", "12 min", "1 h 5 min". */
@@ -600,6 +1048,162 @@ function taskActivityNode(activity) {
   return [line, el("p", { class: "task-note", title: "What its model said last", text: activity.note })];
 }
 
+/** How many of an attempt's newest lines the Activity… dialog shows open; its earlier ones
+ * fold behind a control (#2783). */
+const ACTIVITY_OPEN_LINES = 20;
+/** The most lines an attempt's log keeps (step_activity::MAX_LINES). */
+const ACTIVITY_MAX_LINES = 200;
+
+/** The step whose log the Activity… dialog shows: its task's id, the log as last drawn, and
+ * which folds you opened or closed, by their key, so a live redraw keeps them (#2783). */
+let activityShown = null;
+
+/** A step's or task's name in the activity log's words: "step build", "task #12". */
+function activityTaskName(t) {
+  return t.step ? `step ${t.step}` : `task #${t.id}`;
+}
+
+/** One event of a step's activity log (#2783): when, how it ended (the text says it too, so
+ * the mark is only for the eye), and what happened. */
+function activityLineNode(line) {
+  return el("li", { class: `activity-line${line.ok === false ? " failed" : ""}` },
+    el("span", { class: "activity-when", text: stamp(line.at_ms) }),
+    line.ok == null ? null
+      : el("span", { class: "activity-mark", "aria-hidden": "true", text: line.ok ? "✓" : "✗" }),
+    el("span", { class: "activity-text" }, ...wholeWords(line.text)));
+}
+
+/** Step `t`'s latest events from its activity log (#2783), newest last, and the Activity…
+ * button that opens its whole log. None before it has logged any. */
+function stepLogNode(t) {
+  const latest = t.card?.activity?.latest;
+  if (!latest?.length) return null;
+  const name = activityTaskName(t);
+  return el("div", { class: "step-log" },
+    el("ol", { class: "step-log-latest", "aria-label": `Latest activity of ${name}` },
+      ...latest.map(activityLineNode)),
+    el("button", {
+      type: "button", class: "btn small", "data-activity": t.id,
+      title: "Every event it logged, by round and attempt",
+      "aria-label": `Activity log of ${name}`,
+      onclick: (e) => openActivityDialog(t.id, e.currentTarget),
+    }, "Activity…"));
+}
+
+/** Which attempt `round` is, in words: "Review round 1 of 3 · attempt 2 · on w1 · started
+ * 10:02". */
+function activityRoundTitle(round) {
+  const parts = [];
+  if (round.round) parts.push(round.round);
+  if (round.attempt != null) parts.push(`attempt ${round.attempt}`);
+  if (!parts.length) parts.push("run");
+  if (round.peer) parts.push(`on ${peerShown(round.peer)}`);
+  if (round.started_ms) parts.push(`started ${stamp(round.started_ms)}`);
+  const text = parts.join(" · ");
+  return text.charAt(0).toLocaleUpperCase() + text.slice(1);
+}
+
+/** How the dialog tells attempt `round` apart from the others of its step. */
+function activityRoundKey(round) {
+  return [round.peer ?? "", round.round ?? "", round.attempt ?? "", round.started_ms ?? 0].join("|");
+}
+
+/** A fold of the Activity… dialog, open as you left it, else as `open` says, that remembers
+ * what you do with it under `key`. */
+function activityFold(key, open, attrs, summary, ...children) {
+  const opened = activityShown?.opened;
+  const was = opened?.has(key) ? opened.get(key) : open;
+  const details = el("details", { ...attrs, open: was || undefined },
+    el("summary", { "data-key": key }, ...summary), ...children);
+  details.addEventListener("toggle", () => opened?.set(key, details.open));
+  return details;
+}
+
+/** One attempt's log in the Activity… dialog (#2783): its title and what it did in a line,
+ * then its newest lines, its earlier ones folded behind a control that counts them and the
+ * ones it left out. Only the newest attempt starts open. */
+function activityRoundNode(round, newest) {
+  const key = activityRoundKey(round);
+  const title = activityRoundTitle(round);
+  const lines = round.lines ?? [];
+  const earlier = lines.slice(0, Math.max(0, lines.length - ACTIVITY_OPEN_LINES));
+  const recent = lines.slice(earlier.length);
+  const leftOut = round.left_out ?? 0;
+  const dropped = leftOut
+    ? `${nOf(leftOut, "older line")} left out: each attempt keeps its newest ${ACTIVITY_MAX_LINES}`
+    : null;
+  const body = [];
+  if (earlier.length) {
+    const label = `Show ${nOf(earlier.length, "earlier line")}${dropped ? ` (${dropped})` : ""}`;
+    body.push(activityFold(`earlier:${key}`, false, { class: "activity-earlier" }, [label],
+      el("ol", { class: "activity-lines", "aria-label": `Earlier events of ${title}` },
+        ...earlier.map(activityLineNode))));
+  } else if (dropped) {
+    body.push(el("p", { class: "muted small", text: `${dropped}.` }));
+  }
+  body.push(recent.length
+    ? el("ol", { class: "activity-lines", "aria-label": `Events of ${title}` }, ...recent.map(activityLineNode))
+    : el("p", { class: "muted small", text: "No events logged yet." }));
+  return activityFold(`round:${key}`, newest, { class: "activity-round" }, [
+    el("span", { class: "activity-round-title" }, ...wholeWords(title)),
+    el("span", { class: "activity-summary muted small" }, ...wholeWords(round.summary ?? "")),
+  ], ...body);
+}
+
+/** Draws the Activity… dialog's log again, as its step's card has it now; nothing while it is
+ * as drawn. It keeps its folds as you left them, where it scrolled to and the fold you were
+ * on. */
+function drawActivityDialog() {
+  const shown = activityShown;
+  if (!shown) return;
+  const t = (state.tasks ?? []).find((task) => task.id === shown.id);
+  const activity = t?.card?.activity ?? { latest: [], rounds: [] };
+  const drawn = JSON.stringify(activity);
+  if (drawn === shown.drawn) return;
+  shown.drawn = drawn;
+  const body = $("#activity-body");
+  const active = document.activeElement;
+  const focusKey = active && body.contains(active) ? active.closest("[data-key]")?.dataset.key : null;
+  const top = body.scrollTop;
+  const rounds = [...(activity.rounds ?? [])].reverse();
+  const nodes = rounds.map((round, i) => activityRoundNode(round, i === 0));
+  if (!nodes.length) nodes.push(el("p", { class: "muted", text: "Nothing logged yet." }));
+  if (activity.rounds_left_out) {
+    nodes.push(el("p", {
+      class: "muted small",
+      text: `${nOf(activity.rounds_left_out, "older attempt")} left out: the boss keeps a step's newest 30.`,
+    }));
+  }
+  body.replaceChildren(...nodes);
+  body.scrollTop = top;
+  if (focusKey) {
+    const again = [...body.querySelectorAll("[data-key]")].find((node) => node.dataset.key === focusKey);
+    (again ?? body).focus();
+  }
+}
+
+/** Opens task `id`'s whole activity log (#2783) by round and attempt, from `opener`, which it
+ * focuses again once closed. It follows the log while it is open. */
+function openActivityDialog(id, opener) {
+  const t = (state.tasks ?? []).find((task) => task.id === id);
+  const name = activityTaskName(t ?? { id });
+  const dialog = $("#activity-dialog");
+  $("#activity-h").replaceChildren(...wholeWords(`Activity of ${name}`));
+  $("#activity-desc").replaceChildren(...wholeWords(`What ${name} did, by round and attempt, the newest first. `
+    + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`));
+  activityShown = { id, drawn: null, opened: new Map() };
+  drawActivityDialog();
+  dialog.addEventListener("close", () => {
+    activityShown = null;
+    // Its card may have redrawn while it was open.
+    const back = opener.isConnected ? opener
+      : document.querySelector(`[data-task="${id}"] button[data-activity]`);
+    (back ?? $("#tasks-h")).focus();
+  }, { once: true });
+  dialog.showModal();
+  $("#activity-body").focus();
+}
+
 /** Why plan step `t`, which runs a model, isn't on peers whose provider refused that model a
  * short while ago (#1963), from the warnings the boss keeps on its connected peers: for a squad
  * step, each member its placement skips ("skipped w1: Copilot refused claude-opus-5.5 at
@@ -632,14 +1236,20 @@ function stepModelSkips(t, shown, nowMs = Date.now()) {
 }
 
 /** What step task `t`'s card says of why the boss sent it where it runs or ran (`card.placed`,
- * #1943), but for what its card says already: its progress (while that shows) or its note.
- * Null when that leaves nothing. */
+ * #1943), but for what its card says already: its progress (while that shows) or its note,
+ * including a move they say in other words (#2783). Null when that leaves nothing. */
 function stepPlacedText(t) {
   const placed = t.card?.placed;
   if (!placed) return null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const shown = [t.status === "running" || paused ? t.progress?.text : null, t.note].filter(Boolean);
-  const parts = placed.split("; ").filter((part) => part && !shown.some((text) => text.includes(part)));
+  const moves = shown.map((text) => stepMoveFolded(text).move).filter(Boolean);
+  const said = (part) => {
+    const move = stepMoveOf(part);
+    return shown.some((text) => text.includes(part))
+      || (move && moves.some((m) => m.from === move.from && m.by === move.by));
+  };
+  const parts = placed.split("; ").filter((part) => part && !said(part));
   return parts.length ? parts.join("; ") : null;
 }
 
@@ -666,6 +1276,53 @@ function stepRestartWords(t) {
   }
   if (said) return null;
   return { lead: null, text: `${r.text.charAt(0).toUpperCase()}${r.text.slice(1)}`, warn: !r.sent_again };
+}
+
+/** Why step task `t`'s model works, or worked, without the checks tool (#2781), and whether it
+ * still does (`now`): its progress says so while it runs; else a pull request step's last
+ * round, or a finished step's result, says "Its model worked without the checks tool (…)."
+ * Null when its model had the tool, or its peer doesn't say. */
+function checksToolGap(t) {
+  const live = t.status === "running" || (t.status === "waiting" && t.progress?.phase === "peer_paused");
+  if (live && t.progress?.checks_tool) return { why: String(t.progress.checks_tool), now: true };
+  const said = live ? t.last_round
+    : t.redo || ["cancelled", "skipped"].includes(t.status) ? null : t.output;
+  const why = checksToolReason(said);
+  return why ? { why, now: false } : null;
+}
+
+/** The reason in "Its model worked without the checks tool (reason)." in `text`, as a round's
+ * result or a step's output ends. The reason may hold parentheses of its own, such as a
+ * program's line on stderr: it ends at the first ")." outside them, or else at the first ").". */
+function checksToolReason(text) {
+  const said = "Its model worked without the checks tool (";
+  const s = String(text ?? "");
+  const at = s.indexOf(said);
+  if (at < 0) return null;
+  const start = at + said.length;
+  const line = s.indexOf("\n", start) < 0 ? s.length : s.indexOf("\n", start);
+  let end = -1;
+  for (let i = start, depth = 0; i < line && end < 0; i++) {
+    if (s[i] === "(") depth++;
+    else if (s[i] === ")" && depth > 0) depth--;
+    else if (s[i] === ")" && s[i + 1] === "." && (i + 2 >= line || /\s/.test(s[i + 2]))) end = i;
+  }
+  if (end < 0) {
+    const first = s.indexOf(").", start);
+    end = first >= 0 && first < line ? first : -1;
+  }
+  const why = end < 0 ? "" : s.slice(start, end).trim();
+  return why || null;
+}
+
+/** The card's warning that its model works, or worked, without the checks tool, with why, and
+ * what that means: its shell's sandbox blocks loopback, and on Windows Git's sh.exe, so the
+ * tests that need them run only in the checks after the model. */
+function checksToolGapNode({ why, now }) {
+  const reason = why.replace(/[.\s]+$/, "");
+  return el("p", { class: "task-meta warn-text step-checks-tool" },
+    el("strong", { text: "Warning:" }),
+    ` ${reason.charAt(0).toUpperCase()}${reason.slice(1)}. Tests that need loopback, or Git's sh.exe on Windows, ${now ? "can't" : "couldn't"} run in the model's shell, only in the checks after it.`);
 }
 
 function taskNode(t, planGoing = false) {
@@ -725,8 +1382,9 @@ function taskNode(t, planGoing = false) {
         text: t.redo ? (t.evidence === "verified" ? "Signed (earlier result)" : "Unverified (earlier result)")
           : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
-      retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
-        : statusNode(status, taskStatusText(t), status === t.status ? undefined : waitingTitle(t.progress), waitKind(t))),
+      retry?.kind === "resumed" ? statusNode("resumed")
+        : statusNode(statusOfTask(t), status === t.status ? undefined : waitingTitle(t.progress)),
+      retry?.kind === "resumed" ? null : statusDetailNode(t)),
     promptNode(t),
     // The images sent with it (#1401), each opening full size.
     t.images?.length ? imageShownList(t.images, `Images sent with ${t.step ? `step ${t.step}` : `task #${t.id}`}`, `task-${t.id}-image`) : null,
@@ -746,7 +1404,7 @@ function taskNode(t, planGoing = false) {
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
-    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
+    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(stepStatusLine(t.progress.text, stepRunsOn(t))),
       progressTimeNode(t.progress)));
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
     // that the time it merges its base branch in doesn't count, until it has merged as long as
@@ -768,6 +1426,10 @@ function taskNode(t, planGoing = false) {
       node.append(...taskActivityNode(t.progress.activity));
     }
   }
+  // Its latest events and the button to its whole activity log (#2783), while it runs and
+  // after it ended.
+  const log = stepLogNode(t);
+  if (log) node.append(log);
   // Why the boss sent it where it runs or ran (#1943), once its peer's progress says other
   // things: why it moved there, the members it skipped and why, or that it runs again with
   // more time.
@@ -793,6 +1455,10 @@ function taskNode(t, planGoing = false) {
   if (modelSkips.length) {
     node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
   }
+  // Its model works, or worked, without the checks tool, so tests that need loopback can't run
+  // in its shell (#2781).
+  const noChecksTool = checksToolGap(t);
+  if (noChecksTool) node.append(checksToolGapNode(noChecksTool));
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
@@ -805,6 +1471,9 @@ function taskNode(t, planGoing = false) {
         text: `waiting since ${stamp(t.progress.merge_queue_since_ms)}` }));
     }
   }
+  // The .proofkin/ change of a merge the boss left to its owner, who may approve it (#3040).
+  const ownerMerge = t.status === "running" ? ownerMergeNode(t, planGoing) : null;
+  if (ownerMerge) node.append(ownerMerge);
   // What its pull request still needs approved, and by whom (#1126).
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {
     node.append(approvalsNode(t.progress.approvals));
@@ -1029,29 +1698,28 @@ function cancellationLine(output) {
 function planNode(planId, steps, plans = null) {
   const fam = plans?.get(planId) ?? null;
   const child = fam?.parent != null;
-  // Running steps that only wait for something outside their peers count as waiting.
-  const statusOf = (s) => (fam ? planFamilyStatus(s, fam, shownStatus) : shownStatus(s));
-  const count = (status) => steps.filter((s) => statusOf(s) === status).length;
-  const [done, running, waiting] = [count("done"), count("running"), count("waiting")];
-  const ended = !running && !waiting;
+  // Each step's status in the closed set (ui/app/12-status.js); a running step that only waits
+  // for something outside its peer is Waiting.
+  const statusOf = (s) => (fam ? planFamilyStatus(s, fam, statusOfTask) : statusOfTask(s));
+  const going = (s) => s.status === "running" || s.status === "waiting";
+  const ended = !steps.some(going);
   const lead = steps.find((s) => s.for_peer)?.for_peer;
-  const words = [
-    `${done} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`,
-    running ? `${running} running` : "", waiting ? `${waiting} waiting` : "",
-    ...["failed", "skipped", "cancelled", "resumed"].map((s) => (count(s) ? `${count(s)} ${s}` : "")),
-  ].filter(Boolean).join(" · ");
+  // Its steps rolled up, worst first: "1 failed · 2 need you · 5 done".
+  const words = statusRollUp(steps.map(statusOf))?.text ?? "No steps";
   // A family's outer card shows its newest run's state; its resumes, their own words.
   const newest = fam && !child && fam.children.length ? planFamilyNewest(plans, planId) : null;
   const barSteps = newest?.steps ?? steps;
-  const barCount = (status) => barSteps.filter((s) => (newest ? planFamilyStatus(s, newest, shownStatus) : statusOf(s)) === status).length;
-  const summary = newest ? planFamilySummary(plans, planId, shownStatus) : words;
+  const barCount = (status) => barSteps.filter((s) => (newest ? planFamilyStatus(s, newest, statusOfTask) : statusOf(s)) === status).length;
+  const summary = newest ? planFamilySummary(plans, planId, statusOfTask) : words;
   const bar = child ? null : el("div", {
     class: "plan-bar", role: "progressbar", "aria-label": lead ? `Team run for ${lead}` : "Plan progress",
     "aria-valuemin": "0", "aria-valuemax": String(barSteps.length),
-    "aria-valuenow": String(barSteps.length - barCount("running") - barCount("waiting")),
+    "aria-valuenow": String(barSteps.length - barSteps.filter(going).length),
     "aria-valuetext": summary,
   });
-  for (const status of ["done", "failed", "skipped", "cancelled", "running", "waiting"]) {
+  // The steps that ended first, best first, then those still going.
+  const order = [...statusSet().filter((s) => s.ended).reverse(), ...statusSet().filter((s) => !s.ended)];
+  for (const { key: status } of order) {
     if (!bar || !barCount(status)) continue;
     const seg = el("span", { class: `seg ${status}` });
     seg.style.flexGrow = String(barCount(status));
@@ -1078,7 +1746,9 @@ function planNode(planId, steps, plans = null) {
         const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
         const stepPause = s.paused?.step;
-        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, review]
+        // A step that goes on in a later run says where, and goes there (#2785).
+        const goesOn = resumedIn != null ? `in plan ${resumedIn}` : null;
+        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, goesOn, review]
           .filter(Boolean).join(" · ");
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const pausedBy = stepPause ? `paused by ${stepPause.by}` : null;
@@ -1087,12 +1757,12 @@ function planNode(planId, steps, plans = null) {
         // Its name starts with what it shows, its step, peer and review in words, then says
         // how it stands.
         const said = [s.approval_wait ? null : status, pausedBy, redo?.note, progress].filter(Boolean).join(", ");
+        const reveal = goesOn && typeof taskGroupsReveal === "function";
         const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
-          "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
-          "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. Show it`,
-          onclick: () => showStep(s.id),
+          "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
+          onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
         // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
         " ", el("span", { class: "chip-who", text: s.target }),
@@ -1103,7 +1773,7 @@ function planNode(planId, steps, plans = null) {
           : chip;
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
-  const cancellation = !active && steps.find((s) => s.status === "cancelled" && s.output)?.output;
+  const stopStep = active ? null : steps.find((s) => s.status === "cancelled" && s.output);
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
@@ -1113,6 +1783,10 @@ function planNode(planId, steps, plans = null) {
   // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
   const resume = resumeOffer(steps, state.tasks, state.runs);
   const resumeParts = planResumeParts(fam ?? { id: planId, steps, children: [] }, plans, resume);
+  // A stopped run whose work goes on in another plan leads with that plan, and how it stopped
+  // is history under it (#2785).
+  const goesOn = active || typeof planGoesOn !== "function" ? null
+    : planGoesOn(fam ?? { id: planId, steps, children: [] }, plans, resume, state.runSuperseded ?? []);
   const head = el("div", { class: "plan-head" },
     el("span", {
       class: "task-title",
@@ -1152,9 +1826,10 @@ function planNode(planId, steps, plans = null) {
     tabindex: "-1",
   },
     head, active && !lead ? planUrgentWaitLine(planId, steps) : null, priority.error ?? null,
+    goesOn ? planGoesOnLine(goesOn) : null,
     el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     resumeParts.basis ?? null,
-    cancellation ? cancellationLine(cancellation) : null,
+    stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,
@@ -1235,9 +1910,9 @@ const openOverlaps = new Set();
 
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
  * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
- * sentences that made it (#2346); and the running plans and open pull requests that change the
- * same files on one line (#1171), whose Details list each with Run after it when the plan can
- * wait for it. */
+ * sentences that made it (#2346); and one short line counting the running plans and open pull
+ * requests that change the same files (#1171, #2739), whose View shared files lists each with its
+ * files and Run after it when the plan can wait for it. */
 function planWaitParts(planId, steps) {
   const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
   const waits = paused.waits ?? [];
@@ -1310,40 +1985,31 @@ function overlapWho(o) {
   return o.pull == null ? `plan ${o.plan}` : `plan ${o.plan}, #${o.pull}`;
 }
 
-/** The overlaps of plan `planId` on one line: each file once with who else changes it, those
- * both sides change for sure (a commit or a pull request's diff) first; Details lists each
- * overlap with Run after it. */
+/** The overlaps of plan `planId` (#1171): one short warning line that counts the plans and
+ * pull requests it shares files with, naming no file (#2739); View shared files lists each of
+ * them under its own line, with Run after it when the plan can wait for it, and the files it
+ * shares as code, those both sides change for sure first. */
 function planOverlaps(planId, overlaps) {
-  const files = new Map();
-  for (const o of overlaps) {
-    for (const file of o.files) {
-      const seen = files.get(file) ?? { sure: 0, who: [], order: files.size };
-      const sure = o.sure?.[file] ?? 0;
-      seen.sure = Math.max(seen.sure, sure);
-      seen.who.push({ name: overlapWho(o), sure });
-      files.set(file, seen);
-    }
-  }
-  const who = (list) => [...list].sort((a, b) => b.sure - a.sure).map((w) => w.name).join("; ");
-  const listed = [...files].sort(([, a], [, b]) => b.sure - a.sure || a.order - b.order)
-    .map(([file, seen]) => `${file} (${who(seen.who)})`).join(", ");
   const plans = overlaps.filter((o) => o.plan != null).length;
   const pulls = overlaps.length - plans;
   const count = (n, what) => n ? `${n} ${what}${n === 1 ? "" : "s"}` : null;
   const sharers = [count(plans, "plan"), count(pulls, "pull request")].filter(Boolean).join(" and ");
   const details = el("details", { class: "plan-overlaps-details", open: openOverlaps.has(planId) || undefined },
-    el("summary", { text: "Details" }),
+    el("summary", { text: "View shared files" }),
     el("p", {
       class: "muted small",
       text: "Run after it holds this plan's steps that haven't started until that plan or pull request has merged; steps already running finish.",
     }),
     el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
       ...overlaps.map((o) => el("li", { class: "task-meta" },
-        `${o.message}.`,
-        o.wait ? waitButton(planId, o.wait, {
-          label: "Run after it", busy: "Adding…",
-          title: `No step that hasn't started starts until ${o.wait} has merged`,
-        }) : null))));
+        el("div", { class: "plan-overlap-who" },
+          `${o.message}.`,
+          o.wait ? waitButton(planId, o.wait, {
+            label: "Run after it", busy: "Adding…",
+            title: `No step that hasn't started starts until ${o.wait} has merged`,
+          }) : null),
+        el("ul", { class: "plan-overlap-files", "aria-label": `Files shared with ${overlapWho(o)}` },
+          ...sureFirst(o).map((file) => el("li", {}, el("code", { text: file }))))))));
   details.addEventListener("toggle", () => {
     if (details.open) openOverlaps.add(planId);
     else openOverlaps.delete(planId);
@@ -1351,8 +2017,15 @@ function planOverlaps(planId, overlaps) {
   return el("div", { class: "plan-overlap" },
     el("p", { class: "task-meta" },
       el("span", { class: "badge warn", text: "Warning" }),
-      `Shares files with ${sharers}: ${listed}. Both run: their pull requests may conflict.`),
+      `File overlap: ${sharers}. Non-blocking — their pull requests may conflict.`),
     details);
+}
+
+/** The files of overlap `o`, those more sides change for sure first, in their order otherwise. */
+function sureFirst(o) {
+  return o.files.map((file, order) => ({ file, order, sure: o.sure?.[file] ?? 0 }))
+    .sort((a, b) => b.sure - a.sure || a.order - b.order)
+    .map((f) => f.file);
 }
 
 /** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting,
@@ -1886,6 +2559,8 @@ function renderTasks() {
   // The counts show on the pane's head and rail too: changed in place, the list hidden or not.
   $("#task-count").textContent = state.tasks.length;
   if (typeof layoutCounts === "function") layoutCounts();
+  // What waits on you, pinned above Tasks (ui/app/27-needs-you.js).
+  if (typeof renderNeedsYou === "function") renderNeedsYou();
   drawTaskList();
   // Each peer's load badge says its counts in place (#2332).
   for (const p of state.peers) {
@@ -1898,6 +2573,8 @@ function renderTasks() {
   if (typeof renderDevelopMade === "function") renderDevelopMade();
   // A plan's graph, open, shows its steps as they run.
   if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+  // A step's activity log, open, follows it (#2783).
+  if ($("#activity-dialog")?.open) drawActivityDialog();
   renderPlansDialog();
 }
 
@@ -2178,12 +2855,13 @@ async function clearTasks() {
   // Nothing finished to clear: it says why, and does nothing (#2670).
   const button = $("#clear-tasks-btn");
   if (button.getAttribute("aria-disabled") === "true") return undefined;
-  // Recoverable: it clears at once and offers Undo (#2672). Failed plans and tasks stay until
-  // they are picked and cleared, and running ones and evidence runs stay.
+  // Recoverable: it clears at once and offers Undo (#2672). Plans and tasks that failed, timed
+  // out or lost contact stay until they are picked and cleared (#3118), and running ones and
+  // evidence runs stay.
   const res = await taskClearSend(button, null, (message) => toast(message, "error"));
   if (!res) return undefined;
   state.tasks = res.tasks;
   renderTasks();
-  return taskClearUndo(res, `Cleared ${res.cleared} finished task${res.cleared === 1 ? "" : "s"}; failed ones stay`);
+  return taskClearUndo(res, `Cleared ${res.cleared} finished task${res.cleared === 1 ? "" : "s"}; failed, timed-out and lost-contact ones stay`);
 }
 

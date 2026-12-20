@@ -399,6 +399,17 @@ fn github_events_row(
         RepoStatus::new(row.repo.clone(), status, row.holders, row.reconnects)
     };
     match (extension, admin) {
+        // Another agent's forward listens for it: this one's gh and account don't matter.
+        _ if matches!(
+            row.status,
+            Status::Looking {
+                why: Why::Relayed,
+                ..
+            }
+        ) =>
+        {
+            row
+        }
         (Ok(false), _) => looking(Why::NoExtension, None),
         (Err(e), _) => looking(
             Why::NotStarted,
@@ -457,6 +468,18 @@ fn github_events_line(row: &crate::github_events::RepoStatus) -> String {
             };
             let since = crate::runs::utc(*since);
             (true, format!("listening since {since} UTC; {heard}"))
+        }
+        Status::Looking {
+            why: Why::Relayed,
+            detail,
+        } => {
+            let said = Why::Relayed.says().to_owned();
+            (
+                true,
+                detail
+                    .as_ref()
+                    .map_or(said.clone(), |d| format!("{said} ({d})")),
+            )
         }
         Status::Looking { why, detail } => {
             let mut said = format!(
@@ -1622,6 +1645,11 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         let mut denied = home_secret_paths();
         denied.extend(RustToolchain::from_env().cargo_credentials());
         println!("{}", model_linking_line(&BuildTools::from_env(), &denied).1);
+    }
+    // Whether Cargo can start in a model's sandboxed shell where a toolchain home is a link,
+    // such as a junction into a Dev Drive (#3343). Only Rust steps need it.
+    for home in crate::llm::policy::RustToolchain::unreachable_from_env() {
+        report(false, "toolchain home", home.warning());
     }
     // The built-in MCP servers: Azure Data Explorer's npx, the Azure sign-in, and the installs
     // of the Dev Box server (#886).

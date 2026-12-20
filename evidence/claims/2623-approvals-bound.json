@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-BOUND-DIGEST-2623",
+      "area": "web UI",
+      "claim": "An approval is bound to the digest its card showed (docs/ux-guidelines.md 8.5): one whose digest is missing or isn't the digest of what it would approve now is refused with \"reason\": \"changed\", which the page can show as \"Changed since you looked — review again\". Digests and SHAs compare without case and blanks count as missing.",
+      "tests": [
+        "lib::approval_bound::only_the_digest_the_card_showed_approves"
+      ]
+    },
+    {
+      "id": "APPROVAL-BOUND-SIGN-OFF-HEAD-2623",
+      "area": "inbox",
+      "claim": "An Inbox sign-off of a change on a pull request is bound to the head its card showed: the proposal's `bound` names that head with the digest. Just before making it, the server reads the pull request's head again: once it moved, the sign-off of the digest shown is refused as changed, saying why, nothing is posted or approved, and the change ends as not made, its handler running on the request again where its action does so (a reviewed approval, a review of a head, a build-failure plan). A digest that isn't the change's is refused as changed too, and the change of a pull request that didn't move is made once. Through the API, a stale digest (409) or none (400) is refused with \"reason\": \"changed\".",
+      "tests": [
+        "lib::inbox::actions::policies::a_moved_head_refuses_the_sign_off_as_changed_and_makes_nothing",
+        "lib::inbox::actions::acting::each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_auto",
+        "lib::inbox::actions::reviewing::a_moved_head_is_reviewed_again_before_it_is_approved",
+        "inbox::the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbox_api"
+      ]
+    },
+    {
+      "id": "APPROVAL-BOUND-MERGE-HEAD-2623",
+      "area": "pull-requests",
+      "claim": "Try the merge again (the card, `proofkin pr merge --head` and POST /api/pr/merge {pr, head}) is bound to the head the card showed: a head that isn't the pull request's ready head now, or none, is refused with 409 and \"reason\": \"changed\", naming the head now, and asks nothing; the current head, in any case, is accepted, and the boss merges only that head. The card sends the head it shows.",
+      "tests": [
+        "lib::ui::plan_controls::a_changed_head_refuses_the_merge_approval",
+        "lib::ui::plan_controls::trying_a_merge_again_needs_a_merge_left_to_the_owner",
+        "ui::try_the_merge_again_shows_only_on_a_merge_left_to_its_owner"
+      ]
+    },
+    {
+      "id": "APPROVAL-BOUND-SEND-2623",
+      "area": "work-iq",
+      "claim": "A chat action's Send is bound to the exact text, destination and audience its card showed: the card's `bound` names them with the digest. A change to its text, where it goes or who gets it refuses the digest shown as changed, while the unchanged digest is accepted. Through the API, a Send of a stale digest, or of none, is refused with 409 and \"reason\": \"changed\" and sends nothing.",
+      "tests": [
+        "lib::chat_actions::a_changed_text_destination_or_audience_refuses_the_send",
+        "chat_actions::an_edited_draft_needs_a_new_sign_off"
+      ]
+    }
+  ]
+}

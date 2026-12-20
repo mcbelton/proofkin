@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-UI-WATCH-AND-MONITORING",
+      "area": "agent-factory",
+      "claim": "The Agent factory's web UI shows each agent's watch status (in the list, an agent whose observed failures wait for review, or a released one nothing watches; on its Drift tab, the status and its text) and turns failure monitoring on only after the owner has seen its budget impact: Show its budget impact sends enabled without confirm and shows the estimate; Cancel sends nothing more; only Turn on monitoring sends the confirmation, with the estimate shown, and an estimate that changed meanwhile is shown again with an inline note instead of turning on; a refusal shows inline in the server's words.",
+      "tests": [
+        "ui::the_factory_shows_watch_status_observed_failures_and_proposals_to_decline_or_release",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast"
+      ]
+    },
+    {
+      "id": "FACTORY-UI-OBSERVATIONS",
+      "area": "agent-factory",
+      "claim": "The Improve tab lists the observed failures, each with its evidence (a drift incident's evaluation opens under Evaluations; a failed task is named by its worker, task id, run and tallies, never its text, and a plan step's evidence run opens from it), its drafted regression cases and the proposal made from it. Observations the owner ticks are sent with the improvement.",
+      "tests": [
+        "ui::the_factory_shows_watch_status_observed_failures_and_proposals_to_decline_or_release",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast"
+      ]
+    },
+    {
+      "id": "FACTORY-UI-PROPOSAL-DECISION",
+      "area": "agent-factory",
+      "claim": "Each proposal on the Improve tab shows its diff, the regression cases left for the owner to write and its comparison with the active release's evaluation, case by case. Decline sends the owner's optional note, keeps the open form and its text across refreshes, shows a refusal inline, and afterwards leaves the proposal's evaluation out of the release form. Release it for sign-off only picks the proposal's evaluation in the Releases form; no release, deployment or rollback request is sent by the page on its own, and a released proposal offers no decline.",
+      "tests": [
+        "ui::the_factory_shows_watch_status_observed_failures_and_proposals_to_decline_or_release",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast"
+      ]
+    }
+  ]
+}

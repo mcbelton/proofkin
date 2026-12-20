@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-SCOPE-FIRST-3032",
+      "area": "repo-lessons",
+      "claim": "A lessons repair's change is checked for scope violations across all of its new lines before any line rule: a change that adds a lesson, even one whose line also has a link, or whose line holds a secret, even one that is also too long, is refused for its scope, which stops the round at once. A malformed reword of the pull request's own lesson, such as an empty, unbulleted or wrapped line, stays a line refusal that its model retries.",
+      "tests": [
+        "lib::repo_lessons::scope::a_scope_refusal_comes_before_a_line_rules_and_malformed_rewords_stay_line_refusals"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-REFUSED-REVIEW-READDRESSED-3032",
+      "area": "repo-lessons",
+      "claim": "After a lessons repair's review round is refused, its comment says so but marks no thread as tried (#3188), and the next repair assignment, carrying that refusal, addresses the same unchanged review threads again: its model runs, told the earlier refusal, and the round pushes and answers its thread.",
+      "tests": [
+        "pull_reviews::lessons_round_after_refused_review_round_addresses_its_threads"
+      ]
+    }
+  ]
+}

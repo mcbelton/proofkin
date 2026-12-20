@@ -286,7 +286,27 @@ pub struct LessonsRepair {
     /// ([`crate::repo_lessons::repair_refusal`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<crate::repo_lessons::Lesson>,
+    /// Why the worker refused to push its last round's change, as it said after
+    /// [`LESSONS_REFUSED`] (#3032), such as which lesson line broke which rule: the round's
+    /// model is told it, so it doesn't make the same mistake. None once a round pushed, and
+    /// from bosses before #3032.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<String>,
+    /// Its owner asked for this round now, with Address now on its row (#3188): as Address
+    /// review comments does for a pull request step (#1388), it addresses every open review
+    /// thread its rounds act on, those an earlier round tried included. Workers before #3188
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
+
+/// The words of the button a pull request step's card shows to ask the step for another round
+/// (`ui/app/25-first-steps.js`): the step's statuses name it with these words (#2979).
+pub const TRY_ANOTHER_ROUND: &str = "Try another round";
+
+/// How a worker's lessons repair that refused its round's change says why, after
+/// [`LESSONS_BLOCKED`] (#3032): the boss tells the next round the rest.
+pub const LESSONS_REFUSED: &str = "its round's change wasn't pushed: ";
 
 /// How a worker's lessons repair that stopped on a rule starts its error (#2816): a round's
 /// change out of scope, a head that moved or a person's edit, or what needs a person. The boss
@@ -298,9 +318,32 @@ pub const LESSONS_BLOCKED: &str = "lessons repair blocked: ";
 /// pull request to its owner until someone pushes to it.
 const LESSONS_WAITS: &str = "lessons repair waits for a person at ";
 
-/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers.
-pub fn lessons_waits(head: &str, why: &str) -> String {
-    format!("{LESSONS_WAITS}{head}: {why}")
+/// What a worker's lessons repair round that waits for a person says when another round would
+/// act on nothing (#3188), instead of offering one.
+pub const LESSONS_NOTHING: &str = "another round would act on nothing: it has no open review \
+     thread, failed check or conflict left that its rounds act on";
+
+/// How a worker's lessons repair round that waits for a person says it acted on nothing
+/// (#3188), before why it waits ([`lessons_waits`]): it ran no round, pushed nothing and posted
+/// nothing, so the boss counts it as none of the repair's rounds. Bosses before #3188 show it
+/// as part of why it waits.
+const LESSONS_IDLE: &str = "its round acted on nothing: ";
+
+/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers;
+/// `idle`: it acted on nothing ([`LESSONS_IDLE`]).
+pub fn lessons_waits(head: &str, why: &str, idle: bool) -> String {
+    let idle = if idle { LESSONS_IDLE } else { "" };
+    format!("{LESSONS_WAITS}{head}: {idle}{why}")
+}
+
+/// Whether a lessons repair round's reason to wait for a person, `why`, as
+/// [`lessons_waited`] reads it, says the round acted on nothing (#3188), and the reason
+/// without that.
+pub fn lessons_idle(why: &str) -> (bool, &str) {
+    match why.strip_prefix(LESSONS_IDLE) {
+        Some(rest) => (true, rest),
+        None => (false, why),
+    }
 }
 
 /// The head and the reason of a lessons repair's round that waits for a person, as `said`
@@ -310,6 +353,37 @@ pub fn lessons_waited(said: &str) -> Option<(&str, &str)> {
     let (head, why) = said[at + LESSONS_WAITS.len()..].split_once(": ")?;
     let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
     full.then_some((head, why))
+}
+
+/// How a worker's lessons repair round that ends ready says it acted on nothing (#3188), after
+/// what it says of the ready head ([`lessons_ready`]), then the head it was sent from: it ran no
+/// round, pushed nothing and posted nothing, so the boss counts it as none of the repair's
+/// rounds. Bosses before #3188 show it as part of what the round ended on.
+const LESSONS_READY_IDLE: &str = " Its round acted on nothing at ";
+
+/// What a lessons repair's round that ends with its pull request ready to merge at `head`
+/// answers; `idle`: it acted on nothing ([`LESSONS_READY_IDLE`]).
+pub fn lessons_ready(head: &str, idle: bool) -> String {
+    let short: String = head.chars().take(12).collect();
+    let mut said = format!(
+        "Its head `{short}` is ready to merge; the boss checks its lessons again and merges it \
+         as the repository's merge setting says."
+    );
+    if idle {
+        said.push_str(&format!(
+            "{LESSONS_READY_IDLE}{head}, so it used up none of the repair's rounds."
+        ));
+    }
+    said
+}
+
+/// The head at which a lessons repair's round that ended ready acted on nothing, as `said`
+/// says it ([`lessons_ready`]); None when it doesn't.
+pub fn lessons_ready_idle(said: &str) -> Option<&str> {
+    let at = said.find(LESSONS_READY_IDLE)?;
+    let (head, _) = said[at + LESSONS_READY_IDLE.len()..].split_once(',')?;
+    let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    full.then_some(head)
 }
 
 /// The first release whose pull request steps repair the boss's lessons pull requests
@@ -755,8 +829,56 @@ pub(crate) fn checks_verdict(checks: &[PullRequestCheck]) -> ChecksVerdict {
 }
 
 /// Whether a check is Proofkin's own maintenance status, which isn't CI.
-fn own_status(name: &str) -> bool {
+pub(crate) fn own_status(name: &str) -> bool {
     name.eq_ignore_ascii_case(STATUS_CONTEXT)
+}
+
+/// The checks of work `signed` that failed on its worker without the change too, which
+/// leave the decision to the pull request's CI (see [`ci_decided`]).
+pub(crate) fn deferred_checks(signed: &Evidence) -> Vec<String> {
+    signed
+        .checks
+        .iter()
+        .filter(|check| check.fails_anyway())
+        .map(|check| check.name.clone())
+        .collect()
+}
+
+/// The checks of work `signed` that timed out on its worker after the model finished, which
+/// it left to the pull request's CI (#2790, see [`ci_decided_timed_out`]).
+pub(crate) fn timed_out_checks(signed: &Evidence) -> Vec<String> {
+    signed
+        .checks
+        .iter()
+        .filter(|check| check.timed_out_for_ci())
+        .map(|check| check.name.clone())
+        .collect()
+}
+
+/// Whether the pull request step that ships work `signed` signs its merged head's checks
+/// into its evidence ([`Evidence::pull_request`]): when its requester asked (`asked`), or
+/// when the work left checks to that CI, deferred checks that fail without the change too
+/// to it (#2853), or left it checks that timed out (#2790). That CI is then their gate (see
+/// [`crate::runs`]).
+pub(crate) fn signs_merged_checks(signed: &Evidence, asked: bool) -> bool {
+    asked || !signed.left_to_ci.is_empty() || signed.checks.iter().any(|check| check.deferred())
+}
+
+/// What a pull request step says once its pull request merged, when its work's checks
+/// `timed_out` timed out on the worker after the model finished: which of the merged head's
+/// CI checks decided instead, and their verdict.
+pub(crate) fn ci_decided_timed_out(timed_out: &[String], pull: &MergedPullRequest) -> String {
+    let checks = if timed_out.len() == 1 {
+        "check"
+    } else {
+        "checks"
+    };
+    format!(
+        "The worker's {checks} {} timed out on the worker after the model finished, so the \
+         pull request's CI decided: {}.",
+        named_checks(timed_out),
+        ci_verdict(pull)
+    )
 }
 
 /// What a pull request step says once its pull request merged, when its work's checks
@@ -980,14 +1102,17 @@ impl CancelledCheck {
 
     /// What its step's card says when it waits for a person (`why`): "`windows /
     /// test-windows` was cancelled on `d38eed2` and no other run replaced it: re-run it, or
-    /// press Retry".
+    /// press Try another round", naming the card's button by its words (#2979).
     pub(crate) fn needs_person(&self, why: &reruns::NeedsPerson) -> String {
         use reruns::NeedsPerson;
         let cancelled = self.cancelled();
         match why {
-            NeedsPerson::CancelledAgain => format!("{cancelled}: re-run it, or press Retry"),
+            NeedsPerson::CancelledAgain => {
+                format!("{cancelled}: re-run it, or press {TRY_ANOTHER_ROUND}")
+            }
             NeedsPerson::Refused(said) => format!(
-                "{cancelled}: GitHub refused to re-run it ({said}); re-run it, or press Retry"
+                "{cancelled}: GitHub refused to re-run it ({said}); re-run it, or press \
+                 {TRY_ANOTHER_ROUND}"
             ),
             NeedsPerson::NotActions => {
                 format!("{cancelled}: re-run it; the step re-runs only GitHub Actions jobs")
@@ -1005,6 +1130,8 @@ pub struct Status {
     pub head: Option<PullHead>,
     /// The branch it merges into.
     pub base: Option<String>,
+    /// The target commit reported with this head.
+    pub base_commit: Option<String>,
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
@@ -1374,6 +1501,53 @@ pub(crate) fn rollup_state(rollup: &serde_json::Value) -> Option<String> {
     Some(state.to_owned())
 }
 
+/// The state of CI's checks in a head's rollup (`statusCheckRollup`), as [`rollup_state`]
+/// works it out but without Proofkin's own `proofkin` status (#3032), when the rollup lists it
+/// with every other check: on a lessons pull request that status is the boss's own verdict on
+/// a repair round, not a check to fix. A check with several runs counts by its best, as
+/// [`head_checks`] counts it, so a failed run another of its runs passed since doesn't count;
+/// a cancelled check run counts as failed, as GitHub counts it, unless another run of its
+/// check passed or still runs. A rollup that doesn't list every check gives GitHub's state.
+pub(crate) fn ci_state(rollup: &serde_json::Value) -> Option<String> {
+    let state = rollup_state(rollup)?;
+    if rollup_checks(rollup, None).is_none_or(|checks| checks.own.is_none()) {
+        return Some(state);
+    }
+    // Each check by name, with its best run's rank: passed, then running, then failed.
+    let mut checks: Vec<(&str, u8)> = Vec::new();
+    for check in rollup["contexts"]["nodes"].as_array()? {
+        let (name, rank) = match check["context"].as_str() {
+            Some(context) if own_status(context) => continue,
+            Some(context) => (
+                context,
+                match check["state"].as_str()? {
+                    "SUCCESS" => 0,
+                    "PENDING" | "EXPECTED" => 1,
+                    _ => 2,
+                },
+            ),
+            None => (
+                check["name"].as_str()?,
+                match ci::check_run_conclusion(check).as_deref() {
+                    Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => 0,
+                    None => 1,
+                    Some(_) => 2,
+                },
+            ),
+        };
+        match checks.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, seen)) => *seen = (*seen).min(rank),
+            None => checks.push((name, rank)),
+        }
+    }
+    let ci = match checks.iter().map(|(_, rank)| *rank).max() {
+        Some(2) => "FAILURE",
+        Some(1) => "PENDING",
+        _ => "SUCCESS",
+    };
+    Some(ci.to_owned())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct PullHead {
     pub id: String,
@@ -1473,6 +1647,27 @@ pub trait PullRequests: Send + Sync {
         asked: &Asked,
     ) -> Result<Opened>;
 
+    /// Whether [`Self::open_at`] opens folder `share`'s pull request from a head the step
+    /// made: a merge of the base's latest commit into the branch's commit (#2804).
+    fn opens_on_merge(&self, _share: &str) -> bool {
+        false
+    }
+
+    /// [`Self::open`], with the branch pushed at `head` when there is one (see
+    /// [`Self::opens_on_merge`]): a merge on `ask.commit`, whose proof the pull request
+    /// carries. One opened from the branch at `head` counts as opened before too. It answers
+    /// whether the pull request's head is `head`.
+    async fn open_at(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+        _head: Option<&str>,
+    ) -> Result<(Opened, bool)> {
+        Ok((self.open(share, ask, issues, asked).await?, false))
+    }
+
     /// The pull request an earlier try opened from `ask`'s branch as it is, if there is one.
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>>;
 
@@ -1529,11 +1724,17 @@ pub trait PullRequests: Send + Sync {
     }
 
     /// The log a CI-fix round reads of failed check `check` of folder `share`'s repository:
-    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]); on Azure Repos, the
-    /// failed tasks of its Azure Pipelines build.
-    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]), `report`ing what it
+    /// waits for while the job's run goes on; on Azure Repos, the failed tasks of its Azure
+    /// Pipelines build.
+    async fn ci_log(
+        &self,
+        share: &str,
+        check: &FailedCheck,
+        report: &(dyn for<'n> Fn(&'n str) + Sync),
+    ) -> Result<CiLog> {
         let (repo, creds) = self.merge_repository(share).await?;
-        check.log(&repo, &creds).await
+        check.log(&repo, &creds, Some(report)).await
     }
 
     /// Cancels the queued and running `pull_request` workflow runs on the pull request's
@@ -2206,6 +2407,21 @@ impl PullRequests for ProfilePulls {
         issues: &[String],
         asked: &Asked,
     ) -> Result<Opened> {
+        Ok(self.open_at(share, ask, issues, asked, None).await?.0)
+    }
+
+    fn opens_on_merge(&self, share: &str) -> bool {
+        !self.on_azure(share)
+    }
+
+    async fn open_at(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+        head: Option<&str>,
+    ) -> Result<(Opened, bool)> {
         if let Some(azure) = self.azure(share).await? {
             let profile = self.profile.reload()?;
             // `#N` would name a work item there, and the boss closes only GitHub's (#2529).
@@ -2213,12 +2429,22 @@ impl PullRequests for ProfilePulls {
                 supersedes: Vec::new(),
                 ..asked.clone()
             };
-            return azure.open(&profile, ask, issues, &asked).await;
+            return Ok((azure.open(&profile, ask, issues, &asked).await?, false));
         }
         let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds.clone());
         if let Some(found) = opened_from(&api, &repo, ask).await? {
-            return Ok(found);
+            return Ok((found, false));
+        }
+        let head = head.filter(|head| *head != ask.commit);
+        if let Some(head) = head {
+            let at_head = PullRequestAsk {
+                commit: head.to_owned(),
+                ..ask.clone()
+            };
+            if let Some(found) = opened_from(&api, &repo, &at_head).await? {
+                return Ok((found, true));
+            }
         }
         let mut refs = crate::github::task_branches(&repo)
             .await?
@@ -2237,7 +2463,11 @@ impl PullRequests for ProfilePulls {
             ..asked.clone()
         };
         let mut body = description(&refs, &repo.slug, &asked, &ask.signoffs);
-        creds.push(&repo, &ask.branch).await?;
+        // The proof stays the local branch's, at the signed commit the merge is on.
+        match head {
+            Some(head) => creds.push_head(&repo, &ask.branch, head).await?,
+            None => creds.push(&repo, &ask.branch).await?,
+        }
         let profile = self.profile.reload()?;
         let proof = match creds.pr_proof(&repo, &ask.branch, &profile).await {
             Ok(Some(proof)) => {
@@ -2251,13 +2481,14 @@ impl PullRequests for ProfilePulls {
             .await?;
         let number = number_of(&url)
             .with_context(|| format!("the GitHub CLI answered {url:?}, not a pull request"))?;
-        Ok(Opened {
+        let opened = Opened {
             number,
             url,
             state: "OPEN".into(),
             existed: false,
             proof,
-        })
+        };
+        Ok((opened, head.is_some()))
     }
 
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>> {
@@ -2317,6 +2548,7 @@ impl PullRequests for ProfilePulls {
             conflict,
             head,
             base: pr["baseRefName"].as_str().map(str::to_owned),
+            base_commit: pr["baseRef"]["target"]["oid"].as_str().map(str::to_owned),
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             ci_started: ci_started(pr),
@@ -2395,12 +2627,17 @@ impl PullRequests for ProfilePulls {
     }
 
     /// On Azure Repos, the logs of the failed build's failed tasks.
-    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+    async fn ci_log(
+        &self,
+        share: &str,
+        check: &FailedCheck,
+        report: &(dyn for<'n> Fn(&'n str) + Sync),
+    ) -> Result<CiLog> {
         if let Some(azure) = self.azure(share).await? {
             return azure.build_log(check).await;
         }
         let (repo, creds) = self.linked(share).await?;
-        check.log(&repo, &creds).await
+        check.log(&repo, &creds, Some(report)).await
     }
 
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {
@@ -2836,6 +3073,45 @@ pub(crate) enum BatchCi {
     Missing(String),
 }
 
+/// The target the host saw when it checked a pull request (#3366).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PullBase {
+    pub branch: String,
+    pub commit: String,
+}
+
+impl PullBase {
+    pub fn require(&self, ready: &ReadyPullRequest) -> Result<()> {
+        if self.branch != ready.base || self.commit != ready.base_commit {
+            return Err(BaseChanged(self.clone()).into());
+        }
+        Ok(())
+    }
+}
+
+/// Not a merge refusal: check the files against the new target before trying again.
+#[derive(Debug)]
+pub(crate) struct BaseChanged(pub PullBase);
+
+impl std::fmt::Display for BaseChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the pull request's base changed")
+    }
+}
+
+impl std::error::Error for BaseChanged {}
+
+/// A file a ready pull request changes, as its repository's host lists it (see
+/// [`MergeHost::changed_files`]): its path, a renamed file's old path, and where the host
+/// gives them, how it changed (`added`, `modified`, `removed`, `renamed`…) and its patch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChangedFile {
+    pub(crate) filename: String,
+    pub(crate) previous_filename: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) patch: Option<String>,
+}
+
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the account the owner connected the repository to,
 /// else their GitHub account, or Azure Repos through az with the account the owner connected
@@ -2882,7 +3158,30 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Whether `ready` was merged: `Some(true)` by this account at the ready head (a merge
     /// whose answer was lost), `Some(false)` otherwise, `None` while it isn't.
-    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>>;
+    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>> {
+        Ok(match self.pull_state(slug, ready).await? {
+            crate::github::PullState::Merged { by_boss } => Some(by_boss),
+            crate::github::PullState::Open | crate::github::PullState::Closed => None,
+        })
+    }
+
+    /// Whether `ready` is open, merged (by this account at the ready head, or otherwise, as
+    /// [`Self::merged`] says) or closed without a merge (#2805).
+    async fn pull_state(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::PullState>;
+
+    /// The commit the merge of `ready` left its base branch at (its merge commit, the squash
+    /// commit or the last rebased commit), once it merged; `None` while it isn't merged. A
+    /// batch takes where the base should be from it, not from a read of the base that someone
+    /// else's merge may already have moved (#3115).
+    async fn pull_merge_commit(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>>;
 
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
     /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
@@ -2913,6 +3212,26 @@ pub(crate) trait MergeHost: Send + Sync {
         ready: &ReadyPullRequest,
     ) -> Result<Vec<String>>;
 
+    /// The files the ready pull request `ready` of repository `slug` on `host` changes at its
+    /// ready head, with how each changed where the host says (#3040): its owner approves a
+    /// change to `.proofkin/` by what these show. By default [`Self::changed_paths`], each path
+    /// on its own, with no patch.
+    async fn changed_files(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<ChangedFile>> {
+        let paths = self.changed_paths(host, slug, ready).await?;
+        Ok(paths
+            .into_iter()
+            .map(|filename| ChangedFile {
+                filename,
+                ..ChangedFile::default()
+            })
+            .collect())
+    }
+
     /// Comments on the pull request with ID `id`.
     async fn comment(&self, id: &str, body: &str) -> Result<()>;
 
@@ -2940,6 +3259,11 @@ pub(crate) trait MergeHost: Send + Sync {
         seen: &mut UnattendedSeen,
     ) -> Result<UnattendedPull>;
 
+    /// The base branch of pull request `ready` of repository `slug` when its head doesn't
+    /// contain that branch's current commit, which the strict merge queue requires of the
+    /// pull requests the boss merges without their peer (#3115); `None` when it does.
+    async fn behind_base(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>>;
+
     /// Pull request `number` of repository `slug`, open from step branch `branch`, as the boss
     /// reviews the review threads a round declined on it.
     async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull>;
@@ -2958,13 +3282,25 @@ pub(crate) trait MergeHost: Send + Sync {
     /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
 
+    /// The review threads of pull request `id` of repository `slug` someone commented on after
+    /// a reply of a round resolved them, which the boss reads right before it merges (#3363):
+    /// none on a host that doesn't mark those replies.
+    async fn reopened_threads(&self, _slug: &str, _id: &str) -> Result<Vec<reviews::Reopened>> {
+        Ok(Vec::new())
+    }
+
+    /// Opens review thread `thread` again, which [`Self::reopened_threads`] found resolved.
+    async fn unresolve_thread(&self, _thread: &str) -> Result<()> {
+        bail!("{} review threads can't be opened again", self.host_name())
+    }
+
     /// Sets Proofkin's own `proofkin` status on commit `head` of repository `slug` to success,
     /// saying `description`.
     async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()>;
 
     /// The base branch of pull request `number` of repository `slug`, which a merge queue batch
     /// is built on.
-    async fn pull_base(&self, slug: &str, number: u64) -> Result<String>;
+    async fn pull_base(&self, slug: &str, number: u64) -> Result<PullBase>;
 
     /// The commit branch `branch` of repository `slug` is at.
     async fn branch_head(&self, slug: &str, branch: &str) -> Result<String>;
@@ -3045,8 +3381,21 @@ impl MergeHost for GithubCredentials {
             .await
     }
 
-    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>> {
-        self.plan_pull_merged(slug, ready).await
+    async fn pull_state(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::PullState> {
+        self.plan_pull_state(slug, ready).await
+    }
+
+    async fn pull_merge_commit(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        let api = crate::tracker::GhApi::new(self.clone());
+        merge_commit(&api, slug, ready.number).await
     }
 
     async fn merge(
@@ -3075,6 +3424,15 @@ impl MergeHost for GithubCredentials {
         self.plan_pull_paths(host, slug, ready).await
     }
 
+    async fn changed_files(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<ChangedFile>> {
+        self.plan_pull_files(host, slug, ready).await
+    }
+
     async fn comment(&self, id: &str, body: &str) -> Result<()> {
         self.comment_on_pull_request(id, body).await
     }
@@ -3101,6 +3459,19 @@ impl MergeHost for GithubCredentials {
             .await
     }
 
+    async fn behind_base(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
+        use crate::github::{Repeat, retry_transient};
+        // A read whose answer couldn't be read is made again (#3351).
+        let base =
+            retry_transient(Repeat::Safe, || self.plan_pull_base(slug, ready.number)).await?;
+        base.require(ready)?;
+        let missing = retry_transient(Repeat::Safe, || {
+            self.base_missing(slug, &base.branch, &ready.head)
+        })
+        .await?;
+        Ok(missing.then_some(base.branch))
+    }
+
     async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
         self.check_review_pull(slug, number, branch).await
     }
@@ -3124,12 +3495,20 @@ impl MergeHost for GithubCredentials {
         reviews::reply_to_decline(&crate::tracker::GhApi::new(self.clone()), answer).await
     }
 
+    async fn reopened_threads(&self, slug: &str, id: &str) -> Result<Vec<reviews::Reopened>> {
+        reviews::reopened_threads(self, slug, id).await
+    }
+
+    async fn unresolve_thread(&self, thread: &str) -> Result<()> {
+        reviews::unresolve(&crate::tracker::GhApi::new(self.clone()), thread).await
+    }
+
     async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()> {
         let api = crate::tracker::GhApi::new(self.clone());
         set_maintenance_status(&api, slug, head, CommitStatus::Success, description).await
     }
 
-    async fn pull_base(&self, slug: &str, number: u64) -> Result<String> {
+    async fn pull_base(&self, slug: &str, number: u64) -> Result<PullBase> {
         self.plan_pull_base(slug, number).await
     }
 
@@ -3264,6 +3643,18 @@ async fn opened_from(api: &dyn Api, repo: &Repo, ask: &PullRequestAsk) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2979: the step card's button for another round reads the words the step's
+    /// statuses name it by.
+    #[test]
+    fn the_cards_round_button_reads_the_words_the_statuses_name() {
+        let card = include_str!("../ui/app/25-first-steps.js");
+        let label = format!("round ? (busy ? \"Asking…\" : \"{TRY_ANOTHER_ROUND}\")");
+        assert!(
+            card.contains(&label),
+            "the card's round button isn't {TRY_ANOTHER_ROUND}"
+        );
+    }
 
     #[test]
     fn only_task_branches_are_asked_for() {
@@ -4084,6 +4475,28 @@ mod tests {
         assert!(ci_started(&pr(&head, checks(status))));
         // Checks GitHub reports for another commit aren't this head's.
         assert!(!ci_started(&pr(&"b".repeat(40), checks(ci))));
+    }
+
+    /// A lessons repair a boss before #3032 sent, or saved, still reads, with no refusal; one
+    /// without a refusal is sent as before, and one with it keeps it.
+    #[test]
+    fn lessons_repair_without_last_refusal_parses() {
+        let stored = json!({
+            "pull": {"number": 7, "url": "https://github.com/o/r/pull/7"},
+            "file": ".proofkin/skills/dev.md", "head": "c0ffee", "round": 2,
+        });
+        let repair: LessonsRepair = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!((repair.round, repair.last_refusal.as_deref()), (2, None));
+        assert_eq!(serde_json::to_value(&repair).unwrap(), stored);
+        let refused = LessonsRepair {
+            last_refusal: Some("lesson 4's new line has 412 characters; the limit is 300".into()),
+            ..repair
+        };
+        let sent = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LessonsRepair>(sent).unwrap(),
+            refused
+        );
     }
 
     #[test]

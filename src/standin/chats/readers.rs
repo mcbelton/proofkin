@@ -152,9 +152,9 @@ async fn chats_people_outside_the_organization_can_read_get_only_take_a_message_
     };
     alice.serve(CHATS, chats("2026-12-15 09:01:30"));
     let group = vec![mention("group-1", "2026-12-15 09:01")];
-    alice.serve(&messages(GROUP), list(group, None));
+    alice.serve(&newest_sent(GROUP), list(group, None));
     let meeting = vec![mention("meeting-1", "2026-12-15 09:01:30")];
-    alice.serve(&messages(MEETING), list(meeting, None));
+    alice.serve(&newest_sent(MEETING), list(meeting, None));
     alice.at("2026-12-15 09:02").await;
 
     let found = alice.found().concat();
@@ -205,9 +205,9 @@ async fn chats_people_outside_the_organization_can_read_get_only_take_a_message_
     alice.external_audience(Some("all"));
     alice.serve(CHATS, chats("2026-12-15 09:19:10"));
     let group = vec![mention("group-2", "2026-12-15 09:19")];
-    alice.serve(&messages(GROUP), list(group, None));
+    alice.serve(&newest_sent(GROUP), list(group, None));
     let meeting = vec![mention("meeting-2", "2026-12-15 09:19:10")];
-    alice.serve(&messages(MEETING), list(meeting, None));
+    alice.serve(&newest_sent(MEETING), list(meeting, None));
     alice.at("2026-12-15 09:20").await;
     let posts = alice.posts();
     assert_eq!(posts.len(), 2);
@@ -219,7 +219,8 @@ async fn chats_people_outside_the_organization_can_read_get_only_take_a_message_
         assert_eq!(post["actionUrl"], json!(url));
         assert_eq!(post["jsonBody"]["messageIds"], json!([id]));
         let text = &post["jsonBody"]["replyMessage"]["body"]["content"];
-        assert_eq!(text.as_str(), Some(TAKEN));
+        let html = crate::standin::teams_html::template_html(TAKEN);
+        assert_eq!(text.as_str(), Some(html.as_str()));
     }
     let decisions = decided(&alice);
     assert_eq!(decisions[2..], [taken("group-2"), taken("meeting-2")]);
@@ -353,10 +354,10 @@ async fn chats_and_channels_only_the_organization_can_read_answer_as_before() {
     let group = chat(GROUP, "group", "2026-12-15 09:01", None);
     alice.serve(CHATS, list(vec![group, one], None));
     let group = vec![mention("group-1", "2026-12-15 09:01")];
-    alice.serve(&messages(GROUP), list(group, None));
+    alice.serve(&newest_sent(GROUP), list(group, None));
     let ask = format!("<p>{QUESTION} When does the payments release ship?</p>");
     let one = vec![message("one-1", adele(), "2026-12-15 09:01:10", &ask, &[])];
-    alice.serve(&messages(ONE), list(one, None));
+    alice.serve(&newest_sent(ONE), list(one, None));
     let since = "2026-12-15 09:00";
     thread_in(
         &alice,
@@ -432,12 +433,12 @@ async fn members_that_cannot_be_read_count_as_people_outside_the_organization() 
     ];
     alice.serve(CHATS_WITHOUT_MEMBERS, list(chats, None));
     let group = vec![mention("group-1", "2026-12-15 09:01")];
-    alice.serve(&messages(GROUP), list(group, None));
+    alice.serve(&newest_sent(GROUP), list(group, None));
     let meeting = vec![mention("meeting-1", "2026-12-15 09:01:05")];
-    alice.serve(&messages(MEETING), list(meeting, None));
+    alice.serve(&newest_sent(MEETING), list(meeting, None));
     let ask = format!("<p>{QUESTION} When does the payments release ship?</p>");
     let one = vec![message("one-1", adele(), "2026-12-15 09:01:10", &ask, &[])];
-    alice.serve(&messages(ONE), list(one, None));
+    alice.serve(&newest_sent(ONE), list(one, None));
     let since = "2026-12-15 09:00";
     thread_in(
         &alice,
@@ -527,7 +528,7 @@ async fn members_are_read_at_most_once_per_chat_or_channel_in_15_minutes() {
         let chats = vec![without_members(chat(GROUP, "group", &asked, None))];
         alice.serve(CHATS_WITHOUT_MEMBERS, list(chats, None));
         let group = vec![mention(&format!("group-{n}"), &asked)];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let root = format!("100{n}");
         thread_in(&alice, PAYMENTS, RELEASES, &root, &since, &asked);
         alice.at(&format!("2026-12-15 {polled}")).await;

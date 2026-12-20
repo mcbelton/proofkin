@@ -5,9 +5,12 @@
 // in plan N"). A stopped run the boss will resume by itself says when, with Resume now. A plan
 // that builds on a run's work (base=RUN:STEP, or Build on it…) is linked both ways: the run's
 // card says "Continued in plan N", the plan's "Builds on plan M's run" (#2534). What
-// the page reads comes from GET /api/state and /api/runs (`run_links`, `auto_resumes`, each
-// step's `shape.base`): nothing is inferred. The pure helpers at the top are tested in node
-// (tests/plan_family.test.cjs, tests/plan_builds_on.test.cjs); the
+// the page reads comes from GET /api/state and /api/runs (`run_links`, `auto_resumes`,
+// `run_superseded`, each step's `shape.base`): nothing is inferred. A stopped run whose work
+// goes on in another plan leads its card with that plan, and a failed one a later plan
+// superseded says it is no longer needed, its Resume… asking first (#2785). The pure helpers at the top
+// are tested in node (tests/plan_family.test.cjs, tests/plan_builds_on.test.cjs,
+// tests/plan_goes_on.test.cjs); the
 // rest uses app.js and resume.js helpers (el, api, toast, stamp, state, renderTasks, openRun,
 // resumeButton, confirmDialog) when it runs.
 "use strict";
@@ -155,18 +158,21 @@ function planFamilyStatus(s, p, statusOf = (t) => t.status) {
   return p?.children.length && (s.status === "failed" || s.status === "cancelled") ? "resumed" : statusOf(s);
 }
 
-/** What the outer card of the family `root` starts says: its newest run's state, as
- * "3 of 4 steps done · ship running in plan 71" (steps named, up to 3 a state). */
+/** What the outer card of the family `root` starts says: its newest run's state, worst first,
+ * as "ship running · 3 of 4 steps done in plan 71" (steps named, up to 3 a status; statuses
+ * from the one set, ui/app/12-status.js). */
 function planFamilySummary(plans, root, statusOf = (t) => t.status) {
   const newest = planFamilyNewest(plans, root);
   const steps = newest.steps;
   const status = (s) => planFamilyStatus(s, newest, statusOf);
   const named = (state) => steps.filter((s) => status(s) === state).map((s) => s.step);
-  const parts = [`${named("done").length} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`];
-  for (const state of ["running", "waiting", "failed", "cancelled", "skipped"]) {
-    const names = named(state);
-    if (names.length) parts.push(names.length > 3 ? `${names.length} ${state}` : `${resumeAnd(names)} ${state}`);
+  const parts = [];
+  for (const { key } of statusSet()) {
+    const names = key === "done" ? [] : named(key);
+    const counted = names.length ? statusCounted(key, names.length) : "";
+    if (names.length) parts.push(names.length > 3 ? counted : `${resumeAnd(names)} ${counted.replace(/^\d+ /, "")}`);
   }
+  parts.push(`${named("done").length} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`);
   return `${parts.join(" · ")} in plan ${newest.id}`;
 }
 
@@ -195,6 +201,88 @@ function planFamilyResume(p, plans, offer, pending = [], autoOn = true) {
 /** What a stopped card says of its pending automatic resume. */
 function planFamilyPendingText(pending) {
   return `Resumes automatically at ${stamp(pending.due_unix * 1000)} (try ${pending.try_number} of ${pending.tries}): ${pending.reason}`;
+}
+
+/** Where stopped plan `p`'s work goes on (#2785), what its card leads with rather than how it
+ * stopped: { plan, run, text, more, pulls, issues, unneeded }, else null. In the run that
+ * resumed it ("Its work goes on in plan 71", see planFamilyResume, with `offer` what
+ * resumeOffer says of it, and `more` the step running there and where: "ship runs there on
+ * worker"), else in a plan that builds on its work (base=, see planFamilyBuilds; one running
+ * now, else the newest), else in the
+ * plan that finished its issues and superseded its run, as the tracker finds it
+ * (`superseded`, GET /api/state's `run_superseded`): "Its work was done in plan 74", with the
+ * pull requests it merged, or, for a run with a failed step, `unneeded` with the issues of
+ * that work it finished and the `others` other plans did ("No longer needed: #2698 fixed by
+ * plan 74; #2699 by another plan", see planGoesOnLine). When later plans finished only some of
+ * its issues (#2975), `partial`, with those `issues`, `others` and the ones `left` ("#10
+ * finished by plan 74; still to do: #20"). `plan` is set only for a plan listed in `plans`,
+ * else `run` names the run to open. */
+function planGoesOn(p, plans, offer, superseded = []) {
+  const steps = p.steps;
+  const stopped = !steps.some(planFamilyGoing) && steps.some((s) => ["failed", "cancelled", "skipped"].includes(s.status));
+  if (!stopped) return null;
+  const resumed = planFamilyResume(p, plans, offer).resumedIn;
+  if (resumed) {
+    const where = resumed.plan != null ? `plan ${resumed.plan}` : resumed.run != null ? `run ${resumed.run}` : "a new run";
+    const running = resumed.plan != null ? plans?.get(resumed.plan)?.steps.find((s) => s.status === "running") : null;
+    const peer = running && (typeof peerShown === "function" ? peerShown(running.target) : running.target);
+    const more = running ? `${running.step} runs there${peer ? ` on ${peer}` : ""}` : null;
+    return { plan: resumed.plan, run: resumed.run, text: `Its work goes on in ${where}`, more, pulls: [] };
+  }
+  const later = p.continuedIn ?? [];
+  const continued = later.find((id) => plans?.get(id) && planFamilyNewest(plans, plans.get(id).root).steps.some(planFamilyGoing))
+    ?? later.at(-1);
+  if (continued != null) return { plan: continued, run: null, text: `Its work goes on in plan ${continued}`, pulls: [] };
+  const runId = p.run ?? offer.runId;
+  const found = runId ? superseded.find((x) => x.id === runId) : null;
+  const by = found?.by;
+  if (!by) return null;
+  const listed = by.plan != null && Boolean(plans?.has(by.plan));
+  const where = by.plan != null ? `plan ${by.plan}` : `run ${by.run}`;
+  const left = found.left ?? [];
+  const partial = left.length > 0;
+  const unneeded = !partial && steps.some((s) => s.status === "failed");
+  return {
+    plan: listed ? by.plan : null, run: listed ? null : by.run,
+    text: unneeded || partial ? where : `Its work was done in ${where}`, pulls: by.pulls ?? [],
+    issues: found.issues ?? [], others: found.others ?? [], left, unneeded, partial,
+  };
+}
+
+/** The later plan that superseded run `runId` by finishing every issue it worked on, and those
+ * issues (GET /api/state's `run_superseded` with nothing `left`, #2785, #2975), or null. */
+function planSupersededBy(runId) {
+  return (state.runSuperseded ?? []).find((x) => x.id === runId && !x.left?.length) ?? null;
+}
+
+/** Asks before resuming run `runId`, which a later plan superseded (`found`, see
+ * planSupersededBy): true to go on. It names the plan that did the work, with the issues other
+ * plans finished, and what resuming would do again (#2785). */
+function planSupersededConfirm(found, runId) {
+  const by = found.by;
+  const where = by.plan != null ? `Plan ${by.plan}` : `Run ${by.run}`;
+  const issues = (found.issues ?? []).map((i) => `#${i.number}`);
+  const pulls = (by.pulls ?? []).map((pull) => `#${pull.number}`);
+  const on = issues.length ? ` on ${resumeAnd(issues)}` : "";
+  const merged = pulls.length ? `, merging ${pulls.length === 1 ? "pull request" : "pull requests"} ${resumeAnd(pulls)}` : "";
+  const others = (found.others ?? []).map((i) => `#${i.number}`);
+  const also = others.length ? `, and ${others.length === 1 ? "another plan" : "other plans"} on ${resumeAnd(others)}` : "";
+  return confirmDialog({
+    title: `Resume run ${runId}?`,
+    body: `It is no longer needed: ${where} did its work${on}${merged}${also}. Resuming run ${runId} does that work again in another run, which may open and merge pull requests of its own.`,
+    confirm: `Resume run ${runId}`,
+    irreversible: true,
+  });
+}
+
+/** How a plan whose work goes on elsewhere stopped, as history under where it goes on (#2785),
+ * from its cancelled step `s` ("Cancelled by you." or "Cancelled by you: why"): "Earlier, ship
+ * was cancelled by you at 11:08 PM." */
+function planStopHistory(s) {
+  const at = s.finished_ms ? ` at ${stamp(s.finished_ms)}` : "";
+  const m = /^Cancelled by ([^:]+?)(?:\.|: ([\s\S]*))$/.exec(s.output ?? "");
+  if (!m) return `Earlier, ${s.step} stopped${at}: ${s.output}`;
+  return `Earlier, ${s.step} was cancelled by ${m[1]}${at}${m[2] ? `: ${m[2]}` : "."}`;
 }
 
 // ---------- Resume… on the card, and Resume now ----------
@@ -243,6 +331,33 @@ function planResumedLink(r) {
       else taskGroupsReveal(`plan:${r.plan}`, r.run != null ? () => openRun(r.run) : null);
     },
   }, r.text);
+}
+
+/** The line a stopped card leads with when its work goes on elsewhere (`g`, see planGoesOn):
+ * "Its work goes on in plan 71 · ship runs there on worker", a link to where, with the pull
+ * requests that did the work; for a failed run no longer needed, "No longer needed: #2698
+ * fixed by plan 74 (#2707)"; for a run later plans finished only some issues of, "#10
+ * finished by plan 74 (#2707); still to do: #20". The issues other plans than the one named
+ * finished follow it: "; #15 by another plan". */
+function planGoesOnLine(g) {
+  const refs = (items, what) => (items ?? []).flatMap((x, i) => [i ? ", " : null,
+    externalLink(x.url, `#${x.number}`, `${what} #${x.number}, on GitHub`)]);
+  const others = g.others?.length
+    ? ["; ", ...refs(g.others, "Issue"), g.others.length === 1 ? " by another plan" : " by other plans"]
+    : [];
+  if (g.partial) {
+    const pulls = g.pulls?.length ? [" (", ...refs(g.pulls, "Pull request"), ")"] : [];
+    return el("p", { class: "task-meta plan-goes-on" }, ...refs(g.issues, "Issue"), " finished by ",
+      planResumedLink(g), ...pulls, ...others, "; still to do: ", ...refs(g.left, "Issue"));
+  }
+  if (g.unneeded) {
+    const issues = g.issues?.length ? [...refs(g.issues, "Issue"), " fixed by "] : ["its work was done in "];
+    const pulls = g.pulls?.length ? [" (", ...refs(g.pulls, "Pull request"), ")"] : [];
+    return el("p", { class: "task-meta plan-goes-on" }, "No longer needed: ", ...issues, planResumedLink(g), ...pulls,
+      ...others);
+  }
+  const pulls = g.pulls?.length ? [" · pull request ", ...refs(g.pulls, "Pull request")] : [];
+  return el("p", { class: "task-meta plan-goes-on" }, planResumedLink(g), g.more ? ` · ${g.more}` : null, ...pulls);
 }
 
 /** Plan `p`'s Resume… controls (`plans`, its family; `offer`, what resumeOffer says of it),

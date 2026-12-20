@@ -172,10 +172,12 @@ async function pageCases() {
   assert.equal($("#tasks-pane-counts").textContent, "1 running");
 
   // Each card in a pane has a button that collapses it to its heading; its content moves into
-  // the body it controls. (Settings, not a pane, has no such buttons.)
+  // the body it controls. (Settings, not a pane, has no such buttons, nor has the Needs you
+  // strip, which stays open while anything waits on you.)
   const cardToggles = document.querySelectorAll(".card-toggle");
-  const cards = [...$("#peers-pane").children, ...$("#tasks-pane").children].filter((c) => c.matches("section"));
+  const cards = [...$("#peers-pane").children, ...$("#tasks-pane").children].filter((c) => c.matches("section") && c.id !== "needs-you");
   assert.equal(cardToggles.length, cards.length);
+  assert.equal($("#needs-you").querySelector(".card-toggle"), null);
   assert.ok(cards.length >= 8, `${cards.length} cards`);
   const health = $("#health-card-toggle");
   assert.equal(health.getAttribute("aria-expanded"), "false");
@@ -190,9 +192,11 @@ async function pageCases() {
   assert.ok($("#tasks-card-body").contains($("#task-list")));
 
   // Every control is a button that says what it controls and whether that's open, with a
-  // name; the borders are separators a keyboard reaches, with their size.
+  // name; the borders are separators a keyboard reaches, with their size. (The tasks pane's
+  // head also has the count of what needs you, which expands the pane: it shows only while the
+  // pane is collapsed.)
   const buttons = [...document.querySelectorAll(".pane-head button"), $("#main-max"), $("#composer-toggle"), ...cardToggles];
-  assert.equal(buttons.length, 6 + cardToggles.length);
+  assert.equal(buttons.length, 7 + cardToggles.length);
   for (const b of buttons) {
     const what = b.id;
     assert.equal(b.localName, "button", what);

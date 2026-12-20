@@ -752,8 +752,9 @@ pub(super) const TODO_CLAIM: &str = "What must be true at the end";
 
 /// Step options (`name=value`, before what to do).
 const STEP_OPTIONS: &[&str] = &[
-    "verify", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp", "save",
-    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os",
+    "verify", "force", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp",
+    "save", "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os",
+    "access",
 ];
 
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
@@ -868,9 +869,17 @@ changes, never a whole integration test file nor the whole suite (CI runs that);
 whose work goes to a pull request uses `verify=fmt,clippy,changed` to run them before the pull \
 request opens. `changed` needs full access. The built-in `hooks` runs the repository's own \
 pre-commit and commit-msg hooks (pre-commit, husky, lefthook or a `core.hooksPath` folder) on \
-the step's changes, from the hook config on the base branch, only on a worker that can isolate \
-them (no network, writes only in a scratch folder; none can yet, so elsewhere it fails without \
-running them), and fails if a hook tool is missing; it needs full access.
+a copy of the step's changes, with the base branch's hook config and the scripts its hooks run, \
+never the step's copies. They run in the worker's OS sandbox, with no network and writing only \
+in a scratch folder (Bubblewrap on Linux, Seatbelt on macOS; a worker without one, such as \
+Windows, fails the check without running them). The worker's pre-commit cache is read-only to \
+them, so a hook tool or hook environment the worker lacks fails the check as \"missing on this \
+worker\", apart from the hooks' own failures: that isn't the step's fault. It needs full access.
+- `force=a,b`: checks that run even when the step's change touches none of the files they \
+check, and that the step runs too (as `verify=`). Otherwise the worker skips such a check and \
+signs it as not affected: `changed` and the folder's `clippy` and `fmt` (when they run only \
+`cargo clippy` or `cargo fmt`) skip a change with no Rust code, manifest or tool settings, such \
+as a docs-only one.
 - `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
 that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.
@@ -914,6 +923,10 @@ by the system each last reported; it doesn't change where the step runs. The che
 a clear request in what to do (`Run the tests on Linux`, `then build it on macOS`, `once the \
 loops pass on Windows`), but not a system only mentioned (`the test that fails on Windows`, \
 `CI runs on Linux`): give `os=` when the step needs a system its words only name.
+- `access=read`: its task only reads: its member runs its model read-only in the folder, \
+whatever access you have there (read tools, no shell, no writes), and only a member whose \
+release does that runs it. Only on a step a model runs, and not with `verify=`, `attempts=`, \
+`apply=`, `base=` or `mcp=`.
 
 Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] [delegate=off] what to approve`: a sign-off: that \
@@ -1253,6 +1266,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut provider = Provider::Copilot;
     let mut using = false;
     let (mut checks, mut attempts, mut claims) = (Vec::new(), None, Vec::new());
+    let mut force: Vec<String> = Vec::new();
     let mut apply: Vec<String> = Vec::new();
     let (mut context, mut save, mut skills, mut mcp) = (Vec::new(), None, Vec::new(), Vec::new());
     let mut agent = None;
@@ -1271,6 +1285,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut base: Option<String> = None;
     let mut pin = Pin::default();
     let mut os: Vec<String> = Vec::new();
+    let mut read_only = false;
     let mut once = std::collections::HashSet::new();
     loop {
         match words.peek().copied() {
@@ -1305,6 +1320,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "approvers"
                         | "move-after"
                         | "pin"
+                        | "access"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
@@ -1332,6 +1348,14 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         }
                         pin.strict = true;
                     }
+                    "access" => {
+                        if value != "read" {
+                            bail!(
+                                "access= only takes 'read' (its task only reads its folder); got {value:?}"
+                            );
+                        }
+                        read_only = true;
+                    }
                     "delegate" => {
                         if !approve && !pr {
                             bail!("delegate=off is only for sign-offs and pull request steps");
@@ -1344,6 +1368,11 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         delegate_off = true;
                     }
                     "verify" => add(&mut checks, value),
+                    // A forced check is one the step runs too (#2884).
+                    "force" => {
+                        add(&mut force, value);
+                        add(&mut checks, value);
+                    }
                     "model" => {
                         crate::models::check_name(value).map_err(|_| {
                             anyhow!(
@@ -1556,6 +1585,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if pr {
         let given = [
             ("using", using),
+            ("force=", !force.is_empty()),
             ("verify=", !checks.is_empty()),
             ("attempts=", attempts.is_some()),
             ("claims=", !claims.is_empty()),
@@ -1693,6 +1723,39 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             }
         );
     }
+    // A step that only reads has its model read its folder (#2618): nothing it would apply,
+    // run or reach beyond it.
+    if read_only {
+        let kind = if approve {
+            Some("is a person's sign-off")
+        } else if pr {
+            Some("opens a pull request with the work before it")
+        } else if team {
+            Some("is a team step: its lead's team plan says who runs what")
+        } else if target == Target::Workiq {
+            Some("is answered by Work IQ")
+        } else if availability.is_some() {
+            Some("changes a peer's availability")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            bail!("access=read is for steps a model runs; step '{id}' {kind}");
+        }
+        let given = [
+            ("force=", !force.is_empty()),
+            ("verify=", !checks.is_empty()),
+            ("attempts=", attempts.is_some()),
+            ("apply=", !apply.is_empty()),
+            ("base=", base.is_some()),
+            ("mcp=", !mcp.is_empty()),
+        ];
+        if let Some((what, _)) = given.iter().find(|(_, present)| *present) {
+            bail!(
+                "step '{id}' has access=read: its task only reads its folder, so it can't have {what}"
+            );
+        }
+    }
     let step = Step {
         id,
         after,
@@ -1702,6 +1765,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         prompt,
         brief: String::new(),
         checks,
+        force,
         attempts,
         claims,
         apply,
@@ -1738,6 +1802,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         fallback,
         pin,
         os,
+        read_only,
     };
     if let Some(why) = step.workiq_refusal() {
         bail!("{why}");
@@ -1894,6 +1959,10 @@ pub(super) fn with_agent(step: &Step, plan: &Plan, skills: &Skills) -> Result<St
         step.mcp = union(&agent.mcp, &step.mcp);
         if step.model.is_none() && step.runs_model() {
             step.model = agent.model.clone();
+        }
+        // A factory agent's release, as Plan::prepare names it for the run.
+        if let Some(version) = &agent.version {
+            step.agent = Some(format!("{}@{version}", agent.name));
         }
     }
     Ok(step)
@@ -3275,7 +3344,51 @@ p after a pr @bob:app {option}"
         assert!(err.contains("can't have a folder"), "{err}");
     }
 
-    /// The words the parser takes, by where a plan takes them: words of a step line
+    /// Issue #2618: `access=read` marks a step that only reads, on steps a model runs only,
+    /// and never with checks, earlier work or MCP servers: its task gets none of them.
+    #[test]
+    fn access_read_marks_a_step_that_only_reads_on_steps_a_model_runs() {
+        let plan =
+            Plan::parse("ask #devboxes:app timeout=30m access=read What does it do?").unwrap();
+        assert!(plan.steps[0].read_only);
+        assert_eq!(plan.steps[0].prompt, "What does it do?");
+        assert!(!Plan::parse("ask @w1:app What?").unwrap().steps[0].read_only);
+        let err = |text: &str| format!("{:#}", Plan::parse(text).unwrap_err());
+        for (text, why) in [
+            (
+                "ask @w1:app access=write Do it",
+                "access= only takes 'read' (its task only reads its folder); got \"write\"",
+            ),
+            (
+                "ok approve @me access=read Check it",
+                "access=read is for steps a model runs; step 'ok' is a person's sign-off",
+            ),
+            (
+                "lead team @w1:app access=read Do it",
+                "access=read is for steps a model runs; step 'lead' is a team step",
+            ),
+            (
+                "ask @workiq access=read What changed?",
+                "access=read is for steps a model runs; step 'ask' is answered by Work IQ",
+            ),
+            (
+                "fix @w1:app verify=test access=read Fix it",
+                "step 'fix' has access=read: its task only reads its folder, so it can't have \
+                 verify=",
+            ),
+            (
+                "a @w1:app Do it\nb @w1:app apply=a access=read Read it",
+                "so it can't have apply=",
+            ),
+            (
+                "ask @w1:app mcp=docs access=read What?",
+                "so it can't have mcp=",
+            ),
+        ] {
+            let err = err(text);
+            assert!(err.contains(why), "{text}: {err}");
+        }
+    }
     /// (`keywords`), option keys, header lines (`key:`) and targets that are neither a
     /// peer nor a squad.
     struct ParserWords {
@@ -3341,6 +3454,33 @@ p after a pr @bob:app {option}"
             }
         }
         found
+    }
+
+    /// Issue #2884: `force=a,b` forces checks the step runs too, as `verify=` adds them, each
+    /// once; a pull request step, a step that only reads and a sign-off refuse it.
+    #[test]
+    fn force_names_checks_the_step_runs_whatever_it_changes() {
+        let step = &Plan::parse("a @x:app verify=fmt,changed force=clippy,fmt force=clippy do it")
+            .unwrap()
+            .steps[0];
+        assert_eq!(step.checks, ["fmt", "changed", "clippy"]);
+        assert_eq!(step.force, ["clippy", "fmt"]);
+        assert!(
+            Plan::parse("a @x:app do it").unwrap().steps[0]
+                .force
+                .is_empty()
+        );
+        for (text, said) in [
+            ("a pr @x:app force=clippy", "it can't have force="),
+            (
+                "a @x:app access=read force=clippy Read it",
+                "it can't have force=",
+            ),
+            ("a approve @me force=clippy Sign it", "can't have checks"),
+        ] {
+            let err = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(err.contains(said), "{text}: {err}");
+        }
     }
 
     #[test]

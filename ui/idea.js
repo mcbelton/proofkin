@@ -102,7 +102,7 @@ function ideaNode(f) {
   return el("li", { class: "task idea-item", id: head },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", id: `${head}-h`, text: `${f.id}: ${f.title}` }),
-      el("span", { class: `status ${cls}`, "data-wait": f.status === "approving" ? "person" : null, text: word })),
+      el("span", { class: `tag ${cls}`, "data-wait": f.status === "approving" ? "person" : null, text: word })),
     el("p", { class: "task-meta" },
       `${f.summary} · ${f.peer}:${f.folder} · started `,
       el("time", { text: stamp(f.created_unix * 1000) })),
@@ -871,8 +871,9 @@ function ideaPlanCheckFixes(p) {
 /** The check of the first stage's plan, as the plan editor shows a plan's. */
 function ideaShowPlanCheck(check) {
   const box = $("#idea-preview-check");
-  // What its model steps run on and cost (#2269), after what the check found.
-  const estimate = check.error ? [] : planCheckEstimate(check.estimate);
+  // What its model steps run on and cost (#2269), after what the check found, then the factory
+  // release each step's agent= runs, or why it is unavailable (#3048).
+  const estimate = check.error ? [] : [...planCheckEstimate(check.estimate), ...planAgentReleases(check.agents, box)];
   if (check.error) {
     box.replaceChildren(el("p", { class: "bad", text: `Can't run yet: ${check.error}` }));
   } else if (!check.problems?.length) {
@@ -1032,7 +1033,7 @@ function ideaStageNode(f, s, at) {
   return el("li", { class: `idea-stage${current ? " current" : ""}`, "aria-current": current ? "step" : null },
     el("div", { class: "task-top" },
       el("h3", { class: "task-title", id: `${head}-h`, text: `${at + 1}. ${s.title}` }),
-      el("span", { class: `status ${cls}`, "data-wait": s.status === "approving" ? "person" : null, text: word })),
+      el("span", { class: `tag ${cls}`, "data-wait": s.status === "approving" ? "person" : null, text: word })),
     el("p", { class: "task-meta", text: `${s.about} · ${s.playbooks.join(" then ")}${attempt}` }),
     s.error ? el("p", { class: "warn-text small", text: s.error }) : null,
     s.note ? el("p", { class: "small", text: `Your note: ${s.note}` }) : null,

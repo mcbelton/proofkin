@@ -41,10 +41,12 @@ const TUNNEL_ACTIONS = {
   },
 };
 
-/// Loads the card. It never rejects: the page's other parts load beside it.
-async function loadTunnel() {
+/// Loads the card: with `refresh`, the agent asks the devtunnel CLI again now (it answers from
+/// what the CLI said last, and a tunnel event follows if that changes). It never rejects: the
+/// page's other parts load beside it.
+async function loadTunnel(refresh = false) {
   try {
-    tunnelState.info = await api("/api/tunnel");
+    tunnelState.info = await api(refresh === true ? "/api/tunnel?refresh=1" : "/api/tunnel");
     tunnelState.remote = false;
     tunnelState.loadError = "";
   } catch (err) {
@@ -108,8 +110,12 @@ function tunnelReadiness(info) {
   if (info.ready === "ready") {
     return [el("p", { class: "small", text: `devtunnel CLI: installed and signed in${info.login ? ` as ${info.login}` : ""}.` })];
   }
+  // The agent hasn't heard from the CLI yet: a tunnel event loads the card once it has.
+  if (info.ready === "checking") {
+    return [el("p", { class: "muted small", role: "status", text: "Checking the devtunnel CLI…" })];
+  }
   const again = el("button", { "data-icon": "refresh", type: "button", class: "btn small", "data-tunnel-action": "recheck", ...drawnBusy(tunnelState.busy !== null),
-    onclick: () => loadTunnel() }, "Check again");
+    onclick: () => loadTunnel(true) }, "Check again");
   const docs = el("a", { href: info.docs, target: "_blank", rel: "noopener noreferrer", text: "the devtunnel CLI's page" });
   if (info.ready === "not-installed") {
     return [

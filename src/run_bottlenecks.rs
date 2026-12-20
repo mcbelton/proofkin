@@ -110,7 +110,7 @@ pub const RATE_LIMIT_AT_LEAST_MS: u64 = 5 * MINUTE_MS;
 const CHEAPER_MODEL: &str = "claude-sonnet-5.5";
 /// The folder's checks that run its whole test suite, by name: its `test` check, and the
 /// claims gate's, which runs every test to match the claims (#2246).
-const WHOLE_SUITE: [&str; 2] = ["test", crate::pulls::CLAIMS_CHECK];
+pub(crate) const WHOLE_SUITE: [&str; 2] = ["test", crate::pulls::CLAIMS_CHECK];
 
 const fn millis(duration: Duration) -> u64 {
     duration.as_secs() * 1000
@@ -681,6 +681,7 @@ fn suite_in_round(ledger: &RunLedger) -> Vec<Flag> {
                         Some(RoundKind::Ci) => "CI-fix round",
                         Some(RoundKind::Review) => "review round",
                         Some(RoundKind::Conflict) => "conflict round",
+                        Some(RoundKind::Update) => "update round",
                         Some(RoundKind::Other) | None => "round",
                     };
                     let says = format!(
@@ -1830,7 +1831,7 @@ mod tests {
     fn suite_in_round_is_not_flagged_for_failing_tests_by_name_or_without_a_ci_round() {
         let mut fixed = task("w1", 0, TaskEnd::Finished);
         let checks = [
-            ("failing tests", 3, true),
+            ("failing-tests", 3, true),
             ("fmt", 1, true),
             ("clippy", 2, true),
         ];

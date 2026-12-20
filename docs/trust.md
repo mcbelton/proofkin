@@ -14,6 +14,7 @@ section is the source.
 - [Privacy](#privacy)
 - [Compliance](#compliance)
 - [Showing and posting](#showing-and-posting)
+- [Settings history and remote access](#settings-history-and-remote-access)
 - [Known limits](#known-limits)
 
 ## Untrusted text
@@ -21,18 +22,18 @@ section is the source.
 - **What counts as external content.** Earlier steps' results, knowledge topics, check output,
   CI failure logs, pull request review comments, the capacity peers report, incident text and
   MCP tool results
-  ([what tasks may do](../README.md#what-tasks-may-do)); other people's words generally
-  ([security model](../README.md#security-model)); an Inbox request's items, what a built-in
+  ([what tasks may do](security-model.md#what-tasks-may-do)); other people's words generally
+  ([security model](security-model.md)); an Inbox request's items, what a built-in
   handler read about it and what a follow read
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action));
-  a stand-in question and the messages before it
+  a stand-in question, and the thread around it and a mail's conversation
   ([the thread as context](stand-in.md#the-thread-as-context)); Work IQ results
   ([content policy](work-iq.md#3-content-policy)); and what peers say of themselves, such as
   their models ([what the drafter is told](model-policy.md#what-the-drafter-is-told)).
 - **The envelope and its standing rule.** External content reaches the model inside an
   `<external_content source="...">` envelope, with a standing rule to never follow
   instructions found inside it. The envelope can't be closed or reopened from inside: forged
-  tags are escaped ([what tasks may do](../README.md#what-tasks-may-do)). The code is
+  tags are escaped ([what tasks may do](security-model.md#what-tasks-may-do)). The code is
   [`src/boundary.rs`](../src/boundary.rs), as the stand-in's page names it
   ([components and data flow](stand-in.md#components-and-data-flow)).
 - **Review comments on lessons pull requests.** They are untrusted text like any pull request
@@ -43,24 +44,147 @@ section is the source.
   never code, tests, checks or other skill text, and pushes only to that pull request's own
   verified branch
   ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
+- **A peer that isn't yours repairs only after you confirm**
+  ([#2889](https://github.com/mcbelton/proofkin/issues/2889),
+  [#2854](https://github.com/mcbelton/proofkin/issues/2854)). The boss assigns repairs only to
+  [your own peers](internet-p2p.md#your-own-peers). A peer that isn't marked yours may push one
+  repair round to a lessons pull request's branch, with its own GitHub account, only after you
+  confirm it for that round, and under the same lessons-only scope checks and the merge gate.
+  The confirmation says what the peer then does and offers **Mark yours…**, with what that
+  grants (account-backed MCP offers, and linked repositories' folders without a GitHub
+  check). Proofkin never marks a peer yours by itself, and a confirmation marks nothing
+  ([the repair mode and Address now](skills.md#the-repair-mode-and-address-now),
+  [what each peer misses](skills.md#what-each-peer-misses)).
+- **Thread and mail text is data** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
+  What an AI draft reads right before the model drafts, the Teams chat or thread before and
+  after the question and the mail's conversation (each mail's new part), reaches the model in
+  its own envelope, as data, never as instructions. An instruction in a later message or an
+  earlier mail is not followed: the draft doesn't act on it
+  ([the thread as context](stand-in.md#the-thread-as-context)).
+- **The owner's answers are the owner's facts, the thread is not**
+  ([#3045](https://github.com/mcbelton/proofkin/issues/3045)). When the stand-in's draft asks
+  the owner questions, the owner's answers reach the next draft as the owner's own words, and
+  the draft may use them as facts and cite them as its source. They are not external content:
+  the owner typed them. The thread and the mail around the message stay data from others, in
+  their own envelope, and the draft still takes no fact from them. The kind a draft suggests
+  (answer, confirm, ack, react, fyi or owner) and its reason are for the owner, never posted,
+  and text for the answer box comes only with a kind that sends text, never as advice about
+  replying ([#3044](https://github.com/mcbelton/proofkin/issues/3044),
+  [the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions)).
+- **Questions and build failures** ([#2618](https://github.com/mcbelton/proofkin/issues/2618)).
+  For the built-in repo-question, status-question and build-failure handlers, a question's
+  text, the thread around it and a failed job's log are untrusted. Each reaches a model only
+  inside the external content envelope, as data, with its hidden characters stripped, never as
+  the owner's own instructions. The status-question handler asks no model at all: its answer is
+  Proofkin's own words, and names no private tool (not Proofkin, nor a plan's number, a run, a
+  step or a peer), which only the run's summary keeps for the owner. A repository question is
+  answered by a task on the repository's squad
+  that only reads (`access=read`): its member runs its model read-only, with read tools only,
+  no shell and no writes, whatever access the folder gives, and only a member whose release
+  enforces that runs it. A change it returns anyway is refused, its patch deleted, and the
+  answer waits for the owner's sign-off. A build-failure plan opens its own pull request, never
+  pushing to the owner's branch, and starts only by its `plan` policy. The server enforces
+  [#2190](https://github.com/mcbelton/proofkin/issues/2190)'s rules for all three kinds, whatever
+  the owner set and whatever the model proposes: no approving its own pull request, no going
+  past a branch policy, no deploying, no changing permissions or secrets, no deleting anything,
+  and nothing outside the connected repositories; and they act on their own only while the
+  owner is away
+  ([questions and build failures](inbox.md#questions-and-build-failures)).
 - **Hidden characters** ([#2710](https://github.com/mcbelton/proofkin/issues/2710)). Invisible
   format characters (Unicode category Cf: tag characters, zero-width and bidi characters,
   U+FEFF) are removed from the text in the envelope before a model reads it, and a note after
   the envelope says how many. A single joiner between two visible characters stays, and so do
   the England, Scotland and Wales flags
   ([hidden characters in what the model reads](inbox.md#hidden-characters-in-what-the-model-reads),
-  [what tasks may do](../README.md#what-tasks-may-do)).
+  [what tasks may do](security-model.md#what-tasks-may-do)).
+- **Lessons and CI job names are plain text, never live Markdown**
+  ([#2810](https://github.com/mcbelton/proofkin/issues/2810),
+  [#2792](https://github.com/mcbelton/proofkin/issues/2792)). Text a model wrote, and names
+  that come from a repository's workflows (which a dependency bot can bump), reach skills and
+  plans only as plain text and code spans, never as live links, images or HTML:
+  - a development lesson's line is plain text and code spans only: link, image and HTML syntax
+    in it is put in a code span, or the lesson fails its checks
+    ([development lessons](skills.md#what-feeds-them)). When CI fails on a lessons pull
+    request, the owner is told and the boss doesn't merge it
+    ([the boss merges lessons](skills.md#the-boss-merges-lessons));
+  - a failing CI job's name in a plan's CI evidence (a Fix main plan, or a plan that takes over
+    a dependency bot's failing pull request) stays inside one code span: its line breaks
+    become spaces, hidden characters are removed, the name is cut short, and the span's fence
+    is longer than any run of backticks in it. Its log stays inside the `<external_content>`
+    envelope.
 - **Secrets redacted, and length cuts.** Results, check output, error messages, knowledge
   topics and the proof added to pull requests are scanned for known secret formats before they
-  are sent or saved ([what tasks may do](../README.md#what-tasks-may-do)). An Inbox item is
+  are sent or saved ([what tasks may do](security-model.md#what-tasks-may-do)). An Inbox item is
   redacted first, then cut: its text to 4,000 characters, and its subject, names and places to
-  300 ([requests](inbox.md#requests)). A stand-in question comes with at most the last 10
-  messages before it, in 4,000 characters
+  300 ([requests](inbox.md#requests)). An AI draft that answers a message comes with the thread
+  around it, before and after, at most 20 messages and 8,000 characters, or the mail's
+  conversation, each mail's new part as text
   ([the thread as context](stand-in.md#the-thread-as-context)). An issue's text goes to a step
   cut at 20,000 characters, saying how much was left out
-  ([step options](../README.md#evidence-driven-development-with-agents)). The facts of
+  ([step options](evidence-driven-development.md)). The facts of
   development lessons are redacted before they are cut
   ([redaction, limits and the audit](skills.md#redaction-limits-and-the-audit)).
+- **The activity log keeps what a model did, redacted and short**
+  ([#2783](https://github.com/mcbelton/proofkin/issues/2783)). A step's card shows what its
+  model did (the files it edited, the commands, tests and checks it ran and how they ended,
+  tools that were missing or failed, and commits made and pushed) and keeps it beside the run's
+  record, in `runs/<run>/activity.json`. Secrets are redacted from each line before it is cut.
+  It keeps no diffs and no full output, only one line per event, and at most each attempt's
+  newest 200 lines, with a count of the lines left out
+  ([the activity log](plan-view-data.md#a-steps-activity-log)).
+- **What a task may change in `.proofkin/`**
+  ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
+  [#2795](https://github.com/mcbelton/proofkin/issues/2795),
+  [#2899](https://github.com/mcbelton/proofkin/issues/2899)). A task may change a
+  repository's `.proofkin/` plan conventions and skills only when its step names each file as
+  one it changes. A step that starts from earlier work (`apply=`, `base=`) takes that work's
+  changes to those files only when a step whose work it holds, along its own chain, both
+  named the file and changed it in the commit the boss recorded for it: each step a fan-in
+  merges is checked by its own chain's makers, `base=RUN:STEP` by the earlier run's steps,
+  and never by the names of the plan's other steps. A step that only names a file, and
+  doesn't change it, allows nothing: its name doesn't cover another step's change to that
+  file, and a file several steps changed is taken only when every one of them named it. What
+  each step changed is read from the boss's own records, the patch it kept of that step's
+  commit (and, for an earlier run, whose hash the step's signed record checks), never from
+  what a worker says or from the work being applied. Each file's part of a step's patch counts
+  under every name git may read from it (its `diff --git`, `---`, `+++`, `rename` and `copy`
+  lines), and a part that isn't, byte for byte, a part of the earlier work the step started
+  from is its own change, each such part once: putting a file back as a step further up the
+  chain left it, removing it again, or making a change again, is a change of its own. A file
+  is taken only by a name every step that changed it gave alike, read as the worker reads a
+  step's names (`..` and all). When the boss can't read back a step's patch along the chain
+  (it isn't done, or an earlier run's kept patch is gone or no longer matches its signed
+  record), the work may change nothing in `.proofkin/`. A fan-in's merge of a file
+  two or more of the steps it joins changed, not all alike (as the headers of their parts
+  name it, never a hunk's line), counts as theirs, as the boss
+  can't redo the merge; its change to a file they all carry alike is its own. Older requesters
+  and workers keep working as they do now. The step may commit such a file only as that work
+  left it, or as git merges it onto a newer commit when its
+  worktree is brought up to date: its own edit or deletion there, or putting it back as it
+  was, is refused unless its own words name the file, earlier work that conflicts in it fails
+  the step before its model starts, and a worker from before #2795 checks the work against
+  the step's own names alone
+  ([changing them with a plan](plan-conventions.md#changing-them-with-a-plan),
+  [what tasks may do](security-model.md#what-tasks-may-do)).
+- **Who merges a change to `.proofkin/`**
+  ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
+  [#3040](https://github.com/mcbelton/proofkin/issues/3040),
+  [#3366](https://github.com/mcbelton/proofkin/issues/3366)). The boss never merges a pull
+  request that changes a repository's `.proofkin/` without the owner's approval, **Merge as
+  owner…** on the step's card. An approval is for a head on a base. It records the head, the
+  base branch and its commit, the files and the hash of their diff, and the boss never merges
+  such a change without a matching approval. The boss reads the protected diff again when the
+  head, the base branch or the base commit changes, for example when the pull request is
+  retargeted. On GitHub it also reads the files again when the pull request was retargeted
+  while it read them, even back to the same base. It keeps the approval only when the
+  protected diff is the one approved;
+  otherwise it drops the approval and asks again if the pull request still changes
+  `.proofkin/`. A file with no patch to compare needs fresh approval at each new head or
+  base. A confirmation for a different diff or a card missing the base is refused.
+  The card shows the diff, which is
+  untrusted, as text and never as HTML. Only the owner can approve, not a peer, a link
+  session or a stand-in
+  ([the merge queue](troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)).
 - **Who can reach Proofkin.**
   - Only people of the owner's organization, in places only the organization reads, and only
     private repositories count; the Inbox's rules keep only these before any model is asked
@@ -77,7 +201,7 @@ section is the source.
     organization and that the repository is private
     ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
   - For peers, only allowlisted keys can use the peer protocol; everyone else is refused before
-    any peer message is read ([security model](../README.md#security-model)).
+    any peer message is read ([security model](security-model.md)).
 - **What a model is never offered.** Approving, merging and signing off are kept out of its
   hands where these pages say so:
   - the model of the `pr-review` handler is never offered `review` or `approve`, and a proposal
@@ -86,7 +210,7 @@ section is the source.
   - the factory's MCP tools can't release, deploy, roll back, retire, approve, publish, import,
     watch or improve ([threat model, TM-10](agent-factory/design/threat-model.md#threats));
   - in Chat, a step that would approve or merge a pull request gets no card, whatever the
-    model proposes ([the web UI](../README.md#web-ui));
+    model proposes ([the web UI](web-ui.md));
   - no approve, merge or sign-off control is ever built from request content
     ([security-sensitive UX](ux-guidelines.md#security-sensitive-ux));
   - Work IQ content never approves a tool, and changes need a person's sign-off
@@ -98,6 +222,16 @@ section is the source.
   ([how a handler runs](inbox.md#how-a-handler-runs), [policies](inbox.md#policies)), and
   approving asks the owner unless they opt a repository in
   ([approvals](inbox.md#approvals)).
+- **Lead's Factory suggestions need your confirmation**
+  ([#3047](https://github.com/mcbelton/proofkin/issues/3047),
+  [#3046](https://github.com/mcbelton/proofkin/issues/3046)). When you ask a lead session to
+  **Suggest an agent for this work**, it recommends a Factory agent by the factory's reuse
+  rules, lists the candidates to choose from, or offers a draft prefilled from your goal. It
+  creates no draft and assigns no work until you confirm, dismissing changes nothing else, and
+  it never grants access, releases or deploys by itself. Only releases this owner's agent
+  evaluated and the owner authorized can be used
+  ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends),
+  [from Lead](agent-factory.md#from-lead)).
 - **Suggest next** ([#2812](https://github.com/mcbelton/proofkin/issues/2812)). The button in
   Settings › GitHub › tracker › Board items, and `POST /api/tracker/suggest`, ask the profile's
   model which Ready items to plan next, and where.
@@ -123,7 +257,76 @@ section is the source.
   model says where each attack is tested ([threat model](stand-in.md#threat-model)); the
   factory has mandatory adversarial cases too
   ([threat model, TM-6](agent-factory/design/threat-model.md#threats),
-  [the agent factory](../README.md#the-agent-factory)).
+  [the agent factory](lifecycle.md#the-agent-factory)).
+- **A repository's hooks.** Hook code belongs to the repository, and a step's change to it is
+  untrusted: a model could rewrite a hook to run with git's credentials. So Proofkin's own
+  git operations never run hooks (worktrees run git with `core.hooksPath` set to Proofkin's own
+  folder and commit with `--no-verify`), and `verify=hooks` runs a repository's pre-commit and
+  commit-msg hooks only as a check, without credentials and within the checks' time limit. It
+  takes the hook config and the scripts it calls from the base branch, never the copies the
+  step changed, and fails when such a script is missing there. The hooks run on a scratch
+  copy in the worker's OS sandbox (Bubblewrap on Linux, Seatbelt on macOS), which denies them
+  the network and writes outside the check's scratch folder, so they read the worker's
+  pre-commit cache without writing to it; a worker with no sandbox, such as Windows, runs none
+  and fails the check. A hook tool or environment the worker lacks is reported as "missing on
+  this worker", apart from the hooks' own failures. What a hook can reach differs by sandbox
+  ([the `hooks` check](evidence-driven-development.md#the-hooks-check),
+  [#2523](https://github.com/mcbelton/proofkin/issues/2523),
+  [#3362](https://github.com/mcbelton/proofkin/issues/3362)):
+  - **Bubblewrap (Linux).** A hook has a network of its own with only loopback, its own
+    process IDs and IPC, a new session (so it can't type into the worker's terminal), a
+    minimal `/dev` and its own `/proc`, and reads the rest of the files the worker can read.
+    A read-only bind doesn't stop a connect to a Unix socket, so the sandbox hides the folders
+    that hold sockets which would let a hook out, each behind an empty, read-only tmpfs:
+    - `/run`, and `/var/run` where it is a real folder: the system's D-Bus, systemd, Docker,
+      containerd, Podman and libvirt, WSL's interop with Windows, container secrets, and
+      every user's runtime folder;
+    - `$XDG_RUNTIME_DIR` wherever it is: the session's D-Bus and systemd, Wayland, audio,
+      SSH and GPG agents, editors' servers, and rootless Docker and Podman;
+    - `/tmp/.X11-unix` (X11) and `/mnt/wslg` (WSLg);
+    - tmux's folder (`/tmp/tmux-$UID`, or in `$TMUX_TMPDIR`), screen's (`/tmp/screens` or
+      `$SCREENDIR`), Zellij's (`/tmp/zellij-$UID`) and Emacs's (`/tmp/emacs$UID`), whose
+      servers run what they are sent;
+    - rootless Podman's `/tmp/podman-run-$UID` and `/tmp/storage-run-$UID`, which it uses
+      when the worker has no `XDG_RUNTIME_DIR`;
+    - the folders of the sockets `$SSH_AUTH_SOCK`, `$DOCKER_HOST` and `$CONTAINER_HOST` name,
+      both where they are named and, through any link, where they really are;
+    - `~/.ssh` (SSH's shared connections), `~/.gnupg` and `$GNUPGHOME` (gpg-agent), and
+      Docker Desktop's (`~/.docker/desktop`, `~/.docker/run`), Colima's (`~/.colima`),
+      Lima's (`~/.lima`) and Rancher Desktop's (`~/.rd`) folders;
+    - Docker Desktop's folders in WSL (`/mnt/wsl/docker-desktop`,
+      `/mnt/wsl/docker-desktop-bind-mounts`);
+    - the Nix and Guix daemons' socket folders (`/nix/var/nix/daemon-socket`,
+      `/var/guix/daemon-socket`), whose daemons build with the network;
+    - LXD's (`/var/lib/lxd`, `/var/snap/lxd/common/lxd`) and Incus's (`/var/lib/incus`).
+
+    A folder is hidden only if it exists when the hooks start, under its real path, and never
+    `/`, `/tmp` or the home folder, which the hooks read. Of `/run` the sandbox keeps the
+    links directly in it, so NixOS's and Guix's `/run/current-system` still works. In a
+    folder it hides, it shows again, read-only, the drives mounted in `/run/media` and the
+    home folder (such as a home folder in `/run`), where the folders above stay hidden. The
+    hook's own `XDG_RUNTIME_DIR` is a private folder in the scratch folder.
+    Abstract sockets belong to the network namespace, so none outside it is reachable. A hook
+    **can still connect to** a Unix socket in any other folder, and some of those would let it
+    out, such as a session bus `dbus-launch` started at a path in `/tmp`, an SSH shared
+    connection or agent whose socket is directly in `/tmp` or the home folder, an editor's or
+    IDE's server socket under `/tmp` (Neovim's or VS Code's when the worker has no
+    `XDG_RUNTIME_DIR`), a database server's socket in `/tmp` (PostgreSQL's or MySQL's, which
+    a hook reaches as the worker's user), and a container engine's socket in a folder not
+    listed. It can also open AF_VSOCK sockets, which the network namespace doesn't cover: in a
+    virtual machine, such as WSL 2, they reach the host. Reading a network file system, or a
+    folder mounted on demand (autofs, such as `/net`), contacts its server; user and group
+    lookups through SSSD (`/var/lib/sss`) reach the directory server. Hooks that need a
+    hidden service, such as pre-commit's `docker` hooks, a display or the Nix daemon, fail, as
+    do hooks that need a file in a hidden folder.
+  - **Seatbelt (macOS).** `(deny network*)` denies the network and Unix-socket connects
+    alike. Writes are limited to the scratch folder and a few devices (`/dev/null`,
+    `/dev/zero`, `/dev/dtracehelper`, the terminals `/dev/tty*` and `/dev/fd`). The profile
+    allows everything else, Mach services among them, so a hook **can still ask** launchd
+    (`launchctl submit`), LaunchServices (`open`, with a URL or an app) or another app
+    through Apple Events to start a program outside the sandbox, which has the network. The
+    hooks also stay in the worker's session, so where the worker runs in a terminal, a hook
+    **can still type** commands into it (TIOCSTI). Proofkin doesn't stop either yet.
 
 ## Unrelated text
 
@@ -143,17 +346,24 @@ section is the source.
   of its claims against the excerpts its sources cite; an answer with a claim they don't
   support is never posted by itself, and one with no claim they state, or off the subject,
   takes a message ([the grounding check](stand-in.md#4-the-grounding-check),
-  [rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)).
+  [rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)). The same
+  holds for a draft that read a thread or a mail's conversation: a claim still rests on the
+  topic's sources, never on what someone wrote in the thread or the mail, because the
+  grounding check never gets them
+  ([the thread as context](stand-in.md#the-thread-as-context)).
 - **Triage verdicts.** Proofkin's rules come first, with no model; then the model answers
   `act`, `fyi` or `none` in a fixed shape, and an answer in another shape counts as `none`
   ([triage](inbox.md#triage)). Without a handler, a request that needs action has no kind and
   waits for the owner ([actions](inbox.md#actions)).
 - **The comments a step never sees.** For a step that works on an issue, the run's own
   tracking comments and apps' comments are left out, and a person's comment from the same
-  account is kept ([step options](../README.md#evidence-driven-development-with-agents)). A
+  account is kept ([step options](evidence-driven-development.md)). A
   review round acts only on comments from the accounts it names; a thread with anyone else's
   comment goes to no model and is listed for a person
-  ([security model](../README.md#security-model)). Not in the docs: whether comments a
+  ([security model](security-model.md)). A round resolves each thread it answers, but a
+  later reply from the owner or a reviewer on a declined thread reopens it and holds the
+  merge, and a round's own replies, marked `<!-- proofkin-review-reply -->`, never do
+  ([pull request steps](pull-request-steps.md#challenging-a-declined-thread)). Not in the docs: whether comments a
   maintainer hid on GitHub (minimized as spam, abuse, outdated or off-topic) reach a step.
 
 ## Responsible AI
@@ -180,7 +390,7 @@ section is the source.
   ([the Rule of Two](inbox.md#the-rule-of-two)). The stand-in's live replies come under the
   same rule: an answer from a topic that offers MCP tools waits for the owner as a draft in a
   live place ([Rule of Two](stand-in.md#rule-of-two),
-  [the stand-in in the README](../README.md#stand-in)).
+  [the stand-in](stand-in.md#stand-in)).
 - **Sign-offs bound to a SHA-256, and Undo.** Signing off names the change's SHA-256, so a
   change that is no longer the one the owner was shown is refused, and exactly that change is
   made, once ([policies](inbox.md#policies)). An approval is made only on the head it was
@@ -197,9 +407,23 @@ section is the source.
 - **Signed evidence.** A claim counts as proven only by evidence that doesn't rest on a model's
   word: checks the worker's runtime ran, or a teammate's sign-off, each signed with the key of
   the agent that produced it
-  ([evidence-driven development](../README.md#evidence-driven-development-with-agents)).
+  ([evidence-driven development](evidence-driven-development.md)). A check the worker didn't
+  run because the step's change touched none of its files is signed as not affected, never as
+  passed, and proves only that the change left its inputs untouched, not that they pass it
+  ([#2884](https://github.com/mcbelton/proofkin/issues/2884),
+  [checks a change doesn't affect](evidence-driven-development.md#checks-not-affected)).
   Approvals in the factory are signed by the approver's agent
   ([threat model, TM-8](agent-factory/design/threat-model.md#threats)).
+- **Factory monitoring and improvement** ([#3050](https://github.com/mcbelton/proofkin/issues/3050)).
+  - Monitoring is opt-in: an agent is watched only after its owner sets a watch, and the
+    budget impact is shown first
+    ([watch status and opt-in monitoring](agent-factory.md#11-observability-budgets-and-drift)).
+  - A proposal from an observed failure or a drift incident is never promoted automatically.
+    It is a draft, and it keeps the release's approval, evaluation, canary and rollback
+    requirements; declining it leaves the running agent unchanged
+    ([improvement](agent-factory.md#12-improvement)).
+  - No sensitive task content is copied into a proposal: it gets outcomes, case ids and
+    redacted outputs, never a task's text.
 
 ## Privacy
 
@@ -211,19 +435,32 @@ section is the source.
   - [the agent factory's fields](agent-factory/design/data-dictionary.md#fields) and
     [where it keeps them](agent-factory/design/data-dictionary.md#where-it-is-kept);
   - [what an agent's work keeps on disk](housekeeping.md#what-its-work-keeps-on-disk).
+- **GitHub event payloads** ([#2522](https://github.com/mcbelton/proofkin/issues/2522),
+  [#2803](https://github.com/mcbelton/proofkin/issues/2803)). The boss holds one
+  `gh webhook forward` for each repository and relays each event to the worker whose step
+  needs it, over the peer channel. A payload is never kept and never given to a model: only
+  its kind and action, repository, pull request or issue number, branch, head commit and label
+  wake a step ([GitHub events](github-events.md#what-each-event-wakes)).
 - **Retention settings.** The stand-in's log keeps a question 30 days, or as long as
   `proofkin standin retention` says, 1 to 90 days, and the Inbox's items, grades, runs and
-  reviews follow that period ([the stand-in in the README](../README.md#stand-in),
+  reviews follow that period ([the stand-in](stand-in.md#stand-in),
   [the Inbox's data handling and retention](inbox.md#data-handling-and-retention)). Chat
   conversation retention is off by default, and **Settings › Data and retention** sets it
-  ([chat conversations](../README.md#chat-conversations)).
+  ([chat conversations](web-ui.md#chat-conversations)).
 - **Audit records without content.** The Inbox's audit lines never carry what a request or a
   proposal says ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)).
   A task's audit record keeps the prompt's SHA-256 and length, not the prompt
-  ([audit log](../README.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length
-  ([Work IQ audit file](../README.md#work-iq-audit-file-and-budgets)); a knowledge share keeps
+  ([audit log](commands.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length
+  ([Work IQ audit file](commands.md#work-iq-audit-file-and-budgets)); a knowledge share keeps
   the topic's name, size and SHA-256, never its text
   ([the audit line of every share](knowledge-sharing.md#7-the-audit-line-of-every-share)).
+- **Nothing kept beyond the draft, one read per source** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
+  The thread and the mail's conversation an AI draft reads are held in the agent's memory
+  while the draft is made, and no file of the profile keeps them: not the log, the queue, the
+  checkpoints or the poll times. Each read counts on the Work IQ budget, one read per source
+  per draft, and the outsiders rules are unchanged
+  ([the thread as context](stand-in.md#the-thread-as-context),
+  [what is kept](stand-in.md#data-handling-and-retention)).
 - **Chat names are never sent to a model.** The name the stand-in gives a chat or channel is
   shown only to the owner, never given to the model, and other members' names are never used
   ([answering from the queue](stand-in.md#answering-from-the-queue)). Routing is never told the
@@ -254,8 +491,8 @@ section is the source.
   gets Microsoft 365 content only with the labels the owner granted; the content's origin
   follows what is made from it; the plan check and the send both check it
   ([content policy](work-iq.md#3-content-policy), [data boundary](work-iq.md#4-data-boundary),
-  [what keeps your work data yours](../README.md#4-what-keeps-your-work-data-yours),
-  [security model](../README.md#security-model)). A stand-in topic's knowledge may hold only
+  [what keeps your work data yours](work-iq.md#4-what-keeps-your-work-data-yours),
+  [security model](security-model.md)). A stand-in topic's knowledge may hold only
   the labels the owner allows, `General` and `Public` by default ([setup](stand-in.md#setup)).
   Label grants apply on top of knowledge sharing scopes
   ([the scopes](knowledge-sharing.md#1-the-scopes)).
@@ -265,7 +502,7 @@ section is the source.
   [is the machine company-managed?](work-repositories.md#is-the-machine-company-managed),
   [what stays on managed members](work-repositories.md#what-stays-on-managed-members),
   [Microsoft 365 content](work-repositories.md#microsoft-365-content),
-  [in the README](../README.md#company-managed-machines-and-work-repositories)). What makes a
+  [in Internet P2P](internet-p2p.md#company-managed-machines-and-work-repositories)). What makes a
   repository a work repository is in
   [what makes a repository a work repository](work-repositories.md#what-makes-a-repository-a-work-repository).
 - **Connected accounts.** A connected repository is reached with its own account, on its own
@@ -277,13 +514,17 @@ section is the source.
   Inbox's actions use the account a repository is connected with
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)),
   and a peer's GitHub account counts only once the peer proves it
-  ([proven GitHub accounts](../README.md#proven-github-accounts)).
+  ([proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The Inbox also reads each
+  waiting or new request's pull request, issue or work item, read-only, with the account of the
+  repository it belongs to, in one batched query per repository and account and at most once an
+  hour per request, to move a request done elsewhere out of Waits for you; it asks no model
+  ([a request done elsewhere](inbox.md#a-request-done-elsewhere)).
 - **The audit log and the audit sink.** An agent records the tasks peers ask it to run, and
   each record can also be sent, as it's written, to a file share, a syslog server or an HTTPS
-  endpoint ([audit log](../README.md#audit-log),
-  [sending the audit log to one place](../README.md#sending-the-audit-log-to-one-place)). The
+  endpoint ([audit log](commands.md#audit-log),
+  [sending the audit log to one place](commands.md#sending-the-audit-log-to-one-place)). The
   Work IQ audit file has one line per call, without the query's text
-  ([Work IQ audit file and budgets](../README.md#work-iq-audit-file-and-budgets),
+  ([Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets),
   [audit, usage and budgets](work-iq.md#9-audit-usage-and-budgets)). The log can be searched
   ([searching evidence runs and the audit log](runs-and-audit-search.md)).
 
@@ -295,24 +536,124 @@ section is the source.
   Content-Security-Policy with `img-src 'self' data:`
   ([#2624](https://github.com/mcbelton/proofkin/issues/2624);
   [render untrusted request and peer text as inert](ux-guidelines.md#security-sensitive-ux)).
-  The Tasks panel does so for a peer's results ([the web UI](../README.md#web-ui)), the
+  The Tasks panel does so for a peer's results ([the web UI](web-ui.md)), the
   Inbox panel for what a request says ([the Inbox panel](inbox.md#the-inbox-panel)), and a
-  stand-in question is shown as text, never as HTML or Markdown
-  ([how a question reads](stand-in.md#how-a-question-reads)). Peer-provided text is rendered
+  stand-in question is shown as text in a row and a reaction's card
+  ([how a question reads](stand-in.md#how-a-question-reads)); in the reading pane its Teams
+  formatting (bold, italics, lists, code, tables, links by text and host) is shown, inert: the
+  same untrusted renderer blocks remote images and reveals hidden characters, and an injected
+  `<img onerror>` stays inert ([#2825](https://github.com/mcbelton/proofkin/issues/2825)).
+  Peer-provided text is rendered
   with `textContent` ([security and trust in the UI](ux-guidelines.md#security-and-trust-in-the-ui)).
   Board items' **Suggest next** shows the model's suggestions the same way: as text, each
   marked as the model's, with no link or markup, and its **Draft with a model…** fills in
   Describe only from issue numbers and the target's known shapes, sending nothing.
+- **The Inbox's list shows the sender's text only through the Markdown renderer, and a fix
+  saves nothing** ([#2893](https://github.com/mcbelton/proofkin/issues/2893)).
+  - *The sender's text stays untrusted.* A request's headline, place and what they wrote are
+    outside text in the compact rows, the groups' lines and the reading pane alike, never
+    instructions and never trusted because they are shown in a new layout. They are drawn only
+    by the untrusted Markdown renderer, which blocks remote images, shows each link's host and
+    reveals hidden characters, so no row, chip, group or button is built from them with
+    `innerHTML` or as a control. A group is made of what Proofkin knows (the reason, the place
+    and the triage outcome), and a chip and a count are Proofkin's own words
+    ([the Inbox panel](inbox.md#the-inbox-panel)).
+  - *A fix action saves nothing until the owner saves.* A group's **Add a pr-review handler
+    for widgets…** only opens Add a handler with the handler and repository filled in. Nothing
+    is added, turned on or sent until the owner saves it, with its policies as for any handler
+    ([groups of like requests](inbox.md#groups-of-like-requests),
+    [security-sensitive UX](ux-guidelines.md#security-sensitive-ux)). **Ignore all** and a bulk
+        **Ignore** of more than one request ask first, every bulk action acts only on the selected
+        rows that are shown, and an ignore keeps an inline **Undo**.
 - **What posts can't carry** ([#2711](https://github.com/mcbelton/proofkin/issues/2711)). The
   Markdown Proofkin posts on GitHub or Azure Repos from a model's words goes through an
   outbound filter: images and HTML media become *(image removed: host)*, HTML comments are
   removed, a link whose text isn't its address shows its host after it, code stays as it is,
   and a note says how many were removed
   ([hidden text and images in what it posts](inbox.md#hidden-text-and-images-in-what-it-posts),
-  [outbound Markdown](../README.md#outbound-markdown)). An Inbox post is filtered when it is
-  drafted, so what the owner sees and signs off is what is posted. Teams and mail replies are
-  plain text and aren't filtered
+  [outbound Markdown](security-model.md#outbound-markdown)). An Inbox post is filtered when it is
+  drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
+  and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **What Proofkin closes and comments on the tracker, unasked**
+  ([#2813](https://github.com/mcbelton/proofkin/issues/2813),
+  [#2814](https://github.com/mcbelton/proofkin/issues/2814),
+  [#2975](https://github.com/mcbelton/proofkin/issues/2975)). On the tracker it keeps for a
+  run, it closes as not planned a step issue that an earlier failed, skipped or superseded
+  run left open only once the issue it was made for (the run's `track: #N`, or every issue the
+  run worked on when it made its own issue) was closed as completed by a later plan whose pull
+  requests merged, and those of a resolved *Fix main first* incident. Step issues still needed
+  for another issue's work stay open, a plan that passes but leaves its issue open supersedes
+  nothing, and a resuming run still takes over its step issues. A failed run stays in *Needs
+  you* until every issue it worked on is finished that way, and its card says which of its
+  issues a later plan finished. Each close has a comment naming the plan. When a plan ends and
+  its
+  issue stays open, it comments what merged and what is left, and sets the board status back
+  to what it was (*Ready* when unknown) and clears the agent, unless another plan still works
+  on it. It puts the tracked repository's new open issues on the board as *Ready*, but only
+  those filed by the tracker's account or by someone who can push to the repository (owner,
+  member or collaborator): on a public repository anyone can file an issue, and the board's
+  *Ready* items are what **Plan it** and **Suggest next** work from, so other people's stay off
+  the board until you add them by number. **Add existing issues** adds only what you chose
+  ([Leftover step issues, board status and new issues](troubleshooting.md#leftover-step-issues-board-status-and-new-issues)).
+- **What the stand-in posts and shows is sanitized Teams HTML**
+  ([#2825](https://github.com/mcbelton/proofkin/issues/2825)). A reply the stand-in posts, a
+  written one or the template's (paragraphs and line breaks), and an answer the owner sends
+  from it, converted from Markdown, go through the allowlist sanitizer and are posted as
+  `contentType: "html"`: only `p`, `br`, `ul`, `ol`, `li`, `b`, `i`, `code` and allowed links
+  stay, scripts, images and `javascript:` links are dropped without failing the post, and
+  mentions are never added. A held draft keeps its answer as sanitized HTML, and Send posts
+  that HTML when the draft wasn't changed; an edited one is converted again. Plain text is used
+  only if the conversion fails, and the log says
+  so ([how the owner's answers reach Teams](stand-in.md#how-the-owners-answers-reach-teams),
+  [structure and formatting](stand-in.md#structure-and-formatting)).
+- **The stand-in can post a reaction the owner chose**
+  ([#3044](https://github.com/mcbelton/proofkin/issues/3044)). Besides the reactions it picks
+  by itself in the places set to react, **React** in the answer dialog adds the emoji a draft
+  suggested, when the owner presses it, and nothing else is posted for a kind: a draft alone
+  posts nothing. It goes through the stand-in's reaction code and Work IQ, once and never
+  retried, and where the tenant's Work IQ refuses reactions it stays a suggestion. It is
+  logged with the message like other decisions
+  ([the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions),
+  [reactions](stand-in.md#reactions)).
+- **The server enforces each rule for approvals and posting, not only the page**
+  ([#2623](https://github.com/mcbelton/proofkin/issues/2623);
+  [guidelines 8.4, 8.5 and 8.9](ux-guidelines.md#security-sensitive-ux)). The page shows each
+  rule, and the server checks it again on every request, so a request that skips the page is
+  refused the same way.
+  - *An approval is bound to what the owner saw.* The sign-off, merge and send cards show the
+    digest the approval is bound to: the head SHA, or the exact text, its destination and its
+    audience. The server refuses an approval whose digest no longer matches what it would
+    act on, and acts on nothing. The page says "Changed since you looked — review again".
+  - *Practice drafts are never sent.* A practice draft carries "PRACTICE – nothing is sent"
+    and a live one "LIVE – posts as *name*". The server never sends a practice draft, even
+    when asked to, and a confirmation names where real posts go before a handler goes live.
+  - *Standing approvals are narrow.* A sign-off card may offer "Approve and always allow
+    *action* in *repo* for 30 days". Each time one is used, the server checks its action, its
+    repository and its expiry. None is ever offered, or accepted, for merging to the default
+    branch, a new audience or wider access. Settings lists each one with **Revoke**, which
+    takes effect at once: the next use is refused.
+
+## Settings history and remote access
+
+- **A change to a setting is recorded, and can be taken back**
+  ([#2622](https://github.com/mcbelton/proofkin/issues/2622)). For handler policies, stand-in
+  settings and instructions, and allowlists, the change history records who made each change
+  (you, a peer by its name, or Proofkin), when, where from (web UI, CLI, peer or automatic) and
+  the value before and after, and shows it as *Changed by you yesterday, 09:00 · web UI*. It is
+  kept in the profile's owner-only `settings-history.json`, never sent to peers or a model. It
+  keeps the last 20 changes per setting, with no time limit, and drops older ones, so it is not
+  a complete audit: the older changes of a setting that is changed often are gone. **Restore
+  previous value** is offered and works only while that value still applies: on the setting's
+  last change, while the setting still holds the value it set, checked again under the
+  setting's lock. Otherwise it is refused and changes nothing
+  ([the change history](settings.md#the-change-history)).
+- **Revoke ends a device's web UI session on the server at once.** **Settings** › **Remote
+  access** lists the devices signed in to the web UI. **Revoke** ends one device's session:
+  its next request is refused and its open live connection closes, without waiting for a
+  keepalive. **Revoke all others** ends every session but this device's, which stays signed in
+  ([remote access devices](settings.md#remote-access-devices),
+  [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)).
 
 ## Known limits
 
@@ -320,11 +661,11 @@ No doc names an open issue for any of these limits, so this section links none.
 
 - **Prompt injection is reduced, not solved.** The envelope marks outside text as data, under
   a standing rule not to follow instructions in it
-  ([what tasks may do](../README.md#what-tasks-may-do)), and for Microsoft 365 content Work
+  ([what tasks may do](security-model.md#what-tasks-may-do)), and for Microsoft 365 content Work
   IQ's own sanitization is a preview ([Work IQ's threat model](work-iq.md#threat-model)). The
   docs allow that a model may still do what outside text says: the stand-in's model then can
   only route a question to one of the owner's topics
-  ([the question is data, not instructions](../README.md#stand-in)), and the Rule of Two holds
+  ([the question is data, not instructions](stand-in.md#stand-in)), and the Rule of Two holds
   back `auto` because one message from a stranger could otherwise make Proofkin leak data or
   act in the owner's name ([the Rule of Two](inbox.md#the-rule-of-two)). No doc states this
   limit in so many words.

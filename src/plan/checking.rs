@@ -73,6 +73,12 @@ pub enum Edit {
     AddHeader { header: &'static str, value: String },
     /// Removes a claim's line.
     RemoveClaim { claim: String },
+    /// Sets who runs a step (`#squad:folder`), as its line names them; a squad drops the
+    /// fallback squad it had.
+    SetTarget { step: String, target: String },
+    /// Replaces the whole plan with `text`, if the plan is still `from`, the text the check
+    /// read: one edited since keeps the edit, and its new check offers the fix again.
+    SetText { from: String, text: String },
 }
 
 /// A step name like `base` that `plan` doesn't use yet (base, base-2, ...).
@@ -422,6 +428,20 @@ pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
     }
     if !peer.capabilities.contains(&step.provider) {
         return Some(format!("{} doesn't serve {}", peer.name, step.provider));
+    }
+    // A deployed agent runs only its own release, never the one the step is pinned to.
+    if let Some(why) = super::releases::deployed_refusal(step, peer) {
+        return Some(why);
+    }
+    // A worker from before it would run a task that only reads with all the access it has.
+    if step.read_only && peer.older_than(crate::llm::READ_ONLY_SINCE) {
+        return Some(format!(
+            "{} runs v{}: it would run its task with all its access in the folder (v{} runs a \
+             task that only reads read-only)",
+            peer.name,
+            peer.version.as_deref().unwrap_or_default(),
+            crate::llm::READ_ONLY_SINCE
+        ));
     }
     let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
     let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
@@ -917,6 +937,8 @@ pub fn preflight(
             }),
     );
     let mut m365_refused: Vec<(String, String, EndpointId, super::M365Refusal)> = Vec::new();
+    // What each pinned step's release is (#3048): shown after the problems.
+    let mut releases_shown: Vec<Problem> = Vec::new();
     let mut report = |step: Option<&Step>, error: bool, message: String| {
         problems.push(Problem {
             step: step.map(|s| s.id.clone()),
@@ -1000,6 +1022,25 @@ pub fn preflight(
             && let Some(why) = agent.deprecated
         {
             report(Some(own), false, why);
+        }
+        // The release a pinned step runs as, as its run resolves and sends it (#3048).
+        if super::releases::pinned(own).is_some()
+            && let Ok(Some(release)) = super::releases::resolve(skills, own)
+        {
+            releases_shown.push(Problem {
+                step: Some(own.id.clone()),
+                claim: None,
+                code: Some("agent-release"),
+                error: false,
+                info: true,
+                details: Vec::new(),
+                message: format!(
+                    "it runs agent release {} ({})",
+                    release.label(),
+                    release.provenance()
+                ),
+                fixes: Vec::new(),
+            });
         }
         let prose = without_code_spans(&step.prompt);
         if let Some(word) = prose.split_whitespace().find(|w| is_option(w)) {
@@ -1471,6 +1512,7 @@ pub fn preflight(
     problems.extend(super::os_runs::warnings(plan, peers, squads, recipients));
     // Reviews told to change nothing whose checks can fail (#2531).
     problems.extend(super::review_fixes::plan_notes(plan));
+    problems.extend(releases_shown);
     problems
 }
 
@@ -2559,6 +2601,70 @@ ship after build pr #any:app",
                  needs full access"
             )
         );
+    }
+
+    /// Issue #2523: the whole plan check passes a plan whose model step has `verify=hooks` on a
+    /// worker with full access in the folder, though the folder has no check of that name, and
+    /// refuses it, saying why, where the worker has less access.
+    #[test]
+    fn the_plan_check_passes_a_plan_whose_step_has_verify_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let plan = Plan::parse("fix @w:app verify=hooks Fix the parser").unwrap();
+        let mut worker = any_peer("w", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        worker.shares[0].checks.clear();
+        let check = |peer: &PeerInfo| -> Vec<Problem> {
+            let squads = SquadStore::default();
+            let peers = std::slice::from_ref(peer);
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+        };
+
+        let found = check(&worker);
+        assert!(found.is_empty(), "{found:?}");
+
+        worker.shares[0].access = Access::WorkspaceWrite;
+        let found = check(&worker);
+        assert!(
+            found.iter().any(|p| p.error
+                && p.step.as_deref() == Some("fix")
+                && p.message.contains(
+                    "check hooks runs the repository's own git hooks, so it needs full access"
+                )),
+            "{found:?}"
+        );
+    }
+
+    /// Issue #2618: a step that only reads (`access=read`) goes only to a member whose release
+    /// runs its task read-only (v0.56.26 or later); an older one would run it with all the
+    /// access it has in the folder.
+    #[test]
+    fn a_step_that_only_reads_goes_only_to_a_member_that_runs_it_read_only() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        let step = Plan::parse("ask @worker:app access=read What does it do?")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert!(step.read_only);
+        for version in [None, Some("0.56.26"), Some("0.100.0")] {
+            worker.version = version.map(str::to_owned);
+            assert_eq!(unable(&step, &worker), None, "{version:?}");
+        }
+        worker.version = Some("0.56.25".into());
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some(
+                "worker runs v0.56.25: it would run its task with all its access in the folder \
+                 (v0.56.26 runs a task that only reads read-only)"
+            )
+        );
+        let full = Plan::parse("ask @worker:app What does it do?")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(unable(&full, &worker), None);
     }
 
     #[test]

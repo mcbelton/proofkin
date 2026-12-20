@@ -13,6 +13,9 @@ import { planEditorFooter } from "../ux/plan-editor.mjs";
 import { standinLayout } from "../ux/standin.mjs";
 import { boardItemsFlow } from "../ux/board-items.mjs";
 import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
+import { CHANGED_WORDS, staleShown, watchStale } from "../ux/stale-approvals.mjs";
+import { PARTS, PAUSE_NAME, liveView, pauseFindings, staleFindings, waitingCount } from "../ux/live-data.mjs";
+import { PageErrors } from "../ux/page-errors.mjs";
 
 test.use({ viewport: { width: 1024, height: 768 } });
 
@@ -172,6 +175,198 @@ test.describe("target size (rule 2)", () => {
   });
 });
 
+test.describe("status vocabulary (rule 7)", () => {
+  /** A page whose set has Failed (✕), Running (▸) and Done (✓), drawn as ui/app.css draws
+   * them, and the chips `chips` ({ key, word, icon, style }). */
+  async function chips(page, list) {
+    const chip = ({ key, word, icon, style = "" }) => `<span class="status ${key}" data-status="${key}" style="${style}">`
+      + `<span class="status-icon" data-glyph="${icon}" aria-hidden="true"></span>${word}</span> `;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; }
+        .status { display: inline-flex; gap: 5px; padding: 1px 8px; }
+        .status-icon::before { content: attr(data-glyph) / ""; }
+        .status.failed { color: #a00; } .status.running { color: #005; } .status.done { color: #060; }</style>
+      <script>function statusSet() { return [
+        { key: "failed", word: "Failed", glyph: "✕" }, { key: "running", word: "Running", glyph: "▸" },
+        { key: "done", word: "Done", glyph: "✓" },
+      ]; }</script></head><body><main>${list.map(chip).join("")}</main></body></html>`);
+    const { failures } = await uxFailures(page, { root: "body" });
+    return failures.filter((f) => f.rule === 7);
+  }
+
+  test("passes chips that each say their status's word and draw its icon", async ({ page }) => {
+    expect(await chips(page, [
+      { key: "failed", word: "Failed", icon: "✕" }, { key: "running", word: "Running", icon: "▸" },
+      { key: "done", word: "Done", icon: "✓" }, { key: "done", word: "Done", icon: "✓" },
+    ])).toEqual([]);
+  });
+
+  test("catches a status the set doesn't have, a synonym, a wrong icon and an icon two words share", async ({ page }) => {
+    const failures = await chips(page, [
+      { key: "passed", word: "Passed", icon: "✓" },
+      { key: "done", word: "Finished", icon: "✓" },
+      { key: "running", word: "Running", icon: "✕" },
+      { key: "failed", word: "Failed", icon: "✕" },
+    ]);
+    expect(failures.map((f) => f.check).sort()).toEqual(["status-icon", "status-shared", "status-unknown", "status-word"]);
+    expect(failures.find((f) => f.check === "status-unknown").measurement).toContain('data-status "passed" isn');
+    expect(failures.find((f) => f.check === "status-word").measurement).toBe('says "Finished", not "Done"');
+    expect(failures.find((f) => f.check === "status-icon").measurement).toBe('draws "✕", not Running\'s "▸"');
+    expect(failures.find((f) => f.check === "status-shared").measurement).toBe('Failed and Running both draw "✕"');
+  });
+
+  test("catches one word drawn in two colors on one screen", async ({ page }) => {
+    const failures = await chips(page, [
+      { key: "done", word: "Done", icon: "✓" }, { key: "done", word: "Done", icon: "✓", style: "color: #a00" },
+    ]);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ check: "status-look", rule: 7 });
+    expect(failures[0].measurement).toMatch(/^Done is drawn with 2 colors on this screen: /);
+  });
+});
+
+test.describe("live data (rules 5 and 11)", () => {
+  const LIVE_NOW = "Live · updated just now";
+  const part = (stamp, { list = "One Two", cards = 2, failed = 0 } = {}) => ({ list, cards, failed, stamp });
+  /** A view as liveView reads it: every part with `stamp`, unless `parts` says otherwise. */
+  const viewOf = ({ pressed = "false", waiting = null, stamp = LIVE_NOW, parts = {}, banners = [] } = {}) => ({
+    control: { pressed, waiting },
+    parts: { feed: part(stamp), Tasks: part(stamp), "evidence runs": part(stamp), ...parts },
+    banners,
+  });
+  const BANNER = {
+    element: "div#live-banner.live-banner", statuses: ["lost_contact"],
+    text: "Lost contact Reconnecting… What the page shows is from 12:00, and updates once the agent answers again.",
+  };
+  const checks = (findings) => findings.map((f) => `${f.check} ${f.element}`).sort();
+
+  test("reads the pause, each part's stamp, cards and Failed chips, and a banner once with its parts", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><main>
+      <button aria-pressed="true" aria-describedby="waiting">Pause live updates</button>
+      <span id="waiting">Paused · 3 updates waiting</span>
+      <p id="feed-live">Paused · 1 update waiting</p>
+      <div id="feed"><div>One</div> <div>Two <span class="status failed" data-status="failed">Failed</span></div></div>
+      <p id="tasks-live" hidden>Live · updated just now</p><ol id="task-list"></ol>
+      <div class="live-banner" id="live-banner"><span class="status lost_contact" data-status="lost_contact">Lost contact</span>
+        <span class="live-banner-text">Reconnecting… What the page shows is from 12:00.</span></div>
+      <div class="other-banner" hidden>Reconnecting…</div>
+    </main></body></html>`);
+    const read = await page.evaluate(liveView, { parts: PARTS, name: PAUSE_NAME });
+    expect(read.control).toEqual({ pressed: "true", waiting: "Paused · 3 updates waiting" });
+    expect(read.parts.feed).toEqual({ list: "One Two Failed", cards: 2, failed: 1, stamp: "Paused · 1 update waiting" });
+    expect(read.parts.Tasks).toEqual({ list: "", cards: 0, failed: 0, stamp: null });
+    expect(read.parts["evidence runs"]).toEqual({ list: null, cards: 0, failed: 0, stamp: null });
+    expect(read.banners).toEqual([{
+      element: "div#live-banner.live-banner", statuses: ["lost_contact"],
+      text: "Lost contact Reconnecting… What the page shows is from 12:00.",
+    }]);
+    expect(waitingCount("Paused · no updates waiting")).toBe(0);
+    expect(waitingCount("Paused · 12 updates waiting")).toBe(12);
+    expect(waitingCount(LIVE_NOW)).toBeNull();
+  });
+
+  const pause = {
+    start: viewOf(),
+    pressed: viewOf({ pressed: "true", waiting: "Paused · no updates waiting", stamp: "Paused · no updates waiting" }),
+    held: viewOf({ pressed: "true", waiting: "Paused · 2 updates waiting", stamp: "Paused · 1 update waiting" }),
+    resumed: viewOf({ parts: { feed: part(LIVE_NOW, { list: "One Two A message that waited", cards: 3 }) } }),
+    runsReadPaused: 0, runsReadResumed: 1, sent: { count: 2, feedText: "A message that waited" },
+  };
+
+  test("rule 5 passes a pause that holds every part, counts what waits and shows it on Resume", () => {
+    expect(pauseFindings(pause)).toEqual([]);
+  });
+
+  test("rule 5 catches a page with no pause, or one that isn't pressed", () => {
+    expect(pauseFindings({ start: { ...viewOf(), control: null } })).toMatchObject([
+      { check: "pause-control", rule: 5, element: 'button "Pause live updates"' },
+    ]);
+    expect(checks(pauseFindings({ ...pause, pressed: viewOf({ pressed: "false" }) }))).toEqual([
+      'pause-control button "Pause live updates"', 'paused-count button "Pause live updates"',
+    ]);
+  });
+
+  test("rule 5 catches a part that moved or was read while paused, and a count short of what came", () => {
+    const findings = pauseFindings({
+      ...pause,
+      held: viewOf({
+        pressed: "true", waiting: "Paused · 1 update waiting", stamp: "Paused · 1 update waiting",
+        parts: { Tasks: part("Live · updated just now", { list: "One Two running 5s" }) },
+      }),
+      runsReadPaused: 1,
+    });
+    expect(checks(findings)).toEqual([
+      "moved-while-paused #runs-list", "moved-while-paused #task-list", "paused-count #tasks-live",
+      'paused-count button "Pause live updates"',
+    ]);
+    expect(findings.find((f) => f.element === "#task-list").measurement)
+      .toBe('the Tasks changed while paused: "One Two" became "One Two running 5s"');
+  });
+
+  test("rule 5 catches a Resume that leaves the page paused or doesn't show what waited", () => {
+    const findings = pauseFindings({
+      ...pause,
+      resumed: viewOf({ pressed: "true", waiting: "Paused · 2 updates waiting", parts: { feed: part("Paused · 1 update waiting") } }),
+      runsReadResumed: 0,
+    });
+    expect(checks(findings)).toEqual([
+      "resume #feed", "resume #feed-live", "resume #runs-list", 'resume button "Pause live updates"',
+      'resume button "Pause live updates"',
+    ]);
+  });
+
+  const stale = {
+    live: viewOf(),
+    lost: viewOf({ stamp: "Last seen 12:00", banners: [BANNER] }),
+    back: viewOf(),
+    stale: viewOf({ stamp: "Live · updated 12:00" }),
+    returned: viewOf(),
+    refetched: true,
+  };
+
+  test("rule 11 passes stamps that say how fresh each part is, Last seen under one Reconnecting… banner, and its end", () => {
+    expect(staleFindings(stale)).toEqual([]);
+  });
+
+  test("rule 11 catches lost contact shown as Failed, two banners, a missing Last seen and cards that went", () => {
+    const failedBanner = { element: "div.toast-banner", statuses: ["failed"], text: "Failed Reconnecting…" };
+    const findings = staleFindings({
+      ...stale,
+      lost: viewOf({
+        stamp: "Last seen 12:00", banners: [BANNER, failedBanner],
+        parts: {
+          feed: part(LIVE_NOW),
+          Tasks: part("Last seen 12:00", { cards: 1 }),
+          "evidence runs": part("Last seen 12:00", { failed: 1 }),
+        },
+      }),
+    });
+    expect(checks(findings)).toEqual([
+      "last-seen #feed-live", "last-seen #task-list", "lost-as-failed #runs-list", "lost-as-failed div.toast-banner",
+      "lost-banner div.toast-banner", "lost-banner div.toast-banner",
+    ]);
+    expect(findings.every((f) => f.rule === 11)).toBe(true);
+    expect(staleFindings({ ...stale, lost: viewOf({ stamp: "Last seen 12:00" }) })).toMatchObject([
+      { check: "lost-banner", element: "the page", measurement: "the stream lost, no banner says Reconnecting…" },
+    ]);
+  });
+
+  test("rule 11 catches a banner that stays, a stale just now and a hidden tab that doesn't read again", () => {
+    const findings = staleFindings({
+      ...stale,
+      live: viewOf({ parts: { Tasks: part(null) } }),
+      back: viewOf({ banners: [BANNER], parts: { feed: part("Last seen 12:00") } }),
+      stale: viewOf({ parts: { "evidence runs": part(LIVE_NOW) }, stamp: "Live · updated 12:00" }),
+      returned: viewOf({ parts: { Tasks: part("Live · updated 12:00") } }),
+      refetched: false,
+    });
+    expect(checks(findings)).toEqual([
+      "banner-stays #feed-live", "banner-stays div#live-banner.live-banner", "hidden-return #tasks-live",
+      "hidden-return the page", "live-stamp #runs-live", "live-stamp #tasks-live",
+    ]);
+  });
+});
+
 test.describe("focus not obscured (rule 3)", () => {
   /** A pane 200 px tall that scrolls under its sticky footer (60 px), with `css` of its own, a
    * field at its top and one under the footer. */
@@ -198,6 +393,19 @@ test.describe("focus not obscured (rule 3)", () => {
   test("leaves it alone when the pane's scroll padding keeps it above the footer, and puts focus and scroll back", async ({ page }) => {
     expect(await pane(page, "scroll-padding-bottom: 64px")).toEqual([]);
     expect(await page.evaluate(() => [document.querySelector("#pane").scrollTop, document.activeElement === document.body])).toEqual([0, true]);
+  });
+
+  test("leaves alone a control laid out beside the scroller it sits in, as the Inbox's reading pane is", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; }</style></head><body><main>
+      <div style="position: relative; height: 200px">
+        <div id="rows" style="width: 40%; height: 100%; overflow-y: auto">
+          <button type="button" id="row">Row</button>
+          <div style="height: 400px"></div>
+          <div style="position: absolute; top: 0; right: 0; width: 55%"><button type="button" id="read">Read</button></div>
+        </div>
+      </div></main></body></html>`);
+    expect(await focusFailures(page, { root: "body" })).toEqual([]);
   });
 
   test("fails a control out of view only when each move to it leaves it so, not when the page moved once on its own", async ({ page }) => {
@@ -271,6 +479,24 @@ test.describe("rules: what fails, what is known and what only reports", () => {
     expect(sorted.failing).toEqual([]);
     expect(describeNotFailing(sorted, "Tasks at 390 px, light")).toMatch(/^known finding not seen, rule 2, Tasks at 390 px, light: Pin is 16 px\./);
   });
+
+  test("rules 5 and 11 gate: their findings fail the check", () => {
+    const live = { screen: "Live data: stale and lost", width: 1440, theme: "light" };
+    const findings = [
+      { ...live, check: "moved-while-paused", rule: 5, element: "#feed", measurement: "the feed changed while paused" },
+      { ...live, check: "lost-as-failed", rule: 11, element: "#runs-list", measurement: "shows 1 Failed, not 0" },
+    ];
+    expect(classify(findings, live).failing).toEqual(findings);
+  });
+
+  test("rules 13 and 14 gate: their findings fail the check", () => {
+    const inbox = { screen: "Inbox: a sign-off refused as changed", width: 1024, theme: "dark" };
+    const findings = [
+      { ...inbox, check: "trust-signable", rule: 13, element: 'button.btn.small "Approve"', measurement: "is a practice card's sign-off" },
+      { ...inbox, check: "stale-retry", rule: 14, element: 'button.btn.small "Retry"', measurement: "still offers Retry" },
+    ];
+    expect(classify(findings, inbox).failing).toEqual(findings);
+  });
 });
 
 test.describe("untrusted rendering (rule 12)", () => {
@@ -317,6 +543,112 @@ test.describe("untrusted rendering (rule 12)", () => {
   test("leaves alone a CSP whose img-src is 'self' data:", () => {
     expect(cspFailures(["default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'"])).toEqual([]);
     expect(cspFailures(["frame-ancestors 'none'", "img-src data: 'SELF'"])).toEqual([]);
+  });
+});
+
+test.describe("trust labels (rule 13)", () => {
+  const ICON = '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>';
+  /** A trust label as trustLabel() in ui/app/10-core.js draws it, of `kind` saying `words`, its
+   * icon left out with `bare`. */
+  const label = (kind, words, bare = false) => `<p class="trust-label trust-${kind}" data-trust="${kind}">${bare ? "" : ICON}<span>${words}</span></p>`;
+  const PRACTICE = label("practice", "PRACTICE – nothing is sent");
+  const LIVE = label("live", "LIVE – posts as alice");
+  const DRAFT = label("draft", "Draft – nothing sent · to pull request acme/app#12");
+  /** An Inbox card at `state` with `labels`, its text, and a sign-off, `disabled` or not. */
+  const card = (state, labels, disabled = false) => `<ul><li class="inbox-proposal" data-proposal="7b8c9d0e-1" data-state="${state}">
+    <p>Review</p>${labels}<div class="inbox-proposal-change"><pre>The passkey flow reads well.</pre></div>
+    <button type="button" class="btn small primary inbox-sign-off"${disabled ? " disabled" : ""}>Post the review</button></li></ul>`;
+  const trust = (failures) => failures.filter((f) => f.check.startsWith("trust-"));
+
+  test("catches a label without its icon, or of an unknown kind, and one inside the drafted text", async ({ page }) => {
+    const failures = trust(await found(page, `<ul><li class="inbox-proposal" data-state="done">
+      ${label("ai", "Posted by Alice (AI) for you", true)}${label("robot", "Robot")}
+      <div class="inbox-proposal-change">${LIVE}<pre>Done.</pre></div></li></ul>`));
+    expect(failures).toEqual([
+      expect.objectContaining({ check: "trust-look", rule: 13, element: expect.stringContaining('[data-trust="ai"]'), measurement: expect.stringContaining("draws no icon") }),
+      expect.objectContaining({ check: "trust-look", rule: 13, element: expect.stringContaining('[data-trust="robot"]'), measurement: expect.stringContaining('is of kind "robot"') }),
+      expect.objectContaining({ check: "trust-inside", rule: 13, element: expect.stringContaining('[data-trust="live"]'), measurement: expect.stringContaining("is inside the drafted text") }),
+    ]);
+  });
+
+  test("catches a card that waits on you without its labels, a practice card's sign-off, and labels in other words", async ({ page }) => {
+    const unlabelled = trust(await found(page, card("asking", "")));
+    expect(unlabelled.map((f) => [f.check, f.measurement])).toEqual([
+      ["trust-missing", "waits on you (asking) with no PRACTICE or LIVE label"],
+      ["trust-missing", "waits on you (asking) with no draft label"],
+    ]);
+    const signable = trust(await found(page, card("practice", PRACTICE + DRAFT)));
+    expect(signable).toEqual([expect.objectContaining({
+      check: "trust-signable", rule: 13, element: expect.stringContaining('button.btn.small "Post the review"'),
+    })]);
+    const both = trust(await found(page, card("asking", PRACTICE + LIVE + DRAFT, true)));
+    expect(both.map((f) => f.check)).toEqual(["trust-both"]);
+    const worded = trust(await found(page, card("asking", label("practice", "Practice") + label("live", "Posts as alice") + label("draft", "Draft"), true)));
+    expect(worded.map((f) => [f.check, f.measurement])).toEqual([
+      ["trust-words", 'says "Practice", not "PRACTICE – nothing is sent"'],
+      ["trust-words", 'says "Posts as alice", which doesn\'t start "LIVE – "'],
+      ["trust-words", 'says "Draft", not that nothing is sent'],
+      ["trust-both", "has 1 PRACTICE and 1 LIVE labels, not one of them"],
+    ]);
+    const chat = trust(await found(page, '<ul><li class="chat-action" data-chat-action="a1" data-state="draft"><h4>Send a mail</h4></li></ul>'));
+    expect(chat).toEqual([expect.objectContaining({ check: "trust-missing", element: expect.stringContaining('[data-chat-action="a1"]'), measurement: "is a draft with no draft label" })]);
+  });
+
+  test("leaves alone cards with their labels, a practice one with no sign-off to press", async ({ page }) => {
+    expect(trust(await found(page, card("practice", PRACTICE + DRAFT, true)))).toEqual([]);
+    expect(trust(await found(page, card("asking", LIVE + DRAFT + label("ai", "AI draft: it posts with the label Alice (AI)"))))).toEqual([]);
+    expect(trust(await found(page, `<ul><li class="chat-action" data-chat-action="a1" data-state="draft">
+      ${label("draft", "AI draft – nothing sent · for ben@contoso.example")}</li></ul>`))).toEqual([]);
+  });
+});
+
+test.describe("stale approvals (rule 14)", () => {
+  const APP = "http://ux.test";
+  /** A page whose card has `alert` as its alert and `buttons` as its buttons. */
+  const cardPage = (alert, buttons = "") => `<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><main>
+    <ul><li class="inbox-proposal" data-proposal="7b8c9d0e-2"><p>Post the comment</p>
+    <p class="form-error" id="said" role="alert">${alert}</p>${buttons}</li></ul></main></body></html>`;
+  const refused = ["/api/inbox/runs/7b8c9d0e/proposals/2/sign-off"];
+
+  test("catches a refusal as changed the page doesn't say is changed, and a card that offers its Retry", async ({ page }) => {
+    await page.setContent(cardPage("it changed since you were shown it"));
+    expect(await page.evaluate(staleShown, { refused, words: CHANGED_WORDS })).toEqual([{
+      check: "stale-unsaid", rule: 14, element: "the screen",
+      measurement: `the agent refused ${refused[0]} as changed, and no alert on the screen says "${CHANGED_WORDS}"`,
+    }]);
+    await page.setContent(cardPage(`${CHANGED_WORDS}: it changed since you were shown it`,
+      '<button type="button" class="btn small" data-inbox-focus="7b8c9d0e-2-retry">Retry</button>'));
+    expect(await page.evaluate(staleShown, { refused, words: CHANGED_WORDS })).toEqual([expect.objectContaining({
+      check: "stale-retry", rule: 14, element: "button.btn.small",
+    })]);
+  });
+
+  test("leaves alone a card that says it changed and asks for a new look", async ({ page }) => {
+    await page.setContent(cardPage(`${CHANGED_WORDS}: it changed since you were shown it`,
+      '<button type="button" class="btn small primary">Post the comment</button>'));
+    expect(await page.evaluate(staleShown, { refused, words: CHANGED_WORDS })).toEqual([]);
+    expect(await page.evaluate(staleShown, { refused: [], words: CHANGED_WORDS })).toEqual([]);
+  });
+
+  test("watches what the agent refuses as changed, and a screen that should refuse one and didn't", async ({ page }) => {
+    await page.route(`${APP}/**`, (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === refused[0]) return route.fulfill({ status: 409, json: { error: "it changed since you were shown it", reason: "changed" } });
+      if (pathname === "/api/busy") return route.fulfill({ status: 409, json: { error: "it is being made" } });
+      return route.fulfill({ contentType: "text/html", body: cardPage("") });
+    });
+    await page.goto(`${APP}/`);
+    const post = (path) => Promise.all([page.waitForResponse(`${APP}${path}`), page.evaluate((p) => fetch(p, { method: "POST" }).then((r) => r.status), path)]);
+    const unseen = watchStale(page, { expected: true });
+    await post("/api/busy");
+    expect(await unseen.failures()).toEqual([expect.objectContaining({ check: "stale-unseen", rule: 14 })]);
+    const unsaid = watchStale(page);
+    await post(refused[0]);
+    expect(await unsaid.failures()).toEqual([expect.objectContaining({ check: "stale-unsaid", rule: 14, measurement: expect.stringContaining(refused[0]) })]);
+    const said = watchStale(page, { expected: true });
+    await post(refused[0]);
+    await page.evaluate((words) => { document.querySelector("#said").textContent = `${words}: it changed since you were shown it`; }, CHANGED_WORDS);
+    expect(await said.failures()).toEqual([]);
   });
 });
 
@@ -904,6 +1236,47 @@ test.describe("Board items' label chips (#2812)", () => {
       check: "board-items", element: 'the label "bug" in the card of #105 Fix the flaky upload test on Window',
       measurement: 'says "bug", not what it is and its name ("priority P1", "label docs")',
     }]);
+  });
+});
+
+test.describe("page errors", () => {
+  /** Serves a page from a made-up host: `/` loads `scripts` in order, each answered by `served`
+   * (its body, or null for a 404); any other path is a 404. Returns the watcher on its context. */
+  async function servedPage(page, scripts, served) {
+    const errors = new PageErrors();
+    errors.watch(page.context());
+    await page.route("http://ux-self-test.invalid/**", (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === "/") {
+        const tags = scripts.map((name) => `<script defer src="/${name}?v=1"></script>`).join("");
+        return route.fulfill({ contentType: "text/html", body: `<!doctype html><html lang="en"><head><title>Page errors</title>${tags}</head><body><main>Page</main></body></html>` });
+      }
+      const body = served[pathname.slice(1)];
+      return body == null ? route.fulfill({ status: 404, body: "" }) : route.fulfill({ contentType: "text/javascript", body });
+    });
+    await page.goto("http://ux-self-test.invalid/");
+    return errors;
+  }
+
+  test("fails on an uncaught error and on a script that fails to load, naming each, and only lists console errors", async ({ page }, testInfo) => {
+    const errors = await servedPage(page, ["broken.js", "gone.js"], {
+      "broken.js": 'console.error("an expected failed request"); throw new Error("a bundle that breaks the page");',
+    });
+    await expect.poll(() => errors.failures.join("\n")).toContain("a bundle that breaks the page");
+    await expect.poll(() => errors.failures.join("\n")).toContain("the script http://ux-self-test.invalid/gone.js failed to load: HTTP 404");
+    expect(errors.failures).toHaveLength(2);
+    expect(errors.consoleLines().join("\n")).toContain("an expected failed request");
+    await expect(errors.report(testInfo)).rejects.toThrow(/^the page broke: 2 uncaught error\(s\) or script\(s\) that failed to load/);
+  });
+
+  test("passes a page whose scripts load and run, though it logs console errors", async ({ page }, testInfo) => {
+    const errors = await servedPage(page, ["fine.js"], {
+      "fine.js": 'console.error("an offline test peer"); fetch("/missing").catch(() => {}); document.body.dataset.ran = "yes";',
+    });
+    await expect(page.locator("body")).toHaveAttribute("data-ran", "yes");
+    await expect.poll(() => errors.consoleLines().join("\n")).toContain("an offline test peer");
+    expect(errors.failures).toEqual([]);
+    await errors.report(testInfo);
   });
 });
 

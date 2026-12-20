@@ -598,6 +598,8 @@ impl TeamRunner {
             retro: crate::retro::Trace::new(&plan),
             // Where its steps' time, tokens and retries go, kept here only (#2267).
             ledger: crate::run_ledger::Ledger::open(&self.profile.runs_dir(), &run_id, None),
+            // Its pinned steps' releases, as its plan was prepared with them (#3048).
+            skills: Some(skills),
             ..RunContext::default()
         };
         let finals = crate::plan::run_plan_reporting(
@@ -791,6 +793,7 @@ pub fn sub_step(step: &Step, state: &StepState) -> SubStep {
                 .unwrap_or_default()
         ),
         after: step.after.clone(),
+        state: Some(crate::status::Status::of_step(state).key().to_owned()),
         ..SubStep::default()
     };
     let nested = |e: &Option<crate::evidence::Evidence>| {
@@ -1118,5 +1121,28 @@ mod tests {
             ),
             "{again}"
         );
+    }
+
+    /// Issue #2620: a team step reported upward carries its closed-set status, so one whose
+    /// peer went away says lost_contact where its status, for older bosses, says failed.
+    #[test]
+    fn a_team_step_whose_peer_went_away_is_reported_as_lost_contact_not_failed() {
+        let plan = Plan::parse("dev @alice:app do it").unwrap();
+        let failed = |machine_stop: Option<&str>| StepState::Failed {
+            peer: Some("alice".into()),
+            error: "connection to alice closed".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: machine_stop.map(str::to_owned),
+        };
+        let gone = sub_step(&plan.steps[0], &failed(Some("connection to alice closed")));
+        assert_eq!(
+            (gone.status.as_str(), gone.state.as_deref()),
+            ("failed", Some("lost_contact"))
+        );
+        let own = sub_step(&plan.steps[0], &failed(None));
+        assert_eq!(own.state.as_deref(), Some("failed"));
     }
 }

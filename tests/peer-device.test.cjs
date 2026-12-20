@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Node, document, mount } = require("./fake-page.cjs");
-const { loadApp, slice } = require("./app-loader.cjs");
+const { loadApp, slice, statement } = require("./app-loader.cjs");
 
 const index = fs.readFileSync(path.join(__dirname, "..", "ui", "index.html"), "utf8");
 mount(index, "section", 'class="card" aria-labelledby="peers-h"');
@@ -20,7 +20,7 @@ mount(index, "section", 'class="card" aria-labelledby="trust-h"');
 
 const live = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const state = { me: live.me, peers: live.peers, trusted: live.trusted, tasks: [] };
-const sandbox = Object.assign(loadApp({}), {
+const sandbox = Object.assign(loadApp({}, statement("const ACCESS_SHORT =")), {
   document, Node, state,
   avatar: () => null,
   loadBadge: () => null,

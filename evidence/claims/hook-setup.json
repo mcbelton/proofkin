@@ -3,14 +3,32 @@
     {
       "id": "HOOK-SETUP-DETECT",
       "area": "shared folders",
-      "claim": "Proofkin says which git hook setup a repository has, reading its files only (a working tree, or a commit's tree through git cat-file) and running none of them: pre-commit (.pre-commit-config.yaml), husky (hook files in .husky/), lefthook (lefthook.yml, .lefthook.yml and their other config names) and a core.hooksPath its clone's config sets that names a folder with hook files committed in the tree. A repository can have none of them or more than one. Scripts only in a clone's .git/hooks are no setup, nor is the .no-hooks folder Proofkin's own git commands name, or a hooks folder outside the repository. For each setup it says the tool it needs (pre-commit, lefthook, or Node for husky) and whether this machine has it on PATH, and for pre-commit whether pre-commit's cache has the hook environments its config needs; each one missing is reported with how to install it, and that hooks can be left out of verify: instead. Connect a repository's checks stage and proofkin doctor --profile say it for each folder.",
+      "claim": "Proofkin says which git hook setup a repository has, reading its files only (a working tree, or a commit's tree through git cat-file) and running none of them: pre-commit (.pre-commit-config.yaml), husky (hook files in .husky/), lefthook (lefthook.yml, .lefthook.yml and their other config names, or only a local config such as lefthook-local.yml) and a core.hooksPath its clone's config sets that names a folder with hook files committed in the tree. A repository can have none of them or more than one. Scripts only in a clone's .git/hooks are no setup, nor is the .no-hooks folder Proofkin's own git commands name, or a hooks folder outside the repository. For each setup it says the tool it needs (pre-commit, lefthook, or Node for husky) and whether this machine has it on PATH, and for pre-commit whether pre-commit's cache has the hook environments its config needs; each one missing is reported with how to install it, and that hooks can be left out of verify: instead. Connect a repository's checks stage and proofkin doctor --profile say it for each folder. The checks stage's API result also gives them in a field of their own, detail.hooks: each setup committed at the clone's HEAD with its kind, its files, the tool it needs and whether this machine has it; an empty list when it has none, and an error, not an empty list, when they couldn't be read.",
       "tests": [
         "lib::hook_setup::each_hook_setup_is_detected",
         "lib::hook_setup::a_repository_with_no_hook_setup_has_none",
         "lib::hook_setup::a_repository_can_have_two_hook_setups",
+        "lib::hook_setup::the_connect_report_names_every_hook_setup_committed_at_head",
+        "lib::repo_connect::connecting_a_github_repository_proposes_checks_from_its_build_files_saves_them_after_the_ok_and_drafts_its_skill",
         "lib::hook_setup::hook_scripts_only_in_git_hooks_are_no_setup",
         "lib::hook_setup::proofkins_own_hooks_path_is_not_a_setup",
         "lib::hook_setup::a_missing_hook_tool_or_environment_is_reported_with_its_hint"
+      ]
+    },
+    {
+      "id": "HOOK-SETUP-SCRIPTS",
+      "area": "checks",
+      "claim": "Proofkin lists the repository scripts each hook setup's pre-commit and commit-msg hooks run, reading the config only: a pre-commit local hook's script (which must exist) or the repository path its entry runs, the repository paths a lefthook run command names (in its main or local config), and those a husky or core.hooksPath hook's lines name, alone or after an interpreter such as sh, node or python. Commands on PATH, other hook stages and remote pre-commit hooks are not listed.",
+      "tests": [
+        "lib::hook_setup::the_scripts_each_setups_hooks_run_are_found"
+      ]
+    },
+    {
+      "id": "HOOK-SETUP-CONNECT-UI",
+      "area": "shared folders",
+      "claim": "The web UI's Connect a repository shows, in its checks stage, one line with the repository's git hook setups from detail.hooks: each setup it found (pre-commit, husky, lefthook, a core.hooksPath folder), that it has none, or that they couldn't be read, with why, which isn't shown as none. The stage's lines don't repeat what that line says; a setup whose tool this machine lacks keeps its line saying how to install it, and an agent that doesn't give detail.hooks keeps its hook lines as they were.",
+      "tests": [
+        "ui::connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for"
       ]
     }
   ]

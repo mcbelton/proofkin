@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "OPS-RUN-COUNTS-FROM-INDEX",
+      "area": "web ui",
+      "claim": "The health dashboard counts the last day's evidence runs (total, passed, failed, unclaimed) from the runs index (#3180), not by reading every run record on each refresh, and its counts match those of a scan of every record, including for a run saved after the index was built.",
+      "tests": [
+        "lib::ui::ops::the_health_dashboards_run_counts_from_the_runs_index_match_the_scans"
+      ]
+    }
+  ]
+}

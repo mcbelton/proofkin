@@ -30,6 +30,7 @@ mod ci_start;
 mod connections;
 mod delegation;
 mod devbox_wakes;
+mod event_relay;
 mod housekeeping;
 mod knowledge_shares;
 mod lead;
@@ -123,6 +124,11 @@ pub const STEP_REPLAY_GRACE: Duration = Duration::from_secs(120);
 pub const STEP_NAMED_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long a requester waits for a peer running its plan step, in awake time.
 pub(crate) const STEP_TASK_GRACE: Duration = Duration::from_secs(900);
+/// How long a worker keeps a lessons repair (#2848) while its requester is away, and its result
+/// for the requester to collect: as long as the boss waits for the worker to connect again
+/// (see [`crate::repo_lessons::REPAIR_AWAY`]). Once the requester is back, as long as it waits
+/// for the requester to send a repair it named again.
+const REPAIR_WAIT: Duration = Duration::from_secs(crate::repo_lessons::REPAIR_AWAY);
 
 /// Maximum number of recipients in a single private message.
 pub const MAX_PRIVATE_CHAT_PEERS: usize = 64;
@@ -238,6 +244,11 @@ pub struct AgentConfig {
     /// connects, so the peer keeps them until the runs send them again, however slow the
     /// restart.
     pub kept_steps: Vec<(EndpointId, u64)>,
+    /// The lessons repair rounds this agent's lessons pull requests still wait for, by the
+    /// peer each runs on, read from the lessons stores before it starts (#2848): it names
+    /// them to each peer as it connects, as [`AgentConfig::kept_steps`], so the peer keeps
+    /// them until the boss rejoins them, however slow the restart.
+    pub kept_repairs: Vec<(EndpointId, u64)>,
     /// How much awake time to wait for a peer running a plan step to come back.
     pub step_task_grace: Duration,
     /// How long its plans' placement skips a peer for a model the peer's provider refused
@@ -250,6 +261,10 @@ pub struct AgentConfig {
     pub task_ids: Option<PathBuf>,
     /// Where this profile keeps the pull request steps it can ask to try again.
     pub pull_retries: Option<crate::profile::Profile>,
+    /// The hub whose forward of each repository its pull request steps on peers need listens
+    /// for them, and whose events it sends those steps (#2803): its peers then start no forward
+    /// of their own for them. None sends none, and its peers' steps start their own.
+    pub github_events: Option<crate::github_events::Hub>,
     /// What it remembers when it serves tasks: the knowledge put in front of each, and
     /// the lessons its verified tasks teach it (see [`crate::factory::memory`]).
     pub memory: Option<Arc<crate::factory::memory::WorkerMemory>>,
@@ -363,10 +378,12 @@ impl AgentConfig {
             step_replay_grace: STEP_REPLAY_GRACE,
             step_named_wait: STEP_NAMED_WAIT,
             kept_steps: Vec::new(),
+            kept_repairs: Vec::new(),
             step_task_grace: STEP_TASK_GRACE,
             model_refusal_wait: crate::model_refusals::DEFAULT_WAIT,
             task_ids: None,
             pull_retries: None,
+            github_events: None,
             memory: None,
             owner_id: None,
             deployed: None,
@@ -903,6 +920,9 @@ struct PeerHandle {
     /// It starts the tasks waiting for its slots by their rank, and takes `task_rank`
     /// (#1839); older peers start them first in, first out.
     ranks: bool,
+    /// It holds the webhook forward of its pull request steps' repositories and sends this
+    /// agent's steps their events (#2803).
+    relays_events: bool,
     /// This agent's tasks waiting for its slots, in the order they start, as its load last
     /// said (#1839); none from older peers.
     queue: Vec<crate::protocol::QueuedTask>,
@@ -910,6 +930,10 @@ struct PeerHandle {
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
+    /// Waits its connection's writer ends once all that was queued in `tx` before the wait
+    /// has been written and flushed; it drops them unanswered once the connection closes
+    /// (#3219).
+    written: mpsc::UnboundedSender<oneshot::Sender<()>>,
     close: Arc<Notify>,
 }
 
@@ -941,7 +965,8 @@ struct PendingTask {
 /// toward the step's grace ([`AgentConfig::step_task_grace`]) over the drops that come close
 /// together, so a peer that drops and comes back over and over doesn't hold the step forever,
 /// while one that comes back and stays the whole grace gets it whole again for its next drop;
-/// and a peer that comes back without the step is sent it again once.
+/// and a peer that comes back without the step is sent it again once (more, while those
+/// sendings didn't reach it, see [`Outages::reached`]).
 #[derive(Debug, Default)]
 struct Outages {
     /// Its peer's connection dropped while it waited, and its peer hasn't come back since.
@@ -957,8 +982,15 @@ struct Outages {
     /// The connection its peer came back on with it, while its peer hasn't dropped since: once
     /// its peer stays back the whole grace, the grace is whole again.
     back_on: Option<u64>,
-    /// Its peer came back without it once, and it was sent to its peer again.
-    resent: bool,
+    /// How many times its peer came back without it and it was sent to its peer again.
+    resends: u32,
+    /// Its peer said something of it since it was last sent again: that sending reached it
+    /// (#3219). A connection lost before then, such as the loser of a simultaneous dial as its
+    /// peer comes back, didn't take it to its peer.
+    reached: bool,
+    /// The release its peer ran when its connection was last lost: back on a newer one, its
+    /// peer restarted onto an upgrade meanwhile (#3219).
+    release: Option<String>,
 }
 
 impl Outages {
@@ -982,6 +1014,13 @@ impl PendingTask {
             if is_plan_step(origin.as_ref()))
     }
 
+    /// A round of a lessons repair (#2848), which its worker keeps through this agent's
+    /// absence: it waits for its worker as long (see [`Inner::fail_absent_repairs`]).
+    fn is_repair(&self) -> bool {
+        matches!(&self.request, Some(Message::TaskRequest { task, origin, .. })
+            if is_repair(task, origin.as_ref()))
+    }
+
     /// Tells its delegation `progress`, as its peer would.
     fn tell(&self, progress: Progress) {
         if let Some(tx) = &self.progress {
@@ -992,6 +1031,18 @@ impl PendingTask {
 
 fn is_plan_step(origin: Option<&Origin>) -> bool {
     origin.is_some_and(|origin| origin.step.is_some())
+}
+
+/// Whether `task`, part of `origin`, is a round of its requester's lessons repair (#2848), which
+/// this agent keeps through its requester's restart: one its requester says is, that repairs a
+/// lessons pull request. A plan step never is.
+fn is_repair(task: &LlmTask, origin: Option<&Origin>) -> bool {
+    !is_plan_step(origin)
+        && origin.is_some_and(|origin| origin.repair.is_some())
+        && task
+            .pull_request
+            .as_ref()
+            .is_some_and(|ask| ask.lessons.is_some())
 }
 
 /// How long an ordinary task's result is kept to answer a re-sent request.
@@ -1009,6 +1060,12 @@ struct RecentResult {
     message: Message,
     at: tokio::time::Instant,
     plan_step: bool,
+    /// A lessons repair's round (#2848): kept for its requester as long as [`REPAIR_WAIT`].
+    repair: bool,
+    /// For a repair's: the reconnect that started the wait for its requester to ask for it again
+    /// or name it, and the reconnect it was named on (see [`ServedTask::named`]).
+    awaiting_replay: Option<u64>,
+    named: Option<u64>,
     /// The model sessions it ran: their logs stay while it waits for its requester.
     sessions: crate::housekeeping::SessionIds,
 }
@@ -1017,6 +1074,8 @@ impl RecentResult {
     fn is_recent(&self, step_retention: Duration) -> bool {
         let retention = if self.plan_step {
             step_retention
+        } else if self.repair {
+            REPAIR_WAIT
         } else {
             RECENT_RESULTS
         };
@@ -1039,16 +1098,29 @@ struct ServedTask {
     /// Keep a stopping task (without its sender) until its result is ready.
     cancel: Option<oneshot::Sender<TaskStop>>,
     plan_step: bool,
+    /// A lessons repair's round (#2848): kept through its requester's restart as a plan step
+    /// is, for up to [`REPAIR_WAIT`], without being one.
+    repair: bool,
     label: Option<String>,
     /// The reconnect that started the wait for the requester to ask again.
     awaiting_replay: Option<u64>,
     /// The reconnect on which the requester named it as a step its kept runs still wait for
-    /// (#1991): it waits for it past the grace, up to [`STEP_NAMED_WAIT`].
+    /// (#1991), or as a repair it still waits for (#2848): it waits for it past the grace, up to
+    /// [`STEP_NAMED_WAIT`] ([`REPAIR_WAIT`] for a repair).
     named: Option<u64>,
     /// The branch it follows a pull request from, for a pull request step.
     branch: Option<String>,
     /// The model sessions its runs start (see [`crate::housekeeping`]).
     sessions: crate::housekeeping::SessionIds,
+    /// The work it holds this agent busy with; a pull request step sets it aside between
+    /// its looks at its pull request, so an upgrade can install meanwhile (#2782).
+    work: peer_upgrade::WorkSlot,
+    /// Why its model works without the checks tool (#2781): each progress it reports says so,
+    /// its checks' and commit's too. A pull request step's rounds keep theirs in [`PullAsks`].
+    checks_tool: Option<Box<str>>,
+    /// The activity log of the attempt it runs now, or of its pull request step's latest
+    /// round's (#2783): each progress it reports carries it.
+    log: Option<crate::step_activity::AttemptLog>,
 }
 
 impl ServedTask {
@@ -1083,6 +1155,9 @@ struct PullAsks {
     address_reviews: AtomicBool,
     /// How CI stands on its head as of its last poll: each progress it reports says so (#1399).
     ci: Mutex<Option<crate::protocol::Ci>>,
+    /// Its pull request's head as of its last poll: each progress it reports says so, for the
+    /// boss that relays its events (#2803).
+    head: Mutex<Option<Box<str>>>,
     /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
     /// the retry signal is.
     wake: Notify,
@@ -1095,11 +1170,26 @@ struct PullAsks {
     /// A round merges the base branch in, resolving its conflicts: each progress it reports
     /// says so, as its requester's timeout leaves that time out (#1943).
     merging: AtomicBool,
+    /// Why the model of its latest round works, or worked, without the checks tool (#2781):
+    /// each progress it reports says so, until a round with the tool.
+    checks_tool: Mutex<Option<String>>,
     /// The boss's lessons pull request it repairs (#2816): each round's change is checked
     /// against its lessons before it is pushed.
     lessons: Mutex<Option<crate::pulls::LessonsRepair>>,
     /// Why a round of that repair was refused before it pushed: the step stops with it.
     lessons_stopped: Mutex<Option<String>>,
+    /// Why the change its round's model made last was refused for a lesson line rule: the
+    /// round's model runs again, told it (#3032).
+    lessons_told: Mutex<Option<String>>,
+    /// Why an earlier round of that repair was refused and not pushed, as that round's own
+    /// comment says (#3188): its rounds' models are told it when the boss sent no refusal.
+    lessons_read: Mutex<Option<String>>,
+    /// A round of it acted (#3188): it posted its report or its ready comment on the pull
+    /// request, or re-ran or started its CI. A lessons repair that ends with none, at the head
+    /// the boss verified, whether it waits or is ready, says it acted on nothing.
+    acted: AtomicBool,
+    /// The events its requester's forward hears for it (#2803).
+    relay: pull_requests::Relay,
 }
 
 struct TaskRun {
@@ -1239,9 +1329,16 @@ struct Inner {
     task_ids: Option<PathBuf>,
     task_ids_write: Mutex<()>,
     pull_retries: Option<crate::profile::Profile>,
+    /// See [`AgentConfig::github_events`].
+    github_events: Option<crate::github_events::Hub>,
     /// Tasks (and approval requests) left running when this agent stops (see
     /// [`Agent::keep_on_exit`]).
     kept: Mutex<HashSet<u64>>,
+    /// A run's steps this agent told their peers to stop, by task id, until each peer answers
+    /// that it stopped (see [`Agent::stops_confirmed`], #2620).
+    stopping: Mutex<HashMap<u64, delegation::Stopping>>,
+    /// Wakes [`Agent::stops_confirmed`] when a peer answers a stop.
+    stops: watch::Sender<()>,
     worktrees_dir: PathBuf,
     /// Approval requests waiting for this agent's user, by local id.
     approvals: Mutex<BTreeMap<u64, IncomingApproval>>,
@@ -1273,6 +1370,10 @@ struct Inner {
     /// connects until a run sends the step again or lets it go (see
     /// [`AgentConfig::kept_steps`]).
     named_steps: Mutex<HashMap<u64, EndpointId>>,
+    /// The lessons repair rounds its lessons pull requests still wait for at each peer, named
+    /// to the peer as it connects until the boss rejoins them or lets them go (see
+    /// [`AgentConfig::kept_repairs`]).
+    named_repairs: Mutex<HashMap<u64, EndpointId>>,
     /// When this agent started: a step a kept run sent again that its peer stopped soon after
     /// is sent again (see [`Agent::restarted_within`]).
     started: tokio::time::Instant,
@@ -1523,7 +1624,10 @@ impl Agent {
             task_ids: config.task_ids,
             task_ids_write: Mutex::new(()),
             pull_retries: config.pull_retries,
+            github_events: config.github_events,
             kept: Mutex::new(HashSet::new()),
+            stopping: Mutex::new(HashMap::new()),
+            stops: watch::Sender::new(()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
             answered: Mutex::new(HashMap::new()),
@@ -1549,6 +1653,13 @@ impl Agent {
             named_steps: Mutex::new(
                 config
                     .kept_steps
+                    .iter()
+                    .map(|(peer, task_id)| (*task_id, *peer))
+                    .collect(),
+            ),
+            named_repairs: Mutex::new(
+                config
+                    .kept_repairs
                     .iter()
                     .map(|(peer, task_id)| (*task_id, *peer))
                     .collect(),
@@ -2336,8 +2447,20 @@ impl Agent {
     /// a run that doesn't go on after the restart: each one's peer, if connected, is told to
     /// stop it, rather than keep it until its wait runs out. Returns the ones it let go of.
     pub fn release_kept_steps(&self, task_ids: &[u64]) -> Vec<u64> {
+        self.release_named(&self.inner.named_steps, task_ids)
+    }
+
+    /// Lets go of lessons repair rounds this agent named to their workers (see
+    /// [`AgentConfig::kept_repairs`]) that its lessons pull requests no longer wait for
+    /// (#2848), such as a round that ended while its worker stayed away: each one's worker, if
+    /// connected, is told to stop it. Returns the ones it let go of.
+    pub fn release_kept_repairs(&self, task_ids: &[u64]) -> Vec<u64> {
+        self.release_named(&self.inner.named_repairs, task_ids)
+    }
+
+    fn release_named(&self, named: &Mutex<HashMap<u64, EndpointId>>, task_ids: &[u64]) -> Vec<u64> {
         let released: Vec<(u64, EndpointId)> = {
-            let mut named = self.inner.named_steps.lock().unwrap();
+            let mut named = named.lock().unwrap();
             task_ids
                 .iter()
                 .filter_map(|id| named.remove(id).map(|peer| (*id, peer)))
@@ -2386,8 +2509,10 @@ impl Agent {
     }
 
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the
-    /// pull request of the step it runs as task `task_id`; false if it isn't connected.
-    pub(crate) fn ask_pull_update(&self, peer: &str, task_id: u64) -> bool {
+    /// pull request of the step it runs as task `task_id`; false if it isn't connected. Public
+    /// for the integration tests, which ask as the boss's merge queue does.
+    #[doc(hidden)]
+    pub fn ask_pull_update(&self, peer: &str, task_id: u64) -> bool {
         let Ok(id) = peer.parse::<EndpointId>() else {
             return false;
         };
@@ -2423,7 +2548,11 @@ impl Agent {
         let said = !self.standby() && self.inner.cancel_delegations_on_shutdown();
         // Served tasks publish their results only after their workspaces are clear.
         self.inner.wait_for_served_tasks().await;
-        if self.standby() || said || served || *self.inner.upgrades.restarting.borrow() {
+        if self.inner.drains_on_stop() {
+            // A restart or going offline, which may have waited for a task's result to be
+            // written: its peers receive it all before the connections close (#3219).
+            self.inner.drain_connections().await;
+        } else if self.standby() || said || served {
             // Let the connections' writers send it before they close.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -2929,11 +3058,21 @@ impl Inner {
         request: crate::keys::Request,
     ) -> Result<String> {
         let now = crate::runs::unix_now();
+        // The settings history says which peer's request changed the allowlist.
+        let sender = self
+            .trust
+            .lock()
+            .unwrap()
+            .get(&from)
+            .map(|p| p.name.clone());
+        let origin = crate::settings_history::Origin::peer(
+            &sender.unwrap_or_else(|| from.fmt_short().to_string()),
+        );
         match request {
             crate::keys::Request::Successors { chain } => {
                 // Keys this takes off the allowlist close their connections when their grace
                 // periods end; keys that already worked as another have their timers.
-                let (moved, retired) = self.change_trust(|trust| {
+                let (moved, retired) = self.change_trust(&origin, |trust| {
                     let trusted: Vec<EndpointId> = chain
                         .iter()
                         .map(|s| s.old)
@@ -2970,7 +3109,7 @@ impl Inner {
             }
             crate::keys::Request::Revoke { revocation } => {
                 let dropped =
-                    self.change_trust(|trust| trust.apply_revocation(&revocation, now))?;
+                    self.change_trust(&origin, |trust| trust.apply_revocation(&revocation, now))?;
                 {
                     let peers = self.peers.lock().unwrap();
                     for id in &dropped.ids {
@@ -3021,11 +3160,16 @@ impl Inner {
     /// Makes `change` to the saved allowlist, if this agent has one, and to the live one.
     /// Gives what the live change gave, or the saved one's when only that succeeded (the
     /// live allowlist lacks entries saved while it runs).
-    fn change_trust<T>(&self, change: impl Fn(&mut TrustStore) -> Result<T>) -> Result<T> {
-        let saved = self
-            .key_profile
-            .as_ref()
-            .map(|profile| profile.update_trust(&change).map(|(out, _)| out));
+    fn change_trust<T>(
+        &self,
+        origin: &crate::settings_history::Origin,
+        change: impl Fn(&mut TrustStore) -> Result<T>,
+    ) -> Result<T> {
+        let saved = self.key_profile.as_ref().map(|profile| {
+            profile
+                .update_trust_from(origin, &change)
+                .map(|(out, _)| out)
+        });
         let live = {
             let mut trust = self.trust.lock().unwrap();
             let mut changed = trust.clone();
@@ -3192,16 +3336,32 @@ impl Inner {
     /// Sends `msg` to `peer` over its current connection, waiting out a brief
     /// reconnect (e.g. a duplicate connection being replaced).
     async fn deliver(&self, peer: EndpointId, msg: Message) {
+        let _ = self.deliver_written(peer, msg, None).await;
+    }
+
+    /// [`Self::deliver`], over a connection other than `closed`, with that connection's id and
+    /// a wait that ends once `msg` has been written and flushed to it, or it has closed
+    /// (#3219); none if it wasn't sent.
+    async fn deliver_written(
+        &self,
+        peer: EndpointId,
+        msg: Message,
+        closed: Option<u64>,
+    ) -> Option<(u64, oneshot::Receiver<()>)> {
         let deadline = Instant::now() + DISCONNECT_GRACE * 2;
         loop {
-            let tx = self.peers.lock().unwrap().get(&peer).map(|h| h.tx.clone());
-            if let Some(tx) = tx
-                && tx.send(msg.clone()).is_ok()
-            {
-                return;
+            let written = self
+                .peers
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .filter(|handle| Some(handle.conn_id) != closed)
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
+            if written.is_some() {
+                return written;
             }
             if Instant::now() >= deadline {
-                return;
+                return None;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

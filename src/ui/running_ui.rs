@@ -270,10 +270,17 @@ pub async fn hold_pull_in_running_ui(
 }
 
 /// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left to
-/// its owner, in the profile's running web UI (#1132): what it says, or `None` if none is
-/// running.
-pub async fn merge_pull_in_running_ui(profile: &Profile, pr: &str) -> Result<Option<String>> {
-    let body = json!({ "pr": pr });
+/// its owner, of head `head` (#2623), in the profile's running web UI (#1132): what it says, or
+/// `None` if none is running. Without `head`, it is refused, naming the head now.
+pub async fn merge_pull_in_running_ui(
+    profile: &Profile,
+    pr: &str,
+    head: Option<&str>,
+) -> Result<Option<String>> {
+    let body = match head {
+        Some(head) => json!({ "pr": pr, "head": head }),
+        None => json!({ "pr": pr }),
+    };
     ask_running_ui(profile, reqwest::Method::POST, "/api/pr/merge", &body).await
 }
 

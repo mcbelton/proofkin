@@ -13,18 +13,19 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
-use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent};
+use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent, OwnerMergeEvent};
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::fix_main;
 use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
-    Journal, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState, merge_queue,
-    run_plan_with,
+    Journal, OwnerMergeApproval, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState,
+    merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
-    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Phase, Progress, Waiting,
+    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, OwnerMerge, Phase, Progress,
+    RepairOrigin, Waiting,
 };
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
@@ -32,13 +33,14 @@ use proofkin::pulls::approvals::{
 use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
-    LESSONS_BLOCKED, LessonsRepair, MergedPullRequest, Opened, ProfilePulls, PullRequestAsk,
-    PullRequests, Review, ReviewThreads, Status, lessons_waited,
+    LESSONS_BLOCKED, LESSONS_NOTHING, LessonsRepair, MergedPullRequest, Opened, ProfilePulls,
+    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, lessons_idle, lessons_ready_idle,
+    lessons_waited,
 };
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
-use proofkin::repo_lessons::{Cited, Kind, Lesson, Thread, line_of};
+use proofkin::repo_lessons::{Cited, Kind, Lesson, MAX_LESSON, Thread, line_of};
 use proofkin::runs::{self, RunRecord};
 use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::ui::{self, UiInfo};
@@ -48,7 +50,7 @@ use proofkin::{
     Ran, SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -119,6 +121,11 @@ struct Reviewer {
     /// Each CI fix's prompt for what GitHub keeps of another CI app's failed check (#1892),
     /// with the files the round saved under `.proofkin-tmp/ci/`, by name.
     kept_prompts: Mutex<Vec<KeptPrompt>>,
+    /// The checks a CI fix's model runs by name through its checks tool once it fixed the
+    /// README (#3052).
+    tool_checks: Mutex<Vec<String>>,
+    /// What that tool listed (the check names its tool takes), then its answer to each run.
+    tool_said: Mutex<Vec<String>>,
 }
 
 /// A CI fix's prompt for what GitHub keeps of a failed check, with the files the round saved
@@ -293,6 +300,11 @@ impl Executor for Reviewer {
                 format!("valid CI fix {attempt}")
             };
             writeln!(fs::File::create(ctx.workspace.join("README.md"))?, "{text}")?;
+            let tool_checks = self.tool_checks.lock().unwrap().clone();
+            if !tool_checks.is_empty() {
+                let said = call_checks_tool(ctx, &tool_checks).await?;
+                self.tool_said.lock().unwrap().extend(said);
+            }
             if self.mode == Mode::ManyCiFiles && attempt == 1 {
                 for number in 10..=40 {
                     fs::write(ctx.workspace.join(format!("fix-{number}.txt")), "CI fix")?;
@@ -330,6 +342,10 @@ impl Executor for Reviewer {
                 // Its change breaks the folder's check: the round's checks fail it.
                 "breaks" if attempt == 1 => "fixed",
                 "already" | "stale" | "predates" => "already_fixed",
+                // A person disputes the first round's fix on its resolved thread (#3363): the
+                // next round declines.
+                "reopened" if attempt == 1 => "fixed",
+                "reopened" => "declined",
                 "redo" if attempt > 1 => {
                     let last = thread["comments"].as_array().unwrap().last().unwrap();
                     assert!(
@@ -1034,6 +1050,7 @@ impl Fixture {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -1063,6 +1080,8 @@ impl Fixture {
             ci_logs: Mutex::default(),
             ci_prompts: Mutex::default(),
             kept_prompts: Mutex::default(),
+            tool_checks: Mutex::default(),
+            tool_said: Mutex::default(),
         });
         let mut worker = AgentConfig::new("worker", worker_key);
         if let Some(version) = worker_version {
@@ -1141,7 +1160,7 @@ impl Fixture {
             !boss.peers().is_empty() && !worker.peers().is_empty()
         })
         .await;
-        fs::write(gh.join("calls.jsonl"), "").unwrap();
+        replace_shared(&gh.join("calls.jsonl"), "");
         // GitHub reports a passing `ci` check run on every head, unless a test says otherwise.
         let state = json!({"state": "OPEN", "origin": origin, "branch": BRANCH, "threads": threads,
             "permissions": { "writer": "write", "maintainer": "maintain", "triager": "triage", "worker": "admin" },
@@ -1177,9 +1196,7 @@ impl Fixture {
     }
 
     fn save(&self) {
-        let next = self.gh.join("state.next");
-        fs::write(&next, self.state.to_string()).unwrap();
-        fs::rename(next, self.gh.join("state.json")).unwrap();
+        replace_shared(&self.gh.join("state.json"), &self.state.to_string());
     }
 
     fn start(&mut self) -> Run {
@@ -1253,8 +1270,7 @@ impl Fixture {
     }
 
     fn calls(&self, op: &str) -> Vec<Value> {
-        fs::read_to_string(self.gh.join("calls.jsonl"))
-            .unwrap()
+        read_shared(&self.gh.join("calls.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|call| call["op"] == op)
@@ -1525,6 +1541,156 @@ exec node '{}' "$@"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+// The files the fake gh shares with its test (state.json, calls.jsonl, pushes, an answer file)
+// are only ever replaced whole: written to a temporary file beside them, then renamed over them,
+// so a reader never sees one half-written (#3351). A line is added to one under shared.lock, as
+// the fake gh adds its own.
+
+/// A name no other temporary file of this process has.
+fn unique() -> String {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+/// Whether `error` is one Windows gives for a moment on a file another process has open or is
+/// replacing.
+fn busy(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+    ) || cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+/// Runs `act` again, for a few seconds, while it fails with an error [`busy`] takes, or one
+/// `also` takes.
+fn retry_shared<T>(
+    mut act: impl FnMut() -> std::io::Result<T>,
+    also: impl Fn(&std::io::Error) -> bool,
+) -> std::io::Result<T> {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match act() {
+            Err(error) if (busy(&error) || also(&error)) && std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn not_found(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+/// A file the fake gh shares, looking again for a few seconds while it's missing or refused.
+fn read_shared(path: &Path) -> String {
+    retry_shared(|| fs::read_to_string(path), not_found)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Replaces `path` with `text`, through a temporary file beside it.
+fn replace_shared(path: &Path, text: &str) {
+    let name = path.file_name().unwrap().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", unique()));
+    fs::write(&temp, text).unwrap();
+    if let Err(e) = retry_shared(|| fs::rename(&temp, path), |_| false) {
+        let _ = fs::remove_file(&temp);
+        panic!("{}: {e}", path.display());
+    }
+}
+
+/// Removes the file or folder at `path`, if it is there.
+fn remove_shared(path: &Path) {
+    let removed = retry_shared(
+        || {
+            if path.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
+        },
+        |_| false,
+    );
+    if let Err(e) = removed {
+        assert!(not_found(&e), "{}: {e}", path.display());
+    }
+}
+
+/// Adds `line` to the fake gh's `file` in `gh`, under shared.lock as the fake gh does: a folder
+/// whose `owner` file names its holder. It appears whole: a folder with its owner already
+/// written is renamed into place, and a rename onto a folder that isn't empty fails. It goes
+/// only by a rename to the folder named for its holder in shared.lock.gone, which stays, so
+/// whoever takes it away takes only the lock whose holder it read. A gh call holds it for
+/// moments, so one that held it unchanged for 10 s ended without letting go: it is taken away.
+fn append_shared(gh: &Path, file: &str, line: &str) {
+    use std::io::ErrorKind;
+    use std::time::Instant;
+    let lock = gh.join("shared.lock");
+    let owner_of = |dir: &Path| fs::read_to_string(dir.join("owner")).unwrap_or_default();
+    // Where the lock of `holder` goes once taken away: a rename there of a later holder's lock
+    // fails, as that folder stays.
+    let gone = |holder: &str| {
+        let name: String = holder
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        gh.join("shared.lock.gone").join(name)
+    };
+    fs::create_dir_all(gh.join("shared.lock.gone")).unwrap();
+    let mine = format!("{} {}", std::process::id(), unique());
+    let draft = gh.join(format!(".shared.lock.{}.tmp", unique()));
+    fs::create_dir(&draft).unwrap();
+    fs::write(draft.join("owner"), &mine).unwrap();
+    let started = Instant::now();
+    let mut seen: Option<(String, Instant)> = None;
+    while let Err(e) = fs::rename(&draft, &lock) {
+        let held = matches!(
+            e.kind(),
+            ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+        ) || busy(&e);
+        let holder = owner_of(&lock);
+        if !held || started.elapsed() > Duration::from_secs(60) {
+            remove_shared(&draft);
+            panic!("{}: {e}; held by {holder}", lock.display());
+        }
+        match &seen {
+            Some((was, since)) if *was == holder && !holder.is_empty() => {
+                if since.elapsed() > Duration::from_secs(10) {
+                    let _ = fs::rename(&lock, gone(&holder));
+                    seen = None;
+                }
+            }
+            _ => seen = Some((holder, Instant::now())),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let path = gh.join(file);
+    let text = read_shared(&path);
+    replace_shared(&path, &format!("{text}{line}\n"));
+    let done = gone(&mine);
+    retry_shared(
+        || match fs::rename(&lock, &done) {
+            // Taken away already.
+            Err(_) if done.exists() => Ok(()),
+            released => released,
+        },
+        |_| false,
+    )
+    .unwrap();
 }
 
 /// A global git configuration, in `dir`, that stands in for the machine's: it only points
@@ -2072,7 +2238,8 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
-            assert_eq!(f.calls("BossPullRequestFailedChecks").len(), 2);
+            // The strict merge queue's check right before the merge reads them again (#3042).
+            assert_eq!(f.calls("BossPullRequestFailedChecks").len(), 4);
             assert_eq!(f.calls("MergedPullRequestChecks").len(), 2);
             let comments = f.calls("BossPullRequestUpdateComment");
             assert_eq!(comments.len(), 1);
@@ -4072,9 +4239,13 @@ fn ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready() {
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            // Under strict, the boss checks the base again right before it merges (#3042).
             assert_eq!(
                 f.calls("BossCompare"),
-                [json!({"head": f.signed, "behind": 0})]
+                [
+                    json!({"head": f.signed, "behind": 0}),
+                    json!({"head": f.signed, "behind": 0})
+                ]
             );
             assert_eq!(queued(&profile), [9]);
             f.shutdown().await;
@@ -4105,10 +4276,11 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 .await;
             queue_other(&profile, 9, "third");
             unqueue_others(&profile, &["first"]);
+            // It steps aside while its agent merges main in, and says so (#3041).
             run.queue_says(
                 "1st in the merge queue for acme/app: waiting for its agent to merge main in, and \
-                 for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: \
-                 main moved since its CI ran",
+                 for CI on the merge; it lets #9 go ahead of it, and gets its place back once \
+                 ready again. GitHub's Ready to merge isn't enough: main moved since its CI ran",
             )
             .await;
             assert_eq!(
@@ -4127,6 +4299,15 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 f.calls("BossUpdateBranch").is_empty(),
                 "its agent merged main in"
             );
+            // Its round is told as an update the merge queue asked for, not a conflict (#2805).
+            wait_for("the update round's report", || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.pull_round.as_ref().is_some_and(|round| {
+                        round.kind == proofkin::retro::RoundKind::Update && round.pushed
+                    })
+                })
+            })
+            .await;
             boss_checks_again(&f, 3).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
@@ -4144,6 +4325,420 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 Some(&json!({"head": head, "behind": 0}))
             );
             assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: under the strict merge queue, someone else merged into main after the boss
+/// checked that the pull request contained it, and before the boss merged it. The boss checks
+/// again right before its merge: it doesn't merge a head tested on an older main, and has main
+/// merged in first.
+#[test]
+fn main_moving_after_the_strict_check_gets_the_pull_request_updated_before_its_merge() {
+    with_fake_gh(
+        "main_moving_after_the_strict_check_gets_the_pull_request_updated_before_its_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            // Main moves right after the boss's first check finds the head up to date.
+            f.state["mainMovesAfterCheck"] = json!(true);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "ci=off");
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for its agent to merge main in, and \
+                 for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: \
+                 main moved since its CI ran",
+            )
+            .await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge a head tested on an older main"
+            );
+            assert_eq!(
+                f.calls("BossCompare")[..2],
+                [
+                    json!({"head": f.signed, "behind": 0, "mainMoved": true}),
+                    json!({"head": f.signed, "behind": 1})
+                ]
+            );
+            wait_for("the merge of main", || f.head() != f.signed).await;
+            let head = f.head();
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: under the strict merge queue, the pull request lost its turn while the boss
+/// checked it, and another pull request is 1st now. The boss doesn't merge it out of turn: it
+/// waits for its turn again, and merges it then.
+#[test]
+fn a_pull_request_whose_turn_passed_while_the_boss_checked_it_waits_for_its_turn_again() {
+    with_fake_gh(
+        "a_pull_request_whose_turn_passed_while_the_boss_checked_it_waits_for_its_turn_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("1st in the merge queue for acme/app").await;
+            boss_checks_again(&f, 2).await;
+            // While the boss waits for its checks, #5 takes the first place.
+            queue_other(&profile, 5, "first");
+            merge_queue::leave(&profile.merge_queue_path(), "boss-merge-test", &["ship"]).unwrap();
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it out of turn"
+            );
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: under the strict merge queue, CI runs again on the head right after the boss's
+/// check, so its check right before the merge waits for it; meanwhile the pull request loses its
+/// turn. That check stops at once, so the pull request now first isn't held up behind it: it
+/// waits for its turn again, and merges then.
+#[test]
+fn the_check_before_a_strict_merge_stops_waiting_for_ci_once_its_turn_passed() {
+    with_fake_gh(
+        "the_check_before_a_strict_merge_stops_waiting_for_ci_once_its_turn_passed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["bossChecksAfterCompare"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("1st in the merge queue for acme/app").await;
+            wait_for("the boss's check", || !f.calls("BossCompare").is_empty()).await;
+            boss_checks_again(&f, 2).await;
+            // While its check before the merge waits for CI, #5 takes the first place.
+            queue_other(&profile, 5, "first");
+            merge_queue::leave(&profile.merge_queue_path(), "boss-merge-test", &["ship"]).unwrap();
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it out of turn"
+            );
+            f.state["bossChecksAfterCompare"] = Value::Null;
+            f.save();
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: the strict merge queue was turned on while the boss waited for the CI of a pull
+/// request it merged off the queue. It doesn't merge it ahead of the queue: the pull request
+/// joins the queue's end, and merges in its turn.
+#[test]
+fn a_pull_request_checked_before_the_strict_queue_was_turned_on_joins_it_before_its_merge() {
+    with_fake_gh(
+        "a_pull_request_checked_before_the_strict_queue_was_turned_on_joins_it_before_its_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            boss_checks_again(&f, 2).await;
+            // While the boss waits for its checks, the strict merge queue is turned on.
+            f.queue_profile(PlanMergeQueue::Strict);
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it ahead of the queue"
+            );
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: under the strict merge queue, in a run resumed while the pull request's peer is
+/// gone, the boss watches it without its peer. Its CI passed, on a main that moved since, and
+/// another pull request is first in the queue. The boss doesn't merge it before that one: it
+/// waits in its place. In its turn it reads main again, finds the head behind, merges main in
+/// through GitHub and keeps its place while CI runs on the merge; it merges only that head,
+/// once its CI passed.
+#[test]
+fn a_pull_request_without_its_peer_merges_in_its_turn_and_only_on_ci_from_the_latest_main() {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_merges_in_its_turn_and_only_on_ci_from_the_latest_main",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            run.says("ready to merge; waiting for its turn: 2nd in the merge queue for acme/app")
+                .await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it before #5"
+            );
+            assert!(f.calls("BossUpdateBranch").is_empty(), "not its turn yet");
+            assert_eq!(queued(&profile), [5, 7]);
+            unqueue_others(&profile, &["first"]);
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged \
+                 main in through GitHub (worker is gone); it keeps its place. GitHub's Ready to \
+                 merge isn't enough: main moved since its CI ran",
+            )
+            .await;
+            // Read again right before its try, main had moved: no merge on the older CI.
+            assert_eq!(
+                f.calls("BossCompare"),
+                [json!({"head": f.signed, "behind": 1})]
+            );
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            assert_eq!(head, f.head());
+            // The boss looks again while CI runs on the merge, and doesn't merge meanwhile.
+            let looks = || f.calls("BossPullRequestState").len();
+            let before = looks();
+            wait_for("the boss to look again", || looks() >= before + 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss waits for CI on the merge"
+            );
+            assert_eq!(queued(&profile), [7], "it keeps its place");
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            assert_eq!(
+                f.calls("BossCompare").last(),
+                Some(&json!({"head": head, "behind": 0}))
+            );
+            assert!(queued(&profile).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: branch protection requires branches to be up to date, so GitHub reports the
+/// head of a pull request the boss watches without its peer `BEHIND` once main moved. Under
+/// the strict merge queue it still takes its turn: the boss merges main in through GitHub and
+/// merges the new head once its CI passed, rather than leaving it to a person.
+#[test]
+fn a_pull_request_without_its_peer_behind_under_branch_protection_is_brought_up_to_date_in_its_turn()
+ {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_behind_under_branch_protection_is_brought_up_to_date_in_its_turn",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["requireUpToDate"] = json!(true);
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged \
+                 main in through GitHub (worker is gone); it keeps its place. GitHub's Ready to \
+                 merge isn't enough: main moved since its CI ran",
+            )
+            .await;
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            assert!(
+                matches!(&ship, StepState::Done { output, .. } if output.contains("merged by the boss")),
+                "{ship:?}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: under the strict merge queue, a pull request the boss watches without its peer
+/// gets its turn once the one before it merged, while GitHub computes its mergeability again.
+/// It keeps its place meanwhile, ahead of the one after it, and merges once GitHub reports it
+/// mergeable.
+#[test]
+fn a_pull_request_without_its_peer_keeps_its_place_while_github_computes_its_mergeability() {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_keeps_its_place_while_github_computes_its_mergeability",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            run.says("ready to merge; waiting for its turn: 2nd in the merge queue for acme/app")
+                .await;
+            queue_other(&profile, 9, "third");
+            assert_eq!(queued(&profile), [5, 7, 9]);
+            f.state["mergeableUnknown"] = json!(3);
+            f.save();
+            unqueue_others(&profile, &["first"]);
+            wait_for("GitHub to compute its mergeability again twice", || {
+                f.calls("MergeableUnknown").len() >= 2
+            })
+            .await;
+            assert_eq!(queued(&profile), [7, 9], "it keeps its place");
+            let ship = run.finish().await;
+            assert!(
+                matches!(&ship, StepState::Done { output, .. } if output.contains("merged by the boss")),
+                "{ship:?}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: GitHub takes the boss's Update branch before it shows the pull request's new
+/// head, so the boss's next reads still find the old head ready, its CI passed. The boss waits
+/// for the new head in its place: it doesn't merge main in again, nor merge the old head, and
+/// merges the new head once its CI passed.
+#[test]
+fn a_pull_request_without_its_peer_waits_for_the_head_its_update_made() {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_waits_for_the_head_its_update_made",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["updateLag"] = json!(true);
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            wait_for("the boss to merge main in", || {
+                !f.calls("BossUpdateBranch").is_empty()
+            })
+            .await;
+            let looks = || f.calls("BossPullRequestState").len();
+            let before = looks();
+            wait_for("the boss to look again", || looks() >= before + 3).await;
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(
+                updates.len(),
+                1,
+                "it doesn't merge main in again: {updates:?}"
+            );
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "nor merges the old head"
+            );
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            f.state["updateLag"] = json!(null);
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            assert!(
+                matches!(&ship, StepState::Done { output, .. } if output.contains("merged by the boss")),
+                "{ship:?}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Under the strict merge queue, its owner merged the pull request by hand with the boss's
+/// account after the boss's check, before the boss's first merge try. The boss finds it merged
+/// and doesn't record that merge as its own: no audit record, no comment.
+#[test]
+fn a_merge_by_hand_before_the_boss_tried_is_not_recorded_as_the_boss_merge() {
+    with_fake_gh(
+        "a_merge_by_hand_before_the_boss_tried_is_not_recorded_as_the_boss_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["mergedByHandAfterCheck"] = json!(true);
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(!f.calls("BossCompare").is_empty(), "the boss checked it");
+            assert!(
+                !f.calls("BossPullRequestUpdateComment").iter().any(|call| {
+                    call["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("merged this pull request for its owner")
+                }),
+                "the boss didn't comment on a merge it didn't make"
+            );
+            let audits = AuditLog::read(&profile.audit_path(), 10).unwrap_or_default();
+            assert!(audits.iter().all(|audit| !audit.is_automatic_merge()));
             f.shutdown().await;
         },
     );
@@ -4232,11 +4827,14 @@ fn a_pull_request_whose_agent_runs_an_older_release_gets_main_merged_in_through_
     );
 }
 
+/// Issue #3041: GitHub refuses to merge main in for a conflict. The pull request steps aside
+/// while its step's conflict round merges main in, and the next one is first meanwhile; once
+/// ready on the merge, it has its place back and merges before it.
 #[test]
-fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on()
+fn an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back()
  {
     with_fake_gh(
-        "an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on",
+        "an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back",
         async |gh| {
             let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
             // GitHub refuses to merge main in for a conflict.
@@ -4249,18 +4847,27 @@ fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_rou
                 .await;
             queue_other(&profile, 9, "third");
             unqueue_others(&profile, &["first"]);
-            // It steps aside, and the next one goes on.
-            wait_for("the pull request to leave the queue", || {
-                queued(&profile) == [9]
+            // It steps aside once GitHub refused, keeping its place, and the next one goes on.
+            wait_for("GitHub's refusal", || {
+                !f.calls("BossUpdateBranch").is_empty()
             })
+            .await;
+            wait_for("the pull request to step aside", || {
+                place_of(&profile, "third").as_deref()
+                    == Some("1st in the merge queue for acme/app")
+            })
+            .await;
+            assert_eq!(queued(&profile), [7, 9], "it keeps its place");
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for its agent to resolve its \
+                 conflict with main, and for CI on the merge; GitHub couldn't merge main in; it \
+                 lets #9 go ahead of it, and gets its place back once ready again. GitHub's Ready \
+                 to merge isn't enough: main moved since its CI ran",
+            )
             .await;
             assert_eq!(
                 f.calls("BossUpdateBranch"),
                 [json!({"head": f.signed, "base": main, "conflict": true})]
-            );
-            assert_eq!(
-                place_of(&profile, "third").as_deref(),
-                Some("1st in the merge queue for acme/app")
             );
             assert!(f.calls("MergeAttempt").is_empty());
             // The step's conflict round merges main in and pushes.
@@ -4270,17 +4877,155 @@ fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_rou
                 bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &merged]),
                 format!("{} {main}", f.signed)
             );
-            // Ready again: at the end of the queue, after the one that went on.
-            run.queue_says("2nd in the merge queue for acme/app, after #9")
-                .await;
-            assert!(f.calls("MergeAttempt").is_empty());
-            unqueue_others(&profile, &["third"]);
+            // Ready again: its place is back, before the one that went on meanwhile.
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": merged})]);
             assert_eq!(f.calls("BossUpdateBranch").len(), 1);
-            assert!(queued(&profile).is_empty());
+            assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Whether the step's card ever said the boss left its merge to its owner.
+fn said_left_to_owner(run: &MergePlan) -> bool {
+    run.updates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.text.contains("the boss left the merge to you"))
+}
+
+/// The boss's queue with this step's #7 behind main, its agent too old to merge main in (the
+/// boss asks GitHub to), and #9 waiting after it. `gone` is what GitHub says of the update
+/// (see `updateBranchGone` in the fake gh).
+async fn queued_behind(f: &mut Fixture, gone: Value) -> (Profile, MergePlan, String) {
+    f.state["updateBranchGone"] = gone;
+    let main = f.advance_main("from-main.txt", "New work on main");
+    let profile = f.queue_profile(PlanMergeQueue::Strict);
+    queue_other(&profile, 5, "first");
+    let run = f.queue_plan(&profile, "ci=off");
+    run.queue_says("2nd in the merge queue for acme/app, after #5")
+        .await;
+    queue_other(&profile, 9, "third");
+    unqueue_others(&profile, &["first"]);
+    (profile, run, main)
+}
+
+/// Issue #2805: its owner merged the pull request just before the boss asked GitHub to merge
+/// main in, and GitHub refused with "Head ref does not exist". The boss reads that the pull
+/// request merged: its turn in the queue is over, the next one goes on, and its card never
+/// says the boss left the merge to its owner.
+#[test]
+fn an_update_github_refuses_because_its_owner_merged_the_pull_request_leaves_no_note() {
+    with_fake_gh(
+        "an_update_github_refuses_because_its_owner_merged_the_pull_request_leaves_no_note",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            let (profile, run, main) = queued_behind(&mut f, json!("MERGED")).await;
+            wait_for("its turn in the queue to end", || queued(&profile) == [9]).await;
+            assert_eq!(
+                f.calls("BossUpdateBranch"),
+                [json!({"head": f.signed, "base": main, "gone": true})]
+            );
+            assert_eq!(
+                place_of(&profile, "third").as_deref(),
+                Some("1st in the merge queue for acme/app")
+            );
+            f.wait_polls(2).await;
+            assert!(
+                !said_left_to_owner(&run),
+                "the boss left a merged pull request's merge"
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert_eq!(f.calls("BossUpdateBranch").len(), 1, "it asked only once");
+            // The step's agent sees the merge too.
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2805: as above, but its owner closed the pull request without merging it: its card
+/// says so, not that the boss left the merge to its owner, and it leaves the queue.
+#[test]
+fn an_update_github_refuses_because_the_pull_request_was_closed_says_it_was_closed() {
+    with_fake_gh(
+        "an_update_github_refuses_because_the_pull_request_was_closed_says_it_was_closed",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            let (profile, run, _) = queued_behind(&mut f, json!("CLOSED")).await;
+            run.says("the boss didn't merge it: the pull request was closed without being merged")
+                .await;
+            assert_eq!(queued(&profile), [9]);
+            assert!(
+                !said_left_to_owner(&run),
+                "the boss left a closed pull request's merge"
+            );
+            assert_eq!(f.calls("BossUpdateBranch").len(), 1);
+            f.waits_for_owner(run, "closed without being merged").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2805: GitHub refuses the update with "Head ref does not exist" while the pull request
+/// is still open: the boss leaves the merge to its owner, and says why in plain words.
+#[test]
+fn an_update_github_refuses_for_a_missing_branch_of_an_open_pull_request_is_left_to_its_owner() {
+    with_fake_gh(
+        "an_update_github_refuses_for_a_missing_branch_of_an_open_pull_request_is_left_to_its_owner",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            let (profile, run, _) = queued_behind(&mut f, json!(true)).await;
+            let note = "the boss left the merge to you: main moved since its CI ran, and GitHub \
+                        didn't merge it in: its branch doesn't exist there";
+            run.says(note).await;
+            assert_eq!(queued(&profile), [9]);
+            f.waits_for_owner(run, note).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2805: its owner merged the pull request while the boss checked it for its merge: its
+/// merge finds it merged, so the next one goes on, and its card never says the boss left the
+/// merge to its owner.
+#[test]
+fn a_pull_request_its_owner_merged_while_the_boss_checks_it_leaves_no_note() {
+    with_fake_gh(
+        "a_pull_request_its_owner_merged_while_the_boss_checks_it_leaves_no_note",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            // Only the boss sees the merge yet.
+            f.state["bossState"] = json!("MERGED");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            unqueue_others(&profile, &["first"]);
+            wait_for("its turn in the queue to end", || queued(&profile) == [9]).await;
+            f.wait_polls(2).await;
+            assert!(
+                !said_left_to_owner(&run),
+                "the boss left a merged pull request's merge"
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
             f.shutdown().await;
         },
     );
@@ -4564,6 +5309,71 @@ fn a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run() {
     );
 }
 
+/// Issue #3115: someone merges into main by hand right after the batch merged its first member,
+/// before the boss reads main again. The boss compares main, before the next member's merge,
+/// with the commit its own merge made, not with a read of main that already has the hand
+/// merge, so it doesn't merge the second member on CI that never saw that commit: the batch
+/// stops, and the boss makes it again on the new main with the two left, and merges them once
+/// CI passed there.
+#[test]
+fn a_batch_whose_base_moves_by_hand_between_members_stops_and_is_made_again() {
+    with_fake_gh(
+        "a_batch_whose_base_moves_by_hand_between_members_stops_and_is_made_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["realMerges"] = json!(true);
+            f.state["workflows"] = json!({ "ci.yml": BATCH_CI });
+            f.state["mainMovesAfterBatchMerge"] = json!(5);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let five = f.other_pull(5);
+            let nine = f.other_pull(9);
+            queue_other_ready(&profile, 5, "first", &five);
+            queue_other_ready(&profile, 9, "second", &nine);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            let moved = f.calls("MainMovedByHand");
+            assert_eq!(moved.len(), 1, "{moved:?}");
+            let by_hand = moved[0]["to"].as_str().unwrap().to_owned();
+            // The second member wasn't merged from the first batch: a second batch, built on
+            // main with the hand merge, tested the two left.
+            assert_eq!(
+                f.batches(),
+                BTreeMap::from([
+                    (
+                        "proofkin/queue/1".to_owned(),
+                        vec![five.clone(), nine.clone(), f.signed.clone()],
+                    ),
+                    (
+                        "proofkin/queue/2".to_owned(),
+                        vec![nine.clone(), f.signed.clone()],
+                    ),
+                ])
+            );
+            let built = f.calls("BatchBranch");
+            assert_eq!(built.len(), 2, "{built:?}");
+            assert_eq!(built[1]["sha"], by_hand.as_str());
+            assert_eq!(
+                f.calls("MergeAttempt"),
+                [
+                    json!({"head": five, "number": 5}),
+                    json!({"head": nine, "number": 9}),
+                    json!({"head": f.signed}),
+                ]
+            );
+            let tested = f.batch_head("proofkin/queue/2");
+            assert_eq!(f.tree("main"), f.tree(&tested), "main has the tested tree");
+            assert!(queued(&profile).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #1878: GitHub merged the step's pull request in its batch, and the step's agent saw
 /// that and ended the step, before GitHub answered the boss and the batch said so in the merge
 /// queue. The plan still records that merge, with one comment and one audit record, before the
@@ -4608,7 +5418,7 @@ fn a_batch_merge_is_recorded_once_when_its_step_ends_before_github_answers_the_b
                     json!({"head": f.signed})
                 ]
             );
-            fs::write(gh.join("merge-answer"), "").unwrap();
+            replace_shared(&gh.join("merge-answer"), "");
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
@@ -4681,8 +5491,16 @@ fn a_failing_batch_splits_so_the_others_merge_and_the_one_breaking_it_leaves_for
                 queued(&profile).is_empty()
             })
             .await;
+            // It leaves under suspicion, for its CI-fix round: the queue names it as the one
+            // that broke batch 1 (#3041), and so does its card.
+            let queues = merge_queue::read_all(&profile.merge_queue_path());
+            let broke = queues.broke.last().expect("named");
+            assert_eq!((broke.number, broke.n, broke.train), (7, 1, false));
+            let named = "it broke batch proofkin/queue/1 for acme/app: it left the merge queue for \
+                         its CI-fix round, and joins it again at the end once ready";
+            run.queue_says(named).await;
             wait_for("the CI fix's push", || f.head() != merge).await;
-            assert_eq!(run.queue_shown(), None);
+            assert_eq!(run.queue_shown().as_deref(), Some(named));
             assert_eq!(
                 f.calls("MergeAttempt").len(),
                 2,
@@ -5254,8 +6072,9 @@ async fn left_for(run: &MergePlan, note: &str) -> Progress {
 /// the file and the Plan tab started it (#1814 did so only for the runs of the session keeping
 /// watch): a person merges it, as they merge the boss's lessons pull requests. The boss reads the
 /// files the ready head changes on GitHub before the pull request joins its merge queue, and
-/// leaves the merge to its owner, the step's card saying why and waiting for a person. Its owner
-/// may still have the boss merge it (Try the merge again).
+/// leaves the merge to its owner, the step's card saying why and waiting for a person. Try the
+/// merge again has it read them again and leave it all the same: only its owner's approval of
+/// that change (Merge as owner, #3040) has the boss merge it.
 #[test]
 fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automatic_merges_on() {
     with_fake_gh(
@@ -5264,7 +6083,10 @@ fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automati
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             let pauses = RunPauses::default();
             let (profile, run) = f.proofkin_plan(true, pauses.clone());
-            left_for(&run, PROOFKIN_LEFT).await;
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            // Its card names the head its owner may have the boss merge (#2623).
+            let ready = left.ready_pull_request.as_ref().unwrap();
+            assert_eq!(ready.head, f.signed);
             f.wait_polls(3).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
@@ -5279,13 +6101,25 @@ fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automati
                 f.calls("BossPullRequestFiles"),
                 [json!({"head": f.signed, "page": 1})]
             );
-            // Its owner has the boss merge it all the same.
+            // Try the merge again: the boss reads its files again, and still leaves it.
             assert!(pauses.retry_merge("ship"));
+            wait_for("its files read again", || {
+                f.calls("BossPullRequestFiles").len() == 2
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "Try the merge again didn't merge it"
+            );
+            assert!(!run.task.is_finished());
+            // Its owner approves the change: the boss merges it.
+            approve_shown(&pauses, &left);
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
-            assert_eq!(f.calls("BossPullRequestFiles").len(), 1, "read once");
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 2, "read twice");
             merged_once(&f, &profile);
             f.shutdown().await;
         },
@@ -5345,7 +6179,8 @@ fn a_read_of_the_files_a_pull_request_changes_that_github_fails_for_a_moment_is_
 /// Issues #1814 and #2300: a resumed run whose pull request's peer is gone doesn't have it
 /// merged by the boss watching it either when it moves a file out of `.proofkin/`: the boss
 /// reads the files its head changes, a renamed one's old path too, and leaves the merge to its
-/// owner, who may still have the boss merge it.
+/// owner. Try the merge again has it read them again and leave it all the same; its owner's
+/// approval of that change (Merge as owner, #3040) has the boss merge it.
 #[test]
 fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner() {
     with_fake_gh(
@@ -5363,13 +6198,26 @@ fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_
             };
             let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
             let run = f.unattended_plan_in(&[ship], ctx);
-            left_for(&run, PROOFKIN_LEFT).await;
+            let left = left_for(&run, PROOFKIN_LEFT).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
                 "the boss didn't merge it"
             );
             assert!(!run.task.is_finished());
             assert!(pauses.retry_merge("ship"));
+            wait_for("its files read again", || {
+                f.calls("BossPullRequestFiles").len() == 2
+            })
+            .await;
+            let looks = || f.calls("BossPullRequestState").len();
+            let before = looks();
+            wait_for("the boss to look again", || looks() >= before + 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "Try the merge again didn't merge it"
+            );
+            assert!(!run.task.is_finished());
+            approve_shown(&pauses, &left);
             let ship = run.finish().await;
             let StepState::Done { output, .. } = &ship else {
                 panic!("{ship:?}");
@@ -5384,7 +6232,669 @@ fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_
     );
 }
 
-/// The note a pull request step gives when it cancelled CI on `head` because it conflicts.
+/// The patch to `.proofkin/plan-conventions.md` the owner approves in the tests of #3040.
+const OWNER_PATCH: &str = "@@ -1 +1 @@\n-merge=auto\n+merge=owner";
+
+impl Fixture {
+    /// Has pull request #7 change `.proofkin/plan-conventions.md` by `patch`, its blob ID now
+    /// `sha`, besides the signed work, as GitHub lists the files it changes at any head.
+    fn change_proofkin(&mut self, patch: &str, sha: &str) {
+        self.state["pullFiles"] = json!([{
+            "filename": ".proofkin/plan-conventions.md",
+            "status": "modified",
+            "sha": sha,
+            "patch": patch,
+        }]);
+        self.save();
+    }
+
+    /// [`Fixture::queue_plan`] with `ci=off`: its agent merges main in when the merge queue
+    /// asks; with its run's pauses `pauses`.
+    fn owner_queue_plan(&self, profile: &Profile, pauses: RunPauses) -> MergePlan {
+        let ship = "ship after impl pr @worker:app comments=off ci=off";
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            merge_checks: self.merge_checks,
+            pauses,
+            ..RunContext::default()
+        };
+        self.run_merge_plan(&["track: off", "impl @worker:app Signed work", ship], ctx)
+    }
+}
+
+/// Its owner approves, with Merge as owner (#3040), the `.proofkin/` change step ship's card
+/// `left` shows: what it approved.
+fn approve_shown(pauses: &RunPauses, left: &Progress) -> OwnerMerge {
+    let change = left
+        .owner_merge
+        .as_deref()
+        .cloned()
+        .expect("the card shows the .proofkin/ change");
+    assert!(!change.approved, "{change:?}");
+    assert_eq!(change.files, [".proofkin/plan-conventions.md"]);
+    let approval = OwnerMergeApproval {
+        by: "you".into(),
+        at: 1,
+        head: change.head.clone(),
+        base: change.base.clone(),
+        base_commit: change.base_commit.clone(),
+        files: change.files.clone(),
+        diff_hash: change.diff_hash.clone(),
+    };
+    assert!(pauses.approve_owner_merge("ship", approval));
+    change
+}
+
+/// What became of owner approvals of `.proofkin/` changes, as `profile`'s audit log says.
+fn owner_merge_events(profile: &Profile) -> Vec<OwnerMergeEvent> {
+    AuditLog::read_records(&profile.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::OwnerMerge(record) => Some(record.owner_merge),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #3040: a pull request whose `.proofkin/` change its owner approved with Merge as owner
+/// doesn't jump the merge queue: it joins it then, behind #5 that became ready while it waited
+/// for its owner, and merges in its turn, once.
+#[test]
+fn owner_merge_approval_merges_in_queue_turn() {
+    with_fake_gh("owner_merge_approval_merges_in_queue_turn", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let (profile, run) = f.proofkin_plan(false, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        assert!(queued(&profile).is_empty());
+        queue_other(&profile, 5, "first");
+        approve_shown(&pauses, &left);
+        run.queue_says("2nd in the merge queue for acme/app, after #5")
+            .await;
+        f.wait_polls(3).await;
+        assert!(f.calls("MergeAttempt").is_empty(), "#5 merges first");
+        unqueue_others(&profile, &["first"]);
+        run.queue_says("1st in the merge queue for acme/app").await;
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        assert_eq!(f.calls("BossPullRequestFiles").len(), 1, "read once");
+        assert!(queued(&profile).is_empty());
+        merged_once(&f, &profile);
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: once its owner approved its `.proofkin/` change, the pull request goes through
+/// the merge queue's checks as any other: under the strict queue the boss checks it contains
+/// main before it merges. Its card shows the change approved and by whom, and no longer needs
+/// its owner; the approval is kept with the run.
+#[test]
+fn owner_merge_goes_through_queue() {
+    with_fake_gh("owner_merge_goes_through_queue", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let (profile, run) = f.proofkin_plan(false, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        assert_eq!(
+            proofkin::status::Status::of_progress(&left, true),
+            Some(proofkin::status::Status::NeedsYou)
+        );
+        assert!(f.calls("BossCompare").is_empty(), "not checked before");
+        let change = approve_shown(&pauses, &left);
+        assert_eq!(change.head, f.signed);
+        run.queue_says("1st in the merge queue for acme/app").await;
+        let approved = run
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|p| p.owner_merge.as_ref().is_some_and(|o| o.approved))
+            .cloned()
+            .expect("the card shows the change approved");
+        assert_eq!(
+            approved.owner_merge.as_ref().unwrap().by.as_deref(),
+            Some("you")
+        );
+        assert!(!approved.merge_left, "{}", approved.text);
+        assert!(!approved.text.contains(PROOFKIN_LEFT), "{}", approved.text);
+        assert_ne!(
+            proofkin::status::Status::of_progress(&approved, true),
+            Some(proofkin::status::Status::NeedsYou)
+        );
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        assert_eq!(
+            f.calls("BossCompare"),
+            [
+                json!({"head": f.signed, "behind": 0}),
+                json!({"head": f.signed, "behind": 0})
+            ]
+        );
+        assert_eq!(
+            pauses.owner_merge("ship").unwrap().diff_hash,
+            change.diff_hash
+        );
+        assert!(owner_merge_events(&profile).is_empty(), "none dropped");
+        merged_once(&f, &profile);
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: a resumed run whose pull request's peer is gone, watched by the boss on its
+/// own, leaves its `.proofkin/` change to its owner with the change on its card; once its owner
+/// approves it, the boss merges it and the step ends, without reading its files again.
+#[test]
+fn owner_merge_completes_step() {
+    with_fake_gh("owner_merge_completes_step", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let ctx = RunContext {
+            pauses: pauses.clone(),
+            ..RunContext::default()
+        };
+        let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+        let run = f.unattended_plan_in(&[ship], ctx);
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        assert!(f.calls("MergeAttempt").is_empty(), "not before its owner");
+        let change = approve_shown(&pauses, &left);
+        assert_eq!(change.head, f.signed);
+        assert!(change.diff.contains("+merge=owner"), "{}", change.diff);
+        let ship = run.finish().await;
+        let StepState::Done { output, .. } = &ship else {
+            panic!("{ship:?}");
+        };
+        assert!(
+            output.contains("merged by the boss: worker was gone"),
+            "{output}"
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        assert_eq!(f.calls("BossPullRequestFiles").len(), 1, "read once");
+        assert_eq!(pauses.owner_merge("ship").unwrap().head, f.signed);
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: its owner approved the `.proofkin/` change, then the merge queue had main
+/// merged into the pull request. The boss reads the files the new head changes: the same change
+/// in `.proofkin/`, so the approval stands, and it merges the new head without asking again.
+#[test]
+fn owner_merge_keeps_approval_after_main_update() {
+    with_fake_gh("owner_merge_keeps_approval_after_main_update", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.state["checkHead"] = json!(f.signed);
+        f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+        f.state["ci"] = json!("IN_PROGRESS");
+        f.merge_checks = ChecksWait {
+            every: Duration::from_millis(50),
+            up_to: TEST_WAIT,
+        };
+        f.advance_main("from-main.txt", "New work on main");
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let profile = f.queue_profile(PlanMergeQueue::Strict);
+        let run = f.owner_queue_plan(&profile, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        let change = approve_shown(&pauses, &left);
+        wait_for("the merge of main", || f.head() != f.signed).await;
+        let head = f.head();
+        // The cards drawn since: the first one, before the approval, asked for it.
+        let since = run.updates.lock().unwrap().len();
+        f.state["ci"] = json!("SUCCESS");
+        f.save();
+        let updates = run.updates.clone();
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+        let read = f.calls("BossPullRequestFiles");
+        assert!(
+            read.contains(&json!({"head": head, "page": 1})),
+            "the new head's files were read: {read:?}"
+        );
+        let asked_again = updates.lock().unwrap().iter().enumerate().any(|(i, p)| {
+            (i >= since && p.text.contains(PROOFKIN_LEFT))
+                || p.owner_merge
+                    .as_ref()
+                    .is_some_and(|o| o.head == head && !o.approved)
+        });
+        assert!(!asked_again, "its owner wasn't asked again");
+        assert_eq!(
+            pauses.owner_merge("ship").unwrap().diff_hash,
+            change.diff_hash
+        );
+        assert!(owner_merge_events(&profile).is_empty(), "none dropped");
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: its owner approved the `.proofkin/` change, then the pull request's branch
+/// updated and its `.proofkin/` change differs. The boss drops the approval, records that in the
+/// audit log, leaves the merge to its owner again with the new change on the card, and doesn't
+/// merge it; once its owner approves the new change, it merges that head.
+#[test]
+fn owner_merge_asks_again_when_protected_diff_changes() {
+    with_fake_gh(
+        "owner_merge_asks_again_when_protected_diff_changes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            f.advance_main("from-main.txt", "New work on main");
+            f.change_proofkin(OWNER_PATCH, "blob-1");
+            let pauses = RunPauses::default();
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.owner_queue_plan(&profile, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            let first = approve_shown(&pauses, &left);
+            wait_for("the merge of main", || f.head() != f.signed).await;
+            let head = f.head();
+            f.change_proofkin("@@ -1 +1 @@\n-merge=auto\n+merge=never", "blob-2");
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let left_again = || {
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rfind(|p| {
+                        p.text.contains(PROOFKIN_LEFT)
+                            && p.owner_merge
+                                .as_ref()
+                                .is_some_and(|o| o.head == head && !o.approved)
+                    })
+                    .cloned()
+            };
+            wait_for("the new change left to its owner", || {
+                left_again().is_some() || run.task.is_finished()
+            })
+            .await;
+            let again = left_again().expect("left to its owner again");
+            assert!(again.merge_left);
+            assert_eq!(again.waiting, Some(Waiting::Person));
+            let change = again.owner_merge.as_deref().unwrap();
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(change.diff.contains("+merge=never"), "{}", change.diff);
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            f.wait_polls(3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "not merged");
+            assert!(!queued(&profile).contains(&7), "it left the merge queue");
+            assert!(!run.task.is_finished());
+            approve_shown(&pauses, &again);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+async fn left_after_base_change(run: &MergePlan) -> Progress {
+    let again = || {
+        run.updates
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| {
+                p.merge_left
+                    && p.owner_merge
+                        .as_ref()
+                        .is_some_and(|o| o.approval_dropped_on_base_change)
+            })
+            .cloned()
+    };
+    wait_for("a new owner decision after the base changed", || {
+        again().is_some() || run.task.is_finished()
+    })
+    .await;
+    let left = again().expect("the changed diff needs its owner");
+    assert_eq!(left.waiting, Some(Waiting::Person));
+    left
+}
+
+/// Even without the strict queue, a base move at the last host read invalidates a patchless
+/// approval. GitHub's baseRefOid still names the original commit throughout.
+#[test]
+fn owner_merge_rechecks_the_live_base_commit_just_before_merging() {
+    with_fake_gh(
+        "owner_merge_rechecks_the_live_base_commit_just_before_merging",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["baseRefOid"] = json!(f.reviewer.initial);
+            f.state["mainMovesBeforeMerge"] = json!(true);
+            f.state["pullFiles"] =
+                json!([{ "filename": ".proofkin/plan-conventions.md", "patch": "" }]);
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            let pauses = RunPauses::default();
+            let run = f.owner_queue_plan(&profile, pauses.clone());
+            let first = approve_shown(&pauses, &left_for(&run, PROOFKIN_LEFT).await);
+            let again = left_after_base_change(&run).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(pauses.owner_merge("ship").is_none());
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            let change = approve_shown(&pauses, &again);
+            assert_eq!(change.head, first.head);
+            assert_eq!(change.base, first.base);
+            assert_ne!(change.base_commit, first.base_commit);
+            assert_eq!(change.base_commit, f.calls("MainMovedByHand")[0]["to"]);
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3366: the head stays put, but the owner never approved the diff against release.
+#[test]
+fn owner_merge_asks_again_after_retarget_with_different_diff() {
+    with_fake_gh(
+        "owner_merge_asks_again_after_retarget_with_different_diff",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            bare_git(&f.reviewer.origin, &["branch", "release", "main"]);
+            let main = f.advance_main("new.txt", "only on main");
+            f.change_proofkin(OWNER_PATCH, "blob-1");
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            queue_other(&profile, 5, "first");
+            let first = approve_shown(&pauses, &left);
+            assert_eq!(first.base, "main");
+            assert!(!first.approval_dropped_on_base_change);
+            assert_eq!(first.base_commit, main);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.state["baseRefName"] = json!("release");
+            f.change_proofkin("@@ -1 +1 @@\n-merge=never\n+merge=owner", "blob-1");
+            unqueue_others(&profile, &["first"]);
+            let left = left_after_base_change(&run).await;
+            let change = left.owner_merge.as_ref().unwrap();
+            assert!(!change.approved);
+            assert_eq!(change.base, "release");
+            assert_eq!(change.head, first.head);
+            assert_ne!(change.base_commit, first.base_commit);
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(pauses.owner_merge("ship").is_none());
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(queued(&profile).is_empty());
+            approve_shown(&pauses, &left);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3366: even a branch-only retarget or a commit-only move requires another read.
+/// The protected patch is identical at every read, so the original approval stands.
+#[test]
+fn owner_merge_keeps_approval_after_retarget_with_same_diff() {
+    with_fake_gh(
+        "owner_merge_keeps_approval_after_retarget_with_same_diff",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let initial = f.reviewer.initial.clone();
+            f.advance_main("new.txt", "only on main");
+            bare_git(&f.reviewer.origin, &["branch", "release", "main"]);
+            f.change_proofkin(OWNER_PATCH, "blob-1");
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            queue_other(&profile, 5, "first");
+            let first = approve_shown(&pauses, &left);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            let approved = |branch: &str, commit: &str| {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.owner_merge.as_ref().is_some_and(|o| {
+                        o.approved
+                            && !o.approval_dropped_on_base_change
+                            && o.head == first.head
+                            && o.base == branch
+                            && o.base_commit == commit
+                            && o.diff_hash == first.diff_hash
+                    })
+                })
+            };
+            f.state["baseRefName"] = json!("release");
+            f.save();
+            wait_for("approval rechecked on release", || {
+                approved("release", &first.base_commit)
+            })
+            .await;
+            bare_git(
+                &f.reviewer.origin,
+                &["update-ref", "refs/heads/release", &initial],
+            );
+            wait_for("approval rechecked after release moved", || {
+                approved("release", &initial)
+            })
+            .await;
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 3);
+            assert_eq!(pauses.owner_merge("ship").unwrap().base, "main");
+            assert!(owner_merge_events(&profile).is_empty());
+            unqueue_others(&profile, &["first"]);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A boss watching without the peer must also notice a retarget. With no patch it cannot
+/// prove the change stayed the same, even when the host lists the same path.
+#[test]
+fn owner_merge_rechecks_an_unattended_retarget_without_a_patch() {
+    with_fake_gh(
+        "owner_merge_rechecks_an_unattended_retarget_without_a_patch",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            bare_git(&f.reviewer.origin, &["branch", "release", "main"]);
+            f.advance_main("new.txt", "only on main");
+            f.state["pullFiles"] = json!([{ "filename": ".proofkin/plan-conventions.md" }]);
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let pauses = RunPauses::default();
+            let ctx = RunContext {
+                pauses: pauses.clone(),
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let run = f.unattended_plan_in(&[ship], ctx);
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            let first = approve_shown(&pauses, &left);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.state["baseRefName"] = json!("release");
+            f.save();
+            unqueue_others(&profile, &["first"]);
+            let again = left_after_base_change(&run).await;
+            assert!(pauses.owner_merge("ship").is_none());
+            assert!(f.calls("MergeAttempt").is_empty());
+            let change = approve_shown(&pauses, &again);
+            assert_eq!(change.head, first.head);
+            assert_eq!(change.base, "release");
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3366: a retarget and back while the boss reads the files leaves both ends of the diff
+/// as they were, but the pages it read may list the other target's files. GitHub's count of base
+/// changes moved, so the boss reads them again and leaves the `.proofkin/` change to its owner.
+#[test]
+fn owner_merge_rereads_files_after_a_retarget_and_back_during_the_read() {
+    with_fake_gh(
+        "owner_merge_rereads_files_after_a_retarget_and_back_during_the_read",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["retargetDuringFilesRead"] = json!(true);
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(true, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            assert_eq!(f.calls("RetargetedAndBack").len(), 1);
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 2, "read again");
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "not before its owner");
+            assert!(queued(&profile).is_empty());
+            approve_shown(&pauses, &left);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3040: an approval of another `.proofkin/` change than the one the ready head makes
+/// never lets the boss merge it: the boss drops it and records that, the card shows the change
+/// unapproved and needing its owner, and the pull request doesn't join the merge queue.
+#[test]
+fn owner_merge_never_merges_unapproved() {
+    with_fake_gh("owner_merge_never_merges_unapproved", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        let pauses = RunPauses::default();
+        // A saved approval from before #3366 has no target, even for this head.
+        f.state["workerMissingBase"] = json!(true);
+        let stale = serde_json::from_value(json!({
+            "by": "you", "at": 1, "head": f.signed,
+            "files": [".proofkin/plan-conventions.md"], "diff_hash": "not-this-change",
+        }))
+        .unwrap();
+        assert!(pauses.approve_owner_merge("ship", stale));
+        let (profile, run) = f.proofkin_plan(true, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        let change = left
+            .owner_merge
+            .as_deref()
+            .expect("the card shows the change");
+        assert!(!change.approved && change.by.is_none(), "{change:?}");
+        assert!(!change.approval_dropped_on_base_change);
+        assert_eq!(change.base, "main");
+        assert_eq!(change.base_commit, f.reviewer.initial);
+        assert_eq!(f.calls("BossPullRequestFiles").len(), 1);
+        // The unapproved change alone needs its owner.
+        let mut unapproved = left.clone();
+        unapproved.merge_left = false;
+        unapproved.waiting = None;
+        assert_eq!(
+            proofkin::status::Status::of_progress(&unapproved, true),
+            Some(proofkin::status::Status::NeedsYou)
+        );
+        assert!(
+            pauses.owner_merge("ship").is_none(),
+            "the approval was dropped"
+        );
+        assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+        f.wait_polls(3).await;
+        assert!(
+            f.calls("MergeAttempt").is_empty(),
+            "the boss didn't merge it"
+        );
+        assert!(
+            queued(&profile).is_empty(),
+            "nor did it join the merge queue"
+        );
+        assert!(!run.task.is_finished());
+        run.task.abort();
+        f.shutdown().await;
+    });
+}
+
+/// An approval its owner gave an earlier `.proofkin/` change of step ship, which the ready head
+/// no longer makes (#3040).
+fn earlier_owner_approval() -> OwnerMergeApproval {
+    OwnerMergeApproval {
+        by: "you".into(),
+        at: 1,
+        head: "earlier".into(),
+        base: String::new(),
+        base_commit: String::new(),
+        files: vec![".proofkin/plan-conventions.md".into()],
+        diff_hash: "an-earlier-change".into(),
+    }
+}
+
+/// Issue #3040: the ready head no longer changes `.proofkin/`. The boss drops the approval its
+/// owner gave a change there before and records that, so a later head that makes that change
+/// again asks them again, and merges the pull request as any other.
+#[test]
+fn owner_merge_drops_approval_when_proofkin_change_goes() {
+    with_fake_gh(
+        "owner_merge_drops_approval_when_proofkin_change_goes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.approve_owner_merge("ship", earlier_owner_approval()));
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3040: the same, for a pull request the boss watches without its peer.
+#[test]
+fn owner_merge_drops_approval_when_proofkin_change_goes_unattended() {
+    with_fake_gh(
+        "owner_merge_drops_approval_when_proofkin_change_goes_unattended",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.approve_owner_merge("ship", earlier_owner_approval()));
+            let ctx = RunContext {
+                pauses: pauses.clone(),
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let run = f.unattended_plan_in(&[ship], ctx);
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
+            );
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            f.shutdown().await;
+        },
+    );
+}
 fn cancelled_note(head: &str) -> String {
     format!(
         "CI on `{}` cancelled: the pull request conflicts with main",
@@ -5883,8 +7393,7 @@ fn with_cancel_ci_on_conflict_off_a_conflicting_pull_requests_ci_is_not_cancelle
 }
 
 fn push_attempts(gh: &Path) -> Vec<u64> {
-    fs::read_to_string(gh.join("pushes"))
-        .unwrap()
+    read_shared(&gh.join("pushes"))
         .lines()
         .map(|line| line.parse().unwrap())
         .collect()
@@ -6494,7 +8003,7 @@ fn a_cancelled_run_alone_is_re_run_once_then_waits_for_a_person_and_merges_once_
             // The re-run was cancelled too.
             checks[1] = windows_check(903, Some("CANCELLED"));
             ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
-            let person = format!("{cancelled}: re-run it, or press Retry");
+            let person = format!("{cancelled}: re-run it, or press Try another round");
             run.says(&person).await;
             f.wait_polls(3).await;
             assert_eq!(f.calls("RerunJob"), [rerun], "re-run once");
@@ -6552,7 +8061,7 @@ fn github_refusing_a_cancelled_jobs_re_run_waits_for_a_person_whose_retry_re_run
             f.save();
             let refused = format!(
                 "{}: GitHub refused to re-run it (Resource not accessible by integration (HTTP \
-                 403)); re-run it, or press Retry",
+                 403)); re-run it, or press Try another round",
                 cancelled_windows(&f.signed)
             );
             run.says(&refused).await;
@@ -6642,7 +8151,7 @@ fn a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart() {
             checks[1] = windows_check(903, Some("CANCELLED"));
             ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
             let person = format!(
-                "{}: re-run it, or press Retry",
+                "{}: re-run it, or press Try another round",
                 cancelled_windows(&f.signed)
             );
             let (_, card) = f.says_after(seen, &person).await;
@@ -8057,50 +9566,247 @@ fn a_ci_fix_pushes_after_the_quick_checks_when_ci_ran_the_failed_check_faster_th
     );
 }
 
+/// What the checks tool its worker gave the task (`proofkin task-checks`) lists, as the names
+/// its tool takes, then its answer to a run of each of `checks`, as a model would call it: it
+/// starts the MCP server it was given and calls the tool.
+async fn call_checks_tool(ctx: &TaskContext, checks: &[String]) -> Result<Vec<String>> {
+    use anyhow::Context as _;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let server = ctx
+        .mcp
+        .get(proofkin::checks_mcp::SERVER)
+        .context("the task has no checks tool")?;
+    let mut child = tokio::process::Command::new(server.command.as_deref().unwrap())
+        .args(&server.args)
+        .envs(&server.env)
+        .current_dir(&ctx.workspace)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut messages = vec![json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" })];
+    for (id, name) in (1..).zip(checks) {
+        messages.push(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": proofkin::checks_mcp::TOOL, "arguments": { "name": name } } }));
+    }
+    let mut said = Vec::new();
+    for message in messages {
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        let line = replies
+            .next_line()
+            .await?
+            .context("the task-checks process closed its output")?;
+        let reply: Value = serde_json::from_str(&line)?;
+        let result = &reply["result"];
+        said.push(
+            match result["tools"][0]["inputSchema"]["properties"]["name"]["enum"] {
+                Value::Array(ref names) => serde_json::to_string(names)?,
+                _ => result["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("no answer")
+                    .to_owned(),
+            },
+        );
+    }
+    Ok(said)
+}
+
+impl Fixture {
+    /// Fails CI's `test` job on the head with a log that names the Node test file
+    /// `round.test.cjs`, which the base has, as failing: the CI fix runs its `failing-tests`
+    /// check, then the round's `fmt` and `test` ([`Mode::RoundChecks`]).
+    fn fail_ci_in_a_node_test(&mut self) {
+        // The base has the Node test file CI's log names; the round merges it in first.
+        let log = serde_json::to_string(&self.dir.path().join("check-runs.jsonl")).unwrap();
+        self.advance_main(
+            "round.test.cjs",
+            &format!(
+                "const fs = require('node:fs');
+const text = fs.readFileSync('README.md', 'utf8');
+const run = {{ name: 'failing-tests', readme: text.trim(), main: false }};
+fs.appendFileSync({log}, JSON.stringify(run) + String.fromCharCode(10));
+if (!text.startsWith('valid')) process.exitCode = 1;
+"
+            ),
+        );
+        *self.reviewer.checks.lock().unwrap() =
+            vec!["failing-tests".into(), "fmt".into(), "test".into()];
+        self.fail_ci_named("test");
+        let mut lines: Vec<String> = self.state["jobLog"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines[100] = "not ok 1 - round.test.cjs".to_owned();
+        self.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
+        self.save();
+    }
+}
+
 #[test]
 fn a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one() {
     with_fake_gh(
         "a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
-            // The base has the Node test file CI's log names; the round merges it in first.
-            let log = serde_json::to_string(&f.dir.path().join("check-runs.jsonl")).unwrap();
-            f.advance_main(
-                "round.test.cjs",
-                &format!(
-                    "const fs = require('node:fs');
-const text = fs.readFileSync('README.md', 'utf8');
-const run = {{ name: 'failing tests', readme: text.trim(), main: false }};
-fs.appendFileSync({log}, JSON.stringify(run) + String.fromCharCode(10));
-if (!text.startsWith('valid')) process.exitCode = 1;
-"
-                ),
-            );
-            *f.reviewer.checks.lock().unwrap() =
-                vec!["failing tests".into(), "fmt".into(), "test".into()];
-            f.fail_ci_named("test");
-            let mut lines: Vec<String> = f.state["jobLog"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect();
-            lines[100] = "not ok 1 - round.test.cjs".to_owned();
-            f.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
-            f.save();
+            f.fail_ci_in_a_node_test();
             let run = f.start();
             wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
             assert_eq!(
                 f.round_checks_on("valid CI fix 1"),
                 [
-                    ("failing tests".to_owned(), false),
+                    ("failing-tests".to_owned(), false),
                     ("fmt".to_owned(), false),
                     ("test".to_owned(), false),
                 ]
             );
             let comments = f.ci_comments();
             assert!(
-                comments[0].contains("Checks passed: `failing tests`, `fmt`, `test`."),
+                comments[0].contains("Checks passed: `failing-tests`, `fmt`, `test`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3052: a CI fix that runs the failing tests CI's log names starts its model's checks
+/// tool (`proofkin task-checks`) with that check, `failing-tests`, among the round's checks:
+/// the tool lists it and `test`, and the model runs each by name through it.
+#[test]
+fn a_ci_fix_s_model_runs_its_failing_tests_check_and_test_by_name_through_the_checks_tool() {
+    with_fake_gh(
+        "a_ci_fix_s_model_runs_its_failing_tests_check_and_test_by_name_through_the_checks_tool",
+        async |gh| {
+            let mut f = Fixture::build(
+                gh,
+                Mode::RoundChecks,
+                Vec::new(),
+                None,
+                None,
+                None,
+                |worker, _| worker.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into()),
+            )
+            .await;
+            f.fail_ci_in_a_node_test();
+            *f.reviewer.tool_checks.lock().unwrap() = vec!["failing-tests".into(), "test".into()];
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let said = f.reviewer.tool_said.lock().unwrap().clone();
+            let [listed, failing, test] = said.as_slice() else {
+                panic!("the tool listed its checks and ran two: {said:?}");
+            };
+            let listed: Vec<String> = serde_json::from_str(listed).unwrap();
+            assert!(
+                ["failing-tests", "fmt", "test"]
+                    .iter()
+                    .all(|name| listed.iter().any(|l| l == name)),
+                "{listed:?}"
+            );
+            assert!(
+                failing.starts_with("check failing-tests passed"),
+                "{failing}"
+            );
+            assert!(test.starts_with("check test passed"), "{test}");
+            // The tool ran the Node test file CI's log names on the model's fix.
+            assert!(
+                f.round_checks_on("valid CI fix 1")
+                    .contains(&("failing-tests".to_owned(), false)),
+                "{:?}",
+                f.round_checks_on("valid CI fix 1")
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains("Checks passed: `failing-tests`, `fmt`, `test`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Review of #3052: where the folder has a check named `failing-tests` that the round runs too,
+/// the round's own check of the tests CI's log names is `failing-tests-2`. The checks tool
+/// runs each by its name, and the round runs and reports both.
+#[test]
+fn a_ci_fix_names_its_failing_tests_check_apart_from_a_folder_check_of_that_name() {
+    with_fake_gh(
+        "a_ci_fix_names_its_failing_tests_check_apart_from_a_folder_check_of_that_name",
+        async |gh| {
+            // Its checks wait for this home's check slots, not the machine's.
+            let home = tempfile::tempdir().unwrap();
+            // SAFETY: this test runs alone in its own process, before its agents start.
+            unsafe { std::env::set_var("PROOFKIN_HOME", home.path()) };
+            let mut f = Fixture::build(
+                gh,
+                Mode::RoundChecks,
+                Vec::new(),
+                None,
+                None,
+                None,
+                |worker, _| {
+                    worker.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into());
+                    let root = worker.worktrees_dir.parent().unwrap().to_owned();
+                    let mut checks = worker.shares.get("app").unwrap().checks.clone();
+                    checks.insert(
+                        "failing-tests".into(),
+                        round_check(&root, "folder-failing-tests"),
+                    );
+                    worker.shares.set_checks("app", checks).unwrap();
+                    worker
+                        .shares
+                        .set_pull_request_checks("app", &["failing-tests".into(), "test".into()])
+                        .unwrap();
+                },
+            )
+            .await;
+            f.fail_ci_in_a_node_test();
+            *f.reviewer.checks.lock().unwrap() = vec![
+                "failing-tests-2".into(),
+                "fmt".into(),
+                "failing-tests".into(),
+                "test".into(),
+            ];
+            *f.reviewer.tool_checks.lock().unwrap() =
+                vec!["failing-tests-2".into(), "failing-tests".into()];
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let said = f.reviewer.tool_said.lock().unwrap().clone();
+            let [listed, synthetic, folder] = said.as_slice() else {
+                panic!("the tool listed its checks and ran two: {said:?}");
+            };
+            let listed: Vec<String> = serde_json::from_str(listed).unwrap();
+            assert!(
+                ["failing-tests-2", "failing-tests", "fmt", "test"]
+                    .iter()
+                    .all(|name| listed.iter().any(|l| l == name)),
+                "{listed:?}"
+            );
+            assert!(
+                synthetic.starts_with("check failing-tests-2 passed"),
+                "{synthetic}"
+            );
+            assert!(folder.starts_with("check failing-tests passed"), "{folder}");
+            // The tool and the round each ran the Node test file CI's log names (which logs
+            // itself as `failing-tests`) and the folder's own check once.
+            let ran = f.round_checks_on("valid CI fix 1");
+            for name in ["failing-tests", "folder-failing-tests"] {
+                assert_eq!(
+                    ran.iter().filter(|(n, _)| n == name).count(),
+                    2,
+                    "{name}: {ran:?}"
+                );
+            }
+            let comments = f.ci_comments();
+            assert!(
+                comments[0]
+                    .contains("Checks passed: `failing-tests-2`, `fmt`, `failing-tests`, `test`."),
                 "{comments:?}"
             );
             f.finish(run, true).await;
@@ -8144,7 +9850,7 @@ impl Fixture {
         )
         .unwrap();
         *self.reviewer.checks.lock().unwrap() =
-            vec!["failing tests".into(), "fmt".into(), "test".into()];
+            vec!["failing-tests".into(), "fmt".into(), "test".into()];
         self.fail_ci_named("test");
         let mut lines: Vec<String> = self.state["jobLog"]
             .as_str()
@@ -8212,7 +9918,7 @@ fn a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_wo
             let comments = f.ci_comments();
             for expected in [
                 "Fixed CI: `test`",
-                "Checks run: `failing tests`, `fmt`, `test`; passed: `failing tests`, `fmt`.",
+                "Checks run: `failing-tests`, `fmt`, `test`; passed: `failing-tests`, `fmt`.",
                 "Warning: `test` fails on this worker, passed in CI: \
                  `tests::other_flaky_test`. CI verifies the fix on the new head.",
             ] {
@@ -9311,6 +11017,211 @@ fn a_failed_test_goes_to_the_model_at_once_without_a_rerun() {
     );
 }
 
+/// How many of the fake GitHub's answers to a CI-fix round's looks at a failed job's run say
+/// it is still in progress, its slow job running on: 16 looks 150 s apart, 40 minutes (#2968).
+const SLOW_RUN_LOOKS: usize = 16;
+
+/// The failed job's own log (`actions/jobs/{job_id}/logs`) of a job whose runner shut down
+/// before its tests ran (#2968).
+const RUNNER_SHUTDOWN_OWN_LOG: &str = concat!(
+    "2026-12-17T10:00:01.1000000Z Current runner version: '2.330.0'\n",
+    "2026-12-17T10:00:09.2000000Z ##[group]Run cargo test --locked\n",
+    "2026-12-17T10:02:00.1000000Z ##[error]The runner has received a shutdown signal. This can \
+     happen when the runner service is stopped, or a manually started runner is canceled.\n",
+    "2026-12-17T10:02:00.2000000Z ##[error]Process completed with exit code 143.\n",
+);
+
+/// The same job's failed steps' log (`gh run view --log-failed`), which GitHub gives once the
+/// job's run completed.
+const RUNNER_SHUTDOWN_LOG: &str = concat!(
+    "test\tRun cargo test --locked\t2026-12-17T10:00:09.2000000Z ##[group]Run cargo test\n",
+    "test\tRun cargo test --locked\t2026-12-17T10:02:00.1000000Z ##[error]The runner has \
+     received a shutdown signal. This can happen when the runner service is stopped, or a \
+     manually started runner is canceled.\n",
+    "test\tRun cargo test --locked\t2026-12-17T10:02:00.2000000Z ##[error]Process completed \
+     with exit code 143.\n",
+);
+
+/// The fake GitHub's calls, in the order they were made, by op.
+fn ops_in_order(f: &Fixture) -> Vec<String> {
+    read_shared(&f.gh.join("calls.jsonl"))
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|call| call["op"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Issue #2968, with #1267: the failed job's runner shut down after 2 minutes, while another job
+/// of its run (a slow Windows half) runs 40 minutes more. The round reads the job's own log
+/// while the run goes on, sees GitHub's failure, and waits for the run up to its workflow's
+/// timeout (the slow job's 60 minutes), with no model round and no person asked, even though
+/// GitHub refuses to say the run's status now and then. Once the run completed, it re-runs the
+/// failed jobs, and the step merges once the re-run passes.
+#[test]
+fn ci_fix_reruns_runner_shutdown_after_slow_run_completes() {
+    with_fake_gh(
+        "ci_fix_reruns_runner_shutdown_after_slow_run_completes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            f.fail_ci_here();
+            f.state["workflows"] = json!({
+                "ci.yml": "name: ci\non:\n  pull_request:\njobs:\n  test:\n    \
+                    runs-on: ubuntu-latest\n    timeout-minutes: 10\n  windows:\n    \
+                    uses: ./.github/workflows/windows.yml\n",
+                "windows.yml": "name: windows\non:\n  workflow_call:\njobs:\n  test-windows:\n    \
+                    runs-on: windows-latest\n    timeout-minutes: 60\n",
+            });
+            // GitHub refuses to say the run's status now and then over the wait: more times in
+            // all than a round tries in a row, but never twice in a row.
+            let mut statuses = Vec::new();
+            for look in 0..SLOW_RUN_LOOKS {
+                if look % 3 == 0 {
+                    statuses.push("");
+                }
+                statuses.push("in_progress");
+            }
+            assert!(statuses.iter().filter(|s| s.is_empty()).count() > 5);
+            statuses.push("completed");
+            let looks = statuses.len();
+            f.state["runStatuses"] = json!(statuses);
+            f.state["ownJobLogs"] = json!([RUNNER_SHUTDOWN_OWN_LOG]);
+            f.state["jobLog"] = json!(RUNNER_SHUTDOWN_LOG);
+            // The re-run passes.
+            f.state["rerun"] = json!({
+                "checks": [{
+                    "name": JOB, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+                }],
+                "ciRollup": "SUCCESS",
+                "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            // It looked at the run all the while it went on, read the job's own log once, and
+            // re-ran the failed jobs only once the run completed.
+            assert_eq!(f.calls("RunStatus").len(), looks);
+            assert_eq!(f.calls("OwnJobLog"), [json!({"found": true})]);
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            let ops = ops_in_order(&f);
+            let last_look = ops.iter().rposition(|op| op == "RunStatus").unwrap();
+            let rerun = ops.iter().position(|op| op == "RerunFailedJobs").unwrap();
+            assert!(last_look < rerun, "{ops:?}");
+            assert!(f.calls("EvidenceReport").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+            let waiting = "failed for GitHub's reasons (The runner has received a shutdown \
+                           signal";
+            let until = "waiting for its run's other jobs to finish before re-running it (up to \
+                         the workflow's timeout, 1 h)";
+            let said = format!("re-ran `{JOB}`: it failed for GitHub's reasons (The runner");
+            {
+                let updates = updates.lock().unwrap();
+                let waits: Vec<_> = updates
+                    .iter()
+                    .filter(|p| p.text.contains(waiting) && p.text.contains(until))
+                    .collect();
+                assert_eq!(waits.len(), 1, "said once: {updates:?}");
+                assert!(
+                    updates.iter().any(|p| p.text.contains(&said)),
+                    "{said}: {updates:?}"
+                );
+                for never in ["the model is fixing", "needs a person"] {
+                    assert!(
+                        updates.iter().all(|p| !p.text.contains(never)),
+                        "{never}: {updates:?}"
+                    );
+                }
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2968: the failed job failed a test while another job of its run still runs. The
+/// round reads the job's own log as soon as GitHub gives it, when the job has ended (here on
+/// the 3rd look), and the model gets it at once: the round doesn't wait for the run to
+/// complete, nor ask for a person after 10 minutes.
+#[test]
+fn ci_fix_reads_failed_job_log_while_run_continues() {
+    with_fake_gh(
+        "ci_fix_reads_failed_job_log_while_run_continues",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            // The run never completes in this test; the job's own log comes on the 3rd look.
+            f.state["runStatuses"] = json!(vec!["in_progress"; 4 * SLOW_RUN_LOOKS]);
+            let own = job_log_with(
+                &f,
+                &[
+                    "test serves_pages ... FAILED",
+                    "expected 200 OK, got 404 Not Found",
+                    "##[error]Process completed with exit code 101.",
+                ],
+            );
+            f.state["ownJobLogs"] = json!([null, null, own]);
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                "{comments:?}"
+            );
+            assert!(!comments[0].contains("needs a person"), "{comments:?}");
+            assert_eq!(f.calls("RunStatus").len(), 3);
+            assert_eq!(
+                f.calls("OwnJobLog"),
+                [
+                    json!({"found": false}),
+                    json!({"found": false}),
+                    json!({"found": true}),
+                ]
+            );
+            // Not the run's log, which GitHub gives only once the run completed.
+            assert!(f.calls("FailedJobLog").is_empty());
+            assert!(f.calls("EvidenceReport").is_empty());
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            assert_eq!(logs.len(), 1);
+            assert!(
+                logs[0].contains("test serves_pages ... FAILED")
+                    && logs[0].contains("exit code 101"),
+                "{logs:?}"
+            );
+            let progress = f.finish(run, true).await;
+            let waited = format!(
+                ": CI fix 1 of 2: waiting for the log of failed check `{JOB}` while its run's \
+                 other jobs go on (up to the workflow's timeout, 6 h)"
+            );
+            let read = format!(
+                ": CI fix 1 of 2: read the failed job's own log on the 3rd try for failed check \
+                 `{JOB}`"
+            );
+            for note in [waited, read] {
+                assert!(
+                    progress.iter().any(|p| p.text.contains(&note)),
+                    "{note}: {progress:?}"
+                );
+            }
+            assert!(
+                progress.iter().all(|p| !p.text.contains("needs a person")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
 impl Fixture {
     /// Takes every one of the worker's task slots with a task that holds it until it is
     /// dropped, so that the step's next round waits for a slot (#2086).
@@ -9718,6 +11629,84 @@ fn a_check_that_fails_while_a_ci_fix_waits_for_a_slot_joins_the_queued_check_in_
     );
 }
 
+/// Issue #2086, with #2968: while a CI fix of the failed `checks / formatting` waits for a slot,
+/// `ux` fails too, while its run goes on and GitHub has no log of it yet. Once the round has
+/// its slot, it finds `ux` failing and gives the slot up while it waits for `ux`'s log: every
+/// one of the worker's slots can be taken meanwhile. Once the run completed, it takes a slot
+/// again and fixes both checks, with `ux`'s log.
+#[test]
+fn a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits() {
+    with_fake_gh(
+        "a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits",
+        async |gh| {
+            let (mut f, run, held) = ci_fix_waiting_for_a_slot(gh, &[]).await;
+            f.state["checks"] = json!([
+                actions_check(JOB, 42, 713, true, Some("FAILURE")),
+                actions_check("ux", 42, 801, true, Some("FAILURE")),
+            ]);
+            f.state["failedJob"] = json!("801");
+            f.state["jobLog"] = job_log_with(&f, &["axe: label-content-name-mismatch on #kb-list"]);
+            // The queued check's run had completed; `ux`'s goes on, without its own log yet,
+            // until the test says it completed.
+            let mut statuses = vec!["completed"];
+            statuses.extend(vec!["in_progress"; 2000]);
+            f.state["runStatuses"] = json!(statuses);
+            f.save();
+            drop(held);
+            let waiting = "CI fix 1 of 2: waiting for the log of failed check `ux` while its \
+                           run's other jobs go on";
+            wait_for("the round to wait for `ux`'s log", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains(waiting))
+            })
+            .await;
+            // It holds no slot while it waits: each of the worker's is taken by a task that
+            // holds it, and none waits for one.
+            let held = f.hold_slots().await;
+            wait_for("every task that holds a slot to have one", || {
+                f.boss
+                    .peers()
+                    .into_iter()
+                    .find(|peer| peer.name == "worker")
+                    .and_then(|peer| peer.load)
+                    .is_some_and(|load| load.running == load.slots && load.queued == 0)
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0, "no model ran");
+            f.state.as_object_mut().unwrap().remove("runStatuses");
+            f.save();
+            drop(held);
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert_eq!(
+                f.calls("FailedJobLog"),
+                [
+                    json!({"head": f.signed}),
+                    json!({"head": f.signed, "job": "801"})
+                ]
+            );
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            let [_, ux_log] = logs.as_slice() else {
+                panic!("a log of each check: {logs:?}");
+            };
+            assert!(
+                ux_log.contains("axe: label-content-name-mismatch on #kb-list"),
+                "{ux_log}"
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`, `ux`. Changed files: ")),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #2086, with #1680: on a step whose rounds are used up, the CI fix a person's Retry
 /// started waits for a slot, and the failed check passes when someone runs it again. Once it
 /// has its slot, it doesn't run, but it stays asked for on that head: when the check fails
@@ -9785,7 +11774,8 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
             };
             let pushes = format!(
                 "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
-                 CI fixes 2), and `{JOB}` still fails on `{short}` after the CI fix Retry started"
+                 CI fixes 2), and `{JOB}` still fails on `{short}` after the CI fix Try another \
+                 round started"
             );
             assert!(card.text.contains(&pushes), "{}", card.text);
             assert_eq!(card.waiting, Some(Waiting::Person));
@@ -9908,8 +11898,7 @@ const DECLINED_STATUS: &str =
 
 /// The calls the fake GitHub recorded, in order.
 fn all_calls(f: &Fixture) -> Vec<Value> {
-    fs::read_to_string(f.gh.join("calls.jsonl"))
-        .unwrap()
+    read_shared(&f.gh.join("calls.jsonl"))
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect()
@@ -9932,12 +11921,7 @@ fn the_steps_own_failing_status_alone_never_makes_it_wait_for_failed_checks() {
             let left = json!({"commit": f.signed, "state": "failure", "context": "proofkin",
                 "description": DECLINED_STATUS});
             let line = json!({"op": "CommitStatus", "variables": left});
-            fs::OpenOptions::new()
-                .append(true)
-                .open(gh.join("calls.jsonl"))
-                .unwrap()
-                .write_all(format!("{line}\n").as_bytes())
-                .unwrap();
+            append_shared(gh, "calls.jsonl", &line.to_string());
             let run = f.start();
             f.wait_polls(4).await;
             assert!(f.calls("PullRequestFailedChecks").is_empty());
@@ -10190,6 +12174,390 @@ fn a_resolved_declined_thread_clears_the_steps_status_and_it_merges_without_a_ne
     );
 }
 
+/// What a round's reply that resolves its thread ends with (#3363).
+const RESOLVED_MARKER: &str = "<!-- proofkin-review-resolved -->";
+/// The link of the comment a person writes on a thread after a round resolved it.
+const DISPUTE_URL: &str = "https://github.com/acme/app/pull/7#discussion_r3363";
+
+/// A person's comment on thread `id` after a round resolved it (#3363), which the fake GitHub
+/// shows the boss once the thread is resolved, and the step's agent once the boss opened it again.
+fn dispute(id: &str) -> Value {
+    let mut said = comment(
+        &format!("{id}-dispute"),
+        "maintainer",
+        "User",
+        "This fix doesn't hold: please look again.",
+    );
+    said["url"] = json!(DISPUTE_URL);
+    said
+}
+
+/// Where the first call of `op` is among the fake GitHub's calls.
+fn first_call(calls: &[Value], op: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c["op"] == op)
+        .unwrap_or_else(|| panic!("no {op} call"))
+}
+
+/// Issue #3363: a round fixes a person's comment, and its reply resolves the thread, marked so.
+/// The person then disputes the fix on the resolved thread. Right before its merge the boss
+/// finds that comment after the round's resolving reply: it opens the thread again and doesn't
+/// merge, and the step's card says why. The step's next round answers the thread like any open
+/// one, and once a person resolves it the boss merges.
+#[test]
+fn a_comment_after_a_rounds_resolving_reply_holds_the_merge_and_the_next_round_takes_it() {
+    with_fake_gh(
+        "a_comment_after_a_rounds_resolving_reply_holds_the_merge_and_the_next_round_takes_it",
+        async |gh| {
+            let mut disputed = thread("reopened", "maintainer", "User");
+            disputed["bossComment"] = dispute("reopened");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            let fixed = f.calls("ReplyToReviewThread")[0]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(fixed.starts_with("Fixed in `"), "{fixed}");
+            assert!(fixed.contains(RESOLVED_MARKER), "{fixed}");
+            assert!(fixed.ends_with(REPLY_MARKER), "{fixed}");
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "reopened"})]
+            );
+            wait_for("the next round's reply", || {
+                f.calls("ReplyToReviewThread").len() == 2 || run.task.is_finished()
+            })
+            .await;
+            let answered = f.calls("ReplyToReviewThread")[1]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(answered.starts_with("Not changed: "), "{answered}");
+            assert!(!answered.contains(RESOLVED_MARKER), "{answered}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves the thread: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            assert!(
+                first_call(&calls, "BossUnresolveReviewThread")
+                    < first_call(&calls, "MergeAttempt")
+            );
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a round fixes a person's comment and resolves its thread, and no one comments
+/// on it after. The boss reads the review threads right before its merge, finds nothing new,
+/// and merges without opening any thread again.
+#[test]
+fn a_thread_a_round_resolved_with_no_later_comment_merges_after_the_boss_reads_it() {
+    with_fake_gh(
+        "a_thread_a_round_resolved_with_no_later_comment_merges_after_the_boss_reads_it",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("fix", "maintainer", "User")]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let fixed = f.calls("ReplyToReviewThread")[0]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(fixed.contains(RESOLVED_MARKER), "{fixed}");
+            assert!(fixed.ends_with(REPLY_MARKER), "{fixed}");
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+            let calls = all_calls(&f);
+            assert!(
+                first_call(&calls, "BossReopenedReviewThreads")
+                    < first_call(&calls, "MergeAttempt")
+            );
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: the marker, not who wrote a comment, tells a round's resolving reply from a new
+/// comment, when its author can write to the repository. A resolved thread whose newest comment
+/// is a marked resolving reply, written here by the person's own account, which can write, after
+/// an unmarked comment from the step's account, has nothing new: the boss merges, and opens no
+/// thread again.
+#[test]
+fn a_resolved_thread_whose_newest_comment_is_a_writers_marked_resolving_reply_merges() {
+    with_fake_gh(
+        "a_resolved_thread_whose_newest_comment_is_a_writers_marked_resolving_reply_merges",
+        async |gh| {
+            let mut settled = thread("settled", "maintainer", "User");
+            settled["isResolved"] = json!(true);
+            settled["comments"].as_array_mut().unwrap().extend([
+                comment("settled-unmarked", "Worker", "User", "Looking into it."),
+                comment(
+                    "settled-reply",
+                    "maintainer",
+                    "User",
+                    &format!("Done.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+                ),
+            ]);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![settled]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            assert!(
+                first_call(&calls, "BossReopenedReviewThreads")
+                    < first_call(&calls, "MergeAttempt")
+            );
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a round resolved a thread, and the person challenged it. Then an account that
+/// can't write to the repository comments on it with Proofkin's reply marker. Its mark doesn't
+/// count: the challenge still holds the merge, and the boss opens the thread again. Once a
+/// person resolves it again, the boss merges.
+#[test]
+fn a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge() {
+    with_fake_gh(
+        "a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge",
+        async |gh| {
+            let mut spoofed = thread("spoofed", "maintainer", "User");
+            spoofed["isResolved"] = json!(true);
+            let mut challenge = comment(
+                "spoofed-challenge",
+                "maintainer",
+                "User",
+                "This fix doesn't hold: please look again.",
+            );
+            challenge["url"] = json!(DISPUTE_URL);
+            spoofed["comments"].as_array_mut().unwrap().extend([
+                comment(
+                    "spoofed-fixed",
+                    "Worker",
+                    "User",
+                    &format!(
+                        "Fixed in `abcdef0`: Reviewed.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"
+                    ),
+                ),
+                challenge,
+                comment(
+                    "spoofed-mark",
+                    "stranger",
+                    "User",
+                    &format!("Never mind.\n\n{REPLY_MARKER}"),
+                ),
+            ]);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![spoofed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "spoofed"})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves it again: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a step whose rounds are used up has a resolved thread a person commented on
+/// after its round's resolving reply. The boss opens the thread again instead of merging; the
+/// step, with no round left, waits for a person, and its card names the thread by the link of
+/// the new comment. A person then resolves it again with no new comment, and the boss merges.
+#[test]
+fn once_the_rounds_are_used_up_a_reopened_thread_waits_for_a_person_named_by_its_link() {
+    with_fake_gh(
+        "once_the_rounds_are_used_up_a_reopened_thread_waits_for_a_person_named_by_its_link",
+        async |gh| {
+            let mut disputed = thread("disputed", "maintainer", "User");
+            disputed["isResolved"] = json!(true);
+            disputed["comments"].as_array_mut().unwrap().push(comment(
+                "disputed-fixed",
+                "Worker",
+                "User",
+                &format!("Fixed in `abcdef0`: Reviewed.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+            ));
+            disputed["bossComment"] = dispute("disputed");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            // Three earlier rounds: its automatic rounds are used up.
+            f.state["conversation"] = json!(
+                (1..=3)
+                    .map(|n| recorded_round(
+                        &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                        &format!("earlier-{n}"),
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            let named = format!(
+                "a person to address `README.md:1` (the pull request's maintenance rounds are \
+                 used up; a comment came on {DISPUTE_URL} (`README.md:1`) after a round resolved \
+                 it)"
+            );
+            run.says(&named).await;
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| { p.text.contains(&named) && p.waiting == Some(Waiting::Person) })
+            );
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "disputed"})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves it again: the boss doesn't open it again, and merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: the boss can't read the review threads right before its merge. It fails
+/// closed: it doesn't merge, the step's card says it couldn't read them, and on its next pass it
+/// reads them again and merges.
+#[test]
+fn when_the_boss_cant_read_the_review_threads_it_doesnt_merge_and_reads_them_again() {
+    with_fake_gh(
+        "when_the_boss_cant_read_the_review_threads_it_doesnt_merge_and_reads_them_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["bossFails"] = json!({"ReopenedReviewThreads": 1});
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("the boss couldn't read the review threads, so it didn't merge: ")
+                .await;
+            assert!(run.updates.lock().unwrap().iter().any(|p| {
+                p.text.contains("couldn't read the review threads")
+                    && p.text.contains("it reads them again on its next pass")
+            }));
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            let failed = first_call(&calls, "BossGithubFailed");
+            assert_eq!(calls[failed]["variables"]["op"], "ReopenedReviewThreads");
+            let merged = first_call(&calls, "MergeAttempt");
+            assert!(failed < first_call(&calls, "BossReopenedReviewThreads"));
+            assert!(first_call(&calls, "BossReopenedReviewThreads") < merged);
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: the boss can't open again a resolved thread a person commented on after a
+/// round's resolving reply. It doesn't merge, its card doesn't say it opened the thread, and on
+/// its next pass it opens it again, for the step's next round.
+#[test]
+fn when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again() {
+    with_fake_gh(
+        "when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again",
+        async |gh| {
+            let mut disputed = thread("reopened", "maintainer", "User");
+            disputed["bossComment"] = dispute("reopened");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["bossFails"] = json!({"UnresolveReviewThread": 1});
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss didn't merge: a comment came on {DISPUTE_URL} (`README.md:1`) ("
+            ))
+            .await;
+            assert!(run.updates.lock().unwrap().iter().any(|p| {
+                p.text.contains(
+                    "but the boss couldn't open it again; it tries again on its next pass",
+                ) && !p.text.contains("so the boss opened it again")
+            }));
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            let calls = all_calls(&f);
+            let failed = first_call(&calls, "BossGithubFailed");
+            assert_eq!(calls[failed]["variables"]["op"], "UnresolveReviewThread");
+            assert!(failed < first_call(&calls, "BossUnresolveReviewThread"));
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "reopened"})]
+            );
+            wait_for("the next round's reply", || {
+                f.calls("ReplyToReviewThread").len() == 2 || run.task.is_finished()
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves the thread: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// The boss's web UI, serving `profile`, for a test to call its API.
 struct UiApi {
     _server: ui::UiServer,
@@ -10343,19 +12711,20 @@ async fn used_up_rounds_with_failed_checks(gh: &Path, mode: Mode) -> (Fixture, M
     (f, run, api)
 }
 
-/// What the card of [`used_up_rounds_with_failed_checks`]'s step says before its Retry.
+/// What the card of [`used_up_rounds_with_failed_checks`]'s step says before its Retry: it names
+/// the card's Try another round button (#2979).
 fn used_up_wait(f: &Fixture) -> String {
     format!(
         "waiting for a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and \
-         `{JOB}` failed on `{}`; Retry starts one more CI fix",
+         `{JOB}` failed on `{}`; Try another round starts one more CI fix",
         &f.signed[..7]
     )
 }
 
 /// Issue #1680: without Retry, a step whose rounds are used up starts no CI fix on a head a
 /// review round made, and its card says it waits for a person, how its rounds were used, which
-/// check failed on which head, and that Retry starts one more CI fix. It doesn't only say it
-/// waits for the failed checks to be fixed.
+/// check failed on which head, and that Try another round starts one more CI fix. It doesn't
+/// only say it waits for the failed checks to be fixed.
 #[test]
 fn without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why() {
     with_fake_gh(
@@ -10448,7 +12817,8 @@ fn a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other() {
             );
             let used = format!(
                 "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
-                 CI fixes 2), and `{JOB}` still fails on `{}` after the CI fix Retry started",
+                 CI fixes 2), and `{JOB}` still fails on `{}` after the CI fix Try another round \
+                 started",
                 &f.signed[..7]
             );
             run.says(&used).await;
@@ -11764,19 +14134,55 @@ fn lessons_thread(id: &str, line: u64, body: &str) -> Value {
 /// fixed, and keeps each prompt it gets.
 struct LessonsModel {
     edits: Vec<(String, String)>,
+    /// The edits of its later runs in a round, in their order, the last one again for each run
+    /// after them: `edits` for each when none.
+    later: Vec<Vec<(String, String)>>,
     others: Vec<(&'static str, &'static str)>,
     /// How it answers each review thread.
     answer: &'static str,
     prompts: Mutex<Vec<String>>,
+    /// Each run waits for a permit from it, if it has one, before it changes anything.
+    gate: Option<Arc<Semaphore>>,
 }
 
 impl LessonsModel {
     fn new(edits: Vec<(String, String)>, others: Vec<(&'static str, &'static str)>) -> Arc<Self> {
         Arc::new(Self {
             edits,
+            later: Vec::new(),
             others,
             answer: "fixed",
             prompts: Mutex::default(),
+            gate: None,
+        })
+    }
+
+    /// A model whose runs make `runs`' edits, the first run the first ones, each later run
+    /// the next ones or, past them, the last ones; it writes `others`' files too.
+    fn by_runs(
+        mut runs: Vec<Vec<(String, String)>>,
+        others: Vec<(&'static str, &'static str)>,
+    ) -> Arc<Self> {
+        let edits = runs.remove(0);
+        Arc::new(Self {
+            edits,
+            later: runs,
+            others,
+            answer: "fixed",
+            prompts: Mutex::default(),
+            gate: None,
+        })
+    }
+
+    /// As [`LessonsModel::new`], each run waiting for a permit from `gate` first.
+    fn gated(edits: Vec<(String, String)>, gate: Arc<Semaphore>) -> Arc<Self> {
+        Arc::new(Self {
+            edits,
+            later: Vec::new(),
+            others: Vec::new(),
+            answer: "fixed",
+            prompts: Mutex::default(),
+            gate: Some(gate),
         })
     }
 
@@ -11784,9 +14190,11 @@ impl LessonsModel {
     fn declining() -> Arc<Self> {
         Arc::new(Self {
             edits: Vec::new(),
+            later: Vec::new(),
             others: Vec::new(),
             answer: "declined",
             prompts: Mutex::default(),
+            gate: None,
         })
     }
 
@@ -11802,12 +14210,23 @@ impl Executor for LessonsModel {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
-        self.prompts.lock().unwrap().push(task.prompt.clone());
+        let run = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(task.prompt.clone());
+            prompts.len() - 1
+        };
+        let edits = match run.checked_sub(1) {
+            Some(later) if !self.later.is_empty() => &self.later[later.min(self.later.len() - 1)],
+            _ => &self.edits,
+        };
+        if let Some(gate) = &self.gate {
+            gate.acquire().await?.forget();
+        }
         // Its sandbox lets it change the development skill, in `.proofkin/skills/`, alone.
         assert_eq!(task.changes, [LESSONS_SKILL]);
         let path = ctx.workspace.join(LESSONS_SKILL);
         let mut skill = fs::read_to_string(&path)?;
-        for (from, to) in &self.edits {
+        for (from, to) in edits {
             assert!(skill.contains(from.as_str()), "{skill}");
             skill = skill.replace(from.as_str(), to);
         }
@@ -11849,6 +14268,16 @@ impl Fixture {
     /// A fixture whose folder's agent repairs lessons pull requests for the boss, its owner's
     /// own peer, with `model`; GitHub reports review threads `threads`.
     async fn for_lessons(gh: &Path, threads: Vec<Value>, model: Arc<LessonsModel>) -> Self {
+        Self::for_lessons_with(gh, threads, model, |_| {}).await
+    }
+
+    /// As [`Fixture::for_lessons`], its folder's agent set up further by `setup`.
+    async fn for_lessons_with(
+        gh: &Path,
+        threads: Vec<Value>,
+        model: Arc<LessonsModel>,
+        setup: impl FnOnce(&mut AgentConfig),
+    ) -> Self {
         Self::build(
             gh,
             Mode::NoModel,
@@ -11858,6 +14287,7 @@ impl Fixture {
             None,
             move |worker, boss| {
                 worker.executor = Some(model);
+                setup(worker);
                 worker.trust.allow(TrustedPeer {
                     name: "boss".into(),
                     id: boss,
@@ -11974,42 +14404,52 @@ impl Fixture {
     /// The boss asks the worker to repair its lessons pull request, round 1, at the head it
     /// verified, `head`.
     fn repair_lessons(&self, head: &str) -> Run {
-        let mut task =
-            LlmTask::new(Provider::Copilot, "Repair the lessons pull request").in_share("app");
-        task.pull_request = Some(Box::new(PullRequestAsk {
-            branch: LESSONS_BRANCH.into(),
-            commit: head.to_owned(),
-            title: "Development lessons".into(),
-            signoffs: Vec::new(),
-            reviewers: Vec::new(),
-            update_off: true,
-            comments_off: false,
-            ci_off: false,
-            ci_cancel_off: false,
-            draft: false,
-            labels: Vec::new(),
-            retry_profile: None,
-            takeover: None,
-            boss_merges: false,
-            people: Default::default(),
-            requester_github: Some("boss".into()),
-            copilot_review: false,
-            work_item: None,
-            supersedes: Vec::new(),
-            lessons: Some(Box::new(LessonsRepair {
-                pull: PullRef {
-                    number: 7,
-                    url: "https://github.com/acme/app/pull/7".into(),
-                },
-                file: LESSONS_SKILL.into(),
-                head: head.to_owned(),
-                round: 1,
-                lessons: proposed_lessons(),
-            })),
-        }));
-        self.send(task)
+        self.send(lessons_repair_task(head))
     }
+}
 
+/// The task with which the boss asks the worker to repair its lessons pull request, round 1,
+/// at the head it verified, `head`.
+fn lessons_repair_task(head: &str) -> LlmTask {
+    let mut task =
+        LlmTask::new(Provider::Copilot, "Repair the lessons pull request").in_share("app");
+    task.pull_request = Some(Box::new(PullRequestAsk {
+        branch: LESSONS_BRANCH.into(),
+        commit: head.to_owned(),
+        title: "Development lessons".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: true,
+        comments_off: false,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        labels: Vec::new(),
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: Default::default(),
+        requester_github: Some("boss".into()),
+        copilot_review: false,
+        work_item: None,
+        supersedes: Vec::new(),
+        lessons: Some(Box::new(LessonsRepair {
+            pull: PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            },
+            file: LESSONS_SKILL.into(),
+            head: head.to_owned(),
+            round: 1,
+            lessons: proposed_lessons(),
+            last_refusal: None,
+            asked: false,
+        })),
+    }));
+    task
+}
+
+impl Fixture {
     /// GitHub reports the skill-links check failed on the lessons branch's head.
     fn fail_skill_links(&mut self) {
         self.state["mergeStateStatus"] = json!("BLOCKED");
@@ -12189,6 +14629,85 @@ fn a_lessons_repair_rewords_the_line_a_failing_skill_links_check_names() {
     );
 }
 
+/// #2848: a lessons repair round outlives a boss restart that lasts longer than its worker's
+/// task grace. The boss sends it with its repair origin and keeps it on exit; while it is away
+/// its worker keeps the round running; back, the boss names the round to its worker as it
+/// connects, so the worker keeps it past the grace it gives an unnamed one, and rejoins the same
+/// task there: the round ends once, ready, and its model ran once.
+#[test]
+fn a_lessons_repair_round_outlives_a_boss_restart_longer_than_the_task_grace_and_runs_once() {
+    with_fake_gh(
+        "a_lessons_repair_round_outlives_a_boss_restart_longer_than_the_task_grace_and_runs_once",
+        async |gh| {
+            let gate = Arc::new(Semaphore::new(0));
+            let model =
+                LessonsModel::gated(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], gate.clone());
+            let grace = Duration::from_secs(1);
+            let mut f = Fixture::for_lessons_with(gh, Vec::new(), model.clone(), |worker| {
+                worker.task_grace = grace;
+                worker.step_replay_grace = grace;
+            })
+            .await;
+            let verified = f.open_lessons_pull();
+            f.fail_skill_links();
+            let origin = Origin {
+                repair: Some(RepairOrigin { pull: 7, round: 1 }),
+                ..Origin::default()
+            };
+            let worker = f.worker.id();
+            let task_id = f.boss.new_task_id();
+            let sent = f
+                .boss
+                .send_task_as(
+                    worker,
+                    task_id,
+                    lessons_repair_task(&verified),
+                    Some(origin.clone()),
+                )
+                .unwrap();
+            f.boss.keep_on_exit(task_id);
+            wait_for("the round's model runs", || model.prompts().len() == 1).await;
+
+            // The boss stops, and stays away longer than its worker's task grace.
+            let id = f.boss.id();
+            f.boss.shutdown().await;
+            drop(sent);
+            wait_for("the worker sees the boss gone", || {
+                f.worker.peers().iter().all(|peer| peer.id != id)
+            })
+            .await;
+            // Past the worker's disconnect grace (2 s) and its task grace, with room to spare:
+            // an ordinary task would have stopped by now.
+            sleep(Duration::from_secs(2) + grace * 3).await;
+
+            // Back, it names the round to its worker as it connects, and the worker keeps it
+            // past the grace an unnamed round gets.
+            let mut config = boss_config(f.boss_key.clone(), worker, None);
+            config.kept_repairs = vec![(worker, task_id)];
+            f.rebind_boss_config(config).await;
+            sleep(grace * 3).await;
+            let rejoined = f.boss.rejoin_task(
+                worker,
+                task_id,
+                lessons_repair_task(&verified),
+                Some(origin),
+            );
+            gate.add_permits(1);
+            let run = tokio::spawn(async move { rejoined.finish(|_| {}).await.unwrap() });
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let done = timeout(TEST_WAIT, run)
+                .await
+                .expect("the rejoined round didn't end")
+                .unwrap();
+            assert!(done.ok, "{}", done.output);
+            assert!(done.output.contains("is ready to merge"), "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            assert_eq!(model.prompts().len(), 1, "its model ran once");
+            f.shutdown().await;
+        },
+    );
+}
+
 /// #2816: a round that turns the lessons pull request's CI green by changing its check as well
 /// as a lesson's line is refused: nothing is pushed, no thread is answered or resolved, and the
 /// step stops with the reason the boss records as the repair's blocker.
@@ -12222,6 +14741,79 @@ fn a_lessons_repair_round_that_changes_a_check_is_refused_unpushed_and_unanswere
             assert_eq!(f.lessons_head(), verified);
             assert!(f.calls("ReplyToReviewThread").is_empty());
             assert!(f.calls("ResolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2973: main moves on with a change that conflicts with the lessons pull request's skill. A
+/// lessons repair leaves its base to the boss (#2816): its round's model never resolves the
+/// conflict, which its lessons rules wouldn't check, and the round pushes its checked repair
+/// alone, its comment saying why main is left out.
+#[test]
+fn a_lessons_repair_leaves_a_base_that_conflicts_at_push_to_the_boss() {
+    with_fake_gh(
+        "a_lessons_repair_leaves_a_base_that_conflicts_at_push_to_the_boss",
+        async |gh| {
+            let model =
+                LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let author = f.lessons_author();
+            git(
+                &author,
+                &["switch", "-q", "-c", "main-moves", "origin/main"],
+            );
+            let skill = author.join(LESSONS_SKILL);
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(
+                &skill,
+                "---\nname: app-dev\n---\nMain's own development skill.\n",
+            )
+            .unwrap();
+            git(&author, &["add", "--", LESSONS_SKILL]);
+            git(
+                &author,
+                &[
+                    "-c",
+                    "user.name=Someone",
+                    "-c",
+                    "user.email=someone@example.test",
+                    "commit",
+                    "-qm",
+                    "Main moves",
+                ],
+            );
+            git(&author, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            let main = git(&author, &["rev-parse", "HEAD"]);
+            let run = f.repair_lessons(&verified);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert_eq!(model.prompts().len(), 1);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                verified
+            );
+            assert!(f.skill_at(&head).contains(&reworded_line()));
+            let summaries = f.summaries();
+            let summary = summaries
+                .last()
+                .and_then(|call| call["body"].as_str())
+                .unwrap_or_default();
+            assert!(
+                summary.contains(&format!(
+                    "main moved on to `{}`, and merging it conflicts in `{LESSONS_SKILL}`: a \
+                     lessons repair leaves its base to the boss, so the push leaves it out.",
+                    &main[..7]
+                )),
+                "{summary}"
+            );
             f.shutdown().await;
         },
     );
@@ -12317,6 +14909,10 @@ fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head
             let (head, why) = lessons_waited(&done.output).expect(&done.output);
             assert_eq!(head, verified);
             assert!(!why.is_empty(), "{}", done.output);
+            assert!(
+                !lessons_idle(why).0,
+                "its reply acted on the thread (#3188): {why}"
+            );
             assert_eq!(model.prompts().len(), 1);
             assert_eq!(f.lessons_head(), verified);
             let replied: Vec<String> = f
@@ -12327,6 +14923,651 @@ fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head
             assert_eq!(replied, ["wrong"]);
             assert!(f.calls("ResolveReviewThread").is_empty());
             f.shutdown().await;
+        },
+    );
+}
+
+/// A lessons repair round at `verified` that waits for a person on its fixture `f`'s
+/// conversations, which the base branch requires resolved, acting on nothing (#3188): it ends
+/// ok at `verified` with its model never run, nothing pushed, replied to, resolved or
+/// commented, and says it acted on nothing. Why it waits, without that.
+async fn idle_lessons_round(f: &mut Fixture, verified: &str, model: &LessonsModel) -> String {
+    f.state["rules"] = json!([{"type": "pull_request",
+        "parameters": {"required_review_thread_resolution": true}}]);
+    f.state["mergeStateStatus"] = json!("BLOCKED");
+    f.save();
+    let (done, _) = repaired(f.repair_lessons(verified)).await;
+    assert!(done.ok, "{}", done.output);
+    let (head, why) = lessons_waited(&done.output).expect(&done.output);
+    assert_eq!(head, verified);
+    let (idle, why) = lessons_idle(why);
+    assert!(idle, "{}", done.output);
+    assert!(model.prompts().is_empty());
+    assert_eq!(f.lessons_head(), verified);
+    assert!(f.calls("ReplyToReviewThread").is_empty());
+    assert!(f.calls("ResolveReviewThread").is_empty());
+    assert!(f.calls("PullRequestUpdateComment").is_empty());
+    why.to_owned()
+}
+
+/// #3188: a lessons repair round on a pull request whose one open conversation is another
+/// person's, which its rounds don't act on, with CI green and no conflict, acts on nothing:
+/// it ends saying so, for the boss to count it as none of the repair's rounds, and says why
+/// another round would act on nothing rather than that one can be asked for.
+#[test]
+fn a_lessons_round_with_nothing_to_act_on_says_so_and_offers_no_other() {
+    with_fake_gh(
+        "a_lessons_round_with_nothing_to_act_on_says_so_and_offers_no_other",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![
+                json!({"id": "other", "isResolved": false, "isOutdated": false,
+                "path": LESSONS_SKILL, "line": 9,
+                "comments": [comment("other-initial", "triager", "User", "Is this right?")]}),
+            ];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let why = idle_lessons_round(&mut f, &verified, &model).await;
+            assert!(why.ends_with(LESSONS_NOTHING), "{why}");
+            assert!(!why.contains("you can ask for another round"), "{why}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round whose two open threads an earlier round tried acts on
+/// nothing, and ends saying so; it says that a round tried them and that Address now tries
+/// them again, not that another round can be asked for.
+#[test]
+fn a_lessons_round_on_tried_threads_offers_address_now() {
+    with_fake_gh(
+        "a_lessons_round_on_tried_threads_offers_address_now",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![
+                lessons_thread("link", 8, "skills/release-gates.md doesn't exist here."),
+                lessons_thread("wrong", 9, "Reword this lesson."),
+            ];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", "link-initial"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", "wrong-initial"),
+            ]);
+            let why = idle_lessons_round(&mut f, &verified, &model).await;
+            assert!(
+                why.ends_with(
+                    "its 2 open review threads its rounds act on were each tried by a round \
+                     already: Address now… tries them again"
+                ),
+                "{why}"
+            );
+            assert!(!why.contains(LESSONS_NOTHING), "{why}");
+            assert!(!why.contains("you can ask for another round"), "{why}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round whose open thread no round tried, on a pull request whose
+/// maintenance rounds are used up, acts on nothing; it says another round can be asked for,
+/// not that a round already tried the thread.
+#[test]
+fn a_lessons_round_with_its_rounds_used_up_offers_another_for_untried_threads() {
+    with_fake_gh(
+        "a_lessons_round_with_its_rounds_used_up_offers_another_for_untried_threads",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", "old-1"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", "old-2"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d3", "old-3"),
+            ]);
+            let why = idle_lessons_round(&mut f, &verified, &model).await;
+            assert!(why.ends_with("; you can ask for another round"), "{why}");
+            assert!(!why.contains("tried by a round already"), "{why}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// What replaces [`BROKEN_LINK`] in [`LINKED_LESSON`]'s line so that it says `chars`
+/// characters before its evidence.
+fn padded(chars: usize) -> String {
+    let kept = LINKED_LESSON.chars().count() - BROKEN_LINK.chars().count();
+    let fill: String = "and its notes "
+        .chars()
+        .cycle()
+        .take(chars - kept - 3)
+        .collect();
+    format!(", {fill}:")
+}
+
+/// The refusal of a change that makes [`LINKED_LESSON`], the pull request's first lesson, say
+/// `chars` characters.
+fn too_long(chars: usize) -> String {
+    format!("lesson 1's new line has {chars} characters; the limit is {MAX_LESSON}")
+}
+
+/// #3032: a lessons repair round whose model first rewords a lesson to 400 characters isn't
+/// pushed: its model runs again in the same round, told which lesson's line is too long and the
+/// limit, and its 250-character line is pushed once, answering and resolving the thread.
+#[test]
+fn lessons_round_retries_too_long_line_and_pushes_once() {
+    with_fake_gh(
+        "lessons_round_retries_too_long_line_and_pushes_once",
+        async |gh| {
+            let (long, short) = (padded(400), padded(250));
+            let model = LessonsModel::by_runs(
+                vec![
+                    vec![(BROKEN_LINK.to_owned(), long.clone())],
+                    vec![(long, short.clone())],
+                ],
+                Vec::new(),
+            );
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let run = f.repair_lessons(&verified);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 2, "its model ran again once");
+            let told = format!(
+                "An earlier change of this repair was refused and not pushed: {}.",
+                too_long(400)
+            );
+            assert!(!prompts[0].contains(&told), "{}", prompts[0]);
+            assert!(prompts[1].contains(&told), "{}", prompts[1]);
+            assert_eq!(f.lessons_head(), head);
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["rev-list", "--count", &format!("{verified}..{head}")]
+                ),
+                "1",
+                "one push of one commit"
+            );
+            let skill = f.skill_at(&head);
+            let line = proposed_line(LINKED_LESSON).replace(BROKEN_LINK, &short);
+            assert!(skill.contains(&line), "{skill}");
+            let replied: Vec<Value> = f.calls("ReplyToReviewThread");
+            assert_eq!(replied.len(), 1, "{replied:?}");
+            assert_eq!(replied[0]["id"], "link");
+            assert!(
+                replied[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("Fixed in `{}`: ", &head[..7])),
+                "{replied:?}"
+            );
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "link"})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3032: a CI fix of a lessons pull request whose model keeps writing a lesson's line over the
+/// limit runs again, told why, twice, and then stops with the last refusal: nothing is pushed.
+#[test]
+fn lessons_round_stops_after_line_refusal_tries() {
+    with_fake_gh("lessons_round_stops_after_line_refusal_tries", async |gh| {
+        let (first, second) = (padded(400), padded(410));
+        let model = LessonsModel::by_runs(
+            vec![
+                vec![(BROKEN_LINK.to_owned(), first.clone())],
+                vec![(first.clone(), second.clone())],
+                vec![(second, first)],
+            ],
+            Vec::new(),
+        );
+        let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+        let verified = f.open_lessons_pull();
+        f.fail_skill_links();
+        let (done, _) = repaired(f.repair_lessons(&verified)).await;
+        assert!(!done.ok, "{}", done.output);
+        assert!(
+            done.output.contains(&format!(
+                "{LESSONS_BLOCKED}its round's change wasn't pushed: {}",
+                too_long(400)
+            )),
+            "{}",
+            done.output
+        );
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 3, "its model ran again twice, then stopped");
+        assert!(prompts[1].contains(&too_long(400)), "{}", prompts[1]);
+        assert!(prompts[2].contains(&too_long(410)), "{}", prompts[2]);
+        assert_eq!(f.lessons_head(), verified);
+        f.shutdown().await;
+    });
+}
+
+/// #3032: a lessons repair round that changes a code file is refused at once, though its
+/// lesson's line is too long as well: its model doesn't run again, and nothing is pushed or
+/// answered.
+#[test]
+fn lessons_round_scope_refusal_not_retried() {
+    with_fake_gh("lessons_round_scope_refusal_not_retried", async |gh| {
+        let model = LessonsModel::by_runs(
+            vec![vec![(BROKEN_LINK.to_owned(), padded(400))]],
+            vec![("src/gate.rs", "pub fn gate() {}\n")],
+        );
+        let threads = vec![lessons_thread(
+            "link",
+            8,
+            "skills/release-gates.md doesn't exist here.",
+        )];
+        let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+        let verified = f.open_lessons_pull();
+        let (done, _) = repaired(f.repair_lessons(&verified)).await;
+        assert!(!done.ok, "{}", done.output);
+        assert!(
+            done.output.contains(&format!(
+                "{LESSONS_BLOCKED}its round's change wasn't pushed: it changes files other \
+                     than the development skill ({LESSONS_SKILL}): `src/gate.rs`"
+            )),
+            "{}",
+            done.output
+        );
+        assert_eq!(model.prompts().len(), 1, "its model didn't run again");
+        assert_eq!(f.lessons_head(), verified);
+        assert!(f.calls("ReplyToReviewThread").is_empty());
+        assert!(f.calls("ResolveReviewThread").is_empty());
+        f.shutdown().await;
+    });
+}
+
+/// #3032: a lessons repair round the boss sends with the refusal of the round before it tells
+/// its model that refusal from its first run, so it doesn't make the same mistake again.
+#[test]
+fn lessons_round_model_told_last_rounds_refusal() {
+    with_fake_gh("lessons_round_model_told_last_rounds_refusal", async |gh| {
+        let model = LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+        let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+        let verified = f.open_lessons_pull();
+        f.fail_skill_links();
+        let refusal = format!("lesson 4's new line has 412 characters; the limit is {MAX_LESSON}");
+        let mut task = lessons_repair_task(&verified);
+        let ask = task.pull_request.as_mut().unwrap();
+        ask.lessons.as_mut().unwrap().last_refusal = Some(refusal.clone());
+        let run = f.send(task);
+        let head = f.pass_ci_once_pushed(&verified).await;
+        let (done, _) = repaired(run).await;
+        assert!(done.ok, "{}", done.output);
+        assert_eq!(f.lessons_head(), head);
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 1);
+        let told =
+            format!("An earlier change of this repair was refused and not pushed: {refusal}.");
+        assert!(prompts[0].contains(&told), "{}", prompts[0]);
+        f.shutdown().await;
+    });
+}
+
+/// #3032: a lessons repair's review round whose change is refused comments with no thread
+/// marked as tried (#3188), as it answered none; the round the boss sends next with that
+/// refusal addresses them again, told why, and pushes and answers its thread.
+#[test]
+fn lessons_round_after_refused_review_round_addresses_its_threads() {
+    with_fake_gh(
+        "lessons_round_after_refused_review_round_addresses_its_threads",
+        async |gh| {
+            let outside = "Run the tests before you finish.";
+            let short = padded(250);
+            let model = LessonsModel::by_runs(
+                vec![
+                    vec![(outside.to_owned(), "Run the tests.".to_owned())],
+                    vec![(BROKEN_LINK.to_owned(), short.clone())],
+                ],
+                Vec::new(),
+            );
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let (refused, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(!refused.ok, "{}", refused.output);
+            let refusal = "it changes the development skill outside its Lessons section";
+            assert!(
+                refused.output.contains(&format!(
+                    "{LESSONS_BLOCKED}its round's change wasn't pushed: {refusal}"
+                )),
+                "{}",
+                refused.output
+            );
+            let comments = f.calls("PullRequestUpdateComment");
+            assert!(
+                comments
+                    .iter()
+                    .any(
+                        |comment| comment["body"].as_str().unwrap().contains(&format!(
+                            "{LESSONS_BLOCKED}its round's change wasn't pushed: "
+                        ))
+                    ),
+                "the refused round comments: {comments:?}"
+            );
+            assert!(
+                f.summaries().is_empty(),
+                "its comment marks no thread as tried"
+            );
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+
+            let mut task = lessons_repair_task(&verified);
+            let lessons = task
+                .pull_request
+                .as_mut()
+                .unwrap()
+                .lessons
+                .as_mut()
+                .unwrap();
+            lessons.round = 2;
+            lessons.last_refusal = Some(refusal.to_owned());
+            let run = f.send(task);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 2, "the second round's model ran");
+            let told =
+                format!("An earlier change of this repair was refused and not pushed: {refusal}.");
+            assert!(prompts[1].contains(&told), "{}", prompts[1]);
+            assert_eq!(f.lessons_head(), head);
+            let skill = f.skill_at(&head);
+            let line = proposed_line(LINKED_LESSON).replace(BROKEN_LINK, &short);
+            assert!(skill.contains(&line), "{skill}");
+            let replied: Vec<Value> = f.calls("ReplyToReviewThread");
+            assert_eq!(replied.len(), 1, "{replied:?}");
+            assert_eq!(replied[0]["id"], "link");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The comment of a lessons repair's review round from before #3188 whose change was refused
+/// for `refusal`: its marker lists review comment `tried` as tried, though it answered none.
+fn refused_round(tried: &str, refusal: &str) -> Value {
+    let mut round = recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", tried);
+    let marker = round["body"].as_str().unwrap().to_owned();
+    round["body"] = json!(format!(
+        "review comments need a person: {LESSONS_BLOCKED}its round's change wasn't pushed: \
+         {refusal}\n\nBased on the head the boss verified.\n\n{marker}"
+    ));
+    round
+}
+
+/// The task with which the boss sends round 2 of its lessons pull request's repair, which its
+/// owner asked for with Address now (#3188), at `head`, with the refusal it recorded, if any.
+fn address_now_task(head: &str, last_refusal: Option<&str>) -> LlmTask {
+    let mut task = lessons_repair_task(head);
+    let ask = task.pull_request.as_mut().unwrap();
+    let lessons = ask.lessons.as_mut().unwrap();
+    lessons.round = 2;
+    lessons.asked = true;
+    lessons.last_refusal = last_refusal.map(str::to_owned);
+    task
+}
+
+/// Address now on a lessons pull request whose two open threads earlier rounds marked as
+/// tried, `link` by one whose change was refused before the boss recorded refusals and
+/// `wrong` by another, with the boss's `recorded` refusal: the round addresses both in one
+/// round, pushing once and answering and resolving both, and its model is told `told`.
+async fn address_now_on_tried_threads(gh: &Path, recorded: Option<&str>, told: &str) {
+    let model = LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+    let threads = vec![
+        lessons_thread("link", 8, "skills/release-gates.md doesn't exist here."),
+        lessons_thread("wrong", 9, "Reword this lesson."),
+    ];
+    let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+    let verified = f.open_lessons_pull();
+    let refusal = too_long(412);
+    f.state["conversation"] = json!([
+        recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", "wrong-initial"),
+        refused_round("link-initial", &refusal),
+    ]);
+    f.save();
+    let run = f.send(address_now_task(&verified, recorded));
+    let head = f.pass_ci_once_pushed(&verified).await;
+    let (done, _) = repaired(run).await;
+    assert!(done.ok, "{}", done.output);
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 1, "one round, its model run once");
+    let told = format!("An earlier change of this repair was refused and not pushed: {told}.");
+    assert!(prompts[0].contains(&told), "{}", prompts[0]);
+    assert_eq!(f.lessons_head(), head);
+    assert_eq!(
+        bare_git(
+            &f.reviewer.origin,
+            &["rev-list", "--count", &format!("{verified}..{head}")]
+        ),
+        "1",
+        "one push of one commit"
+    );
+    assert!(f.skill_at(&head).contains(&reworded_line()));
+    let mut replied: Vec<String> = f
+        .calls("ReplyToReviewThread")
+        .iter()
+        .map(|reply| reply["id"].as_str().unwrap().to_owned())
+        .collect();
+    replied.sort();
+    assert_eq!(replied, ["link", "wrong"]);
+    let mut resolved: Vec<String> = f
+        .calls("ResolveReviewThread")
+        .iter()
+        .map(|thread| thread["id"].as_str().unwrap().to_owned())
+        .collect();
+    resolved.sort();
+    assert_eq!(resolved, ["link", "wrong"]);
+    assert_eq!(f.summaries().len(), 1, "its one round is recorded");
+    f.shutdown().await;
+}
+
+/// #3188: Address now on a lessons pull request whose open threads a refused round marked as
+/// tried, with no refusal the boss recorded, sends a round that addresses them, and the one
+/// another round tried, told the refusal that round's comment says.
+#[test]
+fn lessons_address_now_addresses_threads_a_refused_round_marked_tried() {
+    with_fake_gh(
+        "lessons_address_now_addresses_threads_a_refused_round_marked_tried",
+        async |gh| address_now_on_tried_threads(gh, None, &too_long(412)).await,
+    );
+}
+
+/// #3188: the same with the refusal the boss recorded: the round addresses them, told that
+/// refusal, as #3032 tells it.
+#[test]
+fn lessons_address_now_with_recorded_refusal_is_told_it() {
+    with_fake_gh(
+        "lessons_address_now_with_recorded_refusal_is_told_it",
+        async |gh| {
+            let recorded = too_long(420);
+            address_now_on_tried_threads(gh, Some(&recorded), &recorded).await;
+        },
+    );
+}
+
+/// #3188: on a lessons pull request whose failing check a CI fix already gave up on, at the
+/// same head and with rounds left, a round waits for a person, running no model, and offers
+/// another round; Address now then starts that CI fix again, as Retry does: its model runs
+/// once and the round pushes its fix and ends ready.
+#[test]
+fn lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head() {
+    with_fake_gh(
+        "lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head",
+        async |gh| {
+            let model =
+                LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "CI fix of `skill-links` needs a person.\n\n<!-- proofkin-ci-round: {verified} -->"
+                ),
+            }]);
+            f.fail_skill_links();
+            let (waited, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(waited.ok, "{}", waited.output);
+            let (head, why) = lessons_waited(&waited.output).expect(&waited.output);
+            assert_eq!(head, verified);
+            assert!(why.contains("you can ask for another round"), "{why}");
+            assert!(model.prompts().is_empty());
+
+            let run = f.send(address_now_task(&verified, None));
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert!(done.output.contains("is ready to merge"), "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 1, "the CI fix's model ran once");
+            assert!(prompts[0].contains(CI_CONTENT_SOURCE), "{}", prompts[0]);
+            assert!(f.skill_at(&head).contains(&reworded_line()));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round sent to a pull request that is ready at the head the boss
+/// verified, its ready comment there already, runs no model and pushes and posts nothing: it
+/// ends ready, saying it acted on nothing at that head. Without that comment, it posts it and
+/// doesn't say so.
+#[test]
+fn a_lessons_round_that_finds_its_head_ready_says_whether_it_acted() {
+    with_fake_gh(
+        "a_lessons_round_that_finds_its_head_ready_says_whether_it_acted",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["checkHead"] = json!(verified);
+            f.state["checks"] = json!([{
+                "name": "skill-links", "status": "COMPLETED", "conclusion": "SUCCESS",
+                "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+            }]);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "Ready to merge at `{verified}`.\n\n<!-- proofkin-ready-to-merge: {verified} -->"
+                ),
+            }]);
+            f.save();
+            let (idle, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(idle.ok, "{}", idle.output);
+            assert!(idle.output.contains("is ready to merge"), "{}", idle.output);
+            assert_eq!(
+                lessons_ready_idle(&idle.output),
+                Some(verified.as_str()),
+                "{}",
+                idle.output
+            );
+            assert!(f.ready_comments().is_empty());
+
+            f.state["conversation"] = json!([]);
+            f.save();
+            let (posted, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(posted.ok, "{}", posted.output);
+            assert!(
+                posted.output.contains("is ready to merge"),
+                "{}",
+                posted.output
+            );
+            assert_eq!(
+                lessons_ready_idle(&posted.output),
+                None,
+                "{}",
+                posted.output
+            );
+            assert_eq!(f.ready_comments().len(), 1, "it posted its ready comment");
+            assert!(model.prompts().is_empty());
+            assert_eq!(f.lessons_head(), verified);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A release updater that finds a release newer than the worker's once `found` lets it, and
+/// installs it without touching any binary, counting its installs.
+#[derive(Default)]
+struct NewRelease {
+    found: Notify,
+    installs: AtomicUsize,
+}
+
+#[async_trait]
+impl proofkin::upgrade::PeerUpdater for NewRelease {
+    async fn latest_release(&self) -> Result<proofkin::upgrade::Version> {
+        self.found.notified().await;
+        Ok("999.0.0".parse().unwrap())
+    }
+
+    async fn install(&self, _: proofkin::upgrade::Version) -> Result<proofkin::upgrade::Installed> {
+        self.installs.fetch_add(1, Ordering::SeqCst);
+        Ok(proofkin::upgrade::Installed {
+            restart: Box::new(|| Ok(())),
+            note: None,
+        })
+    }
+}
+
+/// Issue #2782: an agent following an open pull request for its step installs an upgrade it
+/// finds between the step's looks at the pull request, rather than wait for it to be merged,
+/// which can take days. As it restarts, the step answers that it is installing an upgrade, as
+/// a step it refuses for one does, so its requester sends it again to the new release; the
+/// pull request stays open and its branch stays as it was.
+#[test]
+fn an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_step_back() {
+    with_fake_gh(
+        "an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_step_back",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let releases = Profile::open_in(home.path(), "worker").unwrap();
+            releases.set_install_releases(true).unwrap();
+            let updater = Arc::new(NewRelease::default());
+            let mut f = Fixture::build(gh, Mode::Off, Vec::new(), None, None, None, {
+                let updater = updater.clone();
+                move |worker, _| {
+                    worker.upgrade_profile = Some(releases);
+                    worker.updater = Some(updater);
+                }
+            })
+            .await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            updater.found.notify_one();
+            timeout(TEST_WAIT, f.worker.wait_restarting())
+                .await
+                .expect("the worker upgraded while it followed the pull request");
+            assert_eq!(updater.installs.load(Ordering::SeqCst), 1);
+            f.worker.shutdown().await;
+            let (done, progress) = timeout(TEST_WAIT, run)
+                .await
+                .expect("the step answered as the worker restarted")
+                .unwrap();
+            assert!(done.refused && !done.ok, "{}; {progress:?}", done.output);
+            let upgrading = "This agent is installing a Proofkin upgrade; try again shortly";
+            assert_eq!(done.output, upgrading);
+            assert_eq!(done.stopped.as_deref(), Some(upgrading));
+            assert_eq!(f.head(), f.signed, "its branch stays as it was");
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.boss.shutdown().await;
         },
     );
 }

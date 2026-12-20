@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "FAC-WORK-INTERVENTIONS",
+      "area": "agent-factory",
+      "claim": "A release's pauses, takeovers, sign-offs and rounds of changes asked (#3049) are counted in the window they happened in, not the window their task ended in, including in a resumed run whose task was reused. Only answers a person gave count as sign-offs: an answer the boss's model gave as the delegate doesn't. A run without the ledger that would say makes these counts unknown, with a gap.",
+      "tests": [
+        "lib::factory::work::people_are_counted_when_they_stepped_in_and_only_for_answers_a_person_gave"
+      ]
+    },
+    {
+      "id": "FAC-WORK-PLAN-UNKNOWN",
+      "area": "agent-factory",
+      "claim": "A task whose plan is known only past a run on its resume chain that can't be read leaves the plan count and repeated use unknown, with a resumed-run gap, never a guessed plan.",
+      "tests": [
+        "lib::factory::work::a_plan_known_only_past_a_run_that_cant_be_read_is_unknown"
+      ]
+    },
+    {
+      "id": "FAC-BASELINE-SKILL-AND-END",
+      "area": "agent-factory",
+      "claim": "A skill's measured baseline is refused for a task of another skill, and comparable work is placed in a window by the step's own end as its run's ledger recorded it, not the end of its whole run.",
+      "tests": [
+        "lib::factory::baselines::a_skills_measured_baseline_takes_only_that_skills_work",
+        "lib::factory::baselines::comparable_work_ends_a_step_when_its_ledger_says_not_when_its_run_did"
+      ]
+    }
+  ]
+}

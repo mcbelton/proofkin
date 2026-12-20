@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FAN-IN-RETRY-ROUTE-2974",
+      "area": "plans",
+      "claim": "Issue #2974: a fan-in's retry runs on the code model of the first step it applies that names one on the fan-in's own provider, never another provider's model. Where the worker's owner doesn't allow that model, or the plan names none, the retry runs on the worker's default and its result says it is the worker's default, not the plan's code model. A retry on the code model whose run stops goes on from the repair (the failing check's output and what it may change), not the task's \"change nothing else\", and an answer from the code model that names no model isn't signed as the light model's.",
+      "tests": [
+        "lib::plan::fan_in::a_joins_retry_runs_on_the_first_applied_steps_model_else_the_peers_default",
+        "lib::agent::tasks::a_joins_retry_says_when_it_runs_on_the_workers_default_model",
+        "agents::a_joins_repair_that_stops_goes_on_from_the_repair_on_the_code_model"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-REPORT-CHANGED-2974",
+      "area": "plans",
+      "claim": "Issue #2974: a fan-in's result doesn't name as passed a `changed` check that left its whole selection to the pull request's CI and ran no test.",
+      "tests": [
+        "lib::agent::tasks::a_joins_checks_leave_out_a_changed_that_ran_no_test"
+      ]
+    },
+    {
+      "id": "PLAN-FAN-IN-ESTIMATE-2974",
+      "area": "plans",
+      "claim": "Issue #2974: a plan's estimate counts a fan-in's default 2 attempts and prices those after the first on the plan's code model, also where its light model costs nothing; where the code model's cost isn't known, the total leaves those retries out and says so.",
+      "tests": [
+        "lib::plan::estimate::a_fan_ins_estimate_prices_its_retries_on_the_plans_code_model"
+      ]
+    }
+  ]
+}

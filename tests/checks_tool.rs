@@ -149,13 +149,19 @@ impl Tool {
     /// Starts it as a worker does for a step checked with `test` in `fixture` (see
     /// [`checks_mcp::server`]), with `more` arguments.
     fn start(fixture: &Fixture, more: &[&str]) -> Self {
+        let checks = [("test".to_owned(), "cargo test".to_owned())];
+        Self::start_with(fixture, &checks, more)
+    }
+
+    /// Starts it as a worker does for a step checked with `checks` in `fixture`, a folder whose
+    /// check `test` is `cargo test`, with `more` arguments.
+    fn start_with(fixture: &Fixture, checks: &[(String, String)], more: &[&str]) -> Self {
         let dir = fixture.path();
         let folder = BTreeMap::from([("test".to_owned(), "cargo test".to_owned())]);
         let offers = Offers::full_access(None, dir, dir, &folder);
         assert!(offers.named_tests);
         let program = Path::new(env!("CARGO_BIN_EXE_proofkin"));
-        let checks = [("test".to_owned(), "cargo test".to_owned())];
-        let server = checks_mcp::server(program, dir, &checks, None, &offers).unwrap();
+        let server = checks_mcp::server(program, dir, checks, None, &offers).unwrap();
         let mut child = Command::new(server.command.as_deref().unwrap())
             .args(&server.args)
             .args(more)
@@ -211,6 +217,99 @@ fn assert_has(text: &str, parts: &[&str]) {
     for part in parts {
         assert!(text.contains(part), "{part:?} isn't in:\n{text}");
     }
+}
+
+/// Issue #2781: a shared install's binary newer than the agent that starts it for a task's
+/// checks, as an upgrade by another agent of the install leaves it, refuses that agent: it
+/// exits nonzero before it answers anything, saying on stderr which versions differ and what
+/// to do, so the agent's round can say why it has no checks tool.
+#[tokio::test]
+async fn a_shared_binary_newer_than_its_agent_refuses_to_serve_its_checks() {
+    let fixture = Fixture::new();
+    let dir = fixture.path();
+    let program = Path::new(env!("CARGO_BIN_EXE_proofkin"));
+    let checks = [("test".to_owned(), "cargo test".to_owned())];
+    let mut server = checks_mcp::server(program, dir, &checks, None, &Offers::default()).unwrap();
+    // The agent runs the release before the binary's.
+    let at = server.args.iter().position(|arg| arg == "--agent-version");
+    let version = &mut server.args[at.expect("the agent says its version") + 1];
+    assert_eq!(version.as_str(), env!("CARGO_PKG_VERSION"));
+    "0.0.1".clone_into(version);
+    let mut child = Command::new(program)
+        .args(&server.args)
+        .envs(&server.env)
+        .env("PROOFKIN_HOME", fixture.home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let initialize = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    let mut stdin = child.stdin.take().unwrap();
+    // It may have exited already, closing its input.
+    let _ = stdin.write_all(format!("{initialize}\n").as_bytes()).await;
+    drop(stdin);
+    let out = timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("it exits in time")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "it answered the agent");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        said.trim(),
+        format!(
+            "task-checks v{} refuses agent v0.0.1: restart the agent after the upgrade",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+/// Issue #3052: a task one of whose checks has a name the checks tool can't serve, as one with
+/// a space, still gets the tool for its other checks: it starts as the worker's probe of it
+/// expects, lists and runs the others by name, and its description names the check it left
+/// out and why, as the worker's note for the task's progress does.
+#[tokio::test]
+async fn a_check_whose_name_the_tool_refuses_is_left_out_and_the_others_are_served() {
+    let fixture = Fixture::new();
+    let checks = [
+        ("failing tests".to_owned(), "git --version".to_owned()),
+        ("quick".to_owned(), "git --version".to_owned()),
+    ];
+    let left = "check \"failing tests\": a check's name has only letters, digits, '-', '_' and '.'";
+    assert_eq!(
+        checks_mcp::left_out(&checks),
+        [format!("checks tool left out {left}")]
+    );
+    let program = Path::new(env!("CARGO_BIN_EXE_proofkin"));
+    let mut server =
+        checks_mcp::server(program, fixture.path(), &checks, None, &Offers::default()).unwrap();
+    let home = fixture.home.path().display().to_string();
+    server.env.insert("PROOFKIN_HOME".to_owned(), home);
+    assert_eq!(checks_mcp::probe(&server).await, None, "the tool starts");
+
+    let mut tool = Tool::start_with(&fixture, &checks, &[]);
+    let listed = tool.ask("tools/list", json!({})).await;
+    let listed = &listed["tools"][0];
+    assert_eq!(
+        listed["inputSchema"]["properties"]["name"]["enum"],
+        json!(["quick"])
+    );
+    let described = listed["description"].as_str().unwrap();
+    assert_has(
+        described,
+        &[
+            "checks this step is checked with (quick)",
+            &format!("It can't run, and left out: {left}."),
+        ],
+    );
+    let (text, error) = tool.call(json!({ "name": "quick" })).await;
+    assert!(!error, "{text}");
+    assert!(text.starts_with("check quick passed"), "{text}");
+    let (text, error) = tool.call(json!({ "name": "failing tests" })).await;
+    assert!(error, "{text}");
+    assert!(text.ends_with(&format!("; it left out {left}")), "{text}");
 }
 
 /// Issue #1940: a step whose model's shell runs in the sandbox (full access) is told, and its

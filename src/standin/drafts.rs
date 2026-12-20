@@ -10,7 +10,9 @@
 //!   question in a Teams chat, or in its thread in a watched channel, as the owner's answers
 //!   from the queue are posted (see [`answers::send_to`]), on the owner's command and Work IQ
 //!   budget. It carries the stand-in's label, as the stand-in wrote it, and says the owner
-//!   reviewed it. With a text, it is edited first. It marks the question done. A send that
+//!   reviewed it. It goes as sanitized Teams HTML (#2825): the draft's answer as the draft
+//!   keeps it, its lists, bold and links included, and the reply's other lines as simple
+//!   HTML. With a text, it is edited first. It marks the question done. A send that
 //!   fails is logged and the question still waits.
 //! - Edit changes the draft's answer before it is sent.
 //! - Discard drops the draft: the message stays taken, and the question still waits for the
@@ -23,6 +25,7 @@ use super::answers::{self, MAX_ANSWER, Refused};
 use super::chats;
 use super::log::{self, Entry, Posting};
 use super::rule_of_two::Held;
+use super::teams_html::{self, Node};
 use super::{Source, StandIn, owner_name};
 use crate::profile::Profile;
 use crate::workiq::client::Client;
@@ -35,6 +38,11 @@ pub struct Draft {
     pub topic: String,
     /// The answer, in plain text: the stand-in's, or the owner's edit of it.
     pub answer: String,
+    /// The answer as sanitized Teams HTML (#2825), which Send posts while the answer is as it
+    /// was: read from the answer's Markdown (see [`teams_html::from_markdown`]), and again
+    /// from each edit. None in a draft saved before, or when the sanitizer left nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
     /// Its sources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -62,6 +70,7 @@ impl Draft {
     pub fn of(topic: &str, answer: String, sources: Vec<Source>, rest: Option<String>) -> Self {
         Self {
             topic: topic.to_owned(),
+            html: markdown_html(&answer),
             answer,
             sources,
             ask_for_rest: rest,
@@ -202,7 +211,16 @@ pub async fn send(
         entry.confidence.as_ref(),
     );
     let client = connect();
-    let posted = chats::post_owner_answer(client.as_ref().ok(), &to, reply.text()).await;
+    // An answer the sanitizer leaves nothing of goes as its text, escaped.
+    let answer_nodes = match (&draft.html, edited) {
+        (Some(html), false) => Some(teams_html::parts(html)),
+        _ => teams_html::from_markdown(&answer),
+    }
+    .unwrap_or_else(|| teams_html::template_nodes(&answer));
+    let answer_html = teams_html::html(&answer_nodes);
+    let html = reply_html(reply.text(), &answer, answer_nodes);
+    let posted =
+        chats::post_owner_answer(client.as_ref().ok(), &to, reply.text(), Some(&html)).await;
     let (sent, failed) = match posted {
         Ok(message) => (
             Posting::Posted {
@@ -223,6 +241,7 @@ pub async fn send(
     let changed = log::change_draft(profile, &entry.id, |draft, done| {
         if edited {
             draft.answer = answer;
+            draft.html = Some(answer_html);
             draft.edited = Some(now);
         }
         if failed.is_none() {
@@ -249,10 +268,31 @@ pub fn edit(profile: &Profile, id: &str, text: &str, now: u64) -> Result<Entry> 
     let (entry, _) = held(profile, id, now)?;
     let answer = edited_text(text)?;
     log::change_draft(profile, &entry.id, |draft, _| {
+        draft.html = markdown_html(&answer);
         draft.answer = answer;
         draft.edited = Some(now);
         Ok(())
     })
+}
+
+/// `answer`, a draft's in Markdown, as sanitized Teams HTML (see
+/// [`teams_html::from_markdown`]): none when the sanitizer leaves nothing of it.
+fn markdown_html(answer: &str) -> Option<String> {
+    teams_html::from_markdown(answer).map(|nodes| teams_html::html(&nodes))
+}
+
+/// `text`, the reply a draft's send posts, as Teams HTML: its own lines as simple HTML (see
+/// [`teams_html::template_nodes`]) around `answer`, which goes as `nodes`; all of it as simple
+/// HTML when it doesn't hold `answer`.
+fn reply_html(text: &str, answer: &str, nodes: Vec<Node>) -> String {
+    let answer = answer.trim();
+    let Some(at) = text.find(answer).filter(|_| !answer.is_empty()) else {
+        return teams_html::template_html(text);
+    };
+    let mut all = teams_html::template_nodes(&text[..at]);
+    all.extend(nodes);
+    all.extend(teams_html::template_nodes(&text[at + answer.len()..]));
+    teams_html::html(&all)
 }
 
 /// Discards the draft of the question `id` waiting in `profile`'s queue at `now`: the message
@@ -324,8 +364,10 @@ mod tests {
             at: NOW - 3600,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         };
         let reason = "the confidence score 65 is below post-at 80".to_owned();
         let source = Source {
@@ -396,9 +438,9 @@ mod tests {
             .unwrap();
 
         let reply = format!(
-            "Alice Smith's stand-in (AI)\n\n{DRAFTED}\n\nMedium confidence · from 1 \
-             source\nSources: payments-release: \"Release plan\" (payments-release)\n\nAlice \
-             Smith reviewed this answer before it was sent."
+            "<p>Alice Smith's stand-in (AI)</p><p>{DRAFTED}</p><p>Medium confidence · from 1 \
+             source<br>Sources: payments-release: &quot;Release plan&quot; \
+             (payments-release)</p><p>Alice Smith reviewed this answer before it was sent.</p>"
         );
         assert_eq!(
             work_iq.posts(),
@@ -406,7 +448,7 @@ mod tests {
                 "actionUrl": format!("/chats/{CHAT}/messages/replyWithQuote"),
                 "jsonBody": {
                     "messageIds": [MESSAGE],
-                    "replyMessage": { "body": { "contentType": "text", "content": reply } },
+                    "replyMessage": { "body": { "contentType": "html", "content": reply } },
                 },
             })]
         );
@@ -422,6 +464,56 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refusal(&again).0, "id");
+    }
+
+    /// Send posts the held draft's own sanitized Teams HTML, its list, bold and link kept,
+    /// between the reply's label and its other lines as simple HTML (#2825); what the draft
+    /// keeps goes through the sanitizer again, so a script, an event handler or a remote image
+    /// in it never reaches Teams.
+    #[tokio::test]
+    async fn send_posts_the_held_drafts_sanitized_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = drafted(&profile);
+        let stored = "<ul><li><b>Friday</b>, after <a href=\"https://wiki.contoso.com/review\" \
+                      onclick=\"steal()\">the review</a></li></ul><script>alert(1)</script>\
+                      <img src=\"https://tracker.example/t.png\">";
+        log::change_draft(&profile, &entry.id, |draft, _| {
+            draft.html = Some(stored.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        let work_iq = FakeWorkIq::posting();
+
+        send(&profile, &entry.id, None, work_iq.connect(), NOW)
+            .await
+            .unwrap();
+
+        let body = &work_iq.posts()[0]["jsonBody"]["replyMessage"]["body"];
+        assert_eq!(body["contentType"], "html");
+        let posted = body["content"].as_str().unwrap();
+        let answer = "<ul><li><b>Friday</b>, after <a href=\"https://wiki.contoso.com/review\">\
+                      the review</a></li></ul>";
+        assert!(
+            posted.starts_with(&format!(
+                "<p>Alice Smith's stand-in (AI)</p>{answer}<p>Medium"
+            )),
+            "{posted}"
+        );
+        for gone in [
+            "script",
+            "alert",
+            "onclick",
+            "steal",
+            "img",
+            "tracker.example",
+        ] {
+            assert!(!posted.contains(gone), "{gone}: {posted}");
+        }
+        assert!(
+            !posted.contains(DRAFTED),
+            "the draft's HTML, not its text: {posted}"
+        );
     }
 
     /// Edit changes the draft's answer before it is sent, and Send with a text edits it
@@ -442,6 +534,7 @@ mod tests {
         let edited = edit(&profile, &entry.id, edit_text, NOW).unwrap();
         let draft = edited.draft.as_ref().unwrap();
         assert_eq!(draft.answer, edit_text);
+        assert_eq!(draft.html, Some(format!("<p>{edit_text}</p>")));
         assert_eq!(draft.edited, Some(NOW));
         assert!(draft.held(), "an edit sends nothing");
         assert_eq!(edited.done, None);
@@ -463,12 +556,13 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(
-            posted.contains(&format!("\n\n{final_text}\n\n")),
+            posted.contains(&format!("</p><p>{final_text}</p><p>")),
             "{posted}"
         );
         assert!(!posted.contains(DRAFTED), "{posted}");
         let draft = sent.draft.as_ref().unwrap();
         assert_eq!(draft.answer, final_text);
+        assert_eq!(draft.html.as_deref(), Some("<p>It ships on Friday.</p>"));
         assert_eq!(draft.edited, Some(NOW + 60));
         assert!(draft.was_sent());
     }

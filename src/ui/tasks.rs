@@ -128,9 +128,10 @@ fn plan_families(tasks: &[TaskView]) -> HashMap<u64, u64> {
     roots
 }
 
-/// The IDs of the failed work in `tasks`: each task on its own that failed, and the steps of
-/// each plan family (see [`plan_families`]) whose newest run has a failed step. A family whose
-/// newest run didn't fail isn't, its earlier failed runs included.
+/// The IDs of the failed work in `tasks`: each task on its own that Clear finished keeps (see
+/// [`TaskView::clear_keeps`]: it ended Failed, Timed out or Lost contact), and the steps of
+/// each plan family (see [`plan_families`]) whose newest run has such a step. A family whose
+/// newest run has none isn't, its earlier failed runs included.
 fn failed_work(tasks: &[TaskView]) -> HashSet<u64> {
     let roots = plan_families(tasks);
     let mut newest: HashMap<u64, u64> = HashMap::new();
@@ -140,13 +141,13 @@ fn failed_work(tasks: &[TaskView]) -> HashSet<u64> {
     }
     let failed_plans: HashSet<u64> = tasks
         .iter()
-        .filter(|t| t.status == "failed")
+        .filter(|t| t.clear_keeps())
         .filter_map(|t| t.plan)
         .collect();
     tasks
         .iter()
         .filter(|t| match t.plan {
-            None => t.status == "failed",
+            None => t.clear_keeps(),
             Some(plan) => failed_plans.contains(&newest[&roots[&plan]]),
         })
         .map(|t| t.id)
@@ -718,6 +719,9 @@ pub(super) fn standalone_task(
         chat: None,
         asked_again: None,
         restart: None,
+        retry: None,
+        outcome: None,
+        cancelling: false,
     }
 }
 
@@ -738,6 +742,7 @@ pub(super) fn finish_task(shared: &Shared, id: u64, settled: Settled) {
             }
             Err(e) => {
                 t.status = "failed";
+                t.outcome = Some(Status::of_error(&e));
                 t.output = Some(format!("{e:#}"));
             }
         }
@@ -1017,6 +1022,7 @@ pub(super) async fn cancel_running(
         }
     };
     if let Some(mut saved) = saved {
+        mark_cancelling(shared, id);
         // Wait for the runner to save the evidence and link the tasks before acknowledging.
         let end = saved
             .wait_for(Option::is_some)
@@ -1048,6 +1054,27 @@ pub(super) fn cancelled_by(shared: &Shared, by: &str, why: Option<&str>) -> Stri
     crate::plan::cancellation_text(who, why)
 }
 
+/// A cancel of the plan task `id` belongs to (or is) was asked for: its unfinished tasks say
+/// Cancelling until its runner has told their peers to stop and they end (#2620).
+fn mark_cancelling(shared: &Shared, id: u64) {
+    let ids: Vec<u64> = {
+        let tasks = shared.tasks.lock().unwrap();
+        let plan = tasks
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.plan)
+            .unwrap_or(id);
+        tasks
+            .iter()
+            .filter(|t| !t.finished() && (t.id == id || t.plan == Some(plan)))
+            .map(|t| t.id)
+            .collect()
+    };
+    for id in ids {
+        shared.update_task(id, |t| t.cancelling = true);
+    }
+}
+
 /// The finished plans and tasks `DELETE /api/tasks` clears, by ID: a plan with all its
 /// steps, and tasks on their own.
 #[derive(Deserialize)]
@@ -1060,12 +1087,12 @@ struct ClearTasksBody {
 }
 
 /// Lets finished tasks go: without a body, every done, cancelled or skipped task (a plan's
-/// steps once the whole plan has ended) but failed work (see [`finished_tasks`]), while
-/// running ones stay; with a list of plans and tasks, only those, failed ones included (see
-/// [`chosen_tasks`]). Other agents can no longer look up work of theirs that is let go.
-/// Evidence runs stay. For [`super::cleared_tasks::UNDO_MS`] they can be brought back with
-/// their images (`undo`: the `cleared` id `POST /api/tasks/restore` takes, and `undo_ms`), after
-/// which they are gone (#2672).
+/// steps once the whole plan has ended) but failed work, timed-out and lost-contact work alike
+/// (see [`finished_tasks`]), while running ones stay; with a list of plans and tasks, only
+/// those, failed ones included (see [`chosen_tasks`]). Other agents can no longer look up work
+/// of theirs that is let go. Evidence runs stay. For [`super::cleared_tasks::UNDO_MS`] they can
+/// be brought back with their images (`undo`: the `cleared` id `POST /api/tasks/restore` takes,
+/// and `undo_ms`), after which they are gone (#2672).
 pub(super) async fn clear_tasks(
     State(s): State<AppState>,
     body: Bytes,
@@ -1111,13 +1138,13 @@ pub(super) async fn clear_tasks(
     ))
 }
 
-/// The IDs of every finished task but failed work (see [`failed_work`]: a failed task on its
-/// own, and a plan family whose newest run failed, which stay until the owner clears them by
-/// name) and the steps of a plan that goes on, or that a plan going on resumes, directly or
-/// through other resumes: a plan and its resumes go together. A plan going on that builds on a
-/// run's work (`base=RUN:STEP`) keeps that run's family too, its later resumes included
-/// (#2534). A family whose newest run is done or cancelled goes whole, its earlier failed runs
-/// with it.
+/// The IDs of every finished task but failed work (see [`failed_work`]: a task on its own that
+/// ended Failed, Timed out or Lost contact, and a plan family whose newest run did, which stay
+/// until the owner clears them by name) and the steps of a plan that goes on, or that a plan
+/// going on resumes, directly or through other resumes: a plan and its resumes go together. A
+/// plan going on that builds on a run's work (`base=RUN:STEP`) keeps that run's family too, its
+/// later resumes included (#2534). A family whose newest run is done or cancelled goes whole,
+/// its earlier failed runs with it.
 fn finished_tasks(tasks: &[TaskView]) -> HashSet<u64> {
     let failed = failed_work(tasks);
     let mut going: HashSet<u64> = tasks
@@ -1289,6 +1316,58 @@ mod tests {
         assert_eq!(store.messages().unwrap(), ["12"]);
     }
 
+    /// Issue #2620: the page gets each task's `state` in the closed set of statuses: a step
+    /// that waits while its plan is paused is Paused, one whose owner gives its approval needs
+    /// them, one whose plan's cancel was asked for is Cancelling until it ends, and a failed
+    /// task whose peer went away lost contact.
+    #[test]
+    fn a_tasks_state_tells_paused_needs_you_cancelling_and_lost_contact_apart() {
+        let state = |t: &TaskView| serde_json::to_value(t).unwrap()["state"].clone();
+        let pause = PauseView {
+            by: "boss".into(),
+            at_ms: 1,
+        };
+        let paused = TaskView {
+            paused: StepPauses {
+                plan: Some(pause.clone()),
+                ..Default::default()
+            },
+            ..task(1, "waiting", Some(10))
+        };
+        assert_eq!(state(&paused), "paused");
+        assert_eq!(serde_json::to_value(&paused).unwrap()["status"], "waiting");
+        let running = TaskView {
+            paused: paused.paused.clone(),
+            ..task(2, "running", Some(10))
+        };
+        assert_eq!(state(&running), "running", "a running step runs on");
+        assert_eq!(state(&task(3, "skipped", Some(10))), "skipped");
+
+        let approval = |owner| TaskView {
+            approval: true,
+            approval_wait: Some(ApprovalWait::Answer { owner }),
+            ..task(4, "waiting", Some(10))
+        };
+        assert_eq!(state(&approval(true)), "needs_you");
+        assert_eq!(state(&approval(false)), "waiting");
+
+        let mut cancelling = TaskView {
+            cancelling: true,
+            ..task(5, "running", Some(10))
+        };
+        assert_eq!(state(&cancelling), "cancelling");
+        cancelling.status = "cancelled";
+        assert_eq!(state(&cancelling), "cancelled");
+
+        let mut gone = task(6, "running", None);
+        gone.status = "failed";
+        gone.outcome = Some(Status::of_error(&anyhow::Error::new(
+            crate::agent::PeerGone("w1 is not connected".into()),
+        )));
+        assert_eq!(state(&gone), "lost_contact");
+        assert_eq!(state(&task(7, "failed", None)), "failed");
+    }
+
     fn resume_step(
         id: u64,
         status: &'static str,
@@ -1301,6 +1380,62 @@ mod tests {
             resumes: resumes.map(str::to_owned),
             ..task(id, status, Some(plan))
         }
+    }
+
+    /// Issue #3118: Clear finished keeps a task Failed, one Timed out and one Lost contact alike,
+    /// and a plan whose step timed out, by the closed set's state; and each task tells the page
+    /// that rule (`clear_keeps`) with its state, so the page needn't work it out again.
+    #[test]
+    fn clear_finished_keeps_failed_timed_out_and_lost_contact_work_alike() {
+        let ended = |id, outcome, plan| TaskView {
+            outcome: Some(outcome),
+            ..task(id, "failed", plan)
+        };
+        let tasks = vec![
+            ended(1, Status::Failed, None),
+            ended(2, Status::TimedOut, None),
+            ended(3, Status::LostContact, None),
+            task(4, "done", Some(10)),
+            ended(5, Status::TimedOut, Some(10)),
+            task(6, "done", None),
+            task(7, "cancelled", None),
+        ];
+        let mut gone: Vec<u64> = finished_tasks(&tasks).into_iter().collect();
+        gone.sort_unstable();
+        assert_eq!(
+            gone,
+            [6, 7],
+            "failed, timed-out and lost-contact work stays"
+        );
+
+        let sent: Vec<(Value, Value)> = tasks
+            .iter()
+            .map(|t| {
+                let t = serde_json::to_value(t).unwrap();
+                (t["state"].clone(), t["clear_keeps"].clone())
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (json!("failed"), json!(true)),
+                (json!("timed_out"), json!(true)),
+                (json!("lost_contact"), json!(true)),
+                (json!("done"), Value::Null),
+                (json!("timed_out"), json!(true)),
+                (json!("done"), Value::Null),
+                (json!("cancelled"), Value::Null),
+            ],
+        );
+        let lost = TaskView {
+            progress: Some(crate::protocol::Progress {
+                phase: crate::protocol::Phase::Reconnecting,
+                ..Default::default()
+            }),
+            ..task(8, "running", None)
+        };
+        assert_eq!(lost.state(), Status::LostContact);
+        assert!(!lost.clear_keeps(), "work that goes on isn't kept as ended");
     }
 
     #[test]

@@ -17,13 +17,16 @@ use std::path::PathBuf;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
-use super::{ApiError, AppState, bad_request, internal};
+use super::standin_versions::{self, Asked};
+use super::{ApiError, AppState, bad_request, internal, versioned};
 use crate::plan::timeout_text;
 use crate::profile::Profile;
+use crate::settings_history::Origin;
 use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
 use crate::standin::listening::{Listed, Place};
@@ -414,7 +417,7 @@ fn save(
     change: impl FnOnce(&mut StandIn, &mut String) -> anyhow::Result<()>,
 ) -> Result<Json<Value>, ApiError> {
     let mut field = String::new();
-    let saved = StandIn::update(&profile.standin_path(), |standin| {
+    let saved = StandIn::update_from(&profile.standin_path(), &Origin::web_ui(), |standin| {
         change(standin, &mut field)?;
         field.clear();
         Ok(())
@@ -1154,16 +1157,44 @@ fn with_writing(value: &mut Value) {
 /// (`chat_name`, see [`Entry::chat_shown`]), whether it waits in the queue at `now`
 /// (`waits`), and where sending the owner's answer posts it (`send_to`: its `place`,
 /// `chat` or `thread`, and in words, `shown`; or no place, and why it can't be sent); each of
-/// the owner's answers with when it was written (`at_ms`); and the stand-in's draft answer
-/// when it still waits for the owner (`held_draft`: its `text`, `topic` and `sources`), which
-/// the answer dialog opens with.
-fn entry_of(entry: &Entry, now: u64) -> Value {
+/// the owner's answers with when it was written (`at_ms`); the question's formatting as
+/// sanitized Teams HTML (`question_html`, sanitized again as it is given, see
+/// [`teams_html::question_html`]), for the reading pane to show inert, or null for a question
+/// in plain text; and the stand-in's draft answer when it still waits for the owner
+/// (`held_draft`: its `text`, its sanitized Teams HTML `html`, which Send posts, its `topic`
+/// and `sources`), which the answer dialog opens with; and the questions the stand-in's drafts
+/// asked the owner about it (see [`drafting`]), those still open (`questions`, each with
+/// `question` and `from`) and those answered (`kept_answers`, each with its `answer`), for the
+/// dialog to refill.
+pub(super) fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
+    let (kept, open): (Vec<_>, Vec<_>) = entry
+        .asked_owner
+        .iter()
+        .partition(|asked| asked.answer.is_some());
+    value["questions"] = json!(open);
+    value["kept_answers"] = json!(kept);
     value["question_shown"] = json!(entry.question_shown());
+    value["question_html"] = json!(
+        entry
+            .question_html
+            .as_deref()
+            .map(teams_html::question_html)
+    );
     value["chat_name"] = json!(entry.chat_shown());
+    let draft_html = |draft: &crate::standin::drafts::Draft| {
+        draft
+            .html
+            .as_deref()
+            .map(|html| teams_html::html(&teams_html::parts(html)))
+    };
+    if let Some(html) = entry.draft.as_ref().and_then(draft_html) {
+        value["draft"]["html"] = json!(html);
+    }
     value["held_draft"] = match entry.draft.as_ref().filter(|draft| draft.held()) {
         Some(draft) => json!({
             "text": draft.answer,
+            "html": draft_html(draft),
             "topic": draft.topic,
             "sources": draft.sources,
         }),
@@ -1193,7 +1224,7 @@ fn entry_of(entry: &Entry, now: u64) -> Value {
 
 /// The questions in `profile`'s log whose suggested reaction waits for the owner at `now`
 /// (see [`log::suggested`]), oldest first.
-fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
+pub(super) fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let suggested = log::suggested(profile, now, standin.retention_secs())
         .map_err(|e| internal(format!("{e:#}")))?;
@@ -1203,7 +1234,7 @@ fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
 /// The questions waiting in `profile`'s queue at `now`, oldest first (see [`log::queue`]),
 /// each with why the stand-in's model gives it no draft (`no_draft`, see [`drafting::never`]),
 /// or null.
-fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
+pub(super) fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
     let queue = log::queue(profile, now).map_err(|e| internal(format!("{e:#}")))?;
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     Ok(queue
@@ -1219,14 +1250,15 @@ fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
 /// The questions waiting for the owner, as `proofkin standin queue` lists them: the taken
 /// messages not marked done, for at most [`log::QUEUE_DAYS`] days, oldest first; and the
 /// reactions the stand-in suggested for questions that mention the owner, which wait until
-/// the owner dismisses them (`reactions`).
-pub(super) async fn queue_list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// the owner dismisses them (`reactions`). A collection with its version (see
+/// [`standin_versions`]): with `?since=` a version, what changed since.
+pub(super) async fn queue_list(
+    State(s): State<AppState>,
+    Query(since): Query<versioned::Since>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let profile = s.profile_now();
-    let now = crate::runs::unix_now();
-    Ok(Json(json!({
-        "queue": queue_of(&profile, now)?,
-        "reactions": suggested_of(&profile, now)?,
-    })))
+    standin_versions::queue(&s, &profile, since.version()?, &headers)
 }
 
 /// Dismisses the reaction the stand-in suggested for the question `id`, as `proofkin standin
@@ -1320,24 +1352,63 @@ pub(super) async fn queue_answer(
     })))
 }
 
+/// What a draft of the owner's answer to the question `id` waiting in the queue would read,
+/// for the answer dialog's reading pane (see [`drafting::context`]): each source (`key`,
+/// `kind`, `label` with its count, `on`, `default_on` and `why` it goes without), the
+/// thread's messages it gets (`thread`, each with `id`, `at`, `by`, `text` and `when`), how
+/// the thread's read went (`reading`: how many it keeps `before` and `after` the question, and
+/// where it `stopped` early and `why`, if it did), what it goes without (`without`), how many
+/// came `since` the question, and the line of what it uses (`used`). It reads the thread
+/// through Work IQ once, a chat's earlier pages one more read each, and asks no model. Refuses
+/// what can't be drafted as Draft does, naming the field.
+pub(super) async fn queue_context(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let request = drafting::request(&profile, &id, None, None, now).map_err(draft_refusal)?;
+    let reach = drafting::WorkIq::for_profile(&profile);
+    let context = drafting::context(&profile, &request, &reach).await;
+    let mut answer = serde_json::to_value(&context).map_err(internal)?;
+    answer["used"] = json!(context.used());
+    Ok(Json(answer))
+}
+
 /// Drafts the owner's answer to the question `id` waiting in the queue with the stand-in's
-/// model, `{"note", "text"}` both optional, as `proofkin standin queue draft <id>` does (see
-/// [`drafting`]): from the question, the messages before it, the topic's knowledge, the
-/// owner's earlier answers and Microsoft 365, as `note` asks; or, given `text` and `note`,
-/// rewrites the text as the note asks. One call of the stand-in's model, on the running
-/// agent's executor when it runs that provider (else one started for the draft). Nothing is
-/// sent. Answers the draft (`text`, `sources`, each with `shown`, `left_out`, `model` and
-/// `model_use`). Refuses what can't be drafted, in its words, naming the field (`id`, `note`,
-/// `text`, or `never` for a question about a subject the stand-in never answers), without
-/// asking the model; a model call that fails is answered 502 with its error, changing
-/// nothing.
+/// model, `{"note", "text", "context", "kind"}` all optional, as `proofkin standin queue draft
+/// <id>` does (see [`drafting`]): from the question, understood with its thread, the topic's
+/// knowledge, its searches and MCP tools, and the owner's earlier answers, as `note` asks; or,
+/// given `text` and `note`, rewrites the text as the note asks. `context` is the owner's
+/// choice of what it reads (`off`, `left_out` and `added`, see [`drafting::context`]'s keys).
+/// `kind`, only `"answer"`, asks for a written answer whatever kind of response the message
+/// needs (Draft a reply anyway), and asks the owner no questions. `answers`, a list of
+/// `{"question", "answer"}`, gives the owner's answers to the questions drafts asked them
+/// (see [`drafting::Answering`]): kept with the question until it is answered or done, and
+/// given to the model as the owner's own facts; an empty answer leaves its question open. One
+/// call of the stand-in's model, on the running agent's executor when it runs that provider
+/// (else one started for the draft). Nothing is sent.
+/// Answers the suggestion: its `kind` (answer, confirm, ack, react, fyi or owner, see
+/// [`drafting::Kind`]), `why` in one line, the `emoji` of a react (with `emoji_shown`, the
+/// character, and `emoji_means`), and the draft (`answer`, also as `text`, empty for a kind
+/// that sends no text and while it asks questions), the questions for the owner still open
+/// (`questions`, each with `question` and `from`, the message it comes from) and the answers
+/// kept (`kept_answers`, each with its `answer` too), its `sources`, each with `shown`,
+/// `left_out`, `used`, `model` and `model_use`. Refuses what can't be drafted, in its words,
+/// naming the field (`id`, `note`, `text`, `context`, `kind`, `answers`, or `never` for a
+/// question about a subject the stand-in never answers), without asking the model; a model
+/// call that fails is answered 502 with its error, changing nothing.
 pub(super) async fn queue_draft(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("draft", &body)?;
-    only("draft", body, &["note", "text"])?;
+    only(
+        "draft",
+        body,
+        &["note", "text", "context", "kind", "answers"],
+    )?;
     let given = |field: &str| -> Result<Option<String>, ApiError> {
         match body.get(field) {
             None | Some(Value::Null) => Ok(None),
@@ -1345,10 +1416,43 @@ pub(super) async fn queue_draft(
         }
     };
     let (note, text) = (given("note")?, given("text")?);
+    let written = match given("kind")? {
+        None => false,
+        Some(kind) if drafting::Kind::of(&kind) == Some(drafting::Kind::Answer) => true,
+        Some(_) => {
+            return Err(refused(
+                "kind",
+                "kind is \"answer\", to draft a written answer whatever the message needs, or \
+                 left out",
+            ));
+        }
+    };
+    let choice = match body.get("context") {
+        None | Some(Value::Null) => crate::draft_context::Choice::default(),
+        Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
+            refused(
+                "context",
+                format!("context is {{\"off\", \"left_out\", \"added\"}}, each a list: {e}"),
+            )
+        })?,
+    };
+    choice.check().map_err(|why| refused("context", why))?;
+    let answers: Vec<drafting::Answering> = match body.get("answers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
+            refused(
+                "answers",
+                format!("answers is a list of {{\"question\", \"answer\"}}, each text: {e}"),
+            )
+        })?,
+    };
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
     let request = drafting::request(&profile, &id, note.as_deref(), text.as_deref(), now)
-        .map_err(draft_refusal)?;
+        .and_then(|request| request.answering(answers))
+        .map_err(draft_refusal)?
+        .choosing(choice);
+    let request = if written { request.written() } else { request };
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let drafted = match (standin.answerer(&profile), &s.executor) {
         (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
@@ -1371,6 +1475,68 @@ pub(super) async fn queue_draft(
         }
     }
     answer["model_use"]["shown"] = json!(drafted.model_use.describe());
+    answer["answer"] = json!(drafted.text);
+    if let Some(emoji) = drafted.emoji {
+        answer["emoji_shown"] = json!(emoji.character());
+        answer["emoji_means"] = json!(emoji.means());
+    }
+    Ok(Json(answer))
+}
+
+/// Reacts to the question `id` waiting in the queue instead of replying, with `{"emoji",
+/// "why"}` both optional (see [`answers::react`]): `emoji` (the character, such as "👍", or
+/// its name, such as "thumbs-up", one of the stand-in's reactions) is the draft's suggestion
+/// the owner chose; without it, the reaction the stand-in suggested for the question. It adds
+/// the reaction to the question's Teams message through Work IQ as the owner, logs it on the
+/// entry, where the digest counts it, and marks the question done. Where Work IQ refuses
+/// reactions, nothing is added: the reaction stays a suggestion and the question waits.
+/// Refuses what can't be done as asked, in its words, naming the field (`id`, `emoji`, `why`
+/// or `react`), changing nothing; a reaction that fails otherwise is logged and answered 502,
+/// naming `react`. Answers whether it was added (`reacted`), why not (`why`), the entry as
+/// changed (`entry`) and the queue now.
+pub(super) async fn queue_react(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, ApiError> {
+    let body = body.map_or(Value::Null, |Json(body)| body);
+    let (emoji, why) = match &body {
+        Value::Null => (None, None),
+        body => {
+            let body = object("react", body)?;
+            only("react", body, &["emoji", "why"])?;
+            let given = |field: &str| -> Result<Option<String>, ApiError> {
+                match body.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(given) => Ok(Some(self::text(field, given)?)),
+                }
+            };
+            let emoji = match given("emoji")? {
+                None => None,
+                Some(emoji) => Some(drafting::emoji_of(&emoji).ok_or_else(|| {
+                    refused(
+                        "emoji",
+                        "emoji is one of the stand-in's reactions: 👀, 👍, ✅, 🙏 or 🎉",
+                    )
+                })?),
+            };
+            (emoji, given("why")?)
+        }
+    };
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let connect = || answers::connect(&profile);
+    let reacting = answers::react(&profile, &id, emoji, why.as_deref(), connect, now)
+        .await
+        .map_err(refusal_of)?;
+    let mut answer = json!({
+        "reacted": reacting.reacted,
+        "entry": entry_of(&reacting.entry, now),
+        "queue": queue_of(&profile, now)?,
+    });
+    if let Some(why) = reacting.why {
+        answer["why"] = json!(why);
+    }
     Ok(Json(answer))
 }
 
@@ -1584,23 +1750,25 @@ pub(super) async fn log_mark(
     Ok(Json(json!({ "marked": entry_of(&entry, now) })))
 }
 
-/// The stand-in's log, as `proofkin standin log` gives it but newest first: with `?since=`
-/// (a number and a unit, like `2d`), only the questions asked within that time. Answers the
-/// retention period and how long a taken message may wait too.
+/// The stand-in's log, as `proofkin standin log` gives it but newest first, a collection with
+/// its version (see [`standin_versions`]): with `?since=` a version, what changed since; with
+/// `?since=` a time (a number and a unit, like `2d`), only the questions asked within that
+/// time. Answers the retention period and how long a taken message may wait too.
 pub(super) async fn log_list(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let since = match query.get("since").map(|text| text.trim()) {
-        Some(text) if !text.is_empty() => {
-            Some(log::parse_since(text).map_err(|e| refused("since", e))?)
-        }
-        _ => None,
-    };
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let profile = s.profile_now();
+    let since = match standin_versions::asked(query.get("since"))? {
+        Asked::Version(version) => {
+            return standin_versions::log(&s, &profile, version, &headers);
+        }
+        Asked::Within(secs) => secs,
+    };
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let now = crate::runs::unix_now();
-    let mut entries = log::entries(&profile, now, standin.retention_secs(), since)
+    let mut entries = log::entries(&profile, now, standin.retention_secs(), Some(since))
         .map_err(|e| internal(format!("{e:#}")))?;
     entries.reverse();
     let shown: Vec<Value> = entries.iter().map(|entry| entry_of(entry, now)).collect();
@@ -1612,32 +1780,87 @@ pub(super) async fn log_list(
             "shown": standin.describe_retention(),
         },
         "queue_days": log::QUEUE_DAYS,
-    })))
+    }))
+    .into_response())
 }
 
 /// The digest of the owner's time away, as `proofkin standin digest` gives it (see
-/// [`digest::View`]): with `?since=` (a number and a unit, like `7d`), of that time. Answers
-/// whether the daily digest is on and where digests go too: the profile's sign-off notices,
-/// or null for the web UI only.
+/// [`digest::View`]), a collection of one item with its version (see [`standin_versions`]):
+/// with `?since=` a version, whether it changed since; with `?since=` a time (a number and a
+/// unit, like `7d`), of that time. Answers whether the daily digest is on and where digests go
+/// too: the profile's sign-off notices, or null for the web UI only.
 pub(super) async fn digest_view(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let since = match query.get("since").map(|text| text.trim()) {
-        Some(text) if !text.is_empty() => {
-            Some(log::parse_since(text).map_err(|e| refused("since", e))?)
-        }
-        _ => None,
-    };
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let profile = s.profile_now();
+    match standin_versions::asked(query.get("since"))? {
+        Asked::Version(version) => standin_versions::digest(&s, &profile, version, &headers),
+        Asked::Within(secs) => Ok(Json(digest_of(&profile, Some(secs))?).into_response()),
+    }
+}
+
+/// The digest of `profile`'s stand-in now, as [`digest_view`] answers it: of the last `since`
+/// seconds, if given; else of the owner's time away.
+pub(super) fn digest_of(profile: &Profile, since: Option<u64>) -> Result<Value, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let now = chrono::Local::now().timestamp();
-    let view = digest::View::of(&profile, now, since, &chrono::Local)
+    let view = digest::View::of(profile, now, since, &chrono::Local)
         .map_err(|e| internal(format!("{e:#}")))?;
     let mut answer = view.to_json();
     answer["daily"] = json!(standin.digest_daily);
-    answer["notices"] = crate::workiq::notice::Setting::of(&profile).to_json();
-    let owner = owner_name(&profile);
+    answer["notices"] = crate::workiq::notice::Setting::of(profile).to_json();
+    let owner = owner_name(profile);
     answer["shown"] = json!(view.describe(&owner, &profile.name, &chrono::Local));
-    Ok(Json(answer))
+    Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The queue's and the log's entries give a Teams question's formatting and a held draft's
+    /// HTML for the reading pane sanitized again as they are served (#2825): the question's
+    /// bold, link and list stay, and a script, an event handler, a style or a remote image the
+    /// log holds never reaches the page; a question in plain text, and a draft saved without
+    /// HTML, give none.
+    #[test]
+    fn an_entry_gives_its_questions_and_its_drafts_html_sanitized_again() {
+        let unsafe_html = "<script>alert(1)</script><style>p { color: red }</style>\
+                           <img src=\"https://tracker.example/t.png\" onerror=\"z()\">";
+        let entry = |question_html: Option<String>, draft_html: Option<String>| {
+            let entry = json!({
+                "id": "a1a1a1a1",
+                "at": 1_800_000_000_u64,
+                "asker": { "id": "megan@contoso.com", "name": "Megan Bowen" },
+                "where": "19:design@thread.v2",
+                "question": "Is it ready? one",
+                "question_html": question_html,
+                "decision": "take-message",
+                "rule": 8,
+                "reason": "held",
+                "draft": { "topic": "payments-release", "answer": "Friday.", "html": draft_html },
+            });
+            entry_of(&serde_json::from_value(entry).unwrap(), 1_800_000_000)
+        };
+        let question = format!(
+            "<p><b>Is</b> it <a href=\"https://wiki.contoso.com/x\" onclick=\"y()\">ready</a>?\
+             </p><ul><li>one</li></ul>{unsafe_html}"
+        );
+
+        let shown = entry(Some(question), Some(format!("<p>Friday.</p>{unsafe_html}")));
+
+        assert_eq!(
+            shown["question_html"],
+            "<p><b>Is</b> it <a href=\"https://wiki.contoso.com/x\">ready</a>?</p>\
+             <ul><li>one</li></ul>"
+        );
+        assert_eq!(shown["held_draft"]["html"], "<p>Friday.</p>");
+        assert_eq!(shown["draft"]["html"], "<p>Friday.</p>");
+        let plain = entry(None, None);
+        assert_eq!(plain["question_html"], Value::Null);
+        assert_eq!(plain["held_draft"]["html"], Value::Null);
+        assert_eq!(plain["held_draft"]["text"], "Friday.");
+    }
 }

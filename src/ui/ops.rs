@@ -1,13 +1,76 @@
+use super::cached::{Cached, Refresh};
 use super::*;
 
+/// How long the health dashboard's state is answered before a request works it out again: the
+/// page asks on each `ops` event, and every 5 minutes while it shows (#3181).
+const OPS_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// The health dashboard's state, kept (#3180): [`ops_json`] works it out on a blocking thread,
+/// once it is stale while pages ask for it, and when an `ops` event says it changed (see
+/// [`Shared::send`]).
+pub(super) fn kept(me: Weak<Shared>) -> Cached<Result<Value, String>> {
+    Cached::fallible("health dashboard", OPS_MAX_AGE, move || {
+        match me.upgrade() {
+            Some(s) => ops_json(&s),
+            None => Err("the web UI stopped".to_owned()),
+        }
+    })
+}
+
+/// Tells the open pages to load the health dashboard again when its state changed.
+pub(super) fn wire(s: &AppState) {
+    let weak = Arc::downgrade(s);
+    s.ops.on_change(move || {
+        if let Some(s) = weak.upgrade() {
+            s.publish(json!({ "type": "ops" }));
+        }
+    });
+}
+
+/// The health dashboard, from its state as last worked out (see [`kept`]), with when that was
+/// (`state_at_ms`, null while there is none yet) and whether a refresh runs
+/// (`state_refreshing`). `?refresh=1` works it out again now. While there is no state yet it
+/// answers every field, empty (see [`no_state_yet`]).
+pub(super) async fn ops_state(
+    State(s): State<AppState>,
+    Query(query): Query<Refresh>,
+) -> Result<Json<Value>, ApiError> {
+    let kept = s.ops.read(&query);
+    let mut answer = match &kept.value {
+        None => no_state_yet(),
+        Some(Ok(ops)) => ops.clone(),
+        Some(Err(e)) => return Err(internal(e)),
+    };
+    kept.stamp(&mut answer);
+    Ok(Json(answer))
+}
+
+/// The health dashboard before its state is first worked out: each field [`ops_json`] answers,
+/// empty.
+fn no_state_yet() -> Value {
+    json!({
+        "open_incidents": 0,
+        "monitors": [],
+        "checks": [],
+        "incidents": [],
+        "tasks": crate::ops::task_stats(&[]),
+        "people": [],
+        "runs": run_counts(&[], 0),
+        "knowledge": [],
+        "unusual_delegation": [],
+        "fix_main": [],
+    })
+}
+
 /// The health dashboard: monitors against their SLOs (last 24 hours), incident
-/// events, peer task statistics, evidence runs and the knowledge base topics.
-pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// events, peer task statistics, evidence runs and the knowledge base topics. It reads files,
+/// so it runs on a blocking thread (see [`kept`]).
+fn ops_json(s: &Shared) -> Result<Value, String> {
     use crate::ops::{MonitorStore, monitor_stats, task_stats};
     let profile = &s.info.profile;
     let since = crate::runs::unix_now().saturating_sub(24 * 3600);
     let monitors = MonitorStore::load(&profile.monitors_path())
-        .map_err(internal)?
+        .map_err(|e| e.to_string())?
         .monitors;
     let store = profile.ops_store();
     let incidents = store.incidents(since);
@@ -23,11 +86,8 @@ pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, 
         .into_iter()
         .filter(|e| e.ts_ms >= since * 1000)
         .collect();
-    let runs: Vec<_> = RunRecord::list(&profile.runs_dir())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.started_unix >= since)
-        .collect();
+    // From the runs index, which keeps every run's summary: no run record is read.
+    let runs = run_counts(&s.runs_index.runs(), since);
     let recent: Vec<_> = incidents.iter().rev().take(30).cloned().collect();
     // Other people whose peers acted with this owner's accounts (#1210).
     let workiq: Vec<_> = crate::workiq::audit::read(&profile.dir.join(crate::workiq::audit::FILE))
@@ -65,27 +125,33 @@ pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, 
         .into_values()
         .filter(|m| m.starts_with("factory:") || monitors.iter().any(|x| &x.name == m))
         .collect();
-    let fix_main = fix_main_health(&s);
-    Ok(Json(json!({
+    let fix_main = fix_main_health(s);
+    Ok(json!({
         "open_incidents": open.len(),
         "monitors": listed,
         "checks": checks,
         "incidents": recent,
         "tasks": task_stats(&audit),
         "people": people,
-        // A run without claims proves nothing, so it neither passed nor failed.
-        "runs": {
-            "total": runs.len(),
-            "passed": runs.iter().filter(|r| r.passed).count(),
-            "failed": runs.iter().filter(|r| !r.passed && r.claims > 0).count(),
-            "unclaimed": runs.iter().filter(|r| r.claims == 0).count(),
-        },
+        "runs": runs,
         "knowledge": profile.knowledge().list(),
         // Requesters that delegated well above their usual in the last day, newest first.
         "unusual_delegation": s.agent.unusual_delegations(),
         // Fix main first (#1879): each repository whose main is failing, and the flaky issues.
         "fix_main": fix_main,
-    })))
+    }))
+}
+
+/// How many of `runs` started since `since`, and how many of those passed, failed and had no
+/// claims. A run without claims proves nothing, so it neither passed nor failed.
+fn run_counts(runs: &[crate::runs::RunSummary], since: u64) -> Value {
+    let runs: Vec<_> = runs.iter().filter(|r| r.started_unix >= since).collect();
+    json!({
+        "total": runs.len(),
+        "passed": runs.iter().filter(|r| r.passed).count(),
+        "failed": runs.iter().filter(|r| !r.passed && r.claims > 0).count(),
+        "unclaimed": runs.iter().filter(|r| r.claims == 0).count(),
+    })
 }
 
 /// What the Health card says of the mains Fix main first watches (#1879, see
@@ -192,7 +258,72 @@ pub(super) async fn check_plan(
 ) -> Json<Value> {
     s.agent.settle_peers().await;
     let text = s.shown_names().real_targets(&body.text);
-    Json(plan_check(&s, &text).await)
+    let mut checked = plan_check(&s, &text).await;
+    replaces_as_sent(&mut checked, &text, &body.text);
+    Json(checked)
+}
+
+/// The fixes of plan check `checked` that replace the whole plan (**Apply the conventions**,
+/// #2890), made from `read`, the plan the check read, as replacing `sent`, the plan as the page
+/// sent it, peers named by their shown-as names. The page replaces only the plan the fix was
+/// made from, so with peers shown by another name the fix would otherwise do nothing.
+fn replaces_as_sent(checked: &mut Value, read: &str, sent: &str) {
+    if read == sent {
+        return;
+    }
+    let edits = checked
+        .get_mut("problems")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|problem| problem.get_mut("fixes").and_then(Value::as_array_mut))
+        .flatten()
+        .filter_map(|fix| fix.get_mut("edits").and_then(Value::as_array_mut))
+        .flatten();
+    for edit in edits {
+        if edit["do"] == "set_text" && edit["from"] == read {
+            edit["from"] = sent.into();
+        }
+    }
+}
+
+/// Plan `text` with its folders' plan conventions applied, as the plan check's **Apply the
+/// conventions** applies them ([`crate::plan::conventions::Linked::apply_all`]): what Board
+/// items' **Plan it** writes (#2890). Its folders' clones are read as the check reads them,
+/// brought up to date first, so the plan it gives departs from none of their conventions.
+/// Answers `{text, notes}`, the notes saying what couldn't be applied; a plan that doesn't
+/// parse comes back as it is, for the check to say why.
+pub(super) async fn apply_plan_conventions(
+    State(s): State<AppState>,
+    Json(body): Json<PlanBody>,
+) -> Json<Value> {
+    if Plan::parse(&body.text).is_err() {
+        return Json(json!({ "text": body.text, "notes": [] }));
+    }
+    s.agent.settle_peers().await;
+    // Its peers by their real names, as the check reads the plan.
+    let text = s.shown_names().real_targets(&body.text);
+    let Ok(plan) = Plan::parse(&text) else {
+        return Json(json!({ "text": body.text, "notes": [] }));
+    };
+    let squads = s.squads.lock().unwrap().clone();
+    let profile = s.profile_now();
+    let peers = s.agent.peers();
+    plan_clones(&s, &profile, &plan, &peers, &squads).await;
+    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
+    let conventions = crate::plan::conventions::Linked::of(&profile);
+    let applied = conventions.apply_all(&text, "", &peers, &squads, tracker_repo.as_deref());
+    let mut notes = applied.notes;
+    for why in &conventions.left_out {
+        notes.push(format!("Plan conventions left out: {why}"));
+    }
+    // A plan they change nothing in comes back as it was sent.
+    let text = if applied.text == text {
+        body.text
+    } else {
+        applied.text
+    };
+    Json(json!({ "text": text, "notes": notes }))
 }
 
 /// What's wrong with plan `text` before it runs: its syntax, and the peers, folders,
@@ -250,16 +381,19 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     );
     let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
     // Where it departs from its folders' plan conventions: warnings, each naming the
-    // convention, and its overlaps say when the conventions make a plan wait for them. A plan
-    // that hasn't started makes none wait (#1593).
+    // convention, with the fix that applies them all (#2890), and its overlaps say when the
+    // conventions make a plan wait for them. A plan that hasn't started makes none wait (#1593).
+    // It includes its steps that run the whole suite where the conventions leave it to CI
+    // (#2835), and the pull requests it doesn't open where they ship through them.
     let mut conventions = crate::plan::conventions::Linked::of(&profile);
     conventions.unstarted = s.starting.lock().unwrap().clone();
-    problems.extend(conventions.departures(
-        &plan,
+    problems.extend(conventions.check(
+        text,
         &peers,
         &squads,
         &skills,
-        profile.config.plan_checks,
+        &|folder| profile.config.plan_checks_in(folder),
+        tracker_repo.as_deref(),
     ));
     // Its steps that change a shared doc their repository's branch doesn't have (#2487).
     if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
@@ -274,12 +408,15 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     problems.sort_by_key(|p| p.info);
     // Each model step's model, effort and premium requests, and the plan's (#2269).
     let estimate = crate::plan::estimate(&plan, &peers, &squads, &skills);
+    // The proven factory agents its model steps could act as (#3048).
+    let agents = super::plan_agents::picks_of(s, text);
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
         "steps": plan.steps.len(),
         "claims": plan.claims.len(),
         "estimate": estimate,
+        "agents": agents,
     })
 }
 
@@ -538,4 +675,128 @@ pub(super) async fn improve_plan(
         plan_improve::activity(&improved, &factory::owner(&s)),
     );
     Ok(Json(improved))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{replaces_as_sent, run_counts};
+
+    /// #3180: the health dashboard counts the last day's runs from the runs index, the same
+    /// counts the scan of every run record gave: passed, failed and unclaimed, leaving out the
+    /// older runs, and following a run saved after the index was built.
+    #[test]
+    fn the_health_dashboards_run_counts_from_the_runs_index_match_the_scans() {
+        use std::collections::BTreeMap;
+
+        use crate::evidence::{CheckResult, Evidence, EvidenceKind};
+        use crate::plan::{Plan, StepState};
+        use crate::runs::RunRecord;
+        use crate::runs::index::RunIndex;
+
+        let key = iroh::SecretKey::generate();
+        let evidence = |passed: bool| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+            e.attempts = 1;
+            e.checks.push(CheckResult {
+                name: "test".into(),
+                command: "cargo test".into(),
+                exit_code: Some(if passed { 0 } else { 101 }),
+                passed,
+                fails_without_change: false,
+                timed_out_to_ci: false,
+                millis: 1500,
+                output: "ok".into(),
+                cost: None,
+            });
+            e.sign("fixed", &key)
+        };
+        // A run started at `started`, with a claim its step proves (or not), or with none.
+        let run = |id: &str, started: u64, claim: Option<bool>| {
+            let text = match claim {
+                Some(_) => "claim: C-1 tests pass\nimpl @worker verify=test claims=C-1 Fix it",
+                None => "impl @worker Fix it",
+            };
+            let plan = Plan::parse(text).unwrap();
+            let state = StepState::Done {
+                peer: "worker".into(),
+                output: "fixed".into(),
+                evidence: Some(evidence(claim.unwrap_or(true))),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            };
+            let states = BTreeMap::from([("impl".to_owned(), state)]);
+            let mut run = RunRecord::new(
+                "boss",
+                &key.public().to_string(),
+                text,
+                &plan,
+                &states,
+                started,
+            );
+            run.id = id.into();
+            run.peer_ids
+                .insert("worker".into(), key.public().to_string());
+            run
+        };
+        let since = 1_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        for (id, started, claim) in [
+            ("run-1", since - 1, Some(true)),
+            ("run-2", since, Some(true)),
+            ("run-3", since + 10, Some(false)),
+            ("run-4", since + 20, None),
+            ("run-5", since + 30, Some(true)),
+        ] {
+            run(id, started, claim).save(dir.path()).unwrap();
+        }
+        let index = RunIndex::open(dir.path());
+        let scanned = |dir: &std::path::Path| run_counts(&RunRecord::list(dir).unwrap(), since);
+        let counts = run_counts(&index.runs(), since);
+        assert_eq!(
+            counts,
+            json!({ "total": 4, "passed": 2, "failed": 1, "unclaimed": 1 })
+        );
+        assert_eq!(counts, scanned(dir.path()));
+
+        run("run-6", since + 40, Some(false))
+            .save(dir.path())
+            .unwrap();
+        let counts = run_counts(&index.runs(), since);
+        assert_eq!(
+            counts,
+            json!({ "total": 5, "passed": 2, "failed": 2, "unclaimed": 1 })
+        );
+        assert_eq!(counts, scanned(dir.path()));
+    }
+
+    /// Issue #2890: where the plan names a peer by its shown-as name, the check reads it with
+    /// the real name, and its Apply the conventions fix replaces the plan as the page sent it,
+    /// which is the text the page compares before replacing it. Other edits stay as they are.
+    #[test]
+    fn apply_the_conventions_replaces_the_plan_as_sent_with_peers_shown_by_another_name() {
+        let sent = "fix @Office 2:app Change it";
+        let read = "fix @belton-devbox-office2:app Change it";
+        let applied = "checks: ci\nfix #devboxes:app Change it";
+        let check = |from: &str| {
+            json!({ "ok": true, "problems": [{ "fixes": [
+                { "label": "Set checks: ci",
+                  "edits": [{ "do": "set_header", "header": "checks", "value": "ci" }] },
+                { "label": "Apply the conventions",
+                  "edits": [{ "do": "set_text", "from": from, "text": applied }] },
+            ] }] })
+        };
+        let mut checked = check(read);
+        replaces_as_sent(&mut checked, read, sent);
+        assert_eq!(checked, check(sent));
+
+        let mut same = check(sent);
+        replaces_as_sent(&mut same, sent, sent);
+        assert_eq!(same, check(sent));
+    }
 }

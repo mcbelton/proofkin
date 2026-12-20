@@ -7,8 +7,22 @@ name: ux
 # It runs on every push to main (no paths: a change outside ui/ can change what the screens
 # show, and a release waits for this check on its commit), on every push to the merge queue's
 # batch branches (proofkin/queue/**, no paths either), nightly, by hand, and for pull requests
-# that change the UI or the check. A failure on main opens or updates the issue "UX check is
+# that change the UI, how its scripts are bundled (scripts/bundle-ui.mjs, build.rs) or the check. A failure on main opens or updates the issue "UX check is
 # failing on main", labeled P0; the next pass on main closes it, as windows.yml does.
+#
+# The tests run in shards at once (ux-shard, as many as its matrix's shard list), each on a
+# runner of its own; then the ux job merges their reports and fails unless every shard passed
+# (#2883). It has the name of the one job that ran them all before, so branch protection, the
+# merge queue and a release still wait for a check named ux. On a pull request and a batch
+# branch, wait-for-ux keeps a check running until ux starts, so the head's checks never all
+# look finished before it.
+#
+# The perf job is the web UI's performance check (#3185, docs/web-ui.md "The performance
+# check"): e2e/perf's spec on a test agent with the 10x fixture, whose report goes into the job's
+# summary and the perf-report artifact, with a warning for each missed budget. It runs on pull
+# requests, pushes to main, nightly and by hand, never on a batch branch. It needs no other job
+# and none needs it, and it never blocks a merge: continue-on-error keeps its failure out of the
+# workflow's result, and it is not a required check.
 on:
   push:
     branches: [main, 'proofkin/queue/**']
@@ -21,6 +35,8 @@ on:
       - 'src/ui*/**'
       - 'src/test_peers.rs'
       - 'e2e/**'
+      - scripts/bundle-ui.mjs
+      - build.rs
       - .github/workflows/ux.yml
   workflow_dispatch:
 
@@ -36,11 +52,27 @@ concurrency:
     || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
 
 jobs:
-  ux:
+  # The check's tests in shards at once, each on a runner of its own (#2883): Playwright's
+  # --shard, each writing a blob report that the ux job below merges. All run to the end though
+  # one fails.
+  ux-shard:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The shard count: one entry per shard, numbered from 1. --shard reads the count from
+        # the list's length (strategy.job-total), so this list is the only place to change it.
+        shard: [1, 2, 3]
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The test agent serves the page's scripts as a release does (#3183): bundled and minified
+    # by scripts/bundle-ui.mjs into this folder, which its build embeds as release.yml's do. The
+    # browser tests read it too, to check that the page loads that bundle and not the separate
+    # scripts (e2e/tests/page-scripts.spec.mjs); every test fails on an uncaught error in the
+    # page or a script that fails to load (e2e/ux/page-errors.mjs).
+    env:
+      PROOFKIN_UI_BUNDLE: target/ui-bundle
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -52,6 +84,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Keep ESBUILD_VERSION as release.yml and ci.yml have it.
+      - name: Bundle the web UI
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs "$PROOFKIN_UI_BUNDLE"
       - name: Install Linux build dependencies
         run: |
           # Proofkin's builds need only Ubuntu's own packages. Drop only the runner's entries for
@@ -94,15 +131,134 @@ jobs:
           show_sources
           exit 1
       - name: Build the test agent
+        # With the bundle above: PROOFKIN_UI_BUNDLE, the job's.
         run: cargo build --locked --features test-peers
       - name: Install Playwright and Chromium
         working-directory: e2e
         run: |
           npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
-      - name: Run the UX check
+      # This shard's share of the tests, as a blob report (blob-report/) with their screenshots
+      # and traces: the ux job merges the shards' into the config's reports.
+      - name: Run the UX check (shard ${{ matrix.shard }})
         working-directory: e2e
-        run: npx playwright test
+        run: npx playwright test --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=list,blob
+      - name: Upload the shard's blob report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ux-blob-${{ matrix.shard }}
+          path: e2e/blob-report/
+          retention-days: 1
+          if-no-files-found: warn
+      # Board items again at the two window sizes and themes where its fake GitHub's state lock
+      # stayed (#2698): 390 px light and 1024 px dark, each five times on fresh test agents, so
+      # a lock a gh call leaves behind fails here, not now and then. A renamed test fails with
+      # no tests found. Once, on the first shard after its share; the ux job puts their
+      # screenshots and failing traces in ux-report/board-items/.
+      - name: Repeat Board items at 390 px light and 1024 px dark
+        if: matrix.shard == 1
+        working-directory: e2e
+        run: |
+          npx playwright test --project light --grep "Board items 390 px has no UX failures" \
+            --repeat-each 5 --reporter list --output ux-report/board-items/light
+          npx playwright test --project dark --grep "Board items 1024 px has no UX failures" \
+            --repeat-each 5 --reporter list --output ux-report/board-items/dark
+      - name: Upload the Board items repeats
+        if: always() && matrix.shard == 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: ux-board-items
+          path: e2e/ux-report/board-items/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  # GitHub adds the ux job's check run only once every shard finished, so between the shards'
+  # end and its start every check on a pull request's or a batch branch's head would look
+  # finished: a merge that reads only the head's checks (a merge-queue batch) could merge then,
+  # without ux. As windows.yml's wait-for-test-windows, this keeps a check of the run in
+  # progress from the run's start until GitHub lists ux on it (queued, running, finished or
+  # skipped). It never fails: after 80 minutes, or when GitHub doesn't list the run's jobs
+  # within 60 s 10 times in a row, it ends with a warning.
+  wait-for-ux:
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+    # Only to list the run's jobs.
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Until ux is on the run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
+          status='.jobs[] | select(.name == "ux") | .status'
+          unread=0
+          deadline=$((SECONDS + 80 * 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if found=$(timeout 60 gh api "$jobs" --jq "$status"); then
+              unread=0
+              case "$found" in
+                *queued* | *in_progress* | *completed*)
+                  echo "ux is on the run: $found"
+                  exit 0
+                  ;;
+              esac
+            else
+              unread=$((unread + 1))
+              if [ "$unread" -ge 10 ]; then
+                echo "::warning::GitHub didn't list the run's jobs 10 times in a row: no longer waiting for ux"
+                exit 0
+              fi
+            fi
+            sleep 30
+          done
+          echo "::warning::ux wasn't on the run after 80 minutes: no longer waiting for it"
+
+  # The check that branch protection, the merge queue and a release wait for: named ux, as the
+  # one job that ran every test before the shards (#2883), on every event this workflow runs
+  # on. It runs whatever the shards' results, merges their blob reports into the config's
+  # reports (the ux-report and ux-summary artifacts and the job's summary), and fails unless
+  # every shard passed: a failed, cancelled or skipped shard fails it.
+  ux:
+    needs: ux-shard
+    if: always()
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Playwright alone, to merge the reports: no browser and no test agent.
+      - name: Install Playwright
+        working-directory: e2e
+        run: npm install --no-audit --no-fund
+      - name: Download the shards' blob reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ux-blob-*
+          merge-multiple: true
+          path: e2e/blob-report
+      # The config's reporters on every shard's tests: summary.md and failures.json (every
+      # failure, by screen), report.json, the HTML report with each test's screenshots and a
+      # failing one's trace, and the job's summary.
+      - name: Merge the shards' reports
+        working-directory: e2e
+        run: npx playwright merge-reports --config playwright.config.mjs blob-report
+      - name: Download the Board items repeats
+        if: always()
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ux-board-items
+          merge-multiple: true
+          path: e2e/ux-report/board-items
       # The failures alone, small, apart from the screenshots and traces: the boss reads them
       # for the plan that fixes a break of main (src/fix_main/evidence.rs), as ux-report can
       # run to hundreds of MiB.
@@ -116,49 +272,84 @@ jobs:
             e2e/ux-report/failures.json
           retention-days: 14
           if-no-files-found: warn
-      # Board items again at the two window sizes and themes where its fake GitHub's state lock
-      # stayed (#2698): 390 px light and 1024 px dark, each five times on fresh test agents, so
-      # a lock a gh call leaves behind fails here, not now and then. A renamed test fails with
-      # no tests found. Their screenshots and failing traces go in ux-report/ with the check's.
-      - name: Repeat Board items at 390 px light and 1024 px dark
-        working-directory: e2e
-        run: |
-          npx playwright test --project light --grep "Board items 390 px has no UX failures" \
-            --repeat-each 5 --reporter list --output ux-report/board-items-light
-          npx playwright test --project dark --grep "Board items 1024 px has no UX failures" \
-            --repeat-each 5 --reporter list --output ux-report/board-items-dark
       - name: Upload the screenshots and the report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ux-report
-          # summary.md and failures.json (every failure, by screen), report.json, and the HTML
-          # report with each test's screenshots and a failing one's trace.
           path: e2e/ux-report/
           retention-days: 14
           if-no-files-found: warn
+      # Passes only when every shard passed, whatever the merged report says.
+      - name: The shards
+        if: always()
+        env:
+          SHARDS: ${{ needs.ux-shard.result }}
+        run: |
+          if [ "$SHARDS" != success ]; then
+            echo "::error::a shard of the UX check (ux-shard) ended: $SHARDS"
+            exit 1
+          fi
 
   # A failure on main (a push, the nightly run or a run by hand on main), never on a pull
-  # request (refs/pull/<n>/merge): opens the issue, or comments on it if it is open.
+  # request (refs/pull/<n>/merge): opens the issue, or comments on it if it is open. A job
+  # GitHub cancelled at its time limit is reported too, and a person's cancellation is not, as
+  # in ci.yml (#3120). ux fails when a shard was cancelled, so CANCELLED_ONLY reads the shards:
+  # none failed, and a job was cancelled or skipped.
   report-failure:
-    needs: ux
-    if: failure() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    needs: [ux-shard, ux]
+    if: >-
+      always() && (failure() || contains(needs.*.result, 'cancelled'))
+      && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
+    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py.
     permissions:
+      actions: read
+      checks: read
+      contents: read
       issues: write
     concurrency: ux-failure-issue
     steps:
+      - uses: actions/checkout@v7
+        if: always()
+        with:
+          sparse-checkout: scripts/ci_cancelled.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Open or update the UX check issue
+        if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CANCELLED_ONLY: >-
+            ${{ needs.ux-shard.result != 'failure'
+            && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) }}
         run: |
+          if ! cancelled=$(python3 scripts/ci_cancelled.py); then
+            if [[ "$CANCELLED_ONLY" == true ]]; then
+              echo "::error::Could not tell whether GitHub or a person cancelled a job of this run."
+              exit 1
+            fi
+            echo "::warning::Could not read this run's cancelled jobs: the issue names none."
+            cancelled=''
+          fi
+          if [[ "$CANCELLED_ONLY" == true && -z "$cancelled" ]]; then
+            echo "No job failed or ran past its time limit: a person cancelled it. Nothing to report."
+            exit 0
+          fi
           title='UX check is failing on main'
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
-          body="The UX check failed: [UX check run]($run_url)"
+          if [[ "$CANCELLED_ONLY" == true ]]; then
+            body="The UX check did not finish: [UX check run]($run_url)"
+          else
+            body="The UX check failed: [UX check run]($run_url)"
+          fi
           body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
           body+=" Its \`ux-report\` artifact has the failures by screen and their screenshots."
+          if [[ -n "$cancelled" ]]; then
+            body+=$'\n\n'"$cancelled"
+          fi
           issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "\"$title\" in:title" --json number,title |
             jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
@@ -218,3 +409,136 @@ jobs:
           body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
           gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
           gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed
+
+  # The web UI's performance check (#3185): the cold load, a minute with nothing new, a minute of
+  # live updates and four screens opened, measured on a test agent with the 10x fixture
+  # (e2e/perf/fixture.mjs) and held against e2e/perf/budgets.json. The spec adds its report to
+  # the job's summary; the next step turns each missed budget into an annotation. Every budget
+  # in warn mode only warns, so the job passes when they are missed, and when the spec saved no
+  # results; one in fail mode fails it. Nightly and by hand it also runs the check's own tests
+  # on two regressions, which only warn.
+  # On pull requests the paths above take, pushes to main, nightly and by hand; never on a batch
+  # branch. It needs no job and no job needs it, so it neither waits for the UX check nor holds
+  # it up, and continue-on-error keeps a failure here out of the workflow's result, which a
+  # release waits for: perf is not a required check.
+  perf:
+    if: >-
+      github.event_name == 'pull_request' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    continue-on-error: true
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Measured on the bundle a release serves, as the UX check's shards test it.
+    env:
+      PROOFKIN_UI_BUNDLE: target/ui-bundle
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Keep ESBUILD_VERSION as release.yml and ci.yml have it.
+      - name: Bundle the web UI
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs "$PROOFKIN_UI_BUNDLE"
+      - name: Install Linux build dependencies
+        run: |
+          # As ux-shard's: Ubuntu's own packages, without the runner's packages.microsoft.com
+          # sources (#2007), tried three times.
+          shopt -s nullglob
+          for source in /etc/apt/sources.list.d/*.list; do
+            sudo sed -i '/^[[:space:]]*deb.*packages\.microsoft\.com/d' "$source"
+          done
+          for source in /etc/apt/sources.list.d/*.sources; do
+            sudo awk -v RS= -v ORS='\n\n' '{
+              n = split($0, lines, "\n"); drop = 0
+              for (i = 1; i <= n; i++)
+                if (lines[i] ~ /^URIs:/ && index(lines[i], "packages.microsoft.com")) drop = 1
+              if (!drop) print
+            }' "$source" \
+              | sudo tee "$source.kept" > /dev/null
+            sudo mv "$source.kept" "$source"
+          done
+          show_sources() {
+            echo "::group::apt sources"
+            ls -la /etc/apt/sources.list.d
+            sudo cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2> /dev/null || true
+            echo "::endgroup::"
+          }
+          if ! grep -rqsE '^[^#]*(ubuntu\.com|apt-mirrors)' /etc/apt/sources.list /etc/apt/sources.list.d; then
+            echo "::error::no apt source for Ubuntu's archive is left"
+            show_sources
+            exit 1
+          fi
+          for try in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
+              exit 0
+            fi
+            if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
+          done
+          show_sources
+          exit 1
+      - name: Build the test agent
+        run: cargo build --locked --features test-peers
+      - name: Install Playwright and Chromium
+        working-directory: e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      # The check alone (its project perf, not the check's own tests): writes
+      # e2e/perf-report/results.json and summary.md, and adds summary.md's tables to the job's
+      # summary. Its failure doesn't fail the job: the next step judges what it saved, so the
+      # job fails only on a missed budget whose mode is fail, and a check that saved nothing
+      # only warns. GitHub lists a job that failed as a failed check on the commit, and the
+      # boss's pull request steps and a release read every check there.
+      - name: Run the performance check
+        continue-on-error: true
+        working-directory: e2e
+        run: npx playwright test -c perf --project perf
+      # A warning for each missed budget whose mode is warn, naming it and by how much it was
+      # missed (an error for one whose mode is fail, which fails the job), from the results the
+      # check saved.
+      - name: Annotate the missed budgets
+        if: ${{ !cancelled() }}
+        working-directory: e2e
+        run: |
+          if [ -f perf-report/results.json ]; then
+            node perf/report.mjs perf-report/results.json --annotate
+          else
+            echo "::warning title=Performance check::it saved no results: see the steps above"
+            printf '## Web UI performance (#3186)\n\nThe check saved no results: see the job log.\n' \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the performance report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-report
+          path: |
+            e2e/perf-report/results.json
+            e2e/perf-report/summary.md
+          retention-days: 14
+          if-no-files-found: warn
+      # The check's own tests (its project regressions: two regressions put into the page, each
+      # caught), nightly and by hand only, so pull requests and pushes to main don't wait for
+      # them. A failure warns, in the annotations and the job's summary; it fails nothing.
+      - name: Test the check on two regressions
+        if: >-
+          !cancelled()
+          && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        working-directory: e2e
+        run: |
+          if npx playwright test -c perf --project regressions; then
+            printf '\nThe check caught both regressions put into the page.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=Performance check's own tests::a regression put into the page wasn't caught: see this step's log"
+            printf "\nThe check's own tests failed: a regression put into the page was not caught. See the job log.\n" \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi

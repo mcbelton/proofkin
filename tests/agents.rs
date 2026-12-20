@@ -775,6 +775,65 @@ async fn wait_for_peers(agent: &Agent, count: usize) {
     });
 }
 
+/// Waits at most `limit` for `what` (#3206): a test whose waits each have a deadline of their
+/// own, well inside nextest's 5-minute slow-timeout, fails at it naming what it waited for, to
+/// which the caller adds the last state it saw, instead of hanging until nextest ends it.
+async fn within<T>(
+    what: &str,
+    limit: Duration,
+    wait: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    timeout(limit, wait)
+        .await
+        .map_err(|_| format!("waited {} s for {what}", limit.as_secs()))
+}
+
+/// Waits until `done` holds, at most `limit` (see [`within`]): past it, the test fails naming
+/// `what` and the state `seen` describes.
+async fn until_within(
+    what: &str,
+    limit: Duration,
+    done: impl Fn() -> bool,
+    seen: impl Fn() -> String,
+) {
+    let polled = within(what, limit, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    if let Err(missed) = polled {
+        panic!("{missed}; last seen: {}", seen());
+    }
+}
+
+/// `agent`'s peers as it last heard from them, for a failed wait's message: each one's slots and
+/// queue, and its machine's resources, which squad placement weighs against its floors.
+fn peer_loads(agent: &Agent) -> String {
+    let peers: Vec<String> = agent
+        .peers()
+        .iter()
+        .map(|peer| {
+            let load = peer.load.map_or_else(
+                || "no load".to_owned(),
+                |l| format!("{} of {} running, {} queued", l.running, l.slots, l.queued),
+            );
+            let machine = peer.machine.as_ref().map_or_else(
+                || "no machine".to_owned(),
+                |machine| {
+                    let floors = (machine.limits.memory_floor, machine.limits.disk_floor);
+                    format!(
+                        "{} (memory and disk floors {floors:?})",
+                        machine.resources_summary()
+                    )
+                },
+            );
+            format!("{}: {load}; {machine}", peer.name)
+        })
+        .collect();
+    format!("[{}]", peers.join(" | "))
+}
+
 #[tokio::test]
 async fn peers_discover_each_other_via_gossip_and_chat() {
     let (mut a, mut b, mut c) = (Node::new("a"), Node::new("b"), Node::new("c"));
@@ -3252,6 +3311,7 @@ fn step_origin(step: &str) -> Option<Origin> {
         plan: None,
         step: Some(step.into()),
         task: None,
+        repair: None,
     })
 }
 
@@ -3351,6 +3411,195 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
     timeout(wait(), worker.wait_restarting()).await.unwrap();
     worker.shutdown().await;
     boss.shutdown().await;
+}
+
+/// Issue #3219: a worker asked to upgrade when idle while it serves a task whose result is slow
+/// to write (a large result, to a requester that doesn't read it yet) holds the upgrade off
+/// until its requester has the whole result. The worker stops as soon as it restarts, as the
+/// program does, and its requester still gets the task's result, done there, then a goodbye and
+/// the end of the stream once it has received it all, not a connection closed on it.
+#[tokio::test]
+async fn a_peer_upgrade_when_idle_waits_until_its_requester_has_a_served_tasks_whole_result() {
+    use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
+    use proofkin::upgrade::{Installed, PeerUpdater, Version};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    /// Answers with its text once told to finish.
+    struct Gated(Notify, String);
+
+    #[async_trait]
+    impl Executor for Gated {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+            self.0.notified().await;
+            Ok(Ran::new(self.1.clone(), None))
+        }
+    }
+
+    #[derive(Default)]
+    struct Updater(AtomicBool);
+
+    #[async_trait]
+    impl PeerUpdater for Updater {
+        async fn install(&self, version: Version) -> anyhow::Result<Installed> {
+            assert_eq!(version.to_string(), "0.40.0");
+            self.0.store(true, Ordering::SeqCst);
+            Ok(Installed {
+                restart: Box::new(|| Ok(())),
+                note: None,
+            })
+        }
+    }
+
+    // Larger than what a connection takes in before its reader reads.
+    let result = "The front page links to each area's own page.\n".repeat(100_000);
+    let gated = Arc::new(Gated(Notify::new(), result.clone()));
+    let key = SecretKey::generate();
+    let mut worker = Node::new("worker");
+    worker.executor = Some(gated.clone());
+    worker.trust.allow(TrustedPeer {
+        name: "boss".into(),
+        id: key.public(),
+        addrs: BTreeSet::new(),
+        can_delegate: true,
+        can_upgrade: true,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    let updater = Arc::new(Updater::default());
+    let (worker, mut worker_events) = worker
+        .start_with(|config| {
+            config.version = "0.39.0".into();
+            config.updater = Some(updater.clone());
+        })
+        .await;
+
+    let boss = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key)
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let conn = timeout(wait(), boss.connect(worker.addr(), ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let mut lines = BufReader::new(recv).lines();
+    let hello = serde_json::from_value(serde_json::json!({
+        "type": "hello", "name": "boss", "addr": boss.addr(), "version": "0.40.0",
+    }))
+    .unwrap();
+    write_message(&mut send, &hello).await.unwrap();
+    let task = Message::TaskRequest {
+        task_id: 1,
+        task: Box::new(LlmTask::new(Provider::Copilot, "rewrite README.md")),
+        origin: None,
+        rank: Default::default(),
+    };
+    write_message(&mut send, &task).await.unwrap();
+    next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskReceived { .. })
+    })
+    .await;
+    let upgrade = Message::UpgradeRequest {
+        request_id: 1,
+        version: "0.40.0".into(),
+    };
+    write_message(&mut send, &upgrade).await.unwrap();
+    timeout(wait(), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("the worker's messages");
+            if let Ok(Message::UpgradeStatus {
+                request_id: 1,
+                status: UpgradeStatus::Waiting { now: false, .. },
+            }) = serde_json::from_str(&line)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the worker waits to be idle");
+
+    // The program stops as soon as it restarts.
+    let restarting = worker.clone();
+    let stopped = tokio::spawn(async move {
+        restarting.wait_restarting().await;
+        restarting.shutdown().await;
+    });
+    gated.0.notify_one();
+    // The requester doesn't read for a while: the result is still being written.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !updater.0.load(Ordering::SeqCst),
+        "it installed before its requester had the result"
+    );
+
+    let (ok, output) = timeout(wait(), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("the whole result")
+                .expect("the result before the worker stopped");
+            if let Ok(Message::TaskResult {
+                task_id: 1,
+                ok,
+                output,
+                ..
+            }) = serde_json::from_str(&line)
+            {
+                break (ok, output);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ok, "{}", &output[..output.len().min(500)]);
+    assert!(output.contains(result.trim_end()), "the whole result");
+    // It says goodbye and ends its stream once its requester has received all it sent, rather
+    // than close the connection on what its requester hasn't received yet.
+    let after: Vec<String> = timeout(wait(), async {
+        let mut after = Vec::new();
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .expect("an end, not a lost connection")
+        {
+            after.push(line);
+        }
+        after
+    })
+    .await
+    .unwrap();
+    assert!(
+        after
+            .iter()
+            .any(|line| matches!(serde_json::from_str(line), Ok(Message::Goodbye))),
+        "{after:?}"
+    );
+    timeout(wait(), stopped)
+        .await
+        .expect("it restarts once its requester has the result")
+        .unwrap();
+    assert!(updater.0.load(Ordering::SeqCst));
+    boss.close().await;
 }
 
 #[tokio::test]
@@ -4482,6 +4731,43 @@ async fn peer_tasks_run_in_the_shared_data_folder_by_default() {
         .await
         .unwrap();
     assert_eq!(access, "read-only");
+}
+
+/// A task that only reads (#2618) runs read-only in a folder its requester has full access
+/// to, so its model gets no shell and no writes; one asking for checks is refused.
+#[tokio::test]
+async fn a_task_that_only_reads_runs_read_only_where_its_requester_has_full_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let checks = parse_checks(&[format!("test={}", exists_check("x.txt"))]).unwrap();
+    worker
+        .shares
+        .add_with("app", dir.path(), Access::Full, checks, false)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let in_app = |read_only: bool| {
+        let mut task = LlmTask::new(Provider::Copilot, "access").in_share("app");
+        task.read_only = read_only;
+        task
+    };
+    let full = boss.delegate(worker.id(), in_app(false)).await.unwrap();
+    assert_eq!(full, "full");
+    let reads = boss.delegate(worker.id(), in_app(true)).await.unwrap();
+    assert_eq!(reads, "read-only");
+
+    let checked = in_app(true).with_checks(vec!["test".into()], None);
+    let refused = boss.delegate(worker.id(), checked).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("a task that only reads has its model read its folder"),
+        "{refused:#}"
+    );
 }
 
 #[tokio::test]
@@ -7324,6 +7610,15 @@ async fn run_empty_attempts(
     text: &str,
     fix_on_retry: bool,
 ) -> (std::collections::BTreeMap<String, StepState>, Vec<String>) {
+    run_empty_attempts_with(text, fix_on_retry, |_| {}).await
+}
+
+/// [`run_empty_attempts`], whose worker's config `configure` changes.
+async fn run_empty_attempts_with(
+    text: &str,
+    fix_on_retry: bool,
+    configure: impl FnOnce(&mut AgentConfig),
+) -> (std::collections::BTreeMap<String, StepState>, Vec<String>) {
     let repo = git_repo();
     let mut boss = Node::new("boss");
     let mut worker = Node::new("worker");
@@ -7345,7 +7640,7 @@ async fn run_empty_attempts(
     worker.shares.set_pull_requests("app", true, false).unwrap();
     worker.grant("boss", Access::Full, &["app"]);
     worker.pulls = Some(Arc::new(FakePulls::default()));
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker.start_with(configure).await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -7358,6 +7653,142 @@ async fn run_empty_attempts(
     .unwrap();
     let asked = std::mem::take(&mut *model.asked.lock().unwrap());
     (states, asked)
+}
+
+/// What [`failing_task_checks`] says on stderr as it fails at start.
+const TASK_CHECKS_REFUSAL: &str = "error: unexpected argument '--named-tests' found";
+
+/// A `task-checks` program in `dir` that fails as it starts, as one of another release that
+/// doesn't take an argument it is given does: it says so on stderr and exits 2.
+fn failing_task_checks(dir: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        let path = dir.join("task-checks.cmd");
+        let script = format!("@echo off\r\n>&2 echo {TASK_CHECKS_REFUSAL}\r\nexit /b 2\r\n");
+        std::fs::write(&path, script).unwrap();
+        path
+    } else {
+        let path = dir.join("task-checks");
+        let script = format!("#!/bin/sh\necho \"{TASK_CHECKS_REFUSAL}\" >&2\nexit 2\n");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&path, executable).unwrap();
+        }
+        path
+    }
+}
+
+/// Issue #2781: a step whose worker's `task-checks` program fails as it starts, as one of
+/// another release that doesn't take an argument it is given does, runs its model without
+/// the checks tool: its instructions don't mention `run_check`, and its output says why, with
+/// the program's exit code and first line on stderr.
+#[tokio::test]
+async fn a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check() {
+    let bin = tempfile::tempdir().unwrap();
+    let program = failing_task_checks(bin.path());
+    let text = "impl @worker:app verify=stamp make feature";
+    let (states, asked) = run_empty_attempts_with(text, true, |config| {
+        config.task_checks = Some(program);
+    })
+    .await;
+    for prompt in &asked {
+        assert!(!prompt.contains(proofkin::checks_mcp::TOOL), "{prompt}");
+    }
+    let StepState::Done { output, .. } = &states["impl"] else {
+        panic!("{:?}", states["impl"]);
+    };
+    let why =
+        format!("checks tool unavailable: task-checks exited 2 at start: {TASK_CHECKS_REFUSAL}");
+    assert!(
+        output.contains(&format!(
+            "Its model worked without the checks tool ({why})."
+        )),
+        "{output}"
+    );
+}
+
+/// Issue #2781: a step whose model had no checks tool, as its `task-checks` program failed at
+/// start, and whose model then changed nothing that a later step builds on, fails saying why
+/// its model had no tool too.
+#[tokio::test]
+async fn a_step_that_fails_for_no_changes_still_says_why_its_model_had_no_checks_tool() {
+    let bin = tempfile::tempdir().unwrap();
+    let program = failing_task_checks(bin.path());
+    let (states, _) = run_empty_attempts_with(EMPTY_WORK_WITH_REVIEW, false, |config| {
+        config.task_checks = Some(program);
+    })
+    .await;
+    let StepState::Failed { error, .. } = &states["impl"] else {
+        panic!("{:?}", states["impl"]);
+    };
+    let why =
+        format!("checks tool unavailable: task-checks exited 2 at start: {TASK_CHECKS_REFUSAL}");
+    assert!(
+        error.contains("the model changed nothing, and step review builds on this step's work"),
+        "{error}"
+    );
+    assert!(
+        error.ends_with(&format!(
+            "\n\nIts model worked without the checks tool ({why})."
+        )),
+        "{error}"
+    );
+}
+
+/// Issue #2781: a step whose model works without the checks tool says why in what it reports
+/// while its checks run after the model, not only while its model works.
+#[tokio::test]
+async fn a_step_without_its_checks_tool_says_why_while_its_checks_run() {
+    let bin = tempfile::tempdir().unwrap();
+    let program = failing_task_checks(bin.path());
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::Full,
+            [("test".into(), "echo checked".into())].into(),
+            false,
+        )
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker
+        .start_with(|config| config.task_checks = Some(program))
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let task = LlmTask::new(Provider::Copilot, "read the code")
+        .in_share("app")
+        .with_checks(vec!["test".into()], None);
+    let mut seen = Vec::new();
+    let done = timeout(
+        wait(),
+        boss.send_task(worker.id(), task, None)
+            .unwrap()
+            .finish(|p| seen.push(p)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(done.ok, "{}", done.output);
+    let why =
+        format!("checks tool unavailable: task-checks exited 2 at start: {TASK_CHECKS_REFUSAL}");
+    let checking: Vec<&Progress> = seen.iter().filter(|p| p.phase == Phase::Checking).collect();
+    assert!(!checking.is_empty(), "{seen:?}");
+    for progress in checking {
+        assert_eq!(
+            progress.checks_tool.as_deref(),
+            Some(why.as_str()),
+            "{progress:?}"
+        );
+    }
 }
 
 /// Issue #1768: a step whose model's shell runs in the sandbox (full access in its folder) is
@@ -7745,6 +8176,187 @@ fn done_work<'a>(
     }
 }
 
+/// Writes `guide.md`, and `lib.rs` too when its task asks for code (#2884).
+struct DocsOrCode;
+
+#[async_trait]
+impl Executor for DocsOrCode {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.prompt.contains("write the code") {
+            std::fs::write(ctx.workspace.join("lib.rs"), "pub fn f() {}\n")?;
+        }
+        std::fs::write(ctx.workspace.join("guide.md"), "# Guide\n")?;
+        Ok(Ran::new("wrote it", None))
+    }
+}
+
+/// The signed record of step `id` in `states`, done or failed.
+fn step_record<'a>(
+    states: &'a std::collections::BTreeMap<String, StepState>,
+    id: &str,
+) -> &'a proofkin::evidence::Evidence {
+    match &states[id] {
+        StepState::Done {
+            evidence: Some(e), ..
+        }
+        | StepState::Failed {
+            evidence: Some(e), ..
+        } => e,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// Issue #2884: a step whose change is Markdown only signs its folder's `clippy` (which runs
+/// only `cargo clippy`) and check changed as not affected, without running them, and its
+/// claim is proven. A step that changes Rust code and Markdown runs clippy, and so does a
+/// docs-only step that forces it (`force=clippy`) or whose repository's plan conventions do
+/// (`force: clippy`): each signs it as run, never as not affected.
+#[tokio::test]
+async fn a_docs_only_step_signs_its_rust_checks_not_affected_and_forced_or_rust_work_runs_them() {
+    let repo = git_repo();
+    let mut worker = Node::new("worker");
+    worker.executor = Some(Arc::new(DocsOrCode));
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    // It fails at once if it runs: there is no such manifest.
+    let checks =
+        parse_checks(&["clippy=cargo clippy --manifest-path missing/Cargo.toml".into()]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let run = |text: &'static str, ctx: RunContext| {
+        let boss = &boss;
+        async move {
+            let plan = Plan::parse(text).unwrap();
+            let states = timeout(
+                wait(),
+                run_plan_with(boss, &SquadStore::default(), &plan, &ctx, |_, _| {}),
+            )
+            .await
+            .unwrap();
+            (plan, states)
+        }
+    };
+
+    let text = "claim: C-1 The guide is written\n\
+                docs @worker:app verify=clippy,changed claims=C-1 write the guide";
+    let (plan, states) = run(text, RunContext::default()).await;
+    let (output, _) = done_work(&states, "docs");
+    let e = step_record(&states, "docs");
+    assert!(e.checks.is_empty(), "{e:?}");
+    let skipped: Vec<(&str, &str)> = (e.not_affected.iter())
+        .map(|s| (s.name.as_str(), s.why.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [("clippy", "Markdown only"), ("changed", "Markdown only")]
+    );
+    assert!(
+        output.contains("- ⏭️ `clippy`: not affected (Markdown only)"),
+        "{output}"
+    );
+    let record = RunRecord::new("boss", "b", text, &plan, &states, 0);
+    assert_eq!(record.claim_results()[0].verdict, Verdict::Proven);
+
+    // The boss's linked clone of app has plan conventions that force clippy (`force:`).
+    let home = tempfile::tempdir().unwrap();
+    let clone = home.path().join("clone");
+    std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.join(".proofkin").join("plan-conventions.md"),
+        "---\nforce: clippy\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    proofkin::github::RepoStore {
+        repos: vec![proofkin::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let conventions = || RunContext {
+        owner_profile: Some(profile.clone()),
+        ..RunContext::default()
+    };
+
+    // Rust code with Markdown runs clippy; so does a docs-only step that forces it, or whose
+    // repository's conventions do, while its other check stays not affected.
+    for (id, text, ctx) in [
+        (
+            "code",
+            "code @worker:app verify=clippy write the code",
+            RunContext::default(),
+        ),
+        (
+            "forced",
+            "forced @worker:app verify=changed force=clippy write the guide",
+            RunContext::default(),
+        ),
+        (
+            "conventions",
+            "conventions @worker:app verify=clippy,changed write the guide",
+            conventions(),
+        ),
+    ] {
+        let (_, states) = run(text, ctx).await;
+        let e = step_record(&states, id);
+        let ran: Vec<&str> = e.checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(ran.contains(&"clippy"), "{id}: {e:?}");
+        assert!(
+            !e.not_affected.iter().any(|s| s.name == "clippy"),
+            "{id}: {e:?}"
+        );
+        if id != "code" {
+            let skipped: Vec<&str> = e.not_affected.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(skipped, ["changed"], "{id}: {e:?}");
+        }
+    }
+}
+
+/// Issue #2884: a docs-only step whose check deps updates a stale Cargo.lock has changed a
+/// Rust build file by the time it signs: its clippy runs after deps, and isn't signed as not
+/// affected.
+#[tokio::test]
+async fn a_docs_only_step_whose_deps_updates_cargo_lock_runs_clippy_after_it() {
+    let repo = dependency_repo();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        format!("{DEPENDENCY_MANIFEST}\n[dependencies]\nadded-crate = {{ path = 'added' }}\n"),
+    )
+    .unwrap();
+    commit_file(repo.path(), "Cargo.lock", DEPENDENCY_LOCK);
+    let checks = ["clippy=cargo clippy --version".to_owned()];
+    let (_worker, (boss, _be)) =
+        dependency_worker_with(repo.path(), Arc::new(DocsOrCode), &checks).await;
+    let plan = Plan::parse("docs @worker:app verify=deps,clippy write the guide").unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let e = step_record(&states, "docs");
+    let ran: Vec<&str> = e.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(ran, ["deps", "clippy"], "{e:?}");
+    assert_eq!(e.checks[0].output, "Cargo.lock: added added-crate 0.1.0");
+    assert!(e.not_affected.is_empty(), "{e:?}");
+}
+
 /// Issue #2309: a step that applies the work of several (`apply=core,docs,tests`) starts only
 /// once each of them is done. It starts from the first one's work and merges the others' onto
 /// it in the order `apply=` names them; work they share from an earlier step (ground's, which
@@ -7834,7 +8446,8 @@ async fn a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_o
 
 /// Issue #2309: when the work of the steps a fan-in applies conflicts (both changed the same
 /// line), the conflict is left in its worktree for its model, whose prompt names the file and
-/// how the work came together; resolved, its commit has both sides' lines.
+/// how the work came together; resolved, its commit has both sides' lines. With no check on the
+/// folder, its result says no check ran on the joined work (#2974).
 #[tokio::test]
 async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
     let (repo, _worker, (boss, _be)) = fan_in_worker(Arc::default()).await;
@@ -7873,6 +8486,14 @@ async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
         "{output}"
     );
     assert_eq!(shown(repo.path(), branch, "README.md"), "alpha\nbeta\n");
+    // Issue #2974: with no check on the folder, its model is still told to name the checks it
+    // ran, and its result says none ran on the joined work.
+    for said in [
+        proofkin::evidence::JOIN_REPORT,
+        "No check ran on the joined work, so nothing here shows that it builds.",
+    ] {
+        assert!(output.contains(said), "{said}: {output}");
+    }
 }
 
 /// Issue #2309: a pull request step after a fan-in opens one pull request with all the work
@@ -7933,6 +8554,271 @@ async fn a_pull_request_step_after_a_fan_in_opens_one_pull_request_with_all_the_
         );
     }
     assert_eq!(issues, &["acme/app#13", "acme/app#11", "acme/app#12"]);
+}
+
+/// A model for fan-ins whose work fits together only once one side follows the other's change
+/// (#2974): "add the repair field" writes struct `Origin` with field `repair`, and "add a
+/// literal of Origin" a literal of it, without that field unless its step says "with repair". A
+/// join's attempt changes nothing unless it is told a check found the field missing: then it
+/// adds the field to the literal. It keeps the model, effort and prompt of each join attempt.
+/// With `stop_repair`, its first run told the field is missing stops, as when its provider
+/// fails; with `quiet_repair`, a run that adds the field doesn't say what model ran it.
+#[derive(Default)]
+struct JoinModel {
+    joins: Mutex<Vec<JoinAsked>>,
+    stop_repair: AtomicBool,
+    quiet_repair: bool,
+}
+
+/// The model, effort and prompt a join's attempt was given.
+type JoinAsked = (Option<String>, Option<String>, String);
+
+#[async_trait]
+impl Executor for JoinModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let write = |file: &str, text: &str| std::fs::write(ctx.workspace.join(file), text);
+        let prompt = task.prompt.as_str();
+        let said = if prompt.contains("Go on after the join") {
+            "went on"
+        } else if prompt.contains("Join the work of field and literal") {
+            let asked = (task.model.clone(), task.effort.clone(), task.prompt.clone());
+            self.joins.lock().unwrap().push(asked);
+            if prompt.contains("missing field repair") {
+                if self.stop_repair.swap(false, Ordering::SeqCst) {
+                    anyhow::bail!("the provider's connection dropped");
+                }
+                write("uses.rs", "Origin { run: 1, repair: false }\n")?;
+                if self.quiet_repair {
+                    return Ok(Ran::new("added the missing field to the literal", None));
+                }
+                "added the missing field to the literal"
+            } else {
+                "joined them"
+            }
+        } else if prompt.contains("add the repair field") {
+            write("origin.rs", "struct Origin { run: u32, repair: bool }\n")?;
+            "wrote origin.rs"
+        } else if prompt.contains("add a literal of Origin with repair") {
+            write("uses.rs", "Origin { run: 1, repair: false }\n")?;
+            "wrote uses.rs"
+        } else if prompt.contains("add a literal of Origin") {
+            write("uses.rs", "Origin { run: 1 }\n")?;
+            "wrote uses.rs"
+        } else {
+            anyhow::bail!("not a task of this test: {prompt}");
+        };
+        Ok(Ran::new(said, task.model.clone()).with_effort(task.effort.clone()))
+    }
+}
+
+/// Plan steps `field` (on the code model) and `literal` (`literal` its task), joined by a
+/// fan-in on the light model checked with "clippy", then a step after it, run by a boss on a
+/// worker whose model is a [`JoinModel`] and whose check "clippy" fails with a compiler's error
+/// while the literal in `uses.rs` lacks field `repair`: the folder, the model and the states.
+async fn run_join(
+    literal: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<JoinModel>,
+    std::collections::BTreeMap<String, StepState>,
+) {
+    run_join_with(literal, "", JoinModel::default()).await
+}
+
+/// [`run_join`] with `model`, its join step also naming `named` before its text (such as
+/// `"attempts=3 "`).
+async fn run_join_with(
+    literal: &str,
+    named: &str,
+    model: JoinModel,
+) -> (
+    tempfile::TempDir,
+    Arc<JoinModel>,
+    std::collections::BTreeMap<String, StepState>,
+) {
+    let repo = git_repo();
+    let model = Arc::new(model);
+    let mut worker = Node::new("worker");
+    worker.executor = Some(model.clone());
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let clippy = if cfg!(windows) {
+        "findstr repair uses.rs >nul || (echo error[E0063]: missing field repair in initializer \
+         of Origin& exit 101)"
+    } else {
+        "grep -q repair uses.rs || { echo 'error[E0063]: missing field repair in initializer of \
+         Origin'; exit 101; }"
+    };
+    let checks = parse_checks(&[format!("clippy={clippy}")]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = Plan::parse(&format!(
+        "field @worker:app model=code-model effort=high add the repair field\n\
+         literal @worker:app {literal}\n\
+         join after field,literal @worker:app apply=field,literal model=light-model effort=low \
+         verify=clippy {named}Join the work of field and literal: resolve any conflict, and \
+         change nothing else\n\
+         next after join @worker:app apply=join Go on after the join"
+    ))
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    (repo, model, states)
+}
+
+/// The attempts the signed result of done step `id` in `states` says it made.
+fn attempts_made(states: &std::collections::BTreeMap<String, StepState>, id: &str) -> u32 {
+    match &states[id] {
+        StepState::Done {
+            evidence: Some(e), ..
+        } => e.attempts,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// Issue #2974: one branch adds a struct field and the other a literal of that struct without
+/// it. They merge with no conflict, and the join's first attempt, on its light model, fails
+/// clippy. Its second runs on the plan's code model (the first applied step's), told the
+/// compiler's error and that it may change what the failure names, adds the field and passes;
+/// its report names the checks it ran, and the plan goes on without a person.
+#[tokio::test]
+async fn a_fan_in_that_fails_clippy_on_a_field_one_side_added_retries_on_the_code_model() {
+    let (repo, model, states) = run_join("add a literal of Origin").await;
+    for step in ["field", "literal", "join", "next"] {
+        assert!(
+            matches!(states[step], StepState::Done { verified: true, .. }),
+            "{step}: {:?}",
+            states[step]
+        );
+    }
+    let joins = model.joins.lock().unwrap().clone();
+    let on: Vec<_> = (joins.iter())
+        .map(|(model, effort, _)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(
+        on,
+        [
+            (Some("light-model"), Some("low")),
+            (Some("code-model"), Some("high"))
+        ]
+    );
+    let (first, retry) = (&joins[0].2, &joins[1].2);
+    assert!(first.contains(proofkin::evidence::JOIN_REPORT), "{first}");
+    assert!(!first.contains("missing field repair"), "{first}");
+    for told in [
+        "## The work this step joins failed its checks\n",
+        "error[E0063]: missing field repair in initializer of Origin",
+        "Join the work of field and literal: resolve any conflict, and change only what the \
+         failed checks name, and nothing unrelated",
+    ] {
+        assert!(retry.contains(told), "{told}: {retry}");
+    }
+    assert_eq!(attempts_made(&states, "join"), 2);
+    let (output, branch) = done_work(&states, "join");
+    for said in [
+        "joined them\n\nAttempt 2 of 2, after these checks failed: clippy, on the plan's code \
+         model (code-model)\n\nadded the missing field to the literal",
+        "The checks run on the joined work: attempt 1: `clippy` failed; attempt 2: `clippy` \
+         passed.",
+    ] {
+        assert!(output.contains(said), "{said}: {output}");
+    }
+    assert_eq!(
+        shown(repo.path(), branch, "uses.rs"),
+        "Origin { run: 1, repair: false }\n"
+    );
+    assert_eq!(
+        shown(repo.path(), branch, "origin.rs"),
+        "struct Origin { run: u32, repair: bool }\n"
+    );
+}
+
+/// Issue #2974: a fan-in whose merged work passes its checks makes one attempt, on the light
+/// model it names, and its report names the checks it ran.
+#[tokio::test]
+async fn a_fan_in_whose_merge_passes_its_checks_runs_once_on_its_light_model() {
+    let (_repo, model, states) = run_join("add a literal of Origin with repair").await;
+    assert!(
+        matches!(states["next"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["next"]
+    );
+    let joins = model.joins.lock().unwrap().clone();
+    let on: Vec<_> = (joins.iter())
+        .map(|(model, effort, _)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(on, [(Some("light-model"), Some("low"))]);
+    assert_eq!(attempts_made(&states, "join"), 1);
+    let (output, _) = done_work(&states, "join");
+    assert!(output.starts_with("joined them"), "{output}");
+    assert!(
+        output.contains("The checks run on the joined work: `clippy` passed."),
+        "{output}"
+    );
+}
+
+/// Issue #2974: a join's repair on the plan's code model whose run stops goes on from the
+/// repair, told the failing check's output and that it may change what it names, not from the
+/// task's "change nothing else". Its answer, which names no model, isn't signed as the light
+/// model's.
+#[tokio::test]
+async fn a_joins_repair_that_stops_goes_on_from_the_repair_on_the_code_model() {
+    let model = JoinModel {
+        stop_repair: AtomicBool::new(true),
+        quiet_repair: true,
+        ..Default::default()
+    };
+    let (repo, model, states) =
+        run_join_with("add a literal of Origin", "attempts=3 ", model).await;
+    assert!(
+        matches!(states["next"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["next"]
+    );
+    let joins = model.joins.lock().unwrap().clone();
+    let on: Vec<_> = (joins.iter())
+        .map(|(model, effort, _)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(
+        on,
+        [
+            (Some("light-model"), Some("low")),
+            (Some("code-model"), Some("high")),
+            (Some("code-model"), Some("high"))
+        ]
+    );
+    let resumed = &joins[2].2;
+    for told in [
+        "Your previous attempt at this task stopped before you finished",
+        "## The work this step joins failed its checks\n",
+        "error[E0063]: missing field repair in initializer of Origin",
+        "resolve any conflict, and change only what the failed checks name, and nothing \
+         unrelated",
+    ] {
+        assert!(resumed.contains(told), "{told}: {resumed}");
+    }
+    assert_eq!(attempts_made(&states, "join"), 3);
+    let (output, branch) = done_work(&states, "join");
+    assert!(!output.contains("`light-model`"), "{output}");
+    assert_eq!(
+        shown(repo.path(), branch, "uses.rs"),
+        "Origin { run: 1, repair: false }\n"
+    );
 }
 
 /// A call [`FakePulls`] answered: the folder, the ask as it came (with the sign-offs that
@@ -9098,6 +9984,258 @@ async fn a_ci_completed_event_wakes_the_step_that_owns_the_pull_request_which_re
     wait_until(|| hub.statuses().is_empty()).await;
 }
 
+/// A fake gh for the GitHub event tests (#2803): each forward it starts says it is ready, and
+/// prints the deliveries the test writes to it, until the test ends.
+#[derive(Default)]
+struct FakeForwards {
+    /// The repositories whose forwards it started, in order.
+    started: Mutex<Vec<String>>,
+    /// The ends each forward's output is written to, in order.
+    outputs: tokio::sync::Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>,
+}
+
+impl FakeForwards {
+    /// Has forward `n` print `payload`, a delivery of event `event`, as gh's webhook extension
+    /// does.
+    async fn deliver(&self, n: usize, event: &str, payload: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let delivery = serde_json::json!({
+            "header": { "X-Github-Event": [event] },
+            "body": payload.to_string(),
+        });
+        let mut outputs = self.outputs.lock().await;
+        let line = format!("{delivery}\n");
+        outputs[n].0.write_all(line.as_bytes()).await.unwrap();
+    }
+}
+
+#[async_trait]
+impl proofkin::github_events::Runner for FakeForwards {
+    async fn has_extension(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn forward(
+        &self,
+        slug: &str,
+        _events: &str,
+    ) -> Result<proofkin::github_events::Running, String> {
+        use tokio::io::AsyncWriteExt;
+        self.started.lock().unwrap().push(slug.to_owned());
+        let (stdout, out) = tokio::io::duplex(1 << 16);
+        let (mut stderr, err) = tokio::io::duplex(1 << 16);
+        let ready = format!("{}\n", proofkin::github_events::forward::READY);
+        stderr.write_all(ready.as_bytes()).await.unwrap();
+        self.outputs.lock().await.push((stdout, stderr));
+        Ok(proofkin::github_events::Running {
+            stdout: Box::new(out),
+            stderr: Box::new(err),
+            process: Box::new(()),
+        })
+    }
+}
+
+/// Issue #2803: GitHub lets a repository have one webhook forward, so the boss holds it for
+/// the pull request steps it gives its workers whose hello says they take relayed events, and
+/// such a worker starts none of its own for them:
+/// its repository says the boss relays its events. While the boss's forward listens, the step
+/// looks only every 5 to 10 minutes. The boss sends each event its forward hears about the
+/// step's pull request, and only what routes it, and the step reads at once, as for one it
+/// heard itself; an event about another pull request doesn't wake it. A closed event ends the
+/// step at once, and then both agents let go of the repository.
+#[tokio::test]
+async fn the_boss_holds_the_only_forward_and_relays_its_events_to_the_workers_pull_request_step() {
+    use proofkin::github_events::{Hub, Status, Why};
+
+    /// How many reads the step made once it stopped reading for a while.
+    async fn settled(pulls: &FakePulls) -> usize {
+        timeout(wait(), async {
+            loop {
+                let before = pulls.reads.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if pulls.reads.load(Ordering::SeqCst) == before {
+                    return before;
+                }
+            }
+        })
+        .await
+        .expect("the step stops reading while the boss's forward listens")
+    }
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let worker_hub = Hub::default();
+    let worker_gh = Arc::new(FakeForwards::default());
+    worker_hub.run_with(worker_gh.clone());
+    assert!(pulls.events.set(worker_hub.clone()).is_ok());
+    let boss_hub = Hub::default();
+    let boss_gh = Arc::new(FakeForwards::default());
+    boss_hub.run_with(boss_gh.clone());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker
+        .start_with(|config| config.github_events = Some(worker_hub.clone()))
+        .await;
+    let (boss, _boss_events) = boss
+        .start_with(|config| config.github_events = Some(boss_hub.clone()))
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await }
+    });
+    wait_until(|| pulls.reads.load(Ordering::SeqCst) > 0).await;
+    wait_until(|| boss_hub.listening("acme/app")).await;
+    assert_eq!(*boss_gh.started.lock().unwrap(), ["acme/app"]);
+    let [held] = worker_hub
+        .statuses()
+        .try_into()
+        .expect("one repository held");
+    assert_eq!(held.repo, "github.com/acme/app");
+    assert_eq!(
+        (held.status, held.holders),
+        (
+            Status::Looking {
+                why: Why::Relayed,
+                detail: None
+            },
+            2
+        )
+    );
+
+    let quiet = settled(&pulls).await;
+    let suite = |number: u64| {
+        serde_json::json!({
+            "action": "completed",
+            "check_suite": { "head_sha": "x", "pull_requests": [{ "number": number }] },
+            "repository": { "default_branch": "main" },
+        })
+    };
+    boss_gh.deliver(0, "check_suite", suite(2)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        pulls.reads.load(Ordering::SeqCst),
+        quiet,
+        "another pull request's CI doesn't wake it"
+    );
+    boss_gh.deliver(0, "check_suite", suite(1)).await;
+    timeout(Duration::from_secs(5), async {
+        while pulls.reads.load(Ordering::SeqCst) <= quiet {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("its CI completing, which the boss heard, reads it at once");
+
+    let quiet = settled(&pulls).await;
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let closed = serde_json::json!({
+        "action": "closed",
+        "number": 1,
+        "pull_request": { "number": 1, "merged": true },
+        "repository": { "default_branch": "main" },
+    });
+    boss_gh.deliver(0, "pull_request", closed).await;
+    let result = timeout(Duration::from_secs(5), run)
+        .await
+        .expect("its merge, which the boss heard, ends it at once")
+        .unwrap();
+    assert!(
+        matches!(result["ship"], StepState::Done { verified: true, .. }),
+        "{result:?}"
+    );
+    assert!(pulls.reads.load(Ordering::SeqCst) > quiet);
+    wait_until(|| boss_hub.statuses().is_empty() && worker_hub.statuses().is_empty()).await;
+    assert!(worker_gh.started.lock().unwrap().is_empty());
+}
+
+/// Issue #2803: a worker whose hello doesn't say it takes relayed events, as an older one's
+/// doesn't, starts its own forward for its pull request step, so the boss starts none for it:
+/// GitHub lets a repository have one, and the two would take turns failing with "Hook already
+/// exists". The step's events come through the worker's own forward.
+#[tokio::test]
+async fn the_boss_relays_nothing_to_a_worker_that_doesnt_take_relayed_events() {
+    use proofkin::github_events::Hub;
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let worker_hub = Hub::default();
+    let worker_gh = Arc::new(FakeForwards::default());
+    worker_hub.run_with(worker_gh.clone());
+    assert!(pulls.events.set(worker_hub.clone()).is_ok());
+    let boss_hub = Hub::default();
+    let boss_gh = Arc::new(FakeForwards::default());
+    boss_hub.run_with(boss_gh.clone());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker.start().await;
+    let (boss, _boss_events) = boss
+        .start_with(|config| config.github_events = Some(boss_hub.clone()))
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await }
+    });
+    wait_until(|| worker_hub.listening("acme/app")).await;
+    assert_eq!(*worker_gh.started.lock().unwrap(), ["acme/app"]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(boss_gh.started.lock().unwrap().is_empty());
+    assert!(boss_hub.statuses().is_empty());
+
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let closed = serde_json::json!({
+        "action": "closed",
+        "number": 1,
+        "pull_request": { "number": 1, "merged": true },
+        "repository": { "default_branch": "main" },
+    });
+    worker_gh.deliver(0, "pull_request", closed).await;
+    let result = timeout(Duration::from_secs(5), run)
+        .await
+        .expect("its merge, which its own forward heard, ends it at once")
+        .unwrap();
+    assert!(
+        matches!(result["ship"], StepState::Done { verified: true, .. }),
+        "{result:?}"
+    );
+    assert!(boss_gh.started.lock().unwrap().is_empty());
+}
+
 /// Issue #1695: each task a plan run sends carries the step issues as they are when it is
 /// sent. One the run's tracking makes after the run started (GitHub's limit for creating
 /// issues held it back) goes with the steps sent after: the pull request step's task carries
@@ -9571,6 +10709,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
         plan: None,
         step: Some("ship".into()),
         task: None,
+        repair: None,
     };
     let reopened = boss
         .send_task(worker.id(), again, Some(step))
@@ -9708,6 +10847,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
         plan: None,
         task: Some(1),
         step: None,
+        repair: None,
     };
     let yes = answer(true, "fine");
     let done = timeout(
@@ -15710,6 +16850,7 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::ChatToolAction(_)
             | AuditRecord::PeerName(_)
             | AuditRecord::FixMain(_)
+            | AuditRecord::OwnerMerge(_)
             | AuditRecord::InboxCall(_)
             | AuditRecord::ChatMemory(_)
             | AuditRecord::InboxRun(_)
@@ -16483,11 +17624,32 @@ async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
 /// so a squad step goes off the boss's machine, to far, and waits there. Once here frees up while
 /// far is still full, the step moves before its model starts on far, runs on here, and its card
 /// says why it moved, naming far's slots as when a step is placed on the boss's machine.
+///
+/// Issue #3206: the boss moves the step to here only while here's machine readings are above
+/// its memory and disk floors, and on a loaded runner they can stay under one for minutes, the
+/// step then waiting on far, whose slots never free, until nextest ended the test at 5 minutes.
+/// here and far have no floors, and each wait fails at its own deadline, naming what it waited
+/// for and what it last saw.
 #[tokio::test]
 async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_can_start_it() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;
+    // Each of the five waits gets a fifth of the shared budget (60 s by default), so a slow
+    // runner isn't a failure but a missed wait still fails well inside nextest's 5 minutes.
+    let deadline = wait() / 5;
     let own = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
+    let no_floors = |home: &Path, name: &str| {
+        let profile = Profile::open_in(home, name).unwrap();
+        let limits = proofkin::protocol::ResourceLimits {
+            memory_floor: Some(0),
+            disk_floor: Some(0),
+            ..Default::default()
+        };
+        profile.update_limits(&limits, true).unwrap();
+        profile
+    };
+    let far_profile = no_floors(other.path(), "far");
+    let here_profile = no_floors(own.path(), "here");
     let mut boss = Node::new("boss");
     boss.machine_home = Some(own.path().to_path_buf());
     let mut far = Node::new("far").serving(vec![Provider::Copilot]);
@@ -16496,12 +17658,32 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     here.machine_home = Some(own.path().to_path_buf());
     mutual(&mut far, &mut boss);
     mutual(&mut here, &mut boss);
-    let (boss, _be) = boss.start().await;
-    let (far, _fe) = far.start().await;
-    let (here, _he) = here.start().await;
-    boss.connect(far.addr()).await.unwrap();
-    boss.connect(here.addr()).await.unwrap();
-    wait_for_peers(&boss, 2).await;
+    // Boxed: the three start futures together overflow the test thread's stack on Linux.
+    let started = within(
+        "the boss, far and here to start and connect",
+        deadline,
+        Box::pin(async {
+            let (boss, be) = boss.start().await;
+            let (far, fe) = far
+                .start_with(|config| config.pause_profile = Some(far_profile))
+                .await;
+            let (here, he) = here
+                .start_with(|config| config.pause_profile = Some(here_profile))
+                .await;
+            boss.connect(far.addr()).await.unwrap();
+            boss.connect(here.addr()).await.unwrap();
+            (boss, be, far, fe, here, he)
+        }),
+    )
+    .await;
+    let (boss, _be, far, _fe, here, _he) = started.unwrap_or_else(|missed| panic!("{missed}"));
+    until_within(
+        "the boss to have far and here as peers",
+        deadline,
+        || boss.peers().len() == 2,
+        || peer_loads(&boss),
+    )
+    .await;
     let fill = |worker: &Agent| -> Vec<_> {
         (0..MAX_CONCURRENT_TASKS)
             .map(|_| {
@@ -16512,15 +17694,22 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     };
     let _far_busy = fill(&far);
     let here_busy = fill(&here);
-    wait_until(|| {
-        let peers = boss.peers();
-        peers.len() == 2
-            && peers.iter().all(|p| {
-                p.machine.is_some()
-                    && p.load
+    until_within(
+        "far and here to report their machines without floors and every slot taken",
+        deadline,
+        || {
+            let peers = boss.peers();
+            peers.len() == 2
+                && peers.iter().all(|p| {
+                    p.machine.as_ref().is_some_and(|m| {
+                        m.limits.memory_floor == Some(0) && m.limits.disk_floor == Some(0)
+                    }) && p
+                        .load
                         .is_some_and(|l| l.running as usize == MAX_CONCURRENT_TASKS)
-            })
-    })
+                })
+        },
+        || peer_loads(&boss),
+    )
     .await;
 
     let (said, mut cards) = mpsc::unbounded_channel();
@@ -16541,7 +17730,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
         }
     });
     let mut seen = Vec::new();
-    timeout(wait(), async {
+    let queued = within("the step to wait for a free slot on far", deadline, async {
         while let Some(card) = cards.recv().await {
             let queued = card.0 == "far" && card.1.starts_with("waiting for a free slot on far");
             seen.push(card);
@@ -16550,17 +17739,35 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
             }
         }
     })
-    .await
-    .expect("it waits on far");
+    .await;
+    if let Err(missed) = queued {
+        panic!(
+            "{missed}; last seen: cards {seen:?}, peers {}",
+            peer_loads(&boss)
+        );
+    }
     drop(here_busy);
-    let states = timeout(wait(), run).await.unwrap().unwrap();
+    let ended = within(
+        "the step to move from far to here, the boss's machine, and end there",
+        deadline,
+        run,
+    )
+    .await;
+    while let Ok(card) = cards.try_recv() {
+        seen.push(card);
+    }
+    let states = ended
+        .unwrap_or_else(|missed| {
+            panic!(
+                "{missed}; last seen: cards {seen:?}, peers {}",
+                peer_loads(&boss)
+            )
+        })
+        .unwrap();
     assert!(
         matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"),
         "{states:?}"
     );
-    while let Ok(card) = cards.try_recv() {
-        seen.push(card);
-    }
     let moved = "moved here: far: waiting for a free slot on far (next in line); on here (the \
                  boss's machine): no member elsewhere has a free slot (far 2 of 2";
     assert!(
@@ -18369,6 +19576,15 @@ async fn a_serving_agent_reports_its_machine_to_the_boss_history() {
 #[tokio::test]
 async fn another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in() {
     let home = tempfile::tempdir().unwrap();
+    // No memory or disk floor: however loaded the machine running the test is, its readings
+    // leave the worker room (#3116).
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let no_floors = proofkin::protocol::ResourceLimits {
+        memory_floor: Some(0),
+        disk_floor: Some(0),
+        ..Default::default()
+    };
+    profile.update_limits(&no_floors, true).unwrap();
     let mut boss = Node::new("boss");
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
     worker.machine_home = Some(home.path().to_path_buf());
@@ -18376,7 +19592,9 @@ async fn another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_
     worker.trust.set_other_person(boss.id(), true);
     let boss_id = boss.id();
     let (boss, _be) = boss.start().await;
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker
+        .start_with(|config| config.pause_profile = Some(profile.clone()))
+        .await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
     wait_until(|| {
@@ -18634,6 +19852,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             exit_code,
             passed: exit_code == Some(0),
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: secs * 1000,
             output: String::new(),
             cost: None,
@@ -20695,6 +21914,113 @@ async fn a_repository_skill_goes_with_steps_in_its_folder_over_a_profile_skill_u
     assert!(!elsewhere.contains("**Repository skill**"), "{elsewhere}");
 }
 
+/// A skill's `text` outside its fenced code blocks.
+fn skill_prose(text: &str) -> String {
+    let mut fenced = false;
+    let prose: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            fenced ^= line.trim_start().starts_with("```");
+            !fenced && !line.trim_start().starts_with("```")
+        })
+        .collect();
+    prose.join("\n")
+}
+
+/// The targets of the Markdown links in a skill's `prose` (see [`skill_prose`]), outside its
+/// code spans, that go to no file: beside it in `.proofkin/skills/`, or on main.
+fn missing_links(root: &Path, prose: &str) -> Vec<String> {
+    let blob = "https://github.com/mcbelton/proofkin/blob/main/";
+    let mut missing = Vec::new();
+    for prose in outside_code(prose) {
+        for (_, after) in prose
+            .match_indices("](")
+            .map(|(at, _)| prose.split_at(at + 2))
+        {
+            let target = after.split(')').next().unwrap_or_default().trim();
+            let linked = target.split('#').next().unwrap_or_default();
+            let path = match linked.strip_prefix(blob) {
+                Some(file) => root.join(file),
+                None if linked.is_empty() || linked.starts_with("https://") => continue,
+                None => root.join(".proofkin/skills").join(linked),
+            };
+            if !path.exists() {
+                missing.push(target.to_owned());
+            }
+        }
+    }
+    missing
+}
+
+/// The parts of Markdown `text` outside its code spans, each a run of backticks to the next
+/// run as long.
+fn outside_code(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let run = |at: usize| bytes[at..].iter().take_while(|&&b| b == b'`').count();
+    let (mut parts, mut from, mut at) = (Vec::new(), 0, 0);
+    while at < bytes.len() {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
+        }
+        let n = run(at);
+        match (at + n..bytes.len()).find(|&i| bytes[i - 1] != b'`' && run(i) == n) {
+            Some(close) => {
+                parts.push(&text[from..at]);
+                at = close + n;
+                from = at;
+            }
+            None => at += n,
+        }
+    }
+    parts.push(&text[from..]);
+    parts
+}
+
+/// A development lesson that quotes link, image and HTML syntax (#2810) is written into
+/// proofkin-dev's Lessons section with that syntax in code spans, so the skill holding it still
+/// passes the link check of the repository's skill test; as the model worded it, it wouldn't.
+#[test]
+fn a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists() {
+    use proofkin::repo_lessons::{Cited, Lesson, line_of};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join(".proofkin/skills/proofkin-dev.md")).unwrap();
+    let last = text.lines().rfind(|line| line.starts_with("## "));
+    assert_eq!(last, Some("## Lessons"), "its lessons go at its end");
+    let said = "Treat Azure Repos' ![alt](url =WxH) as an image, [text](path) as a link, <img> \
+                as a tag, and [`code`](docs/x.md) as a link too.";
+    let lesson = Lesson {
+        id: "0".repeat(16),
+        text: said.into(),
+        evidence: vec![Cited {
+            pull_request: 2791,
+            round: "review-1".into(),
+            commit: "81fad43f40b5".repeat(3),
+        }],
+        run: "run-1".into(),
+        at_unix: 0,
+        review_trusted: None,
+    };
+    let with = |line: &str| skill_prose(&format!("{}\n{line}\n", text.trim_end()));
+
+    let written = line_of(&lesson);
+    for quoted in [
+        "`![alt](url =WxH)`",
+        "`[text](path)`",
+        "`<img>`",
+        "``[`code`](docs/x.md)``",
+    ] {
+        assert!(written.contains(quoted), "{written}");
+    }
+    assert!(written.ends_with("(evidence: #2791 review-1 81fad43f40b5)"));
+    assert_eq!(missing_links(root, &with(&written)), Vec::<String>::new());
+    let raw = format!("- {said} (evidence: #2791 review-1)");
+    assert_eq!(
+        missing_links(root, &with(&raw)),
+        ["url =WxH", "path", "docs/x.md"]
+    );
+}
+
 /// This repository's own skill, proofkin-dev (`.proofkin/skills/proofkin-dev.md`), loads from
 /// the repository with its front matter and goes with a step in its folder, in place of the
 /// boss's profile skill of that name, which it came from; every path it names and every file
@@ -20712,15 +22038,7 @@ async fn the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_w
     assert_eq!(fields["description"], [description]);
 
     // Every repository path in its inline code exists (outside its fenced examples).
-    let mut fenced = false;
-    let prose: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            fenced ^= line.trim_start().starts_with("```");
-            !fenced && !line.trim_start().starts_with("```")
-        })
-        .collect();
-    let prose = prose.join("\n");
+    let prose = skill_prose(&text);
     let tops = "src/ ui/ tests/ docs/ scripts/ evidence/ skills/ .github/ .proofkin/";
     let mut named = 0;
     for code in prose.split('`').skip(1).step_by(2) {
@@ -20733,23 +22051,12 @@ async fn the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_w
         }
     }
     assert!(named > 10, "{named} paths");
-    // Its Markdown links, outside code, go to files that exist (beside it, or on main).
-    let blob = "https://github.com/mcbelton/proofkin/blob/main/";
-    for prose in prose.split('`').step_by(2) {
-        for (_, after) in prose
-            .match_indices("](")
-            .map(|(at, _)| prose.split_at(at + 2))
-        {
-            let target = after.split(')').next().unwrap_or_default().trim();
-            let linked = target.split('#').next().unwrap_or_default();
-            let path = match linked.strip_prefix(blob) {
-                Some(file) => root.join(file),
-                None if linked.is_empty() || linked.starts_with("https://") => continue,
-                None => root.join(".proofkin/skills").join(linked),
-            };
-            assert!(path.exists(), "{file} links to {target}: not found");
-        }
-    }
+    let missing = missing_links(root, &prose);
+    assert!(
+        missing.is_empty(),
+        "{file} links to {}: not found",
+        missing.join(", ")
+    );
     // It was written when models couldn't build in their sandbox (#1319/#1324 changed that).
     for stale in [
         "Don't run cargo or any other build or test in your shell",
@@ -21024,6 +22331,45 @@ async fn a_tasks_work_with_a_proofkin_file_its_step_doesnt_name_fails_and_commit
     assert_eq!(record.files, [file]);
     assert_eq!(
         shown(repo.path(), &record.branch, file),
+        "made by the model\n"
+    );
+}
+
+/// #2795: a plan step that starts from earlier work (`review apply=links`) which changed a file
+/// in `.proofkin/` the earlier step names, but that it doesn't name itself, takes that work and
+/// commits it with its own: its task carries the files the steps that made the work name.
+#[tokio::test]
+async fn a_step_takes_earlier_work_on_a_proofkin_file_the_step_that_made_it_named() {
+    let (repo, (_worker, _we), (boss, _be)) = worktree_worker().await;
+    let conventions = ".proofkin/plan-conventions.md";
+    std::fs::create_dir_all(repo.path().join(".proofkin")).unwrap();
+    commit_file(repo.path(), conventions, "kept\n");
+    let plan = Plan::parse(
+        "links @worker:app change .proofkin: add a line to .proofkin/plan-conventions.md\n\
+         review after links @worker:app apply=links create review.txt",
+    )
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+    let (output, _) = done_work(&states, "links");
+    assert!(
+        output.starts_with(&format!(
+            "changed {conventions}; refused .proofkin/skills/x.md"
+        )),
+        "{output}"
+    );
+    let (output, branch) = done_work(&states, "review");
+    assert!(output.starts_with("wrote review.txt"), "{output}");
+    assert_eq!(
+        shown(repo.path(), branch, conventions),
+        "changed by the model\n"
+    );
+    assert_eq!(
+        shown(repo.path(), branch, "review.txt"),
         "made by the model\n"
     );
 }

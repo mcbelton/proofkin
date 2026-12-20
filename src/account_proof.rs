@@ -1,8 +1,8 @@
-//! Peers prove their GitHub account to each other (see the README's "Proven GitHub
-//! accounts"). When two agents connect, each asks the other to sign a challenge naming both
-//! endpoint IDs, a fresh nonce and the time, with an SSH signing key its owner registered to
-//! the account (`proofkin github signing-key --add`). The agent that asked checks the
-//! signature against the keys GitHub lists for the account
+//! Peers prove their GitHub account to each other (see "Proven GitHub accounts" in
+//! docs/internet-p2p.md). When two agents connect, each asks the other to sign a challenge
+//! naming both endpoint IDs, a fresh nonce and the time, with an SSH signing key its owner
+//! registered to the account (`proofkin github signing-key --add`). The agent that asked
+//! checks the signature against the keys GitHub lists for the account
 //! (`GET /users/{login}/ssh_signing_keys`), and asks GitHub whether it still finds the account
 //! and whether it is suspended.
 //!

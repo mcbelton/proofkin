@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-RETRY-WHILE-GOING-2961",
+      "area": "ui",
+      "claim": "While a plan's run is still going, a failed step's card says what happens next from its retry instead of a fixed line: an automatic resume says when it tries again (the steps it waits for, which automatic resume it is, and its more time) with no action; a step that offers one has Try again when the run stops, which opens the Resume dialog in queue mode (the step, Run it again or Send its work back, and more time for a step its timeout cancelled) and sends the choice to POST /api/runs/ID/queued-resume as the body POST /api/runs/ID/resume takes (the step again, with its timeout times the factor chosen, or send_back), showing the agent's refusal in the dialog; a queued resume names the steps it waits for and what runs then, with Cancel retry, which sends DELETE to the same URL, is busy meanwhile and shows a refusal on the card. A plan whose failed steps an automatic or queued resume all follow is not under Needs you nor counted there while its run goes on (issue #2961).",
+      "tests": [
+        "ui::a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you"
+      ]
+    }
+  ]
+}

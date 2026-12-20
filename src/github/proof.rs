@@ -132,18 +132,19 @@ pub async fn branch_proof(
         origin,
         notes_pushed,
     };
-    let checks = if evidence.checks.is_empty() {
+    let mut checks: Vec<String> = (evidence.checks.iter())
+        .map(|c| {
+            let why = c.warning(true).map(|why| format!(" ({why})"));
+            format!("{} {}{}", c.short_mark(), c.name, why.unwrap_or_default())
+        })
+        .collect();
+    checks.extend(
+        (evidence.not_affected.iter()).map(|s| format!("⏭️ {} not affected ({})", s.name, s.why)),
+    );
+    let checks = if checks.is_empty() {
         "no checks ran".to_owned()
     } else {
-        evidence
-            .checks
-            .iter()
-            .map(|c| {
-                let why = c.warning(true).map(|why| format!(" ({why})"));
-                format!("{} {}{}", c.short_mark(), c.name, why.unwrap_or_default())
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        checks.join(", ")
     };
     Ok(Some(Proof {
         summary: format!(
@@ -226,8 +227,13 @@ fn proof_markdown(
         );
     }
 
-    if e.checks.is_empty() {
+    if e.checks.is_empty() && e.not_affected.is_empty() {
         md += "No checks ran after the model: the change rests on the model's word and your review.\n";
+    } else if e.checks.is_empty() && e.left_to_ci.is_empty() {
+        md += "No check ran after the model: the change touches none of the files they check.\n\n";
+    } else if e.checks.is_empty() {
+        md += "No check ran after the model: it left some to the pull request's CI, and the \
+               change touches none of the files of the others.\n\n";
     } else {
         md += &format!(
             "Checks its runtime ran on the change after the model finished ({} attempt{}):\n\n",
@@ -238,6 +244,19 @@ fn proof_markdown(
         for c in &e.checks {
             md += &format!("- {}\n", c.line(true));
         }
+    }
+    // Checks the worker left to the pull request's CI, such as a `changed` whose selection was
+    // too large for it (#2790): that CI runs them.
+    for name in &e.left_to_ci {
+        md += &format!("- ⏭️ `{}`: {}\n", code(name), crate::evidence::LEFT_TO_CI);
+    }
+    // Checks the worker didn't run because the change touches none of their files (#2884).
+    for skipped in &e.not_affected {
+        md += &format!(
+            "- ⏭️ `{}`: not affected ({})\n",
+            code(&skipped.name),
+            code(&skipped.why)
+        );
     }
     if let Some(run) = run {
         md += &format!(
@@ -314,6 +333,7 @@ mod tests {
                 exit_code: Some(if passed { 0 } else { 1 }),
                 passed,
                 fails_without_change,
+                timed_out_to_ci: false,
                 millis: 1_230_300,
                 output: String::new(),
                 cost: None,
@@ -333,6 +353,82 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("- ❌ `clippy`: exit 1 in 1230.3s\n"), "{md}");
+    }
+
+    /// Issue #2790: the pull request's description warns about a `changed` check that timed
+    /// out on its worker and was left to the pull request's CI.
+    #[test]
+    fn the_proof_warns_about_a_changed_check_that_timed_out_and_was_left_to_ci() {
+        let (mut e, git) = record();
+        let mut changed = crate::evidence::CheckResult {
+            name: crate::spec::CHANGED.into(),
+            command: "built-in changed".into(),
+            exit_code: None,
+            passed: false,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1_800_000,
+            output: "timed out after 1800s".into(),
+            cost: None,
+        };
+        changed.leave_timeout_to_ci();
+        e.checks = vec![changed];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            md.contains(
+                "- ⚠️ `changed`: no exit code in 1800.0s; it timed out on this worker after the \
+                 model finished, and the pull request's CI runs the folder's tests, so that CI \
+                 decides\n"
+            ),
+            "{md}"
+        );
+    }
+
+    /// Issue #2790: the pull request's description lists a `changed` check whose selection the
+    /// worker left to the pull request's CI as left to it, after the checks that ran.
+    #[test]
+    fn the_proof_lists_a_changed_check_left_to_the_pull_requests_ci() {
+        let (mut e, git) = record();
+        e.left_to_ci = vec![crate::spec::CHANGED.into()];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            md.contains("- ⏭️ `changed`: left to the pull request's CI\n"),
+            "{md}"
+        );
+    }
+
+    /// Issue #2884: a record whose checks were partly left to the pull request's CI and partly
+    /// not affected by the change says so, not that the change touches none of their files.
+    #[test]
+    fn the_proof_tells_checks_left_to_ci_apart_from_those_not_affected() {
+        let (mut e, git) = record();
+        e.not_affected = vec![crate::evidence::NotAffected {
+            name: "fmt".into(),
+            why: "changes no Rust code".into(),
+        }];
+        let alone = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            alone.contains("the change touches none of the files they check"),
+            "{alone}"
+        );
+        e.left_to_ci = vec!["clippy".into()];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            md.contains(
+                "No check ran after the model: it left some to the pull request's CI, and the \
+                 change touches none of the files of the others.\n"
+            ),
+            "{md}"
+        );
+        assert!(!md.contains("none of the files they check"), "{md}");
+        assert!(
+            md.contains("- ⏭️ `clippy`: left to the pull request's CI\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- ⏭️ `fmt`: not affected (changes no Rust code)\n"),
+            "{md}"
+        );
     }
 
     #[test]

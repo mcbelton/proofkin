@@ -62,9 +62,12 @@ assert.match(app, /^\s+initTaskClear\(\);$/m, "app.js sets up the bar");
 C.initTaskClear();
 
 // ---------- the tasks: finished, running and waiting ones, and plans ----------
+// As the agent sends them: a task that failed is one Clear finished keeps (its clear_keeps);
+// `more` gives one that timed out or lost contact its state.
 const going = (status) => status === "running" || status === "waiting";
 const task = (id, status, more = {}) => ({
-  id, status, provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: 1000 + id,
+  id, status, state: status, ...(status === "failed" ? { clear_keeps: true } : {}),
+  provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: 1000 + id,
   finished_ms: going(status) ? undefined : 2000 + id, ...more,
 });
 const step = (id, plan, name, status, more = {}) => task(id, status, { plan, step: name, ...more });
@@ -272,7 +275,7 @@ async function cardCases() {
   assert.ok(bar.hidden);
   assert.equal(C.taskClearPicked.size, 0);
   assert.ok(list.querySelector('[data-plan="20"] [data-task="20"]'), "a plan that goes on keeps its done step");
-  assert.equal(undoText(), "Cleared 3 finished tasks; failed ones stay: Undo brings it back for 10 minutes.");
+  assert.equal(undoText(), "Cleared 3 finished tasks; failed, timed-out and lost-contact ones stay: Undo brings it back for 10 minutes.");
   assert.equal($("#task-clear-undo").children.length, 2, "each clear has its own Undo");
 }
 
@@ -394,7 +397,8 @@ async function failedCases() {
     assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null, `${key} can go`);
   }
 
-  // Clear finished clears at once, saying in its Undo that the failed ones stay; afterwards only
+  // Clear finished clears at once, saying in its Undo that the failed ones (and any that timed
+  // out or lost contact) stay; afterwards only
   // they are left, and the button is aria-disabled.
   const before = [...failedOnly(), task(1, "done"), step(30, 30, "a", "cancelled")];
   sandbox.state.tasks = before;
@@ -406,7 +410,7 @@ async function failedCases() {
   await clearing($("#clear-tasks-btn"));
   assert.deepEqual(keys().sort(), failedKeys, "the failed ones stay");
   assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), "true");
-  assert.equal(undoText(), "Cleared 2 finished tasks; failed ones stay: Undo brings it back for 10 minutes.");
+  assert.equal(undoText(), "Cleared 2 finished tasks; failed, timed-out and lost-contact ones stay: Undo brings it back for 10 minutes.");
   assert.equal($("#undo-status").textContent, undoText(), "said once in a polite status");
 
   // Undo asks the agent to bring them back. A refusal shows by the Undo, in its words, and the
@@ -434,7 +438,7 @@ async function failedCases() {
   assert.deepEqual(keys().sort(), [...failedKeys, "plan:30", "task:1"].sort(), "they are back");
   assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), null);
   assert.equal(document.activeElement, $("#tasks-h"), "focus goes to the panel, not lost");
-  assert.equal($("#undo-status").textContent, "Cleared 2 finished tasks; failed ones stay: undone.");
+  assert.equal($("#undo-status").textContent, "Cleared 2 finished tasks; failed, timed-out and lost-contact ones stay: undone.");
   sandbox.state.tasks = failedOnly();
   sandbox.renderTasks();
 
@@ -450,12 +454,63 @@ async function failedCases() {
   assert.deepEqual(keys(), []);
 }
 
+// ---------- Failed, Timed out and Lost contact (#3118) ----------
+// One task each that ended Failed, Timed out and Lost contact, and a plan whose newest run
+// timed out, as the agent sends them: the older status says failed of all of them, their
+// state tells them apart, and clear_keeps says Clear finished keeps each.
+const closedSet = () => [
+  task(1, "done"),
+  task(2, "failed"),
+  task(6, "failed", { state: "timed_out" }),
+  task(7, "failed", { state: "lost_contact" }),
+  step(10, 10, "a", "done"), step(11, 10, "b", "failed", { state: "timed_out" }),
+];
+const keptKeys = ["plan:10", "task:2", "task:6", "task:7"];
+
+async function closedSetCases() {
+  assert.deepEqual(Array.from(C.taskClearItems(closedSet()), (i) => `${i.key} ${i.status} ${i.keeps}`), [
+    "task:1 done false", "task:2 failed true", "task:6 timed_out true", "task:7 lost_contact true",
+    "plan:10 timed_out true",
+  ]);
+  // Clear finished keeps all three alike, and the plan, as the agent does: only the done task goes.
+  assert.deepEqual(Array.from(C.taskClearFinished(closedSet()), (i) => i.key), ["task:1"]);
+  sandbox.state.tasks = closedSet();
+  sandbox.renderTasks();
+  assert.deepEqual(keys().sort(), ["task:1", ...keptKeys].sort());
+  assert.equal(box("task:6").getAttribute("aria-label"), "Select task #6 (timed out) to clear");
+  assert.equal(box("task:7").getAttribute("aria-label"), "Select task #7 (lost contact) to clear");
+
+  // The count and Select failed say Failed and cover only the Failed task, as its chip does.
+  assert.equal($("#task-failed-count").textContent, "1 failed, kept until you clear them");
+  assert.ok(!$("#select-failed-head-btn").hidden);
+  await fire($("#select-failed-head-btn"), "click");
+  assert.deepEqual(ticked(), ["task:2"], "Select failed ticks the Failed task only");
+  assert.equal(C.taskClearSelect(new Set(), closedSet(), "failed"), 1);
+  await tick("task:2", false);
+  assert.ok(bar.hidden);
+
+  // Clear finished sends no body, and afterwards the kept ones are left, with nothing more it
+  // would clear.
+  answer = (r) => {
+    assert.equal(r.method, "DELETE");
+    assert.equal(r.body, undefined);
+    return { body: { cleared: 1, tasks: closedSet().filter((t) => t.id !== 1), undo: undoable("c9") } };
+  };
+  await clearing($("#clear-tasks-btn"));
+  assert.deepEqual(keys().sort(), keptKeys);
+  assert.equal(undoText(), "Cleared 1 finished task; failed, timed-out and lost-contact ones stay: Undo brings it back for 10 minutes.",
+    "the Undo names all it keeps, not only the Failed ones");
+  assert.equal($("#clear-tasks-btn").getAttribute("aria-disabled"), "true", "the page would clear none of them");
+  assert.equal($("#task-failed-count").textContent, "1 failed, kept until you clear them");
+}
+
 (async () => {
   helperCases();
   await cardCases();
   await familyCases();
   await failedCases();
-  console.log("ok: finished plans and tasks are picked and cleared at once with an Undo that brings them back, the others stay, Clear finished clears the done and cancelled ones and keeps the failed ones, aria-disabled with the reason when it has nothing to clear and busy while it clears, the head counts the failed ones, a resumed plan says where, and a plan clears with its resumes");
+  await closedSetCases();
+  console.log("ok: finished plans and tasks are picked and cleared at once with an Undo that brings them back, the others stay, Clear finished clears the done and cancelled ones and keeps the failed, timed-out and lost-contact ones as the agent says (clear_keeps), aria-disabled with the reason when it has nothing to clear and busy while it clears, the head counts the Failed ones only and Select failed picks only them, a resumed plan says where, and a plan clears with its resumes");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "RUN-LISTS-FROM-INDEX",
+      "area": "web ui",
+      "claim": "The run links, pending automatic resumes and superseded runs that GET /api/state and GET /api/runs answer are worked out from the runs index (#3364), not from a read of every run record. Beside each run's summary the index keeps the run it resumes, its automatic try, the automatic resume the boss would make of it, and what superseding needs (its tracking, its plan and its merged pull requests). A run saved updates only its own entry, and only run folders another process added or removed are read. The lists match a full read of the records, including after a run is saved, after another process writes a run folder and after another process removes run folders, which change the lists with no run saved here; and after a run is saved the next lists read no other record.",
+      "tests": [
+        "lib::ui::the_run_lists_from_the_runs_index_match_a_full_read_of_the_records",
+        "lib::ui::after_a_run_is_saved_the_run_lists_read_no_other_record",
+        "lib::ui::the_run_lists_name_the_plan_that_superseded_a_stopped_run"
+      ]
+    }
+  ]
+}

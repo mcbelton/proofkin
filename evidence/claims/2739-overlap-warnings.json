@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-WARNING-SHORT-WITH-FILE-DETAILS",
+      "area": "plans",
+      "claim": "The plan check's warning about an overlap is one short line that names the running plan or open pull request it overlaps and counts the files they share (\"Shares 2 files with plan 1381 (...)\"), and how many of them are shared docs that make no wait, without listing any file; the warning's details, which the API returns, list each shared file, those that make the plan wait first, then the shared docs, apart (#2739). The web UI folds them under the line as Shared files, collapsed until opened.",
+      "tests": [
+        "lib::plan::conventions::an_overlap_that_makes_a_plan_wait_names_only_its_files_and_the_shared_docs_apart",
+        "lib::plan::waits::the_overlap_check_lists_the_shared_files_and_who_touches_them_with_run_after_it",
+        "ui::the_check_list_folds_shared_doc_overlaps_into_an_info_line_and_waits_name_their_files"
+      ]
+    },
+    {
+      "id": "PLAN-CARD-OVERLAP-SHORT-LINE-VIEW-SHARED-FILES",
+      "area": "ui",
+      "claim": "A plan card with many overlaps, such as eleven plans and two pull requests with long paths and files shared with several, shows one short warning line that counts them (\"File overlap: 11 plans and 2 pull requests\") and names no file; View shared files lists each plan or pull request on its own line, with Run after it where the plan can wait for it, and the files it shares under it as code, those changed for sure first (#2739).",
+      "tests": [
+        "ui::several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it"
+      ]
+    }
+  ]
+}

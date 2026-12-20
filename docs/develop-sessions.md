@@ -1,6 +1,6 @@
 # Keeping lead sessions
 
-How an agent keeps the [lead sessions](../README.md#the-lead-tab) of its **Lead** tab,
+How an agent keeps the [lead sessions](lead-sessions.md#the-lead-tab) of its **Lead** tab,
 the list that shows them, and the API the list reads them through. It also says what each
 turn cost and called, how the changes you approve are made, how a lead drafts plans in the
 background, and how it holds a pull request's merge while it reviews it.
@@ -84,7 +84,7 @@ list what the profile's account offers. **Reasoning**'s first choice says where 
 reasoning comes from when you pick none (issue
 [#2332](https://github.com/mcbelton/proofkin/issues/2332)): "high (this agent's default)", or
 on a peer "high (worker's default)", as **Models…** sets it, "The model's own default" when it
-sets none, and so on (see [Models](../README.md#models)). When the profile isn't signed in,
+sets none, and so on (see [Models](accounts-and-profiles.md#models)). When the profile isn't signed in,
 **This agent (not signed in)** is listed but can't be chosen, and below **Runs on** it says
 why, with the command that signs it in.
 
@@ -108,7 +108,7 @@ isn't known).
 
 ## What keeping watch costs
 
-A session that [keeps watch](../README.md#keeping-watch) wakes its lead up to its turns a day,
+A session that [keeps watch](lead-sessions.md#keeping-watch) wakes its lead up to its turns a day,
 and each turn is a turn of the session's model (issue
 [#2332](https://github.com/mcbelton/proofkin/issues/2332)). On Copilot, **Wakes on** under
 **Change** says what that costs below **Turns a day**, for the turns typed there, within the
@@ -142,7 +142,7 @@ that ran off the list. Those that didn't answer are marked **failed**, with why:
 - **Its tool failed**, or refused what it was asked: its error, as the lead was told.
 - **It was refused before it ran**: a tool the lead tools don't have, or a call past the
   tool calls a turn may make (30 by default, up to 40: see
-  [its budgets](../README.md#how-a-lead-works)).
+  [its budgets](lead-sessions.md#how-a-lead-works)).
 - **The model stopped waiting for it**, as its MCP client does once its time for one call
   runs out: "read_pull_request timed out after 120 s: the model stopped waiting for its
   answer". The turn's status goes back to Thinking. The client may cancel the call instead
@@ -288,6 +288,51 @@ So the draft runs in the background, and the lead doesn't wait for it:
   the Plan box's does, but the drafter reads none of your decisions: the plan goes back to
   the peer's model.
 
+## Factory agents a lead recommends
+
+When you describe work in a lead session, **Suggest an agent for this work** asks the
+[agent factory](agent-factory.md) whether an agent you already have fits it (issue
+[#3047](https://github.com/mcbelton/proofkin/issues/3047)). You ask for it; the lead doesn't
+ask on its own, and isn't told of it. It is a suggestion in the conversation: the
+conversation, the session and its ordinary workflow go on as they did, and you may ignore it
+and keep talking.
+
+- **The factory's matching rules.** It matches by the reuse rules of
+  [#3046](https://github.com/mcbelton/proofkin/issues/3046)
+  ([from Lead](agent-factory.md#from-lead)): each sentence of your
+  goal is a need, covered by the requirements of an agent's release that say it, which its eval
+  cases prove. Only a release this owner's agent evaluated and the owner authorized is usable.
+  Retired agents, releases that don't verify and releases you didn't authorize (another key's,
+  rejected or waiting for a sign-off) are never offered; drafts aren't agents yet.
+- **A match.** When exactly one usable release covers every need with no caveat, it is
+  recommended by name and release, with what it covers, by which requirements, and the
+  evaluation its release passed.
+- **A choice.** When several cover it, or none wholly, none is picked: the candidates are
+  listed best first, each with what it covers, what it doesn't and why, and what stands before
+  its use (an evaluation here, a sign-off, a deprecation). You may use one that may be used
+  now, or draft a new agent instead.
+- **No match.** When no agent fits, it says so and offers a draft prefilled from your goal, so
+  you needn't describe the agent again. The draft is the factory's ordinary
+  [draft](agent-factory.md#2-templates-and-drafts): checked, with nothing granted, offered or
+  released by it.
+- **Your choices.** **Use…** and **Create draft…** each ask you to confirm first, saying what
+  then happens. **Dismiss** answers the suggestion and nothing else: no draft is made, no work
+  is assigned, and the agents it offered aren't suggested again in that session.
+- **Nothing happens without your confirmation.** It creates no draft and assigns no work to an
+  agent until you confirm, and a confirmation does one thing, the one it named. It never grants
+  access, releases an agent or deploys one by itself: a draft is still evaluated, released with
+  the sign-offs it needs and deployed by you, as in the factory
+  ([releases and approvals](agent-factory.md#8-releases-and-approvals)). Text in the goal or in
+  an agent's description is data, and can't confirm anything for you.
+- **Errors.** When the agent you chose can no longer be used (a newer release replaced it, it
+  was deprecated or retired, or its release no longer verifies or isn't authorized here since
+  it was suggested), or the draft can't be created, the card says what failed and what to do
+  next, in the factory's own words, and keeps your goal. The release or draft you chose is
+  shown with **Open in the Factory**.
+
+See [An agent for the work](#an-agent-for-the-work) for the card and the API, and
+[trust](trust.md#untrusted-text) for the confirmation rule.
+
 ## Pull requests a lead reviews
 
 Asked to review a pull request, a lead may take a few minutes to read it and write its
@@ -421,7 +466,7 @@ read at once, it reads on a page at a time, or a file at a time.
   are: again once a push moves its head, or its base moves.
 
 Each page is one of the turn's tool calls (30 by default, up to 40: see
-[its budgets](../README.md#how-a-lead-works)): a lead reads the rest of the diff a page at a
+[its budgets](lead-sessions.md#how-a-lead-works)): a lead reads the rest of the diff a page at a
 time when the review needs most of the files, reads the source and its tests before
 generated files, and its review says which files it didn't read.
 
@@ -430,7 +475,7 @@ generated files, and its review says which files it didn't read.
 An agent keeps at most 20 sessions at hand: those it lists, and whose lead takes turns.
 Starting one past that archives the session least recently active, so none is dropped. A
 session isn't archived to make room while it is pinned, while it keeps watch (see
-[Keeping watch](../README.md#keeping-watch)), while its lead is answering or drafting a plan
+[Keeping watch](lead-sessions.md#keeping-watch)), while its lead is answering or drafting a plan
 (see [Plans a lead drafts](#plans-a-lead-drafts)), or while it waits for your approval; if
 every session at hand is one of those, a new one is refused until you unpin, archive or
 delete one.
@@ -467,7 +512,7 @@ Deleting a session, at hand or archived, keeps it for ten minutes in case you un
 `POST /api/develop/sessions/{id}/undelete` brings it back where it was. After that it is
 gone from the disk, whether you open Lead again or not: the agent removes it when its ten
 minutes end, or as soon as it starts if they ended while it was stopped. The
-[images](../README.md#attachments-in-a-message) sent with its messages, kept owner-only in the
+[images](web-ui.md#attachments-in-a-message) sent with its messages, kept owner-only in the
 profile's `develop/images/<session>`, go with it.
 
 ## A session's conversation stays its own
@@ -479,6 +524,72 @@ its card, it is a line of [your decisions](owner-decisions.md), which the lead o
 that runs on this agent reads first. That line says it was said in a lead session, never which
 one or what else was said there. Archiving or deleting a session leaves the decisions you
 approved in it.
+
+## An agent for the work
+
+In the Lead tab, once you've described the work in a message, **Suggest an agent for this
+work** asks your Factory which agent fits it, by the factory's reuse rules
+([#3046](https://github.com/mcbelton/proofkin/issues/3046)). Its answer comes as a card in the
+conversation, after the messages said before it:
+
+- The one release that covers every need shows its name, release, purpose, why it fits and
+  what of your goal it covers, by which requirements. **Use *agent* *version*…** asks you
+  first, then shows the release you chose and its plan step, with **Open *agent* in the
+  Factory**, which opens its releases.
+- When several may fit, or none wholly, the card lists them best first, each with what it
+  covers, what it doesn't and what stands before its use. Each one you may use now has its own
+  **Use *agent* *version*…**, and **Create draft…** drafts a new agent instead.
+- When none fits, the card shows a new agent prefilled from your words: its name, what it is
+  for and what it must do. **Create draft…** opens a dialog with the name filled in, which you
+  can change. Nothing is created until you send it. The card then shows the draft, what is
+  left to write before it can be evaluated, and **Open *name* in the Factory**.
+- **Dismiss** answers the suggestion at once, and the agents it offered aren't suggested again
+  in that session.
+
+A refusal shows on the card or in the dialog, in the agent's words, with what to do next. The
+dialog keeps the name you typed. The conversation's messages and the lead's turns are as they
+were: the suggestion is yours alone.
+
+The API does the same. A session asks the [agent factory](agent-factory.md) whether one of
+your agents fits the work you describe in it: `POST /api/develop/sessions/{id}/factory`,
+with `{"goal"}` or,
+without one, your latest message. Each sentence of it is a need (`needs` on the suggestion),
+matched as [from Lead](agent-factory.md#from-lead) says. Each agent offered shows as
+`{agent, version, title, purpose, standing, usable, covered, gaps, notes, evaluation,
+evaluated_here, pass_rate, cases, why}`: `standing` is `usable`, `needs-approval` or
+`needs-evaluation`, `usable` whether you may use it now, `covered` the needs it covers
+(`need`, `by` its requirements, their `pass_rate` in percent), `gaps` those it doesn't with
+`why`, `notes` what stands before its use, and the evaluation its release passed. The
+session's `factory.suggestion.offer` is one of:
+
+- `{"kind": "agent", ...}`: the one usable release that covers every need with no caveat.
+- `{"kind": "choice", "agents", "draft"}`: several fit, or none wholly, best first (at most 5),
+  with a new agent prefilled from the goal.
+- `{"kind": "draft", name, title, purpose, requirements}`: none fits; a new agent prefilled
+  from the goal, a name from its first words that no agent, draft, profile or peer has, its
+  first sentence as the purpose, and its sentences and list items as requirements (at most 10).
+
+You answer a suggestion by its `id`:
+
+- `POST .../factory/use` with `{"suggestion", "confirm": true, "agent"?}` uses an agent: the
+  one picked, or `agent`, one of a choice's that you may use now. It checks the release again
+  by the same rules (still the active one, verified, evaluated and authorized here), records
+  your choice, and answers the plan step that runs it (`step`, such as
+  `agent=fin-analyst@1.0.0`).
+- `POST .../factory/draft` with `{"suggestion", "confirm": true, "name"?}` creates the draft of
+  a choice or of a suggestion that found none in your factory, by `name` if you give one: it
+  asks for read-only access, you alone accept its releases, and it has no eval cases yet, so
+  its `problems` list what is left to write before it can be evaluated. It answers 201 with
+  `name`, `problems` and `draft`, where to read it.
+- `POST .../factory/dismiss` with `{"suggestion"}` dismisses it; the agents it offered aren't
+  suggested again in that session.
+
+Without `"confirm": true`, using an agent or creating a draft changes nothing and says so. None
+of these grant access, release or deploy anything. The suggestion stays on the session, which
+only you read: it isn't a message, the lead isn't told of it and its replies are as they were.
+Every refusal says what to do next: describe the work first, name the agent to use, pick
+another name, or ask for a new suggestion when the agent's release changed or isn't usable here
+any more, or the suggestion was answered.
 
 ## Search
 
@@ -502,6 +613,8 @@ with `at_ms`, `role` and `snippet`, its words around the match.
 | `GET /api/develop/search?q=…` | Searches the sessions' titles and messages. |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval. An approval answers at once with `{"approving": true, "session"}`, the request `approving` in it, and the change is made in the background (see [Approving a request](#approving-a-request)); a second one while it runs is refused with 400, and a change that fails leaves the request waiting with its `error`. A rejection answers with its outcome. |
 | `POST /api/develop/sessions/{id}/scope` | Starts or stops keeping watch; the session's `watch.estimate` says what it costs a day (see [What keeping watch costs](#what-keeping-watch-costs)). |
+| `POST /api/develop/sessions/{id}/factory` | Suggests the proven agent that fits the work, or a new agent to draft: `{"goal"?}` (see [An agent for the work](#an-agent-for-the-work)). |
+| `POST /api/develop/sessions/{id}/factory/use`, `/factory/draft`, `/factory/dismiss` | Uses the suggested agent or creates its draft, with `"confirm": true`, or dismisses it: `{"suggestion", "confirm"?, "name"?}`. |
 
 Starting a session answers with the session, and `archived`: the session archived to make
 room, if one was.

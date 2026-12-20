@@ -19,18 +19,19 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
+use super::cached::{Cached, STATE_AT_MS, STATE_REFRESHING, Snapshot};
 use super::sessions::GithubSession;
 use super::{ApiError, AppState, Shared, hosts, internal, now_ms};
 use crate::profile::{Profile, UiTunnel};
@@ -45,6 +46,8 @@ const STREAM_WAIT: Duration = Duration::from_secs(10);
 const CLI_WAIT: Duration = Duration::from_secs(60);
 /// How long an action waits for another one to end.
 const BUSY_WAIT: Duration = Duration::from_secs(90);
+/// How long what `devtunnel user show` said is answered before a request refreshes it.
+const READY_MAX_AGE: Duration = Duration::from_secs(60);
 const SIGN_IN: &str = "devtunnel user login -g";
 const DOCS: &str = "https://aka.ms/devtunnels/cli";
 const READY_LINE: &str = "Ready to accept connections";
@@ -337,6 +340,8 @@ fn missing(profile: &Profile) -> Vec<Value> {
 pub(super) struct Tunnel {
     cli: Arc<dyn Cli>,
     program: OsString,
+    /// Whether the devtunnel CLI is installed and signed in, as `GET /api/tunnel` answers it.
+    ready: Cached<Ready>,
     /// One action at a time; a periodic check skips while one runs.
     busy: tokio::sync::Mutex<()>,
     hosting: Mutex<Option<Hosting>>,
@@ -385,11 +390,14 @@ impl Tunnel {
     pub(super) fn new() -> Self {
         let program =
             crate::profile::env_setting_os("DEVTUNNEL").unwrap_or_else(|| "devtunnel".into());
+        let cli: Arc<dyn Cli> = Arc::new(SystemCli {
+            program: program.clone(),
+        });
+        let probe = cli.clone();
         Self {
-            cli: Arc::new(SystemCli {
-                program: program.clone(),
-            }),
+            cli,
             program,
+            ready: Cached::new(READY_MAX_AGE, move || readiness(&*probe)),
             busy: tokio::sync::Mutex::new(()),
             hosting: Mutex::new(None),
             check: Mutex::new(None),
@@ -430,10 +438,23 @@ where
         .unwrap_or_else(|e| Err(CliError::Failed(format!("devtunnel stopped: {e}"))))
 }
 
+/// What `devtunnel user show` says now, kept for `GET /api/tunnel`.
 async fn readiness_of(s: &Shared) -> Ready {
-    with_cli(s, |cli| Ok(readiness(cli)))
+    let ready = with_cli(s, |cli| Ok(readiness(cli)))
         .await
-        .unwrap_or_else(|e| Ready::SignedOut(e.to_string()))
+        .unwrap_or_else(|e| Ready::SignedOut(e.to_string()));
+    s.tunnel.ready.set(ready.clone());
+    ready
+}
+
+/// Tells the open pages to load the card again when what the devtunnel CLI says changes.
+pub(super) fn wire(s: &AppState) {
+    let weak = Arc::downgrade(s);
+    s.tunnel.ready.on_change(move || {
+        if let Some(s) = weak.upgrade() {
+            s.send(json!({ "type": "tunnel" }));
+        }
+    });
 }
 
 /// Hosts tunnel `id` from now on, replacing any tunnel hosted before; checks it every 10
@@ -898,7 +919,9 @@ async fn stream_part(s: &AppState, through: &Through) -> Part {
         host: through.host.to_ascii_lowercase(),
     };
     let auth = s.auth.clone();
-    let session = match tokio::task::spawn_blocking(move || auth.create(Some(github))).await {
+    let check = Some("Remote access check".to_owned());
+    let session = match tokio::task::spawn_blocking(move || auth.create(Some(github), check)).await
+    {
         Ok(Ok(session)) => session,
         Ok(Err(e)) => return part(3, false, format!("Could not make a session: {e:#}")),
         Err(e) => return part(3, false, format!("Could not make a session: {e}")),
@@ -1123,13 +1146,16 @@ async fn require_ready(s: &Shared) -> Result<(), ApiError> {
     }
 }
 
-async fn status_json(s: &AppState) -> Value {
+/// The remote access status, with what the devtunnel CLI said last (`readiness`): `ready` is
+/// `checking` until it said anything, and the freshness fields say when it did.
+fn status_json(s: &AppState, readiness: Snapshot<Ready>) -> Value {
     s.refresh_ui_hosts();
     let profile = s.profile_now();
-    let (ready, login, why) = match readiness_of(s).await {
-        Ready::NotInstalled => ("not-installed", None, None),
-        Ready::SignedOut(why) => ("signed-out", None, Some(why).filter(|w| !w.is_empty())),
-        Ready::SignedIn(login) => ("ready", Some(login), None),
+    let (ready, login, why) = match &readiness.value {
+        None => ("checking", None, None),
+        Some(Ready::NotInstalled) => ("not-installed", None, None),
+        Some(Ready::SignedOut(why)) => ("signed-out", None, Some(why).filter(|w| !w.is_empty())),
+        Some(Ready::SignedIn(login)) => ("ready", Some(login), None),
     };
     let tunnel = profile.config.ui_tunnel.as_ref();
     let (hosting, hosted_id) = {
@@ -1147,7 +1173,7 @@ async fn status_json(s: &AppState) -> Value {
         .unwrap()
         .clone()
         .filter(|c| tunnel.is_some_and(|t| t.id == c.id));
-    json!({
+    let mut answer = json!({
         "profile": profile.name,
         "ready": ready,
         "login": login,
@@ -1170,13 +1196,42 @@ async fn status_json(s: &AppState) -> Value {
         "hosting": if hosted { json!(hosting) } else { json!(HostState::default()) },
         "check": check,
         "log": log_path(&profile).display().to_string(),
-    })
+    });
+    readiness.stamp(&mut answer);
+    answer
+}
+
+/// The query of `GET /api/tunnel`.
+#[derive(Debug, Default, Deserialize)]
+struct StatusQuery {
+    /// Asks the devtunnel CLI again now, as the card's Check again does.
+    refresh: Option<String>,
 }
 
 /// `GET /api/tunnel`: whether the devtunnel CLI is ready, what the profile still needs, and
-/// the tunnel: hosted or not, and its last check.
-async fn status(State(s): State<AppState>) -> Json<Value> {
-    Json(status_json(&s).await)
+/// the tunnel: hosted or not, and its last check. It answers at once from what the CLI said
+/// last, and refreshes that in the background (at once with `?refresh=1`); a `tunnel` event
+/// says when it changed. It reads the profile's files, so it runs on a blocking thread.
+async fn status(
+    State(s): State<AppState>,
+    Query(q): Query<StatusQuery>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let readiness = if q.refresh.is_some() {
+            s.tunnel.ready.changed()
+        } else {
+            s.tunnel.ready.get()
+        };
+        status_json(&s, readiness)
+    })
+    .await
+    .map(Json)
+    .map_err(internal)
+}
+
+/// The status an action answers with, from what the CLI said last.
+fn action_status(s: &AppState) -> Value {
+    status_json(s, s.tunnel.ready.get())
 }
 
 /// `POST /api/tunnel/setup`: a private tunnel to the web UI's port, its host allowed with a
@@ -1239,7 +1294,7 @@ async fn setup(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         ),
     );
     s.send(json!({ "type": "tunnel" }));
-    Ok(Json(status_json(&s).await))
+    Ok(Json(action_status(&s)))
 }
 
 /// `POST /api/tunnel/start`: hosts the tunnel, now and whenever the agent starts, and checks
@@ -1282,7 +1337,7 @@ async fn start(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         let _ = tokio::time::timeout(READY_WAIT, ready.notified()).await;
     }
     run_check(&s).await;
-    Ok(Json(status_json(&s).await))
+    Ok(Json(action_status(&s)))
 }
 
 /// `POST /api/tunnel/stop`: stops hosting the tunnel, also when the agent starts again.
@@ -1300,7 +1355,7 @@ async fn stop(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         );
     }
     s.send(json!({ "type": "tunnel" }));
-    Ok(Json(status_json(&s).await))
+    Ok(Json(action_status(&s)))
 }
 
 /// `POST /api/tunnel/check`: checks the tunnel now.
@@ -1308,7 +1363,7 @@ async fn check_now(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let _busy = busy(&s).await?;
     set_up(&s)?;
     run_check(&s).await;
-    Ok(Json(status_json(&s).await))
+    Ok(Json(action_status(&s)))
 }
 
 /// `POST /api/tunnel/replace`: a new private tunnel and its host for the old ones, for a port
@@ -1371,7 +1426,7 @@ async fn replace(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         let _ = tokio::time::timeout(READY_WAIT, ready.notified()).await;
         run_check(&s).await;
     }
-    let mut answer = status_json(&s).await;
+    let mut answer = action_status(&s);
     answer["replaced"] = json!({
         "old_id": old.id,
         "old_host": old.host,
@@ -1402,7 +1457,7 @@ async fn remove(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
                     old.id, old.host
                 ),
             );
-            Ok(Json(status_json(&s).await))
+            Ok(Json(action_status(&s)))
         }
         Err(e) => {
             let msg = format!(
@@ -1451,7 +1506,8 @@ pub async fn tunnel_command(profile: &Profile, action: TunnelAction, yes: bool) 
             .bearer_auth(token)
     };
     let (method, path) = match action {
-        TunnelAction::Status => (reqwest::Method::GET, "/api/tunnel"),
+        // Asks the devtunnel CLI again now: the status says what it says now.
+        TunnelAction::Status => (reqwest::Method::GET, "/api/tunnel?refresh=1"),
         TunnelAction::Setup => (reqwest::Method::POST, "/api/tunnel/setup"),
         TunnelAction::Start => (reqwest::Method::POST, "/api/tunnel/start"),
         TunnelAction::Stop => (reqwest::Method::POST, "/api/tunnel/stop"),
@@ -1493,7 +1549,7 @@ pub async fn tunnel_command(profile: &Profile, action: TunnelAction, yes: bool) 
         .await
         .map_err(reqwest::Error::without_url)?;
     let ok = reply.status().is_success();
-    let answer: Value = serde_json::from_slice(&reply.bytes().await?)
+    let mut answer: Value = serde_json::from_slice(&reply.bytes().await?)
         .context("reading the web UI's remote access answer")?;
     if !ok {
         bail!(
@@ -1502,6 +1558,34 @@ pub async fn tunnel_command(profile: &Profile, action: TunnelAction, yes: bool) 
                 .as_str()
                 .unwrap_or("the web UI refused the remote access action")
         );
+    }
+    // The agent hasn't asked the devtunnel CLI yet, or the status's own ask still runs: ask
+    // again once it has. An agent whose answer has no freshness fields answered from the CLI.
+    let first_at = answer.get(STATE_AT_MS).cloned();
+    let waits = |answer: &Value| match answer.get(STATE_AT_MS) {
+        None => false,
+        Some(at) => {
+            at.is_null()
+                || (action == TunnelAction::Status
+                    && answer[STATE_REFRESHING] == json!(true)
+                    && Some(at) == first_at.as_ref())
+        }
+    };
+    let replaced = answer.get("replaced").cloned();
+    let deadline = Instant::now() + CLI_WAIT;
+    while waits(&answer) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let reply = call(reqwest::Method::GET, "/api/tunnel")
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        answer = serde_json::from_slice(&reply.bytes().await?)
+            .context("reading the web UI's remote access answer")?;
+    }
+    if let Some(replaced) = replaced {
+        answer["replaced"] = replaced;
     }
     let mut text = String::new();
     if let Some(replaced) = answer["replaced"].as_object() {
@@ -1546,6 +1630,7 @@ fn describe(status: &Value) -> String {
             "devtunnel CLI: not signed in; run {}",
             status["sign_in"].as_str().unwrap_or(SIGN_IN)
         ),
+        Some("checking") => "devtunnel CLI: not checked yet".to_owned(),
         _ => format!(
             "devtunnel CLI: not installed; install it with {} (see {DOCS})",
             status["install"].as_str().unwrap_or_default()

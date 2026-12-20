@@ -173,6 +173,10 @@ enum Command {
     /// for a task that asks for its folder's checks; it isn't meant to be run by hand.
     #[command(hide = true)]
     TaskChecks {
+        /// The version of the agent starting it. One of another version is refused, so an
+        /// agent never serves its task through another release's binary (#2781).
+        #[arg(long, value_name = "VERSION")]
+        agent_version: Option<String>,
         /// The task's workspace, where the checks run.
         #[arg(long)]
         dir: PathBuf,
@@ -1095,6 +1099,7 @@ async fn main() -> Result<ExitCode> {
             dry_run,
         }) => run_worktrees(&profile.name, clean, dry_run).await,
         Some(Command::TaskChecks {
+            agent_version,
             dir,
             checks,
             deps,
@@ -1102,9 +1107,19 @@ async fn main() -> Result<ExitCode> {
             runs_file,
             run_timeout,
         }) => {
-            let checks = proofkin::shares::parse_checks(&checks)?;
+            if let Some(refusal) = proofkin::checks_mcp::version_refusal(agent_version.as_deref()) {
+                eprintln!("{refusal}");
+                return Ok(ExitCode::from(2));
+            }
+            // A check it can't serve is left out, and the tool says so, rather than the task's
+            // model getting no tool at all (#3052).
+            let (checks, left_out) = proofkin::shares::servable_checks(&checks);
+            for note in &left_out {
+                eprintln!("task-checks left out {note}");
+            }
             let run_timeout = run_timeout.map(std::time::Duration::from_secs);
-            proofkin::checks_mcp::serve(dir, checks, deps, offers, runs_file, run_timeout).await
+            proofkin::checks_mcp::serve(dir, checks, left_out, deps, offers, runs_file, run_timeout)
+                .await
         }
         None => return run_agent(cli.run).await,
     }?;

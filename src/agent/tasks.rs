@@ -8,7 +8,7 @@ use iroh::EndpointId;
 use tokio::sync::oneshot;
 
 use super::approvals::{ApprovalAsk, CHANGES_ASKED};
-use super::pull_rounds::{CheckBaseline, checks_to_run};
+use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests, suite_millis};
 use super::quota::{QuotaReached, StepKey};
 use super::slots::WaitKind;
 use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
@@ -23,6 +23,7 @@ use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
+use crate::step_activity::EventKind;
 use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
 /// What a step's progress says while its last attempt goes on past its model's time limit
@@ -466,7 +467,16 @@ impl Inner {
                     }
                     Ok(TaskStop::Shutdown) => {
                         stopping = true;
-                        let reason = format!("{} stopped before it finished the task", self.name);
+                        // A pull request step stopped as this agent restarts onto an upgrade
+                        // between its looks: its requester sends it again to the new release,
+                        // which follows its pull request on (#2782).
+                        let upgrading = task.pull_request.is_some()
+                            && *self.upgrades.restarting.borrow();
+                        let reason = if upgrading {
+                            super::peer_upgrade::UPGRADING.to_owned()
+                        } else {
+                            format!("{} stopped before it finished the task", self.name)
+                        };
                         machine_stop = Some(reason.clone());
                         reason
                     }
@@ -491,6 +501,8 @@ impl Inner {
             .as_ref()
             .and_then(|_| self.pull_asks(id, task_id))
             .and_then(|asks| asks.moved_round());
+        // What its attempt logged since it last reported reaches its requester (#2783).
+        self.flush_log(id, task_id);
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
         let refused = stopping || (run.granted.is_none() && stop.is_none());
         let unsuccessful = match &result {
@@ -591,6 +603,33 @@ impl Inner {
         )
     }
 
+    /// Refuses `task`, pinned to a factory release, on a deployed agent whose release now is
+    /// `pinned` (none: it can't run one) unless that is exactly the release it was pinned to
+    /// (#3048): it never runs on another release.
+    fn check_release(
+        &self,
+        task: &LlmTask,
+        pinned: Option<&crate::factory::deploy::Pinned>,
+    ) -> Result<()> {
+        let (Some(asked), Some(_)) = (&task.release, &self.deployed) else {
+            return Ok(());
+        };
+        let why = match pinned {
+            Some(pinned) => match pinned.refuses(asked) {
+                Some(why) => why,
+                None => return Ok(()),
+            },
+            None => format!(
+                "can't run its deployed release now, so not agent release {}",
+                asked.label()
+            ),
+        };
+        Err(anyhow::Error::new(crate::audit::Refusal {
+            by: "agent-release",
+            message: format!("{} {why}", self.name),
+        }))
+    }
+
     /// Checks and runs a peer's task; sets `granted` once it is admitted.
     async fn run_peer_task(
         self: &Arc<Self>,
@@ -609,6 +648,7 @@ impl Inner {
                 || task.attempts.is_some()
                 || task.patch.is_some()
                 || task.fan_in.is_some()
+                || task.join_retry.is_some()
                 || task.pull_request.is_some()
                 || !task.context.is_empty()
                 || !task.m365.is_empty()
@@ -622,7 +662,20 @@ impl Inner {
         if task.lead.is_some() {
             lead::check(task)?;
         }
+        if task.read_only {
+            check_reads_only(task)?;
+        }
         self.check_repo_access(id, task).await?;
+        // A step pinned to a factory release runs on it or not at all (#3048).
+        if let Some(release) = &task.release {
+            if !release.well_formed(task.agent.as_deref()) {
+                bail!("the task's agent release doesn't match the agent it acts as");
+            }
+            // Checked again on the release its prompt is made with, after its wait in line.
+            if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok()) {
+                self.check_release(task, Some(&pinned))?;
+            }
+        }
         if task.check_run.is_some() {
             if !self.serve_checks {
                 bail!("{} does not serve checks on demand", self.name);
@@ -662,8 +715,9 @@ impl Inner {
             bail!("{} does not serve {}", self.name, task.provider);
         }
         let (mut ctx, share) = self.admit_task(id, task, run)?;
-        // A lead turn reads, whatever its requester may do in the folder.
-        if task.lead.is_some() {
+        // A lead turn, and a task that only reads, read, whatever their requester may do in the
+        // folder: read tools only, no shell and no writes.
+        if task.lead.is_some() || task.read_only {
             ctx.access = Access::ReadOnly;
         }
         let question_folder = task
@@ -1355,7 +1409,19 @@ impl Inner {
                                 root,
                             },
                         );
-                    crate::changed_tests::run(workspace, start, timeout, &[], report).await
+                    // Where the pull request's CI runs the tests, too many are left to it.
+                    let ci = baseline.as_ref().filter(|b| b.pull_request_ci).map(|b| {
+                        crate::changed_tests::PullRequestCi {
+                            suite_millis: suite_millis(b.share),
+                        }
+                    });
+                    let mut result =
+                        crate::changed_tests::run(workspace, start, ci, timeout, &[], report).await;
+                    // There, one that times out doesn't fail the step either: that CI decides.
+                    if let Some(b) = baseline.as_ref() {
+                        changed_timeout(&mut result, b.tests_in_ci, b.timeouts_to_ci);
+                    }
+                    result
                 }
                 // The base branch's hooks, on a copy of the change since the commit it started
                 // from.
@@ -1404,6 +1470,20 @@ impl Inner {
                 }
             }
             let stopped = result.blocks(defer_to_ci) && result.stop_reason().is_some();
+            let how = if result.passed {
+                "passed"
+            } else if result.blocks(defer_to_ci) {
+                "failed"
+            } else {
+                "failed, left to pull request CI"
+            };
+            self.log_event(
+                id,
+                task_id,
+                EventKind::Check,
+                Some(result.passed),
+                &format!("check {name} {how}"),
+            );
             results.push(result);
             if stopped {
                 break;
@@ -1497,9 +1577,13 @@ impl Inner {
         };
         // Earlier work that no longer applies as it is (the repository moved on since it was
         // made) is merged onto the worktree's commit, its conflicts left for the model. It may
-        // change the files in `.proofkin/` the task's step names, as its model may.
+        // change the files in `.proofkin/` the steps that made it name, as the plan allowed
+        // them to (#2795); from an older requester, those the task's step names.
         let applied = match (&task.patch, &worktree) {
-            (Some(patch), Some(wt)) => wt.apply_for_step(patch, &task.changes).await?,
+            (Some(patch), Some(wt)) => {
+                let made_by = task.patch_changes.as_deref().unwrap_or(&task.changes);
+                wt.apply_for_step(patch, made_by).await?
+            }
             _ => crate::worktree::Applied::default(),
         };
         // A fan-in's other earlier work, merged onto the first's in order (#2309): their
@@ -1514,8 +1598,9 @@ impl Inner {
         let mut left: Vec<String> = Vec::new();
         if let (Some(fan_in), Some(wt)) = (fan_in, &worktree) {
             for work in &fan_in.merges {
+                let made_by = work.changes.as_deref().unwrap_or(&task.changes);
                 let merged = wt
-                    .merge_work(&work.patch, work.shared.as_deref(), &task.changes)
+                    .merge_work(&work.patch, work.shared.as_deref(), made_by)
                     .await
                     .with_context(|| format!("merging the work of step {}", work.step))?;
                 for path in merged.conflicts {
@@ -1556,6 +1641,7 @@ impl Inner {
             })
             .collect();
         let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+        let pull_request_ci = pull_request_ci(task, defer_to_ci, share, &ctx.workspace);
         // With full access, the model's checks tool also runs check changed (below), from the
         // commit the task started from.
         let full = ctx.access >= Access::Full;
@@ -1586,25 +1672,49 @@ impl Inner {
                         .as_ref()
                         .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
                 });
-            crate::checks_mcp::Offers::full_access(
+            let mut offers = crate::checks_mcp::Offers::full_access(
                 start,
                 &share.path,
                 &self.worktrees_dir.join(&share.name),
                 &share.checks,
-            )
+            );
+            // Its check changed leaves to CI what the runtime's does (#2790).
+            if pull_request_ci {
+                offers.leave_to_ci(&share.checks);
+            }
+            offers
         } else {
             crate::checks_mcp::Offers::default()
         };
         let mut tool_guidance = None;
+        let mut tool_left_out = Vec::new();
         // Kept until the task ends, which removes it: the tool's runs count across the task's
         // model runs, so the budget it states is the task's (#1768).
         let mut task_runs = None;
+        // Why its model works without the tool though it has checks, for its progress (#2781).
+        let wanted = !commands.is_empty() || offers.named_tests;
+        let mut checks_tool = if checks.is_empty() {
+            None
+        } else if self.task_checks.is_none() {
+            Some(crate::checks_mcp::not_offered("no task-checks program"))
+        } else if !full {
+            Some(crate::checks_mcp::not_offered("the task lacks full access"))
+        } else if !wanted {
+            Some(crate::checks_mcp::not_offered(
+                "the task has no check the tool runs",
+            ))
+        } else if task.provider == Provider::Codex {
+            Some(crate::checks_mcp::not_offered("the provider is Codex"))
+        } else {
+            None
+        };
         if let Some(program) = &self.task_checks
-            && (!commands.is_empty() || offers.named_tests)
+            && wanted
             && task.provider != Provider::Codex
         {
+            let program = crate::checks_mcp::own_program(program).await;
             let mut server = crate::checks_mcp::server(
-                program,
+                &program,
                 &ctx.workspace,
                 &commands,
                 manifests.as_deref(),
@@ -1613,9 +1723,26 @@ impl Inner {
             task_runs
                 .insert(crate::checks_mcp::TaskRuns::new()?)
                 .count_in(&mut server)?;
-            ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
-            // Its model's shell runs in the sandbox (full access), which blocks loopback.
-            tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
+            // A server that fails to start gives the model no tool: its prompt doesn't promise
+            // one, and its progress and result say why.
+            if let Some(why) = crate::checks_mcp::probe(&server).await {
+                eprintln!("{}: task {task_id}: {why}", self.name);
+                drop(task_runs.take());
+                updates.push(format!("Its model worked without the checks tool ({why})."));
+                checks_tool = Some(why);
+            } else {
+                ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+                // Its model's shell runs in the sandbox (full access), which blocks loopback.
+                tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
+                // The checks the server left out, as it can't serve them (#3052).
+                tool_left_out = crate::checks_mcp::left_out(&commands);
+                for note in &tool_left_out {
+                    updates.push(format!("The {note}."));
+                }
+            }
+        }
+        if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
+            served.checks_tool = checks_tool.as_deref().map(Into::into);
         }
         // A Work IQ server becomes this task's own address on this machine, with a bearer
         // that stops working when the task ends: the model never gets the account's token.
@@ -1720,6 +1847,8 @@ impl Inner {
         let merged_steps: Vec<&str> = fan_in
             .map(|fan_in| fan_in.merges.iter().map(|w| w.step.as_str()).collect())
             .unwrap_or_default();
+        // A fan-in's join, from a requester that says so or by the work it merges (#2974).
+        let joins = task.join_retry.is_some() || fan_in.is_some();
         let task_prompt = if applied.conflicts.is_empty() && joined.is_empty() {
             own_prompt
         } else if task.kept_work {
@@ -1750,7 +1879,16 @@ impl Inner {
         };
         let task_prompt = if checks.is_empty() || origin.is_none_or(|origin| origin.step.is_none())
         {
-            task_prompt
+            // A fan-in's report names the checks its model ran, and no more (#2974), also when
+            // the worker runs none.
+            if joins {
+                let own = task_prompt
+                    .strip_prefix(crate::boundary::DIRECTIVE)
+                    .unwrap_or(&task_prompt);
+                crate::boundary::guard(&format!("{}\n\n{own}", crate::evidence::JOIN_REPORT))
+            } else {
+                task_prompt
+            }
         } else {
             let own = task_prompt
                 .strip_prefix(crate::boundary::DIRECTIVE)
@@ -1760,9 +1898,15 @@ impl Inner {
             let tool = tool_guidance
                 .map(|note| format!("\n{note}"))
                 .unwrap_or_default();
+            // A fan-in's report names the checks its model ran, and no more (#2974).
+            let join = if joins {
+                format!("\n{}", crate::evidence::JOIN_REPORT)
+            } else {
+                String::new()
+            };
             crate::boundary::guard(&format!(
                 "The worker runs these checks after you finish: {}.
-{WORKER_CHECK_GUIDANCE}{tool}
+{WORKER_CHECK_GUIDANCE}{tool}{join}
 
 Your task:
 {own}",
@@ -1783,6 +1927,9 @@ Your task:
                 self.deployed.as_ref().and_then(|d| d.current().ok()),
             )
         };
+        // The release it is pinned to must be the one its prompt is made with, whatever its
+        // deployment changed to while it waited in line: before any model call.
+        self.check_release(task, pinned.as_deref())?;
         let asked = recall.prompt(&task_prompt);
         let asked = match &pinned {
             Some(pinned) => pinned.prompt(&asked),
@@ -1835,6 +1982,8 @@ Your task:
             }
         };
         let mut results = Vec::<CheckResult>::new();
+        // The checks the last attempt's change didn't affect, which it didn't run (#2884).
+        let mut not_affected = Vec::<crate::evidence::NotAffected>::new();
         // The checks an attempt failed, until a later one passes them: development facts for a
         // plan's boss (#1550).
         let mut fixed_checks = crate::repo_lessons::FixedChecks::default();
@@ -1864,6 +2013,13 @@ Your task:
         let (mut going_past, mut went_past) = (false, false);
         // What each attempt's model runs spent their time on, for the run ledger (#2470).
         let mut timings = crate::llm::timing::Attempts::default();
+        // A fan-in's checks on the work it joins, by attempt, for its result (#2974).
+        let mut join_checks = Vec::<(u32, Vec<(String, bool)>)>::new();
+        // What the model's continuations go on from: a fan-in's repair once checks failed on
+        // the work it joins (#2974), else the task as it was asked.
+        let mut current = asked.clone();
+        // A fan-in's attempt moved to the plan's code model: its answer's details are its own.
+        let mut new_route = false;
         while used < attempts || resolving_update || fallback_progress.is_some() || going_past {
             let resolving = std::mem::take(&mut resolving_update);
             let switching = fallback_progress.take();
@@ -1898,11 +2054,21 @@ Your task:
                 attempts: Some(attempts),
                 // Its timeout leaves out the time it resolves conflicts (#1943).
                 merging: resolving,
+                checks_tool: checks_tool.as_deref().map(Into::into),
                 ..Progress::new(Phase::Running, text)
             };
+            // Each attempt keeps its own activity log, and says first when its model works
+            // without the checks tool (#2783).
+            let log = self.start_log(id, task_id, None, Some(used));
+            if let Some(why) = &checks_tool {
+                log.push(EventKind::Tool, Some(false), why);
+            }
+            for note in &tool_left_out {
+                log.push(EventKind::Tool, Some(false), note);
+            }
             self.send_progress(id, task_id, progress.clone());
             let activity = (prompt.provider == Provider::Copilot && !task.question_only && !kept)
-                .then(ActivityReporter::default);
+                .then(|| ActivityReporter::logging(log.clone()));
             let ran = if kept {
                 Ok(crate::llm::Ran::new(
                     crate::evidence::KEPT_WORK_COMMITTED,
@@ -2020,7 +2186,7 @@ Your task:
                     prompt.prompt = self
                         .resume_after_stop(
                             task_id,
-                            &asked,
+                            &current,
                             &why,
                             worktree.as_ref(),
                             activity.as_ref(),
@@ -2062,7 +2228,7 @@ Your task:
                     prompt.prompt = self
                         .resume_after_stop(
                             task_id,
-                            &asked,
+                            &current,
                             &why,
                             worktree.as_ref().filter(|_| activity.is_some()),
                             activity.as_ref(),
@@ -2096,7 +2262,7 @@ Your task:
                         prompt.prompt = self
                             .resume_after_stop(
                                 task_id,
-                                &asked,
+                                &current,
                                 &why,
                                 worktree.as_ref().filter(|_| activity.is_some()),
                                 activity.as_ref(),
@@ -2122,6 +2288,11 @@ Your task:
                     error: error.chars().take(300).collect(),
                 });
                 // A new route's answer must not inherit another model's details.
+                model = None;
+                effort = None;
+                window_used = None;
+            }
+            if std::mem::take(&mut new_route) {
                 model = None;
                 effort = None;
                 window_used = None;
@@ -2152,7 +2323,7 @@ Your task:
                         ));
                         failed_before = vec!["files it may not change".to_owned()];
                         stopped_before = false;
-                        prompt.prompt = crate::evidence::refused_prompt(&asked, &said);
+                        prompt.prompt = crate::evidence::refused_prompt(&current, &said);
                         continue;
                     }
                     let mut why = crate::worktree::refused_work(&refused);
@@ -2185,7 +2356,7 @@ Your task:
                              {named}",
                             used + 1
                         ));
-                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named, false);
+                        prompt.prompt = crate::evidence::markers_prompt(&current, &named, false);
                         continue;
                     }
                     let mut why = format!("conflict markers are left in {named}");
@@ -2221,7 +2392,7 @@ Your task:
                     updates.push(note);
                     if !conflicts.is_empty() {
                         let named = conflicts_named(&conflicts);
-                        prompt.prompt = crate::evidence::markers_prompt(&asked, &named, true);
+                        prompt.prompt = crate::evidence::markers_prompt(&current, &named, true);
                         resolving_update = true;
                         continue;
                     }
@@ -2245,12 +2416,14 @@ Your task:
                     let reply = reports.last().map_or("", String::as_str);
                     if used == attempts {
                         let reply = reply.trim_end();
-                        if reply.is_empty() {
-                            bail!("{why}");
-                        }
-                        bail!("{reply}\n\n{why}");
+                        let failed = if reply.is_empty() {
+                            why
+                        } else {
+                            format!("{reply}\n\n{why}")
+                        };
+                        bail!("{}", with_task_notes(failed, &updates));
                     }
-                    prompt.prompt = crate::evidence::no_changes_prompt(&asked, &why, reply);
+                    prompt.prompt = crate::evidence::no_changes_prompt(&current, &why, reply);
                     reports.push(format!(
                         "Attempt {} of {attempts}, after the previous attempt failed: {why}",
                         used + 1
@@ -2276,21 +2449,44 @@ Your task:
                 prompt.provider,
                 model.as_deref(),
             );
+            // A check whose files the work so far doesn't touch is signed as not affected,
+            // unrun, for a requester that verifies such a record (#2884); a forced one runs.
+            let unaffected = match start.filter(|_| task.skips_unaffected) {
+                Some((base, _)) => crate::check_scope::changed_files(&ctx.workspace, base)
+                    .await
+                    .map_err(|e| eprintln!("{}: listing the step's changes: {e:#}", self.name))
+                    .ok(),
+                None => None,
+            };
+            let to_run = match &unaffected {
+                Some(files) => {
+                    let (run, skipped) = crate::check_scope::split(&checks, files, &task.forced);
+                    not_affected = skipped;
+                    run
+                }
+                None => {
+                    not_affected.clear();
+                    checks.clone()
+                }
+            };
             let baseline = CheckBaseline {
                 share,
                 start,
                 defer_to_ci,
+                pull_request_ci,
+                tests_in_ci: pull_request_ci,
+                timeouts_to_ci: task.timeouts_to_ci,
                 comparisons: &mut check_comparisons,
                 caused: None,
                 limit_from_history: false,
                 message: Some(&message),
             };
-            let (checked, notes) = self
+            let (mut checked, mut notes) = self
                 .run_task_checks_with(
                     id,
                     task_id,
                     &ctx.workspace,
-                    &checks,
+                    &to_run,
                     (used, attempts),
                     CHECK_TIMEOUT,
                     lock.as_deref(),
@@ -2298,8 +2494,58 @@ Your task:
                     &mut perf_reports,
                 )
                 .await;
+            // Check deps may have updated Cargo.lock after the split: a check that touches it
+            // now runs too, never signed as not affected by the change it signs.
+            if let (Some(files), Some((base, _))) = (&unaffected, start)
+                && !not_affected.is_empty()
+                && (checked.iter()).any(|r| r.name == crate::spec::DEPS && r.passed)
+                && !matches!(checks_end(&checked, defer_to_ci), ChecksEnd::Stopped(_))
+                && let Ok(now) = crate::check_scope::changed_files(&ctx.workspace, base)
+                    .await
+                    .map_err(|e| eprintln!("{}: listing the step's changes: {e:#}", self.name))
+                && now != *files
+            {
+                let skipped: Vec<(&String, Option<&String>)> = (checks.iter().copied())
+                    .filter(|(name, _)| not_affected.iter().any(|s| &s.name == *name))
+                    .collect();
+                let (rerun, still) = crate::check_scope::split(&skipped, &now, &task.forced);
+                not_affected = still;
+                if !rerun.is_empty() {
+                    let baseline = CheckBaseline {
+                        share,
+                        start,
+                        defer_to_ci,
+                        pull_request_ci,
+                        tests_in_ci: pull_request_ci,
+                        timeouts_to_ci: task.timeouts_to_ci,
+                        comparisons: &mut check_comparisons,
+                        caused: None,
+                        limit_from_history: false,
+                        message: Some(&message),
+                    };
+                    let (more, more_notes) = self
+                        .run_task_checks_with(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            &rerun,
+                            (used, attempts),
+                            CHECK_TIMEOUT,
+                            lock.as_deref(),
+                            Some(baseline),
+                            &mut Vec::new(),
+                        )
+                        .await;
+                    checked.extend(more);
+                    notes.extend(more_notes);
+                }
+            }
             results = checked;
             timings.checked(used, &results);
+            if joins {
+                join_checks.retain(|(attempt, _)| *attempt != used);
+                join_checks.push((used, joined_checks(&results)));
+            }
             for note in notes {
                 if !updates.contains(&note) {
                     updates.push(note);
@@ -2338,20 +2584,15 @@ Your task:
                     crate::checks_mcp::deps_passed(server, &ctx.workspace).await;
                 }
             }
-            let passed = results.iter().all(|r| !r.blocks(defer_to_ci));
-            failed_before = results
-                .iter()
-                .filter(|r| r.blocks(defer_to_ci) && r.stop_reason().is_none())
-                .map(|r| r.name.clone())
-                .collect();
+            let end = checks_end(&results, defer_to_ci);
+            let passed = end == ChecksEnd::Passed;
+            failed_before = match &end {
+                ChecksEnd::Failed(names) => names.clone(),
+                _ => Vec::new(),
+            };
             // Only a check that found a problem in the work costs a retry. If the machine
             // stopped the checks, send the work back so a squad can finish it elsewhere.
-            if failed_before.is_empty()
-                && let Some(why) = results
-                    .iter()
-                    .filter(|r| r.blocks(defer_to_ci))
-                    .find_map(CheckResult::stop_reason)
-            {
+            if let ChecksEnd::Stopped(why) = end {
                 report(
                     used,
                     Observation::AttemptEnded {
@@ -2377,14 +2618,44 @@ Your task:
                 break;
             }
             stopped_before = false;
+            // A fan-in's next attempt runs on the plan's code model, not the light one it was
+            // written with, and may change what the failures name (#2974). One this agent's
+            // owner doesn't allow gives way to its default, and its result says so. A step that
+            // fell back to another provider stays on its route there.
+            let mut on = String::new();
+            if let Some(join) = (task.join_retry.as_ref())
+                .filter(|_| used < attempts && prompt.provider == task.provider)
+            {
+                let choice = crate::models::choice(&self.models.lock().unwrap(), prompt.provider);
+                (prompt.model, prompt.effort, on) = join_route(&choice, join)?;
+                // A provider failure on it is its own, not the light model's.
+                let route = Route {
+                    provider: prompt.provider,
+                    model: prompt.model.clone(),
+                    effort: prompt.effort.clone(),
+                };
+                if tried.last() != Some(&route) {
+                    *tried.last_mut().expect("the route it ran on") = route;
+                    new_route = true;
+                }
+            }
             if used < attempts {
                 reports.push(format!(
-                    "Attempt {} of {attempts}, after these checks failed: {}",
+                    "Attempt {} of {attempts}, after these checks failed: {}{on}",
                     used + 1,
                     failed_before.join(", ")
                 ));
             }
-            prompt.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
+            prompt.prompt = if joins {
+                current = crate::evidence::join_retry_prompt(&asked, &results, defer_to_ci);
+                current.clone()
+            } else {
+                retry_prompt_with_ci(&asked, &results, defer_to_ci)
+            };
+        }
+        // A fan-in's result names the checks run on the work it joins (#2974).
+        if joins {
+            updates.push(crate::evidence::join_checks_note(&join_checks));
         }
         // Checks verified it: what it did is a lesson, with the labels of what it was given.
         // Kept work, done in an earlier run, teaches nothing new.
@@ -2437,6 +2708,15 @@ Your task:
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
         }
+        // A check changed that left its tests to the pull request's CI ran none of them: that
+        // CI is the step's gate, as for the checks its plan left to it (#2790). Only for
+        // requesters that know it, which verify such a record.
+        let mut left_to_ci = left_to_ci;
+        if task.timeouts_to_ci
+            && let Some(why) = changed_left_to_ci(&mut results, &mut left_to_ci)
+        {
+            updates.push(why);
+        }
         output = with_task_notes(output, &updates);
         for r in &mut results {
             r.output = crate::redact::redact(&r.output).0;
@@ -2470,12 +2750,24 @@ Your task:
         evidence.checks = results;
         evidence.perf = perf_reports;
         evidence.left_to_ci = left_to_ci;
+        evidence.not_affected = not_affected;
         evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
         evidence.agent = pinned
             .as_ref()
             .map(|p| p.label())
             .or_else(|| task.agent.clone().filter(|a| a.len() <= 140));
+        // And the release it was pinned to, with where it came from, when it is the one it
+        // worked as: on a deployed agent, its own verified release.
+        evidence.release = match &pinned {
+            Some(pinned) => (task.release.as_ref())
+                .filter(|asked| pinned.refuses(asked).is_none())
+                .map(|_| pinned.release.clone()),
+            None => task
+                .release
+                .clone()
+                .filter(|r| evidence.agent.as_deref() == Some(r.label().as_str())),
+        };
         let mut patch = None;
         if let Some(wt) = &worktree {
             self.send_progress(
@@ -2520,6 +2812,16 @@ Your task:
                     commit.merged = applied.merged.then_some(crate::evidence::Merged {
                         conflicts: applied.conflicts,
                     });
+                    if let Some(sha) = &commit.commit {
+                        let short: String = sha.chars().take(12).collect();
+                        let files = commit.files.len();
+                        let text = format!(
+                            "committed {short} on {} ({files} file{})",
+                            commit.branch,
+                            if files == 1 { "" } else { "s" }
+                        );
+                        self.log_event(id, task_id, EventKind::Commit, Some(true), &text);
+                    }
                     evidence.git = Some(commit);
                     patch = text;
                 }
@@ -2660,6 +2962,141 @@ pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
     output
 }
 
+/// Refuses a task that only reads ([`LlmTask::read_only`]) that carries what reading can't
+/// have: another kind of step, MCP servers, checks, or earlier work to apply.
+fn check_reads_only(task: &LlmTask) -> Result<()> {
+    if task.team.is_some()
+        || task.pull_request.is_some()
+        || task.check_run.is_some()
+        || task.lead.is_some()
+        || task.question_only
+        || !task.mcp.is_empty()
+        || !task.checks.is_empty()
+        || !task.left_to_ci.is_empty()
+        || task.patch.is_some()
+        || task.fan_in.is_some()
+    {
+        bail!(
+            "a task that only reads has its model read its folder: no MCP server, checks or \
+             earlier work"
+        );
+    }
+    Ok(())
+}
+
+/// Whether check changed of `task`, whose work goes to a pull request when `defer_to_ci`,
+/// leaves a selection too large for this worker to that pull request's CI (#2790), both the
+/// runtime's and the checks tool's: where that CI runs the folder's tests in `dir`
+/// ([`ci_runs_tests`]) and the requester knows such a record
+/// ([`crate::llm::LlmTask::timeouts_to_ci`]). For other requesters it runs its selection as
+/// before, so it is never signed as passed without running its tests.
+fn pull_request_ci(task: &LlmTask, defer_to_ci: bool, share: &Share, dir: &Path) -> bool {
+    defer_to_ci && task.timeouts_to_ci && ci_runs_tests(share, dir, &task.left_to_ci)
+}
+
+/// Leaves check changed's `result` to the pull request's CI when it timed out after the model
+/// finished (#2790), where that CI runs the folder's tests (`pull_request_ci`) and the step's
+/// requester leaves such timeouts to it (`timeouts_to_ci`, see
+/// [`crate::llm::LlmTask::timeouts_to_ci`]). Elsewhere a timeout stops the step as before.
+fn changed_timeout(result: &mut CheckResult, pull_request_ci: bool, timeouts_to_ci: bool) {
+    if pull_request_ci && timeouts_to_ci {
+        result.leave_timeout_to_ci();
+    }
+}
+
+/// Moves the check changed of `results` that left its selection to the pull request's CI
+/// ([`crate::changed_tests::choose`], #2790) to the checks left to that CI, `left`: it ran no
+/// test, so it is no pass, and that CI is the step's gate. Returns why it left them, for the
+/// step's result; none if no such check is there.
+fn changed_left_to_ci(results: &mut Vec<CheckResult>, left: &mut Vec<String>) -> Option<String> {
+    let at = results
+        .iter()
+        .position(|r| changed_ran_no_test(r).is_some())?;
+    let result = results.remove(at);
+    let why = changed_ran_no_test(&result)?;
+    if !left.contains(&result.name) {
+        left.push(result.name);
+    }
+    Some(format!("Check changed: {why}"))
+}
+
+/// Why check changed `r` passed without running a test: the line saying it left its selection
+/// to the pull request's CI ([`crate::changed_tests::LEFT_TO_CI`], #2790). None for any other
+/// result.
+fn changed_ran_no_test(r: &CheckResult) -> Option<String> {
+    if r.name != crate::spec::CHANGED || !r.passed {
+        return None;
+    }
+    (r.output.lines())
+        .find(|line| line.starts_with(crate::changed_tests::LEFT_TO_CI))
+        .map(str::to_owned)
+}
+
+/// The checks of `results` that ran on a fan-in's joined work (#2974), by name, and whether
+/// each passed: not a check changed that left its tests to the pull request's CI and ran none
+/// ([`changed_ran_no_test`]).
+fn joined_checks(results: &[CheckResult]) -> Vec<(String, bool)> {
+    (results.iter())
+        .filter(|r| changed_ran_no_test(r).is_none())
+        .map(|r| (r.name.clone(), r.passed))
+        .collect()
+}
+
+/// The model and reasoning effort a fan-in's attempt after failed checks runs on (#2974), as
+/// this worker's `choice` for its provider allows: the plan's code model and effort `join`
+/// names, else the worker's default; and what its result says of the model, which names the
+/// worker's default as such, never as the plan's code model.
+fn join_route(
+    choice: &crate::models::ModelChoice,
+    join: &crate::llm::JoinRetry,
+) -> Result<(Option<String>, Option<String>, String)> {
+    let named = choice.pick(join.model.as_deref());
+    let allowed = named.is_ok();
+    let model = named.or_else(|_| choice.pick(None))?;
+    let effort =
+        (choice.pick_effort(join.effort.as_deref())).or_else(|_| choice.pick_effort(None))?;
+    let shown = model.as_deref().unwrap_or("its provider's default");
+    let on = match join.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(_) if allowed => format!(", on the plan's code model ({shown})"),
+        Some(code) => format!(
+            ", on this worker's default model ({shown}): its owner doesn't allow the plan's code \
+             model ({code})"
+        ),
+        None => format!(", on this worker's default model ({shown}): the plan names no code model"),
+    };
+    Ok((model, effort, on))
+}
+
+/// How an attempt's checks end it.
+#[derive(Debug, PartialEq, Eq)]
+enum ChecksEnd {
+    /// No check blocks the step: it is done, with a warning for each check left to the pull
+    /// request's CI.
+    Passed,
+    /// Checks that found a problem in the work, by name: another attempt may fix them.
+    Failed(Vec<String>),
+    /// The machine couldn't finish a check that blocks the step, and none found a problem:
+    /// why. The work goes back so a squad can finish it elsewhere.
+    Stopped(String),
+}
+
+/// How checks `results` end their attempt, on a step whose checks that don't block it are left
+/// to the pull request's CI (`defer_to_ci`, see [`CheckResult::blocks`]).
+fn checks_end(results: &[CheckResult], defer_to_ci: bool) -> ChecksEnd {
+    let blocking = || results.iter().filter(|r| r.blocks(defer_to_ci));
+    let failed: Vec<String> = blocking()
+        .filter(|r| r.stop_reason().is_none())
+        .map(|r| r.name.clone())
+        .collect();
+    if !failed.is_empty() {
+        return ChecksEnd::Failed(failed);
+    }
+    match blocking().find_map(CheckResult::stop_reason) {
+        Some(why) => ChecksEnd::Stopped(why),
+        None => ChecksEnd::Passed,
+    }
+}
+
 /// The section a task's result ends with for the Microsoft 365 changes its Work IQ sessions
 /// made (see [`crate::workiq::changes::made_section`]); empty when they made none.
 fn changes_made(sessions: &[crate::workiq::gateway::SessionGuard]) -> String {
@@ -2766,5 +3203,251 @@ fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
     {
         Some(subject) => (subject, Some(own).filter(|o| !o.is_empty())),
         None => (own, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #2974: a fan-in's result names only the checks that ran on its joined work. A
+    /// `changed` that passed by leaving its whole selection to the pull request's CI ran no
+    /// test, so it isn't named as passed; one that ran its tests is.
+    #[test]
+    fn a_joins_checks_leave_out_a_changed_that_ran_no_test() {
+        let why = "left to CI: changed selects 4 of 6 tests; the pull request's CI runs the \
+                   tests, so none ran on this worker.";
+        let results = [
+            check("clippy", Some(0), ""),
+            check(crate::spec::CHANGED, Some(0), why),
+        ];
+        assert_eq!(joined_checks(&results), [("clippy".to_owned(), true)]);
+        let ran = [
+            check("clippy", Some(1), "error"),
+            check(crate::spec::CHANGED, Some(0), "Ran 3 tests."),
+        ];
+        assert_eq!(
+            joined_checks(&ran),
+            [("clippy".to_owned(), false), ("changed".to_owned(), true)]
+        );
+    }
+
+    /// Issue #2974: a fan-in's attempt after failed checks runs on the plan's code model and
+    /// effort where this worker's owner allows them, and its result says so. Where the owner
+    /// doesn't allow that model, or the plan names none, it runs on the worker's default, and
+    /// its result says that it is the worker's default, not the plan's code model.
+    #[test]
+    fn a_joins_retry_says_when_it_runs_on_the_workers_default_model() {
+        let join = |model: Option<&str>| crate::llm::JoinRetry {
+            model: model.map(Into::into),
+            effort: Some("high".into()),
+        };
+        let any = crate::models::ModelChoice::default();
+        assert_eq!(
+            join_route(&any, &join(Some("code-model"))).unwrap(),
+            (
+                Some("code-model".to_owned()),
+                Some("high".to_owned()),
+                ", on the plan's code model (code-model)".to_owned()
+            )
+        );
+        let only = crate::models::ModelChoice {
+            default: Some("light-model".into()),
+            allowed: vec!["light-model".into()],
+            efforts: vec!["low".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            join_route(&only, &join(Some("code-model"))).unwrap(),
+            (
+                Some("light-model".to_owned()),
+                Some("low".to_owned()),
+                ", on this worker's default model (light-model): its owner doesn't allow the \
+                 plan's code model (code-model)"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            join_route(&only, &join(None)).unwrap().2,
+            ", on this worker's default model (light-model): the plan names no code model"
+        );
+    }
+
+    fn check(name: &str, exit_code: Option<i32>, output: &str) -> CheckResult {
+        CheckResult {
+            name: name.into(),
+            command: format!("run {name}"),
+            exit_code,
+            passed: exit_code == Some(0),
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1_800_000,
+            output: output.into(),
+            cost: None,
+        }
+    }
+
+    /// Issue #2790: a `changed` check that times out after the model finished, on a step whose
+    /// pull request's CI runs the folder's tests, ends the step done with a signed warning that
+    /// leaves the tests to that CI, which the pull request step then signs.
+    #[test]
+    fn a_changed_check_that_times_out_where_the_pull_requests_ci_runs_the_tests_is_a_warning() {
+        let mut changed = check(crate::spec::CHANGED, None, "timed out after 1800s");
+        changed_timeout(&mut changed, true, true);
+        let results = vec![check("fmt", Some(0), ""), changed];
+        assert_eq!(checks_end(&results, true), ChecksEnd::Passed);
+
+        let key = iroh::SecretKey::generate();
+        let mut e = Evidence::new(EvidenceKind::Task, "w1", key.public(), key.public(), 1);
+        e.attempts = 1;
+        e.checks = results;
+        let summary = e.summary_deferring(true);
+        assert!(
+            summary.contains(
+                "- ⚠️ `changed`: timed out (no exit code, 1800.0s); it timed out on this worker \
+                 after the model finished, and the pull request's CI runs the folder's tests, so \
+                 that CI decides\n"
+            ),
+            "{summary}"
+        );
+        assert!(crate::pulls::signs_merged_checks(&e, false));
+        let signed = e.sign("done", &key);
+        signed.verify(&key.public(), "done").unwrap();
+        let mut forged = signed.clone();
+        forged.checks[1].timed_out_to_ci = false;
+        assert!(
+            forged.verify(&key.public(), "done").is_err(),
+            "it is signed"
+        );
+    }
+
+    /// Issue #2790: a `changed` that left its selection to the pull request's CI ran no test,
+    /// so the step's record lists it as left to that CI, not as a pass, and the pull request
+    /// step signs its merged head's CI, which is then the step's gate. A `changed` that ran its
+    /// tests stays a pass.
+    #[test]
+    fn a_changed_check_left_to_ci_is_recorded_as_left_to_the_pull_requests_ci() {
+        let why = "left to CI: changed selects 4 of 6 tests (more than 1 in 3 of the suite, with \
+                   no recorded time for it on this worker); the pull request's CI runs the \
+                   tests, so none ran on this worker.";
+        let mut results = vec![
+            check("fmt", Some(0), ""),
+            check(crate::spec::CHANGED, Some(0), why),
+        ];
+        let mut left = Vec::new();
+        assert_eq!(
+            changed_left_to_ci(&mut results, &mut left).as_deref(),
+            Some(format!("Check changed: {why}").as_str())
+        );
+        assert_eq!(left, ["changed"]);
+        assert_eq!(results.len(), 1);
+
+        let key = iroh::SecretKey::generate();
+        let mut e = Evidence::new(EvidenceKind::Task, "w1", key.public(), key.public(), 1);
+        e.checks = results;
+        e.left_to_ci = left;
+        let summary = e.summary_deferring(true);
+        assert!(
+            summary.contains("- ⏭️ `changed`: left to the pull request's CI\n"),
+            "{summary}"
+        );
+        assert!(!summary.contains("✅ `changed`"), "{summary}");
+        assert!(crate::pulls::signs_merged_checks(&e, false));
+
+        let ran = "Ran 3 tests: `a::t0`, `a::t1`, `a::t2`.";
+        let mut results = vec![check(crate::spec::CHANGED, Some(0), ran)];
+        let mut left = Vec::new();
+        assert_eq!(changed_left_to_ci(&mut results, &mut left), None);
+        assert_eq!((results.len(), left.len()), (1, 0));
+    }
+
+    /// Issue #2790: the same timeout still fails the step where the pull request's CI doesn't
+    /// run the folder's tests, or its requester doesn't leave timeouts to it; and so do other
+    /// checks' timeouts, and a `changed` that found a problem.
+    #[test]
+    fn a_changed_check_that_times_out_without_ci_tests_still_fails_its_step() {
+        let stopped = ChecksEnd::Stopped("check changed timed out after 1800s".into());
+        for (pull_request_ci, timeouts_to_ci) in [(false, true), (true, false), (false, false)] {
+            let mut changed = check(crate::spec::CHANGED, None, "timed out after 1800s");
+            changed_timeout(&mut changed, pull_request_ci, timeouts_to_ci);
+            assert!(!changed.timed_out_to_ci);
+            let results = vec![check("fmt", Some(0), ""), changed];
+            assert_eq!(checks_end(&results, true), stopped);
+        }
+
+        let mut test = check("test", None, "timed out after 1800s");
+        changed_timeout(&mut test, true, true);
+        assert_eq!(
+            checks_end(&[test], true),
+            ChecksEnd::Stopped("check test timed out after 1800s".into())
+        );
+        let mut failed = check(crate::spec::CHANGED, Some(1), "Failed: a::b.");
+        changed_timeout(&mut failed, true, true);
+        assert_eq!(
+            checks_end(&[failed], true),
+            ChecksEnd::Failed(vec!["changed".into()])
+        );
+    }
+
+    /// Issue #2790: a requester that doesn't set `timeouts_to_ci` (one from before it) gets a
+    /// `changed` that runs its whole selection, however wide, in a folder whose pull request CI
+    /// runs the tests, so it is never signed as passed with none of its tests run; and a
+    /// `changed` that times out still stops its step. One that sets it leaves both to that CI.
+    #[test]
+    fn without_the_requesters_timeouts_to_ci_a_wide_changed_selection_runs_on_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        let lib = "pub fn x() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn t0() {}\n#[test]\nfn t1() {}\n}\n";
+        std::fs::write(dir.path().join("src/lib.rs"), lib).unwrap();
+        let change = [crate::changed_tests::FileChange {
+            path: "src/lib.rs".into(),
+            before: Some(lib.replace("pub fn x() {}", "pub fn x() { }")),
+            after: Some(lib.into()),
+        }];
+        let share = Share {
+            name: "app".into(),
+            path: dir.path().to_path_buf(),
+            max_access: Access::Full,
+            checks: BTreeMap::from([("test".to_owned(), "cargo test --locked".to_owned())]),
+            worktrees: true,
+            task_limit: None,
+            mcp: BTreeMap::new(),
+            team: None,
+            team_model: false,
+            team_approval: false,
+            pull_requests: true,
+            pull_request_approval: false,
+            pull_request_checks: Vec::new(),
+            ci_checks: vec!["test".into()],
+            review_from: Vec::new(),
+            merge_without_ci: false,
+            skill: None,
+        };
+        let mut task = LlmTask::new(Provider::Copilot, "work");
+        task.for_pull_request = true;
+        let timed_out = || check(crate::spec::CHANGED, None, "timed out after 1800s");
+
+        let ci = pull_request_ci(&task, true, &share, dir.path());
+        assert!(!ci);
+        let ci = ci.then(crate::changed_tests::PullRequestCi::default);
+        let runs = crate::changed_tests::choose(dir.path(), &change, ci.as_ref());
+        assert_eq!((runs.selection.tests.len(), runs.left_to_ci), (2, None));
+        let mut changed = timed_out();
+        changed_timeout(&mut changed, false, task.timeouts_to_ci);
+        assert_eq!(
+            checks_end(&[changed], true),
+            ChecksEnd::Stopped("check changed timed out after 1800s".into())
+        );
+
+        task.timeouts_to_ci = true;
+        let ci = pull_request_ci(&task, true, &share, dir.path());
+        assert!(ci);
+        let ci = ci.then(crate::changed_tests::PullRequestCi::default);
+        let left = crate::changed_tests::choose(dir.path(), &change, ci.as_ref());
+        assert!(left.left_to_ci.is_some(), "{left:?}");
+        let mut changed = timed_out();
+        changed_timeout(&mut changed, true, task.timeouts_to_ci);
+        assert_eq!(checks_end(&[changed], true), ChecksEnd::Passed);
     }
 }

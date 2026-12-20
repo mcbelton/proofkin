@@ -33,6 +33,44 @@ export const STANDIN_TRIAL = {
   note: "judged as if the stand-in were on and you away: nothing is kept, and it counts toward no limit",
 };
 
+/** Polls with a long history (#2784), as GET /api/standin gives them (src/ui/standin.rs,
+ * polls_of) at `now`: the last poll, by the sign-in service, read the listed chat Design review
+ * (seed.mjs); over the 18 hours before it the polls read 28 chats with no name of their own,
+ * 17 group, 8 meeting and 3 1:1 chats, as an owner's boss held them over three days; one chat
+ * read the day before, and a gap. */
+export function longPollHistory(polls, now = Date.now()) {
+  const ago = (minutes) => Math.floor((now - minutes * 60000) / 1000) * 1000;
+  const unnamed = { group: "a group chat", meeting: "a meeting chat", "one-on-one": "a 1:1 chat" };
+  const kinds = [...Array(17).fill("group"), ...Array(8).fill("meeting"), ...Array(3).fill("one-on-one")];
+  const read = [
+    { id: "19:design@thread.v2", team: null, kind: "group", name: "Design review", at_ms: ago(5) },
+    // Mixed, as the polls read them: 11 and 28 share no factor, so each kind keeps its count.
+    ...kinds.map((_, i) => kinds[(i * 11) % kinds.length]).map((kind, i) => ({
+      id: `19:chat${i}@thread.v2`, team: null, kind, name: unnamed[kind], at_ms: ago(30 + i * 40),
+    })),
+    { id: "19:old@thread.v2", team: null, kind: "group", name: "a group chat", at_ms: ago(30 * 60) },
+  ];
+  return {
+    ...polls, last_ms: ago(5), service: true, overdue_ms: null, read,
+    gaps: [{ from_ms: ago(300), to_ms: ago(240) }],
+  };
+}
+
+/** What Polls must show of longPollHistory, folded (#2784): the section ends at Show reads…, its
+ * summary and four lines (the named chat and a line per kind) above it, the table folded; null
+ * when it does, else what is wrong. Run in the page. */
+export function pollsFolded() {
+  const toggle = document.querySelector("#standin-read-toggle");
+  const section = toggle?.closest(".form-section");
+  if (!section) return "Polls has no Show reads…";
+  const lines = document.querySelectorAll("#standin-read-list > li").length;
+  if (lines !== 4) return `Polls shows ${lines} lines, not 4`;
+  if (!document.querySelector("#standin-read-history").hidden) return "the reads aren't folded";
+  // Under the button, only the section's padding and border (ui/app.css: .form-section).
+  const below = section.getBoundingClientRect().bottom - toggle.getBoundingClientRect().bottom;
+  return below <= 16 ? null : `Polls runs ${Math.round(below)} px past Show reads…, folded`;
+}
+
 /** The failures of the Stand-in dialog's layout under `root`, on its open tab: its form's footer,
  * with Cancel and Save changes, in view at the bottom of the tab as it scrolls; each listed place
  * a compact row, its mode, when it answers and Remove beside its name where the row has room for

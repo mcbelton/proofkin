@@ -707,11 +707,12 @@ function syncAskTurn(task) {
   if (askRunning(was)) settleAskTurn(turn, !askRunning(task));
 }
 
-/** After a new state: the Ask conversation's turns catch up with their tasks. */
-function syncAskTurns() {
+/** After a new state: the Ask conversation's turns catch up with their tasks (`tasks`, the
+ * page's unless live updates are paused, when the turns still follow the agent's). */
+function syncAskTurns(tasks = state.tasks) {
   if (authLost) return;
   for (const turn of chat.thread.turns) {
-    const task = turn.task.id != null && state.tasks.find((t) => t.id === turn.task.id);
+    const task = turn.task.id != null && tasks.find((t) => t.id === turn.task.id);
     if (task && task !== turn.task) syncAskTurn(task);
   }
 }

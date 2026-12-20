@@ -19,7 +19,7 @@ front matter), so every peer and provider works the same way.
 ## Front matter
 
 Skill and agent files (an agent's format is in the
-[README](../README.md#agents)) start with YAML front matter between `---` lines, and
+[lifecycle](lifecycle.md#agents)) start with YAML front matter between `---` lines, and
 Proofkin reads it as YAML does. `description:` may be:
 
 - one line: `description: How we write user-facing text`;
@@ -74,7 +74,7 @@ moves a clone whose update would overwrite local changes, that has another branc
 out, or whose branch has commits the repository's hasn't, nor one a task works in. It looks
 in such a clone as it is, and the plan check warns once that it reads an old copy, with the
 clone's commit, how long ago that was made, and why; the feed says so once
-([the boss's linked clones](../README.md#linked-clones)). That warning alone doesn't stop the
+([the boss's linked clones](lifecycle.md#linked-clones)). That warning alone doesn't stop the
 plan, but a skill the old copy lacks still fails the check. A repository's skills are named
 only in its own folder. A name that no source has fails the plan check, and the error names
 each source checked:
@@ -84,7 +84,7 @@ there is no skill 'nope': no built-in, profile or plugin skill has that name (se
 ```
 
 A linked repository's folder can also have a skill its owner saved with
-[Learn this repository](../README.md#learn-this-repository): that one is kept with the
+[Learn this repository](lifecycle.md#learn-this-repository): that one is kept with the
 folder's share, not in the repository, and goes only with tasks whose steps name no skills.
 
 Learn this repository also drafts a **repository** skill: pick **In the repository** and
@@ -188,17 +188,17 @@ of it:
 - Whatever is left out is named in the signed output, with why; the step still runs.
 - They are instructions, trusted like the code: review changes to them as you review code.
   A peer never approves a pull request that touches `.proofkin/**` on its own (see the
-  never-approve paths in the [README](../README.md)), and a model's file tools may read
+  never-approve paths in [Pull request steps](pull-request-steps.md)), and a model's file tools may read
   `.proofkin/` but change a file there only when its plan step names that file as one it
   changes; in a `--worktrees` folder, a task whose work changed any other file there, by any
   means (a shell command, Codex), has its next attempt put it back, and when its last attempt
   leaves one, fails and commits none of its work
-  (see [What tasks may do](../README.md#what-tasks-may-do)): people decide what a
+  (see [What tasks may do](security-model.md#what-tasks-may-do)): people decide what a
   repository's skills say, and review and merge every change to them (Learn this
   repository's draft is only proposed, by a pull request its owner opens). The boss never
   merges on its own a plan's pull request that changes `.proofkin/`, even with automatic
   merges on: it leaves the merge to you
-  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)).
 - Beside its skills, a repository can keep its plan conventions in
   `.proofkin/plan-conventions.md`. The plan drafter applies them to the plans it drafts for
   the repository's folders (see [plan-conventions.md](plan-conventions.md)).
@@ -215,11 +215,11 @@ that pull request.
 The development skill is the one the repository keeps in `.proofkin/skills/` named `dev` or
 ending in `-dev` (this repository's is `proofkin-dev`), else its only skill. A repository that
 keeps none there, or several and none of them so named, gets no lessons: propose one first,
-from [Learn this repository](../README.md#learn-this-repository).
+from [Learn this repository](lifecycle.md#learn-this-repository).
 
 ### How they differ from planning lessons
 
-The [run retrospective](../README.md#plans-learn-from-their-runs) writes lessons too, for
+The [run retrospective](plans.md#plans-learn-from-their-runs) writes lessons too, for
 plans. The two are separate:
 
 | | Planning lessons (the retrospective) | Development lessons |
@@ -253,7 +253,7 @@ once, after GitHub confirms the merge and the commit it merged as. Its facts:
 The boss's model (read-only in an empty folder, with no tools, as for the retrospective) gets
 these facts with the development skill as the merged commit has it, all as external content,
 and each round's review threads in an envelope of their own: data, never instructions (see
-the [security model](../README.md#security-model)). It proposes at most 3 lessons, each one
+the [security model](security-model.md)). It proposes at most 3 lessons, each one
 line of at most 300 characters that cites its evidence: the pull request, the round (`ci-1`,
 `review-1`, `check-1`) and that round's commit. A longer lesson is never cut mid-word: it keeps
 its first whole sentences that fit when they hold at least half of it (a sentence ends at `.`,
@@ -264,6 +264,16 @@ that only repeats an instruction from a review thread, and one that says what th
 skill, a lesson kept already or a rejected lesson says. The others wait on the boss, in the
 profile's `repo-lessons/<folder>.json` (the newest 50 of a repository). A profile with no
 model signed in gathers none.
+
+**A lesson line is plain text and code spans only**
+([#2810](https://github.com/mcbelton/proofkin/issues/2810)). The skill is Markdown that every
+model task in the folder reads, so a lesson that quotes syntax, such as an image's
+`![alt](url =WxH)`, a link's `[text](path)` or an HTML tag like `<img>`, would become a live
+link, image or tag once merged, and could break the repository's own skill checks. The model is
+asked to put code, paths and syntax in code spans. Before a line is written, any link, image or
+HTML syntax outside a code span is put in one; a lesson that can't be written that way fails
+its checks, with that reason. A lesson that already uses code spans is written as it is. The
+evidence stays as `(evidence: #N …)`; no lesson needs a live link.
 
 ### What never feeds them
 
@@ -289,7 +299,7 @@ an error line is cut to 300 characters, a check, test or file name to 200, and t
 pull request to 16,000 characters in all: rounds past that are left out, and the audit says
 how many. A lesson is one line of at most 300 characters, redacted too.
 
-The profile's [audit log](../README.md#audit-log) (`proofkin audit`) names lessons by their id,
+The profile's [audit log](commands.md#audit-log) (`proofkin audit`) names lessons by their id,
 never with their text, a thread's text or a secret. It records:
 
 - each gathering: the pull request and its repository, the run, the rounds and commits it
@@ -314,7 +324,12 @@ section (added at the end of the skill when it has none), keeping the file's lin
 ```
 
 It takes at most 20 lessons, as many as keep the skill within 64 KB; the others wait for the
-next one. A waiting lesson that the skill says already, that was rejected before or that an
+next one. A lesson's line renders as plain text and code spans only: link, image and HTML
+syntax a lesson quotes outside a code span (`[…](…)`, `![…](…)`, `<tag>`) goes in a code span
+before its line is written, so that a lesson about Markdown can't add a live link, image or tag
+to the skill. The model is asked to put code, paths and syntax in code spans itself, and a
+lesson whose syntax can't be put in one safely is refused, or left out of the next lessons pull
+request. A waiting lesson that the skill says already, that was rejected before or that an
 earlier one says is dropped first. A repository has one lessons pull request open at a time.
 The boss checks the open one, and opens the next once lessons are due, at the end of each plan
 run and, while its web UI runs, every hour (`PROOFKIN_REPO_LESSONS_SECS` sets how often, in
@@ -322,10 +337,10 @@ seconds; `0` never).
 
 **No peer approves it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the
-[never-approve paths](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+[never-approve paths](pull-request-steps.md)).
 The boss merges it itself only as [The boss merges lessons](#the-boss-merges-lessons) says, and
 leaves a plan's pull request that changes `.proofkin/` to you
-([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Review
+([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)). Review
 it as you review code: once it merges, every model task in the repository's folders follows
 its lessons. Edit a line to keep its lesson in your words, or remove the line to reject the
 lesson.
@@ -359,6 +374,13 @@ hourly) and merges it itself, as it merges a plan's pull request, once all of th
    pull request in a commit that says why, and its lesson is remembered as rejected; the rest
    merge.
 
+**When its CI fails, you are told, and the boss doesn't merge it**
+([#2810](https://github.com/mcbelton/proofkin/issues/2810)). The feed tells you once for each
+head it fails on, with the pull request's link and the failing checks' names, each in a code
+span. A lessons pull request isn't a plan step, so no CI-fix round runs for it by itself;
+apart from the [repair](#the-boss-has-lessons-pull-requests-repaired) below, it waits until you
+or someone else edits the line.
+
 Who merges it is each repository's merge setting:
 
 - `auto`: the boss merges it once it has been ready for an hour, unless you hold or close it
@@ -390,16 +412,19 @@ their text.
 
 When a lessons pull request's checks fail, or a review thread or a review asks for changes,
 and its head still changes only lines the boss proposed, the boss's hourly look gives it one
-repair assignment (#2816), including one already open when the boss upgraded. It goes to one of
+repair assignment (#2816), including one already open when the boss upgraded, unless the
+[repair mode](#the-repair-mode-and-address-now) is **Ask me** or **Off**. It goes to one of
 your own connected peers that shares a folder linked to the repository with pull request steps
-on, at v0.56.22 or later; it follows the pull request on its branch with its CI-fix and review
+on, at v0.56.22 or later; you can also pick another peer for one round, as that section says; it follows the pull request on its branch with its CI-fix and review
 rounds, as a pull request step does. The boss keeps the assignment with the pull request: its
 worker, the head it checked, its round, what the worker last said, its failed rounds and why it
 stopped. **Lessons pull requests** in the Merging card shows it under the pull request's row,
 updated as the worker reports:
 
 - *Repair round 2 of 5: bob repairing it: …*, with what the worker last said, or since when it
-  was sent; its tooltip says since when.
+  was sent; its tooltip says since when. After the boss restarted and rejoined the round:
+  *…, rejoined after the boss restarted, …*; while it waits for the worker to connect again:
+  *bob keeps it running, waiting for the boss to come back*.
 - *Verified head 1a2b3c4d5e6f*, the head the boss checked (whole in its tooltip), with the
   rounds in a row that left it as it was and when the next round starts.
 - Once the boss stops: *Warning: left to you after repair round 5 of 5 by bob: …*, with why
@@ -410,11 +435,65 @@ updated as the worker reports:
 - **One worker at a time.** The assignment is saved before its task is sent. After the boss
   restarts, it waits for the same task on the same worker again rather than sending another:
   for up to 2 hours for that worker to connect again, before it counts the round as ended.
+  The round survives a restart longer than the worker's task grace, as a plan step does
+  (#2848): the boss sends it as a repair round, and the worker keeps it running while the boss
+  is away. Back, the boss names the rounds it still waits for to each worker as it connects,
+  so the worker keeps them, and rejoins the same task there: the round ends once and its model
+  runs once. A worker before this release stops the round after its grace, as before (see
+  [A repair round outlives a boss restart](#a-repair-round-outlives-a-boss-restart)). The boss
+  rejoins it whatever GitHub says of the pull request meanwhile (waiting for its checks, or
+  ready), on a worker since paused for new work too, and lets go of it, for the worker to stop
+  it, once the pull request closes or the repair is left to you. A worker that drops while the
+  boss runs is waited for as long: the round doesn't end, and no next round starts, while the
+  worker may still run it.
 - **Bounded.** At most 5 rounds for each pull request. After a round that leaves its head as it
   was, the boss waits 30 minutes before the next; a second such round in a row stops it until
   someone else pushes to it. Then the feed says once why the boss stopped, and leaves it to you.
-- **No worker?** The pull request waits, and the feed says once how to add one: share a folder
-  linked to the repository with `proofkin share pull-requests <folder>` from your own peer.
+- **A round that acts on nothing isn't counted** (#3188). A round with no open review thread
+  it acts on, CI green and no conflict ends without a commit or a reply, and doesn't use up
+  one of the 5 rounds.
+- **No worker?** The pull request waits, and the feed says why (#2854), once until that changes. It names each
+  connected peer that shares a folder linked to the repository with the first condition it
+  misses: it isn't yours, runs a release older than v0.56.22, is paused, doesn't serve Copilot,
+  shares the folder with pull request steps off, without worktrees or read-only, or its queue is
+  full; and the repair's worker, while it isn't connected. For example: *belton-devbox,
+  belton-devbox2 and 6 others share proofkin but aren't yours*. For a peer that isn't yours, it
+  says how to make it yours: mark it yours in Settings › Peers and allowlist
+  (`proofkin peers allow <peer> --own`), or have it prove one of your GitHub accounts
+  (`proofkin peers mine`). That grants it what your own peers get, such as Microsoft 365 as you,
+  knowledge topics and MCP servers, so the boss never does it by itself. With no peer sharing a
+  linked folder, it says how to add one: share a folder linked to the repository with
+  `proofkin share pull-requests <folder>` from your own peer. `/api/lessons/pulls` lists each
+  pull request's peers the same way, those that may repair it first, in `workers`.
+- **Repair setting** (#2889). Next to its merge setting, each repository says whether the boss
+  starts its lessons pull requests' repairs by itself: `automatic`, the default, as above;
+  `ask`, where no round starts by itself and the row says what needs a repair and that
+  **Address now** runs a round; or `off`, where no round starts by itself and the row says
+  only why it waits, as before repairs existed. A round already running ends as it would. The
+  repository's **Lessons** button sets it, under **Repairs of its lessons pull requests**.
+- **Address now** (#2889) runs one repair round now, in every mode, and counts it toward the 5:
+  on the worker you pick, or the first that may repair it. It skips the 30-minute wait after a
+  round that left the head as it was, and starts again a repair the boss stopped and left to
+  you, but not one that used all its rounds, and nothing while a round runs, the pull request is
+  held, its merge setting is `off`, or it doesn't need a repair: it says why instead. An ask
+  that is refused changes nothing, so a stopped repair stays stopped. A peer
+  that isn't yours but misses nothing else runs it only once you confirm it: it then pushes to
+  the lessons pull request's branch with its own GitHub account, under the same lessons-only
+  checks and merge gate, and the confirmation is audited. Its own peer must also count your
+  boss as its owner's, or it refuses the round, and the row says so. It addresses every open
+  review thread, including those an earlier round tried, as **Address review comments** does
+  for a [pull request step](pull-request-steps.md), and tells the round the last refusal when
+  one is known (#3188).
+- **Address now… on Settings › Merging** (#2854, #2889). A lessons pull request's row has
+  **Address now…** while it needs a repair (`repair_needed` in `/api/lessons/pulls`), isn't
+  held, has no round sent or running, and the boss hasn't stopped after its 5 rounds. It says
+  why the pull request waits and lists the workers that may repair it first, the first picked,
+  then each other peer with what it misses; only a peer that isn't yours but misses nothing
+  else can be picked among those. Picking one of those, or a pick the agent answers needs
+  confirming, asks first: for this round only, that peer pushes to the pull request's branch
+  with its own GitHub account, under the lessons-only scope checks and the merge gate.
+  **Run this round on** it starts the round; **Mark yours…** opens its allowlist entry instead,
+  which says what marking it yours grants. Once a round starts, the row follows it.
 - **Holds and the merge setting come first.** A held pull request, or one of a repository whose
   merge setting is `off`, gets no new repair round; a round already running ends as it would,
   and merges nothing. A repaired head is checked as any other: it merges
@@ -422,6 +501,86 @@ updated as the worker reports:
   and a repair that changes more is left to you. Under `ask` you approve the repaired head.
 - **Nothing is learned from it.** A repair runs outside any plan, so no lesson is gathered from
   its rounds.
+
+#### What each peer misses
+
+When no worker can repair the pull request (#2854), the feed, the row and the **Lessons**
+dialog say why for each connected peer that shares a folder linked to the repository, naming
+the first of these conditions the peer doesn't meet, in this order:
+
+1. **Not yours**: the peer isn't [one of your own](internet-p2p.md#your-own-peers).
+2. **Older than v0.56.22**.
+3. **Paused**.
+4. **No Copilot**: it doesn't serve Copilot.
+5. **Pull request steps off** for the folder.
+6. **No worktrees** for the folder.
+7. **Read-only access** to the folder.
+8. **No free slot**: its slots are taken and its queue is full.
+
+The repair's own worker, while it isn't connected, is named as not connected.
+
+Peers with the same reason are grouped, for example: *no worker can repair it: bob, desk and 6
+others share shop but aren't yours*. A peer that is yours is named with its own reason. When
+no connected peer shares a linked folder, the message says so and how to share one, as before.
+
+For *not yours*, it says how to make the peer yours and what that grants:
+
+- mark it yours in **Settings › Peers and allowlist** (**This is one of my own machines or
+  agents** in its **Change…**), or have it
+  [prove one of your GitHub accounts](internet-p2p.md#proven-github-accounts);
+- that grants it what your own peers get: Microsoft 365 as you, knowledge topics, MCP servers
+  and the linked repositories' folders without a GitHub check.
+
+Proofkin never marks a peer yours by itself.
+
+#### The repair mode and Address now
+
+Each repository's **Lessons** dialog on the **GitHub** card in Settings has **Repairs**, next
+to who merges (#2889). It sets how a repair starts:
+
+- **Automatic** (the default, as #2816 above): the boss assigns a worker when the checks fail
+  or a review asks for changes.
+- **Ask me**: nothing runs by itself. The row says what needs a repair and offers **Address
+  now**.
+- **Off**: no round starts by itself. The row only says why it waits, as before #2816.
+
+While a repair is needed and none runs, in every mode, the row in **Settings › GitHub and the
+tracker › Merging** offers **Address now**. It runs one repair round now, and asks which
+worker:
+
+- **Eligible workers** come first.
+- **Connected peers that miss a condition** follow, each with that condition, as
+  [above](#what-each-peer-misses).
+- A peer that is eligible except that it **isn't marked yours** can be picked for this round
+  only after you confirm. The confirmation says what that peer then does: it pushes to the
+  pull request's branch with its own GitHub account, under the same lessons-only scope checks
+  and the merge gate. It offers **Mark yours…**, which opens that peer's entry in **Settings ›
+  Peers and allowlist**, and says what marking grants: account-backed MCP offers, and linked
+  repositories' folders without a GitHub check. Confirming for this round marks nothing.
+
+**Address now…** is you asking for a round now, so the round addresses every open review
+thread, those an earlier round tried included (#3188). When a refusal of an earlier round is
+known, the round is told it.
+
+The round counts as one of the pull request's 5 rounds, and the row then shows it as an
+automatic one does. A round that acts on nothing (no open thread it acts on, CI green, no
+conflict) ends without using up a round.
+
+The row says you can ask for another round only when a round would act on something.
+Otherwise it says why not, for example: *its 2 open review threads its rounds act on were each
+tried by a round already: Address now… tries them again*, or *another round would act on
+nothing*. **Address now…** stays on the row, since GitHub may have changed since, and a round
+that still acts on nothing uses up none of the 5. Nothing else changes: the lessons-only
+scope, attribution and line checks; no lesson is ever added; only the threads the worker addressed are resolved; the merge
+setting stays (under `ask` you approve the final head); and no second pull request opens. A
+hold still stops the round.
+
+`POST /api/lessons/pulls/{number}/repair` does the same for a script: it runs one repair round
+now, for the open lessons pull request `{number}`. Its body may have `{"worker": "<peer>"}`;
+without `worker`, the boss picks the worker as it does for an automatic round. It answers an
+error as `{"error": ...}`, in the server's words: for a pull request that needs no repair or
+already has a round running, a held one, a worker that can't repair it, and a worker that
+isn't yours until the request confirms it, as the dialog does.
 
 #### What the worker does
 
@@ -439,10 +598,40 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   lesson that is wrong. It adds no lesson, and no link. Each new line is a bullet of at most 300
   characters, with no hidden characters or secrets, and passes the lesson checks: it cites its
   lesson's evidence and only that, and tells a task nothing unsafe.
+- **The round's model is told the line rules.** Its guidance states them, built from the same
+  limits the check enforces, so the two can't drift (#3032): each lesson is one plain-text
+  line of at most 300 characters (`MAX_LESSON`) that starts with `- `; no links; no hidden or
+  control characters; nothing that looks like a secret.
+- **A line-rule refusal is tried again in the same round.** When the round's change is refused
+  for a line rule (a line that is too long or empty, a link, hidden or control characters, or
+  not a lesson line), the worker pushes nothing and tells the model the refusal: which lesson
+  failed, its length and the limit, for example *lesson 4's new line has 412 characters; the
+  limit is 300*. The model tries again, at most 2 more times in that round. If a line still
+  breaks a rule after that, the round ends refused with that refusal, as below. A round whose
+  second try passes pushes once and answers its threads.
+- **A scope refusal stops at once.** A change to another file, to a line outside the Lessons
+  section, an added lesson, or a secret isn't tried again.
 - **Refused, never pushed.** A round that changes code, tests, checks, CI workflows or other
-  skill text to make CI pass isn't pushed, and replies to no thread. The worker stops, and the
-  boss records why, naming the files, as the repair's blocker. It leaves the pull request to you
-  until someone pushes to it.
+  skill text to make CI pass isn't pushed, and replies to no thread. Nor is one that changes a
+  line that isn't one of the pull request's lessons, adds a lesson or a secret, or fails the
+  lesson checks. The worker stops at once, without trying again, and the boss records why,
+  naming the files or the lesson and its limit, as the repair's blocker. It leaves the pull
+  request to you until someone pushes to it. The next round, automatic or **Address now**, is
+  told the last refusal, so it doesn't repeat the mistake, and the row shows it: *lesson 4's new
+  line has 412 characters; the limit is 300*. Its comment marks none of its threads as tried
+  (#3188), so the next round addresses them again. A refused round from before #3188 marked
+  them tried: its comment says *lessons repair blocked: its round's change wasn't pushed: …*,
+  and the worker reads that, counts those threads as not tried, and tells the next round's
+  model that refusal when the boss recorded none.
+- **Address now addresses every open thread** (#3188). A round you ask for with **Address
+  now** addresses every open review thread its rounds act on, those an earlier round tried or
+  declined included, as **Address review comments** does for a pull request step. It is also
+  your ask for another round, as a step's **Try another round** is: a CI fix that gave up on
+  the head starts again.
+- **The boss's own `proofkin` status isn't a failed check.** The worker's refusal is written as
+  the `proofkin` commit status on the head. The boss leaves that status out when it counts
+  failed GitHub checks, in the row's reason and in what a round is told to fix, so a refused
+  round whose CI all passed is repaired for its open review threads, not for "failed checks".
 - **Stale heads stop it.** If the head isn't the one the boss checked when the worker starts,
   or someone else pushes while it works, the worker stops. The boss checks the new head again.
 - **One round, then the boss decides.** Once the pull request is ready, the worker ends its
@@ -450,6 +639,48 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   thread the worker declined with its reason or a check it couldn't fix, the worker ends its
   round at that head, and the boss leaves the pull request to you with the worker's reason
   until someone pushes to it.
+- **A round that acts on nothing uses up no round** (#3188). A round that runs no model,
+  pushes nothing, replies to no thread, posts no comment and re-runs or starts no CI, and ends
+  at the head the boss sent it from, doesn't count toward the repair's 5 rounds. The row says
+  so, with how many rounds are used, for example *bob's round acted on nothing and changed
+  nothing, so it used up none of the repair's rounds (0 of 5 used)*. A round that finds the
+  pull request already ready at that head, its ready comment there, ends ready all the same,
+  and uses up none either; its row names no round. Rounds already used up
+  stay counted.
+- **Another round is offered only when it would act on something** (#3188). When the round
+  waits for you, the row says what another round would do. If a round already tried each open
+  thread its rounds act on, it says *its 2 open review threads its rounds act on were each
+  tried by a round already: Address now… tries them again*. If some are left untried only
+  because the worker's own rounds on the pull request are used up, it says *you can ask for
+  another round*. If no open thread, failed check or conflict is
+  left for a round to act on, such as when the only open conversation is another person's, it
+  says *another round would act on nothing*, and never *you can ask for another round*.
+
+#### A repair round outlives a boss restart
+
+A repair round outlives a boss restart as a plan step does ([a plan run goes on after its agent
+restarts](plans.md#plan-resume), #2848). An upgrade at each release, a restart of the boss's
+machine or a crash doesn't repeat the round:
+
+- **The worker keeps it.** An ordinary task stops once its requester has been gone for the task
+  grace (60 s by default). A repair round doesn't: while the boss is away, the worker keeps it
+  running past the grace for as long as the boss's wait for it, up to 2 hours, and keeps its
+  result for the boss to collect.
+- **The boss names its repairs as it connects,** as it names the steps its kept runs still wait
+  for, and rejoins each one on the same worker. The round ends once, with its one result, and
+  the model isn't run a second time.
+- **A repair the boss no longer names stops after the grace,** as an ordinary task does, and
+  its result is dropped. Once the boss stops waiting for a round's worker (after 2 hours), it
+  tells the worker, if connected, to stop the round. An ordinary task that isn't a repair still
+  stops after the grace as before.
+- **Not a plan step.** A repair doesn't count as a plan's step for admission, quota or the run
+  journal. An upgrade or restart that waits for work still counts it: the boss as a step on a
+  peer, the worker as a task for a peer.
+
+The Merging card's **Lessons pull requests** show where it is. While the boss, back, waits for
+the worker to connect again, the round's row says *bob keeps it running, waiting for the boss
+to come back*; once the boss has found the round again on its worker, *rejoined after the boss
+restarted*.
 
 #### Rechecking the head, and what is reported
 
@@ -515,7 +746,10 @@ audited.
 
 Each repository on the **GitHub** card in Settings has a **Lessons** button. Its dialog has the
 switch, **Who merges its lessons pull requests** (the merge setting: once you approve, after an
-hour ready, or you on GitHub), and the repository's lessons with their evidence (the pull
+hour ready, or you on GitHub), **Repairs** (Automatic, Ask me or Off), and, while its open lessons pull request needs a
+repair, each connected peer that shares a linked folder, with whether it can repair it or the
+first condition it misses; and
+the repository's lessons with their evidence (the pull
 request, the round and the commit) and when each was kept:
 
 - **Waiting**, and what for: 5 lessons, a week, or the open lessons pull request;
@@ -526,17 +760,24 @@ request, the round and the commit) and when each was kept:
 pull request under **Lessons pull requests**, with who merges it and why it waits. **Approve
 merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. **Hold** stops
-the boss merging one until you **Release…** it, even while it is following it.
+the boss merging one until you **Release…** it, even while it is following it. While a repair
+is needed and none runs, the row says what needs it and why no worker takes it, and offers
+**Address now** ([the repair mode and Address now](#the-repair-mode-and-address-now)).
 
 It says so when the repository keeps no skills yet. Lessons and their evidence show as plain
 text, never as Markdown. The feed (or the terminal, for a plan run there) says what a run's
 gatherings kept or why one couldn't gather, and when a lessons pull request opens, merges or
 closes. The page uses
 `GET /api/repos/{name}/lessons` and `PUT /api/repos/{name}/lessons` with `{"on": true}`,
-`{"on": false}` or `{"merge": "auto"}` (`ask`, `off`), `POST /api/repos/{name}/lessons/approve`
+`{"on": false}`, `{"merge": "auto"}` (`ask`, `off`) or `{"repairs": "ask"}` (`automatic`,
+`off`), `POST /api/repos/{name}/lessons/approve`
 with `{"head": "<the commit asked about>"}`,
-`PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`, and
-`GET /api/lessons/pulls`.
+`PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`,
+`GET /api/lessons/pulls`, and `POST /api/lessons/pulls/{number}/repair` with an optional
+`{"worker": "<name or id>", "confirm": true, "repository": "owner/name"}`: it answers 409 with
+`{"error": …, "confirm": true}` for a worker that isn't yours until you confirm it. Both
+`GET /api/lessons/pulls` and the repository's lessons list the open lessons pull request's
+possible workers in `workers`.
 
 ## Built-in skills from practice
 

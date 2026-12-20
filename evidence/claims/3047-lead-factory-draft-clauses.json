@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-FACTORY-DRAFT-CLAUSES",
+      "area": "develop",
+      "claim": "A draft prefilled from a lead session's goal keeps every clause of the goal that says something as a requirement, however short (\"Use SQL\", \"Write CSV\"), and strips only the number that marks a numbered-list item (\"1.\", \"12)\"), keeping the years and quantities the goal says (\"2026\", \"100%\", \"1.5\") (#3047).",
+      "tests": [
+        "lib::factory::matching::a_draft_keeps_every_clause_of_the_goal_and_the_numbers_it_says",
+        "lib::factory::matching::work_no_proven_agent_fits_gets_a_draft_prefilled_from_the_goal"
+      ]
+    }
+  ]
+}

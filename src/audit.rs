@@ -597,6 +597,7 @@ pub enum AuditRecord {
     ChatToolAction(Box<ChatToolActionRecord>),
     PeerName(Box<PeerNameRecord>),
     FixMain(FixMainRecord),
+    OwnerMerge(Box<OwnerMergeRecord>),
     InboxCall(Box<InboxCallRecord>),
     ChatMemory(Box<ChatMemoryRecord>),
     InboxRun(Box<InboxRunRecord>),
@@ -681,6 +682,10 @@ pub enum FixMainEvent {
     /// Main recovered before a plan: the boss closed the issue, drafting no plan and holding no
     /// merge.
     Recovered,
+    /// Its only failure was GitHub's: jobs GitHub cancelled after they ran past its time limit
+    /// passed when re-run (#3120). The boss closed the issue, drafting no plan and labeling
+    /// nothing flaky.
+    GithubFailure,
     /// A plan already fixing main takes it into account: no other plan starts.
     Joined,
     Planned,
@@ -693,6 +698,9 @@ pub enum FixMainEvent {
     Reverting,
     /// The owner had a pull request the issue held merge anyway.
     MergeAnyway,
+    /// A plan that worked on it passed, its pull requests merged, and main is green again: the
+    /// boss closed the step issues that ended runs on it left open, and the issue if it was open.
+    Resolved,
 }
 
 impl FixMainRecord {
@@ -715,6 +723,11 @@ impl FixMainRecord {
                 "Main of {} recovered: the boss closed {issue}, drafting no plan and holding no \
                  merge",
                 self.repo
+            ),
+            FixMainEvent::GithubFailure => format!(
+                "The boss found {issue} GitHub's failure, not the tests': the jobs GitHub \
+                 cancelled past its time limit passed when re-run, so it closed the issue, \
+                 drafting no plan"
             ),
             FixMainEvent::Joined => format!(
                 "The boss started no other plan for {issue}: the plan already fixing main takes \
@@ -744,6 +757,62 @@ impl FixMainRecord {
                 "The owner released {pull} from the merge hold of {issue}: merge anyway, though \
                  main is failing"
             ),
+            FixMainEvent::Resolved => format!(
+                "{issue} is fixed by {plan} and main is green again: the boss closed the step \
+                 issues earlier runs left open, and the issue"
+            ),
+        }
+    }
+}
+
+/// A pull request step's `.proofkin/` change whose merge the boss left to its owner (#3040):
+/// the owner approved it with Merge as owner, and the boss merges it through the merge queue;
+/// or the boss dropped that approval because the change in `.proofkin/` differed at a later
+/// head. With the files and the hash of the change approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMergeRecord {
+    pub ts_ms: u64,
+    pub owner_merge: OwnerMergeEvent,
+    /// Who approved it: "you" on this computer, or the owner's GitHub account.
+    pub by: String,
+    pub run: String,
+    pub step: String,
+    /// The pull request's URL, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<String>,
+    /// The head and base approved, and the files in `.proofkin/` it changes.
+    pub head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
+    pub files: Vec<String>,
+    pub diff_hash: String,
+}
+
+/// What became of an owner's approval of a `.proofkin/` change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerMergeEvent {
+    Approved,
+    Dropped,
+}
+
+impl OwnerMergeRecord {
+    /// In words: "you approved the .proofkin/ change of step ship (.proofkin/x.md) to merge as
+    /// owner".
+    pub fn describe(&self) -> String {
+        let files = self.files.join(", ");
+        match self.owner_merge {
+            OwnerMergeEvent::Approved => format!(
+                "{} approved the .proofkin/ change of step {} ({files}) to merge as owner",
+                self.by, self.step
+            ),
+            OwnerMergeEvent::Dropped => format!(
+                "The boss dropped {}'s approval of the .proofkin/ change of step {} ({files}): \
+                 it changed since",
+                self.by, self.step
+            ),
         }
     }
 }
@@ -758,7 +827,8 @@ pub struct InboxCallRecord {
     pub ts_ms: u64,
     /// The source: `github` or `azure-boards`.
     pub inbox_call: crate::inbox::Source,
-    /// What it called: `gh api notifications`, `az boards query` or `az repos pr list`.
+    /// What it called: `gh api notifications`, `gh api graphql`, `az boards query` or `az repos
+    /// pr list`.
     pub call: String,
     /// Where: a GitHub host, an Azure DevOps project or repository.
     pub target: String,
@@ -901,6 +971,11 @@ pub struct InboxActRecord {
     /// A link to what it made, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// The standing approval that signed it off for the owner, by its ID (#2623, see
+    /// [`crate::inbox::actions::standing`]): none when they signed it off themselves, or it
+    /// was made on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<String>,
 }
 
 impl InboxActRecord {
@@ -909,9 +984,10 @@ impl InboxActRecord {
     /// 3): done".
     pub fn describe(&self) -> String {
         use crate::inbox::actions::{Policy, Status};
-        let how = match self.policy {
-            Policy::Auto => "on its own",
-            _ => "signed off by you",
+        let how = match (self.policy, &self.standing) {
+            (Policy::Auto, _) => "on its own".to_owned(),
+            (_, Some(standing)) => format!("signed off by your standing approval {standing}"),
+            _ => "signed off by you".to_owned(),
         };
         let ended = match self.status {
             Status::Done => "done",
@@ -1546,6 +1622,15 @@ impl AuditLog {
 
     /// Notes what the boss did of its own with a `P0` issue (see [`FixMainRecord`]).
     pub fn record_fix_main(&self, mut record: FixMainRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes an owner's approval of a `.proofkin/` change, or its drop (see
+    /// [`OwnerMergeRecord`]).
+    pub fn record_owner_merge(&self, mut record: OwnerMergeRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

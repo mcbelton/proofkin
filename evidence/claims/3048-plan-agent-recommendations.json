@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-AGENT-MATCHING",
+      "area": "agent factory",
+      "claim": "Plans recommend factory agents with Lead's matching rules (#3046), the one copy in src/factory/reuse.rs and src/factory/matching.rs, not a copy of their own (#3048): only releases reuse stands as usable (active agents whose active release is released, verifies, is signed by the owner's key and rests on a report the owner's agent signed), never drafts, releases waiting for sign-off, releases another key authorized or imports released on their publisher's report alone; an agent fits a step as Lead's matching scores it, and the best fit is the one Lead picks. Where the step's folder is known, an agent is recommended only if the folder gives at least its access, every check it runs and every MCP server it uses. Each recommendation names the agent and release (name@version), gives Lead's reason first, then its evaluation's pass rate and the folder, and lists what it needs: access, MCP servers, checks and Microsoft 365 sources.",
+      "tests": [
+        "lib::factory::matching::work_no_proven_agent_fits_gets_a_draft_prefilled_from_the_goal",
+        "lib::plan::agent_picks::a_model_step_is_recommended_the_proven_agent_that_suits_it_and_accepting_pins_its_release",
+        "lib::plan::agent_picks::an_agent_is_recommended_only_where_the_steps_folder_gives_what_it_needs"
+      ]
+    },
+    {
+      "id": "PLAN-AGENT-RECOMMENDATIONS",
+      "area": "plans",
+      "claim": "Drafting and checking a plan recommend, for each model step without agent=, the proven factory agent that suits it, with the others that suit it too (#3048). Accepting writes agent=name@version on the step, exactly the release that was shown (refused with a conflict if it is no longer recommended), and the step then acts as that release; changing writes another agent that suits it. A step whose agent= the plan names is kept and never replaced: it gets no recommendation and accepting or changing one for it is refused. A step no proven agent suits, or one that runs no model, gets none and is left as it is. Declining an agent remembers it for the step's words, in the factory's folder, and it isn't recommended for them again.",
+      "tests": [
+        "lib::plan::agent_picks::a_model_step_is_recommended_the_proven_agent_that_suits_it_and_accepting_pins_its_release",
+        "lib::plan::agent_picks::an_agent_the_plan_names_is_kept_and_never_replaced_by_a_recommendation",
+        "lib::plan::agent_picks::steps_no_proven_agent_suits_get_no_recommendation_and_are_left_as_they_are",
+        "lib::plan::agent_picks::a_declined_recommendation_is_not_made_again_for_the_same_step_words"
+      ]
+    },
+    {
+      "id": "PLAN-AGENT-RECOMMENDATIONS-UI",
+      "area": "plans",
+      "claim": "Where plans are drafted and edited (the composer's plan check, the plan editor's Text, Graph and Builder views), each recommended factory agent shows on its step with why it suits the step and the access it needs, and Accept, Change agent… and Decline (#3048). Accept writes agent=name@version on the step and Change agent… another agent that suits it, from the agent's answer; Decline writes nothing and the plan is checked again without it; a refusal shows inline in the agent's words and keeps the plan as typed. A step no agent suits shows nothing, and a step with its own agent= gets no actions: the check, the builder and New from an idea's preview show the release it runs (pinned, or its agent's active one) or, when that release is unavailable, why, and that the run won't use another.",
+      "tests": [
+        "ui::plan_steps_offer_factory_agents_to_accept_change_or_decline_and_show_their_releases",
+        "lib::plan::agent_picks::a_kept_agent_shows_the_release_it_runs_and_says_when_that_release_is_unavailable"
+      ]
+    },
+    {
+      "id": "PLAN-AGENT-RECOMMENDATION-END-TO-END",
+      "area": "plans",
+      "claim": "From end to end through the web UI's API (#3048): a proven factory release that suits a plan step is recommended (POST /api/plans/agents), accepting it (POST /api/plans/agents/accept) writes agent=name@version on the step, the plan check previews that release with its provenance, the run sends the step's task as that release with its instructions, and the step's signed task evidence credits exactly that release: its name, version, manifest hash and releaser. A step no proven agent suits is recommended none, accepting one for it is refused, it runs as no agent and its evidence credits none.",
+      "tests": [
+        "lib::ui::plan_runs::an_accepted_factory_agent_is_pinned_previewed_run_and_credited_in_the_evidence",
+        "lib::ui::plan_runs::a_step_no_factory_agent_suits_runs_as_no_agent_and_its_evidence_credits_none"
+      ]
+    }
+  ]
+}

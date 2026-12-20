@@ -10,6 +10,12 @@ use crate::shares::ShareInfo;
 /// QUIC ALPN identifying this protocol; peers speaking anything else are refused.
 pub const ALPN: &[u8] = b"p2pagents/1";
 
+/// How long a pull request step counts a `pull_events` message saying its sender's forward
+/// listens as true (#2803): the sender says it again every [`PULL_EVENTS_EVERY`].
+pub const PULL_EVENTS_FRESH: std::time::Duration = std::time::Duration::from_secs(90);
+/// How often a sender of `pull_events` says again whether its forward listens.
+pub const PULL_EVENTS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wire messages, framed as one JSON object per line on a QUIC stream. The
 /// sender's identity is not in the messages: it is the connection's
 /// cryptographically verified endpoint id.
@@ -101,6 +107,13 @@ pub enum Message {
         /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
+        /// The sender holds the webhook forward of its pull request steps' repositories on
+        /// github.com, and sends the receiver's steps their events in `pull_events` (#2803), so
+        /// the receiver starts no forward of its own for them; and it takes them for the steps
+        /// it runs, so a receiver whose hello says so sends them, and starts the forward. Older
+        /// peers don't: the steps start their own, as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relays_events: bool,
         /// The sender's owner's recovery key: a revocation it signs drops the sender's key
         /// on the receiver (see [`crate::keys::Revocation`]). The receiver keeps the first
         /// one a peer tells it. Absent when its owner made none, and on older peers.
@@ -314,6 +327,12 @@ pub enum Message {
     /// keep the grace.
     KeptSteps {
         task_ids: Vec<u64>,
+        /// The lessons repairs (#2848) the requester still waits for at this worker, by task:
+        /// the worker keeps each of them running, past the usual grace, until the requester
+        /// sends it again or stops it, as it keeps a named step. A repair it doesn't name stops
+        /// after the grace. Older peers ignore it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repairs: Vec<u64>,
     },
     /// The requester's new rank for its task `task_id` (#1839): its plan's priority changed,
     /// its owner moved it in line by hand, or it moved up for waiting past the limit. The
@@ -348,6 +367,23 @@ pub enum Message {
     /// rounds act on, the ones it declined included (#1388). Older peers ignore it.
     PullAddressReviews {
         task_id: u64,
+    },
+    /// What the sender's forward of this pull request step's repository heard (#2803), sent
+    /// only to peers whose hello says `relays_events`: each event the step's subscriptions want
+    /// wakes it, as one its own forward heard would. Only what routes an event, never its
+    /// payload. Older peers ignore it.
+    PullEvents {
+        task_id: u64,
+        /// Whether the sender's forward listens: while it says so, at least every
+        /// [`PULL_EVENTS_FRESH`], the step looks every 5 to 10 minutes, else every 60 s.
+        listening: bool,
+        /// The events the step's subscriptions may want, oldest first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<crate::github_events::GithubEvent>,
+        /// The step reads everything again: the sender's forward connected again, or events
+        /// were let go before it sent them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reread: bool,
     },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
@@ -1650,18 +1686,41 @@ pub struct Origin {
     /// Its number in the requester's task list (`#N` in its web UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
+    /// The round of the requester's lessons repair (#2848) it is: the worker keeps it past its
+    /// requester's restart, as it keeps a plan step, without it being one. Older peers ignore
+    /// it, and serve it as an ordinary task.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable"
+    )]
+    pub repair: Option<RepairOrigin>,
 }
 
 impl Origin {
     /// How the worker names it, e.g. "step fix of run 20261121-…" or "task #4".
     pub fn describe(&self) -> Option<String> {
-        match (&self.step, &self.run, self.task) {
-            (Some(step), Some(run), _) => Some(format!("step {step} of run {run}")),
-            (Some(step), None, _) => Some(format!("step {step}")),
-            (None, _, Some(task)) => Some(format!("task #{task}")),
+        match (&self.step, &self.run, self.task, &self.repair) {
+            (Some(step), Some(run), _, _) => Some(format!("step {step} of run {run}")),
+            (Some(step), None, _, _) => Some(format!("step {step}")),
+            (None, _, _, Some(repair)) => Some(format!(
+                "lessons repair of pull request #{}, round {}",
+                repair.pull, repair.round
+            )),
+            (None, _, Some(task), None) => Some(format!("task #{task}")),
             _ => None,
         }
     }
+}
+
+/// Which lessons repair round (#2848) a task is: the requester's lessons pull request and the
+/// round it repairs it in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairOrigin {
+    /// The lessons pull request's number.
+    pub pull: u64,
+    /// The repair's round.
+    pub round: u32,
 }
 
 /// Where a task comes in its worker's queue for a slot (#1839). The worker starts the higher
@@ -1836,6 +1895,12 @@ pub struct Progress {
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
+    /// For a pull request step: its pull request's head commit, as the folder's agent last
+    /// read it from GitHub, so a boss that relays its events follows a head a round or a base
+    /// merge pushed before CI passes (#2803). Older agents don't say. Boxed, as
+    /// `merge_method`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<Box<str>>,
     /// For a pull request step: how CI stands on its head, as the folder's agent last read
     /// it from GitHub (#1399). None before its first look, and from agents that don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1850,6 +1915,13 @@ pub struct Progress {
     /// Older agents don't say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merging: bool,
+    /// Why the model works without the checks tool (#2781), in a step or a pull request step's
+    /// latest round: "checks tool not offered: the provider is Codex", or "checks tool
+    /// unavailable: task-checks exited 2 at start: …". Tests that need loopback can't run in
+    /// its sandboxed shell then. Older agents don't say. Boxed, as `merge_method`, to keep
+    /// [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_tool: Option<Box<str>>,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1891,6 +1963,16 @@ pub struct Progress {
     /// try the merge again (#1132). Set by the boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_left: bool,
+    /// For a ready pull request step whose merge is its owner's to make, never the boss's
+    /// (`merge=owner`, or the profile's merge setting): it waits for them (#2620). Set by the
+    /// boss.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_owner: bool,
+    /// For a ready pull request step whose merge the boss left to its owner because it changes
+    /// `.proofkin/` (#3040): that change, which its owner may approve with Merge as owner, and
+    /// whether they did. Set by the boss. Boxed, as `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_merge: Option<Box<OwnerMerge>>,
     /// When the boss received this text (Unix milliseconds, its clock): what the step does
     /// now has gone on since. Set by the boss (see [`crate::check_history::CheckHistory::time`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1913,6 +1995,46 @@ pub struct Progress {
     /// [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Box<TimeoutUse>>,
+    /// The activity log of the attempt it is on (#2783), or of the pull request step's latest
+    /// round's: its newest lines (see [`crate::step_activity`]). Sent whole with each progress
+    /// while it runs; the boss takes it off and keeps it beside the run's record. Older agents
+    /// don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<Box<crate::step_activity::RoundLog>>,
+    /// Its last progress sent again only to carry its `log` (#2783): not a report of its own,
+    /// whose text a requester that doesn't keep logs shows or counts once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_only: bool,
+}
+
+/// The `.proofkin/` change of a ready pull request whose merge the boss left to its owner
+/// (see [`Progress::owner_merge`]): the files, what changed in them and that change's hash.
+/// Its owner approves this hash, never a head: the approval holds while what the pull request
+/// changes in `.proofkin/` stays the same, as when main is merged in, and goes once it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMerge {
+    /// The ready head the boss read it at.
+    pub head: String,
+    /// The target branch and commit the boss read the change against (#3366).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
+    /// The paths in `.proofkin/` it changes, a renamed file's old path too.
+    pub files: Vec<String>,
+    /// What changed in them, as the repository's host gives it, cut to a size a card shows.
+    pub diff: String,
+    /// The SHA-256 of the whole change in `.proofkin/`, in hex.
+    pub diff_hash: String,
+    /// Its owner approved this change: the boss merges it in its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
+    /// The boss dropped an earlier approval after the base branch or commit changed (#3366).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_dropped_on_base_change: bool,
+    /// Who approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// How much of its `timeout=` a step has used (see [`Progress::timeout`]).
@@ -2051,6 +2173,11 @@ pub struct ReadyPullRequest {
     pub url: String,
     pub number: u64,
     pub head: String,
+    /// Older agents didn't report the target; the boss must read it before clearing a merge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     /// In a repository without a CI workflow whose folder lets the boss merge without CI
     /// (#1153): the record the worker signed of the folder's pull request checks it ran on
     /// `head` merged with its base, which passed. The boss merges on it instead of CI.
@@ -2147,6 +2274,11 @@ pub struct SubStep {
     pub target: String,
     /// waiting, running, done, failed or skipped.
     pub status: String,
+    /// Its status in the closed set (#2620, [`crate::status::Status::key`]): one that ended
+    /// because its peer went away says lost_contact, and one its timeout stopped timed_out,
+    /// where `status`, for older peers, says failed. None from an older lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// What it is doing now, or why it failed or was skipped.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -2741,11 +2873,18 @@ mod tests {
             url: ["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"),
             number: 7,
             head: "c".repeat(40),
+            base: "main".into(),
+            base_commit: "b".repeat(40),
             without_ci: None,
         });
         let round_trip: Progress =
             serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();
         assert_eq!(round_trip, progress);
+        let old: ReadyPullRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://github.com/acme/app/pull/7", "number": 7, "head": "c".repeat(40)
+        }))
+        .unwrap();
+        assert!(old.base.is_empty() && old.base_commit.is_empty());
     }
 
     /// A pull request step's CI state (#1399) is optional on the wire: an older peer's
@@ -3064,6 +3203,7 @@ mod tests {
 
         let message = Message::KeptSteps {
             task_ids: vec![1285, 1301],
+            repairs: Vec::new(),
         };
         let wire = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
@@ -3071,6 +3211,53 @@ mod tests {
             serde_json::from_str::<Older>(&wire).unwrap(),
             Older::Unknown
         );
+    }
+
+    #[test]
+    fn named_repairs_and_a_repairs_origin_round_trip_and_older_workers_ignore_them() {
+        // A worker that knows kept steps but not repairs (#1991).
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            KeptSteps {
+                task_ids: Vec<u64>,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+
+        let message = Message::KeptSteps {
+            task_ids: vec![3],
+            repairs: vec![7],
+        };
+        let wire = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
+        assert_eq!(
+            serde_json::from_str::<Older>(&wire).unwrap(),
+            Older::KeptSteps { task_ids: vec![3] }
+        );
+        // From an older boss, no repair is named.
+        assert_eq!(
+            serde_json::from_str::<Message>(r#"{"type":"kept_steps","task_ids":[3]}"#).unwrap(),
+            Message::KeptSteps {
+                task_ids: vec![3],
+                repairs: Vec::new(),
+            }
+        );
+
+        let origin = Origin {
+            repair: Some(RepairOrigin { pull: 42, round: 2 }),
+            ..Origin::default()
+        };
+        let wire = serde_json::to_string(&origin).unwrap();
+        assert_eq!(serde_json::from_str::<Origin>(&wire).unwrap(), origin);
+        assert_eq!(
+            origin.describe().as_deref(),
+            Some("lessons repair of pull request #42, round 2")
+        );
+        // One a newer boss words otherwise reads as no repair, and the task still reads.
+        let newer: Origin = serde_json::from_str(r#"{"task":4,"repair":"lessons-42"}"#).unwrap();
+        assert_eq!((newer.task, newer.repair), (Some(4), None));
     }
 
     #[test]
@@ -3122,6 +3309,7 @@ mod tests {
             images: true,
             ranks: true,
             reviews: Vec::new(),
+            relays_events: true,
             recovery: None,
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
@@ -3194,6 +3382,7 @@ mod tests {
             .replace(r#","repo_connects":true"#, "")
             .replace(r#","images":true"#, "")
             .replace(r#","ranks":true"#, "")
+            .replace(r#","relays_events":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","tasks":[12,40]"#, "")
@@ -3219,6 +3408,7 @@ mod tests {
             repo_connects,
             images,
             ranks,
+            relays_events,
             version,
             os,
             display_name,
@@ -3245,6 +3435,7 @@ mod tests {
                 && !repo_connects
                 && !images
                 && !ranks
+                && !relays_events
                 && version.is_none()
                 && os.is_none()
                 && display_name.is_none()

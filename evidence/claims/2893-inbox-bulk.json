@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-BULK-API",
+      "area": "inbox",
+      "claim": "POST /api/inbox/bulk (#2893) takes {\"action\": \"ignore\" | \"unignore\" | \"triage\", \"ids\": [...]} and acts on each request it names as its single-request route does: ignore ignores it, unignore brings an ignored request back where its triage put it (waiting for an act triage, triaged for an fyi one), and triage has it triaged again, its triage cleared. It acts only on the IDs given, and on each once, however often it is listed, answering {\"results\": [{\"id\", \"ok\", \"error\"}]} with one result for each ID in the order first given. An ID not in the Inbox, or a request that can't be so changed (such as one not ignored, to unignore), is refused on its own with why in error, while the others are acted on. An unknown action, IDs that aren't a list of texts, or an unknown field is refused with 400 naming the field, and changes nothing. Like the Inbox's other routes it answers only the owner's own session: without a token or with an MCP or A2A agent's token it is refused with 401 and changes nothing, and on a digital worker's agent it is forbidden.",
+      "tests": [
+        "inbox::a_bulk_call_acts_on_each_id_given_once_with_a_result_per_id",
+        "inbox::a_duplicate_id_in_a_bulk_call_is_acted_on_once",
+        "inbox::an_unknown_id_in_a_bulk_call_is_refused_on_its_own",
+        "inbox::a_bulk_unignore_brings_ignored_requests_back",
+        "inbox::the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox"
+      ]
+    }
+  ]
+}

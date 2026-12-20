@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-FACTORY-UI",
+      "area": "develop",
+      "claim": "In a Lead session with a message of the owner's, Suggest an agent for this work asks the Factory for the agent that fits the work, without a goal of its own, and shows its suggestion as a card in the conversation after the messages said before it, leaving the messages as they were (#3047). The picked release's card shows its name, release, purpose, why it fits and the goal's needs it covers by which requirements; Use… asks in a confirm dialog first and sends nothing when cancelled, then sends confirm: true and shows the release chosen and its plan step, with Open in the Factory, which opens the agent's releases. When several may fit, the card lists each with what it covers, what it doesn't and what stands before its use, a Use… only on those that may be used now, which names the agent it uses, and Create draft…. With no agent that fits, the card shows the draft prefilled from the goal; Create draft… opens a dialog with the name prefilled, which Cancel closes sending nothing, and which creates the draft by the name typed with confirm: true only when sent, then shows the draft, what is left to write before it can be evaluated and Open in the Factory. Dismiss sends the suggestion's id with no confirmation, keeps the focus on its button while it goes, and shows it dismissed. A refusal shows inline in the agent's words with what to do next, and keeps the name typed in the dialog, marked invalid when it is the name the agent refuses.",
+      "tests": [
+        "ui::develop_suggests_a_factory_agent_or_a_draft_and_asks_before_using_or_creating_it",
+        "ui::develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_opens_them"
+      ]
+    }
+  ]
+}

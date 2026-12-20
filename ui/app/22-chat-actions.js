@@ -22,10 +22,13 @@
 // it, and what it lacks when no tool of the owner's can make it.
 
 /** What the page holds of the cards it shows, by action: the draft being edited (what was typed,
- * its error, whether it saves), the request running for one (`make`, `save`, `dismiss`, or
- * `remove <address>`), the agent's refusal of the last one, the digest of a sign-off the draft had
- * changed since (it needs a new one), and the cards whose exact change is open. */
-const chatActions = { editing: new Map(), busy: new Map(), errors: new Map(), resign: new Map(), exact: new Set() };
+ * its error, whether it saves), the request running for one (`make`, `save`, `dismiss`,
+ * `context`, or `remove <address>`), the agent's refusal of the last one, the digest of a sign-off
+ * the draft had changed since (it needs a new one), the cards whose exact change is open, and a
+ * reply's Context choice being made (#2826: what is ticked, its error, whether it redrafts). */
+const chatActions = {
+  editing: new Map(), busy: new Map(), errors: new Map(), resign: new Map(), exact: new Set(), context: new Map(),
+};
 /** The most cards an answer shows. */
 const CHAT_ACTIONS_MOST = 6;
 /** Each button's icon, and what it says while its change is made. */
@@ -110,13 +113,16 @@ function chatActionEditable(action) {
 }
 
 /** An action's card: its kind and state, what it acts on and does, exactly its change (or its
- * draft as it is edited), its warnings, how it ended or what it lacks, what it brought back, and
- * its buttons. */
+ * draft as it is edited), its warnings, what a reply's draft read (#2826), with its Context
+ * choice while the owner makes one, how it ended or what it lacks, what it brought back, and its
+ * buttons. */
 function chatActionCard(action) {
   const id = action.id;
   const state = chatActionState(action);
   const tool = chatActionIsTool(action);
   const editing = chatActionEditable(action) ? chatActions.editing.get(id) ?? null : null;
+  const choosing = !editing && chatActionChoosable(action) ? chatActions.context.get(id) ?? null : null;
+  const form = editing || choosing;
   let change;
   if (editing) change = chatActionForm(action, editing);
   else if (tool) change = chatToolChange(action);
@@ -124,20 +130,34 @@ function chatActionCard(action) {
   return el("li", { class: "chat-action", "data-chat-action": id, "data-state": state.key },
     el("div", { class: "chat-action-top" },
       el("h4", { id: chatActionId(id, "h"), tabindex: "-1" }, action.kind_text ?? action.kind),
-      el("span", { class: `status ${state.tone}`, text: state.label }),
+      el("span", { class: `tag ${state.tone}`, text: state.label }),
       action.edited && action.state === "draft" ? el("span", { class: "badge neutral", text: "Edited" }) : null),
     el("p", { class: "chat-action-target" }, ...wholeWords(chatActionCapital(action.target))),
+    chatActionDraftLabel(action),
     el("p", { class: "chat-action-summary", id: chatActionId(id, "summary") }, ...wholeWords(action.summary)),
     change,
     tool && !editing ? chatToolNote(action) : null,
-    chatActionFlags(action, Boolean(editing)),
+    chatActionFlags(action, Boolean(form)),
     chatActionLeftOut(action),
+    action.context?.line ? el("p", { class: "muted small chat-action-used", id: chatActionId(id, "used") }, ...wholeWords(action.context.line)) : null,
+    choosing ? chatActionContextForm(action, choosing) : null,
     editing ? null : chatActionExact(action),
     chatActionSaid(action, state),
     tool ? chatToolResult(action) : null,
-    editing ? null : el("p", { class: "form-error", id: chatActionId(id, "error"), role: "alert" },
+    !form && action.state === "draft" && action.missing_kind !== "gone"
+      ? approvalBound(action.bound, { id: chatActionId(id, "bound") }) : null,
+    form ? null : el("p", { class: "form-error", id: chatActionId(id, "error"), role: "alert" },
       ...chatActionWords(chatActionCapital(chatActions.errors.get(id) ?? ""))),
-    editing ? null : chatActionButtons(action, state));
+    form ? null : chatActionButtons(action, state));
+}
+
+/** A draft card's trust label (#2623): an AI draft, nothing sent yet, and who gets it once it
+ * is (its recipients or attendees, else what it acts on). None once it is made or ended. */
+function chatActionDraftLabel(action) {
+  if (action.state !== "draft" || action.missing_kind === "gone") return null;
+  const audience = action.bound?.audience ?? [];
+  const who = audience.length ? `for ${audience.join(", ")}` : `to ${action.target ?? ""}`;
+  return trustLabel("draft", wholeWords(`AI draft – nothing sent · ${who}`));
 }
 
 /** What a card's state is now, and how its badge says it: as the agent keeps it; being made while
@@ -538,9 +558,10 @@ function chatActionSaid(action, state) {
   return parts;
 }
 
-/** A card's buttons: Edit and Dismiss while its draft can change; Copy draft and Open the item
- * when it can't be made; and the button that signs off exactly the change shown and makes it,
- * named for what it does (Send, Accept, …), disabled with the reason while it can't be made. */
+/** A card's buttons: Edit, Context… (a reply's, #2826) and Dismiss while its draft can change;
+ * Copy draft and Open the item when it can't be made; and the button that signs off exactly the
+ * change shown and makes it, named for what it does (Send, Accept, …), disabled with the reason
+ * while it can't be made. */
 function chatActionButtons(action, state) {
   const id = action.id;
   const busy = chatActions.busy.get(id);
@@ -556,6 +577,11 @@ function chatActionButtons(action, state) {
       type: "button", class: "btn small", "data-icon": "edit", id: chatActionId(id, "edit"), disabled: stopped,
       onclick: () => chatActionEdit(id),
     }, "Edit") : null,
+    chatActionChoosable(action) ? el("button", {
+      type: "button", class: "btn small", id: chatActionId(id, "context"), disabled: stopped,
+      "aria-describedby": action.context?.line ? chatActionId(id, "used") : null,
+      onclick: () => chatActionChoose(id),
+    }, "Context…") : null,
     open ? el("button", {
       type: "button", class: "btn small", id: chatActionId(id, "dismiss"), disabled: stopped,
       onclick: () => chatActionDismiss(id),
@@ -571,6 +597,7 @@ function chatActionButtons(action, state) {
       type: "button", class: "btn small primary chat-action-make", "data-icon": how.icon, id: chatActionId(id, "make"),
       disabled: stopped || !action.available,
       "aria-describedby": [chatActionId(id, "summary"), action.kind === "mcp_read" ? chatActionId(id, "note") : null,
+        action.bound ? chatActionId(id, "bound") : null,
         action.available ? null : chatActionId(id, "said")].filter(Boolean).join(" "),
       onclick: () => chatActionMake(id),
     }, busy === "make" ? how.doing : verb) : null,
@@ -729,6 +756,7 @@ function chatActionEdit(id) {
     else values[name] = String(value ?? "");
   }
   chatActions.editing.set(id, { values, error: "", saving: false });
+  chatActions.context.delete(id);
   chatActions.errors.delete(id);
   chatActionRedraw(id, chatActionId(id, chatActionFields(action)[0]));
 }
@@ -829,7 +857,7 @@ async function chatActionMake(id) {
     if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, "said"));
   } catch (err) {
     chatActions.busy.delete(id);
-    chatActions.errors.set(id, err.message);
+    chatActions.errors.set(id, approvalRefusal(err));
     if (chat.thread.id !== conversation) return;
     await chatReloadThread();
     const now = chatActionFind(id);
@@ -903,5 +931,211 @@ async function chatActionRemove(id, address) {
 
 /** The session ended: the page forgets what it held of the cards. */
 function forgetChatActions() {
-  for (const held of [chatActions.editing, chatActions.busy, chatActions.errors, chatActions.resign, chatActions.exact]) held.clear();
+  for (const held of [chatActions.editing, chatActions.busy, chatActions.errors, chatActions.resign, chatActions.exact, chatActions.context]) held.clear();
+}
+
+/** Whether a Context choice may be made for action `action` (#2826): a reply's draft, still
+ * offered, that read what is around it. */
+function chatActionChoosable(action) {
+  return action?.state === "draft" && action.missing_kind !== "gone"
+    && ["teams_reply", "mail_reply", "mail_reply_all"].includes(action.kind)
+    && Boolean(action.context?.sources?.length);
+}
+
+/** A reply's Context choice in its card: what its draft can read, ticked as it read it, then
+ * Cancel and Redraft. Escape cancels; a refusal shows under the sources in the agent's words,
+ * keeping what was ticked. */
+function chatActionContextForm(action, choosing) {
+  const id = action.id;
+  const errorId = chatActionId(id, "context-error");
+  const busy = Boolean(choosing.saving);
+  const sources = draftContextSources(chatActionId(id, "context"), action.context.sources, choosing.pick, {
+    disabled: busy, legend: "What the redraft reads", described: errorId,
+  });
+  const form = el("form", {
+    class: "chat-action-form", id: chatActionId(id, "context-form"), "aria-labelledby": chatActionId(id, "h"), novalidate: true,
+  },
+  sources,
+  (choosing.pick.leftOut.size ? el("p", { class: "muted small", text: "The messages you left out stay left out." }) : null),
+  el("p", { class: "form-error", id: errorId, role: "alert", text: chatActionCapital(choosing.error) }),
+  el("div", { class: "chat-action-form-buttons" },
+    el("button", {
+      type: "button", class: "btn small", id: chatActionId(id, "context-cancel"), ...drawnBusy(busy),
+      onclick: () => chatActionUnchoose(id),
+    }, "Cancel"),
+    el("button", {
+      type: "submit", class: "btn small primary", id: chatActionId(id, "redraft"),
+      ...drawnBusy(busy), disabled: !busy && authLost,
+    }, busy ? "Redrafting…" : "Redraft")));
+  form.addEventListener("submit", (submit) => {
+    submit.preventDefault();
+    return chatActionRedraft(id);
+  });
+  form.addEventListener("keydown", (press) => {
+    if (press.key !== "Escape" || busy) return;
+    press.preventDefault();
+    press.stopPropagation();
+    chatActionUnchoose(id);
+  });
+  return form;
+}
+
+/** Context…: what the reply's draft can read, in its card, ticked as it read it, the first
+ * source focused. */
+function chatActionChoose(id) {
+  const action = chatActionFind(id);
+  if (!chatActionChoosable(action) || chatActions.busy.has(id) || authLost) return;
+  chatActions.context.set(id, { pick: draftContextPick(action.context.choice), error: "", saving: false });
+  chatActions.errors.delete(id);
+  chatActionRedraw(id, `${chatActionId(id, "context")}-source-0`);
+}
+
+/** Cancel: the choice as the draft read it, the focus back on Context…. */
+function chatActionUnchoose(id) {
+  if (!chatActions.context.has(id)) return;
+  chatActions.context.delete(id);
+  chatActionRedraw(id, chatActionId(id, "context"));
+}
+
+/** Redraft: the agent reads around the reply again with what is ticked and drafts it anew, and
+ * the card shows the new draft and what it read. A refusal keeps the choice, in the agent's words. */
+async function chatActionRedraft(id) {
+  const choosing = chatActions.context.get(id);
+  const conversation = chat.thread.id;
+  if (!choosing || choosing.saving || authLost) return;
+  choosing.saving = true;
+  choosing.error = "";
+  chatActions.busy.set(id, "context");
+  chatActionRedraw(id);
+  try {
+    const card = await api(chatActionPath(conversation, id, "/context"), {
+      method: "POST", body: JSON.stringify(draftContextChoice(choosing.pick, true)),
+    });
+    chatActions.busy.delete(id);
+    chatActions.context.delete(id);
+    chatActions.resign.delete(id);
+    chatActionPut(conversation, card);
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, "context"));
+  } catch (err) {
+    chatActions.busy.delete(id);
+    choosing.saving = false;
+    choosing.error = err.message;
+    if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, "redraft"));
+  }
+}
+
+// ---------- what a reply's draft reads (#2826) ----------
+// The stand-in's reply pane, the Inbox's reply proposals and Ask's reply cards share these: the
+// sources a draft can read, each ticked or not, and the messages it reads, each kept or left out.
+
+/** What is ticked of choice `choice` (`{off, left_out, added}`, or none for what a draft reads
+ * unless told otherwise), as sets the page can change. */
+function draftContextPick(choice) {
+  return {
+    off: new Set(choice?.off ?? []), leftOut: new Set(choice?.left_out ?? []), added: new Set(choice?.added ?? []),
+  };
+}
+
+/** Whether source `source` is ticked in `pick`: one read unless told otherwise is, until turned
+ * off; one the owner may add isn't, until added. */
+function draftContextTicked(pick, source) {
+  return source.default_on ? !pick.off.has(source.key) : pick.added.has(source.key);
+}
+
+/** Ticks source `source` in `pick` (`on`) or not. */
+function draftContextTick(pick, source, on) {
+  const list = source.default_on ? pick.off : pick.added;
+  if (on === Boolean(source.default_on)) list.delete(source.key);
+  else list.add(source.key);
+}
+
+/** `pick` as the agent takes it, its lists sorted. With `always`, all three lists; else only
+ * those with something in them, and null when the draft reads what it would unless told
+ * otherwise. */
+function draftContextChoice(pick, always = false) {
+  const lists = { off: [...pick.off].sort(), left_out: [...pick.leftOut].sort(), added: [...pick.added].sort() };
+  if (always) return lists;
+  const given = Object.fromEntries(Object.entries(lists).filter(([, list]) => list.length));
+  return Object.keys(given).length ? given : null;
+}
+
+/** The sources a draft can read, `sources` as the agent lists them, each a box ticked as `pick`
+ * has it, its label saying how much it holds; under them, what the draft went without and what
+ * may be added. Ids start with `prefix`; `changed` is called after a box changes `pick`;
+ * `described` is another element's id each box is described by, such as the form's error;
+ * `boxAttrs(at)` gives the box of source number `at` more attributes. */
+function draftContextSources(prefix, sources, pick, { disabled = false, changed = null, legend = "What the draft reads", described = null, boxAttrs = null } = {}) {
+  const hintId = `${prefix}-hint`;
+  const notes = [];
+  for (const source of sources) {
+    if (source.on && source.why && draftContextTicked(pick, source)) notes.push(`${source.label}: ${String(source.why).replace(/[.]$/, "")}.`);
+  }
+  if (sources.some((source) => !source.default_on)) notes.push("A source marked “you may add” is off unless you tick it.");
+  if (!sources.length) notes.push("It reads nothing but the message.");
+  const items = sources.map((source, at) => {
+    const box = el("input", {
+      type: "checkbox", id: `${prefix}-source-${at}`, "data-source": source.key, disabled,
+      "aria-describedby": [hintId, described].filter(Boolean).join(" "), ...(boxAttrs?.(at) ?? {}),
+    });
+    box.checked = draftContextTicked(pick, source);
+    box.addEventListener("change", () => {
+      draftContextTick(pick, source, box.checked);
+      changed?.(source, box.checked);
+    });
+    return el("li", {},
+      el("label", { class: "check", for: box.id }, box,
+        el("span", {}, ...wholeWords(source.default_on ? source.label : `${source.label} (you may add)`))));
+  });
+  return el("fieldset", { class: "field draft-context-sources", "aria-describedby": described },
+    el("legend", {}, legend),
+    items.length ? el("ul", { class: "plain-list draft-context-list" }, items) : null,
+    el("p", { class: "muted small draft-context-hint", id: hintId }, ...wholeWords(notes.join(" "))));
+}
+
+/** Message (or mail) `message` as a line beside its box: whether it came before or after the
+ * question, who wrote it and when, then what it says, cut short. */
+function draftContextMessageLine(message, mails) {
+  const text = String(mails && message.subject ? `${message.subject}: ${message.text ?? ""}` : message.text ?? "").replace(/\s+/g, " ").trim();
+  const cut = text.length > 200 ? `${text.slice(0, 199).trimEnd()}…` : text;
+  const when = mails ? null : (message.when === "after" ? "After" : "Before");
+  return [when, message.by || "Someone", message.at ? stamp(message.at) : null].filter(Boolean).join(" · ") + (cut ? `: ${cut}` : "");
+}
+
+/** The messages a draft reads, `messages` as the agent read them, each with an id a box kept
+ * unless `pick` leaves it out; the question itself (no id) reads always. Ids start with `prefix`;
+ * `changed` is called after a box changes `pick`. */
+function draftContextMessages(prefix, messages, pick, { mails = false, disabled = false, changed = null, note = "" } = {}) {
+  const hintId = `${prefix}-messages-hint`;
+  const items = messages.filter((message) => message.id && !message.asked).map((message, at) => {
+    const box = el("input", {
+      type: "checkbox", id: `${prefix}-message-${at}`, "data-message": message.id, disabled, "aria-describedby": hintId,
+    });
+    box.checked = !pick.leftOut.has(message.id);
+    box.addEventListener("change", () => {
+      if (box.checked) pick.leftOut.delete(message.id);
+      else pick.leftOut.add(message.id);
+      changed?.(message, box.checked);
+    });
+    return el("li", {},
+      el("label", { class: "check", for: box.id }, box, el("span", {}, ...wholeWords(draftContextMessageLine(message, mails)))));
+  });
+  const hint = [mails ? "Untick a mail to leave it out of the draft." : "Untick a message to leave it out of the draft.", note]
+    .filter(Boolean).join(" ");
+  return el("fieldset", { class: "field draft-context-sources" },
+    el("legend", {}, mails ? "Mails it reads" : "Messages it reads"),
+    items.length ? el("ul", { class: "plain-list draft-context-list" }, items) : null,
+    el("p", { class: "muted small draft-context-hint", id: hintId }, ...wholeWords(hint)));
+}
+
+/** `n` of `word`: `1 message`, `2 messages`. */
+function draftContextCount(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+/** What changed since the question, by `since` (`{in, count}`), as a sentence. */
+function draftContextSince(since) {
+  if (!since) return "";
+  const mails = since.in === "mails";
+  if (!since.count) return mails ? "No new mails since the mail." : "No new messages since the question.";
+  return `${draftContextCount(since.count, mails ? "new mail" : "new message")} since ${mails ? "the mail" : "the question"}.`;
 }

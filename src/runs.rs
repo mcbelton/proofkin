@@ -4,7 +4,9 @@
 //!
 //! - **proven**: every step that claims it finished, each backed by runtime
 //!   evidence signed by the peer that did the work: checks that all passed, or a
-//!   team member's approval;
+//!   team member's approval. Checks left to the pull request's CI, or that failed on
+//!   the worker without the change too, count once its folder's pull request step
+//!   signed that the merged head's CI passed;
 //! - **failed**: a step that claims it failed or was skipped;
 //! - **unverified**: it rests on a model's word only (no checks or approval), or
 //!   no step claims it;
@@ -25,6 +27,7 @@ use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::plan::{ClaimDef, Plan, Step, StepState};
 use crate::pulls::MergedPullRequest;
 
+pub mod index;
 pub mod search;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +78,9 @@ pub struct GraphStep {
     pub apply: Vec<String>,
     /// "waiting", "paused", "running", "done", "failed", "skipped" or "cancelled".
     pub status: &'static str,
+    /// Its status in the closed set (#2620), which tells Needs you, Timed out and Lost contact
+    /// apart from what `status` says.
+    pub state: crate::status::Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +202,10 @@ pub struct RunSummary {
     pub plan: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resumes_plan: Option<u64>,
+    /// Its steps' statuses rolled up (#2620): the worst, and how many are in each, in words.
+    /// None for a run with no steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::status::RollUp>,
 }
 
 /// How resumes link a run (see [`crate::resume`]): the run it resumes and the runs that resume
@@ -351,8 +361,10 @@ pub fn utc(secs: u64) -> String {
     )
 }
 
-/// What a finished step proves on its own. A step that left checks to its pull request's CI
-/// proves what that CI's verdict does (see [`RunRecord::ci_gate`]), once its own checks pass.
+/// What a finished step proves on its own. A step that left checks to its pull request's CI,
+/// or whose check failed on its worker without the change too (and so was deferred to that CI,
+/// #2853), proves what that CI's verdict does (see [`RunRecord::ci_gate`]), once its other
+/// checks pass. A check that failed only with the change leaves it unverified, whatever CI says.
 fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -> Verdict {
     match &record.state {
         StepState::Waiting
@@ -373,10 +385,23 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
                 Some(run) if *verified && run.passed() => Verdict::Proven,
                 _ => Verdict::Unverified,
             },
-            Some(e) if *verified && !e.left_to_ci.is_empty() && e.checks_passed() => {
+            Some(e)
+                if *verified
+                    && (!e.left_to_ci.is_empty()
+                        || e.checks.iter().any(crate::evidence::CheckResult::deferred))
+                    && e.checks.iter().all(|c| !c.blocks(true)) =>
+            {
                 ci_gate(record)
             }
-            Some(e) if *verified && !e.checks.is_empty() && e.checks_passed() => Verdict::Proven,
+            // A step whose change touched none of its checks' files is proven by the record
+            // that says so (#2884), as by checks that passed.
+            Some(e)
+                if *verified
+                    && (!e.checks.is_empty() || !e.not_affected.is_empty())
+                    && e.checks_passed() =>
+            {
+                Verdict::Proven
+            }
             _ => Verdict::Unverified,
         },
     }
@@ -450,6 +475,7 @@ impl RunRecord {
                     } = &mut state
                     {
                         progress.activity = None;
+                        progress.log = None;
                     }
                     StepRecord {
                         step: s.clone(),
@@ -499,26 +525,38 @@ impl RunRecord {
             .any(|s| matches!(s.state, StepState::Cancelled { .. }))
     }
 
-    /// What the pull request CI that `record`'s step left checks to says: proven once a pull
-    /// request step of its folder signed that its merged head's CI passed, pending while one
-    /// hasn't finished, else unverified.
+    /// What the pull request CI that `record`'s step left checks to, or deferred a check that
+    /// fails without the change to, says: proven once a pull request step that ships its work
+    /// (see [`RunRecord::ships`]) signed (`pull_request` in its evidence, never its output
+    /// text) that its merged head's CI passed, pending while one hasn't finished, else
+    /// unverified.
     fn ci_gate(&self, record: &StepRecord) -> Verdict {
+        self.ci_decision(record).0
+    }
+
+    /// [`RunRecord::ci_gate`]'s verdict, with the merged pull request that decided it: the one
+    /// whose CI passed, else the first a pull request step that ships the work signed.
+    fn ci_decision(&self, record: &StepRecord) -> (Verdict, Option<&MergedPullRequest>) {
         let mut pending = false;
+        let mut signed = None;
         for s in &self.steps {
-            if !s.step.pr || s.step.share != record.step.share {
+            if !self.ships(s, record) {
                 continue;
             }
             match &s.state {
                 StepState::Done {
-                    evidence: Some(evidence),
+                    evidence:
+                        Some(Evidence {
+                            pull_request: Some(pull),
+                            ..
+                        }),
                     verified: true,
                     ..
-                } if evidence
-                    .pull_request
-                    .as_ref()
-                    .is_some_and(|pull| pull.has_passing_checks()) =>
-                {
-                    return Verdict::Proven;
+                } => {
+                    if pull.has_passing_checks() {
+                        return (Verdict::Proven, Some(pull));
+                    }
+                    signed.get_or_insert(pull);
                 }
                 StepState::Waiting
                 | StepState::WaitingForPeer { .. }
@@ -526,11 +564,93 @@ impl RunRecord {
                 _ => {}
             }
         }
-        if pending {
+        let verdict = if pending {
             Verdict::Pending
         } else {
             Verdict::Unverified
+        };
+        (verdict, signed)
+    }
+
+    /// The steps `id` waits for in this run, directly or through others.
+    fn waits_for(&self, id: &str) -> std::collections::BTreeSet<String> {
+        let mut found = std::collections::BTreeSet::new();
+        let mut todo = vec![id.to_owned()];
+        while let Some(current) = todo.pop() {
+            if let Some(s) = self.steps.iter().find(|s| s.step.id == current) {
+                for dep in &s.step.after {
+                    if found.insert(dep.clone()) {
+                        todo.push(dep.clone());
+                    }
+                }
+            }
         }
+        found
+    }
+
+    /// Whether pull request step `pr` ships `record`'s work, as the plan maps a pull request
+    /// to its work (see [`crate::plan::pr_sources`]): it is of the same folder and waits for
+    /// it, and no earlier pull request step of that folder it waits for already ships it. So
+    /// in `work1 -> ship1 -> work2 -> ship2` only `ship2`'s CI decides for `work2`.
+    fn ships(&self, pr: &StepRecord, record: &StepRecord) -> bool {
+        if !pr.step.pr || pr.step.share != record.step.share {
+            return false;
+        }
+        let before = self.waits_for(&pr.step.id);
+        before.contains(&record.step.id)
+            && !self.steps.iter().any(|earlier| {
+                earlier.step.pr
+                    && earlier.step.share == pr.step.share
+                    && before.contains(&earlier.step.id)
+                    && self.waits_for(&earlier.step.id).contains(&record.step.id)
+            })
+    }
+
+    /// What the run report says on a done step for each check that failed on its worker
+    /// without the change too: "`test` failed on belton-devbox without the change too; the
+    /// merged head's CI passed (PR #2836)", or timed out there and was left to that CI
+    /// (#2790). That CI passed as a whole: it may not run a check of that name.
+    fn deferred_lines(&self, record: &StepRecord) -> Vec<String> {
+        let StepState::Done {
+            evidence: Some(e),
+            peer,
+            ..
+        } = &record.state
+        else {
+            return Vec::new();
+        };
+        let deferred: Vec<&crate::evidence::CheckResult> =
+            e.checks.iter().filter(|c| c.deferred()).collect();
+        if deferred.is_empty() {
+            return Vec::new();
+        }
+        let decided = match self.ci_decision(record) {
+            (Verdict::Proven, Some(pull)) => {
+                format!("the merged head's CI passed (PR #{})", pull.number)
+            }
+            (Verdict::Pending, _) => {
+                "the pull request's CI decides once its pull request step ends".to_owned()
+            }
+            (_, Some(pull)) => format!(
+                "the merged head's CI didn't pass (PR #{}), so it stays unverified",
+                pull.number
+            ),
+            (_, None) => "no pull request step signed its merged head's CI, so it stays \
+                          unverified"
+                .to_owned(),
+        };
+        deferred
+            .iter()
+            .map(|c| {
+                let peer = one_line(peer);
+                let how = if c.timed_out_for_ci() {
+                    format!("timed out on {peer} after the model finished")
+                } else {
+                    format!("failed on {peer} without the change too")
+                };
+                format!("`{}` {how}; {decided}", one_line(&c.name).replace('`', "'"))
+            })
+            .collect()
     }
 
     /// A run passes when it wasn't cancelled, has claims and every one is proven.
@@ -576,6 +696,11 @@ impl RunRecord {
             resumed_by: Vec::new(),
             plan: self.plan,
             resumes_plan: self.resumes_plan,
+            state: crate::status::roll_up(
+                self.steps
+                    .iter()
+                    .map(|s| crate::status::Status::of_step(&s.state)),
+            ),
         }
     }
 
@@ -632,6 +757,7 @@ impl RunRecord {
                     after: step.after.clone(),
                     apply: step.apply.clone(),
                     status,
+                    state: crate::status::Status::of_step(&s.state),
                     activity: activity.filter(|a| !a.is_empty()),
                     issue: self
                         .tracked
@@ -727,6 +853,7 @@ impl RunRecord {
             prompt: task.prompt.clone(),
             brief: String::new(),
             checks: task.checks.clone(),
+            force: task.forced.clone(),
             attempts: task.attempts,
             claims: claims.iter().map(|c| c.id.clone()).collect(),
             apply: Vec::new(),
@@ -763,6 +890,7 @@ impl RunRecord {
             fallback: None,
             pin: Default::default(),
             os: Vec::new(),
+            read_only: false,
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims
@@ -1139,6 +1267,9 @@ impl RunRecord {
                 step_verdict(s, |s| self.ci_gate(s)).label()
             );
         }
+        for line in self.deferred_lines(s) {
+            md += &format!("- {line}\n");
+        }
         if let Some((first, others)) = step.apply.split_first() {
             md += &format!("- Applied the commit of step {first}");
             if !others.is_empty() {
@@ -1374,6 +1505,7 @@ impl RunRecord {
         std::fs::write(dir.join("run.json"), serde_json::to_vec_pretty(self)?)?;
         let report = dir.join("report.md");
         std::fs::write(&report, self.render_markdown())?;
+        index::saved(runs_dir, self);
         Ok(report)
     }
 
@@ -1397,18 +1529,7 @@ impl RunRecord {
                 runs.push(run.summary());
             }
         }
-        runs.sort_by(|a, b| b.id.cmp(&a.id));
-        let resumed: Vec<(String, String)> = runs
-            .iter()
-            .filter_map(|r| Some((r.resumes.clone()?, r.id.clone())))
-            .collect();
-        for run in &mut runs {
-            run.resumed_by = resumed
-                .iter()
-                .filter(|(earlier, _)| earlier == &run.id)
-                .map(|(_, by)| by.clone())
-                .collect();
-        }
+        newest_first(&mut runs);
         Ok(runs)
     }
 
@@ -1488,6 +1609,23 @@ impl RunRecord {
                 let dir = runs_dir.join(&run.id);
                 run.reverified(Some(&dir)).0
             })
+    }
+}
+
+/// Sorts saved runs' summaries newest first and names in each the runs that resume it, as
+/// [`RunRecord::list`] has them.
+fn newest_first(runs: &mut [RunSummary]) {
+    runs.sort_by(|a, b| b.id.cmp(&a.id));
+    let resumed: Vec<(String, String)> = runs
+        .iter()
+        .filter_map(|r| Some((r.resumes.clone()?, r.id.clone())))
+        .collect();
+    for run in runs {
+        run.resumed_by = resumed
+            .iter()
+            .filter(|(earlier, _)| earlier == &run.id)
+            .map(|(_, by)| by.clone())
+            .collect();
     }
 }
 
@@ -1623,6 +1761,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 101 }),
             passed,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1500,
             output: if passed { "ok" } else { "boom" }.into(),
             cost: None,
@@ -1689,6 +1828,38 @@ mod tests {
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
     }
 
+    /// Issue #2884: a step whose checks its change didn't affect proves its claim by the signed
+    /// record that says so, as by checks that passed; a record with neither checks nor such
+    /// checks proves nothing.
+    #[test]
+    fn a_step_whose_checks_its_change_didnt_affect_proves_its_claim() {
+        let text = "claim: C-1 the docs describe it\n\
+                    docs @worker:repo verify=clippy claims=C-1 Write the docs";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let record = |skipped: bool| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+            e.attempts = 1;
+            if skipped {
+                e.not_affected = vec![crate::evidence::NotAffected {
+                    name: "clippy".into(),
+                    why: "Markdown only".into(),
+                }];
+            }
+            e.sign("written", &key)
+        };
+        let verdict = |skipped: bool| {
+            let states = BTreeMap::from([(
+                "docs".to_owned(),
+                done("written", Some(record(skipped)), true),
+            )]);
+            let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+            run.claim_results()[0].verdict
+        };
+        assert_eq!(verdict(true), Verdict::Proven);
+        assert_eq!(verdict(false), Verdict::Unverified);
+    }
+
     /// Issue #1049: a step that left a check to its pull request's CI proves its claim only
     /// once its own checks pass and its folder's pull request step signed that the merged
     /// head's CI passed: pending while that step runs, unverified when it gave no such proof.
@@ -1740,6 +1911,232 @@ mod tests {
         );
         let failing = done("fixed", Some(work(false)), true);
         assert_eq!(verdict(failing, pull("SUCCESS")), Verdict::Unverified);
+    }
+
+    /// #2853: a review step whose `test` fails on its worker without the change too, with a
+    /// pull request step of its folder, as plan 2470 had them.
+    struct Deferred {
+        key: SecretKey,
+        text: &'static str,
+        plan: Plan,
+    }
+
+    impl Deferred {
+        fn new() -> Self {
+            let text = "claim: C-1 the board shows labels\n\
+                        claim: C-2 the docs say so\n\
+                        review @belton-devbox:repo verify=fmt,test claims=C-1,C-2 Review it\n\
+                        ship after review pr @belton-devbox:repo Ship it";
+            Self {
+                key: SecretKey::generate(),
+                text,
+                plan: Plan::parse(text).unwrap(),
+            }
+        }
+
+        /// The review step, done, with `fmt` passed and `test` failed (without the change
+        /// too, if `anyway`).
+        fn review(&self, anyway: bool) -> StepState {
+            let mut e = Evidence::new(
+                EvidenceKind::Task,
+                "belton-devbox",
+                self.key.public(),
+                self.key.public(),
+                1,
+            );
+            e.attempts = 1;
+            let check = |name: &str, passed: bool| CheckResult {
+                name: name.into(),
+                command: format!("cargo {name}"),
+                exit_code: Some(if passed { 0 } else { 101 }),
+                passed,
+                fails_without_change: !passed && anyway,
+                timed_out_to_ci: false,
+                millis: 1000,
+                output: "boom".into(),
+                cost: None,
+            };
+            e.checks = vec![check("fmt", true), check("test", false)];
+            StepState::Done {
+                peer: "belton-devbox".into(),
+                output: "reviewed".into(),
+                evidence: Some(e.sign("reviewed", &self.key)),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            }
+        }
+
+        /// The pull request step, done, having signed the merged head's CI `result`.
+        fn shipped(&self, result: &str) -> StepState {
+            use crate::pulls::{MergedPullRequest, PullRequestCheck};
+            let mut e = Evidence::new(
+                EvidenceKind::Task,
+                "belton-devbox",
+                self.key.public(),
+                self.key.public(),
+                2,
+            );
+            e.pull_request = Some(MergedPullRequest {
+                number: 2836,
+                head: "e8bf51e8".into(),
+                checks: vec![PullRequestCheck {
+                    name: "CI / test".into(),
+                    required: true,
+                    result: result.into(),
+                    millis: None,
+                }],
+            });
+            let output = format!("the pull request's CI decided: `test`: {result}");
+            StepState::Done {
+                peer: "belton-devbox".into(),
+                evidence: Some(e.sign(&output, &self.key)),
+                output,
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            }
+        }
+
+        fn run(&self, review: StepState, ship: StepState) -> RunRecord {
+            let states = BTreeMap::from([("review".to_owned(), review), ("ship".to_owned(), ship)]);
+            let mut run = RunRecord::new("boss", "x", self.text, &self.plan, &states, 0);
+            run.peer_ids
+                .insert("belton-devbox".into(), self.key.public().to_string());
+            run
+        }
+    }
+
+    fn verdicts(run: &RunRecord) -> Vec<Verdict> {
+        run.claim_results().iter().map(|r| r.verdict).collect()
+    }
+
+    #[test]
+    fn a_check_that_fails_without_the_change_is_proven_by_the_merged_heads_passing_ci() {
+        let d = Deferred::new();
+        let run = d.run(d.review(true), d.shipped("SUCCESS"));
+        assert_eq!(verdicts(&run), vec![Verdict::Proven; 2]);
+        // The tracker's finish closes a run's own issue when the run passed.
+        assert!(run.passed());
+        assert_eq!(
+            run.verdict_line(),
+            "PASS: 2/2 claims proven, 2/2 steps done"
+        );
+        let report = run.render_markdown();
+        assert!(
+            report.contains(
+                "- `test` failed on belton-devbox without the change too; the merged head's CI \
+                 passed (PR #2836)\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_check_that_fails_without_the_change_is_pending_or_unverified_without_passing_ci() {
+        let d = Deferred::new();
+        let line = |run: &RunRecord, decided: &str| {
+            let report = run.render_markdown();
+            let line =
+                format!("- `test` failed on belton-devbox without the change too; {decided}");
+            assert!(report.contains(&line), "{report}");
+        };
+        let failed = d.run(d.review(true), d.shipped("FAILURE"));
+        assert_eq!(verdicts(&failed), vec![Verdict::Unverified; 2]);
+        assert!(!failed.passed());
+        line(
+            &failed,
+            "the merged head's CI didn't pass (PR #2836), so it stays unverified\n",
+        );
+
+        let running = StepState::Running {
+            peer: "belton-devbox".into(),
+            progress: None,
+        };
+        let pending = d.run(d.review(true), running);
+        assert_eq!(verdicts(&pending), vec![Verdict::Pending; 2]);
+        assert!(!pending.passed());
+        line(
+            &pending,
+            "the pull request's CI decides once its pull request step ends\n",
+        );
+        let waiting = d.run(d.review(true), StepState::Waiting);
+        assert_eq!(verdicts(&waiting), vec![Verdict::Pending; 2]);
+
+        // CI's result only in the pull request step's output text proves nothing.
+        let mut unsigned = d.shipped("SUCCESS");
+        if let StepState::Done { evidence, .. } = &mut unsigned {
+            *evidence = None;
+        }
+        let unsigned = d.run(d.review(true), unsigned);
+        assert_eq!(verdicts(&unsigned), vec![Verdict::Unverified; 2]);
+        line(
+            &unsigned,
+            "no pull request step signed its merged head's CI, so it stays unverified\n",
+        );
+    }
+
+    #[test]
+    fn a_check_that_fails_only_with_the_change_stays_unverified_whatever_ci_says() {
+        let d = Deferred::new();
+        for result in ["SUCCESS", "FAILURE"] {
+            let run = d.run(d.review(false), d.shipped(result));
+            assert_eq!(verdicts(&run), vec![Verdict::Unverified; 2], "{result}");
+            assert!(!run.passed());
+            assert!(!run.render_markdown().contains("without the change too"));
+        }
+    }
+
+    /// #2853: in a folder's `work1 -> ship1 -> work2 -> ship2`, only `ship2`'s CI decides for
+    /// `work2`'s deferred check: `ship1`'s passing CI never tested that work.
+    #[test]
+    fn a_deferred_check_is_decided_only_by_the_pull_request_that_ships_its_work() {
+        let text = "claim: C-1 the first part works\n\
+                    claim: C-2 the second part works\n\
+                    work1 @belton-devbox:repo verify=fmt,test claims=C-1 Do one\n\
+                    ship1 after work1 pr @belton-devbox:repo Ship one\n\
+                    work2 after ship1 @belton-devbox:repo verify=fmt,test claims=C-2 Do two\n\
+                    ship2 after work2 pr @belton-devbox:repo Ship two";
+        let d = Deferred {
+            key: SecretKey::generate(),
+            text,
+            plan: Plan::parse(text).unwrap(),
+        };
+        let run = |ship2: StepState| {
+            let states = BTreeMap::from([
+                ("work1".to_owned(), d.review(true)),
+                ("ship1".to_owned(), d.shipped("SUCCESS")),
+                ("work2".to_owned(), d.review(true)),
+                ("ship2".to_owned(), ship2),
+            ]);
+            let mut run = RunRecord::new("boss", "x", text, &d.plan, &states, 0);
+            run.peer_ids
+                .insert("belton-devbox".into(), d.key.public().to_string());
+            run
+        };
+        let running = run(StepState::Running {
+            peer: "belton-devbox".into(),
+            progress: None,
+        });
+        assert_eq!(verdicts(&running), vec![Verdict::Proven, Verdict::Pending]);
+        assert!(!running.passed());
+        let failed = run(d.shipped("FAILURE"));
+        assert_eq!(
+            verdicts(&failed),
+            vec![Verdict::Proven, Verdict::Unverified]
+        );
+        assert!(!failed.passed());
+        assert!(failed.render_markdown().contains(
+            "- `test` failed on belton-devbox without the change too; the merged head's CI \
+                 didn't pass (PR #2836), so it stays unverified\n"
+        ));
+        assert!(run(d.shipped("SUCCESS")).passed());
     }
 
     /// #1894: on Azure Repos a merged pull request's checks are its Azure Pipelines builds, so
@@ -1803,6 +2200,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 1 }),
             passed,
             fails_without_change,
+            timed_out_to_ci: false,
             millis: 1_230_300,
             output: "boom".into(),
             cost: None,
@@ -2027,6 +2425,71 @@ mod tests {
         assert_eq!(json["kind"], "squad");
         assert_eq!(json["apply"], "impl");
         assert_eq!(json["checks"], serde_json::json!(["test"]));
+    }
+
+    /// Issue #2620: the page's graph gives each step its status in the closed set, which
+    /// tells a step its timeout stopped and one whose peer went away apart from one that
+    /// failed, and a paused step apart from a skipped one; a run's summary rolls its steps up
+    /// worst first, in words.
+    #[test]
+    fn a_runs_graph_and_summary_use_the_closed_set_of_statuses() {
+        let text = "a @w Do a\nb @w Do b\nc @w Do c\nd @w Do d\ne @w Do e\nf after e @w Do f";
+        let plan = Plan::parse(text).unwrap();
+        let timed_out = crate::plan::TimedOut {
+            timeout: 600,
+            ran: None,
+            waited: None,
+        };
+        let mut states = BTreeMap::new();
+        states.insert("a".to_owned(), done("fine", None, false));
+        states.insert(
+            "b".to_owned(),
+            StepState::failed(Some("w".into()), timed_out.to_string()),
+        );
+        let mut gone = StepState::failed(Some("w".into()), "w is not connected".into());
+        if let StepState::Failed { machine_stop, .. } = &mut gone {
+            *machine_stop = Some("w is not connected".into());
+        }
+        states.insert("c".to_owned(), gone);
+        states.insert(
+            "d".to_owned(),
+            StepState::WaitingForPeer {
+                progress: crate::protocol::Progress::new(
+                    crate::protocol::Phase::PeerPaused,
+                    "w is paused",
+                ),
+            },
+        );
+        states.insert("e".to_owned(), StepState::failed(None, "boom".into()));
+        states.insert(
+            "f".to_owned(),
+            StepState::Skipped {
+                reason: "e failed".into(),
+            },
+        );
+        let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+        let shown: Vec<String> = run
+            .graph()
+            .iter()
+            .map(|g| format!("{} {} {}", g.id, g.status, g.state.key()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "a done done",
+                "b failed timed_out",
+                "c failed lost_contact",
+                "d paused paused",
+                "e failed failed",
+                "f skipped skipped",
+            ]
+        );
+        let summary = serde_json::to_value(run.summary()).unwrap();
+        assert_eq!(summary["state"]["worst"], "failed");
+        assert_eq!(
+            summary["state"]["text"],
+            "1 failed · 1 timed out · 1 lost contact · 1 paused · 1 skipped · 1 done"
+        );
     }
 
     /// Issue #2309: the page's graph of a run gives a fan-in step every step whose work it

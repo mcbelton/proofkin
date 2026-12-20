@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PERF-FIXTURE-PROFILE",
+      "area": "web ui",
+      "claim": "The web UI performance check's fixture (e2e/perf/fixture.mjs) writes a profile with about ten times a busy boss's data: 500 finished tasks, 1,000 Inbox requests (some gathering several items), 500 stand-in log entries of which 200 wait in the queue, 2,000 saved plan runs, and a Lead session of 2,000 messages, some with tool calls. The boss reads every one of them whole as its own types, none skipped, and it says it has 1,500 feed lines to add, as COUNTS gives them (#3185).",
+      "tests": [
+        "lib::ui::perf_hooks::the_perf_fixture_writes_a_profile_the_boss_reads_whole"
+      ]
+    },
+    {
+      "id": "PERF-FIXTURE-HOOKS",
+      "area": "web ui",
+      "claim": "The fixture's live stream adds content through test-only routes under /api/test/ that use the boss's own paths: feed lines become its system lines, a stand-in entry is logged under an ID of the log's and waits in the queue, and an Inbox item arrives as a new request kept as a source's are, the same item again being seen. Each refuses a body it can't use with the API's JSON error, adding nothing. Only tests and a test-peers build serve them, and that build only while PROOFKIN_TEST_PEERS is set (#3185).",
+      "tests": [
+        "lib::ui::perf_hooks::the_perf_hooks_add_feed_lines_queue_items_and_inbox_items_through_the_real_paths"
+      ]
+    },
+    {
+      "id": "PERF-STREAM-PROGRESS",
+      "area": "web ui",
+      "claim": "Progress pushed for an agent reaches it from each stand-in peer connected to it, on each task the stand-in is running for it, through the real progress message, after the stand-in's own 'Working on it'; a push for an agent no stand-in serves reaches none (#3185).",
+      "tests": [
+        "lib::test_peers::pushed_progress_reaches_the_agent_on_each_task_its_stand_ins_are_running"
+      ]
+    }
+  ]
+}

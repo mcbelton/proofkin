@@ -228,7 +228,7 @@ another pull request waits for a person to link a work item.
 ### Pull request steps
 
 A step follows its pull request (see
-[pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)):
+[pull request steps](pull-request-steps.md)):
 
 - While a required policy still evaluates it, or once one rejected it, the step's card names
   what each still needs (#2496), as it names a GitHub base branch's rules
@@ -267,18 +267,23 @@ without an open review thread, and that every required policy passed:
   pull request, name the Azure DevOps account.
 
 The boss never completes on its own a pull request that changes `.proofkin/` (#2300; see
-[changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Before it
+[changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)). Before it
 merges, it reads the files the ready head changes: those Azure DevOps' commit diff lists of the
-head since its common commit with the base it last merged it with, a renamed file's old path
-too, 100 at a time, up to 3,000. When one is in `.proofkin/`, or Azure DevOps doesn't list them
+head since its common commit with the current target branch tip, a renamed file's old path
+too, 100 at a time, up to 3,000. The last build may have tested an older target.
+When one is in `.proofkin/`, or Azure DevOps doesn't list them
 all, it leaves the pull request to you (*the boss left the merge to you: it changes .proofkin/,
-a change the boss never merges on its own (…)*). Complete it in Azure DevOps, or use **Try the
-merge again** on the step's card to have the boss merge it anyway.
+a change the boss never merges on its own (…)*). Complete it in Azure DevOps, or approve the
+change with **Merge as owner…** on the step's card to have the boss merge it
+([#3040](plans.md#what-the-boss-does-by-itself)). The card names the files but shows no diff,
+as the boss reads none from Azure DevOps, so each new head, base branch or base commit asks
+you again. **Try the merge again** reads the files again, and still leaves a `.proofkin/`
+change to you.
 
 ## Reviewers and tags
 
 A pull request step asks its reviewers and adds its labels on Azure Repos as on GitHub
-([pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)),
+([pull request steps](pull-request-steps.md)),
 with the repository's account, once, as it opens the pull request (issue #1894).
 
 ### Reviewers
@@ -327,7 +332,7 @@ with the repository's account, once, as it opens the pull request (issue #1894).
 
 ## The boss's merge queue and fallbacks
 
-The boss runs [the merge queue](../README.md#the-merge-queue) and its fallbacks on Azure Repos
+The boss runs [the merge queue](plans.md#the-merge-queue) and its fallbacks on Azure Repos
 as on GitHub (issue #1894), with the account its owner connected the repository to: its
 batches, merging the base into a queued pull request its agent doesn't bring up to date,
 following a pull request whose agent is gone, and reviewing the threads a round declined.
@@ -413,7 +418,7 @@ and merges it when automatic merges are on:
 ### Declined review threads
 
 With delegated sign-offs on, the boss's model reviews the threads a round declined, as on
-GitHub ([pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)):
+GitHub ([pull request steps](pull-request-steps.md)):
 
 - The boss reads the pull request, whether the round's failed `proofkin` status is the latest on
   its head, and the declined threads. Azure DevOps gives no diff of a pull request, so the boss
@@ -445,7 +450,7 @@ ones are its CI (issue #1396, part 3), as GitHub's checks are a GitHub pull requ
   reports it ready only when the folder lets the boss merge on its checks
   (`proofkin share pull-requests <folder> --merge-without-ci`). Its agent then runs the
   folder's checks on the head merged with its base, and attaches their signed record to the
-  pull request ([Repositories without CI](../README.md#repositories-without-ci)). Connect a
+  pull request ([Repositories without CI](lifecycle.md#repositories-without-ci)). Connect a
   repository can add a build validation to a default branch that has none
   ([A starter pipeline](#a-starter-pipeline-for-a-branch-without-build-validation)).
 
@@ -491,7 +496,8 @@ None of this counts as a CI failure: no CI-fix round runs and no attempt is spen
 ### The builds in a merged pull request's evidence
 
 When a pull request step sees its pull request merged and the plan relies on its CI (a plan
-without claims, or checks the boss left to it), its signed evidence records the merged head's
+without claims, checks the boss left to it, or checks that fail on the worker without the
+change too, #2853), its signed evidence records the merged head's
 Azure Pipelines builds, as a merged GitHub pull request's records its checks (issue #1894):
 
 - Azure DevOps must confirm that the pull request completed from the step's branch, at a full
@@ -630,7 +636,7 @@ goes to az in files, never on its command line.
   tracker's first, for a `kind: task` plan), else the process's backlog type and the main
   tracker's plan details setting.
 - A plan that names a GitHub repository (`tracker: owner/repo`, `track: owner/repo#N`) or a
-  [project of several repositories](../README.md#projects-an-app-of-several-repositories)
+  [project of several repositories](plans.md#projects-an-app-of-several-repositories)
   (`project:`) is tracked on GitHub, whatever the tracker link names, and `track: off` leaves
   the run untracked.
 - A run tracked in Azure Boards works on no GitHub issue: a plan tracked there that names one
@@ -728,14 +734,14 @@ project (`#42`) or `ado:organization/project#N`. Switching from a work item to *
 item** or **Don't track** keeps its project in the plan: a `tracker:` line names it, unless
 that project is the plan's linked default.
 
-A lead ([Lead sessions](../README.md#lead-sessions)) checks and runs a plan that names a work
+A lead ([Lead sessions](lead-sessions.md)) checks and runs a plan that names a work
 item with `check_plan` and `run_plan`, as any other plan, and drafts one with `draft_plan`
 ([Drafting a plan for a work item](#drafting-a-plan-for-a-work-item)).
 
 ### Drafting a plan for a work item
 
 A model drafts a plan for a work item where it drafts one for a GitHub issue
-([Drafting a plan with a model](../README.md#drafting-a-plan-with-a-model)): name
+([Drafting a plan with a model](plans.md#drafting-a-plan-with-a-model)): name
 `ado:acme/shop#42` in **Plan** › **Draft with a model…** in the web UI, with
 `proofkin plan draft --issue ado:acme/shop#42`, or as the `issue` of the `draft_plan` tool, for
 other agents over MCP and for a lead.
@@ -773,7 +779,7 @@ project acme/shop is connected …*). `POST /api/plans/draft` then answers HTTP 
 goal, the work item's text and your decisions settles, which **Describe** shows with a field
 for each answer (it takes your `answers` with the next draft, as for an issue, and keeps
 every earlier answer of the session as `// decision:` lines in the plan: [Drafting a
-plan with a model](../README.md#drafting-a-plan-with-a-model)).
+plan with a model](plans.md#drafting-a-plan-with-a-model)).
 
 A lead's `draft_plan` drafts with its session's provider and model, in the background (see
 [Plans a lead drafts](develop-sessions.md#plans-a-lead-drafts)): its end wakes the lead with
@@ -1008,6 +1014,6 @@ problems (*updating step api's Task 413: …*).
 
 - Copilot reviews only GitHub's pull requests: on Azure Repos, a pull request step asks for no
   Copilot review and reads none.
-- [New repository](../README.md#new-repository-starting-an-app) and
-  [From an idea](../README.md#from-an-idea)'s **A new repository** make GitHub repositories
+- [New repository](lifecycle.md#new-repository-starting-an-app) and
+  [From an idea](from-an-idea.md#from-an-idea-1)'s **A new repository** make GitHub repositories
   only. Bring an Azure DevOps repository in with [Connect a repository](connect-repository.md).

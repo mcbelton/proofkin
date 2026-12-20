@@ -8,7 +8,8 @@ use std::path::Path;
 
 use proofkin::inbox::actions::{
     ActionKind, ActionPolicy, AutoWhen, Budget, Follow, FollowStatus, Followed, Follows, Handler,
-    Handlers, Mode, Policy, Run, Runs, Until, Where, assigned_work, builtin,
+    Handlers, Mode, Policy, Run, Runs, SignedOff, Status, Until, Where, assigned_work, builtin,
+    standing,
 };
 use proofkin::inbox::triage::status::TriageStatus;
 use proofkin::inbox::{
@@ -1352,6 +1353,11 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         ("POST", format!("{one}/retriage"), Value::Null),
         (
             "POST",
+            "/api/inbox/bulk".to_owned(),
+            json!({ "action": "ignore", "ids": [&seeded.waiting] }),
+        ),
+        (
+            "POST",
             format!("{one}/grade"),
             json!({ "kind_right": true, "repo_right": true }),
         ),
@@ -1586,6 +1592,346 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
     worker.shutdown().await;
 }
 
+/// `POST /api/inbox/bulk` (#2893) on the web UI at `port`, as the owner, `token`: `action` on
+/// `ids`.
+async fn bulk(port: u16, token: &str, action: &str, ids: &[&str]) -> Response {
+    let body = json!({ "action": action, "ids": ids });
+    call(port, Some(token), "POST", "/api/inbox/bulk", body).await
+}
+
+/// The states of `ids` in `profile`'s Inbox, as kept.
+fn states(profile: &Profile, ids: &[&str]) -> Vec<State> {
+    let requests = Requests::load(profile).unwrap();
+    ids.iter()
+        .map(|id| requests.get(id).unwrap().state)
+        .collect()
+}
+
+/// One bulk call (#2893) acts on each request it names, once, and answers a result for each,
+/// in the order given: ignoring two of the three leaves the third as it was, and triaging two
+/// again clears their triage, as Triage again does. A body with an action it doesn't know, or
+/// IDs that aren't a list, is refused with 400, naming the field, and changes nothing.
+#[tokio::test]
+async fn a_bulk_call_acts_on_each_id_given_once_with_a_result_per_id() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let ignored = bulk(port, &token, "ignore", &[waiting, new]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+    assert_eq!(
+        ignored.body["results"],
+        json!([
+            { "id": waiting, "ok": true, "error": null },
+            { "id": new, "ok": true, "error": null },
+        ])
+    );
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Ignored, State::Ignored, State::Triaged]
+    );
+
+    let again = bulk(port, &token, "triage", &[waiting, fyi]).await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.body["results"].as_array().unwrap().len(), 2);
+    let kept = Requests::load(&profile).unwrap();
+    for id in [waiting, fyi] {
+        assert_eq!(kept.get(id).unwrap().state, State::New, "{id}");
+        assert!(kept.get(id).unwrap().triage.is_none(), "{id}");
+    }
+    assert_eq!(kept.get(new).unwrap().state, State::Ignored);
+
+    for (body, field) in [
+        (json!({ "action": "delete", "ids": [new] }), "action"),
+        (json!({ "action": "unignore", "ids": new }), "ids"),
+        (json!({ "action": "unignore", "ids": [3] }), "ids"),
+        (
+            json!({ "action": "unignore", "ids": [new], "all": true }),
+            "bulk.all",
+        ),
+    ] {
+        let refused = call(port, Some(&token), "POST", "/api/inbox/bulk", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(states(&profile, &[new]), [State::Ignored]);
+    agent.shutdown().await;
+}
+
+/// An ID a bulk call (#2893) names twice is acted on once, with one result: stopping ignoring
+/// a request given twice succeeds, where a second stop would be refused as not ignored.
+#[tokio::test]
+async fn a_duplicate_id_in_a_bulk_call_is_acted_on_once() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let waiting = &*seeded.waiting;
+
+    let ignored = bulk(port, &token, "ignore", &[waiting]).await;
+    assert_eq!(ignored.body["results"][0]["ok"], true, "{}", ignored.body);
+    let back = bulk(port, &token, "unignore", &[waiting, waiting]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(
+        back.body["results"],
+        json!([{ "id": waiting, "ok": true, "error": null }])
+    );
+    assert_eq!(states(&profile, &[waiting]), [State::Waiting]);
+    agent.shutdown().await;
+}
+
+/// A bulk call (#2893) refuses an ID that isn't in the Inbox on its own, with why in its
+/// result, and acts on the others it names.
+#[tokio::test]
+async fn an_unknown_id_in_a_bulk_call_is_refused_on_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new) = (&*seeded.waiting, &*seeded.new);
+
+    let ignored = bulk(port, &token, "ignore", &[waiting, "0000aaaa", new]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+    let results = ignored.body["results"].as_array().unwrap();
+    let oks: Vec<_> = results.iter().map(|r| (&r["id"], &r["ok"])).collect();
+    assert_eq!(
+        oks,
+        [
+            (&json!(waiting), &json!(true)),
+            (&json!("0000aaaa"), &json!(false)),
+            (&json!(new), &json!(true)),
+        ]
+    );
+    let error = results[1]["error"].as_str().unwrap();
+    assert!(error.contains("there is no request"), "{error}");
+    assert_eq!(
+        states(&profile, &[waiting, new]),
+        [State::Ignored, State::Ignored]
+    );
+    agent.shutdown().await;
+}
+
+/// Stopping ignoring in bulk (#2893), as the Inbox's Undo does, brings each ignored request
+/// back where its triage put it: one triaged act waits for the owner, one triaged fyi is
+/// triaged. A request named that isn't ignored is refused on its own, and stays as it was.
+#[tokio::test]
+async fn a_bulk_unignore_brings_ignored_requests_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let ignored = bulk(port, &token, "ignore", &[waiting, fyi]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+    assert_eq!(
+        states(&profile, &[waiting, fyi]),
+        [State::Ignored, State::Ignored]
+    );
+    let back = bulk(port, &token, "unignore", &[waiting, new, fyi]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let oks: Vec<_> = back.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, [true, false, true]);
+    let error = back.body["results"][1]["error"].as_str().unwrap();
+    assert!(error.contains("isn't ignored"), "{error}");
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+    agent.shutdown().await;
+}
+
+/// `POST /api/inbox/bulk` snoozing `ids` until `until` (#2621), on the web UI at `port`, as
+/// the owner, `token`.
+async fn snooze(port: u16, token: &str, until: Value, ids: &[&str]) -> Response {
+    let body = json!({ "action": "snooze", "ids": ids, "until": until });
+    call(port, Some(token), "POST", "/api/inbox/bulk", body).await
+}
+
+/// The IDs of `list`'s requests under `key`: `requests`, or `snoozed`.
+fn ids_in(list: &Value, key: &str) -> Vec<String> {
+    list[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {key} in {list}"))
+        .iter()
+        .map(|request| request["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A bulk snooze (#2621) takes each request out of the Inbox's list and its counts until its
+/// time, with a result per ID, and lists it apart with when it comes back; the snooze is kept
+/// across a restart of the agent, and once its time passes the request is back in the list on
+/// its own. A time that has passed, none, or `until` with another action is refused with 400,
+/// naming `until`, and changes nothing.
+#[tokio::test]
+async fn a_bulk_snooze_hides_requests_until_their_time_even_across_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+    let now_ms = proofkin::runs::unix_now() * 1000;
+    let soon_ms = now_ms + 5_000;
+    let later_ms = now_ms + HOUR * 1000;
+
+    let later = snooze(port, &token, json!(later_ms), &[waiting]).await;
+    assert_eq!(later.status, 200, "{}", later.body);
+    assert_eq!(
+        later.body["results"],
+        json!([{ "id": waiting, "ok": true, "error": null }])
+    );
+    let soon = snooze(port, &token, json!(soon_ms), &[fyi, "0000aaaa"]).await;
+    let oks: Vec<_> = soon.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap(), r["ok"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(oks, [(fyi, true), ("0000aaaa", false)]);
+
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new]);
+    assert_eq!(ids_in(&listed.body, "snoozed"), [waiting, fyi]);
+    assert_eq!(listed.body["snoozed"][0]["snoozed"]["until_ms"], later_ms);
+    let counts = &listed.body["counts"];
+    assert_eq!(
+        (&counts["waiting"], &counts["triaged"]),
+        (&json!(0), &json!(0))
+    );
+
+    for body in [
+        json!({ "action": "snooze", "ids": [new], "until": now_ms - 1000 }),
+        json!({ "action": "snooze", "ids": [new], "until": "tomorrow" }),
+        json!({ "action": "snooze", "ids": [new] }),
+        json!({ "action": "ignore", "ids": [new], "until": later_ms }),
+    ] {
+        let refused = call(port, Some(&token), "POST", "/api/inbox/bulk", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], "until", "{}", refused.body);
+    }
+    let kept = Requests::load(&profile).unwrap();
+    assert_eq!(kept.get(new).unwrap().snoozed, None);
+    assert_eq!(kept.get(new).unwrap().state, State::New);
+    agent.shutdown().await;
+
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert!(
+        ids_in(&listed.body, "snoozed").contains(&waiting.to_owned()),
+        "{}",
+        listed.body
+    );
+    let left = soon_ms.saturating_sub(proofkin::runs::unix_now() * 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(left + 1_100)).await;
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new, fyi]);
+    assert_eq!(ids_in(&listed.body, "snoozed"), [waiting]);
+    assert_eq!(listed.body["counts"]["triaged"], 1);
+    agent.shutdown().await;
+}
+
+/// A bulk unsnooze (#2621), the snooze's Undo, brings each snoozed request back into the
+/// Inbox's list and its counts at once, with a result per ID; one not snoozed is refused on its
+/// own.
+#[tokio::test]
+async fn a_bulk_unsnooze_brings_snoozed_requests_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let snoozed = snooze(port, &token, json!("activity"), &[waiting, fyi]).await;
+    assert_eq!(snoozed.status, 200, "{}", snoozed.body);
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new]);
+    assert_eq!(
+        listed.body["snoozed"][0]["snoozed"]["until_ms"],
+        Value::Null
+    );
+
+    let back = bulk(port, &token, "unsnooze", &[waiting, new, fyi]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let results = back.body["results"].as_array().unwrap();
+    let oks: Vec<_> = results.iter().map(|r| r["ok"].as_bool().unwrap()).collect();
+    assert_eq!(oks, [true, false, true]);
+    let error = results[1]["error"].as_str().unwrap();
+    assert!(error.contains("isn't snoozed"), "{error}");
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [waiting, new, fyi]);
+    assert_eq!(listed.body["snoozed"], json!([]));
+    assert_eq!(listed.body["counts"]["waiting"], 1);
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+    agent.shutdown().await;
+}
+
+/// The Inbox's list says how each source stands (#2621): whether it is on, when it last
+/// looked, and why that look failed, so a source that can't be read shows apart from an empty
+/// Inbox; when the sources' checkpoints can't be read, it lists none and says why, rather than
+/// seeming to read them all.
+#[tokio::test]
+async fn the_inbox_list_reports_a_source_that_failed_to_read() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    seed(&profile);
+    let looked = json!({
+        "teams": { "last": 1_800_000_000u64 },
+        "github": {
+            "last": 1_800_000_060u64,
+            "failures": 2,
+            "failed": {
+                "why": "GitHub answered 502 on github.com",
+                "at": 1_800_000_060u64,
+            },
+        },
+    });
+    let path = proofkin::inbox::sources::State::path(&profile);
+    std::fs::write(&path, looked.to_string()).unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["sources_error"], Value::Null);
+    let sources = listed.body["sources"].as_array().unwrap();
+    let named: Vec<_> = sources
+        .iter()
+        .map(|s| s["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(named, ["teams", "mail", "github", "azure-boards"]);
+    assert_eq!(sources[0]["checked_ms"], 1_800_000_000_000u64);
+    assert_eq!(sources[0]["error"], Value::Null);
+    assert_eq!(sources[1]["checked_ms"], Value::Null);
+    let github = &sources[2];
+    assert_eq!(
+        (&github["name"], &github["on"]),
+        (&json!("GitHub"), &json!(true))
+    );
+    assert_eq!(github["error"]["at_ms"], 1_800_000_060_000u64);
+    assert_eq!(github["error"]["partial"], false);
+    assert_eq!(
+        github["error"]["error"],
+        "GitHub answered 502 on github.com"
+    );
+    assert_eq!(sources[3]["on"], false);
+
+    std::fs::write(&path, "{ not json").unwrap();
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["sources"], json!([]));
+    assert!(listed.body["sources_error"].is_string(), "{}", listed.body);
+    agent.shutdown().await;
+}
+
 /// While the handlers can't be read, the Inbox's list offers only the verdicts as the right
 /// kind, and says why (`kinds_error`); a grade naming one of those verdicts is still saved,
 /// while one naming a handler's kind fails, saving nothing (#2564, review).
@@ -1802,6 +2148,38 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
     assert!(notice.contains(&approves), "{}", opted.body);
     let human = "Your organization may require a human reviewer";
     assert!(notice.contains(human), "{}", opted.body);
+
+    // #2622: widgets' own approving is set for it; Reset removes it, and refuses it once gone.
+    let origins = opted.body["handler"]["policy_origins"].as_array().unwrap();
+    let approve = origins.iter().find(|o| o["action"] == "approve").unwrap();
+    assert_eq!(
+        approve["repos"][0]["origin"]["shown"],
+        "Set for this repository"
+    );
+    let reset = "/api/inbox/actions/review/reset";
+    let widgets = json!({ "action": "approve", "repo": WIDGETS });
+    let back = call(port, owner, "POST", reset, widgets.clone()).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(
+        back.body["handler"]["actions"]["approve"],
+        json!({ "policy": "ask" })
+    );
+    let again = call(port, owner, "POST", reset, widgets).await;
+    assert_eq!((again.status, &again.body["field"]), (400, &json!("repo")));
+    let unknown = json!({ "action": "merge" });
+    let wrong = call(port, owner, "POST", reset, unknown).await;
+    assert_eq!(
+        (wrong.status, &wrong.body["field"]),
+        (400, &json!("action"))
+    );
+    let opt_in = json!({
+        "actions": {
+            "review": "practice",
+            "approve": { "policy": "ask", "repos": { WIDGETS: "auto" } },
+        },
+    });
+    let opted = call(port, owner, "PUT", "/api/inbox/actions/review", opt_in).await;
+    assert_eq!(opted.status, 200, "{}", opted.body);
 
     let kept = std::fs::read(Handlers::path(&profile)).unwrap();
     let deploy = |more: Value| {
@@ -2053,7 +2431,8 @@ async fn the_rule_of_two_api_previews_a_handlers_legs_and_each_handler_carries_t
 /// once live, its follow) and its own settings' defaults, with the places a handler may take
 /// requests in. The owner adds the handler from its built-in with where it takes requests and
 /// some of its settings; each setting a change gives changes only itself, and null puts one
-/// back at its default. Taken live, approving on its own in widgets, with its follow changed,
+/// back at its default. Taken live, with where its real posts go confirmed, approving on its own
+/// in widgets, with its follow changed,
 /// it answers the notice that her organization may require a human reviewer. A wrong mode,
 /// place or setting is refused, naming its field, and changes nothing. All of it is kept across
 /// a restart of the agent and goes by its policies as kept. Its follow of a pull request lists
@@ -2141,6 +2520,11 @@ async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api
         },
         "follow": { "until": "pull-request-merged", "every_mins": 30, "for_hours": 48, "max_runs": 3 },
     });
+    // Going live posts for real: it is confirmed with where its real posts go, as shown.
+    let unconfirmed = call(port, owner, "PUT", path, live.clone()).await;
+    assert_eq!(unconfirmed.status, 400, "{}", unconfirmed.body);
+    let mut live = live;
+    live["destination"] = unconfirmed.body["destination"].clone();
     let set = call(port, owner, "PUT", path, live).await;
     assert_eq!(set.status, 200, "{}", set.body);
     let notice = set.body["notice"].as_str().unwrap_or_default();
@@ -2243,6 +2627,87 @@ async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api
     let kept = Follows::load(&profile).unwrap().follows[0].clone();
     assert_eq!(kept.status, FollowStatus::Stopped);
     assert!(!kept.due(now + 3 * HOUR, false), "it looks no more");
+    agent.shutdown().await;
+}
+
+/// Going live posts for real (#2623): the handlers API lists where each handler's real posts
+/// would go, and as whom, and takes a practicing handler live only with that destination
+/// confirmed as it is now. Without it the change is refused (400, naming `destination`), and
+/// with one the owner was shown before its actions changed it is refused too (409); each
+/// refusal answers the current destination and changes nothing. With the current one it goes
+/// live. Changes that keep it practicing, or that it makes once live, need none.
+#[tokio::test]
+async fn going_live_through_the_api_is_refused_unless_the_current_destination_is_confirmed() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let path = "/api/inbox/actions/pr-review";
+    let add = json!({ "kind": "pr-review", "builtin": "pr-review" });
+    let added = call(port, owner, "POST", "/api/inbox/actions", add).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body["handler"]["mode"], "practice");
+    let destination = || async move {
+        let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        listed.body["handlers"][0]["destination"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let shown = destination().await;
+    assert!(shown.contains("Teams (reply), as "), "{shown}");
+    assert!(
+        shown.contains(&format!("{WIDGETS} (review, approve), as alice")),
+        "{shown}"
+    );
+
+    let file = std::fs::read(Handlers::path(&profile)).unwrap();
+    let missing = call(port, owner, "PUT", path, json!({ "mode": "live" })).await;
+    assert_eq!(missing.status, 400, "{}", missing.body);
+    assert_eq!(missing.body["field"], "destination", "{}", missing.body);
+    assert_eq!(missing.body["destination"], shown.as_str());
+    let error = missing.body["error"].as_str().unwrap();
+    assert!(error.contains("confirm where its real posts go"), "{error}");
+    let blank = json!({ "mode": "live", "destination": "  " });
+    let blank = call(port, owner, "PUT", path, blank).await;
+    assert_eq!(blank.status, 400, "{}", blank.body);
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), file);
+
+    // While it practices, the owner turns its review off: what they were shown is stale.
+    let practicing = json!({ "actions": { "reply": "auto", "review": "off", "approve": "ask" } });
+    let changed = call(port, owner, "PUT", path, practicing).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(changed.body["handler"]["mode"], "practice");
+    let current = destination().await;
+    assert_ne!(current, shown);
+    assert!(
+        current.contains(&format!("{WIDGETS} (approve), as alice")),
+        "{current}"
+    );
+    let file = std::fs::read(Handlers::path(&profile)).unwrap();
+    let stale = json!({ "mode": "live", "destination": shown });
+    let stale = call(port, owner, "PUT", path, stale).await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(stale.body["field"], "destination", "{}", stale.body);
+    assert_eq!(stale.body["destination"], current.as_str());
+    let error = stale.body["error"].as_str().unwrap();
+    assert!(error.contains("changed since you were shown it"), "{error}");
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), file);
+
+    let confirmed = json!({ "mode": "live", "destination": current });
+    let live = call(port, owner, "PUT", path, confirmed).await;
+    assert_eq!(live.status, 200, "{}", live.body);
+    assert_eq!(live.body["handler"]["mode"], "live");
+    let handlers = Handlers::load(&profile).unwrap();
+    assert_eq!(handlers.get("pr-review").unwrap().mode, Mode::Live);
+    let live_change = json!({ "settings": { "max_reviews_per_day": 2 } });
+    let changed = call(port, owner, "PUT", path, live_change).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let back = call(port, owner, "PUT", path, json!({ "mode": "practice" })).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(back.body["handler"]["mode"], "practice");
     agent.shutdown().await;
 }
 
@@ -2463,8 +2928,9 @@ fn proposed(request: &str, now: u64) -> Run {
 /// as is a grade of a change waiting for her sign-off (409), and none changes anything. She
 /// edits the text of a change waiting for her sign-off, whose SHA-256 changes with it, so that
 /// signing it off as she was shown it before is refused (409) and changes nothing, as is a
-/// sign-off naming no SHA-256 (400) or an edit of a title a reply doesn't have. Signed off as
-/// she was shown it, the change is tried once (here not posted, with no Work IQ sign-in) and
+/// sign-off naming no SHA-256 (400), both saying it changed (`"reason": "changed"`, #2623), or
+/// an edit of a title a reply doesn't have. Signed off as
+/// she was shown it, while its handler is there and live, the change is tried once (here not posted, with no Work IQ sign-in) and
 /// never again. She declines another, which then can't be signed off or declined again; a run
 /// or a proposal that isn't there is refused (404).
 #[tokio::test]
@@ -2480,6 +2946,12 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
     .unwrap();
     let (agent, port, token) = web_ui(home.path(), &profile).await;
     let owner = Some(token.as_str());
+    // Her review handler is there, live: a removed one's changes are never sent.
+    let actions = json!({ "comment": "ask", "reply": "ask", "review": "ask" });
+    let review = json!({ "kind": "review", "about": REVIEW_ABOUT, "actions": actions });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body["handler"]["mode"], "live", "{}", added.body);
     let proposal =
         |n: &str, answer: &str| format!("/api/inbox/runs/0c1d2e3f/proposals/{n}/{answer}");
     let kept = || std::fs::read(Runs::path(&profile)).unwrap();
@@ -2569,10 +3041,15 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
     assert_eq!(stale.status, 409, "{}", stale.body);
     let error = stale.body["error"].as_str().unwrap_or_default();
     assert!(error.contains("changed since you were shown it"), "{error}");
+    assert_eq!(stale.body["reason"], "changed", "{}", stale.body);
     let unnamed = call(port, owner, "POST", &proposal("2", "sign-off"), json!({})).await;
     assert_eq!(
-        (unnamed.status, &unnamed.body["field"]),
-        (400, &json!("digest"))
+        (
+            unnamed.status,
+            &unnamed.body["field"],
+            &unnamed.body["reason"]
+        ),
+        (400, &json!("digest"), &json!("changed"))
     );
     assert_eq!(kept(), before);
 
@@ -2616,5 +3093,215 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
         (unnumbered.status, &unnumbered.body["field"]),
         (400, &json!("n"))
     );
+    agent.shutdown().await;
+}
+
+/// #2623's standing approvals through the web UI's API: a card waiting for a sign-off says
+/// whether one may be granted with it, a review in widgets offering "Approve and always allow
+/// review in github.com/contoso-labs/widgets for 30 days" and a reply none (a new audience). A
+/// sign-off with `always` of the reply is refused (409) before anything is signed off. A
+/// standing approval granted lists with its scope and end, 30 days after it was granted;
+/// revoked, it lists no more, and revoking it again is 404. Only the owner's session reaches
+/// them.
+#[tokio::test]
+async fn standing_approvals_are_offered_listed_and_revoked_through_the_inbox_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let now = proofkin::runs::unix_now();
+    Runs::update(&profile, |runs| {
+        runs.runs.push(proposed(&seeded.waiting, now));
+        Ok(())
+    })
+    .unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let review = json!({ "kind": "review", "about": REVIEW_ABOUT, "actions": { "review": "ask" } });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let route = "/api/inbox/standing-approvals";
+    for (method, path) in [
+        ("GET", route.to_owned()),
+        ("DELETE", format!("{route}/0a1b2c3d")),
+    ] {
+        let denied = call(port, None, method, &path, Value::Null).await;
+        assert_eq!(denied.status, 401, "{method} {path}: {}", denied.body);
+    }
+
+    // The cards say whether a standing approval may be granted with their sign-off.
+    let listed = call(port, owner, "GET", "/api/inbox/runs", Value::Null).await;
+    let proposals = &listed.body["runs"][0]["proposals"];
+    let reply = &proposals[1]["acted"]["standing"];
+    assert_eq!(
+        (&reply["offer"], &reply["never"]),
+        (&json!(false), &json!("new-audience"))
+    );
+    let offered = &proposals[2]["acted"]["standing"];
+    let label = format!("Approve and always allow review in {WIDGETS} for 30 days");
+    assert_eq!(
+        (&offered["offer"], &offered["label"]),
+        (&json!(true), &json!(label))
+    );
+    assert_eq!(proposals[0]["acted"]["standing"], Value::Null);
+
+    // `always` on a reply is refused before anything is signed off.
+    let kept = || std::fs::read(Runs::path(&profile)).unwrap();
+    let before = kept();
+    let digest = proposals[1]["acted"]["digest"].clone();
+    let sign = |always: Value| json!({ "digest": digest, "always": always });
+    let path = "/api/inbox/runs/0c1d2e3f/proposals/2/sign-off";
+    let wrong = call(port, owner, "POST", path, sign(json!("yes"))).await;
+    assert_eq!(
+        (wrong.status, &wrong.body["field"]),
+        (400, &json!("always"))
+    );
+    let refused = call(port, owner, "POST", path, sign(json!(true))).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let error = refused.body["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("no standing approval"), "{error}");
+    assert_eq!(kept(), before);
+
+    // Granted with the review's sign-off, it lists with its scope and end, until revoked.
+    Runs::update(&profile, |runs| {
+        let acted = runs.runs[0].proposals[2].acted.as_mut().unwrap();
+        acted.status = Status::Failed;
+        let digest = acted.change.as_ref().unwrap().digest();
+        acted.signed_off = Some(SignedOff {
+            digest,
+            at: now,
+            standing: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let granted = standing::grant(&profile, "0c1d2e3f", 3, now).unwrap();
+    let answer = call(port, owner, "GET", route, Value::Null).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let listed = &answer.body["standing"];
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{}", answer.body);
+    assert_eq!(
+        (&listed[0]["id"], &listed[0]["action"], &listed[0]["repo"]),
+        (&json!(granted.id), &json!("review"), &json!(WIDGETS))
+    );
+    let lasts =
+        listed[0]["expires_ms"].as_u64().unwrap() - listed[0]["granted_ms"].as_u64().unwrap();
+    assert_eq!(lasts, 30 * 24 * HOUR * 1000);
+    let one = format!("{route}/{}", granted.id);
+    let revoked = call(port, owner, "DELETE", &one, Value::Null).await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert_eq!(revoked.body["revoked"]["id"], json!(granted.id));
+    assert_eq!(revoked.body["standing"], json!([]));
+    let again = call(port, owner, "DELETE", &one, Value::Null).await;
+    assert_eq!(again.status, 404, "{}", again.body);
+    agent.shutdown().await;
+}
+
+/// #2622: the settings history answers only the owner's session. A handler's policies changed
+/// in the web UI are listed newest first, by "you" from "web UI", with the policies before and
+/// after; only the last change can be restored, and the others say why not. Restoring one
+/// whose policies were changed again since is refused (409) and changes nothing; restoring the
+/// last sets the earlier policies back and is listed as a change of its own; a change the
+/// history doesn't have is 404.
+#[tokio::test]
+async fn the_settings_history_lists_a_handlers_changes_and_restores_only_the_last() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let _seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let history = "/api/settings/history?setting=handler.review.policies";
+    let restore = "/api/settings/history/restore";
+    for (method, path) in [("GET", history), ("POST", restore)] {
+        let body = json!({ "setting": "handler.review.policies", "change": 1 });
+        let denied = call(port, None, method, path, body).await;
+        assert_eq!(denied.status, 401, "{method} {path}: {}", denied.body);
+    }
+    let review = json!({
+        "kind": "review",
+        "about": "Someone asks Alice to review a pull request",
+        "actions": { "review": "practice" },
+    });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let practice = added.body["handler"]["actions"].clone();
+    let asking = json!({ "actions": { "review": "ask" } });
+    let set = call(port, owner, "PUT", "/api/inbox/actions/review", asking).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let asks = set.body["handler"]["actions"].clone();
+
+    let listed = call(port, owner, "GET", history, Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["keep"], 20);
+    let setting = &listed.body["settings"][0];
+    assert_eq!(setting["setting"], "handler.review.policies");
+    let changes = setting["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{}", listed.body);
+    let (last, first) = (&changes[0], &changes[1]);
+    assert_eq!(
+        (&last["by_shown"], &last["via_shown"]),
+        (&json!("you"), &json!("web UI"))
+    );
+    assert_eq!(
+        (&last["before"]["actions"], &last["after"]["actions"]),
+        (&practice, &asks)
+    );
+    assert_eq!(first["before"], Value::Null);
+    assert_eq!(
+        (&last["restorable"], &first["restorable"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(
+        first["why_not"]
+            .as_str()
+            .unwrap()
+            .contains("changed again since")
+    );
+
+    let kept = std::fs::read(Handlers::path(&profile)).unwrap();
+    let older = json!({ "setting": "handler.review.policies", "change": first["id"] });
+    let refused = call(port, owner, "POST", restore, older).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.body["error"],
+        "it was changed again since, by you (web UI): restore that change first"
+    );
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), kept);
+    let gone = json!({ "setting": "handler.review.policies", "change": 99 });
+    let missing = call(port, owner, "POST", restore, gone).await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+
+    let back = json!({ "setting": "handler.review.policies", "change": last["id"] });
+    let restored = call(port, owner, "POST", restore, back).await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+    let changes = restored.body["settings"][0]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["restores"], last["id"]);
+    assert_eq!(changes[0]["after"]["actions"], practice);
+    let handlers = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    assert_eq!(handlers.body["handlers"][0]["actions"], practice);
+
+    // A change that removed the handler still holds, but is listed as not restorable, saying
+    // why, and its restore is refused: the handler is added again instead.
+    let removed = call(
+        port,
+        owner,
+        "DELETE",
+        "/api/inbox/actions/review",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let listed = call(port, owner, "GET", history, Value::Null).await;
+    let removal = &listed.body["settings"][0]["changes"][0];
+    assert_eq!(removal["after"], Value::Null, "{}", listed.body);
+    assert_eq!(removal["restorable"], false);
+    assert_eq!(
+        removal["why_not"],
+        "that change removed the handler \"review\": add it again instead"
+    );
+    let again = json!({ "setting": "handler.review.policies", "change": removal["id"] });
+    let refused = call(port, owner, "POST", restore, again).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.body["error"], removal["why_not"]);
     agent.shutdown().await;
 }

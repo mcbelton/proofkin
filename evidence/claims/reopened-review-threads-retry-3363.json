@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-REOPENED-REVIEW-THREADS-RETRY",
+      "area": "pull-requests",
+      "claim": "When the boss can't open again a resolved review thread someone commented on after a round's resolving reply, it doesn't merge, its card says it couldn't open the thread rather than that it did, and on its next pass it opens the thread again for the step's next round (#3363).",
+      "tests": [
+        "pull_reviews::when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again"
+      ]
+    }
+  ]
+}

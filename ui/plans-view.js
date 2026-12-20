@@ -37,18 +37,23 @@ const plansView = (() => {
   const ZOOMS = [1, 1.25, 1.5, 2, 3];
   /// The width the view is laid out for while it can't be measured (it isn't shown yet).
   const WIDTH = 760;
-  /// A status's icon beside its words, in 12 × 12, as the plan view's cards draw it: a check, a
-  /// cross, a play mark, a clock, a pause mark, a struck circle, a turning arrow; a flag for a
-  /// wait no plan will meet, a power sign for a peer that is offline, and a dash for any other (a
-  /// peer that runs no plan step).
+  /// A status's icon beside its words, in 12 × 12, as the plan view's cards draw it (the shape
+  /// of its chip's glyph): a check, a cross, a play mark, three dots, a pause mark, a struck
+  /// circle, a turning arrow, a clock run a quarter, a broken line, an exclamation mark, a dashed
+  /// circle; a flag for a wait no plan will meet, a power sign for a peer that is offline, and a
+  /// dash for any other (a peer that runs no plan step).
   const ICONS = {
     done: "M2.5 6.5 L5 9 L9.5 3.5",
     failed: "M3 3 L9 9 M9 3 L3 9",
     running: "M3.5 2.5 L9.5 6 L3.5 9.5 Z",
-    waiting: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 3.5 V6 L8 7.5",
+    waiting: "M2.5 6 h0.01 M6 6 h0.01 M9.5 6 h0.01",
     paused: "M4.5 2.5 V9.5 M7.5 2.5 V9.5",
     cancelled: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M2.8 9.2 L9.2 2.8",
     resumed: "M10 6 A4 4 0 1 1 8.8 3.2 M9.2 1 V3.6 H6.6",
+    timed_out: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 1.5 V6 H10.5",
+    lost_contact: "M7 1.5 L4 6 H8 L5 10.5",
+    needs_you: "M6 2 V7.5 M6 9.5 V10",
+    cancelling: "M6 1.5 A4.5 4.5 0 0 1 9.2 2.8 M10.5 6 A4.5 4.5 0 0 1 9.2 9.2 M6 10.5 A4.5 4.5 0 0 1 2.8 9.2 M1.5 6 A4.5 4.5 0 0 1 2.8 2.8",
     held: "M3 10.5 V1.5 M3 2 H9.5 L7.5 4.5 L9.5 7 H3",
     offline: "M6 1.5 V6 M3.2 3.7 A4 4 0 1 0 8.8 3.7",
     other: "M5 6 H7",
@@ -196,8 +201,13 @@ const plansView = (() => {
   /// The waits no plan will meet that hold plan node `n`, by name: "Held by wait: #1053".
   const heldText = (n, names) => (n.heldBy.length ? `Held by ${andList(n.heldBy.map((key) => names.get(key)))}` : null);
 
-  /// Plan node `n`'s steps counted by status: "3 steps: 1 done, 1 running, 1 waiting".
-  const countsText = (n) => `${plural(n.total, "step")}: ${n.counts.map((c) => `${c.count} ${c.status}`).join(", ")}`;
+  /// Plan node `n`'s steps counted by status: "3 steps: 1 done, 1 running, 1 needs you", each
+  /// status in words as every roll-up of statuses says it (ui/app/12-status.js).
+  const countsText = (n) => {
+    const counted = (c) => (typeof statusCounted === "function" && typeof statusEntry === "function" && statusEntry(c.status)
+      ? statusCounted(c.status, c.count) : `${c.count} ${c.status}`);
+    return `${plural(n.total, "step")}: ${n.counts.map(counted).join(", ")}`;
+  };
 
   /// A plan's running step and the peer it runs on: "impl: running on belton-devbox", the peer
   /// by the name you show it by (#1890).

@@ -4,12 +4,14 @@ name: windows
 # queue's batch branches (proofkin/queue/**), nightly, by hand and when a pull request gets the
 # `windows` label.
 #
-# The tests run in two halves at once, each in a job of its own, and fmt and clippy once, in
-# another; then test-windows checks the claims on both halves' results (#2059). It has the name
+# The tests run in three parts at once, each in a job of its own, and fmt and clippy once, in
+# another; then test-windows checks the claims on every part's results (#2059). It has the name
 # of the one job that ran them all before, so a check named test-windows still stands for all
-# of the Windows tests. On a pull request and a batch branch, wait-for-test-windows keeps a
-# check running until test-windows starts, so the head's checks never all look finished before
-# it.
+# of the Windows tests. The parts split the tests by the times main's last run recorded (#2883):
+# test-windows records each test's time, save-test-times keeps them in the Actions cache from
+# main, and test-windows-times hands the latest to every part. On a pull request and a batch
+# branch, wait-for-test-windows keeps a check running until test-windows starts, so the head's
+# checks never all look finished before it.
 run-name: >-
   Windows tests: ${{ github.event_name == 'pull_request'
   && format('{0} (#{1})', github.event.pull_request.title, github.event.pull_request.number)
@@ -31,7 +33,7 @@ on:
   workflow_call:
 
 jobs:
-  # fmt and clippy, once: the halves below run only the tests.
+  # fmt and clippy, once: the parts below run only the tests.
   fmt-clippy:
     if: >-
       github.event_name != 'pull_request'
@@ -84,26 +86,83 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --all-targets --locked -- -D warnings
 
-  # The tests in two halves at once, each in a job of its own: nextest's --partition count:1/2
-  # and count:2/2 share each test binary's tests between them.
-  test-windows-half:
-    name: test-windows (half ${{ matrix.half }})
+  # The latest per-test times a run on main recorded, which save-test-times keeps in the Actions
+  # cache, for the parts below to split the tests by (#2883). Pushes to main, pull requests and
+  # batch branches all read main's caches. One job restores them and hands the same file to
+  # every part, so a save on main while the parts start can't give two parts different splits.
+  # It never fails a run: without times (found isn't true) the parts split the tests by name.
+  test-windows-times:
     if: >-
       github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
       && contains(github.event.pull_request.labels.*.name, 'windows'))
-    strategy:
-      # Both halves run to the end, so test-windows has every test's result.
-      fail-fast: false
-      matrix:
-        half: [1, 2]
+    # A group of its own, keyed as the parts' are: a newer run's cancels an older run's still
+    # restoring, whose parts then don't start, so they can't start after the newer run's parts
+    # and cancel them.
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
         && github.run_id || github.event.pull_request.number
         || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
-        || github.sha }}-half-${{ matrix.half }}
+        || github.sha }}-times
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      found: ${{ steps.hand.outcome == 'success' }}
+    steps:
+      # No cache has this run's key: the latest of main's (restore-keys) is restored.
+      - name: Restore main's latest test times
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: test-times
+          key: windows-test-times-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-test-times-
+      - name: Hand them to the parts
+        id: hand
+        if: steps.restore.outputs.cache-matched-key != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-test-times-from-main
+          path: test-times/windows.json
+          if-no-files-found: error
+
+  # The tests in three parts at once, each in a job of its own, split by main's latest test
+  # times: the longest test first, each to the part with the least time so far, and a test
+  # without a time counts the median (scripts/evidence.py --partition time:K/3). Without times,
+  # as until main's first run records them, by name: nextest's count:K/3. Three, not two: on
+  # 12-16 the halves took 27.9 and 20.8 minutes, so even balanced, each half would take about
+  # 24, over the 22 minutes #2883 aims for.
+  test-windows-part:
+    name: test-windows (part ${{ matrix.part }})
+    needs: test-windows-times
+    # Though test-windows-times failed: then the parts split the tests by name. Not when a newer
+    # run cancelled it: this run is superseded, and its parts would cancel the newer run's.
+    if: >-
+      !cancelled() && needs.test-windows-times.result != 'cancelled'
+      && (github.event_name != 'pull_request'
+      || (github.event.action == 'labeled' && github.event.label.name == 'windows')
+      || (github.event.action != 'labeled'
+      && contains(github.event.pull_request.labels.*.name, 'windows')))
+    strategy:
+      # Every part runs to the end, so test-windows has every test's result.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    concurrency:
+      group: >-
+        windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-part-${{ matrix.part }}
       cancel-in-progress: >-
         ${{ github.event_name == 'pull_request'
         || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
@@ -123,8 +182,8 @@ jobs:
         with:
           components: clippy, rustfmt
       # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
-      # restored on pull requests (docs/troubleshooting.md, "How long CI takes"). Both halves
-      # build the same tests, so they share one cache, under the key of the job that ran them
+      # restored on pull requests (docs/troubleshooting.md, "How long CI takes"). Every part
+      # builds the same tests, so they share one cache, under the key of the job that ran them
       # all before.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -136,27 +195,33 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      # The half's tests, as evidence.py runs them all: nextest's evidence profile, as many at
-      # once as before. test-windows matches the claims on both halves' results.
-      - name: Tests (half ${{ matrix.half }} of 2)
+      - name: Main's latest test times
+        if: needs.test-windows-times.outputs.found == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-test-times-from-main
+          path: test-times
+      # The part's tests, as evidence.py runs them all: nextest's evidence profile, as many at
+      # once as before. test-windows matches the claims on every part's results.
+      - name: Tests (part ${{ matrix.part }} of 3)
         timeout-minutes: 50
-        run: python scripts/evidence.py --no-gates --partition count:${{ matrix.half }}/2
+        run: python scripts/evidence.py --no-gates --partition time:${{ matrix.part }}/3 --times test-times/windows.json
       - name: Show test failures
         if: failure() || cancelled()
         run: tail -n 120 target/evidence/logs/test.log || true
-      # nextest's JUnit file, which test-windows reads, and the half's log.
-      - name: Upload the half's results
+      # nextest's JUnit file, which test-windows reads, and the part's log.
+      - name: Upload the part's results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-tests-${{ matrix.half }}
+          name: windows-tests-${{ matrix.part }}
           path: |
             target/nextest/evidence/junit.xml
             target/evidence/logs/test.log
 
   # On a pull request or a push to a merge-queue batch branch, a check of the run that runs
   # until test-windows's is on it. GitHub adds the check run of a job that needs others only
-  # once they finished, so between the halves' end and test-windows's start every check on the
+  # once they finished, so between the parts' end and test-windows's start every check on the
   # head has finished: a boss on a release before #2059, which doesn't wait for a job yet to
   # start, or a merge that reads only the head's checks (a merge-queue batch, or one without
   # the step's peer) could merge then, without the claims. It ends once GitHub lists test-windows on the run (queued, running,
@@ -214,16 +279,20 @@ jobs:
           done
           echo "::warning::test-windows wasn't on the run after 110 minutes: no longer waiting for it"
 
-  # The claims on both halves' results, with the report, summary and artifact the one job that
-  # ran all the tests had. Whenever the halves ran, passed or failed; not when one was
-  # cancelled, as a later run for the pull request cancels them: that run's test-windows counts.
+  # The claims on every part's results, with the report, summary and artifact the one job that
+  # ran all the tests had. It runs on every event the parts run for, whatever they and
+  # fmt-clippy ended with (#2883), and fails unless every one of them passed: a failed,
+  # cancelled or skipped part fails it, so a check named test-windows never passes, nor is
+  # skipped (which branch protection takes as passed), without every test's result. GitHub
+  # gives a matrix job's needs result success only when every part passed. It also records
+  # each test's time for the next runs' split.
   test-windows:
-    needs: [fmt-clippy, test-windows-half]
+    needs: [fmt-clippy, test-windows-part]
     if: >-
-      !cancelled()
-      && (needs.fmt-clippy.result == 'success' || needs.fmt-clippy.result == 'failure')
-      && (needs.test-windows-half.result == 'success'
-      || needs.test-windows-half.result == 'failure')
+      always() && (github.event_name != 'pull_request'
+      || (github.event.action == 'labeled' && github.event.label.name == 'windows')
+      || (github.event.action != 'labeled'
+      && contains(github.event.pull_request.labels.*.name, 'windows')))
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
@@ -235,29 +304,33 @@ jobs:
         || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
     permissions:
       contents: read
-    # On Windows, as the halves: the claims' evidence for one OS counts where it runs.
+    # On Windows, as the parts: the claims' evidence for one OS counts where it runs.
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
       run:
         shell: bash
+    # Whether it uploaded the tests' times, for save-test-times.
+    outputs:
+      times: ${{ steps.times.outcome }}
     steps:
       - uses: actions/checkout@v7
-      - name: Download both halves' results
+      - name: Download every part's results
         uses: actions/download-artifact@v8
         with:
           pattern: windows-tests-*
           path: target/windows-tests
-      # Each half's log goes in the report's artifact, as the one job's log did.
-      - name: The halves' logs
+      # Each part's log goes in the report's artifact, as the one job's log did.
+      - name: The parts' logs
         run: |
           mkdir -p target/evidence/logs
-          for half in 1 2; do
-            log="target/windows-tests/windows-tests-$half/evidence/logs/test.log"
-            if [ -f "$log" ]; then cp "$log" "target/evidence/logs/test-$half.log"; fi
+          for part in 1 2 3; do
+            log="target/windows-tests/windows-tests-$part/evidence/logs/test.log"
+            if [ -f "$log" ]; then cp "$log" "target/evidence/logs/test-$part.log"; fi
           done
-      # fmt and clippy's results as its gates, and the claims matched on both halves' tests: it
-      # fails naming each test that failed in either half, and each half that left no results.
+      # fmt and clippy's results as its gates, and the claims matched on every part's tests: it
+      # fails naming each test that failed in any part, and each part that left no results.
+      # With every part's results read, it saves each test's time (--save-times).
       - name: Evidence (gates, tests, claims)
         env:
           FMT: ${{ needs.fmt-clippy.outputs.fmt }}
@@ -265,21 +338,32 @@ jobs:
         run: |
           python scripts/evidence.py --no-gates --gate "fmt=$FMT" --gate "clippy=$CLIPPY" \
             --test-output target/windows-tests/windows-tests-1/nextest/evidence/junit.xml \
-            --test-output target/windows-tests/windows-tests-2/nextest/evidence/junit.xml
-      # A job it needs that failed fails it too, though its results passed.
+            --test-output target/windows-tests/windows-tests-2/nextest/evidence/junit.xml \
+            --test-output target/windows-tests/windows-tests-3/nextest/evidence/junit.xml \
+            --save-times target/test-times/windows.json
+      # The tests' times, though some failed: save-test-times keeps them from main.
+      - name: Upload the tests' times
+        id: times
+        if: ${{ !cancelled() && hashFiles('target/test-times/windows.json') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-test-times
+          path: target/test-times/windows.json
+      # A job it needs that didn't pass fails it too, though its results passed, and in a
+      # cancelled run.
       - name: The jobs it needs
-        if: ${{ !cancelled() }}
+        if: always()
         env:
           FMT_CLIPPY: ${{ needs.fmt-clippy.result }}
-          HALVES: ${{ needs.test-windows-half.result }}
+          PARTS: ${{ needs.test-windows-part.result }}
         run: |
           failed=0
           if [ "$FMT_CLIPPY" != success ]; then
             echo "::error::fmt-clippy ended: $FMT_CLIPPY"
             failed=1
           fi
-          if [ "$HALVES" != success ]; then
-            echo "::error::a half of the tests (test-windows-half) ended: $HALVES"
+          if [ "$PARTS" != success ]; then
+            echo "::error::a part of the tests (test-windows-part) ended: $PARTS"
             failed=1
           fi
           exit "$failed"
@@ -288,7 +372,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: evidence-report-windows
-          # The report and logs, not the halves' results.
+          # The report and logs, not the parts' results.
           path: |
             target/evidence/report.*
             target/evidence/logs/
@@ -311,32 +395,93 @@ jobs:
             cat "$cut" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  report-failure:
+  # On main (a push, the nightly run or one by hand), the tests' times test-windows recorded, in
+  # the Actions cache under a key of this run's, where test-windows-times finds the latest for
+  # the next runs: they split the tests by them (#2883). Never for a pull request or another
+  # branch, so only main's times are ever restored.
+  save-test-times:
     needs: test-windows
-    if: failure() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
-    runs-on: ubuntu-latest
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.test-windows.outputs.times == 'success'
     permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download the tests' times
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-test-times
+          path: test-times
+      - name: Save them for the next runs
+        uses: actions/cache/save@v5
+        with:
+          path: test-times
+          key: windows-test-times-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # A failure on main (a push, the nightly run or a run by hand on main), never on a pull
+  # request: opens the issue, or comments on it if it is open. A job GitHub cancelled at its
+  # time limit is reported too, and a person's cancellation is not, as in ci.yml (#3120).
+  # test-windows fails when a part was cancelled or skipped, so CANCELLED_ONLY reads the jobs
+  # it needs: no part and not fmt-clippy failed, and one was cancelled or skipped.
+  report-failure:
+    needs: [fmt-clippy, test-windows-part, test-windows]
+    if: >-
+      always() && (failure() || contains(needs.*.result, 'cancelled'))
+      && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py.
+    permissions:
+      actions: read
+      checks: read
+      contents: read
       issues: write
     concurrency: windows-failure-issue
     steps:
+      - uses: actions/checkout@v7
+        if: always()
+        with:
+          sparse-checkout: scripts/ci_cancelled.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Download Windows evidence if available
+        if: always()
         uses: actions/download-artifact@v8
         with:
           pattern: evidence-report-windows
           merge-multiple: true
           path: windows-evidence
       - name: Open or update the Windows CI issue
-        if: ${{ !cancelled() }}
+        if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CANCELLED_ONLY: >-
+            ${{ needs.fmt-clippy.result != 'failure' && needs.test-windows-part.result != 'failure'
+            && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) }}
         run: |
+          if ! cancelled=$(python3 scripts/ci_cancelled.py); then
+            if [[ "$CANCELLED_ONLY" == true ]]; then
+              echo "::error::Could not tell whether GitHub or a person cancelled a job of this run."
+              exit 1
+            fi
+            echo "::warning::Could not read this run's cancelled jobs: the issue names none."
+            cancelled=''
+          fi
+          if [[ "$CANCELLED_ONLY" == true && -z "$cancelled" ]]; then
+            echo "No job failed or ran past its time limit: a person cancelled it. Nothing to report."
+            exit 0
+          fi
           title='Windows CI is failing on main'
           body="$RUNNER_TEMP/windows-ci-failure.md"
           report=windows-evidence/report.json
           {
             printf '[Windows CI run](%s/%s/actions/runs/%s)\n\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            if [[ -n "$cancelled" ]]; then
+              printf '%s\n\n' "$cancelled"
+            fi
             if [[ -f "$report" ]]; then
               jq -r '
                 if (.failed_tests | length) > 0 then

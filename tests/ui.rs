@@ -80,6 +80,39 @@ impl Response {
     }
 }
 
+/// `GET path` of a state the web UI keeps and answers from at once (#3180, such as /api/ops),
+/// once it was worked out again after this call began (`?refresh=1`), so it has what the test
+/// changed before.
+async fn fresh_state(port: u16, token: &str, path: &str) -> Value {
+    let host = format!("127.0.0.1:{port}");
+    let refresh = format!(
+        "{path}{}refresh=1",
+        if path.contains('?') { '&' } else { '?' }
+    );
+    let asked = request(port, "GET", &refresh, &host, Some(token), None).await;
+    assert_eq!(asked.status, 200, "GET {refresh}: {}", asked.body);
+    settled_state(port, token, path).await
+}
+
+/// `GET path` of a state the web UI keeps (#3180) once it has one and no refresh of it runs.
+async fn settled_state(port: u16, token: &str, path: &str) -> Value {
+    let host = format!("127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = request(port, "GET", path, &host, Some(token), None).await;
+        assert_eq!(answer.status, 200, "GET {path}: {}", answer.body);
+        let state = answer.json();
+        if state["state_refreshing"] == false && !state["state_at_ms"].is_null() {
+            return state;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "GET {path} never settled: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn request(
     port: u16,
     method: &str,
@@ -4048,6 +4081,79 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
     agent.shutdown().await;
 }
 
+/// #3180: with 1,000 kept runs, `GET /api/runs?limit=20` answers the newest 20 within 100 ms,
+/// from the runs' index rather than a read of every record, with the total of them all; and
+/// without a limit it still answers every run, newest first. A run saved after the server
+/// started is listed too.
+#[tokio::test]
+async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
+    use proofkin::plan::{Plan, StepState};
+    use proofkin::runs::RunRecord;
+    let _timed = TIMED.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("profiles");
+    let runs = Profile::open_in(&root, "boss").unwrap().runs_dir();
+    let text = "work @worker Do it";
+    let plan = Plan::parse(text).unwrap();
+    let states = std::collections::BTreeMap::from([("work".to_owned(), StepState::Waiting)]);
+    let save = |n: u64| {
+        let mut run = RunRecord::new("boss", "id", text, &plan, &states, n);
+        run.id = format!("run-{n:04}");
+        run.plan = Some(n);
+        run.save(&runs).unwrap();
+    };
+    for n in 1..=1000 {
+        save(n);
+    }
+
+    let (agent, port, token) = ui_of(&root, "boss").await;
+    let host = format!("127.0.0.1:{port}");
+    let get = |path: &'static str| {
+        let (host, token) = (host.clone(), token.clone());
+        async move {
+            let started = std::time::Instant::now();
+            let answer = request(port, "GET", path, &host, Some(&token), None).await;
+            assert_eq!(answer.status, 200, "{path}: {}", answer.body);
+            (answer.json(), started.elapsed())
+        }
+    };
+    // The first answer waits for the index to be read once.
+    let (first, _) = get("/api/runs?limit=20").await;
+    let ids = |page: &Value| -> Vec<String> {
+        page["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let newest: Vec<String> = (981..=1000).rev().map(|n| format!("run-{n:04}")).collect();
+    assert_eq!(ids(&first), newest);
+    assert_eq!(
+        (first["total"].clone(), first["next"].clone()),
+        (json!(1000), json!("run-0981"))
+    );
+    // The fastest of a few, so a busy test machine's pause alone doesn't fail it.
+    let mut fastest = Duration::MAX;
+    for _ in 0..5 {
+        let (page, took) = get("/api/runs?limit=20").await;
+        assert_eq!(page["runs"], first["runs"]);
+        fastest = fastest.min(took);
+    }
+    assert!(fastest < Duration::from_millis(100), "took {fastest:?}");
+
+    save(1001);
+    let (all, _) = get("/api/runs").await;
+    let listed = ids(&all);
+    assert_eq!(listed.len(), 1001);
+    assert_eq!(
+        (listed[0].as_str(), listed[1000].as_str()),
+        ("run-1001", "run-0001")
+    );
+    assert_eq!(all["next"], Value::Null);
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_now() {
     use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
@@ -4290,7 +4396,7 @@ async fn the_page_and_its_assets_match_the_agents_version() {
 
     let page = request(port, "GET", "/", &host, None, None).await;
     assert_eq!(page.status, 200);
-    assert!(page.headers.contains("cache-control: no-store"));
+    assert!(page.headers.contains("cache-control: no-cache"));
     let meta = format!(r#"<meta name="proofkin-version" content="{version}">"#);
     assert!(page.body.contains(&meta));
     assert!(page.body.contains(r#"id="update-banner" hidden>"#));
@@ -4304,8 +4410,354 @@ async fn the_page_and_its_assets_match_the_agents_version() {
     assert!(page.body.contains(&script_tag));
     let script = request(port, "GET", &app, &host, None, None).await;
     assert_eq!(script.status, 200);
-    assert!(script.headers.contains("cache-control: no-store"));
+    assert!(
+        script
+            .headers
+            .contains("cache-control: public, max-age=31536000, immutable")
+    );
     assert!(script.body.contains("function checkUiUpdate("));
+    agent.shutdown().await;
+}
+
+/// `GET path` with `Accept-Encoding: accept`: the response's lowercased head and its raw
+/// body, which may be compressed.
+async fn get_encoded(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    accept: &str,
+) -> (String, Vec<u8>) {
+    let (head, body) = get_with(port, path, token, &[("Accept-Encoding", accept)]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {head}");
+    (head.to_ascii_lowercase(), body)
+}
+
+/// `GET path` with `headers`: the response's head as it came, status line first, and its raw
+/// body.
+async fn get_with(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (String, Vec<u8>) {
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        req += &format!("{name}: {value}\r\n");
+    }
+    if let Some(token) = token {
+        req += &format!("Authorization: Bearer {token}\r\n");
+    }
+    req += "\r\n";
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response");
+    let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+    (head, raw[end + 4..].to_vec())
+}
+
+/// The `ETag` in a response's `head`, as it came.
+fn etag_in(head: &str) -> String {
+    head.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("etag")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| panic!("no ETag: {head}"))
+}
+
+/// #3183: a built-in script asked for with this release's version comes compressed, in at most
+/// 30% of its size, and is kept for good (`immutable`); asked for without the version or with
+/// another one, it is revalidated (`no-cache`), never kept as immutable.
+#[tokio::test]
+async fn a_versioned_script_is_compressed_and_immutable_and_any_other_version_is_revalidated() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let app = format!("/app.js?v={}", env!("CARGO_PKG_VERSION"));
+
+    let (_, plain) = get_encoded(port, &app, None, "identity").await;
+    let (head, packed) = get_encoded(port, &app, None, "br, gzip").await;
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert!(
+        head.contains("cache-control: public, max-age=31536000, immutable"),
+        "{head}"
+    );
+    assert!(!head.contains("no-store"), "{head}");
+    assert!(
+        packed.len() * 10 <= plain.len() * 3,
+        "{} of {} bytes",
+        packed.len(),
+        plain.len()
+    );
+
+    for path in ["/app.js", "/app.js?v=0.0.1", "/app.css?x=1"] {
+        let (head, _) = get_encoded(port, path, None, "br, gzip").await;
+        assert!(head.contains("cache-control: no-cache"), "{path}: {head}");
+        assert!(!head.contains("immutable"), "{path}: {head}");
+    }
+    agent.shutdown().await;
+}
+
+/// #3183: the page is revalidated on every visit (`no-cache`) by its weak `ETag`, the same in
+/// every encoding: asked with it in `If-None-Match`, it answers `304` without a body. It asks
+/// for every script and style by this release's version, each kept as immutable, so a new
+/// release's page, which a visit always revalidates, loads that release's scripts.
+#[tokio::test]
+async fn the_page_revalidates_by_its_etag_and_asks_for_this_releases_scripts() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let version = env!("CARGO_PKG_VERSION");
+
+    let (head, body) = get_with(port, "/", None, &[("Accept-Encoding", "identity")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("cache-control: no-cache"), "{head}");
+    assert!(!lower.contains("no-store"), "{head}");
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+
+    let page = String::from_utf8(body).unwrap();
+    let loads =
+        regex::Regex::new(r#"<(?:script src|link rel="stylesheet" href)="([^"]+)""#).unwrap();
+    let urls: Vec<&str> = loads
+        .captures_iter(&page)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    assert!(urls.len() > 40, "{urls:?}");
+    for url in urls {
+        assert!(url.ends_with(&format!("?v={version}")), "{url}");
+        let (head, _) = get_encoded(port, url, None, "br, gzip").await;
+        assert!(head.contains("immutable"), "{url}: {head}");
+    }
+
+    let (head, _) = get_with(port, "/", None, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-encoding: br"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+
+    let (head, body) = get_with(
+        port,
+        "/",
+        None,
+        &[("Accept-Encoding", "br, gzip"), ("If-None-Match", &etag)],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert!(body.is_empty(), "{} bytes", body.len());
+    assert_eq!(etag_in(&head), etag);
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("vary: accept-encoding"), "{head}");
+    assert!(lower.contains("cache-control: no-cache"), "{head}");
+    agent.shutdown().await;
+}
+
+/// #3183: an API list (`GET /api/runs`) comes compressed with a weak `ETag` of its uncompressed
+/// body, the same when sent as it is. The same request with that tag in `If-None-Match`, alone,
+/// strong, in a list or as `*`, gets `304` with no body and the same `ETag` and `Vary`; with
+/// another tag, the list again.
+#[tokio::test]
+async fn an_api_list_is_compressed_with_an_etag_and_a_matching_if_none_match_gets_304() {
+    use std::io::Read;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    for i in 0..10u64 {
+        let text = format!("a @x Fix login {i}");
+        let plan = proofkin::plan::Plan::parse(&text).unwrap();
+        let mut run = proofkin::runs::RunRecord::new(
+            "solo",
+            "id",
+            &text,
+            &plan,
+            &Default::default(),
+            1_700_000_000 + i,
+        );
+        run.id = format!("run-{i:02}");
+        run.save(&profile.runs_dir()).unwrap();
+    }
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let token = Some(token.as_str());
+
+    let (head, packed) =
+        get_with(port, "/api/runs", token, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/json"), "{head}");
+    assert!(lower.contains("content-encoding: br"), "{head}");
+    assert!(lower.contains("vary: accept-encoding"), "{head}");
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let mut unpacked = Vec::new();
+    brotli::Decompressor::new(&packed[..], 4096)
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    let list: Value = serde_json::from_slice(&unpacked).unwrap();
+    assert_eq!(list["runs"].as_array().unwrap().len(), 10, "{list}");
+
+    let (head, plain) =
+        get_with(port, "/api/runs", token, &[("Accept-Encoding", "identity")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("content-encoding"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+    assert_eq!(plain, unpacked);
+
+    let strong = etag.trim_start_matches("W/").to_owned();
+    for tags in [
+        etag.clone(),
+        strong,
+        format!("\"other\", {etag}"),
+        "*".to_owned(),
+    ] {
+        let (head, body) = get_with(
+            port,
+            "/api/runs",
+            token,
+            &[("Accept-Encoding", "br, gzip"), ("If-None-Match", &tags)],
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 304 "), "{tags}: {head}");
+        assert!(body.is_empty(), "{tags}: {} bytes", body.len());
+        assert_eq!(etag_in(&head), etag, "{tags}");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("vary: accept-encoding"), "{tags}: {head}");
+        assert!(!lower.contains("content-encoding"), "{tags}: {head}");
+    }
+
+    let (head, body) = get_with(
+        port,
+        "/api/runs",
+        token,
+        &[
+            ("Accept-Encoding", "identity"),
+            ("If-None-Match", "W/\"other\""),
+        ],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert_eq!(body, unpacked);
+    agent.shutdown().await;
+}
+
+/// #3183: the A2A agent card, compressed like any JSON, carries the weak `ETag` of its
+/// uncompressed body, the same in every encoding, never a strong one; asked with it, it gets
+/// `304` with that tag and `Vary: Accept-Encoding`.
+#[tokio::test]
+async fn the_agent_card_is_compressed_with_a_weak_etag_and_its_304_varies_by_encoding() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let on = request(port, "POST", "/api/connect", &host, Some(&token), None).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    let card = "/.well-known/agent-card.json";
+
+    let (head, _) = get_with(port, card, None, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-encoding: br"), "{head}");
+    assert!(
+        lower.contains("cache-control: private, max-age=300"),
+        "{head}"
+    );
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let (head, _) = get_with(port, card, None, &[("Accept-Encoding", "identity")]).await;
+    assert!(
+        !head.to_ascii_lowercase().contains("content-encoding"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+
+    let (head, body) = get_with(
+        port,
+        card,
+        None,
+        &[("Accept-Encoding", "gzip"), ("If-None-Match", &etag)],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert!(body.is_empty(), "{} bytes", body.len());
+    assert_eq!(etag_in(&head), etag);
+    assert!(
+        head.to_ascii_lowercase().contains("vary: accept-encoding"),
+        "{head}"
+    );
+    agent.shutdown().await;
+}
+
+/// #3183: the page's script, asked for with `Accept-Encoding: br, gzip`, comes as brotli in at
+/// most 30% of its size and unpacks to the same script; gzip alone gets gzip; and an API's
+/// JSON is compressed when the request accepts it and sent as it is when not.
+#[tokio::test]
+async fn the_web_uis_scripts_and_api_json_are_compressed_when_the_browser_accepts_it() {
+    use std::io::Read;
+
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let session = new_ui_session(port, &link).await;
+    let app = format!("/app.js?v={}", env!("CARGO_PKG_VERSION"));
+
+    let (head, plain) = get_encoded(port, &app, None, "identity").await;
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    assert!(plain.len() > 100_000, "{} bytes", plain.len());
+
+    let (head, packed) = get_encoded(port, &app, None, "br, gzip").await;
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    assert!(
+        packed.len() * 10 <= plain.len() * 3,
+        "{} of {} bytes",
+        packed.len(),
+        plain.len()
+    );
+    let mut unpacked = Vec::new();
+    brotli::Decompressor::new(&packed[..], 4096)
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    assert_eq!(unpacked, plain);
+    // Kept from the first request: the same bytes again.
+    let (_, again) = get_encoded(port, &app, None, "gzip, deflate, br").await;
+    assert_eq!(again, packed);
+
+    let (head, gzipped) = get_encoded(port, &app, None, "gzip").await;
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(&gzipped[..])
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    assert_eq!(unpacked, plain);
+
+    let (head, plain) = get_encoded(port, "/api/state", Some(&session), "identity").await;
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(
+        plain.len() >= ui::MIN_COMPRESS_BYTES,
+        "{} bytes",
+        plain.len()
+    );
+    let state: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(state["me"]["version"], env!("CARGO_PKG_VERSION"));
+
+    let (head, packed) = get_encoded(port, "/api/state", Some(&session), "gzip").await;
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(&packed[..])
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    let packed_state: Value = serde_json::from_slice(&unpacked).unwrap();
+    assert_eq!(packed_state["me"]["version"], env!("CARGO_PKG_VERSION"));
     agent.shutdown().await;
 }
 
@@ -4810,6 +5262,9 @@ async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store(
         "/api/factory/agents/{name}",
         "/api/factory/evaluations/{id}",
         "/api/factory/agents/{name}/releases/{version}",
+        "/api/factory/agents/{name}/releases/{version}/work",
+        "/api/factory/agents/{name}/releases/{version}/baselines",
+        "/api/factory/agents/{name}/comparable",
         "/api/factory/agents/{name}/metrics",
         "/api/factory/catalog",
     ];
@@ -4867,6 +5322,20 @@ async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store(
                     "/api/factory/agents/{name}/releases/{version}" => {
                         assert_eq!(result["version"], "1.0.1");
                         assert_eq!(result["state"], "released");
+                    }
+                    "/api/factory/agents/{name}/releases/{version}/work" => {
+                        assert_eq!(result["release"]["agent"], names[index]);
+                        assert_eq!(result["release"]["version"], "1.0.1");
+                        assert_eq!(result["activity"], "unused");
+                    }
+                    "/api/factory/agents/{name}/releases/{version}/baselines" => {
+                        assert_eq!(result["release"]["agent"], names[index]);
+                        assert_eq!(result["release"]["version"], "1.0.1");
+                        assert!(result["baseline"].is_null());
+                        assert_eq!(result["skills"], json!({}));
+                    }
+                    "/api/factory/agents/{name}/comparable" => {
+                        assert!(result["tasks"].is_array());
                     }
                     "/api/factory/agents/{name}/metrics" => {
                         assert_eq!(result["agent"], names[index]);
@@ -5039,7 +5508,208 @@ async fn the_twenty_first_ui_session_evicts_the_least_recently_used_not_the_olde
     agent.shutdown().await;
 }
 
-/// Waits until the profile's `tasks.json` keeps `want` (each task's "id:status").
+const EDGE_ON_WINDOWS: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+     (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+const SAFARI_ON_IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) \
+     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+
+/// A tab's session made with the link by a browser that says it is `user_agent`.
+async fn device_session(port: u16, link: &str, user_agent: &str) -> String {
+    let host = format!("127.0.0.1:{port}");
+    let headers = [("User-Agent", user_agent)];
+    let res = request_with(
+        port,
+        "POST",
+        "/api/session",
+        &host,
+        Some(link),
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    res.json()["session"].as_str().unwrap().to_owned()
+}
+
+/// `GET /api/devices` as `token`: the devices signed in.
+async fn signed_in_devices(port: u16, token: &str) -> Vec<Value> {
+    let host = format!("127.0.0.1:{port}");
+    let res = request(port, "GET", "/api/devices", &host, Some(token), None).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert!(res.headers.contains("cache-control: no-store"));
+    res.json()["devices"].as_array().unwrap().clone()
+}
+
+/// Waits a few seconds, well under the 15 s keepalive, for a live stream to close.
+async fn closes_at_once(mut events: Lines<BufReader<TcpStream>>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.next_line().await.unwrap_or(None).is_some() {}
+    })
+    .await
+    .expect("the revoked device's live stream closes at once, not at its next keepalive");
+}
+
+/// Settings › Remote access lists each signed-in device (#2622): its name in our words from
+/// its browser, first and last seen, how it signed in, and which one asks; never a token or
+/// the hash kept for it.
+#[tokio::test]
+async fn the_devices_list_names_each_signed_in_device_and_marks_the_one_asking() {
+    use sha2::{Digest, Sha256};
+
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let laptop = device_session(port, &link, EDGE_ON_WINDOWS).await;
+    let phone = device_session(port, &link, SAFARI_ON_IPHONE).await;
+    let unnamed = new_ui_session(port, &link).await;
+
+    let devices = signed_in_devices(port, &phone).await;
+    assert_eq!(devices.len(), 3, "{devices:?}");
+    let named = |name: &str| {
+        devices
+            .iter()
+            .find(|device| device["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {devices:?}"))
+            .clone()
+    };
+    let iphone = named("Safari on iPhone");
+    assert_eq!(iphone["this_device"], true);
+    assert_eq!(iphone["signed_in"], json!({ "with": "link" }));
+    let first = iphone["first_seen_ms"].as_u64().unwrap();
+    assert!(first > 0 && iphone["last_seen_ms"].as_u64().unwrap() >= first);
+    assert_eq!(named("Edge on Windows")["this_device"], false);
+    assert_eq!(named("Unknown device")["this_device"], false);
+    let ids: std::collections::HashSet<_> = devices.iter().map(|d| d["id"].clone()).collect();
+    assert_eq!(ids.len(), 3, "each device has its own id");
+    let text = Value::Array(devices.clone()).to_string();
+    for token in [&laptop, &phone, &unnamed, &link] {
+        let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(token.as_bytes()));
+        assert!(!text.contains(token.as_str()) && !text.contains(&hash));
+    }
+    assert!(
+        !text.contains("Mozilla"),
+        "the User-Agent itself is never shown"
+    );
+
+    // The most recently seen first; the link itself is no device.
+    assert_eq!(
+        signed_in_devices(port, &laptop).await[0]["name"],
+        "Edge on Windows"
+    );
+    let by_link = signed_in_devices(port, &link).await;
+    assert_eq!(by_link.len(), 3);
+    assert!(by_link.iter().all(|device| device["this_device"] == false));
+    agent.shutdown().await;
+}
+
+/// Revoke ends a device's session on the server at once (#2622): its next request is
+/// refused, its open live stream closes without waiting for a keepalive, and the device that
+/// asked stays signed in.
+#[tokio::test]
+async fn revoking_a_device_refuses_its_next_request_and_closes_its_live_stream() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let laptop = device_session(port, &link, EDGE_ON_WINDOWS).await;
+    let phone = device_session(port, &link, SAFARI_ON_IPHONE).await;
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    assert_eq!(state(&phone).await.status, 200);
+    let stream = ui_events(port, "/api/events", &phone).await;
+    let devices = signed_in_devices(port, &laptop).await;
+    let id = devices
+        .iter()
+        .find(|device| device["name"] == "Safari on iPhone")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let path = format!("/api/devices/{id}");
+    let revoked = request(port, "DELETE", &path, &host, Some(&laptop), None).await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert_eq!(revoked.json()["revoked"], 1);
+    closes_at_once(stream).await;
+    assert_eq!(
+        state(&phone).await.status,
+        401,
+        "the revoked device is refused"
+    );
+    let again = ui_events_refused(port, &phone).await;
+    assert_eq!(again, 401, "and can't open a new live stream");
+
+    assert_eq!(
+        state(&laptop).await.status,
+        200,
+        "the device asking stays in"
+    );
+    let left = signed_in_devices(port, &laptop).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["name"], "Edge on Windows");
+    let gone = request(port, "DELETE", &path, &host, Some(&laptop), None).await;
+    assert_eq!(gone.status, 404);
+    assert!(gone.json()["error"].is_string());
+    agent.shutdown().await;
+}
+
+/// The status of a live stream `/api/events` opened with `token`.
+async fn ui_events_refused(port: u16, token: &str) -> u16 {
+    let host = format!("127.0.0.1:{port}");
+    let path = format!("/api/events?token={token}");
+    request(port, "GET", &path, &host, None, None).await.status
+}
+
+/// Revoke all others ends every session but the asking device's (#2622): the others' next
+/// requests are refused and their live streams close, and the asking device stays signed in.
+#[tokio::test]
+async fn revoking_all_others_keeps_the_asking_device_signed_in_and_refuses_the_rest() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let laptop = device_session(port, &link, EDGE_ON_WINDOWS).await;
+    let phone = device_session(port, &link, SAFARI_ON_IPHONE).await;
+    let tablet = new_ui_session(port, &link).await;
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    let stream = ui_events(port, "/api/events", &tablet).await;
+
+    let revoked = request(
+        port,
+        "POST",
+        "/api/devices/revoke-others",
+        &host,
+        Some(&laptop),
+        None,
+    )
+    .await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert_eq!(revoked.json()["revoked"], 2);
+    closes_at_once(stream).await;
+    assert_eq!(state(&phone).await.status, 401);
+    assert_eq!(state(&tablet).await.status, 401);
+    assert_eq!(
+        state(&laptop).await.status,
+        200,
+        "the asking device stays in"
+    );
+    let left = signed_in_devices(port, &laptop).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["this_device"], true);
+
+    // With none left to sign out, nothing changes.
+    let none = request(
+        port,
+        "POST",
+        "/api/devices/revoke-others",
+        &host,
+        Some(&laptop),
+        None,
+    )
+    .await;
+    assert_eq!(none.json()["revoked"], 0);
+    assert_eq!(state(&laptop).await.status, 200);
+    agent.shutdown().await;
+}
+
 async fn wait_kept(path: &std::path::Path, want: &str) {
     let kept = || {
         std::fs::read(path)
@@ -7194,9 +7864,10 @@ async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
     assert_eq!(overlaps[0]["error"], false);
     let message = overlaps[0]["message"].as_str().unwrap();
     assert!(
-        message.starts_with(&format!("This plan changes ui/app.js, like plan {first} (")),
+        message.starts_with(&format!("Shares 1 file with plan {first} (")),
         "{message}"
     );
+    assert_eq!(overlaps[0]["details"], json!(["ui/app.js"]));
     assert_eq!(overlaps[0]["fixes"][0]["label"], "Run after it");
     assert_eq!(
         overlaps[0]["fixes"][0]["edits"],
@@ -8419,7 +9090,8 @@ fn not_a_real_overlap_on_the_plan_card_clears_only_that_wait_and_start_without_w
 
 /// Issue #2034: the plan check's overlaps only in shared docs, folded into one info note at the
 /// end, show in its check list as an info line after the warnings, collapsed until opened, and
-/// a check with only info notes says the plan is ready to run; a wait's text, which names the
+/// a check with only info notes says the plan is ready to run; an overlap warning's files fold
+/// under it, collapsed, as Shared files (#2739); a wait's text, which names the
 /// files that make the plan wait, is what its card says and its wait: line's tooltip
 /// (tests/plan_check_notes.test.cjs, run in node).
 #[test]
@@ -8459,6 +9131,28 @@ fn the_plan_check_shows_each_model_steps_model_effort_and_premium_requests_and_t
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #3048: the plan check shows each model step's recommended factory agent on its step,
+/// with why it suits the step and what it needs; Accept writes agent=name@version, Change
+/// agent… writes another agent that suits it, Decline writes nothing, and a refusal shows in the
+/// agent's words and keeps the plan. A step nothing suits shows nothing, and a step with its own
+/// agent= gets no actions but shows the release it runs or why that release is unavailable, in
+/// the composer, the plan editor's builder and New from an idea's preview
+/// (tests/plan_agents.test.cjs, run in node).
+#[test]
+fn plan_steps_offer_factory_agents_to_accept_change_or_decline_and_show_their_releases() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_agents.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan agents tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs one case of tests/plan_card.test.cjs (#1171) in node.
 fn plan_card_case(case: &str) {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_card.test.cjs");
@@ -8475,9 +9169,11 @@ fn plan_card_case(case: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Issue #1171: several overlaps show on a plan card as one warning line, files changed for
-/// sure first, saying both plans run; its Details say what Run after it does and list each
-/// overlap with its Run after it button.
+/// Issue #1171: several overlaps show on a plan card as one warning line, saying both plans
+/// run; its Details say what Run after it does and list each overlap with its Run after it
+/// button. Issue #2739: with eleven plans and two pull requests, long paths and files shared
+/// with several, the line only counts them and names no file, and View shared files lists each
+/// plan or pull request with its files as code, those changed for sure first.
 #[test]
 fn several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it() {
     plan_card_case("overlaps");
@@ -8608,6 +9304,15 @@ fn a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does() {
     tracker_boards_case("workitem");
 }
 
+/// Issue #2814: Add existing issues asks what to add (the open issues not on the board by
+/// default, issue numbers or everything), counts it before adding anything, and starts it in
+/// the agent; the Tracker card shows how far it is with Stop, after a refresh too, and keeps
+/// what it did once it ended.
+#[test]
+fn add_existing_issues_counts_the_choice_first_and_shows_its_progress_and_result_on_the_card() {
+    tracker_boards_case("add");
+}
+
 /// Runs one section of the cases for the questions a plan's draft leaves open
 /// (tests/plan_draft_questions.test.cjs, #2277) in node: Plan › Draft with a model…'s Describe
 /// view from ui/index.html, with app.js's own functions (tests/app-loader.cjs), on the small
@@ -8660,6 +9365,26 @@ fn plan_draft_sends_every_answer_of_the_session_and_forgets_them_when_the_editor
 #[test]
 fn plan_draft_with_no_questions_works_as_before() {
     plan_draft_questions_case("none");
+}
+
+/// Issue #2894: in Plan › Draft with a model…, a clear break starts a new drafting session:
+/// another issue named, or the issue field cleared, the goal emptied before a new one is
+/// typed, or Start over. The next Draft plan sends no `earlier_answers` and none of the answers
+/// on show, and Describe says so ("Your answers to the draft for #1 aren't sent with this
+/// one", or "… the earlier draft …" with no issue) until that draft finishes. Changing the
+/// goal's words, or an issue field naming no issue, keeps the earlier answers; a break while a
+/// draft runs leaves the answers to the questions it comes back with unsent.
+#[test]
+fn plan_draft_starts_a_new_session_when_the_issue_changes_the_goal_is_emptied_or_on_start_over() {
+    plan_draft_questions_case("restart");
+}
+
+/// Issue #2894: drafted from Board items for #3, with an older draft kept in the browser naming
+/// #2812, Discard changes puts Describe and the kept draft back to the editor as it opened, #3
+/// named, and the editor opens again on #3, never on #2812.
+#[test]
+fn plan_draft_discard_after_a_board_item_draft_keeps_its_issue_not_an_older_kept_one() {
+    plan_draft_questions_case("discard");
 }
 
 /// Issue #2459: the plan editor's Run plan starts the plan with the message box in Chat (new),
@@ -8799,6 +9524,80 @@ async fn the_tasks_checks_setting_defaults_to_local_and_persists_each_mode() {
         .await;
     assert_eq!(invalid.status, 400, "{}", invalid.body);
     assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_checks,
+        PlanChecks::Local
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// #2622: a folder can have its own Where CI's checks run (`PUT /api/plans/checks` with a
+/// `folder`), which its steps take over the profile's; each folder says whether it is set for
+/// it or inherited, and Reset (`POST /api/plans/checks/reset`) removes a folder's own, or gives
+/// the profile's its default.
+#[tokio::test]
+async fn a_folder_can_have_its_own_checks_setting_and_reset_makes_it_inherit_again() {
+    use proofkin::profile::PlanChecks;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let (path, reset) = ("/api/plans/checks", "/api/plans/checks/reset");
+    let folder = |shown: &Value, name: &str| -> Value {
+        let folders = shown["folders"].as_array().unwrap();
+        let found = folders.iter().find(|f| f["folder"] == name);
+        found.cloned().unwrap_or(Value::Null)
+    };
+    let fresh = page.call("GET", path, None).await.json();
+    assert_eq!(fresh["origin"]["shown"], "Default: local", "{fresh}");
+
+    let ci = page.call("PUT", path, Some(json!({ "mode": "ci" }))).await;
+    assert_eq!(ci.status, 200, "{}", ci.body);
+    let own = json!({ "mode": "local", "folder": "app" });
+    let set = page.call("PUT", path, Some(own)).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let shown = set.json();
+    assert_eq!(shown["mode"], "ci", "the profile's stays");
+    let app = folder(&shown, "app");
+    assert_eq!(app["mode"], "local", "{shown}");
+    assert_eq!(
+        (&app["origin"]["source"], &app["origin"]["shown"]),
+        (&json!("set"), &json!("Set for this folder"))
+    );
+    assert_eq!(
+        (&app["origin"]["fallback"], &app["origin"]["modified"]),
+        (&json!("ci"), &json!(true))
+    );
+    let config = profile.reload().unwrap().config;
+    assert_eq!(config.plan_checks_in(Some("app")), PlanChecks::Local);
+    assert_eq!(config.plan_checks_in(Some("other")), PlanChecks::Ci);
+    let bad = json!({ "mode": "ci", "folder": "../x" });
+    let refused = page.call("PUT", path, Some(bad)).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.json()["error"].is_string());
+
+    let back = page
+        .call("POST", reset, Some(json!({ "folder": "app" })))
+        .await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(
+        folder(&back.json(), "app"),
+        Value::Null,
+        "no longer its own"
+    );
+    assert!(
+        profile
+            .reload()
+            .unwrap()
+            .config
+            .plan_checks_folders
+            .is_empty()
+    );
+    let back = page.call("POST", reset, Some(json!({}))).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(back.json()["mode"], "local");
+    assert_eq!(back.json()["origin"]["source"], "default");
     assert_eq!(
         profile.reload().unwrap().config.plan_checks,
         PlanChecks::Local
@@ -9143,6 +9942,27 @@ fn a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking
         .arg(&cases)
         .output()
         .expect("node must be installed to run the merge hold card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3040: a pull request step whose `.proofkin/` change the boss left to its owner shows
+/// the files and the diff on its card as plain text, counts under Needs you, and offers Merge as
+/// owner…, which names the files and asks first: Cancel and Escape send nothing, and OK posts
+/// the files and the diff's hash. A refusal shows on the card in the server's words until the
+/// diff changes; once approved, the card says the pull request waits its turn in the merge
+/// queue (tests/owner-merge.test.cjs, run in node).
+#[test]
+fn a_proofkin_change_left_to_its_owner_shows_its_diff_and_merges_as_owner_after_asking() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/owner-merge.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge as owner card tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -11030,6 +11850,800 @@ async fn a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists() {
     other.shutdown().await;
 }
 
+/// Fails as a stopped provider does until its provider is back, then does the work.
+struct ProviderBackLater(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for ProviderBackLater {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        if self.0.load(Ordering::SeqCst) {
+            Ok(Ran::new("done once the provider was back", None))
+        } else {
+            anyhow::bail!("the provider is unavailable")
+        }
+    }
+}
+
+/// A boss's run whose step `work` failed at `worker` while its independent sign-off `review`
+/// still waits for the owner (#2961).
+struct QueuedResumeRun {
+    _home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    server: ui::UiServer,
+    worker: Agent,
+    /// Whether the worker's provider is back.
+    back: Arc<std::sync::atomic::AtomicBool>,
+    plan: Value,
+    id: String,
+}
+
+impl QueuedResumeRun {
+    async fn start() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = ProviderBackLater(back.clone());
+        let (worker, _) =
+            auto_resume_worker(&profile, "worker", SecretKey::generate(), provider).await;
+        let (page, server) = signoff_page(profile.clone(), None).await;
+        connect_resume_worker(&page, "worker", &worker).await;
+        let text = "retro: off\nwork @worker:app Do it\nreview approve @me Review this";
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let plan = plan.json();
+        let progress = profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", plan["plan"]));
+        let kept = || {
+            std::fs::read(&progress)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_default()
+        };
+        wait_until("work failed while the run goes on", || {
+            kept()["finished"]["work"]["status"] == "failed"
+        })
+        .await;
+        open_signoff(&page).await;
+        let id = kept()["run_id"].as_str().unwrap().to_owned();
+        Self {
+            _home: home,
+            profile,
+            page,
+            server,
+            worker,
+            back,
+            plan,
+            id,
+        }
+    }
+
+    fn path(&self) -> String {
+        format!("/api/runs/{}/queued-resume", self.id)
+    }
+
+    fn stored(&self) -> std::path::PathBuf {
+        self.profile
+            .runs_dir()
+            .join(&self.id)
+            .join("queued-resume.json")
+    }
+
+    fn ticket(&self) -> std::path::PathBuf {
+        self.profile
+            .runs_dir()
+            .join(&self.id)
+            .join("auto-resume.pending")
+    }
+
+    async fn queue(&self, ask: Value) -> Response {
+        self.page.call("POST", &self.path(), Some(ask)).await
+    }
+
+    async fn approve_review(&self) {
+        let review = open_signoff(&self.page).await;
+        let approved = self
+            .page
+            .call("POST", &review, Some(json!({ "approved": true })))
+            .await;
+        assert_eq!(approved.status, 200, "{}", approved.body);
+    }
+
+    /// The run that resumed this one, once it has been saved with every step done.
+    async fn resumed(&self) -> proofkin::runs::RunRecord {
+        let runs = saved_resume_run(&self.page, 2).await;
+        let resumed = runs.iter().find(|r| r["resumes"] == self.id.as_str());
+        let resumed = resumed.unwrap_or_else(|| panic!("{runs:?}"));
+        let record = proofkin::runs::RunRecord::load(
+            &self.profile.runs_dir(),
+            resumed["id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let done = |s: &proofkin::runs::StepRecord| {
+            matches!(s.state, proofkin::plan::StepState::Done { .. })
+        };
+        assert!(record.steps.iter().all(done), "{}", record.verdict_line());
+        record
+    }
+
+    async fn stop(self) {
+        self.page.agent.shutdown().await;
+        self.server.stopped().await.unwrap();
+        self.worker.shutdown().await;
+    }
+}
+
+/// Issue #2961: while a run goes on, its owner queues a resume of a step that failed with the
+/// Resume dialog's choices, here twice the time, which names the step it waits for. It is
+/// refused for a step that hasn't failed and for a run there isn't. When the last running step
+/// ends, the boss resumes the run with the failed step again and its new timeout, with no one
+/// pressing anything; once the run has stopped, a resume is no longer queued but made.
+#[tokio::test]
+async fn queued_resume_runs_when_last_step_ends() {
+    let run = QueuedResumeRun::start().await;
+    let refused = run
+        .queue(json!({ "steps": { "review": { "how": "again" } } }))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("review hasn't failed"),
+        "{}",
+        refused.body
+    );
+    let missing = run
+        .page
+        .call(
+            "POST",
+            "/api/runs/nope/queued-resume",
+            Some(json!({ "steps": { "work": { "how": "again" } } })),
+        )
+        .await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "2h" } } });
+    let queued = run.queue(ask.clone()).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    let queued = queued.json()["queued"].clone();
+    assert_eq!(queued["ask"], ask, "{queued}");
+    assert_eq!(queued["waits_for"], json!(["review"]), "{queued}");
+
+    run.back.store(true, Ordering::SeqCst);
+    run.approve_review().await;
+    let resumed = run.resumed().await;
+    let work = resumed.steps.iter().find(|s| s.step.id == "work").unwrap();
+    assert_eq!(work.step.timeout, Some(2 * 60 * 60));
+    assert!(!run.stored().exists());
+    let late = run.queue(ask).await;
+    assert_eq!(late.status, 409, "{}", late.body);
+    assert!(late.body.contains("resume it now"), "{}", late.body);
+    run.stop().await;
+}
+
+/// Issue #2961: a queued resume can be cancelled, and a run its owner cancels drops the one
+/// queued for it: the run ends with no resume made. One that sends back the work of a step
+/// with no model work before it is refused at once, not when the run ends.
+#[tokio::test]
+async fn queued_resume_can_be_cancelled() {
+    let run = QueuedResumeRun::start().await;
+    let refused = run
+        .queue(json!({ "steps": { "work": { "how": "send_back" } } }))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("can't send its work back"),
+        "{}",
+        refused.body
+    );
+    assert!(!run.stored().exists());
+    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "30m" } } });
+    let queued = run.queue(ask.clone()).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    let shown = run.page.call("GET", &run.path(), None).await.json();
+    assert_eq!(shown["queued"]["ask"], ask, "{shown}");
+    let cancelled = run.page.call("DELETE", &run.path(), None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert!(!run.stored().exists());
+    let shown = run.page.call("GET", &run.path(), None).await.json();
+    assert_eq!(shown["queued"], Value::Null, "{shown}");
+    let again = run.page.call("DELETE", &run.path(), None).await;
+    assert_eq!(again.status, 404, "{}", again.body);
+
+    let queued = run
+        .queue(json!({ "steps": { "work": { "how": "again" } } }))
+        .await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    run.back.store(true, Ordering::SeqCst);
+    let task = format!("/api/tasks/{}", run.plan["steps"]["review"]);
+    let ended = run.page.call("DELETE", &task, None).await;
+    assert_eq!(ended.status, 200, "{}", ended.body);
+    assert_eq!(ended.json()["run"], run.id.as_str());
+    wait_until("the cancelled run dropped its queued resume", || {
+        !run.stored().exists()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(saved_resume_run(&run.page, 1).await.len(), 1);
+    assert!(!run.ticket().exists());
+    run.stop().await;
+}
+
+/// Issue #2961: a run whose step stopped on a machine would be resumed automatically a few
+/// minutes after it ends; a resume its owner queued takes its place. It is made at once, as
+/// the owner asked, and no automatic resume is pending or made for the run.
+#[tokio::test]
+async fn queued_resume_replaces_automatic_resume() {
+    let run = QueuedResumeRun::start().await;
+    let queued = run
+        .queue(json!({ "steps": { "work": { "how": "again" } } }))
+        .await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    run.back.store(true, Ordering::SeqCst);
+    run.approve_review().await;
+    let resumed = run.resumed().await;
+    assert_eq!(resumed.automatic_resume, None);
+    assert!(!run.ticket().exists());
+    let state = run.page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["auto_resumes"], json!([]), "{state}");
+    advance_resume_wait(301).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(saved_resume_run(&run.page, 2).await.len(), 2);
+    run.stop().await;
+}
+
+/// Issue #2961: a queued resume is kept across a restart of the boss: the run goes on after
+/// it, and once its last running step ends the boss makes the resume queued before.
+#[tokio::test]
+async fn queued_resume_survives_restart() {
+    let mut run = QueuedResumeRun::start().await;
+    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "1h" } } });
+    let queued = run.queue(ask.clone()).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    let stored = run.stored();
+    run.page.agent.shutdown().await;
+    run.server.stopped().await.unwrap();
+    assert!(stored.is_file());
+
+    let (page, server) = signoff_page(run.profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &run.worker).await;
+    (run.page, run.server) = (page, server);
+    let shown = run.page.call("GET", &run.path(), None).await.json();
+    assert_eq!(shown["queued"]["ask"], ask, "{shown}");
+    run.back.store(true, Ordering::SeqCst);
+    run.approve_review().await;
+    let resumed = run.resumed().await;
+    let work = resumed.steps.iter().find(|s| s.step.id == "work").unwrap();
+    assert_eq!(work.step.timeout, Some(60 * 60));
+    assert!(!run.stored().exists());
+    run.stop().await;
+}
+
+/// A worker's provider whose work goes on until `back` is set, then is done.
+struct HangsUntilBack(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for HangsUntilBack {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        while !self.0.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(Ran::new("done once it could go on", None))
+    }
+}
+
+/// A boss's run whose step `slow` takes longer than its `timeout=1s` at `worker` while its
+/// independent step `hold` goes on there, until `back` is set (#2961).
+struct RetryRun {
+    _home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    server: ui::UiServer,
+    worker: Agent,
+    back: Arc<std::sync::atomic::AtomicBool>,
+    plan: Value,
+    id: String,
+}
+
+impl RetryRun {
+    async fn start() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = HangsUntilBack(back.clone());
+        let (worker, _) =
+            auto_resume_worker(&profile, "worker", SecretKey::generate(), provider).await;
+        let (page, server) = signoff_page(profile.clone(), None).await;
+        connect_resume_worker(&page, "worker", &worker).await;
+        let text = "retro: off\nslow @worker:app timeout=1s Do it\nhold @worker:app Hold on";
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let plan = plan.json();
+        let progress = profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", plan["plan"]));
+        let kept = || {
+            std::fs::read(&progress)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_default()
+        };
+        wait_until("the run is kept", || kept()["run_id"].is_string()).await;
+        let id = kept()["run_id"].as_str().unwrap().to_owned();
+        Self {
+            _home: home,
+            profile,
+            page,
+            server,
+            worker,
+            back,
+            plan,
+            id,
+        }
+    }
+
+    /// The plan's steps, as `GET /api/state` shows them.
+    async fn steps(&self) -> Vec<Value> {
+        let state = self.page.call("GET", "/api/state", None).await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["plan"] == self.plan["plan"] && t["step"].is_string())
+            .cloned()
+            .collect()
+    }
+
+    async fn step(&self, id: &str) -> Value {
+        self.steps()
+            .await
+            .into_iter()
+            .find(|t| t["step"] == id)
+            .unwrap()
+    }
+
+    /// Step `slow`'s retry, once it is of `kind`.
+    async fn retry(&self, kind: &str) -> Value {
+        let found = tokio::time::timeout(wait(), async {
+            loop {
+                let slow = self.step("slow").await;
+                if slow["retry"]["kind"] == kind {
+                    return slow["retry"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("slow's retry never became {kind}"))
+    }
+
+    /// The Tasks group the plan is in (ui/task-groups.js), as its steps are now, and as they
+    /// would be with no retry.
+    async fn groups(&self) -> (String, String) {
+        let steps = self.steps().await;
+        let bare: Vec<Value> = steps
+            .iter()
+            .cloned()
+            .map(|mut step| {
+                step.as_object_mut().unwrap().remove("retry");
+                step
+            })
+            .collect();
+        (task_group(&steps), task_group(&bare))
+    }
+
+    async fn stop(self) {
+        self.back.store(true, Ordering::SeqCst);
+        self.page.agent.shutdown().await;
+        self.server.stopped().await.unwrap();
+        self.worker.shutdown().await;
+    }
+}
+
+/// The Tasks group of a plan whose newest run is `steps`, as ui/task-groups.js decides it.
+fn task_group(steps: &[Value]) -> String {
+    use std::io::Write;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/task-groups.js");
+    let mut node = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            "const vm = require('node:vm'); const fs = require('node:fs');\
+             const page = vm.createContext({});\
+             vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), page);\
+             process.stdout.write(page.taskGroupOf(JSON.parse(fs.readFileSync(0, 'utf8'))));",
+        )
+        .arg(&script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must be installed to group the tasks");
+    let input = serde_json::to_vec(steps).unwrap();
+    node.stdin.take().unwrap().write_all(&input).unwrap();
+    let out = node.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Issue #2961: while its run goes on, a step its timeout cancelled says what happens next: the
+/// boss resumes the run by itself once the independent step it waits for ends, the first of two
+/// automatic resumes, running it again with twice the time. So the plan isn't in Needs you
+/// (it would be without that). Once the other step ends, the boss resumes the run a few minutes
+/// later, and the step runs again with `timeout=2s`.
+#[tokio::test]
+async fn timed_out_step_resumes_automatically_when_independent_step_ends() {
+    let run = RetryRun::start().await;
+    let retry = run.retry("automatic").await;
+    assert_eq!(
+        retry,
+        json!({
+            "kind": "automatic",
+            "run": run.id,
+            "waits_for": ["hold"],
+            "mode": "again",
+            "time_factor": 2,
+            "timeout_secs": 1,
+            "next_timeout_secs": 2,
+            "automatic_n": 1,
+            "automatic_of": 2,
+        })
+    );
+    let (group, without) = run.groups().await;
+    assert_ne!(group, "needs");
+    assert_eq!(without, "needs");
+
+    run.back.store(true, Ordering::SeqCst);
+    saved_resume_run(&run.page, 1).await;
+    let ticket = run
+        .profile
+        .runs_dir()
+        .join(&run.id)
+        .join("auto-resume.pending");
+    wait_until("the automatic resume is pending", || ticket.is_file()).await;
+    assert_eq!(run.step("slow").await["retry"], Value::Null);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance_resume_wait(301).await;
+    let runs = saved_resume_run(&run.page, 2).await;
+    let resumed = runs.iter().find(|r| r["resumes"] == run.id.as_str());
+    let resumed = resumed.unwrap_or_else(|| panic!("{runs:?}"));
+    let record =
+        proofkin::runs::RunRecord::load(&run.profile.runs_dir(), resumed["id"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(record.automatic_resume.as_ref().unwrap().try_number, 1);
+    let slow = record.steps.iter().find(|s| s.step.id == "slow").unwrap();
+    assert_eq!(slow.step.timeout, Some(2));
+    assert!(
+        matches!(slow.state, proofkin::plan::StepState::Done { .. }),
+        "{}",
+        record.verdict_line()
+    );
+    run.stop().await;
+}
+
+/// Issue #2961: when no automatic resume follows, here as the owner turned automatic resumes
+/// off while the run goes on, a failed step's retry offers a resume and the plan is in Needs
+/// you. A resume its owner queues then takes it out, saying how the step goes on (again, with
+/// three times its timeout); cancelling that resume offers one again. Turning automatic resumes
+/// on again outside the page, as the command line does, has the card say it resumes by itself.
+#[tokio::test]
+async fn retry_offers_queue_when_no_automatic_resume_follows() {
+    let run = RetryRun::start().await;
+    run.retry("automatic").await;
+    let setting = run
+        .page
+        .call(
+            "PUT",
+            "/api/plans/auto-resume",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(setting.status, 200, "{}", setting.body);
+    let offer = json!({
+        "kind": "offer",
+        "run": run.id,
+        "waits_for": ["hold"],
+        "mode": "again",
+        "time_factor": 2,
+        "timeout_secs": 1,
+        "next_timeout_secs": 2,
+    });
+    assert_eq!(run.retry("offer").await, offer);
+    assert_eq!(run.groups().await.0, "needs");
+
+    let path = format!("/api/runs/{}/queued-resume", run.id);
+    let ask = json!({ "steps": { "slow": { "how": "again", "timeout": "3s" } } });
+    let queued = run.page.call("POST", &path, Some(ask)).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    assert_eq!(
+        run.retry("queued").await,
+        json!({
+            "kind": "queued",
+            "run": run.id,
+            "waits_for": ["hold"],
+            "mode": "again",
+            "time_factor": 3,
+            "timeout_secs": 1,
+            "next_timeout_secs": 3,
+        })
+    );
+    assert_ne!(run.groups().await.0, "needs");
+
+    let cancelled = run.page.call("DELETE", &path, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(run.retry("offer").await, offer);
+    assert_eq!(run.groups().await.0, "needs");
+
+    // Turned on again outside the page, as `proofkin plan auto-resume on` does: the boss
+    // resumes the run by itself once more, and the card says so.
+    run.profile.set_auto_resume(true).unwrap();
+    assert_eq!(run.retry("automatic").await["automatic_n"], 1);
+    assert_ne!(run.groups().await.0, "needs");
+    run.stop().await;
+}
+
+/// A worker's provider that reports an edit of `src/lib.rs` as each task starts, then, for a
+/// step whose text says HANG, goes on until `back` is set (#2962).
+struct EditsThenHangs(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for EditsThenHangs {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.execute_with_activity(task, ctx, None).await
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        _: &TaskContext,
+        activity: Option<&proofkin::llm::ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        if let Some(activity) = activity {
+            activity.record(None, |summary| {
+                summary.tool_calls = 1;
+                summary.edits = 1;
+                summary.files.push("src/lib.rs".into());
+            });
+        }
+        while task.prompt.contains("HANG") && !self.0.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(Ran::new("done", None))
+    }
+}
+
+/// A boss's run of plan `text` at `worker`, whose steps that say HANG go on until `back` is
+/// set, for Try again now (#2962).
+struct RetryNowRun {
+    _home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    server: ui::UiServer,
+    worker: Agent,
+    back: Arc<std::sync::atomic::AtomicBool>,
+    plan: Value,
+    id: String,
+}
+
+impl RetryNowRun {
+    async fn start(text: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = EditsThenHangs(back.clone());
+        let (worker, _) =
+            auto_resume_worker(&profile, "worker", SecretKey::generate(), provider).await;
+        let (page, server) = signoff_page(profile.clone(), None).await;
+        connect_resume_worker(&page, "worker", &worker).await;
+        let text = format!("retro: off\n{text}");
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let mut run = Self {
+            _home: home,
+            profile,
+            page,
+            server,
+            worker,
+            back,
+            plan: plan.json(),
+            id: String::new(),
+        };
+        wait_until("the run is kept", || run.kept()["run_id"].is_string()).await;
+        run.id = run.kept()["run_id"].as_str().unwrap().to_owned();
+        run
+    }
+
+    /// The run's checkpoint, as the boss keeps it while the run goes on.
+    fn kept(&self) -> Value {
+        let progress = self
+            .profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", self.plan["plan"]));
+        std::fs::read(progress)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Step `id`'s retry on its card, once `wanted` holds for it.
+    async fn retry(&self, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let found = tokio::time::timeout(wait(), async {
+            loop {
+                let state = self.page.call("GET", "/api/state", None).await.json();
+                let retry = state["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["plan"] == self.plan["plan"] && t["step"] == id)
+                    .map(|t| t["retry"].clone())
+                    .unwrap_or_default();
+                if wanted(&retry) {
+                    return retry;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("{id}'s retry never became as wanted"))
+    }
+
+    /// Step `id`'s card.
+    async fn card(&self, id: &str) -> Value {
+        let state = self.page.call("GET", "/api/state", None).await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["plan"] == self.plan["plan"] && t["step"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no card for step {id}"))
+    }
+
+    async fn retry_now(&self, run: &str, step: &str) -> Response {
+        let path = format!("/api/runs/{run}/steps/{step}/retry-now");
+        self.page.call("POST", &path, None).await
+    }
+
+    async fn stop(self) {
+        self.back.store(true, Ordering::SeqCst);
+        self.page.agent.shutdown().await;
+        self.server.stopped().await.unwrap();
+        self.worker.shutdown().await;
+    }
+}
+
+/// Issue #2962: a step its timeout cancelled after it made an edit, while an independent step
+/// goes on, has Try again now on its card, a resume queued for it too. Asked, it runs again in
+/// its run with twice its time, the step skipped behind it waits again, and the queued resume
+/// that named only it is cancelled; the run ends once all are done.
+#[tokio::test]
+async fn try_again_now_runs_a_timed_out_step_again_in_its_run() {
+    let run = RetryNowRun::start(
+        "slow @worker:app timeout=2s Build it HANG\nthen after slow @worker:app Then\n\
+         hold @worker:app Hold on HANG",
+    )
+    .await;
+    wait_until("slow timed out and then was skipped", || {
+        let kept = run.kept();
+        kept["finished"]["slow"]["status"] == "failed"
+            && kept["finished"]["then"]["status"] == "skipped"
+    })
+    .await;
+    let offered = run.retry("slow", |retry| retry["now"] == true).await;
+    assert_eq!(offered["timeout_secs"], 2, "{offered}");
+    // A resume queued for it first (#2961) still offers it, and no longer runs it once tried.
+    let queued_path = format!("/api/runs/{}/queued-resume", run.id);
+    let ask = json!({ "steps": { "slow": { "how": "again" } } });
+    let queued = run.page.call("POST", &queued_path, Some(ask)).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    run.retry("slow", |retry| {
+        retry["kind"] == "queued" && retry["now"] == true
+    })
+    .await;
+
+    let tried = run.retry_now(&run.id, "slow").await;
+    assert_eq!(tried.status, 200, "{}", tried.body);
+    let tried = tried.json();
+    assert_eq!(tried["timeout_secs"], 2, "{tried}");
+    assert_eq!(tried["next_timeout_secs"], 4, "{tried}");
+    wait_until("slow and then wait again", || {
+        let kept = run.kept();
+        let finished = &kept["finished"];
+        kept["run_id"] == run.id.as_str()
+            && finished.get("slow").is_none()
+            && finished.get("then").is_none()
+    })
+    .await;
+    assert_eq!(run.retry("slow", Value::is_null).await, Value::Null);
+    // Their cards no longer show how they ended, as Pause and Move to… take them then.
+    for id in ["slow", "then"] {
+        let card = run.card(id).await;
+        assert_eq!(card["finished_ms"], Value::Null, "{card}");
+        assert_eq!(card["output"], Value::Null, "{card}");
+    }
+    let queued = run.page.call("GET", &queued_path, None).await.json();
+    assert_eq!(queued["queued"], Value::Null, "{queued}");
+
+    run.back.store(true, Ordering::SeqCst);
+    let runs = saved_resume_run(&run.page, 1).await;
+    assert_eq!(runs[0]["id"], run.id.as_str());
+    let record = proofkin::runs::RunRecord::load(&run.profile.runs_dir(), &run.id).unwrap();
+    let done =
+        |s: &proofkin::runs::StepRecord| matches!(s.state, proofkin::plan::StepState::Done { .. });
+    assert!(record.steps.iter().all(done), "{}", record.verdict_line());
+    run.stop().await;
+}
+
+/// Issue #2962: Try again now isn't offered for a step that failed a check, and is refused for
+/// it with the reason; once the run has ended, it is refused for a step its timeout cancelled
+/// too, saying the run ended, and for a run there isn't.
+#[tokio::test]
+async fn try_again_now_refuses_a_failed_check_and_an_ended_run() {
+    let run = RetryNowRun::start(
+        "slow @worker:app timeout=2s Build it HANG\n\
+         broken @worker:app verify=broken attempts=1 Check it\nhold @worker:app Hold on HANG",
+    )
+    .await;
+    wait_until("slow timed out and broken failed its check", || {
+        let kept = run.kept();
+        kept["finished"]["slow"]["status"] == "failed"
+            && kept["finished"]["broken"]["status"] == "failed"
+    })
+    .await;
+    run.retry("slow", |retry| retry["now"] == true).await;
+    let broken = run.retry("broken", |retry| retry.is_object()).await;
+    assert_eq!(broken.get("now"), None, "{broken}");
+
+    let refused = run.retry_now(&run.id, "broken").await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let refused = refused.json();
+    assert_eq!(refused["reason"], "not_timed_out", "{refused}");
+    let why = refused["error"].as_str().unwrap();
+    assert!(
+        why.contains("step broken can't be tried again now: it didn't time out"),
+        "{why}"
+    );
+    // A run still kept as going whose runner here has ended, as while it ends or the boss
+    // restarts, has no record yet: it is refused as ended, not as a run there isn't.
+    let mut ghost = run.kept();
+    ghost["run_id"] = json!("ghost-run");
+    ghost["steps"] = json!({});
+    let ghost_path = run.profile.runs_in_progress_dir().join("ghost.json");
+    std::fs::write(&ghost_path, serde_json::to_vec(&ghost).unwrap()).unwrap();
+    let ended = run.retry_now("ghost-run", "slow").await;
+    std::fs::remove_file(&ghost_path).unwrap();
+    assert_eq!(ended.status, 409, "{}", ended.body);
+    assert_eq!(ended.json()["reason"], "run_ended", "{}", ended.body);
+
+    run.back.store(true, Ordering::SeqCst);
+    saved_resume_run(&run.page, 1).await;
+    let ended = run.retry_now(&run.id, "slow").await;
+    assert_eq!(ended.status, 409, "{}", ended.body);
+    let ended = ended.json();
+    assert_eq!(ended["reason"], "run_ended", "{ended}");
+    let why = ended["error"].as_str().unwrap();
+    assert!(why.contains("its run already ended"), "{why}");
+    let missing = run.retry_now("nope", "slow").await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    run.stop().await;
+}
+
 /// Resume requests for one stopped run that arrive at once start one run: each other request
 /// is refused with 409, naming the run, and the state links the stopped run to that one only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11520,6 +13134,74 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
         StepState::Done { verified: true, .. }
     ));
     assert!(new.passed());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// Issue #2783: a run that resumes another shows, on the card of each step it reuses as it
+/// ended there, that step's activity log from the run it resumes.
+#[tokio::test]
+async fn a_resumed_runs_reused_step_shows_its_activity_log_from_the_run_it_resumes() {
+    use proofkin::step_activity::{EventKind, RoundLog, RunActivity};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text =
+        "track: off\nretro: off\nfirst approve @me First\nsecond after first approve @me Second";
+    let plan = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let progress = profile
+        .runs_in_progress_dir()
+        .join(format!("{}.json", plan["plan"]));
+    let first = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &first, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_ne!(open_signoff(&page).await, first);
+    let kept: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
+    let id = kept["run_id"].as_str().unwrap().to_owned();
+    let task = format!("/api/tasks/{}", plan["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    // The step it reuses logged its activity in the run it resumes.
+    let mut log = RoundLog::new(None, Some(1));
+    log.push(EventKind::Check, Some(true), "check test passed");
+    RunActivity::open(&profile.runs_dir(), &id, None).saw("first", Some("worker"), log);
+
+    let started = page
+        .call("POST", &format!("/api/runs/{id}/resume"), Some(json!({})))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    let reused = started["steps"]["first"].clone();
+    assert!(reused.is_u64(), "{started}");
+    let card = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            let card = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == reused)
+                .map(|t| t["card"].clone());
+            if let Some(card) = card.filter(|card| !card["activity"].is_null()) {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reused step's card shows its activity log");
+    assert_eq!(
+        card["activity"]["latest"][0]["text"], "check test passed",
+        "{card}"
+    );
+    assert_eq!(card["activity"]["rounds"][0]["peer"], "worker", "{card}");
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
 }
@@ -13005,6 +14687,7 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
         project: None,
         open_runs: Vec::new(),
         hide_plan_details: false,
+        new_issues: Default::default(),
     }
     .save(&profile.tracker_path())
     .unwrap();
@@ -13400,7 +15083,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             .status,
         401
     );
-    let ops = get("/api/ops").await.json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     assert_eq!(ops["monitors"][0]["name"], "api");
     assert_eq!(ops["monitors"][0]["availability"], 50.0);
     assert_eq!(ops["monitors"][0]["meets_slo"], false);
@@ -13673,7 +15356,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
     )
     .await;
     assert_eq!(added.status, 200, "{}", added.body);
-    let ops = get("/api/ops").await.json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     let db = ops["monitors"]
         .as_array()
         .unwrap()
@@ -13716,7 +15399,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
     )
     .await;
     assert_eq!(again.status, 404);
-    let ops = get("/api/ops").await.json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     let names: Vec<&str> = ops["monitors"]
         .as_array()
         .unwrap()
@@ -13823,6 +15506,7 @@ impl TrackerFixture {
             .env("PROOFKIN_HOME", self.home.path())
             .env("PROOFKIN_SECRET_STORE", "file")
             .env("PROOFKIN_GH", &self.gh)
+            .env_remove(proofkin::service::SERVICE_ENV)
             .current_dir(self.home.path())
             .kill_on_drop(true);
         command
@@ -13855,6 +15539,7 @@ impl TrackerFixture {
                 project: None,
                 open_runs: vec![number],
                 hide_plan_details: false,
+                new_issues: Default::default(),
             }
             .save(&slot.path(&self.profile))
             .unwrap();
@@ -14571,6 +16256,56 @@ async fn a_dev_tunnel_that_rewrites_host_to_localhost_is_refused_with_its_fix_an
             .contains("203.0.113.7"),
         "the feed named the visitor's address"
     );
+    child.kill().await.unwrap();
+}
+
+/// A refused request's small body is read before the refusal is sent, so the client gets its
+/// 403 even when the body comes after the head, as through a relay that passes the head on
+/// first: MCP at an allowed host through a proxy, MCP through a proxy that rewrote its Host,
+/// and a host that isn't allowed. Refused unread, a body that came later reset the connection
+/// on Windows, and the reset dropped the 403 before the relay read it (#2977).
+#[tokio::test]
+async fn a_refused_request_whose_body_comes_after_its_head_still_gets_its_403() {
+    let fixture = TrackerFixture::new();
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+    let out = fixture
+        .command(&["ui", "hosts", "add", tunnel, "--profile", "boss"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (mut child, port, _) = fixture.start_ui("60").await;
+    let localhost = format!("localhost:{port}");
+    for (path, host, forwarded) in [
+        ("/mcp", tunnel, true),
+        ("/mcp", localhost.as_str(), true),
+        ("/api/session", "evil.example", false),
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Content-Length: 2\r\nConnection: close\r\n"
+        );
+        if forwarded {
+            head += &format!("X-Forwarded-Host: {tunnel}\r\nX-Forwarded-For: 203.0.113.7\r\n");
+        }
+        head += "\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // Time for an answer that doesn't wait for the body to be sent before it comes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let wrote = stream.write_all(b"{}").await;
+        let mut answer = Vec::new();
+        let read = stream.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(
+            wrote.is_ok() && read.is_ok() && answer.starts_with("HTTP/1.1 403 "),
+            "{path} at {host}: wrote {wrote:?}, read {read:?}: {answer:?}"
+        );
+    }
     child.kill().await.unwrap();
 }
 
@@ -15440,7 +17175,10 @@ async fn the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_lin
     let fixture = TrackerFixture::new();
     let (mut child, port, auth) = fixture.start_ui("0").await;
     let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
-    let state = call("GET", "/api/tracker", Value::Null).await.json();
+    let state = answer_until(port, &auth, "/api/tracker", "the trackers read", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
     assert_eq!(state["signed_in"], true);
     assert_eq!(state["linked"], false);
     assert!(state["tracker"].is_null());
@@ -15548,7 +17286,10 @@ async fn the_tracker_card_lists_and_checks_runs_without_a_linked_tracker() {
     fixture.seed_unlinked_run();
     let (mut child, port, auth) = fixture.start_ui("0").await;
     let call = |method, path| call_ui(port, Some(&auth), method, path, Value::Null);
-    let state = call("GET", "/api/tracker").await.json();
+    let state = answer_until(port, &auth, "/api/tracker", "the trackers read", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
     assert_eq!(state["linked"], false);
     assert_eq!(state["other"][0]["repo"], "acme/docs");
     let waiting = &state["other"][0]["waiting"][0];
@@ -15558,6 +17299,223 @@ async fn the_tracker_card_lists_and_checks_runs_without_a_linked_tracker() {
     assert_eq!(synced["other"][0]["repo"], "acme/docs");
     assert_eq!(synced["other"][0]["closed"], serde_json::json!([30]));
     assert!(fixture.unlinked_run_settled());
+    // The sync worked the card's state out again: no run is left open.
+    let after = call("GET", "/api/tracker").await.json();
+    assert_eq!(after["other"], json!([]), "{after:#}");
+    child.kill().await.unwrap();
+}
+
+/// How long a [`TrackerFixture`]'s agent answers what a slow endpoint found before a request
+/// refreshes it, in ms, when a test sets it.
+const TRACKER_STATE_MAX_AGE_MS: &str = "500";
+
+/// `GET path` with `auth` once `done` says its answer is the one `what` names.
+async fn answer_until(
+    port: u16,
+    auth: &str,
+    path: &str,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = std::time::Instant::now() + wait();
+    loop {
+        let answer = call_ui(port, Some(auth), "GET", path, Value::Null).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let answer = answer.json();
+        if done(&answer) {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {what}: {answer:#}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `GET path` with `auth`, which answers within [`FAST_ANSWER`].
+async fn fast_answer(port: u16, auth: &str, path: &str) -> Value {
+    let asked = std::time::Instant::now();
+    let answer = call_ui(port, Some(auth), "GET", path, Value::Null).await;
+    let took = asked.elapsed();
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(took < FAST_ANSWER, "{path} took {took:?}");
+    answer.json()
+}
+
+impl TrackerFixture {
+    /// Makes each call of the fake GitHub CLI take `ms` before it answers.
+    fn slow_gh(&self, ms: u64) {
+        std::fs::write(self.home.path().join("slow-gh"), ms.to_string()).unwrap();
+    }
+
+    /// How many calls of the fake GitHub CLI had exactly `args`.
+    fn gh_calls(&self, args: &str) -> usize {
+        std::fs::read_to_string(self.home.path().join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == args)
+            .count()
+    }
+}
+
+/// `GET /api/tracker` answers within 100 ms while its refresh runs a GitHub CLI that takes 2 s
+/// a call: before the first refresh ends it says it has nothing yet, then it answers from what
+/// the last one found, with when. Once that has gone stale a request starts one refresh in the
+/// background, and what it finds, such as a run opened since, replaces the old state (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tracker_state_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background()
+{
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    fixture.seed_unlinked_run();
+    let (mut child, port, auth, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "0"),
+            ("PROOFKIN_TEST_STATE_MAX_AGE_MS", TRACKER_STATE_MAX_AGE_MS),
+        ])
+        .await;
+    let warm = call_ui(port, Some(&auth), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    fixture.slow_gh(2000);
+    let runs = |state: &Value| -> Vec<u64> {
+        let mut numbers: Vec<u64> = state["other"][0]["waiting"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|run| run["number"].as_u64().unwrap())
+            .collect();
+        numbers.sort();
+        numbers
+    };
+
+    for _ in 0..5 {
+        let first = fast_answer(port, &auth, "/api/tracker").await;
+        assert_eq!(first["state_at_ms"], Value::Null, "no state yet: {first:#}");
+        assert_eq!(first["state_refreshing"], true);
+        assert_eq!(first["linked"], false);
+        assert_eq!(first["other"], json!([]));
+        assert!(first.get("board_add").is_some(), "{first:#}");
+    }
+    let found = answer_until(port, &auth, "/api/tracker", "the slow refresh", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
+    assert_eq!(found["state_refreshing"], false);
+    assert_eq!(found["signed_in"], true);
+    assert_eq!(found["other"][0]["repo"], "acme/docs");
+    assert_eq!(runs(&found), [30]);
+    let at = found["state_at_ms"].as_u64().unwrap();
+
+    std::fs::write(
+        fixture.profile.tracker_runs_path(),
+        r#"[{"repo":"acme/docs","host":"github.com","open_runs":[30,40]}]"#,
+    )
+    .unwrap();
+    let max_age: u64 = TRACKER_STATE_MAX_AGE_MS.parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    for _ in 0..5 {
+        let stale = fast_answer(port, &auth, "/api/tracker").await;
+        assert_eq!(runs(&stale), [30], "the last state: {stale:#}");
+        assert_eq!(stale["state_at_ms"], at);
+        assert_eq!(stale["state_refreshing"], true);
+    }
+    let refreshed = answer_until(port, &auth, "/api/tracker", "the run opened since", |s| {
+        runs(s) == [30, 40]
+    })
+    .await;
+    assert!(
+        refreshed["state_at_ms"].as_u64().unwrap() > at,
+        "{refreshed:#}"
+    );
+    assert_eq!(refreshed["state_refreshing"], false);
+    child.kill().await.unwrap();
+}
+
+/// `GET /api/github` answers within 100 ms while its refresh runs a GitHub CLI that takes 2 s:
+/// with the profile's account at once, and the GitHub CLI's accounts and the task branches from
+/// what the last refresh found, with when. Once that has gone stale a request starts one refresh
+/// in the background, and what it finds, such as a scope granted and the task branch of a
+/// repository linked since, replaces the old state (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_github_state_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let hosts = |scopes: &str| {
+        json!({ "hosts": { "github.com": [
+            { "state": "success", "login": "alice", "active": true, "scopes": scopes },
+        ] } })
+        .to_string()
+    };
+    let hosts_file = fixture.home.path().join("hosts.json");
+    std::fs::write(&hosts_file, hosts("repo")).unwrap();
+    let (mut child, port, auth, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "0"),
+            ("PROOFKIN_TEST_STATE_MAX_AGE_MS", TRACKER_STATE_MAX_AGE_MS),
+        ])
+        .await;
+    let warm = call_ui(port, Some(&auth), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    fixture.slow_gh(2000);
+    let status = "auth status --json hosts";
+    let scopes = |state: &Value| state["accounts"][0]["scopes"].clone();
+
+    for _ in 0..5 {
+        let first = fast_answer(port, &auth, "/api/github").await;
+        assert_eq!(first["account"]["user"], "alice", "{first:#}");
+        assert_eq!(first["accounts"], json!([]), "no state yet: {first:#}");
+        assert_eq!(first["state_at_ms"], Value::Null);
+        assert_eq!(first["state_refreshing"], true);
+    }
+    let found = answer_until(port, &auth, "/api/github", "the slow refresh", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
+    assert_eq!(found["accounts"][0]["login"], "alice", "{found:#}");
+    assert_eq!(scopes(&found), json!(["repo"]));
+    assert_eq!(found["repos"], json!([]));
+    assert_eq!(found["state_refreshing"], false);
+    assert_eq!(fixture.gh_calls(status), 1);
+    let at = found["state_at_ms"].as_u64().unwrap();
+
+    std::fs::write(&hosts_file, hosts("repo,project")).unwrap();
+    let clone = git_repo();
+    git(clone.path(), &["branch", "p2p/boss/1-1"]);
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            path: clone.path().to_path_buf(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&fixture.profile.repos_path())
+    .unwrap();
+    let max_age: u64 = TRACKER_STATE_MAX_AGE_MS.parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    for _ in 0..5 {
+        let stale = fast_answer(port, &auth, "/api/github").await;
+        assert_eq!(scopes(&stale), json!(["repo"]), "the last state: {stale:#}");
+        assert_eq!(stale["repos"][0]["name"], "app", "linked shows at once");
+        assert_eq!(stale["repos"][0]["branches"], json!([]));
+        assert_eq!(stale["state_at_ms"], at);
+        assert_eq!(stale["state_refreshing"], true);
+    }
+    let refreshed = answer_until(port, &auth, "/api/github", "the scope and branch", |s| {
+        s["repos"][0]["branches"][0]["name"] == "p2p/boss/1-1"
+    })
+    .await;
+    assert_eq!(scopes(&refreshed), json!(["repo", "project"]));
+    assert!(
+        refreshed["state_at_ms"].as_u64().unwrap() > at,
+        "{refreshed:#}"
+    );
+    assert_eq!(refreshed["state_refreshing"], false);
+    assert_eq!(fixture.gh_calls(status), 2, "one refresh at a time");
     child.kill().await.unwrap();
 }
 
@@ -16894,13 +18852,17 @@ async fn the_page_follows_the_ux_guidelines() {
         "/workers.js",
         "/factory.js",
         "/factory-share.js",
+        "/factory-work.js",
         "/connect.js",
         "/tunnel.js",
+        "/devices.js",
         "/standin.js",
         "/standin-setup.js",
         "/inbox.js",
+        "/settings-history.js",
         "/settings.js",
         "/develop.js",
+        "/develop-factory.js",
         "/docs.js",
         "/idea.js",
         "/repo-skill.js",
@@ -16914,7 +18876,11 @@ async fn the_page_follows_the_ux_guidelines() {
         );
         let js = request(port, "GET", &url, &host, None, None).await;
         assert_eq!(js.status, 200, "{script}");
-        assert!(js.headers.contains("cache-control: no-store"), "{script}");
+        assert!(
+            js.headers
+                .contains("cache-control: public, max-age=31536000, immutable"),
+            "{script}"
+        );
         assert!(
             js.headers.contains("content-type: text/javascript"),
             "{script}"
@@ -16947,7 +18913,10 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(&format!(r#"<link rel="stylesheet" href="{stylesheet}">"#)));
     let css = request(port, "GET", &stylesheet, &host, None, None).await;
     assert_eq!(css.status, 200);
-    assert!(css.headers.contains("cache-control: no-store"));
+    assert!(
+        css.headers
+            .contains("cache-control: public, max-age=31536000, immutable")
+    );
     let css = css.body;
     let narrow = css
         .split("@media (max-width: 1180px)")
@@ -16997,9 +18966,10 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// focus and the screen reader's status, with the button busy (aria-disabled, never disabled)
 /// meanwhile; it offers an inline Undo that brings them back, showing a refusal by it; a refusal
 /// to clear shows inline and keeps the picks; Clear finished clears the done and cancelled ones,
-/// is aria-disabled saying why while none can go and says the
-/// failed ones stay until they are picked; the head counts the failed ones and offers Select
-/// failed; a failed plan a going resume takes up has no checkbox, and once something is
+/// is aria-disabled saying why while none can go and says in its Undo that those that failed,
+/// timed out or lost contact stay until they are picked, keeping them alike as the agent's
+/// clear_keeps says (#3118); the head counts the Failed ones only and
+/// offers Select failed, which picks only them; a failed plan a going resume takes up has no checkbox, and once something is
 /// selected the bar says where it's resumed, to clear it with that run; a plan and the runs that resume it clear together, from one
 /// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
@@ -17167,6 +19137,48 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Runs section `section` of tests/plan_goes_on.test.cjs in node (#2785).
+fn plan_goes_on_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_goes_on.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+/// Issue #2785: a stopped plan whose work goes on in another plan leads its card with that
+/// plan, linked: "Its work goes on in plan 20" for the run that resumed it, and "Its work was
+/// done in plan 41 · pull request #9" for the plan the tracker says superseded its run, linked
+/// to that plan's card, or to its run once it isn't listed. How it stopped is history under it
+/// ("Earlier, b was cancelled by you at …"), never a "Cancelled by you." line of its own.
+#[test]
+fn a_stopped_plans_card_leads_with_the_plan_its_work_goes_on_in() {
+    plan_goes_on_cases("goes-on");
+}
+
+/// Issue #2785: a stopped plan whose work goes on nowhere still says "Cancelled by you." under
+/// its summary, and nothing about another plan, even with other runs superseded.
+#[test]
+fn a_stopped_plan_with_no_successor_still_says_it_was_cancelled() {
+    plan_goes_on_cases("nowhere");
+}
+
+/// Issue #2785: a failed plan whose issue a later plan's pull request fixed leads its card with
+/// "No longer needed: #2698 fixed by plan 90 (#2707)", each linked, isn't counted in Needs you,
+/// and its Resume… asks first, naming the plan that did the work. Issue #2975: one with an
+/// issue still to do says "#2698 finished by plan 90 (#2707); still to do: #2699", stays in
+/// Needs you, and its Resume… doesn't ask.
+#[test]
+fn a_failed_plan_another_plan_fixed_is_no_longer_needed_and_leaves_needs_you() {
+    plan_goes_on_cases("unneeded");
+}
+
 /// Issue #2534: a plan that builds on a run's work, started with base= or with Build on it…,
 /// shows on the run's card as "Continued in plan N" with its state and a link, its own card
 /// says which run it builds on, linked back, and while it runs Resume… and Try again on the
@@ -17290,6 +19302,28 @@ fn develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_op
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Develop settings summary tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3047: in a Lead session, Suggest an agent for this work shows the release the
+/// Factory's reuse rules (#3046) pick (name, release, what it covers, why) with Use…, which asks
+/// first and then shows the plan step with a link to the agent in the Factory; when several may
+/// fit, each with its gaps and a Use… on those usable now, which names the agent; or, with none
+/// that fits, a draft prefilled from the goal that Create draft… creates by the name typed only
+/// once sent, keeping the name when the agent refuses it; Dismiss answers it, the focus staying
+/// on it; refusals show inline in the agent's words; and the conversation's messages stay as
+/// they were (tests/develop_factory.test.cjs, run in node).
+#[test]
+fn develop_suggests_a_factory_agent_or_a_draft_and_asks_before_using_or_creating_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Lead's agent suggestion tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -17577,6 +19611,15 @@ fn a_plan_graph_card_says_where_its_step_runs_its_attempt_how_long_and_why_it_fa
     plan_graph_cases("status");
 }
 
+/// Issue #2884: a step's card on the plan graph shows a check its worker signed as not
+/// affected by its change as "clippy: not affected (Markdown only)", on a line of its own in
+/// its own style and in its accessible name, never as passed; a forced check, one `force=` adds
+/// that `verify=` doesn't list too, shows as passed or failed like any other.
+#[test]
+fn a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed_or_failed() {
+    plan_graph_cases("unaffected");
+}
+
 /// A waiting step's card on the plan graph says what it waits for (#1399), for each kind of
 /// wait: the plan's wait: issues and whether each is open, and the plans it waits for (or that
 /// it waits for you); the steps before it that haven't ended; its owner's pause of the step or
@@ -17684,6 +19727,168 @@ fn the_peers_and_settings_lists_arent_drawn_while_hidden_and_show_the_latest_onc
 #[test]
 fn the_page_timer_changes_running_times_in_place_without_drawing_tasks_again() {
     hidden_sections_cases("timers");
+}
+
+/// Runs one section of the closed set of statuses' cases (tests/status_set.test.cjs, #2620) in
+/// node, which loads app.js's functions (tests/app-loader.cjs) and the plan graph's scripts, as
+/// the page does, on the small fake page of tests/fake-page.cjs.
+fn status_set_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/status_set.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the status set's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The page defines its statuses once (ui/app/12-status.js, #2620), and they are the server's
+/// (src/status.rs): its keys in its order, worst first, its words and its outcomes, with the
+/// page's own Resumed. Each word is one or two words, no two statuses share a word or an icon,
+/// Paused and Skipped have their own, and the plan graph and its layout and timeline say the
+/// same words.
+#[test]
+fn the_page_defines_one_closed_set_of_statuses_as_the_server_does() {
+    status_set_cases("set");
+}
+
+/// A task's chip shows the server's `state`, so Timed out and Lost contact never read as
+/// Failed; from an older boss it keeps Paused apart from Skipped and says Needs you and Lost
+/// contact (#2620). A chip is its status's one icon and its word, a status the set doesn't
+/// have shows as Waiting, and a roll-up names the worst first with counts in words ("1 failed
+/// · 2 need you · 5 done").
+#[test]
+fn status_chips_come_from_the_set_and_roll_up_worst_first_in_words() {
+    status_set_cases("chips");
+}
+
+/// Runs one section of the live parts' pause and freshness cases (tests/live_data.test.cjs,
+/// #2619) in node: app.js's live updates on the small fake page of tests/fake-page.cjs, with
+/// ui/index.html's top bar, banners, feed bar, Tasks and Evidence runs.
+fn live_data_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_data.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the live data's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the Needs you strip's cases (tests/needs_you.test.cjs, #2619) in node,
+/// on ui/index.html's strip, approvals and Inbox panels, with app.js's functions, ui/layout.js
+/// and ui/inbox.js.
+fn needs_you_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/needs_you.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Needs you strip's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Pause live updates (#2619, WCAG 2.2.2) is one toggle (aria-pressed) that holds the feed's,
+/// the tasks' and the evidence runs' changes from the stream and from a reconnect, and says
+/// "Paused · N updates waiting" on itself and on each part; the Ask conversation and the
+/// owner's own message still show. Resume applies what was held in order, draws each part
+/// once, reads the runs once and makes no toasts.
+#[test]
+fn pause_live_updates_holds_the_feed_tasks_and_runs_and_counts_what_waits() {
+    live_data_cases("pause");
+}
+
+/// The feed, Tasks and Evidence runs each say how fresh they are ("Live · updated just now",
+/// then the time through stamp()). A lost stream keeps their cards, marks them "Last seen", and
+/// shows one banner with the Lost contact chip, never Failed, and "Reconnecting…", which clears
+/// itself once the state loads again; a hidden tab shown again says "updated just now" (#2619).
+#[test]
+fn live_parts_say_how_fresh_they_are_and_a_lost_stream_shows_last_seen_under_one_banner() {
+    live_data_cases("stale");
+}
+
+/// The Needs you strip lists what waits on the owner (#2619): approvals waiting for them,
+/// merge holds and merges left to them, pull request steps that need a person, and Inbox
+/// requests waiting for an answer, a sign-off or a draft's grade. A step's own sign-off isn't
+/// listed twice, and what failed, timed out, lost contact or ended, and requests done
+/// elsewhere, ignored or snoozed, aren't listed. Sign-offs and merges come first, then
+/// questions, then grading, each oldest first.
+#[test]
+fn the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed() {
+    needs_you_cases("items");
+}
+
+/// The Needs you strip is headed "N need you", and each row says what, where, why and since
+/// when, with the Needs you chip only and no dismiss; past five the rest fold under "N more".
+/// Its status line says what entered and left it, a row stays until it is resolved, the strip
+/// hides with the last, and each row's button goes to its step, approval or request (#2619).
+#[test]
+fn the_needs_you_strip_says_what_where_why_and_since_when_and_stays_until_resolved() {
+    needs_you_cases("strip");
+}
+
+/// After a reload, the Needs you strip's status line says nothing until tasks, approvals and the
+/// Inbox have been read: 116 Inbox requests read after the tasks aren't announced, and a sign-off
+/// that comes next is said alone. One announcement names at most three items and counts the
+/// rest, for what enters and what leaves (#3142).
+#[test]
+fn the_needs_you_status_says_nothing_until_all_is_read_and_names_at_most_three() {
+    needs_you_cases("announce");
+}
+
+/// When the Inbox can't be read as the page loads, the Needs you strip's first draw with the
+/// tasks and approvals sets what it had, and later changes are said; the Inbox's requests read
+/// later join it unsaid, and only a request new after them is announced (#3142).
+#[test]
+fn the_needs_you_status_adds_an_inbox_read_late_without_announcing_it() {
+    needs_you_cases("unread");
+}
+
+/// On an agent with no Inbox (a digital worker's), the Needs you strip's first draw once the
+/// tasks and approvals are read sets what it had unsaid, and only what enters after it is said
+/// (#3142).
+#[test]
+fn the_needs_you_status_takes_its_baseline_when_there_is_no_inbox() {
+    needs_you_cases("unavailable");
+}
+
+/// With live updates paused before GET /api/state answers, the Needs you strip takes what it
+/// had once Resume draws the tasks that waited, so they aren't announced as new; what enters
+/// after it is (#3142).
+#[test]
+fn the_needs_you_status_does_not_announce_tasks_held_by_pause_before_the_first_state() {
+    needs_you_cases("paused");
+}
+
+/// When GET /api/inbox answers but GET /api/inbox/runs fails, the sign-offs and drafts the runs
+/// bring join the Needs you strip unsaid once they are read; only one new after them is
+/// announced (#3142).
+#[test]
+fn the_needs_you_status_adds_inbox_runs_read_late_without_announcing_them() {
+    needs_you_cases("runs");
+}
+
+/// With the tasks pane collapsed, the Needs you strip's status line, a live region outside the
+/// panes, still says what entered the strip, and the pane's head shows how many need you: a
+/// button named by its words that expands the pane and focuses the strip (#3142).
+#[test]
+fn a_collapsed_tasks_pane_still_announces_what_needs_you_and_its_head_counts_it() {
+    needs_you_cases("collapsed");
 }
 
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
@@ -18452,7 +20657,8 @@ async fn a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node(
 /// ending with the convention it is about, and refuses the plan for none. On the page
 /// (tests/plan_conventions.test.cjs, on the fake page of tests/fake-page.cjs with app.js's
 /// own checkPlan) the warnings show under the plan with their fixes, which add the checks a
-/// step lacks and the `checks:` line and check the plan again.
+/// step lacks and the `checks:` line, move the folder's steps to the conventions' squad, or
+/// apply the conventions all at once, and check the plan again.
 #[tokio::test]
 async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions() {
     use proofkin::github::{Repo, RepoStore};
@@ -18511,19 +20717,48 @@ async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_convent
         warnings.iter().all(|p| p["error"] == false),
         "{problems:#?}"
     );
+    // Each fix the conventions resolve also offers to apply them all (#2890).
+    let all = json!({
+        "label": "Apply the conventions",
+        "edits": [{
+            "do": "set_text",
+            "from": text,
+            "text": warnings[0]["fixes"][1]["edits"][0]["text"],
+        }],
+    });
+    assert!(
+        warnings[0]["fixes"][1]["edits"][0]["text"]
+            .as_str()
+            .is_some_and(|applied| applied.contains("checks: ci")),
+        "{problems:#?}"
+    );
+    assert_eq!(
+        warnings[0]["fixes"],
+        json!([{
+            "label": "Run on #any:app",
+            "edits": [
+                { "do": "set_target", "step": "fix", "target": "#any:app" },
+                { "do": "set_target", "step": "ship", "target": "#any:app" },
+            ],
+        }, all])
+    );
     assert_eq!(
         warnings[1]["fixes"],
         json!([{
             "label": "Add verify=lint",
             "edits": [{ "do": "add", "step": "fix", "option": "verify=lint" }],
-        }])
+        }, all])
     );
     assert_eq!(
         warnings[3]["fixes"],
         json!([{
             "label": "Set checks: ci",
             "edits": [{ "do": "set_header", "header": "checks", "value": "ci" }],
-        }])
+        }, all])
+    );
+    assert!(
+        warnings[4]["fixes"].as_array().is_none_or(Vec::is_empty),
+        "{problems:#?}"
     );
 
     let cases =
@@ -18552,6 +20787,156 @@ async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_convent
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Plan it on an issue in folder app, whose repository acme/app keeps plan conventions (squad
+/// devboxes, `checks: ci`, `verify: fmt, clippy`, `pr_labels: windows`), applies them as it
+/// writes the plan (#2890). In Board items (tests/board_items.test.cjs, on the fake page, its
+/// request sent to this agent's POST /api/plans/conventions) the plan it puts in the composer
+/// runs its step on #devboxes:app with `verify=fmt,clippy` under `checks: ci`, ends with one
+/// pull request step on the squad, after it, with the windows label, and passes the plan
+/// check with no plan conventions warning: the plan the check's Apply the conventions gives
+/// for the plan Plan it wrote before. In a folder without conventions the agent gives
+/// Plan it's plan back as it is.
+#[tokio::test]
+async fn plan_it_applies_the_folders_plan_conventions_as_it_writes_the_plan() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::plan::{Plan, Target};
+
+    let home = tempfile::tempdir().unwrap();
+    // w1 is on the boss's allowlist, so the squad can have it.
+    let [boss, _w1] = chat_pages(home.path(), ["boss", "w1"], None).await;
+    let clone = tempfile::tempdir().unwrap();
+    std::fs::create_dir(clone.path().join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.path().join(".proofkin").join("plan-conventions.md"),
+        "---\nsquad: devboxes\nchecks: ci\nverify: fmt, clippy\npr_labels: windows\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let squad = boss
+        .call(
+            "POST",
+            "/api/squads",
+            Some(json!({ "name": "devboxes", "members": ["w1"] })),
+        )
+        .await;
+    assert_eq!(squad.status, 200, "{}", squad.body);
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_items.test.cjs");
+    // tokio's Command: the agent answers node's request on this test's one thread meanwhile.
+    let out = tokio::process::Command::new("node")
+        .arg(&cases)
+        .arg("conventions")
+        .arg(format!("http://{}", boss.host))
+        .arg(&boss.token)
+        .output()
+        .await
+        .expect("node must be installed to run Board items' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().last().is_some_and(|l| l.starts_with("ok: ")),
+        "{stdout}"
+    );
+    let printed: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let text = printed["plan"].as_str().unwrap();
+
+    // The plan check's Apply the conventions on the plan Plan it wrote before gives this plan.
+    let before =
+        "// 1 wave: #2890\nkind: bug\ndo #any:app issue=#2890 Plan it ignores the conventions";
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(json!({ "text": before })))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let check = checked.json();
+    let fixes: Vec<&Value> = check["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["fixes"].as_array().into_iter().flatten())
+        .filter(|f| f["label"] == "Apply the conventions")
+        .collect();
+    assert!(!fixes.is_empty(), "{check:#}");
+    for fix in fixes {
+        assert_eq!(
+            fix["edits"],
+            json!([{ "do": "set_text", "from": before, "text": text }]),
+            "{check:#}"
+        );
+    }
+    let plan = Plan::parse(text).unwrap();
+    assert_eq!(
+        plan.checks,
+        Some(proofkin::profile::PlanChecks::Ci),
+        "{text}"
+    );
+    let squad = Target::Squad("devboxes".into());
+    let [work, ship] = plan.steps.as_slice() else {
+        panic!("{text}");
+    };
+    assert_eq!(
+        (&work.target, work.share.as_deref(), &work.checks),
+        (
+            &squad,
+            Some("app"),
+            &vec!["fmt".to_owned(), "clippy".to_owned()]
+        ),
+        "{text}"
+    );
+    assert!(ship.pr, "{text}");
+    assert_eq!(
+        (
+            &ship.target,
+            ship.share.as_deref(),
+            &ship.after,
+            &ship.labels
+        ),
+        (
+            &squad,
+            Some("app"),
+            &vec![work.id.clone()],
+            &vec!["windows".to_owned()]
+        ),
+        "{text}"
+    );
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let check = checked.json();
+    let problems = check["problems"].as_array().unwrap();
+    assert_eq!(
+        problems_coded(problems, "plan_conventions").len(),
+        0,
+        "{problems:#?}"
+    );
+
+    // A folder without conventions: the plan as Plan it writes it.
+    let plain = "// 1 wave: #7\nkind: bug\ndo #any:docs issue=#7 Crash on start";
+    let applied = boss
+        .call(
+            "POST",
+            "/api/plans/conventions",
+            Some(json!({ "text": plain })),
+        )
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    assert_eq!(applied.json(), json!({ "text": plain, "notes": [] }));
 }
 
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
@@ -19888,6 +22273,30 @@ fn a_relative_link_opens_the_other_document_in_the_reader_at_its_heading() {
     run_docs_markdown_case("links");
 }
 
+/// README.md stays a short front page, at most 50 KiB, so GitHub's repository page shows all
+/// of it (#3205); every relative link and #anchor in README.md and docs/**/*.md, and the app's
+/// links into the docs (src/repo_fit.rs, src/ui/connect.rs), resolve to a file git tracks with
+/// its exact case and to a heading's GitHub anchor or an <a id>/<a name>. The cases
+/// (tests/docs_links.test.cjs) run with `node --test`.
+#[test]
+fn docs_links_resolve_and_the_readme_stays_small() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_links.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the docs links' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
+    );
+}
+
 /// Task and step text shows as Markdown: backticks become code, lists and blank-line
 /// paragraphs become list items and paragraphs, and markup in the text stays text. The
 /// cases (tests/markdown.test.cjs) run in node, which loads ui/markdown.js as the page does.
@@ -20162,6 +22571,74 @@ fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A step's activity log (#2783): its card shows its latest 3 events, newest last, while it
+/// runs and once it ended, with an Activity… button; the dialog shows the log by round and
+/// attempt, newest first and only it open, with its newest 20 lines and the earlier ones folded
+/// behind a control that counts them and the lines left out over the 200-line cap, an older
+/// attempt folded to its summary. Drawn again as the log grows, it keeps the folds you opened
+/// and the one you were on, has no live region, and closed gives the focus back to the button,
+/// found again on its redrawn card. The cases (tests/step_activity.test.cjs) run in node on
+/// the small fake page of tests/fake-page.cjs.
+#[test]
+fn a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_activity.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step activity tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A failed step while its run goes on (#2961): its card says when an automatic resume tries
+/// it again, with no action; offers Try again when the run stops, whose Resume… dialog in
+/// queue mode sends the step, how it goes on and its time to POST /api/runs/ID/queued-resume;
+/// and once queued names the steps it waits for and what runs then, with Cancel retry
+/// (DELETE). Its plan leaves Needs you, and its count, while an automatic or queued resume
+/// follows each failed step. The cases (tests/queued_retry.test.cjs) run in node on the small
+/// fake page of tests/fake-page.cjs.
+#[test]
+fn a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queued_retry.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the queued retry tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Try again now (#2962): a failed step whose run goes on, which its timeout cancelled after
+/// it made progress (`retry.now`), offers Try again now, with twice its time, next to Try
+/// again when the run stops; it POSTs /api/runs/ID/steps/STEP/retry-now, busy meanwhile, and
+/// shows the agent's refusal on the card in its words. A step that failed its check doesn't
+/// offer it. The cases (tests/retry_now.test.cjs) run in node on the small fake page of
+/// tests/fake-page.cjs.
+#[test]
+fn try_again_now_shows_for_a_timed_out_step_asks_the_agent_and_shows_its_refusal() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/retry_now.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Try again now tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Peers pane says when each connected peer is usually away, learned from when it
 /// connected and went away (#1943), with on how many days and when the next one is in its
 /// tooltip; each allowlist entry says it too, online or not. A peer with none learned, or an
@@ -20187,7 +22664,9 @@ fn the_peers_pane_and_the_allowlist_say_when_each_peer_is_usually_away() {
 /// ran (#1943), once its peer's progress says other things: a queued step moved off a member
 /// whose connection dropped, a pinned step moved to a squad after its grace, a member skipped
 /// before its usual absence, and a step run again with more time after its timeout cancelled
-/// it while it merged; never what its progress or note says already. The cases
+/// it while it merged; never what its progress or note says already. A running step's progress
+/// line says each fact once (#2783): #2704's CI fix 3 after its move says moved by you once,
+/// with its round, attempt, checks in short and peer in one line. The cases
 /// (tests/step_placed.test.cjs) run in node on the small fake page of tests/fake-page.cjs.
 #[test]
 fn a_steps_card_says_why_the_boss_sent_it_where_it_runs() {
@@ -20363,7 +22842,8 @@ fn the_deploy_form_says_why_it_cant_deploy_before_it_sends() {
 }
 
 /// Runs the factory's actual views in the Node page harness, including both Configure
-/// modes, the import and confirmation dialogs, and light and dark text colors.
+/// modes, the import and confirmation dialogs, Find an agent and New agent's offer of the
+/// agents that fit, and light and dark text colors.
 #[test]
 fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
@@ -20378,13 +22858,14 @@ fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// The Agent factory card keeps its title on one line, with New agent (primary) and From
-/// peers (with its count) on a row under it. Each agent is one button that opens it, named by
-/// its name and state, with no separate Open; its line says only what needs attention (a
-/// failed evaluation, blueprint errors) or, when all is well, its release and recommended
-/// model, never "No problems". Retired agents are collapsed under Retired (N), after the
-/// others, and a redraw or a closed dialog keeps focus on the agent it was on, opening Retired
-/// if it went there. The cases (tests/factory.test.cjs --list) run in node on a fake page.
+/// The Agent factory card keeps its title on one line, with New agent (primary), Find an
+/// agent and From peers (with its count) on a row under it. Each agent is one button that
+/// opens it, named by its name and state, with no separate Open; its line says only what
+/// needs attention (a failed evaluation, blueprint errors) or, when all is well, its release
+/// and recommended model, never "No problems". Retired agents are collapsed under Retired
+/// (N), after the others, and a redraw or a closed dialog keeps focus on the agent it was on,
+/// opening Retired if it went there. The cases (tests/factory.test.cjs --list) run in node on
+/// a fake page.
 #[test]
 fn the_factory_list_opens_each_agent_with_one_button_and_says_what_needs_attention() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
@@ -20420,6 +22901,94 @@ fn agents_from_peers_lists_what_peers_publish_and_what_you_share() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Agent factory shows each agent's watch status, and failure monitoring's budget impact
+/// before it turns on (Cancel sends nothing). Its observed failures show their evidence (a
+/// drift run opens under Evaluations) and drafted regression cases, and ticked ones go with
+/// an improvement. A proposal shows its evaluation next to the active release's, case by
+/// case. Declining it keeps what runs and leaves its evaluation out of the release form, and
+/// sending it on only picks its evaluation in the release form: nothing is released, deployed
+/// or rolled back by itself. The cases (tests/factory.test.cjs --improve) run in node on a
+/// fake page.
+#[test]
+fn the_factory_shows_watch_status_observed_failures_and_proposals_to_decline_or_release() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--improve")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Find an agent and New agent show the agents that already fit a goal, best first: each
+/// release with how it stands here (usable, or an import that needs the owner's sign-off or
+/// an evaluation here), how much of the goal it covers and by what, what it lacks and why, and
+/// the evaluation behind it; and the releases passed over, with why. An exact, ambiguous or
+/// missing result each says so in a line. New agent drafts nothing while agents fit: its
+/// Create draft becomes Create as a variant, which sends variant only for the goal offered.
+/// The cases (tests/factory.test.cjs --reuse) run in node on a fake page.
+#[test]
+fn factory_find_and_new_agent_offer_the_agents_that_fit_before_a_duplicate() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--reuse")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Under Releases, the work a release did in the window the owner picks (#3049): the active
+/// release's last 7 days first, another release or window asked for on its own, and dates
+/// that can't be a window refused before it asks. Timed out and Lost contact are rows of their
+/// own, what can't be told reads unknown, each count opens the records it counts, and time saved
+/// names its baseline, unknown without one. Baselines are entered, measured from picked work
+/// done without the agent (its median shown), and cleared after a confirmation; a refusal shows
+/// in the server's words, keeping what was typed. The cases (tests/factory.test.cjs --work) run
+/// in node on a fake page.
+#[test]
+fn factory_work_shows_a_releases_work_by_window_with_unknowns_evidence_and_baselines() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--work")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// An agent never released (a draft, or an import never made active) has Delete in its
+/// Lifecycle, one with a release has none. Delete asks nothing: the dialog closes, the list row
+/// becomes its Undo in the same place, with focus, and the toast names who deleted it; Undo
+/// restores it, its row back with focus, and the Undo goes once the trash stops keeping it. A
+/// refusal shows by Delete in the server's words. An agent deleted on another page or from the
+/// command line leaves the list on the factory's event, and its open dialog closes, the card
+/// saying so; an action answering "has no draft" does the same. A retired agent with no
+/// deletion date gets one, 90 days on, after a confirm. The cases (tests/factory.test.cjs
+/// --delete) run in node on a fake page (#3357).
+#[test]
+fn factory_agents_never_released_are_deleted_with_undo_and_open_pages_follow() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--delete")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The pasted link must be for this agent. The browser then exchanges it and stores the
 /// session only; a rejected link leaves an existing sign-in alone (tests/link.test.cjs).
 #[test]
@@ -20429,6 +22998,23 @@ fn the_page_exchanges_only_this_agents_link_and_stores_the_session() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the UI link and session tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A release build's bundle holds the page's scripts in order, groups only scripts that run
+/// alike, and maps every line back to its file (tests/bundle_ui.test.cjs).
+#[test]
+fn the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bundle_ui.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI bundle's tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -21105,6 +23691,17 @@ fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
     layout_cases("page");
 }
 
+/// Settings says where each overridable value comes from (#2622): Where CI's checks run and each
+/// folder's, each allowlist grant and each Inbox handler's policy in each repository show their
+/// default, "Set for this …" with what Reset gives them and a Modified badge, or "Inherited from
+/// …"; each set one has its own Reset, applied at once when it lowers what is allowed and asked
+/// first, naming the effect, when it raises it, with focus kept on its line; Modified only shows
+/// just the modified settings, with a search too, and says how many or that none is.
+#[test]
+fn settings_say_where_each_value_comes_from_reset_each_one_and_filter_the_modified() {
+    settings_cases("origins");
+}
+
 /// Runs one part of the Settings page's cases (tests/settings.test.cjs) in node, on
 /// ui/index.html, ui/settings.js and the parts of ui/app.js and the other scripts it shows.
 fn settings_cases(part: &str) {
@@ -21208,10 +23805,24 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 /// the agent's words; Hold holds one at once and Release… asks first; the empty list says none
 /// is open. Issue #2816: a repair shows its worker, round, progress, verified head, retries and
 /// next round, a warning with its blocker once the boss stops, and, under ask, that the repaired
-/// head still needs its owner's approval (tests/settings.test.cjs lessons).
+/// head still needs its owner's approval. Issue #2848: after the boss restarts, a running round
+/// says its worker keeps it running, waiting for the boss to come back, then that the boss
+/// rejoined it. Issue #3188: a repair whose last round acted on nothing names no round in its
+/// warning (tests/settings.test.cjs lessons).
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");
+}
+
+/// Issues #2854 and #2889: a lessons pull request that needs a repair, with none running, has
+/// Address now… on its row. It opens a worker picker that lists the workers that may repair it
+/// first and each other peer with what it misses; a pick of yours starts a round, a peer that
+/// isn't yours asks first what it does with the round and offers Mark yours…, which opens its
+/// allowlist entry, and the row follows the round once it starts (tests/settings.test.cjs
+/// lessons-repair).
+#[test]
+fn address_now_on_a_lessons_pull_request_picks_its_worker_and_asks_before_one_that_isnt_yours() {
+    settings_cases("lessons-repair");
 }
 
 /// Issue #2529: the Merging card has a switch for each linked GitHub repository (none for Azure
@@ -21233,6 +23844,17 @@ fn the_merging_card_turns_taking_over_dependency_bot_pull_requests_on_per_reposi
 #[test]
 fn settings_show_each_repositorys_github_event_subscription_or_why_it_looks() {
     settings_cases("events");
+}
+
+/// Issue #2622: Settings › Remote access › Signed-in devices, read as Settings opens, lists each
+/// device the agent gives with its name, how it signed in and when it was first and last seen,
+/// "This device" marked and without a Revoke. Revoke on another and Revoke all others each ask
+/// first (on Cancel, naming the device or how many), are busy while they send, and then the list
+/// shows what the agent says is left, not only a hidden row; a refusal shows under it in the
+/// agent's words, and Revoke all others leaves this device (tests/settings.test.cjs devices).
+#[test]
+fn settings_list_the_signed_in_devices_and_revoke_one_or_all_others_keeping_this_one() {
+    settings_cases("devices");
 }
 
 /// Issue #2670: a setting's button while it saves (automatic resumes, Pause, the CI's checks
@@ -21349,6 +23971,19 @@ fn the_merging_card_lists_the_steps_waiting_for_the_base_branchs_rules_and_the_m
 #[test]
 fn confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding() {
     settings_cases("dialogs");
+}
+
+/// Issue #2622: an Inbox handler's card, the stand-in's card and each allowlisted peer say who
+/// last changed them, when and from where ("Changed by you yesterday, 09:00 · web UI"), read
+/// when Settings opens and again only after the setting changes. History… lists the kept
+/// changes newest first with their values before and after; Restore previous value is offered
+/// only while a change still holds, otherwise the dialog says why. A restore is busy while it
+/// runs, confirms as you when the agent asks, asks first before giving another person's peer
+/// a shell, shows a refusal inline in the server's words and reloads the list, and on success
+/// updates the card's line.
+#[test]
+fn settings_show_each_settings_last_change_and_restore_its_previous_value() {
+    settings_cases("history");
 }
 
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on
@@ -21647,6 +24282,34 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
         .arg(&cases)
         .output()
         .expect("node must be installed to run the fake GitHub CLI's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
+    );
+}
+
+/// The web UI performance check's budgets and report (e2e/perf/report.mjs and measure.mjs,
+/// tests/perf_budgets.test.cjs, #3185): a budget is missed only past its limit plus its margin,
+/// or when it wasn't measured; the report's command exits 1 only when a budget whose mode is fail
+/// is missed, and with --annotate warns of each missed warn budget, naming it and by how much; a
+/// page that reads the whole task list again every 20 s with nothing new misses the
+/// idle data budget, which names the endpoint and its data a minute; a long task is named by
+/// the page's functions that ran it, by the whole heaviest path of them, with its script and
+/// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
+/// their mode says; and a missed long task budget names each kind of long task before a second
+/// of one kind.
+#[test]
+fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/perf_budgets.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the performance check's budget tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -22071,6 +24734,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         exit_code: Some(0),
         passed: true,
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis: 12_000,
         output: String::new(),
         cost: None,
@@ -23089,11 +25753,8 @@ async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked
     std::fs::create_dir_all(&root).unwrap();
     let (agent, port, token) = ui_of(&root, "solo").await;
     let host = format!("127.0.0.1:{port}");
-    let start = async || {
-        let res = request(port, "GET", "/api/start", &host, Some(&token), None).await;
-        assert_eq!(res.status, 200, "{}", res.body);
-        res.json()
-    };
+    // Worked out again for each call: the repository below is linked behind the web UI's back.
+    let start = async || fresh_state(port, &token, "/api/start").await;
     let step = |state: &Value, id: &str| {
         state["steps"]
             .as_array()
@@ -23184,6 +25845,56 @@ async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked
         "{machines}"
     );
     agent.shutdown().await;
+}
+
+/// #3180: sharing a folder from Get started tells every open page that its steps changed, with
+/// a live `start` event, so a shown Get started reads them again without polling.
+#[tokio::test]
+async fn sharing_a_folder_tells_open_pages_that_get_starteds_steps_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let folder = home.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut events = ui_events(port, "/api/events", &token).await;
+    let shared = call_ui(
+        port,
+        Some(&token),
+        "POST",
+        "/api/start/folder",
+        json!({ "name": "notes", "path": folder.to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(shared.status, 200, "{}", shared.body);
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if serde_json::from_str::<Value>(data).is_ok_and(|event| event["type"] == "start") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a start event after sharing a folder");
+    agent.shutdown().await;
+}
+
+/// #3180: Get started (ui/start.js) reads `/api/start` only while it is shown and the tab is
+/// visible: on opening, on the live events that change its steps (one read for a burst), and
+/// every 30 s otherwise; never on another view's change, on other events, or once closed.
+#[test]
+fn get_started_reads_its_steps_only_while_shown_on_events_and_every_30_seconds() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("start_refresh.test.cjs"))
+        .output()
+        .expect("node must be installed to run Get started's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 #[tokio::test]
@@ -24261,7 +26972,7 @@ async fn the_knowledge_api_shows_and_changes_each_topics_and_skills_sharing_scop
         }
     };
 
-    let ops = get("/api/ops").await;
+    let ops = fresh_state(port, &token, "/api/ops").await;
     assert_eq!(
         ops["knowledge"][0]["sharing"],
         json!({ "scope": "own", "why": "default" })
@@ -24446,9 +27157,7 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
         done.json(),
         serde_json::json!({ "topic": "launch", "kept": 1, "withheld": 1, "labels": ["General"] })
     );
-    let ops = call_ui(port, Some(&token), "GET", "/api/ops", Value::Null)
-        .await
-        .json();
+    let ops = fresh_state(port, &token, "/api/ops").await;
     let topic = ops["knowledge"]
         .as_array()
         .unwrap()
@@ -24462,9 +27171,7 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
 
 /// The knowledge list's entry for `name` in the ops view.
 async fn listed_topic(port: u16, token: &str, name: &str) -> Value {
-    let ops = call_ui(port, Some(token), "GET", "/api/ops", Value::Null)
-        .await
-        .json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     ops["knowledge"]
         .as_array()
         .unwrap()
@@ -25426,7 +28133,9 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
 /// removes a recipient the card flags. The button names the action and signs off exactly the
 /// change shown, by its digest, once; a draft edited since needs a new sign-off; being made and
 /// after, after a reload too, nothing sends it again. The card says how it ended or what it
-/// lacks, with its draft to copy and its item to open (tests/chat_action_cards.test.cjs, run in
+/// lacks, with its draft to copy and its item to open. A reply card that read around its message
+/// shows what it used, and its Context… redrafts it with the sources ticked, saying
+/// "Redrafting…", keeping them on a refusal (#2826) (tests/chat_action_cards.test.cjs, run in
 /// node).
 #[test]
 fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
@@ -27361,6 +30070,102 @@ async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
     agent.shutdown().await;
 }
 
+/// #2622: each allowlist entry says where each of its grants comes from: the default for its
+/// kind of peer until Change… sets it otherwise, then set for that peer and modified, with
+/// the default its Reset gives it. Reset (`POST /api/trust/{id}/reset`) gives one grant its
+/// default and leaves the others; the activity says so, and an unknown peer or setting is
+/// refused.
+#[tokio::test]
+async fn an_allowlist_entry_says_where_its_grants_come_from_and_reset_gives_one_its_default() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let bob = SecretKey::generate().public();
+    let allow = json!({ "ticket": bob.to_string(), "name": "bob" });
+    let added = call("POST", "/api/trust", allow).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let entry = || async {
+        let state = call("GET", "/api/state", Value::Null).await.json();
+        state["trusted"][0].clone()
+    };
+    let fresh = entry().await;
+    let origins = &fresh["origins"];
+    for setting in [
+        "tasks_per_hour",
+        "access",
+        "shares",
+        "can_upgrade",
+        "can_control",
+    ] {
+        let origin = &origins[setting];
+        assert_eq!(origin["source"], "default", "{setting}: {origins}");
+        assert_eq!(origin["modified"], false, "{setting}");
+        assert_eq!(origin["value"], origin["fallback"], "{setting}");
+    }
+    let default_tasks = origins["tasks_per_hour"]["fallback"].clone();
+
+    // Change… sets its tasks an hour and folders: those are set for bob, the rest aren't.
+    let change = json!({ "delegate": true, "shares": [], "access": "read-only",
+                         "tasks_per_hour": 1 });
+    let changed = call("PUT", &format!("/api/trust/{bob}"), change).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let origins = entry().await["origins"].clone();
+    for setting in ["tasks_per_hour", "shares"] {
+        let origin = &origins[setting];
+        assert_eq!(
+            (&origin["source"], &origin["level"], &origin["modified"]),
+            (&json!("set"), &json!("peer"), &json!(true)),
+            "{setting}: {origins}"
+        );
+        assert_eq!(origin["shown"], "Set for this peer");
+    }
+    assert_eq!(origins["shares"]["fallback"], json!(["data"]));
+    assert_eq!(origins["access"]["source"], "default");
+
+    // Reset gives the tasks an hour its default, and leaves the folders.
+    let reset = format!("/api/trust/{bob}/reset");
+    let back = call("POST", &reset, json!({ "setting": "tasks_per_hour" })).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let answer = back.json();
+    assert_eq!(answer["name"], "bob");
+    assert_eq!(answer["origins"]["tasks_per_hour"]["source"], "default");
+    let now = entry().await;
+    assert_eq!(now["tasks_per_hour"], default_tasks);
+    assert_eq!(now["origins"]["shares"]["source"], "set");
+    assert_eq!(now["shares"], json!([]));
+    let state = call("GET", "/api/state", Value::Null).await.json();
+    let said = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|i| i["kind"] == "system")
+        .and_then(|i| i["text"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        said.starts_with("Reset tasks_per_hour for bob to its default"),
+        "{said}"
+    );
+    let back = call("POST", &reset, json!({ "setting": "shares" })).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(entry().await["shares"], json!(["data"]));
+
+    // An unknown setting or peer is refused, and changes nothing.
+    let wrong = call("POST", &reset, json!({ "setting": "name" })).await;
+    assert_eq!(wrong.status, 400, "{}", wrong.body);
+    assert!(wrong.json()["error"].is_string());
+    let stranger = SecretKey::generate().public();
+    let unknown = format!("/api/trust/{stranger}/reset");
+    let refused = call("POST", &unknown, json!({ "setting": "access" })).await;
+    assert_eq!(refused.status, 404, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "not on the allowlist");
+    agent.shutdown().await;
+}
+
 /// The allowlist holds a Microsoft 365 grant to the CLI's rules but says what is wrong in the
 /// dialog's words, without the CLI's flags: it takes label names only, so `unknown` (content
 /// with no label information), `off` (which isn't read as `--m365 off`, alone or among other
@@ -27451,12 +30256,14 @@ impl Permissions for FixedGithub {
 /// changing a peer's folders to include one, needs the GitHub account the peer proved to
 /// read the repository, as a fake GitHub says: otherwise it is refused with why and the
 /// allowlist stays as it was. The owner's own peers aren't checked, and a peer whose
-/// account can only read gets the folder read-only, as the activity says.
+/// account can only read gets the folder read-only, as the activity says. Reset of a peer's
+/// folders (#2622) is checked the same way.
 #[tokio::test]
 async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it() {
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "alice").unwrap();
     let mut shares = ShareStore::with_data(home.path().join("data"));
+    let data = shares.get("data").unwrap().path.clone();
     std::fs::create_dir(home.path().join("app")).unwrap();
     let path = shares
         .add("app", &home.path().join("app"), Access::Full)
@@ -27591,6 +30398,30 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
         ),
         "{said}"
     );
+
+    // Reset of a peer's folders gives it the data folder, checked the same way once that
+    // folder holds a linked repository, and a refusal keeps the folders it had.
+    let none = call("PUT", format!("/api/trust/{carol}"), grant(&[])).await;
+    assert_eq!(none.status, 200, "{}", none.body);
+    let mut repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    repos.repos.push(proofkin::github::Repo {
+        name: "notes".into(),
+        slug: "acme/notes".into(),
+        host: "github.com".into(),
+        path: data.join("notes"),
+        branch: "main".into(),
+    });
+    repos.save(&profile.repos_path()).unwrap();
+    let reset = json!({ "setting": "shares" });
+    let refused = call("POST", format!("/api/trust/{carol}/reset"), reset).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "carol has proven no GitHub account to read acme/notes with, so it can't have folder \
+         data"
+    );
+    let trust = profile.trust().unwrap();
+    assert!(trust.get_by_name("carol").unwrap().shares.is_empty());
     agent.shutdown().await;
 }
 
@@ -27791,6 +30622,556 @@ async fn the_allowlist_dialog_offers_the_microsoft_365_grant_after_the_folders()
             "#{id} isn't in the grant's fields"
         );
     }
+    agent.shutdown().await;
+}
+
+/// #3046: before a new draft, the web UI's factory API offers the agents that already fit
+/// its goal (its template's requirements and its description's sentences): an exact match
+/// is offered for reuse and nothing is drafted, an ambiguous goal lists its candidates, a
+/// goal nothing fits is drafted at once, and a variant asked for on purpose is drafted even
+/// though a match exists. POST /api/factory/matches answers any goal alike, and every
+/// answer fits the factory's contract.
+#[tokio::test]
+async fn new_factory_drafts_offer_the_agents_that_already_fit_unless_a_variant_is_asked_for() {
+    use proofkin::factory::blueprint::{Catalog, from_value};
+    use proofkin::factory::release::{Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, release, templates};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("boss");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("profile.json"), r#"{"codex":{"source":"login"}}"#).unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let store = FactoryStore::of(&profile);
+    // ask: a researcher this owner released, from a report its agent signed.
+    let key = SecretKey::generate();
+    let catalog = Catalog {
+        providers: [Provider::Codex].into(),
+        ..Catalog::default()
+    };
+    let mut blueprint = templates::instantiate("researcher", "ask", &catalog).unwrap();
+    blueprint["approvers"] = json!([]);
+    let draft = Draft {
+        blueprint: blueprint.clone(),
+        provenance: Provenance {
+            source: "template".into(),
+            template: Some("researcher".into()),
+            at: "2026-11-24T09:00:00Z".into(),
+            ..Provenance::default()
+        },
+        tries: 0,
+    };
+    store.save_draft("ask", &draft, "boss", "drafted").unwrap();
+    let bp = from_value(&blueprint).unwrap();
+    let built = build::build(&bp, &profile.skills()).unwrap();
+    store.save_build(&built).unwrap();
+    let evaluation = factory_fixture::passed(&store, &bp, &built.hash, &key, 1);
+    let asked = Asked {
+        evaluation: evaluation.id.clone(),
+        version: None,
+        note: None,
+        by: "boss".into(),
+        dir: None,
+        commit: None,
+    };
+    let made = release::request(&store, "boss", &key, "ask", &asked).unwrap();
+    assert_eq!(made.state, ReleaseState::Released);
+    let version = made.manifest.version.clone();
+
+    let mut config = AgentConfig::new("boss", key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let contract: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs/agent-factory/spec/openapi.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Posts `body` to `path` (the operation at `path` itself); asserts its status is `code`,
+    // one its contract lists, with a body that fits that response's schema.
+    let call = |path: &'static str, body: Value, code: u16| {
+        let (host, contract) = (host.clone(), contract.clone());
+        async move {
+            let sent = body.to_string();
+            let got = request(port, "POST", path, &host, Some(token), Some(&sent)).await;
+            assert_eq!(got.status, code, "POST {path} {sent}: {}", got.body);
+            let value = got.json();
+            let response = &contract["paths"][path]["post"]["responses"][code.to_string()];
+            assert!(!response.is_null(), "POST {path} lists no {code}");
+            let response = match response["$ref"].as_str() {
+                Some(r) => contract.pointer(r.strip_prefix('#').unwrap()).unwrap(),
+                None => response,
+            };
+            let schema = &response["content"]["application/json"]["schema"];
+            let wrong = proofkin::spec::contract_mismatches(&value, schema, &contract);
+            assert!(wrong.is_empty(), "POST {path} {code}: {wrong:?}\n{value:#}");
+            value
+        }
+    };
+    let names = |found: &Value| -> Vec<String> {
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}@{}",
+                    m["agent"].as_str().unwrap(),
+                    m["version"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    let ask = format!("ask@{version}");
+    let drafted = |name: &str| store.draft(name).unwrap().is_some();
+
+    // The matches of a goal: exact, ambiguous or missing, with the evidence of each.
+    let matches = "/api/factory/matches";
+    let goal = "Answers the question first, in a few sentences. Cites the file and line, \
+                or the section, behind every claim";
+    let exact = call(matches, json!({ "goal": goal }), 200).await;
+    assert_eq!(exact["outcome"], "exact", "{exact:#}");
+    assert_eq!(
+        exact["picked"],
+        json!({ "agent": "ask", "version": &version })
+    );
+    assert_eq!(exact["matches"][0]["standing"], "usable");
+    assert_eq!(exact["matches"][0]["evidence"]["evaluation"], evaluation.id);
+    assert_eq!(exact["matches"][0]["evidence"]["here"], true);
+    assert!(
+        exact["offer"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("use agent=ask@{version}")),
+        "{exact:#}"
+    );
+    let partly = call(
+        matches,
+        json!({ "goal": goal, "needs": ["access:full"] }),
+        200,
+    )
+    .await;
+    assert_eq!(partly["outcome"], "ambiguous", "{partly:#}");
+    assert!(partly.get("picked").is_none(), "{partly:#}");
+    assert_eq!(names(&partly), [ask.as_str()]);
+    assert_eq!(
+        partly["matches"][0]["gaps"][0]["why"],
+        "it asks for read-only access, less than full access"
+    );
+    let none = call(
+        matches,
+        json!({ "goal": "Triage support tickets by urgency" }),
+        200,
+    )
+    .await;
+    assert_eq!(none["outcome"], "missing", "{none:#}");
+    assert_eq!(none["matches"], json!([]));
+    let refused = call(matches, json!({ "goal": "", "needs": [] }), 400).await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("say what the agent should do"),
+        "{refused}"
+    );
+    call(matches, json!({ "needs": ["access:root"] }), 400).await;
+
+    // A new researcher: ask already is one, so it is offered for reuse and nothing is drafted.
+    let drafts = "/api/factory/drafts";
+    let offered = call(
+        drafts,
+        json!({ "template": "researcher", "name": "ask2" }),
+        200,
+    )
+    .await;
+    assert_eq!(offered["outcome"], "exact", "{offered:#}");
+    assert_eq!(offered["picked"]["agent"], "ask");
+    assert!(
+        !drafted("ask2"),
+        "nothing is drafted while a match is offered"
+    );
+
+    // With words ask doesn't say, it is a candidate to choose from; the model isn't asked.
+    let candidates = call(
+        drafts,
+        json!({
+            "template": "researcher",
+            "description": "Answer in French",
+            "name": "ask-fr",
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(candidates["outcome"], "ambiguous", "{candidates:#}");
+    assert_eq!(names(&candidates), [ask.as_str()]);
+    assert!(
+        !candidates["matches"][0]["gaps"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!drafted("ask-fr"));
+
+    // Nothing here triages support requests: drafted at once.
+    let triage = call(
+        drafts,
+        json!({ "template": "support-triage", "name": "triage" }),
+        201,
+    )
+    .await;
+    assert_eq!(triage["blueprint"]["name"], "triage");
+    assert!(drafted("triage"));
+
+    // A variant on purpose is drafted even though ask fits.
+    let variant = call(
+        drafts,
+        json!({ "template": "researcher", "name": "ask2", "variant": true }),
+        201,
+    )
+    .await;
+    assert_eq!(variant["blueprint"]["name"], "ask2");
+    assert_eq!(variant["provenance"]["template"], "researcher");
+    assert!(drafted("ask2"));
+    agent.shutdown().await;
+}
+
+/// The next event on the page's stream `events` that `wanted` picks.
+async fn event_where(
+    events: &mut Lines<BufReader<TcpStream>>,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
+    loop {
+        let event = next_chat_event(events, false).await;
+        if wanted(&event) {
+            return event;
+        }
+    }
+}
+
+/// #3357: an agent with no release is deleted through the web UI's API to the factory's
+/// trash and restored unchanged; one with releases is refused with the retire hint, an
+/// unknown one with 404, and a restore when its name is taken again with 409. Each deletion
+/// and restoration adds a system line and an audit line naming who did it, answers who for
+/// the toast and sends the factory event; an agent deleted by `proofkin factory delete` while
+/// the agent runs sends that event too. A retired agent kept for good is given its deletion
+/// date through the lifecycle route.
+#[tokio::test]
+async fn unreleased_factory_agents_are_deleted_and_restored_and_every_page_hears_of_it() {
+    use proofkin::factory::blueprint::{Catalog, from_value};
+    use proofkin::factory::release::{Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, release, templates};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("boss");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("profile.json"), r#"{"codex":{"source":"login"}}"#).unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let store = FactoryStore::of(&profile);
+    let catalog = Catalog {
+        providers: [Provider::Codex].into(),
+        ..Catalog::default()
+    };
+    let draft_of = |name: &str| {
+        let mut blueprint = templates::instantiate("researcher", name, &catalog).unwrap();
+        blueprint["approvers"] = json!([]);
+        Draft {
+            blueprint,
+            provenance: Provenance {
+                source: "template".into(),
+                template: Some("researcher".into()),
+                at: "2026-12-19T09:00:00Z".into(),
+                ..Provenance::default()
+            },
+            tries: 0,
+        }
+    };
+    // ask: released; scratch and gone: drafts.
+    let key = SecretKey::generate();
+    let ask = draft_of("ask");
+    store.save_draft("ask", &ask, "boss", "drafted").unwrap();
+    let bp = from_value(&ask.blueprint).unwrap();
+    let built = build::build(&bp, &profile.skills()).unwrap();
+    store.save_build(&built).unwrap();
+    let evaluation = factory_fixture::passed(&store, &bp, &built.hash, &key, 1);
+    let asked = Asked {
+        evaluation: evaluation.id.clone(),
+        version: None,
+        note: None,
+        by: "boss".into(),
+        dir: None,
+        commit: None,
+    };
+    let made = release::request(&store, "boss", &key, "ask", &asked).unwrap();
+    assert_eq!(made.state, ReleaseState::Released);
+    for name in ["scratch", "gone"] {
+        store
+            .save_draft(name, &draft_of(name), "boss", "drafted")
+            .unwrap();
+    }
+
+    let mut config = AgentConfig::new("boss", key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let contract: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs/agent-factory/spec/openapi.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Calls `method path`; asserts its status is `code`, one its contract (the operation at
+    // `template`) lists, with a body that fits that response's schema.
+    let call = |method: &'static str,
+                path: &'static str,
+                template: &'static str,
+                body: Option<Value>,
+                code: u16| {
+        let (host, contract) = (host.clone(), contract.clone());
+        async move {
+            let sent = body.map(|b| b.to_string());
+            let got = request(port, method, path, &host, Some(token), sent.as_deref()).await;
+            assert_eq!(got.status, code, "{method} {path}: {}", got.body);
+            let value = got.json();
+            let response = &contract["paths"][template][method.to_ascii_lowercase()]["responses"]
+                [code.to_string()];
+            assert!(!response.is_null(), "{method} {template} lists no {code}");
+            let response = match response["$ref"].as_str() {
+                Some(r) => contract.pointer(r.strip_prefix('#').unwrap()).unwrap(),
+                None => response,
+            };
+            let schema = &response["content"]["application/json"]["schema"];
+            let wrong = proofkin::spec::contract_mismatches(&value, schema, &contract);
+            assert!(
+                wrong.is_empty(),
+                "{method} {path} {code}: {wrong:?}\n{value:#}"
+            );
+            value
+        }
+    };
+    let one = "/api/factory/drafts/{name}";
+    let restore = "/api/factory/drafts/{name}/restore";
+    for (method, path) in [
+        ("DELETE", "/api/factory/drafts/scratch"),
+        ("POST", "/api/factory/drafts/scratch/restore"),
+    ] {
+        let got = request(port, method, path, &host, None, None).await;
+        assert_eq!(got.status, 401, "{method} {path}");
+    }
+    let mut page = ui_events(port, "/api/events", token).await;
+    let before = call("GET", "/api/factory/drafts/scratch", one, None, 200).await;
+
+    // Deleted: the toast names who, Undo's time is said, and every page hears of it.
+    let deleted = call("DELETE", "/api/factory/drafts/scratch", one, None, 200).await;
+    assert_eq!(
+        (&deleted["name"], &deleted["by"], &deleted["undo_ms"]),
+        (&json!("scratch"), &json!("boss"), &json!(600_000))
+    );
+    let line = event_where(&mut page, |e| {
+        e["item"]["kind"] == "system" && e["item"]["text"].as_str().unwrap().contains("scratch")
+    })
+    .await;
+    assert_eq!(
+        line["item"]["text"],
+        "boss deleted scratch: Undo brings it back for 10 minutes"
+    );
+    let told = event_where(&mut page, |e| {
+        e["type"] == "factory" && e["deleted"] == true
+    })
+    .await;
+    assert_eq!(
+        (&told["agent"], &told["deleted"], &told["by"]),
+        (&json!("scratch"), &json!(true), &json!("boss"))
+    );
+    call("GET", "/api/factory/drafts/scratch", one, None, 404).await;
+    let listed = call(
+        "GET",
+        "/api/factory/agents",
+        "/api/factory/agents",
+        None,
+        200,
+    )
+    .await;
+    assert!(
+        !listed.to_string().contains("\"scratch\""),
+        "the list drops it: {listed}"
+    );
+
+    // Undo brings it back as it was.
+    let restored = call(
+        "POST",
+        "/api/factory/drafts/scratch/restore",
+        restore,
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(
+        (
+            &restored["by"],
+            &restored["deleted_by"],
+            &restored["deleted_at"]
+        ),
+        (&json!("boss"), &json!("boss"), &deleted["at"])
+    );
+    let line = event_where(&mut page, |e| {
+        e["item"]["kind"] == "system" && e["item"]["text"].as_str().unwrap().contains("scratch")
+    })
+    .await;
+    assert_eq!(line["item"]["text"], "boss restored scratch");
+    let told = event_where(&mut page, |e| {
+        e["type"] == "factory" && e["restored"] == true
+    })
+    .await;
+    assert_eq!(
+        (&told["agent"], &told["restored"], &told["by"]),
+        (&json!("scratch"), &json!(true), &json!("boss"))
+    );
+    let after = call("GET", "/api/factory/drafts/scratch", one, None, 200).await;
+    assert_eq!(after, before, "unchanged");
+    let audit = store.audit_lines(Some("scratch")).unwrap();
+    for what in ["deleted; it can be restored for 10 minutes", "restored"] {
+        assert!(
+            audit
+                .iter()
+                .any(|l| l.by == "boss" && l.what.starts_with(what)),
+            "{what}: {audit:?}"
+        );
+    }
+    call(
+        "POST",
+        "/api/factory/drafts/scratch/restore",
+        restore,
+        None,
+        404,
+    )
+    .await;
+
+    // Its name taken again, the one deleted isn't restored over it.
+    call("DELETE", "/api/factory/drafts/scratch", one, None, 200).await;
+    store
+        .save_draft("scratch", &draft_of("scratch"), "boss", "drafted")
+        .unwrap();
+    let taken = call(
+        "POST",
+        "/api/factory/drafts/scratch/restore",
+        restore,
+        None,
+        409,
+    )
+    .await;
+    assert!(
+        taken["error"].as_str().unwrap().contains("again"),
+        "{taken}"
+    );
+
+    // Released: retired instead. Unknown: not found.
+    let released = call("DELETE", "/api/factory/drafts/ask", one, None, 409).await;
+    assert_eq!(
+        released["error"],
+        "'ask' has releases (1.0.0): retire it instead, so its records are kept"
+    );
+    assert!(store.state("ask").unwrap().is_some());
+    let unknown = call("DELETE", "/api/factory/drafts/nope", one, None, 404).await;
+    assert_eq!(unknown["error"], "the factory has no agent 'nope'");
+
+    // Deleted by `proofkin factory delete` while the agent runs: the pages hear of it too.
+    assert!(store.delete("gone").unwrap());
+    let told = event_where(&mut page, |e| {
+        e["type"] == "factory" && e["agent"] == "gone"
+    })
+    .await;
+    assert_eq!(told["deleted"], true);
+
+    // Retired and kept for good, then given its deletion date.
+    let lifecycle = "/api/factory/agents/{name}/lifecycle";
+    let path = "/api/factory/agents/ask/lifecycle";
+    let retired = call(
+        "POST",
+        path,
+        lifecycle,
+        Some(json!({ "state": "retired", "reason": "Replaced" })),
+        200,
+    )
+    .await;
+    assert_eq!(retired["purge_after"], Value::Null);
+    let purging = call(
+        "POST",
+        path,
+        lifecycle,
+        Some(json!({ "state": "retired", "reason": "Audit done", "purge": true })),
+        200,
+    )
+    .await;
+    assert_eq!(purging["state"], "retired");
+    let after = purging["purge_after"].as_str().unwrap();
+    let line = event_where(&mut page, |e| {
+        e["item"]["kind"] == "system"
+            && e["item"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("go after"))
+    })
+    .await;
+    assert_eq!(
+        line["item"]["text"],
+        format!("ask's releases, reports and builds go after {after}")
+    );
+    assert!(
+        store.release_dir("ask", "1.0.0").exists(),
+        "nothing goes now"
+    );
     agent.shutdown().await;
 }
 
@@ -28052,6 +31433,85 @@ async fn the_factory_api_answers_as_its_contract_says() {
         "/api/factory/agents/nope".into(),
         "/api/factory/agents/{name}",
         None,
+        404,
+    )
+    .await;
+    assert_eq!(shown["watch_status"]["state"], "unwatched");
+    assert_eq!(shown["monitoring"]["enabled"], false);
+
+    // Failure monitoring: its budget impact first, and it stays off until confirmed.
+    let monitoring = "/api/factory/agents/{name}/monitoring";
+    let asked = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": true })),
+        200,
+    )
+    .await;
+    assert_eq!(
+        (
+            asked["enabled"].clone(),
+            asked["confirm_needed"].clone(),
+            asked["estimate"]["model_calls"].clone()
+        ),
+        (false.into(), true.into(), 0.into())
+    );
+    assert!(!dir.join("factory/agents/ask/monitoring.json").exists());
+    // A confirm without the estimate it was shown only shows it.
+    let unseen = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": true, "confirm": true })),
+        200,
+    )
+    .await;
+    assert_eq!(
+        (unseen["enabled"].clone(), unseen["confirm_needed"].clone()),
+        (false.into(), true.into())
+    );
+    assert!(!dir.join("factory/agents/ask/monitoring.json").exists());
+    let on = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({
+            "enabled": true,
+            "confirm": true,
+            "estimate": asked["estimate"].clone()
+        })),
+        200,
+    )
+    .await;
+    assert_eq!(
+        (on["enabled"].clone(), on["watch_status"]["state"].clone()),
+        (true.into(), "watching".into())
+    );
+    let shown_on = call(
+        "GET",
+        "/api/factory/agents/ask".into(),
+        "/api/factory/agents/{name}",
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(shown_on["monitoring"]["enabled"], true);
+    assert_eq!(shown_on["monitoring"]["accepted"]["model_calls"], 0);
+    let off = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": false })),
+        200,
+    )
+    .await;
+    assert_eq!(off["watch_status"]["state"], "unwatched");
+    call(
+        "PUT",
+        "/api/factory/agents/nope/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": true })),
         404,
     )
     .await;
@@ -30250,6 +33710,28 @@ fn the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Stand-in's reading pane shows a Teams question's formatting and a held draft's, from the
+/// sanitized HTML the API gives (tests/standin.test.cjs `formatted`, #2825), drawn inert: bold,
+/// italics, lists, code and paragraphs kept; a link shows the host it goes to after its text and
+/// opens in a new tab with no referrer; a hidden character shows as a marker with the count of
+/// them first. An image, an event handler, a style, a comment and a link to anything but a web
+/// address in it are never drawn, escaped HTML stays text, nothing is requested, and a question
+/// in plain text and a draft without HTML stay text. Runs on the page's own scripts with the
+/// entries given, so no agent is needed.
+#[test]
+fn the_standin_reading_pane_shows_a_questions_and_a_held_drafts_formatting_inert() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .args(["formatted", "no-agent", "no-token"])
+        .output()
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Stand-in card's Messages (tests/standin.test.cjs `messages`, #2749) list what waits for
 /// you and the log once each, in two views, Waiting for you (n), first when something waits, and
 /// All messages (n). Search by sender, place or question and the decision filter narrow the rows,
@@ -30490,6 +33972,83 @@ fn a_standin_replys_topics_follow_the_topics_as_they_change() {
     standin_reply_case("A reply's topics follow the topics added and removed while it is written");
 }
 
+/// At both widths, a draft shows the kind of response it suggests and why above Your answer,
+/// with that kind's action (Send for a confirmation) and Draft a reply anyway, which asks for
+/// kind "answer"; Undo brings back the suggestion, and Send posts Your answer to the asker.
+#[test]
+fn a_standin_draft_shows_its_suggested_kind_and_why_with_that_kinds_action() {
+    standin_reply_case(
+        "A draft says which kind of response it suggests and why, above Your answer, with that \
+         kind's action",
+    );
+}
+
+/// At both widths, an FYI draft leaves Your answer empty even when the model wrote advice in
+/// its answer, focus on Mark done; Draft a reply anyway that still gets an FYI leaves Your
+/// answer as the owner left it, saying so; Mark done marks the message done and shows the next
+/// one.
+#[test]
+fn a_standin_fyi_draft_leaves_the_answer_empty_and_mark_done_marks_it_done() {
+    standin_reply_case(
+        "An FYI leaves Your answer empty, whatever advice the model wrote, and Mark done marks the \
+         message done",
+    );
+}
+
+/// At both widths, a react draft offers React with its emoji: one the agent couldn't add stays
+/// a suggestion, saying why; a refused request shows the server's words; one added marks the
+/// message done, and the reply goes with it as the next message shows.
+#[test]
+fn a_standin_react_draft_reacts_or_says_why_the_reaction_stays_a_suggestion() {
+    standin_reply_case(
+        "A reaction is added with React, or stays a suggestion where reactions are refused, \
+         saying why",
+    );
+}
+
+/// At both widths, a held draft whose kind sends no text shows the suggestion and why, never
+/// the model's advice as an answer, has no Send, and Answer… on it starts with Your answer
+/// empty.
+#[test]
+fn a_standin_held_draft_that_sends_no_text_shows_its_suggestion_without_send() {
+    standin_reply_case(
+        "A held draft that sends no text shows its suggestion, not the model's advice, and offers \
+         no Send",
+    );
+}
+
+/// At both widths, the stand-in's questions show above Your answer, each with where it comes
+/// from and a box, focus on the first; Draft again sends only the answers given, trimmed, an
+/// answered question stays with its answer, and Skip and draft sends kind "answer" without them.
+#[test]
+fn the_standin_drafts_questions_take_answers_that_draft_again_sends() {
+    standin_reply_case(
+        "The stand-in's questions show with where each comes from; Draft again sends the answers \
+         given, Skip and draft none",
+    );
+}
+
+/// At both widths, after a reload a reply shows the message's open questions and the answers
+/// the agent kept for it, filled in. Nothing is sent.
+#[test]
+fn the_standin_drafts_open_questions_and_kept_answers_come_back_after_a_reload() {
+    standin_reply_case(
+        "The stand-in's open questions and your kept answers come back with the message after a \
+         reload",
+    );
+}
+
+/// At both widths, clearing an answer the agent kept sends it empty with Draft again, so the
+/// question is open again and the old answer doesn't come back; each answer box takes at most
+/// the 1,000 characters Draft takes.
+#[test]
+fn clearing_a_kept_standin_answer_opens_its_question_again() {
+    standin_reply_case(
+        "Clearing a kept answer opens its question again, and each answer box takes what Draft \
+         takes",
+    );
+}
+
 /// Runs the case `name` of Set up answering here (tests/standin_setup.test.cjs, #1847) with
 /// `node --test`: the Stand-in dialog's Where it listens and the flow's dialog on the page's own
 /// scripts, with the agent played by a fake fetch that answers /api/standin/setup as the web API
@@ -30534,6 +34093,29 @@ fn the_standin_setup_dialog_opens_after_add_and_saves_each_step_as_its_tab_would
 fn the_standin_setup_dialog_left_at_a_step_reopens_there_from_the_places_row() {
     standin_setup_case(
         "Left at a step, the flow reopens from the place's row at the step where it was left",
+    );
+}
+
+/// Set up answering here's Done gives the focus back to the place's row already drawn with the
+/// note saying the flow finished, before the stand-in is read again, and that note's ID is the
+/// place's own, so the row drawn again at another index still names a note in the page
+/// (tests/standin_setup.test.cjs, #2778).
+#[test]
+fn the_standin_setup_rows_note_is_there_as_done_gives_the_focus_back_and_keeps_its_id() {
+    standin_setup_case(
+        "Done gives the focus back to a row that already says the flow finished, under a note ID \
+         of its place's own",
+    );
+}
+
+/// However Set up answering here closes (Cancel, Escape, Done), the focus the browser gives
+/// back to the button that opened it, before the dialog's close event, lands on a row that
+/// already says where the flow is (tests/standin_setup.test.cjs, #2778).
+#[test]
+fn the_standin_setup_rows_note_says_where_the_flow_is_as_the_browser_gives_the_focus_back() {
+    standin_setup_case(
+        "However the flow closes, the focus the browser gives back lands on a row that already \
+         says where the flow is",
     );
 }
 
@@ -30656,7 +34238,7 @@ async fn deleting_a_knowledge_topic_needs_the_token_and_names_the_stand_in_topic
     assert_eq!(standin_users(&removed), users);
     assert_eq!(kb.names(), ["onboarding"]);
     standin_call(port, &token, "GET", path, Value::Null, 404).await;
-    let ops = standin_call(port, &token, "GET", "/api/ops", Value::Null, 200).await;
+    let ops = fresh_state(port, &token, "/api/ops").await;
     assert_eq!(ops["knowledge"].as_array().unwrap().len(), 1, "{ops}");
     assert_eq!(ops["knowledge"][0]["name"], "onboarding");
 
@@ -31512,7 +35094,8 @@ async fn the_standin_try_it_box_shows_the_decision_and_the_reply() {
 /// page, the tabs are one stop that the arrow keys, Home and End move between (wrapping),
 /// Escape gives focus back to the button that opened the dialog, Try it's result is
 /// announced, and text (errors and warnings too) meets WCAG AA contrast in the light and
-/// dark themes. The reply Answer… opens in the reading pane does too: Escape hides it, focus
+/// dark themes. The reply Answer… opens in the reading pane does too, with its Context… open
+/// (#2826): Escape hides it, focus
 /// on Resume, and discarding it gives focus back to Answer….
 #[tokio::test]
 async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes() {
@@ -31800,6 +35383,8 @@ fn standin_logged(profile: &Profile) -> u64 {
         off_subject: None,
         lacking: None,
         held_by: None,
+        question_html: None,
+        asked_owner: Vec::new(),
     };
     let entries = [
         Entry {
@@ -31935,6 +35520,8 @@ fn standin_suggested(profile: &Profile) {
         off_subject: None,
         lacking: None,
         held_by: None,
+        question_html: None,
+        asked_owner: Vec::new(),
     };
     let answered = Entry {
         id: "a7a7a7a7".into(),
@@ -32496,7 +36083,9 @@ async fn the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_s
             "actionUrl": "/chats/19:design@thread.v2/messages/replyWithQuote",
             "jsonBody": {
                 "messageIds": ["1700000000002"],
-                "replyMessage": { "body": { "contentType": "text", "content": answer } },
+                "replyMessage": {
+                    "body": { "contentType": "html", "content": format!("<p>{answer}</p>") },
+                },
             },
         })],
         "posted in Megan's chat, quoting her question, without a label"
@@ -32629,6 +36218,177 @@ async fn the_standin_api_answers_a_knowledge_gaps_questions_with_one_faq_entry()
         "## FAQ: Who owns the billing service?\n\n{answer}"
     )));
     assert_eq!(standin_actions(cli_state.path()), Vec::<Value>::new());
+    agent.shutdown().await;
+}
+
+/// The web UI reacts to a queued question instead of replying, for the owner's page only (401
+/// without the access token). Where Work IQ refused reactions before, it sends nothing: the
+/// reaction stays a suggestion saying why, and the question still waits. Otherwise it adds the
+/// chosen emoji to the question's Teams message with setReaction, through Work IQ (here the
+/// fake Work IQ CLI), logs it on the entry and marks the question done. Refused, naming the
+/// field and changing nothing: an emoji outside the stand-in's set, no emoji where none was
+/// suggested, a peer's question, an answered one, and an unknown field.
+#[tokio::test]
+async fn the_standin_api_reacts_to_a_queued_question_or_keeps_the_suggestion_where_refused() {
+    use proofkin::standin::StandIn;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let actions = || standin_actions(cli_state.path());
+    let thumbs = json!({ "emoji": "👍", "why": "Megan is thanking you." });
+    let path = "/api/standin/queue/b2b2b2b2/react";
+    let unauthorized = call_ui(port, None, "POST", path, thumbs.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    for (id, body, field, why) in [
+        (
+            "b2b2b2b2",
+            json!({ "emoji": "🦄" }),
+            "emoji",
+            "one of the stand-in's reactions",
+        ),
+        ("b2b2b2b2", json!({}), "emoji", "suggested no reaction"),
+        (
+            "c3c3c3c3",
+            thumbs.clone(),
+            "react",
+            "wasn't asked in a Teams chat",
+        ),
+        (
+            "a1a1a1a1",
+            thumbs.clone(),
+            "id",
+            "the stand-in decided answer",
+        ),
+        (
+            "b2b2b2b2",
+            json!({ "emoji": "👍", "to": "x" }),
+            "react.to",
+            "no field 'to'",
+        ),
+    ] {
+        let path = format!("/api/standin/queue/{id}/react");
+        let refused = standin_call(port, &token, "POST", &path, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(why), "{why:?} isn't in {error:?}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused reaction changed the log"
+    );
+
+    StandIn::update(&profile.standin_path(), |standin| {
+        standin.reactions_refused = Some(1_700_000_000);
+        Ok(())
+    })
+    .unwrap();
+    let kept = standin_call(port, &token, "POST", path, thumbs.clone(), 200).await;
+    assert_eq!(kept["reacted"], false, "{kept}");
+    let why = kept["why"].as_str().unwrap();
+    assert!(why.starts_with("Work IQ refused a reaction "), "{why}");
+    assert_eq!(kept["entry"]["waits"], true, "{kept}");
+    assert_eq!(kept["entry"]["reaction"]["emoji_shown"], "👍", "{kept}");
+    assert_eq!(kept["entry"]["reaction"]["waits"], true, "{kept}");
+    assert_eq!(actions(), Vec::<Value>::new(), "nothing was sent");
+
+    StandIn::update(&profile.standin_path(), |standin| {
+        standin.reactions_refused = None;
+        Ok(())
+    })
+    .unwrap();
+    let reacted = standin_call(port, &token, "POST", path, thumbs, 200).await;
+    assert_eq!(
+        actions(),
+        [json!({
+            "actionUrl": "/chats/19:design@thread.v2/messages/1700000000002/setReaction",
+            "jsonBody": { "reactionType": "👍" },
+        })],
+        "reacted to Megan's message in her chat"
+    );
+    assert_eq!(reacted["reacted"], true, "{reacted}");
+    assert_eq!(reacted.get("why"), None, "{reacted}");
+    let entry = &reacted["entry"];
+    assert_eq!(entry["id"], "b2b2b2b2");
+    assert_eq!(entry["waits"], false, "{entry}");
+    assert_eq!(entry["reaction"]["emoji_shown"], "👍", "{entry}");
+    assert_eq!(entry["reaction"]["waits"], false, "{entry}");
+    assert_eq!(entry_ids(&reacted["queue"]), ["c3c3c3c3"]);
+    agent.shutdown().await;
+}
+
+/// The web UI's draft of the owner's answer to a queued question takes the owner's answers to
+/// the questions drafts asked them (#3045), for the owner's page only (401 without the access
+/// token). They reach the model as the owner's own facts, and come back with the draft and in
+/// the queue listing: answered ones as `kept_answers`, the one left empty among the open
+/// `questions`, still there after a draft that gives none. Answers that aren't a list of
+/// `{"question", "answer"}`, or name no question, are refused naming the field `answers`,
+/// without asking the model and changing nothing.
+#[tokio::test]
+async fn the_standin_api_drafts_with_the_owners_answers_and_lists_them_with_the_question() {
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let (_bin, _cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let path = "/api/standin/queue/b2b2b2b2/draft";
+    let moved = "Did you move the review to Thursday?";
+    let answers = json!({ "answers": [
+        { "question": moved, "answer": "yes, for the account plan" },
+        { "question": "Which day suits Megan?", "answer": "" },
+    ] });
+    let unauthorized = call_ui(port, None, "POST", path, answers.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    let asked_before = model.prompts.lock().unwrap().len();
+    for body in [
+        json!({ "answers": "yes" }),
+        json!({ "answers": [{ "question": moved, "answer": "yes", "why": "x" }] }),
+        json!({ "answers": [{ "question": " ", "answer": "yes" }] }),
+    ] {
+        let refused = standin_call(port, &token, "POST", path, body, 400).await;
+        assert_eq!(refused["field"], "answers", "{refused}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused draft changed the log"
+    );
+    assert_eq!(model.prompts.lock().unwrap().len(), asked_before);
+
+    let kept = json!([{ "question": moved, "from": "", "answer": "yes, for the account plan" }]);
+    let open = json!([{ "question": "Which day suits Megan?", "from": "" }]);
+    let drafted = standin_call(port, &token, "POST", path, answers, 200).await;
+    assert_eq!(
+        drafted["text"], "Yes, I'll review it by Friday.",
+        "{drafted}"
+    );
+    assert_eq!(drafted["kept_answers"], kept, "{drafted}");
+    assert_eq!(drafted["questions"], open, "{drafted}");
+    let prompt = model.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains("## What Alice Smith told you")
+            && prompt.contains("Alice Smith's answer: yes, for the account plan"),
+        "{prompt}"
+    );
+
+    let again = standin_call(port, &token, "POST", path, json!({}), 200).await;
+    assert_eq!(again["kept_answers"], kept, "{again}");
+    let queue = standin_call(port, &token, "GET", "/api/standin/queue", Value::Null, 200).await;
+    let listed = queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "b2b2b2b2")
+        .unwrap();
+    assert_eq!(listed["kept_answers"], kept, "{listed}");
+    assert_eq!(listed["questions"], open, "{listed}");
     agent.shutdown().await;
 }
 
@@ -33438,9 +37198,12 @@ async fn channel_add_topics_picks_the_standins_topics_and_refuses_one_it_lacks()
 /// The Stand-in dialog's Where it listens tab (tests/standin.test.cjs `listening`, on the
 /// page's own scripts against alice's web UI, with Work IQ the fake Work IQ CLI's teams and
 /// chats): it sits between Topics and Who and limits; shows the channel `proofkin standin
-/// channel add` watches as the CLI set it, and Last poll (on the card too) with each chat and
-/// channel the polls read and when; lists and searches the group and meeting chats, the teams
-/// and a team's channels; adds a chat, a team and a channel, sets each one's mode and when it
+/// channel add` watches as the CLI set it, and Polls (the card's Last poll too) with what the
+/// polls read and when, counted by kind with a line per kind or named place, the reads of the
+/// last 24 hours folded behind Show reads… (#2784), a keyboard-reachable button opening a
+/// table of at most 30 rows, named and in contrast in both themes; lists and searches the
+/// group and meeting chats, the teams and a team's channels; adds a chat, a team and a
+/// channel, sets each one's mode and when it
 /// answers, removes one, and sets the default for chats not listed and the mention names;
 /// sets what each place answers from: All topics or a pick of the stand-in's (a channel
 /// showing when it takes its team's, as the team's pick says; the pick read from the
@@ -33558,8 +37321,10 @@ async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_it
     });
     standin_call(port, &token, "PUT", "/api/standin/listening", places, 200).await;
     let config = profile.standin_path();
+    let history = proofkin::settings_history::History::path(&profile.dir);
     let others = |mut files: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>| {
         files.remove(&config);
+        files.remove(&history);
         files
     };
     let before = others(profile_files(&profile.dir));
@@ -33587,7 +37352,9 @@ async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_it
 /// Redraft sends the note and the current text; Undo brings back the text from before; a
 /// failed draft keeps what was typed and says why; a draft still working when its reply is
 /// discarded shows nowhere; a question about a never-answer subject
-/// says why it gets no draft, with no Draft to press. Only a model's draft says it is sent
+/// says why it gets no draft, with no Draft to press. Context… (#2826) lists what a draft reads,
+/// read from the agent once it opens; a source unticked goes with Draft, which then shows the
+/// line saying what it used. Only a model's draft says it is sent
 /// with the AI label. Send and save posts the
 /// answer in Megan's chat through Work IQ (the fake Work IQ CLI) and adds the FAQ entry; the
 /// question leaves the queue, the log shows the answer, and focus goes to the next question's
@@ -33617,7 +37384,7 @@ async fn the_standin_card_answers_a_queued_question_inline_sending_and_saving_it
     assert_eq!(posted[0]["actionUrl"], url);
     assert_eq!(
         posted[0]["jsonBody"]["replyMessage"]["body"]["content"],
-        "Yes: I'll review it on Thursday."
+        "<p>Yes: I'll review it on Thursday.</p>"
     );
     let faq = kb.read_if_exists("payments-release").unwrap().unwrap();
     assert!(
@@ -35113,6 +38880,10 @@ struct TunnelUi {
 /// 100 ms, and exit.
 const TUNNEL_HOSTS_EXIT: Duration = Duration::from_secs(10);
 
+/// How long the agent of a [`TunnelFixture`] answers what the devtunnel CLI said before a
+/// request refreshes it.
+const TUNNEL_STATE_MAX_AGE_MS: &str = "500";
+
 impl TunnelFixture {
     async fn new() -> Self {
         let agent = TrackerFixture::new();
@@ -35177,6 +38948,8 @@ impl TunnelFixture {
                     ("PROOFKIN_DEVTUNNEL", self.devtunnel.to_str().unwrap()),
                     ("FAKE_DEVTUNNEL_DIR", self.dir.to_str().unwrap()),
                     ("PROOFKIN_TEST_TUNNEL_RELAY", &relay),
+                    // What the devtunnel CLI said goes stale soon, so tests needn't wait for it.
+                    ("PROOFKIN_TEST_STATE_MAX_AGE_MS", TUNNEL_STATE_MAX_AGE_MS),
                 ],
             )
             .await;
@@ -35452,6 +39225,8 @@ async fn relay_one(
     out += &format!(
         "X-Forwarded-Host: {host}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n"
     );
+    // The body follows the head through the pipe, as a real relay can send it: the web UI
+    // reads a refused request's small body before its 403, so the refusal isn't lost (#2977).
     server.write_all(out.as_bytes()).await?;
     tokio::io::copy_bidirectional(&mut client, &mut server).await?;
     Ok(())
@@ -35466,7 +39241,11 @@ async fn relay_one(
 async fn tunnel_setup_makes_a_private_tunnel_whose_port_keeps_host_and_origin_and_adds_its_host() {
     let fixture = TunnelFixture::new().await;
     let mut ui = fixture.start(None).await;
-    let status = ui.tunnel("GET", "/api/tunnel").await;
+    let status = ui
+        .status_until("what the devtunnel CLI says", |s| {
+            !s["state_at_ms"].is_null()
+        })
+        .await;
     assert_eq!(status["ready"], "ready", "{status:#}");
     assert_eq!(status["login"], "alice");
     assert_eq!(status["tunnel"], Value::Null);
@@ -35557,8 +39336,9 @@ async fn tunnel_setup_makes_a_private_tunnel_whose_port_keeps_host_and_origin_an
     assert_eq!(fixture.tunnels().as_object().unwrap().len(), 1);
 
     std::fs::write(fixture.dir.join("signed-out"), "").unwrap();
-    let status = ui.tunnel("GET", "/api/tunnel").await;
-    assert_eq!(status["ready"], "signed-out");
+    let status = ui
+        .status_until("the CLI signed out", |s| s["ready"] == "signed-out")
+        .await;
     assert_eq!(status["sign_in"], "devtunnel user login -g");
     let refused = ui.call("POST", "/api/tunnel/start").await;
     assert_eq!(refused.status, 400, "{}", refused.body);
@@ -35940,8 +39720,313 @@ async fn every_remote_access_action_is_refused_through_an_allowed_host() {
     let saved = fixture.agent.profile.reload().unwrap().config.ui_tunnel;
     assert!(saved.is_none());
     // At 127.0.0.1 with the link it answers.
-    assert_eq!(ui.tunnel("GET", "/api/tunnel").await["ready"], "ready");
+    ui.status_until("the CLI ready", |s| s["ready"] == "ready")
+        .await;
     ui.child.kill().await.unwrap();
+}
+
+/// How long a request the page sends may take while a slow endpoint's refresh runs (#3180).
+const FAST_ANSWER: Duration = Duration::from_millis(100);
+
+/// Held by each test that times answers against [`FAST_ANSWER`] for all its run, so one such
+/// test's heavy work (1,000 runs saved, 50 requests at once, slow fake CLIs) doesn't slow
+/// another's timed answers on a busy test machine (#3180).
+static TIMED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// While `GET /api/tunnel`'s refresh runs a devtunnel CLI that takes 2 s, the page's other
+/// requests don't wait for it: 50 sent at once each answer within 100 ms, and the refresh
+/// still runs once they all have (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_requests_answer_within_100_ms_while_the_tunnel_refresh_runs_a_slow_cli() {
+    let _timed = TIMED.lock().await;
+    let fixture = TunnelFixture::new().await;
+    std::fs::write(fixture.dir.join("slow-user-show"), "2000").unwrap();
+    let mut ui = fixture.start(None).await;
+    let warm = ui.call("GET", "/api/inbox").await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    let user_show: Vec<String> = ["user", "show"].map(String::from).to_vec();
+    assert!(
+        !fixture.calls().contains(&user_show),
+        "nothing asks it before a page does"
+    );
+
+    let asked = std::time::Instant::now();
+    let first = ui.tunnel("GET", "/api/tunnel").await;
+    assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+    assert_eq!(first["ready"], "checking", "no state yet: {first:#}");
+    assert_eq!(first["state_at_ms"], Value::Null);
+    assert_eq!(first["state_refreshing"], true);
+    let deadline = std::time::Instant::now() + wait();
+    while !fixture.calls().contains(&user_show) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refresh ran no CLI"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let timed = (0..50).map(|_| async {
+        let sent = std::time::Instant::now();
+        let res = ui.call("GET", "/api/inbox").await;
+        (res.status, sent.elapsed())
+    });
+    let answers = futures_util::future::join_all(timed).await;
+    for (status, took) in &answers {
+        assert_eq!(*status, 200);
+        assert!(*took < FAST_ANSWER, "an answer took {took:?}: {answers:?}");
+    }
+    let during = ui.tunnel("GET", "/api/tunnel").await;
+    assert_eq!(
+        (&during["state_at_ms"], &during["state_refreshing"]),
+        (&Value::Null, &json!(true)),
+        "the refresh ran all along: {during:#}"
+    );
+    let done = ui
+        .status_until("the slow refresh", |s| !s["state_at_ms"].is_null())
+        .await;
+    assert_eq!(done["ready"], "ready", "{done:#}");
+    assert_eq!(done["login"], "alice");
+    ui.child.kill().await.unwrap();
+}
+
+/// `GET /api/tunnel` answers within 100 ms from what the devtunnel CLI said last, with when it
+/// said it and whether a refresh runs. Once that has gone stale a request starts one refresh in
+/// the background, however many ask meanwhile, and its new state replaces the old; Check again
+/// (`?refresh=1`) starts one at once (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tunnel_status_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background()
+{
+    let _timed = TIMED.lock().await;
+    let fixture = TunnelFixture::new().await;
+    let mut ui = fixture.start(None).await;
+    let user_shows = || {
+        fixture
+            .calls()
+            .iter()
+            .filter(|call| call[..] == ["user", "show"])
+            .count()
+    };
+    let first = ui
+        .status_until("the first state", |s| !s["state_at_ms"].is_null())
+        .await;
+    assert_eq!(first["ready"], "ready", "{first:#}");
+    assert_eq!(first["state_refreshing"], false);
+    let at = first["state_at_ms"].as_u64().unwrap();
+    assert_eq!(user_shows(), 1);
+
+    std::fs::write(fixture.dir.join("slow-user-show"), "2000").unwrap();
+    std::fs::write(fixture.dir.join("signed-out"), "").unwrap();
+    let max_age: u64 = TUNNEL_STATE_MAX_AGE_MS.parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    for _ in 0..5 {
+        let asked = std::time::Instant::now();
+        let stale = ui.tunnel("GET", "/api/tunnel").await;
+        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        assert_eq!(stale["ready"], "ready", "the last state: {stale:#}");
+        assert_eq!(stale["login"], "alice");
+        assert_eq!(stale["state_at_ms"], at);
+        assert_eq!(stale["state_refreshing"], true);
+    }
+    let refreshed = ui
+        .status_until("the refresh", |s| s["ready"] == "signed-out")
+        .await;
+    assert!(
+        refreshed["state_at_ms"].as_u64().unwrap() > at,
+        "{refreshed:#}"
+    );
+    assert_eq!(refreshed["state_refreshing"], false);
+    assert_eq!(user_shows(), 2, "one refresh at a time");
+
+    std::fs::remove_file(fixture.dir.join("signed-out")).unwrap();
+    let again = ui.tunnel("GET", "/api/tunnel?refresh=1").await;
+    assert_eq!(again["state_refreshing"], true);
+    assert_eq!(again["ready"], "signed-out");
+    ui.status_until("Check again", |s| s["ready"] == "ready")
+        .await;
+    ui.child.kill().await.unwrap();
+}
+
+/// The GitHub CLI accounts in `GET /api/start`'s answer, by login.
+fn start_logins(start: &Value) -> Vec<&str> {
+    start["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["login"].as_str().unwrap())
+        .collect()
+}
+
+/// `gh auth status --json hosts` as the fake GitHub CLI answers it: each of `logins` signed in
+/// at github.com.
+fn auth_status(logins: &[&str]) -> String {
+    let accounts: Vec<Value> = logins
+        .iter()
+        .enumerate()
+        .map(|(i, login)| {
+            json!({
+                "state": "success",
+                "login": login,
+                "active": i == 0,
+                "scopes": "repo, read:org, project",
+            })
+        })
+        .collect();
+    json!({ "hosts": { "github.com": accounts } }).to_string()
+}
+
+/// `GET /api/start` answers within 100 ms from Get started's last steps while sharing a folder
+/// (a change to the checklist) starts a refresh whose `gh auth status` takes 2 s, without
+/// waiting for the steps to go stale; the refresh's steps then replace them, with the folder
+/// and the GitHub CLI's new account, and `?refresh=1` reads the CLI again at once (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_started_answers_within_100_ms_from_its_last_steps_while_a_slow_gh_refresh_runs() {
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let home = fixture.home.path();
+    std::fs::write(home.join("auth-status.json"), auth_status(&["alice"])).unwrap();
+    let folder = home.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (mut child, port, token, _) = fixture
+        .start_ui_with(&[("PROOFKIN_TEST_STATE_MAX_AGE_MS", "3600000")])
+        .await;
+    let warm = call_ui(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    let none = call_ui(port, Some(&token), "GET", "/api/start", Value::Null)
+        .await
+        .json();
+    let first = settled_state(port, &token, "/api/start").await;
+    assert_eq!(start_logins(&first), ["alice"], "{first:#}");
+    assert_eq!(first["show"], true, "no folder yet: {first:#}");
+    if none["state_at_ms"].is_null() {
+        let keys = |answer: &Value| {
+            answer
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&none), keys(&first), "no steps yet keeps every field");
+        assert_eq!(keys(&none["facts"]), keys(&first["facts"]));
+    }
+    let at = first["state_at_ms"].as_u64().unwrap();
+
+    std::fs::write(home.join("slow-auth-status"), "2000").unwrap();
+    std::fs::write(
+        home.join("auth-status.json"),
+        auth_status(&["alice", "bob"]),
+    )
+    .unwrap();
+    let shared = call_ui(
+        port,
+        Some(&token),
+        "POST",
+        "/api/start/folder",
+        json!({ "name": "project", "path": folder.display().to_string() }),
+    )
+    .await;
+    assert_eq!(shared.status, 200, "{}", shared.body);
+    for _ in 0..5 {
+        let asked = std::time::Instant::now();
+        let last = call_ui(port, Some(&token), "GET", "/api/start", Value::Null).await;
+        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        let last = last.json();
+        assert_eq!(start_logins(&last), ["alice"], "the last steps: {last:#}");
+        assert_eq!(last["show"], true, "{last:#}");
+        assert_eq!(last["state_at_ms"], at);
+        assert_eq!(last["state_refreshing"], true, "{last:#}");
+    }
+    let refreshed = settled_state(port, &token, "/api/start").await;
+    assert_eq!(start_logins(&refreshed), ["alice", "bob"], "{refreshed:#}");
+    assert_eq!(refreshed["show"], false, "a shared folder: {refreshed:#}");
+    let folders = refreshed["facts"]["folders"].as_array().unwrap();
+    assert!(
+        folders.iter().any(|f| f["name"] == "project"),
+        "{refreshed:#}"
+    );
+    let refreshed_at = refreshed["state_at_ms"].as_u64().unwrap();
+    assert!(refreshed_at > at, "{refreshed:#}");
+
+    std::fs::remove_file(home.join("slow-auth-status")).unwrap();
+    std::fs::write(home.join("auth-status.json"), auth_status(&["carol"])).unwrap();
+    let kept = call_ui(port, Some(&token), "GET", "/api/start", Value::Null).await;
+    assert_eq!(
+        start_logins(&kept.json()),
+        ["alice", "bob"],
+        "fresh: not read again"
+    );
+    let again = fresh_state(port, &token, "/api/start").await;
+    assert_eq!(start_logins(&again), ["carol"], "{again:#}");
+    assert!(again["state_at_ms"].as_u64().unwrap() > refreshed_at);
+    child.kill().await.unwrap();
+}
+
+/// `GET /api/ops` answers within 100 ms: at first with no state (`state_at_ms` null) while its
+/// first refresh runs, then from the health dashboard's last state while the refresh that
+/// deleting a knowledge topic starts takes 1.5 s; that refresh's state then replaces it
+/// (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_health_dashboard_answers_within_100_ms_from_its_last_state_while_a_slow_refresh_runs()
+{
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let knowledge = fixture.profile.knowledge();
+    knowledge.write("alpha", "The first topic.", "").unwrap();
+    knowledge.write("beta", "The second topic.", "").unwrap();
+    let (mut child, port, token, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TEST_STATE_MAX_AGE_MS", "3600000"),
+            ("PROOFKIN_TEST_STATE_DELAY_MS", "1500"),
+        ])
+        .await;
+    let warm = call_ui(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    // The seeded topics, as the profile may come with topics of its own.
+    let topics = |ops: &Value| -> Vec<String> {
+        ops["knowledge"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|name| ["alpha", "beta"].contains(name))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let asked = std::time::Instant::now();
+    let none = call_ui(port, Some(&token), "GET", "/api/ops", Value::Null).await;
+    assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+    let none = none.json();
+    assert_eq!(none["state_at_ms"], Value::Null, "no state yet: {none:#}");
+    assert_eq!(none["state_refreshing"], true);
+    let first = settled_state(port, &token, "/api/ops").await;
+    assert_eq!(topics(&first), ["alpha", "beta"], "{first:#}");
+    let keys = |answer: &Value| {
+        answer
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&none), keys(&first), "no state yet keeps every field");
+    let at = first["state_at_ms"].as_u64().unwrap();
+
+    let deleted = call_ui(port, Some(&token), "DELETE", "/api/kb/beta", Value::Null).await;
+    assert_eq!(deleted.status, 200, "{}", deleted.body);
+    for _ in 0..5 {
+        let asked = std::time::Instant::now();
+        let last = call_ui(port, Some(&token), "GET", "/api/ops", Value::Null).await;
+        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        let last = last.json();
+        assert_eq!(topics(&last), ["alpha", "beta"], "the last state: {last:#}");
+        assert_eq!(last["state_at_ms"], at);
+        assert_eq!(last["state_refreshing"], true, "{last:#}");
+    }
+    let refreshed = settled_state(port, &token, "/api/ops").await;
+    assert_eq!(topics(&refreshed), ["alpha"], "{refreshed:#}");
+    assert!(refreshed["state_at_ms"].as_u64().unwrap() > at);
+    child.kill().await.unwrap();
 }
 
 /// The Remote access card on the Settings page shows each state: not installed and not signed
@@ -36422,7 +40507,8 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// so, a failed load shows the server's words, an empty list says what fills it, and Escape
 /// or Close goes back to the button. Issue #2462: its merge setting, labeled above with its
 /// hint below, sends PUT with the mode picked, says "Saving…" while disabled, and shows a
-/// refusal inline going back to what is saved; the open pull request says why its merge waits
+/// refusal inline going back to what is saved; the open pull request says why its merge waits.
+/// Issue #2889: its repair setting (Automatic, Ask me or Off) does the same with PUT repairs
 /// (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
@@ -36447,8 +40533,9 @@ fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_an
 /// changes anything, and a failed stage can be tried again. An Azure DevOps URL offers the
 /// Azure CLI's signed-in account or a token, and connects with the one picked. Its CI stage
 /// (#1894) asks before adding the starter pipeline the account may add, shows its YAML, and links
-/// to it once added; Skip adds nothing; when the account may not, it says why and offers nothing
-/// (tests/repo_connect.test.cjs, run in node).
+/// to it once added; Skip adds nothing; when the account may not, it says why and offers nothing.
+/// Its checks stage shows the repository's git hook setups as one line (#2523): those it has,
+/// none, or that they couldn't be read (tests/repo_connect.test.cjs, run in node).
 #[test]
 fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for()
  {
@@ -36496,6 +40583,174 @@ fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_a
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2892: a request done elsewhere, in the Inbox panel. A request whose state is
+/// done_elsewhere shows a "Done elsewhere: {outcome}" chip on its row (#2893), "Done elsewhere"
+/// alone for a reason the page doesn't know, and "Done elsewhere: {ref} {reason} {time}" from
+/// its done_elsewhere object ({reason, ref, at}, at in RFC 3339), for each reason; it counts in no
+/// badge or count (waiting, changes to sign off, Ignored, the counts the panel keeps); its actions
+/// are any request's but Snooze…, and Triage again brings it back to count again
+/// (tests/inbox.test.cjs's done-elsewhere section, run in node).
+#[test]
+fn a_request_done_elsewhere_says_why_counts_nowhere_and_can_be_brought_back() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("done-elsewhere")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a request done elsewhere"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: the Inbox panel's compact rows and reading pane. Each request is one row, a
+/// button showing what it is about, its state (done elsewhere, with what became of it), why it
+/// is the owner's, how many hidden characters its text holds, and where, when and in how many
+/// messages it was asked; a click selects it and shows its reading pane, which holds the rest,
+/// and a second click closes it, one pane at a time. Each list is one tab stop, the row last
+/// used: Up, Down, Home and End move between the rows' buttons, the Ignored fold's only while it
+/// is open, and leave keys with a modifier to the browser; Enter opens the row's pane and moves
+/// focus into it, where the arrows are its own, and Escape there goes back to the row. A request
+/// gone from the Inbox is no longer selected, and a selected one folded away lays out nothing
+/// beside the list (tests/inbox.test.cjs's reading-pane section, run in node).
+#[test]
+fn the_inbox_rows_open_a_reading_pane_and_move_by_keyboard() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("reading-pane")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a click on an Inbox row"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: like requests in the Inbox panel fold into one group row. Requests with the same
+/// reason, repository (or place), state and triage outcome show as one row saying how many, where
+/// and what triage said ("110 review requests in widgets · no handler takes pull request reviews
+/// there"), folded while it holds more than three, its compact rows newest first once opened and
+/// reached by the arrow keys only then. Its fix ("Add a pr-review handler for widgets…") opens
+/// the handler dialog with the built-in picked and the repository named in each action's
+/// policies, and saves nothing. Ignore all asks first, naming how many, sends nothing on Cancel,
+/// then every ID in one call to POST /api/inbox/bulk, says "Ignoring…" meanwhile, shows
+/// a failed call or a refused request with why, and leaves an inline Undo where the group was,
+/// with focus on it, which brings them back in one call (tests/inbox.test.cjs's groups section,
+/// run in node).
+#[test]
+fn like_inbox_requests_fold_into_a_group_with_its_fix_and_ignore_all_with_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("groups")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: like Inbox requests fold into one group row"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: selecting Inbox requests and acting on them together. Each row and group of the
+/// list has a checkbox, a filter or the find that hides a checked request unchecks it, the bar
+/// counts those shown and those hidden, and Ignore and Triage again send only the checked
+/// requests shown, in one bulk call, saying what became of each; ignoring more than one asks
+/// first, and an inline Undo in the bar brings those ignored back.
+#[test]
+fn inbox_selection_counts_hidden_rows_unchecks_them_and_bulk_acts_only_on_checked_shown_rows() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("selection")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: each Inbox row and group has a checkbox"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: paging and calm live updates in the Inbox. The list draws its first 50 rows or
+/// groups, then Show 50 more, which keeps the focus and lets the keyboard and the checkboxes
+/// work across pages; a live update holds newcomers behind "N new – show" and, while the
+/// pointer or the focus is in the list, moves and removes no row until both have left it.
+#[test]
+fn a_long_inbox_pages_by_50_and_live_updates_move_no_row_under_the_pointer_or_focus() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("paging")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a long Inbox draws its first 50 rows"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2621: Snooze in the Inbox. The reading pane's Snooze…, a group's Snooze all N… and the
+/// selection bar's Snooze N requests… open one dialog that asks until when (new activity, in an
+/// hour, tomorrow or Monday at 09:00 local time, or a time picked after now, said under its field
+/// otherwise), send the IDs and the time (in milliseconds since the Unix epoch, or "activity")
+/// in one POST /api/inbox/bulk call, its button saying "Snoozing…" meanwhile and a failure in
+/// the dialog. The requests the agent lists apart as snoozed fold under Snoozed, and an inline
+/// Undo where they were sends them back (unsnooze); a snoozed request offers Stop snoozing.
+#[test]
+fn inbox_snooze_asks_until_when_folds_the_requests_and_leaves_an_inline_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("snooze")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: Snooze… on a request, Snooze all N… on a group"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2621: the Inbox's four states each look their own. Loading says so after a second (or
+/// at once on Retry); empty says "Nothing waits for you · checked … · Teams, GitHub OK" only
+/// when the Inbox was read and every source answered; a source that couldn't be read is named in
+/// an alert with Retry, and the Inbox's own read error shows with Retry, neither ever as an empty
+/// Inbox; and when the filters or the find hide every request, Clear filters shows them again.
+#[test]
+fn the_inbox_loading_empty_no_match_and_source_error_states_are_distinct() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("states")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: the Inbox's loading, empty, no-match and source-error states"),
+        "{stdout}"
+    );
+}
+
 /// Issue #2669: an ignored request that comes back, in the Inbox panel. A request back on a new
 /// direct ask says "Back: {who} asked you again", how (a new @mention, review request, 1:1
 /// message or assignment) and when, who asked shown as text, never markup; one never ignored, or
@@ -36533,10 +40788,36 @@ fn an_ignored_request_back_says_why_and_the_ignored_fold_offers_stop_ignoring_an
 /// shows the change as it is now; a change made offers Undo, asking first, where its host allows,
 /// and says why not where it doesn't. Focus goes to how a proposal ended once its buttons go.
 /// A proposal's text and its exact change show each hidden character a model drafted from what
-/// other people wrote as a marker (#2624) (tests/inbox_runs.test.cjs, run in node).
+/// other people wrote as a marker (#2624). A reply proposal shows the line saying what its draft
+/// used, and its Context… saves what its replies read on the request, saying "Saving…", keeping
+/// what was ticked on a refusal (#2826) (tests/inbox_runs.test.cjs, run in node).
 #[test]
 fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_runs.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2623: a change that waits for the owner's sign-off offers "Approve and always allow
+/// <action> in <repo> for 30 days", in the agent's words, only where the agent offers it (never
+/// for an approval, nor while its handler practices), never ticked. Ticked, its sign-off sends
+/// `always` and the toast says until when the standing approval allows what; a tick on a change
+/// that changed since doesn't carry over, and a grant the agent refused shows on the card in its
+/// words. Settings › Inbox › Standing approvals lists those that still stand, each with what it
+/// allows, where, its handler, when it was granted and ends, and how often it was used, and its
+/// Revoke: at once, saying "Revoking…" and holding the others meanwhile, then the agent's list,
+/// focus on the next Revoke; one already gone shows the agent's refusal inline and the list read
+/// again; a digital worker's agent shows none (tests/inbox_standing.test.cjs, run in node).
+#[test]
+fn a_sign_off_offers_a_standing_approval_only_where_the_agent_does_and_settings_revokes_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_standing.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()
@@ -36574,7 +40855,13 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 /// (follow.every_mins, budget.looks_per_day, settings.squad…) shows under that input, as a
 /// sentence, action names as their boxes say them; Start from fills what it covers unless the
 /// owner typed it, sent empty while it is the built-in's; a handler without skills says so in a
-/// hint. Each handler's card lists what it follows now (not what ended, nor another handler's),
+/// hint. Issue #2618: Start from offers repo-question, status-question and build-failure beside
+/// pr-review and assigned-work, each in a short line; each starts in practice with only its own
+/// actions (replies for the questions, a plan for a build failure), each policy's hint naming the
+/// repository it applies in, the plan's note saying when it may push to the pull request's
+/// branch, and When auto acts saying it acts on its own only while away; a kind of the owner's
+/// own offers every action again; Change… shows the same. Each handler's card lists what it
+/// follows now (not what ended, nor another handler's),
 /// each with where it stands, its next look and its deadline: Extend… gives it more time, and Stop
 /// asks first, shows a refusal in the agent's words, then drops it from the card. A digital
 /// worker's agent has no Inbox, and the card says so (tests/inbox_actions.test.cjs, run in node).
@@ -36681,7 +40968,12 @@ fn inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throu
 /// /api/inbox/assigned-work once; a repository's Inbox settings in Settings › GitHub opens its
 /// dialog, whose Add a channel adds a row and whose Save sends PUT /api/inbox/repos once; Cancel
 /// sends nothing; until inbox.js wires them the dialogs' Saves are disabled; no form leaves the
-/// page, and the page shows no error (tests/inbox-page.test.cjs, run in node).
+/// page, and the page shows no error. No timer reads the Inbox or the stand-in's log, queue or
+/// digest, and the slow panels' timer runs every 5 minutes; the Inbox is read again on its
+/// collection events (#3181), once each, with ?since= the version the page has and
+/// If-None-Match, its delta merged (a request added, changed in place, removed); an event the
+/// page is up to date with reads nothing, and a reconnect reads it once with since, whose 304
+/// draws nothing again (tests/inbox-page.test.cjs, run in node).
 #[test]
 fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox-page.test.cjs");
@@ -36689,6 +40981,56 @@ fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3181: the stand-in's queue, digest and log update on their collection events, not on
+/// a timer. Through app.js's own api(), the first read is whole; an event reads only the
+/// collection it names, the versioned queue and log with ?since= the version the page has and
+/// every one with If-None-Match, and merges the delta by id in the list's order (the log newest
+/// first, the queue oldest first), keeping the endpoint's own fields and merging the queue's
+/// reactions, which come as a delta of their own; the parts an event doesn't name aren't read
+/// or drawn again; the digest, which is no list, is never sent since. An event the page is up
+/// to date with, or of a collection it doesn't keep, reads nothing, and events during a read
+/// make one more read, not one each. Every 5 minutes the health panel and the machine invites
+/// are read only while their card shows, GitHub, Tracker and Remote access are asked, the parts
+/// no collection event follows are read with If-None-Match, and a hidden tab reads nothing
+/// (tests/live_collections.test.cjs, run in node).
+#[test]
+fn the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_collections.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI's live collection tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3181: the page's network use at today's volume (116 Inbox requests, 42 messages in
+/// the stand-in's log, 17 waiting in its queue, a 14 KB digest), the whole page loaded on a
+/// virtual clock with each request's and each event's bytes counted. Shown and idle for 60 s,
+/// with the agent's keepalives, it reads none of the Inbox, the stand-in's log, queue or digest,
+/// and under 50 KB in all. One new stand-in question is an event for the log and one for the
+/// queue, and one read of each with ?since= and If-None-Match, holding that entry alone; the
+/// card shows it under Waiting for you, and the queue's reactions stay a list. One new Inbox
+/// request is one read of what changed, its runs and follows 304s. Back after 5 minutes with
+/// the tab hidden (which reads no collection), the stream's open reads each collection once:
+/// the changed ones with since, a 304 where nothing changed, and a snoozed request removed
+/// meanwhile is gone (tests/live_volume.test.cjs, run in node).
+#[test]
+fn an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_volume.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI's network volume tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -37567,6 +41909,7 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
             "repository": "acme/app",
             "on": on,
             "merge": "ask",
+            "repairs": "automatic",
             "skills": false,
             "pull_request": null,
             "lessons": [],

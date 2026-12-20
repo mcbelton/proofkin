@@ -92,14 +92,18 @@ pub(super) fn same_pr_folder(left: &Step, right: &Step) -> bool {
 }
 
 /// Where a run's checks that a folder's pull request CI also runs go: as the plan's
-/// `checks:` says, else as its owner's profile does (`proofkin plan checks`), else on the
-/// worker.
-pub(super) fn plan_checks(plan: &Plan, ctx: &RunContext) -> crate::profile::PlanChecks {
+/// `checks:` says, else as its owner's profile does for `folder` (its own setting, else
+/// `proofkin plan checks`), else on the worker.
+pub(super) fn plan_checks(
+    plan: &Plan,
+    ctx: &RunContext,
+    folder: Option<&str>,
+) -> crate::profile::PlanChecks {
     plan.checks.unwrap_or_else(|| {
         ctx.owner_profile
             .as_ref()
             .and_then(|profile| profile.reload().ok())
-            .map(|profile| profile.config.plan_checks)
+            .map(|profile| profile.config.plan_checks_in(folder))
             .unwrap_or_default()
     })
 }
@@ -163,6 +167,26 @@ pub(crate) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
         .copied()
         .filter(|s| !diagnosis(plan, s, &sources))
         .collect()
+}
+
+/// Whether pull request step `pr` must sign its merged head's checks because some of the
+/// work it ships, as its sources' signed records in `states` say, left checks to its CI or
+/// deferred to it a check that fails without the change too (#2853). The worker sees only
+/// the record of the step whose branch it opens, so the boss asks for the others: a review
+/// step whose check fails without the change and that commits nothing still needs that CI
+/// to prove its claims.
+pub(super) fn sources_rely_on_ci(
+    plan: &Plan,
+    pr: &Step,
+    states: &BTreeMap<String, StepState>,
+) -> bool {
+    pr_sources(plan, pr).iter().any(|s| {
+        matches!(
+            states.get(&s.id),
+            Some(StepState::Done { evidence: Some(e), .. })
+                if crate::pulls::signs_merged_checks(e, false)
+        )
+    })
 }
 
 /// Whether `step`, among a pull request's `sources`, is a diagnosis (#2615): it only reports
@@ -1252,5 +1276,77 @@ mod tests {
             assert_eq!(build.checks.as_deref().unwrap(), ["fmt", "clippy"]);
             assert_eq!(review.earlier[1].checks.as_deref(), Some([].as_slice()));
         }
+    }
+
+    /// #2853: the boss asks a pull request step to sign its merged head's checks when any of
+    /// the work it ships deferred a check that fails without the change too, or left checks
+    /// to its CI, not only the step whose branch it opens: here `review`, which committed
+    /// nothing, so the pull request opens `work`'s branch. A check that failed only with the
+    /// change, or work in another folder, asks for nothing.
+    #[test]
+    fn a_pull_request_signs_its_ci_when_any_work_it_ships_deferred_a_check() {
+        use crate::evidence::{CheckResult, EvidenceKind};
+        let plan = Plan::parse(
+            "work @w:app verify=fmt Do it\n\
+             review after work @w:app apply=work verify=test Review it\n\
+             other @w:docs verify=test Write it\n\
+             ship after review,other pr @w:app",
+        )
+        .unwrap();
+        let key = iroh::SecretKey::generate();
+        let done = |anyway: bool, left: &[&str]| {
+            let mut e = Evidence::new(EvidenceKind::Task, "w", key.public(), key.public(), 1);
+            e.checks.push(CheckResult {
+                name: "test".into(),
+                command: "cargo test".into(),
+                exit_code: Some(101),
+                passed: false,
+                fails_without_change: anyway,
+                timed_out_to_ci: false,
+                millis: 1000,
+                output: "boom".into(),
+                cost: None,
+            });
+            e.left_to_ci = left.iter().map(|s| (*s).to_owned()).collect();
+            StepState::Done {
+                peer: "w".into(),
+                output: "did it".into(),
+                evidence: Some(e),
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            }
+        };
+        let ship = &plan.steps[3];
+        let states = |review: StepState, other: StepState| {
+            BTreeMap::from([
+                ("work".to_owned(), StepState::Waiting),
+                ("review".to_owned(), review),
+                ("other".to_owned(), other),
+            ])
+        };
+        assert!(sources_rely_on_ci(
+            &plan,
+            ship,
+            &states(done(true, &[]), done(false, &[]))
+        ));
+        assert!(sources_rely_on_ci(
+            &plan,
+            ship,
+            &states(done(false, &["fmt"]), done(false, &[]))
+        ));
+        assert!(!sources_rely_on_ci(
+            &plan,
+            ship,
+            &states(done(false, &[]), done(true, &["test"]))
+        ));
+        assert!(!sources_rely_on_ci(
+            &plan,
+            ship,
+            &states(StepState::Waiting, done(true, &[]))
+        ));
     }
 }

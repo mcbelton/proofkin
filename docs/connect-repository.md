@@ -29,7 +29,7 @@ are named and left out too, with why ([Work repositories](work-repositories.md))
 
 [Use Proofkin on your repository in 10 minutes](get-started.md) walks through it from
 installing Proofkin, with adding a digital worker first. To start from a new repository
-instead, [From an idea](../README.md#from-an-idea)'s **A new repository** makes one on any
+instead, [From an idea](from-an-idea.md#from-an-idea-1)'s **A new repository** makes one on any
 connected worker that lets you control it, not only on your digital workers.
 
 ## The stages
@@ -39,14 +39,14 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
 1. **Clone it on each worker.** The account must reach the repository first. Each worker
    clones it with that account and shares it as a folder (`--as` names it, default the
    repository's name), with full access for you and pull request steps, as a
-   [new repository on a worker](../README.md#new-repository-starting-an-app) is. A worker that
+   [new repository on a worker](lifecycle.md#new-repository-starting-an-app) is. A worker that
    has it already keeps its folder. Your own peers clone it on their machines with the same
    account signed in there; one that can't is named with why and what to run there, and the
    others go on.
 2. **Find how to build, test and lint it.** Proofkin proposes checks from its build files (see
    `proofkin share checks --detect`). Then a model task that follows the `build-run-discovery`
    skill starts from those checks and from what
-   [Learn this repository](../README.md#learn-this-repository) reads of the repository: its
+   [Learn this repository](lifecycle.md#learn-this-repository) reads of the repository: its
    docs, build and CI files, and its layout. The task runs read-only in an empty folder. It
    says what it found, and proposes checks of its own, each with why. You keep, edit or drop
    each proposed check. Only the checks you keep are saved on each worker's folder. Without a
@@ -55,7 +55,7 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
 3. **Draft its skill.** Learn this repository drafts the folder's skill. The draft is kept for
    review and never used. Your OK saves it as you edited it, for every model task in the folder.
 4. **Find its CI.** Proofkin lists its GitHub Actions workflows and whether each runs on pull
-   requests. A repository without one is offered [Add CI](../README.md#repositories-without-ci)'s
+   requests. A repository without one is offered [Add CI](lifecycle.md#repositories-without-ci)'s
    pull request, opened with the repository's account. An `azure-pipelines.yml` is named. On
    Azure Repos, GitHub Actions don't run and Add CI has nothing to offer: the stage finds its
    Azure Pipelines. It reads the pipeline YAML in the repository
@@ -81,7 +81,7 @@ Each stage first says what it found and changes nothing. Only your OK makes its 
 
 Your build squad may be all your own peers on other machines, such as dev boxes and Cloud PCs,
 rather than digital workers (issue #2191). For a squad, or the workers you name, each member
-that is one of your own peers (allowlisted as [your own](../README.md#your-own-peers), sharing
+that is one of your own peers (allowlisted as [your own](internet-p2p.md#your-own-peers), sharing
 with you at full access) gets the repository too: your agent asks the peer's own agent, which
 makes each change on its machine.
 
@@ -171,7 +171,9 @@ digital workers and your own peers (each marked *your own peer*), or a squad, an
 review…** connects the account. Then the dialog
 lists the stages and shows each one's findings with its question. **OK** makes the change (its
 button says what: Clone it, Save the checks, and so on). **Skip: change nothing** goes on
-without it. The checks stage shows each proposed check to keep, edit or drop, the skill and
+without it. The checks stage shows each proposed check to keep, edit or drop, and says which
+[git hook setup](#git-hooks) the repository has, and what the setup needs that a worker lacks.
+The skill and
 first plan stages show their text to edit, and a stage that fails can be tried again. Closing
 the dialog stops the flow: a stage you haven't OKed changes nothing. Once the stages are
 through, the last one, **How well Proofkin fits it**, shows the
@@ -200,7 +202,8 @@ picks the provider whose model runs the tasks. `--squad` and `--worker` take you
 ([On your own peers' machines](#on-your-own-peers-machines)): it asks them through your agent's
 running web UI, and names each one that can't, as the web UI does.
 
-Once the stages are through, it prints the [fit report](#how-well-proofkin-fits-it).
+Once the stages are through, it prints the [fit report](#how-well-proofkin-fits-it). Its
+checks stage prints the repository's [git hook setup](#git-hooks) too, as the web UI shows it.
 `proofkin repo show` prints it again at any time, for the folder the repository is linked as
 on you or your digital workers, or for its URL:
 
@@ -225,7 +228,7 @@ proofkin tracker list --profile alice
 A repository with no mapping of its own is tracked by the profile's tracker link when it is on
 that link's host; one on another host, such as a GHE.com host when the link is on github.com,
 isn't tracked until you map it. A plan's `tracker:` line may name `owner/repo` on the profile's
-GitHub host, or `host/owner/repo` on another. [Tracked work](../README.md#trackers-mapped-to-repositories)
+GitHub host, or `host/owner/repo` on another. [Tracked work](lifecycle.md#trackers-mapped-to-repositories)
 gives the four rules that pick a run's tracker, in order.
 
 A GitHub tracker acts with the account mapped to its repository on its host: for `own`, the
@@ -236,7 +239,7 @@ checks the account reaches the repository again, as Connect does
 ([Repository accounts](repository-accounts.md#in-settings)). The profile's GitHub account is
 the default for linking new repositories on its host.
 
-The [privacy guard](../README.md#the-trackers-privacy-guard) refuses a tracker more people can
+The [privacy guard](lifecycle.md#the-trackers-privacy-guard) refuses a tracker more people can
 read than the repository, such as a public tracker for a private repository, and one on
 another host that the repository isn't mapped to: when you map it, at the plan check (an error
 with its fixes, such as `track: off`), and again when a run starts or resumes. While none of
@@ -254,8 +257,16 @@ know whether its own hooks (lint, format, secret scans) are part of how it is bu
 | --- | --- |
 | pre-commit | `.pre-commit-config.yaml` |
 | husky | hook files in a `.husky/` folder |
-| lefthook | a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name lefthook reads) |
+| lefthook | a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name lefthook reads), or only a local one (`lefthook-local.yml` and its other names) |
 | a hooks folder | a folder committed to the repository that its `core.hooksPath` names |
+
+A repository can have none of them or several. Connect and doctor read them from the clone's
+current commit, with the `core.hooksPath` set in the clone's own git config, and say so for
+each connected repository, or that it has none. Connect's checks stage also gives them to the
+web UI as a list of their own, `hooks`, next to its lines. The web UI shows them as one line,
+such as "Git hooks: pre-commit (.pre-commit-config.yaml); husky (.husky/: pre-commit).", or
+"Git hooks: none.", or that they couldn't be read and why. A setup whose tool the worker lacks
+also keeps its own line, saying how to install it.
 
 What doesn't count:
 
@@ -272,15 +283,16 @@ it on that worker, or leave `hooks` out of `verify:`.
 The hooks run only as the `hooks` check, never as git hooks. `verify=hooks` runs the
 repository's pre-commit and commit-msg hooks on a step's changes, without credentials and with
 a time limit, using the hook config and scripts on the base branch, never the copies the step
-changed. It runs them only on a worker that can isolate them, denying them the network and
-writes outside the check's scratch folder. No worker can yet, since checks run on the host
-without an OS sandbox, so there the check finds the hooks and checks their tools but launches
-none: it fails, naming the hooks it found and why it ran none. It finds the setup and checks its
+changed. It runs them only in the worker's OS sandbox, which denies them the network and
+writes outside the check's scratch folder: Bubblewrap (`bwrap`) on Linux, Seatbelt on macOS.
+The worker's pre-commit cache is read-only to them. A worker without a sandbox (Windows, or
+Linux without Bubblewrap) finds the hooks and checks their tools but launches none: the check
+fails, naming the hooks it found and why it ran none. It finds the setup and checks its
 tools the same way as Connect and `proofkin doctor`. A missing tool or hook environment fails
-the check without running the hooks, and says what is missing, on which member and how to
-install it; it never passes with a warning. Its failures go back to the model like other
-checks', and a folder's [plan conventions](plan-conventions.md) can add it with
-`verify: fmt, clippy, hooks` ([the `hooks` check](../README.md#the-hooks-check)).
+the check without running the hooks, as "missing on this worker", and says what is missing, on
+which member and how to install it; it never passes with a warning. Its failures go back to the
+model like other checks', and a folder's [plan conventions](plan-conventions.md) can add it with
+`verify: fmt, clippy, hooks` ([the `hooks` check](evidence-driven-development.md#the-hooks-check)).
 
 Proofkin's own git operations still run no repository hook: worktrees run git with
 `core.hooksPath` set to Proofkin's own folder and commit with `--no-verify`, and the clone
@@ -351,7 +363,7 @@ report up to date.
 
 **Tracker**: where plan runs are tracked.
 
-- A [tracker](../README.md#tracked-work) linked, on GitHub or Azure Repos: **Works fully**.
+- A [tracker](lifecycle.md#tracked-work) linked, on GitHub or Azure Repos: **Works fully**.
   With a GitHub repository, each plan run is an issue in it and each step a sub-issue; with an
   Azure DevOps project, each plan run is a work item in its
   [Azure Boards](azure-devops.md#azure-boards) and each step a Task under it.
@@ -374,7 +386,7 @@ report up to date.
 - No CI (*CI: No CI: it has no GitHub Actions workflow: the boss doesn't merge a plan's pull
   request by itself*), no workflow that runs on pull requests, or on Azure Repos no build
   validation in the base branch's policies: **Missing**. Fix:
-  [Add CI](../README.md#repositories-without-ci) (`proofkin repo add-ci <folder>`), run a
+  [Add CI](lifecycle.md#repositories-without-ci) (`proofkin repo add-ci <folder>`), run a
   workflow on `pull_request`, or on Azure Repos add a pipeline to the branch's policies as a
   build validation (the link opens the project's repository settings; Connect's **Find its CI**
   stage offers a [starter pipeline](azure-devops.md#a-starter-pipeline-for-a-branch-without-build-validation));
@@ -444,6 +456,11 @@ The web UI uses these endpoints:
   starter pipeline it offers (its `path`, `yaml`, `branch`, `committed`, and `may`, with
   `why_not` when the account may not add it); its confirm adds it only with `text`, the YAML
   shown, and `committed`, whether it was on the branch already, as the stage showed them. The
+  checks stage's `detail.hooks` is the repository's [git hook setups](#git-hooks): its
+  `setups`, each with its `kind` (`pre-commit`, `husky`, `lefthook` or `hooks-path`), its
+  `config`, `folder` or `hooks` as the kind has them, its `text`, the `tool` its hooks need
+  (`null` for none) and `has_tool`, whether this machine has it; an empty list when it has
+  none, and `error` instead when they couldn't be read. The
   checks and skill stages' progress comes as `repo-connect` events. Members that are your own
   peers are asked through the agent, and each one's result is a line of `found` or `done`.
 - `POST /api/repo-connect/member` with `{peer, ask}` asks your own peer `peer` (by its name on

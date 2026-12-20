@@ -490,9 +490,15 @@ fn step_events(plan: u64, step: &str, state: &StepState) -> Vec<StepEvent> {
                             format!("{at}: CI failed on {pull}{checks}; the step {did}"),
                         )
                     }
-                    RoundKind::Conflict | RoundKind::Review | RoundKind::Other => {
+                    RoundKind::Conflict
+                    | RoundKind::Update
+                    | RoundKind::Review
+                    | RoundKind::Other => {
                         let what = match round.kind {
                             RoundKind::Conflict => " (merging the base branch, which conflicted)",
+                            RoundKind::Update => {
+                                " (merging the base branch in, as the boss's merge queue asked)"
+                            }
                             RoundKind::Review => " (addressing review comments)",
                             _ => "",
                         };
@@ -1024,6 +1030,34 @@ mod tests {
             Some("acme/app")
         );
         assert_eq!(repo_of("https://github.com/acme/issues/50"), None);
+    }
+
+    /// Issue #2805: a round that merged the base in because the boss's merge queue asked is
+    /// told as an update, not as a conflict; a conflict round is still told as one.
+    #[test]
+    fn a_round_the_merge_queue_asked_for_is_told_as_an_update_not_a_conflict() {
+        use crate::protocol::{Phase, Progress};
+        use crate::retro::PullRound;
+
+        let told = |round: PullRound| {
+            let mut progress = Progress::new(Phase::PullRequest, "round ended");
+            progress.pull_round = Some(round);
+            let state = StepState::Running {
+                peer: "me".to_owned(),
+                progress: Some(progress),
+            };
+            step_events(5, "ship", &state)
+                .into_iter()
+                .find(|(kind, ..)| *kind == EventKind::RoundFinished)
+                .map(|(_, text, _)| text)
+                .unwrap()
+        };
+        assert_eq!(
+            told(PullRound::update(true)),
+            "Plan 5, step ship: a maintenance round on its pull request (merging the base \
+             branch in, as the boss's merge queue asked) finished; it pushed a change"
+        );
+        assert!(told(PullRound::conflict(true)).contains("which conflicted"));
     }
 
     /// Issue #1814: the session keeping watch hears of a sign-off waiting (the owner's, or for

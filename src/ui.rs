@@ -32,9 +32,12 @@ use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, MergeHoldFrom, Outcome};
 use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::plan::{ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore, StepState};
+use crate::plan::{
+    ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore, StepState, TimedOut,
+};
 use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
+use crate::status::Status;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
 use crate::trust::{
     DefaultGrant, M365Grant, SHELL_CONSENT, Ticket, TrustStore, TrustedPeer, needs_shell_consent,
@@ -42,6 +45,9 @@ use crate::trust::{
 use crate::workiq::notice::Notifier;
 
 mod attach;
+mod bundle;
+mod cached;
+mod caching;
 mod capacity;
 mod chat;
 mod chat_actions;
@@ -51,11 +57,13 @@ mod chat_tools;
 mod chats;
 mod checks;
 mod cleared_tasks;
+mod compress;
 mod connect;
 mod decisions;
 mod develop;
 mod documents;
 mod factory;
+mod factory_work;
 mod fix_main;
 mod folder_defaults;
 mod github;
@@ -67,14 +75,20 @@ mod ideas;
 mod idempotency;
 mod images;
 mod inbox;
+mod inbox_changes;
 mod invites;
 mod kept_tasks;
 mod knowledge_shares;
 mod live;
 mod models;
 mod ops;
+#[cfg(test)]
+mod page_load;
 mod peer_names;
 mod peers;
+#[cfg(any(test, feature = "test-peers"))]
+mod perf_hooks;
+mod plan_agents;
 mod plan_controls;
 mod plan_images;
 mod plan_priority;
@@ -84,6 +98,7 @@ mod plan_view;
 mod playbooks;
 mod profile_name;
 mod proxy;
+mod queued_resume;
 mod releases;
 mod repo_connect;
 mod repo_deps;
@@ -98,6 +113,7 @@ mod schedules;
 mod scopes;
 mod sessions;
 mod settings;
+mod settings_history;
 mod sharing;
 mod standin;
 mod standin_choices;
@@ -105,36 +121,41 @@ mod standin_learning;
 mod standin_listening;
 mod standin_setup;
 mod standin_sources;
+mod standin_versions;
 mod start;
 mod tasks;
 mod tools;
 mod tunnel;
+// The Inbox and stand-in collections use it; some of its helpers are not wired up yet (#3181).
+#[allow(dead_code)]
+mod versioned;
 mod watchers;
 mod workers;
 mod workiq;
 
+pub use compress::MIN_COMPRESS_BYTES;
 use documents::{
     create_preview, docs_sandbox_file, is_capability, open_documents, preview_file, preview_index,
     preview_root,
 };
 use github::{
-    GithubLoginBody, add_to_board, cancel_github_flow, github_copilot_review, github_flow,
-    github_grant, github_sign_in_new, github_state, link_tracker, settle_tracked_runs,
-    sync_tracker, tracker_close, tracker_issue, tracker_item_tree, tracker_items, tracker_repo,
-    tracker_state, tracker_suggest, unlink_tracker,
+    GithubLoginBody, add_to_board, board_add_state, cancel_github_flow, github_copilot_review,
+    github_flow, github_grant, github_sign_in_new, github_state, link_tracker, preview_board_add,
+    settle_tracked_runs, stop_board_add, sync_tracker, tracker_close, tracker_issue,
+    tracker_item_tree, tracker_items, tracker_repo, tracker_state, tracker_suggest, unlink_tracker,
 };
 use kept_tasks::{first_task_id, keep_tasks, load_tasks};
 use live::{events_stream, live_stream, page_keep_alive, page_stream, state};
 use ops::{
-    add_monitor, check_plan, delete_monitor, draft_plan, draft_plan_route, improve_plan, ops_state,
-    plan_check, plan_draft_options,
+    add_monitor, apply_plan_conventions, check_plan, delete_monitor, draft_plan, draft_plan_route,
+    improve_plan, ops_state, plan_check, plan_draft_options,
 };
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
     add_wait_route, change_merge_freeze_setting, hold_pull_request, hold_step_route,
-    merge_anyway_pull_request, merge_freeze_setting, merge_pull_request, move_peer_steps_route,
-    move_plan_steps_route, move_step_route, moved_target, not_overlap_route, pause_plan,
-    pause_plan_route, pause_step_route, pull_request_approvals, release_pull_request,
+    merge_anyway_pull_request, merge_as_owner_route, merge_freeze_setting, merge_pull_request,
+    move_peer_steps_route, move_plan_steps_route, move_step_route, moved_target, not_overlap_route,
+    pause_plan, pause_plan_route, pause_step_route, pull_request_approvals, release_pull_request,
     release_step_route, resume_plan_route, resume_step_route, show_moves, show_pauses,
     step_so_far_route, stop_waiting_route,
 };
@@ -165,7 +186,7 @@ pub use running_ui::{
     running_link,
 };
 use runs::{
-    answer_approval, approval_changes, approvals_json, audit, get_run, list_runs,
+    answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
     open_run_pull_request, run_details, run_file, run_links, runs_stats,
 };
 use schedules::{
@@ -183,7 +204,8 @@ use settings::{
     checks_setting, delegate_setting, dismiss_limit_proposal, fix_main_first_setting,
     get_own_limits, github_events_setting, install_releases_setting, keep_awake_setting,
     merge_queue_setting, merge_setting, request_peer_control, request_peer_limits,
-    request_peer_upgrade, reset_boss_limits, upgrade_peers_setting, work_off_setting,
+    request_peer_upgrade, reset_boss_limits, reset_checks_setting, upgrade_peers_setting,
+    work_off_setting,
 };
 use tasks::{
     Settled, TaskBody, cancel_running, cancel_task, cancelled_by, clear_tasks, create_task,
@@ -201,18 +223,21 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 /// The page's one classic script (/app.js): the parts in ui/app/, in their names' order.
 const APP_JS: &str = concat!(
     include_str!("../ui/app/10-core.js"),
+    include_str!("../ui/app/12-status.js"),
     include_str!("../ui/app/15-rendering.js"),
     include_str!("../ui/app/20-chats.js"),
     include_str!("../ui/app/21-chat-context.js"),
     include_str!("../ui/app/22-chat-actions.js"),
     include_str!("../ui/app/23-chat-memory.js"),
     include_str!("../ui/app/25-first-steps.js"),
+    include_str!("../ui/app/27-needs-you.js"),
     include_str!("../ui/app/30-squads.js"),
     include_str!("../ui/app/35-plan-settings.js"),
     include_str!("../ui/app/40-schedules.js"),
     include_str!("../ui/app/45-playbooks.js"),
     include_str!("../ui/app/46-plan-editor-page.js"),
     include_str!("../ui/app/47-plan-keep.js"),
+    include_str!("../ui/app/48-plan-agents.js"),
     include_str!("../ui/app/50-health.js"),
     include_str!("../ui/app/52-sharing.js"),
     include_str!("../ui/app/55-github.js"),
@@ -268,11 +293,15 @@ const STANDIN_SETUP_JS: &str = include_str!("../ui/standin-setup.js");
 /// The Inbox's panel and each connected repository's Inbox settings (#2192).
 const INBOX_JS: &str = include_str!("../ui/inbox.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const SETTINGS_HISTORY_JS: &str = include_str!("../ui/settings-history.js");
 const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
+const DEVELOP_FACTORY_JS: &str = include_str!("../ui/develop-factory.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
+const FACTORY_WORK_JS: &str = include_str!("../ui/factory-work.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
+const DEVICES_JS: &str = include_str!("../ui/devices.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
 const IDEA_JS: &str = include_str!("../ui/idea.js");
 const REPO_SKILL_JS: &str = include_str!("../ui/repo-skill.js");
@@ -307,6 +336,7 @@ pub struct UiInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(remote = "Self")]
 struct TaskView {
     id: u64,
     provider: Provider,
@@ -433,6 +463,46 @@ struct TaskView {
     /// sent it again, to which peer, and what became of it (#1991).
     #[serde(skip_serializing_if = "Option::is_none")]
     restart: Option<crate::plan::StepRestart>,
+    /// For a failed step of a plan still running: what happens next to it once its run stops
+    /// (#2961, see [`crate::resume::retries`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry: Option<crate::resume::retries::Retry>,
+    /// How it ended where `status` says only "failed": Timed out or Lost contact apart from
+    /// Failed, as its step's state or its error said (#2620).
+    #[serde(skip)]
+    outcome: Option<Status>,
+    /// A cancel of its plan was asked for, and the peers haven't all confirmed it yet (#2620).
+    #[serde(skip)]
+    cancelling: bool,
+}
+
+/// A task as the page gets it: its fields, its `state` in the closed set of statuses (#2620,
+/// see [`TaskView::state`]), and `clear_keeps` where Clear finished keeps it (#3118, see
+/// [`TaskView::clear_keeps`]).
+impl Serialize for TaskView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Fields<'a>(&'a TaskView);
+        impl Serialize for Fields<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                TaskView::serialize(self.0, serializer)
+            }
+        }
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            #[serde(flatten)]
+            fields: Fields<'a>,
+            state: Status,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            clear_keeps: bool,
+        }
+        let state = self.state();
+        Shown {
+            fields: Fields(self),
+            state,
+            clear_keeps: TaskView::keeps(self.finished(), state),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -617,6 +687,72 @@ impl TaskView {
         !matches!(self.status, "running" | "waiting")
     }
 
+    /// Whether Clear finished keeps it (#3118): it ended Failed, Timed out or Lost contact in
+    /// the closed set, all alike. A plan family stays whole while a step of its newest run is
+    /// kept (see `failed_work` in src/ui/tasks.rs). The page gets it as `clear_keeps`.
+    fn clear_keeps(&self) -> bool {
+        Self::keeps(self.finished(), self.state())
+    }
+
+    /// [`TaskView::clear_keeps`] of a task `finished` or not, in `state`.
+    fn keeps(finished: bool, state: Status) -> bool {
+        finished
+            && matches!(
+                state,
+                Status::Failed | Status::TimedOut | Status::LostContact
+            )
+    }
+
+    /// Its status in the closed set (#2620): how it ended, else what it does now. A stop asked
+    /// for says Cancelling until it ends; an approval its owner gives needs them; a step that
+    /// waits while its owner paused it or its plan is Paused; and what its peer last said
+    /// tells a wait, a person needed or a lost connection apart from running.
+    fn state(&self) -> Status {
+        match self.status {
+            "done" => return Status::Done,
+            "skipped" => return Status::Skipped,
+            "cancelled" => return Status::Cancelled,
+            "failed" => {
+                return match self.outcome {
+                    Some(outcome @ (Status::TimedOut | Status::LostContact)) => outcome,
+                    Some(_) => Status::Failed,
+                    None => match self.output.as_deref().and_then(TimedOut::of_error) {
+                        Some(_) => Status::TimedOut,
+                        None => Status::Failed,
+                    },
+                };
+            }
+            _ => {}
+        }
+        if self.cancelling {
+            return Status::Cancelling;
+        }
+        if let Some(ApprovalWait::Answer { owner }) = self.approval_wait {
+            return if owner {
+                Status::NeedsYou
+            } else {
+                Status::Waiting
+            };
+        }
+        let sent = self.status == "running";
+        if !sent && (self.paused.plan.is_some() || self.paused.step.is_some()) {
+            return Status::Paused;
+        }
+        let progress = self.progress.as_ref();
+        // A merge held while it is ready waits for whoever holds it to release it.
+        if self.paused.merge.is_some()
+            && progress
+                .is_some_and(|progress| progress.waiting == Some(crate::protocol::Waiting::Merge))
+        {
+            return Status::NeedsYou;
+        }
+        match progress.and_then(|progress| Status::of_progress(progress, sent)) {
+            Some(status) => status,
+            None if sent => Status::Running,
+            None => Status::Waiting,
+        }
+    }
+
     fn clear_review(&mut self) {
         self.approval_wait = None;
         if self.redo.take().is_some() {
@@ -687,6 +823,8 @@ struct Shared {
     workiq_chat: Arc<tokio::sync::Mutex<()>>,
     /// The owner's kept chat conversations' answers coming (see [`chats`]).
     chats: chats::Chats,
+    /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).
+    standin_versions: standin_versions::Versions,
     tasks: Mutex<Vec<TaskView>>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
     /// bring back (#2672).
@@ -695,6 +833,8 @@ struct Shared {
     running: Mutex<HashMap<u64, TaskControl>>,
     /// How to pause and resume each running plan and its steps, by plan ID (#1035).
     plans: Mutex<HashMap<u64, PlanControl>>,
+    /// How to try a failed step of each run going here again now, by run ID (#2962).
+    run_retries: Mutex<HashMap<String, crate::plan::RunRetries>>,
     /// The plans whose run has ended, from before they leave `plans` until their record is
     /// saved (#1763): only `wait: plan N` checks see them (see [`plan_runs::leave_running`]).
     ending: crate::plan::waits::Ending,
@@ -742,6 +882,9 @@ struct Shared {
     /// The run links and pending automatic resumes `GET /api/state` and `GET /api/runs`
     /// answer, kept until runs or the automatic resumes' tickets change (see [`RunLists`]).
     run_lists: RunLists,
+    /// The saved runs `GET /api/runs` lists, kept as they change (see
+    /// [`crate::runs::index::RunIndex`]).
+    runs_index: Arc<crate::runs::index::RunIndex>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -758,6 +901,11 @@ struct Shared {
     chat_recall: chat_recall::Sessions,
     /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
     tunnel: tunnel::Tunnel,
+    /// The health dashboard's state `GET /api/ops` answers, kept and worked out in the
+    /// background (#3180, see [`ops::kept`]).
+    ops: cached::Cached<Result<Value, String>>,
+    /// Get started's steps `GET /api/start` answers, kept likewise (see [`start::kept`]).
+    start: cached::Cached<Result<start::Steps, String>>,
     /// The flows from an idea (#1047, see [`ideas`]).
     ideas: crate::idea::Ideas,
     /// The boss's capacity reviews and its latest proposal for each peer (#1114, see
@@ -766,6 +914,18 @@ struct Shared {
     /// The linked repositories' clones the feed was told this boss reads as they are (#1576,
     /// see [`tell_kept_clones`]).
     kept_clones: crate::github::clones::Notices,
+    /// Add existing issues running on the tracker's board, or the last one (#2814).
+    board_adds: crate::tracker::BoardAdds,
+    /// What `GET /api/github` found with the GitHub CLI and git last (#3180, see [`github`]).
+    github_state: cached::Cached<github::GithubFound>,
+    /// The linked repositories' clones `GET /api/github` hasn't seen branches for yet, whose
+    /// refresh it asked for already (#3180, see [`github`]).
+    github_asked: Mutex<BTreeSet<PathBuf>>,
+    /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
+    tracker_state: cached::Cached<github::TrackerFound>,
+    /// The Inbox's version and its last read, which `GET /api/inbox?since=` answers from and
+    /// whose changes go to the open pages (#3181, see [`inbox_changes`]).
+    inbox_changes: inbox_changes::InboxChanges,
 }
 
 #[derive(Clone)]
@@ -838,49 +998,123 @@ impl CheckTimes {
 
 /// Each run that resumes another or is resumed (see [`run_links`]) and the automatic resumes
 /// the boss still means to make (see [`crate::resume::automatic::waiting`]), as
-/// `GET /api/state` and `GET /api/runs` answer them. Read from the runs once and kept, they
-/// are read again only after [`Shared::runs_changed`] or a ticket made or cleared says they
-/// changed: a request reads no run record when nothing changed.
-#[derive(Default)]
+/// `GET /api/state` and `GET /api/runs` answer them. Worked out once and kept, they are worked
+/// out again only after [`Shared::runs_changed`] or a ticket made or cleared says they
+/// changed, or the runs index changed (a run folder another process made or removed, or a
+/// record it saved again), from what the runs index keeps of each run (#3364, see
+/// [`crate::runs::index::IndexedRun`]): no run record is read but those of run folders another
+/// process made, or saved again.
 struct RunLists {
+    index: Arc<crate::runs::index::RunIndex>,
     kept: Mutex<KeptRunLists>,
-    /// How many times the lists were read from the runs.
+    /// How many times the lists were worked out.
     reads: AtomicU64,
+    /// Run once between the read of the checkpoints and that of the runs index.
+    #[cfg(test)]
+    between_reads: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
 struct KeptRunLists {
     /// Counts the changes, so lists read while one happened aren't kept.
     changes: u64,
-    lists: Option<Arc<ReadRunLists>>,
+    /// The lists, with the version of the runs index they were worked out from.
+    lists: Option<(u64, Arc<ReadRunLists>)>,
 }
 
 struct ReadRunLists {
     links: Vec<crate::runs::RunLinks>,
     /// With automatic resumes on: the owner's setting is read on each answer.
     auto_resumes: Vec<crate::resume::automatic::PendingResume>,
+    /// The saved runs a later plan superseded, each with that plan (see [`superseded_list`]).
+    superseded: Vec<Value>,
+}
+
+/// Each saved run that a later plan superseded, whole or in part, as `found` says (#2785,
+/// #2975, see [`crate::tracker::superseded_by`]): `{ id, by: { run, plan, pulls }, issues,
+/// others, left }`, `pulls` the pull requests that plan merged, `issues`
+/// the issues of the run's work that plan finished, `others` those other plans finished and
+/// `left` those still to do, each `{ number, url }`. A stopped plan's card leads with the plan
+/// its work went on in, and a failed one says it is no longer needed once nothing is left, else
+/// which of its issues later plans finished.
+fn superseded_list(found: BTreeMap<String, crate::tracker::SupersededBy>) -> Vec<Value> {
+    fn refs<'a>(items: impl Iterator<Item = (u64, &'a str)>) -> Vec<Value> {
+        items
+            .map(|(number, url)| json!({ "number": number, "url": url }))
+            .collect()
+    }
+    found
+        .into_iter()
+        .map(|(id, found)| {
+            let by = &found.by;
+            let pulls = refs(by.pulls.iter().map(|(n, url)| (*n, url.as_str())));
+            let issues = refs(found.issues.iter().map(|i| (i.number, i.url.as_str())));
+            let others = refs(found.others.iter().map(|i| (i.number, i.url.as_str())));
+            let left = refs(found.left.iter().map(|i| (i.number, i.url.as_str())));
+            json!({
+                "id": id,
+                "by": { "run": by.run, "plan": by.plan, "pulls": pulls },
+                "issues": issues,
+                "others": others,
+                "left": left,
+            })
+        })
+        .collect()
 }
 
 impl RunLists {
-    /// The lists kept, or read from `profile`'s runs if a change came since.
+    fn new(index: Arc<crate::runs::index::RunIndex>) -> Self {
+        Self {
+            index,
+            kept: Mutex::default(),
+            reads: AtomicU64::new(0),
+            #[cfg(test)]
+            between_reads: Mutex::default(),
+        }
+    }
+
+    /// The lists kept, or worked out from the runs index if a change came since. It blocks:
+    /// it follows the runs folder (see [`crate::runs::index::RunIndex::version`]).
     fn now(&self, profile: &Profile) -> Arc<ReadRunLists> {
+        let version = self.index.version();
         let changes = {
             let kept = self.kept.lock().unwrap();
-            if let Some(lists) = &kept.lists {
+            if let Some((of, lists)) = &kept.lists
+                && *of == version
+            {
                 return lists.clone();
             }
             kept.changes
         };
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let links = run_links(profile);
-        let auto_resumes = crate::resume::automatic::waiting_if_on(profile, &links);
+        // The checkpoints first: a run that ends after is in the runs index read next.
+        let going = going_resumes(profile);
+        #[cfg(test)]
+        if let Some(between) = self.between_reads.lock().unwrap().take() {
+            between();
+        }
+        let (version, runs) = self.index.kept();
+        // As the scans read them: a record whose ID is its folder's name.
+        let named = || {
+            runs.iter()
+                .filter(|(name, run)| *name == run.summary.id)
+                .map(|(_, run)| run)
+        };
+        let links = run_links(going, named().map(|run| run.resume()).collect());
+        let auto_resumes = crate::resume::automatic::waiting_among(
+            profile,
+            named().filter_map(|run| run.auto_resume.as_ref()),
+            &links,
+        );
+        let superseded = crate::tracker::superseded_in(runs.iter().map(|(_, r)| &r.superseding));
         let lists = Arc::new(ReadRunLists {
             links,
             auto_resumes,
+            superseded: superseded_list(superseded),
         });
         let mut kept = self.kept.lock().unwrap();
         if kept.changes == changes {
-            kept.lists = Some(lists.clone());
+            kept.lists = Some((version, lists.clone()));
         }
         lists
     }
@@ -905,6 +1139,28 @@ fn bad_request(msg: impl ToString) -> ApiError {
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": msg.to_string() })),
     )
+}
+
+/// An approval refused because what it approves changed since its card showed it, or because
+/// it names no digest (#2623): 409, with the `reason` the page tells apart from a failure (see
+/// [`crate::approval_bound`]).
+fn changed_since(error: impl std::fmt::Display) -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        Json(crate::approval_bound::refusal(&error.to_string())),
+    )
+}
+
+/// The routes the web UI's performance fixture adds live content through (see
+/// [`perf_hooks`]); none in a build without them.
+#[cfg(any(test, feature = "test-peers"))]
+fn perf_routes() -> Router<AppState> {
+    perf_hooks::routes()
+}
+
+#[cfg(not(any(test, feature = "test-peers")))]
+fn perf_routes() -> Router<AppState> {
+    Router::new()
 }
 
 /// Admits new work of `kind` its owner asks for on the page (see
@@ -934,7 +1190,25 @@ fn restarting(error: &anyhow::Error) -> ApiError {
 }
 
 impl Shared {
-    fn send(&self, mut msg: Value) {
+    /// Sends `msg` to the open pages. An `ops` event also means the health dashboard's state
+    /// changed, and `invites`, `workers`, `limits` and `tools` events that Get started's may
+    /// have (a peer joined, a sign-in, a folder shared): they are worked out again (#3180), and
+    /// the pages hear once more if that changes them.
+    fn send(&self, msg: Value) {
+        match msg["type"].as_str() {
+            Some("ops") => {
+                self.ops.changed();
+            }
+            Some("invites" | "workers" | "limits" | "tools") => {
+                self.start.changed();
+            }
+            _ => {}
+        }
+        self.publish(msg);
+    }
+
+    /// Sends `msg` to the open pages, and nothing else.
+    fn publish(&self, mut msg: Value) {
         // Sequence assignment and publication must happen in the same order.
         let mut seq = self.event_seq.lock().unwrap();
         *seq += 1;
@@ -1242,6 +1516,14 @@ impl Shared {
                     "connected": peers.iter().any(|p| p.id == t.id),
                     // Another person's machine, which gets least privilege by default.
                     "other_person": allowlist.is_other_person(&t.id),
+                    // Where each of its grants comes from: its default for its kind of peer,
+                    // or set for it, with the default its Reset gives it (#2622).
+                    "origins": crate::overrides::peer_origins(
+                        &t,
+                        allowlist.is_other_person(&t.id),
+                        listing.upgrade_grants.contains(&t.id),
+                        listing.control_grants.contains(&t.id),
+                    ),
                     // Another person's peer the owner shares this machine's readings with.
                     "machine_readings": allowlist.machine_readings.contains(&t.id),
                     // Whether the owner's chat follow-ups to it carry the turns of their
@@ -1373,16 +1655,16 @@ impl Shared {
         self.broadcast_peers();
     }
 
-    /// The run links and the pending automatic resumes (see [`RunLists`]), as `profile`'s
-    /// settings now leave them.
-    fn run_lists(&self, profile: &Profile) -> (Value, Value) {
+    /// The run links, the pending automatic resumes (see [`RunLists`]), as `profile`'s
+    /// settings now leave them, and the runs a later plan superseded (see [`superseded_list`]).
+    fn run_lists(&self, profile: &Profile) -> (Value, Value, Value) {
         let lists = self.run_lists.now(profile);
         let auto_resumes = if profile.config.auto_resume_off {
             json!([])
         } else {
             json!(lists.auto_resumes)
         };
-        (json!(lists.links), auto_resumes)
+        (json!(lists.links), auto_resumes, json!(lists.superseded))
     }
 
     fn publish_peers(&self, changed_only: bool) {
@@ -1401,6 +1683,12 @@ impl Shared {
     /// This agent changed (e.g. its models): pages show it again.
     fn broadcast_me(&self) {
         self.send(json!({ "type": "me", "me": self.me_json() }));
+    }
+
+    /// Get started's steps may have changed (a GitHub sign-in, or a folder linked, shared or
+    /// unlinked): the Start page, while it is shown, reads them again (GET /api/start).
+    fn start_changed(&self) {
+        self.start.changed();
     }
 
     /// The owner's name changed (#1890): its peers read the new one from now on, and pages
@@ -1612,15 +1900,19 @@ impl Shared {
         self.runs_changed();
     }
 
-    /// Saves only this edit, then applies it live in the same order as other UI edits.
+    /// Saves only this edit, then applies it live in the same order as other UI edits. The
+    /// settings history records it as the owner's, made in the web UI.
     fn edit_trust<T>(
         &self,
         change: impl FnOnce(&mut TrustStore) -> Result<T>,
         apply: impl FnOnce(&Agent, &T),
     ) -> Result<T> {
         let _edit = self.trust_edits.lock().unwrap();
-        let (changed, _) = self.info.profile.update_trust(change)?;
+        let origin = crate::settings_history::Origin::web_ui();
+        let (changed, _) = self.info.profile.update_trust_from(&origin, change)?;
         apply(&self.agent, &changed);
+        // Get started's machines step lists the allowlist's workers.
+        self.start.changed();
         Ok(changed)
     }
 
@@ -1720,7 +2012,18 @@ async fn start_inner(
         |_| info.profile.config.peer_names.clone(),
         |p| p.config.peer_names,
     ));
-    let shared = Arc::new(Shared {
+    let github_kept = github::github_cache(&info.profile);
+    let tracker_kept = github::tracker_cache(&info.profile);
+    let runs_index = crate::runs::index::RunIndex::open(&info.profile.runs_dir());
+    {
+        // Read once, off the server's workers, so the first page doesn't wait for it.
+        let index = runs_index.clone();
+        tokio::task::spawn_blocking(move || index.build());
+    }
+    let start_steps = start::kept(info.profile.clone());
+    // Where the collections the page keeps in step keep their versions across restarts (#3181).
+    let versions_dir = info.profile.dir.join("collection-versions");
+    let shared = Arc::new_cyclic(|me| Shared {
         agent,
         trust_edits: Mutex::new(()),
         listed_peers: Mutex::default(),
@@ -1735,11 +2038,13 @@ async fn start_inner(
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
         chats: chats::Chats::default(),
+        standin_versions: standin_versions::Versions::kept_in(&versions_dir),
         tasks: Mutex::new(tasks),
         cleared: Mutex::default(),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
         plans: Mutex::default(),
+        run_retries: Mutex::default(),
         ending: crate::plan::waits::Ending::default(),
         starting: Mutex::default(),
         line: crate::plan::Line::default(),
@@ -1761,7 +2066,8 @@ async fn start_inner(
         auto_resumes: std::sync::OnceLock::new(),
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
-        run_lists: RunLists::default(),
+        run_lists: RunLists::new(runs_index.clone()),
+        runs_index,
         ui_hosts: Mutex::new(ui_hosts),
         auth,
         github_sign_ins: github_sign_in::SignIns::default(),
@@ -1769,9 +2075,16 @@ async fn start_inner(
         develop: develop::Leads::default(),
         chat_recall: chat_recall::Sessions::default(),
         tunnel: tunnel::Tunnel::new(),
+        ops: ops::kept(me.clone()),
+        start: start_steps,
         ideas,
         capacity: reviews,
         kept_clones: crate::github::clones::Notices::default(),
+        board_adds: crate::tracker::BoardAdds::default(),
+        github_state: github_kept,
+        github_asked: Mutex::default(),
+        tracker_state: tracker_kept,
+        inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -1786,6 +2099,8 @@ async fn start_inner(
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
+    queued_resume::restore(&shared);
+    queued_resume::follow_setting(&shared);
     let stopped_note = stopped.note();
     if let Some(note) = &stopped_note {
         shared.system("warn", note.clone());
@@ -1813,7 +2128,10 @@ async fn start_inner(
     fix_main::start(&shared);
     // The plans the owner's Inbox handlers propose are drafted and started here.
     inbox::serve_plans(&shared);
+    // The open pages hear of each change to the Inbox's requests, wherever it was made.
+    inbox_changes::watch(&shared);
     chats::watch(&shared);
+    standin_versions::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
     keep_clones_current(&shared);
@@ -1854,11 +2172,13 @@ async fn start_inner(
             };
             let Some(event) = event else { break };
             match event {
-                Event::PeerConnected { name, .. } => {
+                Event::PeerConnected { name, id } => {
                     pump.system("join", format!("{name} connected"));
                     pump.broadcast_peers();
                     // Live checks may wait for this peer to run a new release.
                     develop::after::soon(&pump);
+                    // A lessons repair round it kept running for this agent's restart (#2848).
+                    repo_lessons::peer_connected(&pump, id);
                 }
                 Event::PeerDisconnected { name, .. } => {
                     pump.system("leave", format!("{name} disconnected"));
@@ -2215,6 +2535,10 @@ async fn start_inner(
             "/api/chat/conversations/{id}/actions/{action}/dismiss",
             post(chat_actions::dismiss),
         )
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}/context",
+            post(chat_actions::choose_context),
+        )
         .route("/api/chat/archive", get(chats::list_archived))
         .route("/api/chat/search", get(chats::search))
         .route(
@@ -2329,6 +2653,7 @@ async fn start_inner(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
+        .route("/api/plans/checks/reset", post(reset_checks_setting))
         .route("/api/plans/github-events", get(github_events_setting))
         .route(
             "/api/plans/raise-after",
@@ -2355,6 +2680,16 @@ async fn start_inner(
         .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
+        .route(
+            "/api/runs/{id}/queued-resume",
+            get(queued_resume::get_queued_resume)
+                .post(queued_resume::queue_resume)
+                .delete(queued_resume::cancel_queued_resume),
+        )
+        .route(
+            "/api/runs/{id}/steps/{step}/retry-now",
+            post(queued_resume::retry_step_now),
+        )
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
         .route("/api/plans/{id}/move", post(move_plan_steps_route))
@@ -2385,6 +2720,10 @@ async fn start_inner(
             post(resume_step_route),
         )
         .route("/api/plans/{id}/steps/{step}/hold", post(hold_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/merge-as-owner",
+            post(merge_as_owner_route),
+        )
         .route(
             "/api/plans/{id}/steps/{step}/images",
             put(plan_images::put_step_images).layer(message_limit()),
@@ -2456,6 +2795,20 @@ async fn start_inner(
             post(knowledge_shares::keep).delete(knowledge_shares::drop_received),
         )
         .route("/api/plans/check", post(check_plan))
+        .route("/api/plans/agents", post(plan_agents::plan_agents))
+        .route(
+            "/api/plans/agents/accept",
+            post(plan_agents::accept_plan_agent),
+        )
+        .route(
+            "/api/plans/agents/change",
+            post(plan_agents::change_plan_agent),
+        )
+        .route(
+            "/api/plans/agents/decline",
+            post(plan_agents::decline_plan_agent),
+        )
+        .route("/api/plans/conventions", post(apply_plan_conventions))
         .route(
             "/api/plans/draft",
             get(plan_draft_options)
@@ -2536,6 +2889,10 @@ async fn start_inner(
         )
         .route("/api/lessons/pulls", get(repo_lessons::lessons_pulls))
         .route(
+            "/api/lessons/pulls/{number}/repair",
+            post(repo_lessons::repair_lessons_pull),
+        )
+        .route(
             "/api/repos/{name}/deps",
             get(repo_deps::get_deps).put(repo_deps::set_deps),
         )
@@ -2549,7 +2906,13 @@ async fn start_inner(
         .route("/api/tracker/items/tree", get(tracker_item_tree))
         .route("/api/tracker/repo", get(tracker_repo))
         .route("/api/tracker/issues/{number}", get(tracker_issue))
-        .route("/api/tracker/add", post(add_to_board))
+        .route(
+            "/api/tracker/add",
+            get(board_add_state)
+                .post(add_to_board)
+                .delete(stop_board_add),
+        )
+        .route("/api/tracker/add/preview", post(preview_board_add))
         .route("/api/tracker/sync", post(sync_tracker))
         .route("/api/tracker/suggest", post(tracker_suggest))
         .route("/api/tracker/close", post(tracker_close))
@@ -2668,7 +3031,12 @@ async fn start_inner(
         )
         .route("/api/standin/queue", get(standin::queue_list))
         .route("/api/standin/queue/{id}/done", post(standin::queue_done))
+        .route("/api/standin/queue/{id}/react", post(standin::queue_react))
         .route("/api/standin/queue/{id}/draft", post(standin::queue_draft))
+        .route(
+            "/api/standin/queue/{id}/context",
+            get(standin::queue_context),
+        )
         .route(
             "/api/standin/queue/{id}/answer",
             post(standin::queue_answer),
@@ -2714,10 +3082,15 @@ async fn start_inner(
             post(standin_listening::add_channel),
         )
         .route("/api/inbox", get(inbox::list_requests))
+        .route("/api/inbox/bulk", post(inbox::bulk))
         .route("/api/inbox/requests/{id}", get(inbox::get_request))
         .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))
         .route("/api/inbox/requests/{id}/unignore", post(inbox::unignore))
         .route("/api/inbox/requests/{id}/retriage", post(inbox::retriage))
+        .route(
+            "/api/inbox/requests/{id}/context",
+            post(inbox::choose_context),
+        )
         .route("/api/inbox/requests/{id}/grade", post(inbox::grade))
         .route(
             "/api/inbox/repos",
@@ -2740,6 +3113,15 @@ async fn start_inner(
             "/api/inbox/actions/{kind}/restore",
             post(inbox::restore_handler),
         )
+        .route(
+            "/api/inbox/actions/{kind}/reset",
+            post(inbox::reset_handler_policy),
+        )
+        .route("/api/settings/history", get(settings_history::list))
+        .route(
+            "/api/settings/history/restore",
+            post(settings_history::restore),
+        )
         .route("/api/inbox/runs", get(inbox::list_runs))
         .route(
             "/api/inbox/runs/{run}/proposals/{n}/grade",
@@ -2761,6 +3143,11 @@ async fn start_inner(
             "/api/inbox/runs/{run}/proposals/{n}/undo",
             post(inbox::undo),
         )
+        .route("/api/inbox/standing-approvals", get(inbox::list_standing))
+        .route(
+            "/api/inbox/standing-approvals/{id}",
+            delete(inbox::revoke_standing),
+        )
         .route("/api/inbox/follows", get(inbox::list_follows))
         .route("/api/inbox/follows/{id}/stop", post(inbox::stop_follow))
         .route("/api/inbox/follows/{id}/extend", post(inbox::extend_follow))
@@ -2778,15 +3165,23 @@ async fn start_inner(
         .route("/api/trust", post(allow_peer))
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
         .route("/api/trust/{id}/ignore", post(ignore_peer))
+        .route("/api/trust/{id}/reset", post(peers::reset_peer_grant))
         .route("/api/trust/{id}/pause", put(change_peer_pause))
         .route("/api/trust/{id}/caps", put(change_peer_caps))
         .route("/api/invites", get(invites::list).post(invites::create))
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
         .route("/api/factory/drafts", post(factory::create_draft))
+        .route("/api/factory/matches", post(factory::match_agents))
         .route(
             "/api/factory/drafts/{name}",
-            get(factory::get_draft).put(factory::save_draft),
+            get(factory::get_draft)
+                .put(factory::save_draft)
+                .delete(factory::delete_draft),
+        )
+        .route(
+            "/api/factory/drafts/{name}/restore",
+            post(factory::restore_draft),
         )
         .route(
             "/api/factory/drafts/{name}/check",
@@ -2805,6 +3200,20 @@ async fn start_inner(
         .route(
             "/api/factory/agents/{name}/releases/{version}",
             get(releases::get_release),
+        )
+        .route(
+            "/api/factory/agents/{name}/releases/{version}/work",
+            get(factory_work::get_work),
+        )
+        .route(
+            "/api/factory/agents/{name}/releases/{version}/baselines",
+            get(factory_work::get_baselines)
+                .put(factory_work::set_baseline)
+                .delete(factory_work::clear_baseline),
+        )
+        .route(
+            "/api/factory/agents/{name}/comparable",
+            get(factory_work::get_comparable),
         )
         .route(
             "/api/factory/agents/{name}/deployments",
@@ -2828,8 +3237,16 @@ async fn start_inner(
         )
         .route("/api/factory/agents/{name}/watch", put(releases::set_watch))
         .route(
+            "/api/factory/agents/{name}/monitoring",
+            put(releases::set_monitoring),
+        )
+        .route(
             "/api/factory/agents/{name}/improvements",
             post(factory::propose_improvement),
+        )
+        .route(
+            "/api/factory/agents/{name}/proposals/{id}/decline",
+            post(factory::decline_proposal),
         )
         .route(
             "/api/factory/agents/{name}/publication",
@@ -2879,6 +3296,22 @@ async fn start_inner(
             "/api/develop/sessions/{id}/scope",
             post(develop::watch::set_scope),
         )
+        .route(
+            "/api/develop/sessions/{id}/factory",
+            post(develop::factory::suggest),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory/use",
+            post(develop::factory::use_agent),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory/dismiss",
+            post(develop::factory::dismiss),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory/draft",
+            post(develop::factory::create_draft),
+        )
         .route("/api/develop/approvals/{id}", post(develop::approve))
         .route("/api/develop/waiting", get(develop::after::list))
         .route("/api/develop/waiting/{id}", delete(develop::after::cancel))
@@ -2888,6 +3321,13 @@ async fn start_inner(
         )
         // Remote access: for this computer alone, never through an allowed host.
         .merge(tunnel::routes(&shared))
+        // The performance fixture's hooks, in test builds only (#3185).
+        .merge(perf_routes())
+        // The devices signed in, from any of them: one away from this computer can sign out
+        // a lost one.
+        .route("/api/devices", get(sessions::devices))
+        .route("/api/devices/{id}", delete(sessions::revoke))
+        .route("/api/devices/revoke-others", post(sessions::revoke_others))
         // Approve, Merge and Send act once for their Idempotency-Key (#2670), once signed in.
         .route_layer(middleware::from_fn_with_state(
             idempotency::Replies::default(),
@@ -2929,204 +3369,222 @@ async fn start_inner(
         .route("/", get(ui_page))
         .route(
             "/app.css",
-            get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
+            get(|| async { built_in("text/css; charset=utf-8", APP_CSS) }),
         )
         .route(
             "/app.js",
-            get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", APP_JS) }),
         )
         .route(
             "/tools.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TOOLS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TOOLS_JS) }),
         )
         .route(
             "/plan-text.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
         )
         .route(
             "/plan-colors.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_COLORS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_COLORS_JS) }),
         )
         .route(
             "/plan-suggest.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUGGEST_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_SUGGEST_JS) }),
         )
         .route(
             "/plan-tree.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
         )
         .route(
             "/plan-layout.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_LAYOUT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_LAYOUT_JS) }),
         )
         .route(
             "/plan-summary.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUMMARY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_SUMMARY_JS) }),
         )
         .route(
             "/plan-timeline.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TIMELINE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_TIMELINE_JS) }),
         )
         .route(
             "/plan-graph.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
         )
         .route(
             "/plan-designer.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_DESIGNER_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_DESIGNER_JS) }),
         )
         .route(
             "/chat-audience.js",
-            get(|| async { asset("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
         )
         .route(
             "/markdown.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MARKDOWN_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MARKDOWN_JS) }),
         )
         .route(
             "/md-preview.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MD_PREVIEW_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MD_PREVIEW_JS) }),
         )
         .route(
             "/models.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MODELS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MODELS_JS) }),
         )
         .route(
             "/branches.js",
-            get(|| async { asset("text/javascript; charset=utf-8", BRANCHES_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", BRANCHES_JS) }),
         )
         .route(
             "/resume.js",
-            get(|| async { asset("text/javascript; charset=utf-8", RESUME_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", RESUME_JS) }),
         )
         .route(
             "/task-clear.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
         )
         .route(
             "/task-ask-again.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TASK_ASK_AGAIN_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TASK_ASK_AGAIN_JS) }),
         )
         .route(
             "/pane-filter.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_FILTER_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_FILTER_JS) }),
         )
         .route(
             "/pane-find.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_FIND_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_FIND_JS) }),
         )
         .route(
             "/pane-pages.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_PAGES_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_PAGES_JS) }),
         )
         .route(
             "/pane-sections.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_SECTIONS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_SECTIONS_JS) }),
         )
         .route(
             "/task-groups.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TASK_GROUPS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TASK_GROUPS_JS) }),
         )
         .route(
             "/layout.js",
-            get(|| async { asset("text/javascript; charset=utf-8", LAYOUT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", LAYOUT_JS) }),
         )
         .route(
             "/settings.js",
-            get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", SETTINGS_JS) }),
+        )
+        .route(
+            "/settings-history.js",
+            get(|| async { built_in("text/javascript; charset=utf-8", SETTINGS_HISTORY_JS) }),
         )
         .route(
             "/start.js",
-            get(|| async { asset("text/javascript; charset=utf-8", START_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", START_JS) }),
         )
         .route(
             "/plan-family.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
         )
         .route(
             "/plan-priority.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_PRIORITY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_PRIORITY_JS) }),
         )
         .route(
             "/plans-graph.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLANS_GRAPH_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLANS_GRAPH_JS) }),
         )
         .route(
             "/plans-view.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLANS_VIEW_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLANS_VIEW_JS) }),
         )
         .route(
             "/m365.js",
-            get(|| async { asset("text/javascript; charset=utf-8", M365_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", M365_JS) }),
         )
         .route(
             "/link.js",
-            get(|| async { asset("text/javascript; charset=utf-8", LINK_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", LINK_JS) }),
         )
         .route(
             "/menu.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MENU_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MENU_JS) }),
         )
         .route(
             "/avatars.js",
-            get(|| async { asset("text/javascript; charset=utf-8", AVATARS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", AVATARS_JS) }),
         )
         .route(
             "/plan-builder.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_BUILDER_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_BUILDER_JS) }),
         )
         .route(
             "/workers.js",
-            get(|| async { asset("text/javascript; charset=utf-8", WORKERS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", WORKERS_JS) }),
         )
         .route(
             "/connect.js",
-            get(|| async { asset("text/javascript; charset=utf-8", CONNECT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", CONNECT_JS) }),
         )
         .route(
             "/standin.js",
-            get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", STANDIN_JS) }),
         )
         .route(
             "/standin-setup.js",
-            get(|| async { asset("text/javascript; charset=utf-8", STANDIN_SETUP_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", STANDIN_SETUP_JS) }),
         )
         .route(
             "/inbox.js",
-            get(|| async { asset("text/javascript; charset=utf-8", INBOX_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", INBOX_JS) }),
         )
         .route(
             "/develop.js",
-            get(|| async { asset("text/javascript; charset=utf-8", DEVELOP_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", DEVELOP_JS) }),
+        )
+        .route(
+            "/develop-factory.js",
+            get(|| async { built_in("text/javascript; charset=utf-8", DEVELOP_FACTORY_JS) }),
         )
         .route(
             "/factory.js",
-            get(|| async { asset("text/javascript; charset=utf-8", FACTORY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", FACTORY_JS) }),
         )
         .route(
             "/factory-share.js",
-            get(|| async { asset("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
+        )
+        .route(
+            "/factory-work.js",
+            get(|| async { built_in("text/javascript; charset=utf-8", FACTORY_WORK_JS) }),
         )
         .route(
             "/tunnel.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TUNNEL_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TUNNEL_JS) }),
+        )
+        .route(
+            "/devices.js",
+            get(|| async { built_in("text/javascript; charset=utf-8", DEVICES_JS) }),
         )
         .route(
             "/docs.js",
-            get(|| async { asset("text/javascript; charset=utf-8", DOCS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", DOCS_JS) }),
         )
         .route(
             "/idea.js",
-            get(|| async { asset("text/javascript; charset=utf-8", IDEA_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", IDEA_JS) }),
         )
         .route(
             "/repo-skill.js",
-            get(|| async { asset("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
         )
         .route(
             "/repo-connect.js",
-            get(|| async { asset("text/javascript; charset=utf-8", REPO_CONNECT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", REPO_CONNECT_JS) }),
         )
+        // A release build's bundles of the scripts above, with their source maps.
+        .merge(bundle::routes(bundle::EMBEDDED.as_ref()))
         // Outside the token check: the documents sandbox loads them, and they hold no
         // secrets (see crate::docs).
         .route("/docs-sandbox/{file}", get(docs_sandbox_file))
@@ -3141,6 +3599,8 @@ async fn start_inner(
             shared.clone(),
             require_ui_host,
         ))
+        .layer(middleware::from_fn(caching::caching))
+        .layer(middleware::from_fn(compress::compress))
         .with_state(shared.clone());
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -3205,6 +3665,10 @@ async fn start_inner(
         Ok(None) => {}
         Err(e) => shared.system("warn", format!("Could not check the MCP offers: {e:#}")),
     }
+    tunnel::wire(&shared);
+    github::wire(&shared);
+    ops::wire(&shared);
+    start::wire(&shared);
     tunnel::resume(&shared);
     if shared.listens_wide {
         shared.system(
@@ -3242,13 +3706,21 @@ async fn start_inner(
     })
 }
 
+/// The page: revalidated on every visit by its `ETag` (see [`caching`]), so a new release's
+/// page, which asks for its scripts by the new version, loads at once.
 async fn ui_page(State(s): State<AppState>) -> Response {
-    asset(
+    let mut res = asset(
         "text/html; charset=utf-8",
-        INDEX_HTML
+        bundle::page(INDEX_HTML, bundle::EMBEDDED.as_ref())
             .replace("{{version}}", env!("CARGO_PKG_VERSION"))
             .replace("{{profile}}", &s.info.profile.name),
-    )
+    );
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    res.extensions_mut().insert(caching::Revalidate);
+    res
 }
 
 /// The web UI's Content-Security-Policy, on its page and every script and style it loads.
@@ -3257,11 +3729,19 @@ async fn ui_page(State(s): State<AppState>) -> Response {
 const UI_CSP: &str = "default-src 'self'; style-src 'self'; script-src 'self'; \
                       img-src 'self' data:; frame-ancestors 'none'";
 
+/// A file built into the binary, as [`asset`], marked so its compressed bodies are made once
+/// and its `Cache-Control` follows the version in its URL (see [`caching`]).
+fn built_in(content_type: &'static str, file: &'static str) -> Response {
+    let mut res = asset(content_type, file);
+    res.extensions_mut().insert(compress::BuiltIn(file));
+    res
+}
+
+/// A page or file of the web UI, with no `Cache-Control`: its caller or [`caching`] sets it.
 fn asset(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CONTENT_SECURITY_POLICY, UI_CSP),
         ],
@@ -3316,8 +3796,33 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
     if is_local_request(&s, &req) {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "forbidden host").into_response()
+        let refusal = (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        refuse_after_body(req, refusal).await
     }
+}
+
+/// The largest body a refused request may declare to have it read before its refusal is sent.
+const REFUSED_BODY_MAX: usize = 64 * 1024;
+/// How long reading that body may take.
+const REFUSED_BODY_WAIT: Duration = Duration::from_secs(2);
+
+/// `refusal`, sent once `req`'s body is read when it declares a small one (a Content-Length of
+/// up to [`REFUSED_BODY_MAX`], read within [`REFUSED_BODY_WAIT`]). Sent with the body unread,
+/// the connection closes, and a body that comes after that resets it: on Windows the reset
+/// drops the refusal before a relay that passed the head on first reads it (#2977). A larger
+/// body, or one without a length, isn't waited for.
+async fn refuse_after_body(req: Request, refusal: Response) -> Response {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|length| (1..=REFUSED_BODY_MAX).contains(length));
+    if let Some(length) = declared {
+        let read = axum::body::to_bytes(req.into_body(), length);
+        let _ = tokio::time::timeout(REFUSED_BODY_WAIT, read).await;
+    }
+    refusal
 }
 
 /// Rejects requests whose Host isn't this loopback server or a host the profile allows for
@@ -3330,13 +3835,15 @@ async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) ->
         proxy::Route::Direct => is_local_request(&s, &req) || s.ui_host_allowed(host),
         proxy::Route::Proxied => s.ui_host_allowed(host),
         proxy::Route::Rewritten(forwarded) => {
-            return proxy::refuse(&s, req.uri().path(), &forwarded);
+            let refusal = proxy::refuse(&s, req.uri().path(), &forwarded);
+            return refuse_after_body(req, refusal).await;
         }
     };
     if allowed {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "forbidden host").into_response()
+        let refusal = (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        refuse_after_body(req, refusal).await
     }
 }
 
@@ -3390,6 +3897,10 @@ struct PlanProgress {
     /// ([`crate::fix_main::VIA`]). Its record carries it, and so does a run that resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<String>,
+    /// What its steps' timeouts cut short, and the steps its owner tried again now (#2962):
+    /// they run so again after a restart.
+    #[serde(default, skip_serializing_if = "crate::plan::Retries::is_empty")]
+    retries: crate::plan::Retries,
 }
 
 /// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see
@@ -3413,6 +3924,55 @@ pub fn running_steps(
         })
 }
 
+/// A plan run going on now, as kept for a restart (see
+/// [`crate::profile::Profile::runs_in_progress_dir`]): what a status question in the Inbox reads
+/// of it (#2618).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoingPlan {
+    pub run_id: String,
+    /// The plan, as the web UI numbers it (a saved run's [`RunRecord::plan`]).
+    pub plan: u64,
+    /// The plan, as started.
+    pub text: String,
+    pub started: u64,
+    /// The issues it is tracked on.
+    pub tracked: Option<crate::tracker::TrackedRun>,
+    /// Its steps that ended, as they ended.
+    pub finished: std::collections::BTreeMap<String, StepState>,
+    /// Its running steps, each with the open pull request it follows, if any.
+    pub running: std::collections::BTreeMap<String, Option<crate::pulls::retry::PullRef>>,
+}
+
+/// The plan runs going on now that `dir` keeps (see
+/// [`crate::profile::Profile::runs_in_progress_dir`]), newest first.
+pub fn plans_going(dir: &std::path::Path) -> Vec<GoingPlan> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut going: Vec<GoingPlan> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
+        .map(|kept| GoingPlan {
+            run_id: kept.run_id,
+            plan: kept.plan,
+            text: kept.text,
+            started: kept.started,
+            tracked: kept.tracked,
+            finished: kept.finished,
+            running: kept
+                .running
+                .into_iter()
+                .map(|(step, (_, progress))| (step, progress.pull))
+                .collect(),
+        })
+        .collect();
+    going.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    going
+}
+
 /// The plan steps the runs kept in `dir` for a restart still wait for at peers (see
 /// [`crate::profile::Profile::runs_in_progress_dir`]), each with its peer and task id: read
 /// from the runs' journals as this agent starts, before any run goes on, for its agent to name
@@ -3429,6 +3989,16 @@ pub fn kept_plan_steps(dir: &std::path::Path) -> Vec<(iroh::EndpointId, u64)> {
         .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
         .flat_map(|kept| kept.kept_steps())
         .map(|(_, _, peer, task_id)| (peer, task_id))
+        .collect()
+}
+
+/// The lessons repair rounds `profile`'s lessons pull requests still wait for at peers
+/// (#2848), each with its worker and task id: read as this agent starts, for its agent to name
+/// to each worker as it connects (see [`crate::agent::AgentConfig::kept_repairs`]).
+pub fn kept_lessons_repairs(profile: &Profile) -> Vec<(iroh::EndpointId, u64)> {
+    crate::repo_lessons::waited_repairs(profile, crate::runs::unix_now())
+        .into_iter()
+        .filter_map(|(worker, task)| Some((worker.parse().ok()?, task)))
         .collect()
 }
 
@@ -3497,6 +4067,17 @@ impl PlanProgress {
         self.finished.insert(step.to_owned(), state.clone());
     }
 
+    /// Its retries are `now`, and steps `again`, tried again now or taken back behind such a
+    /// step (#2962), wait again: they aren't finished, and are sent again after a restart.
+    fn retried(&mut self, now: &crate::plan::Retries, again: &[String]) {
+        self.retries = now.clone();
+        for step in again {
+            self.finished.remove(step);
+            self.patches.remove(step);
+            self.sent.remove(step);
+        }
+    }
+
     /// Where the run goes on from after a restart, or for a run that resumes a stopped one,
     /// from the start.
     fn resume(&self) -> crate::plan::Resume {
@@ -3550,6 +4131,270 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 mod tests {
     use super::*;
 
+    const PULL: &str = "https://github.com/acme/app/pull/9";
+
+    fn issue(number: u64) -> crate::tracker::IssueRef {
+        crate::tracker::IssueRef {
+            number,
+            url: format!("https://github.com/acme/app/issues/{number}"),
+        }
+    }
+
+    fn done(output: String) -> StepState {
+        StepState::Done {
+            peer: "worker".into(),
+            output,
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        }
+    }
+
+    fn record(id: &str, text: &str, states: Vec<(&str, StepState)>, plan: u64) -> RunRecord {
+        let parsed = Plan::parse(text).unwrap();
+        let states: BTreeMap<String, StepState> = states
+            .into_iter()
+            .map(|(step, state)| (step.to_owned(), state))
+            .collect();
+        let mut record = RunRecord::new("boss", "id", text, &parsed, &states, 0);
+        record.id = id.into();
+        record.plan = Some(plan);
+        record.finished_unix = plan;
+        record
+    }
+
+    /// Run `id` of plan `plan`, tracked on acme/app's issue #`own` with its `fix` step on
+    /// #`work`: cancelled, or, `fixed`, done with pull request #9 merged and #`work` finished.
+    fn tracked_run(id: &str, plan: u64, work: u64, own: u64, fixed: bool) -> RunRecord {
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let states = if fixed {
+            let merged = format!("Pull request #9 was merged: {PULL}");
+            vec![("fix", done("Fixed.".into())), ("ship", done(merged))]
+        } else {
+            let cancelled = StepState::Cancelled {
+                peer: None,
+                by: "boss".into(),
+                why: None,
+            };
+            vec![("fix", cancelled)]
+        };
+        let mut record = record(id, text, states, plan);
+        record.tracked = Some(crate::tracker::TrackedRun {
+            repo: Some("acme/app".into()),
+            issue: Some(issue(own)),
+            steps: BTreeMap::from([("fix".to_owned(), issue(work))]),
+            completed: fixed.then(|| vec![issue(work)]),
+            ..crate::tracker::TrackedRun::default()
+        });
+        record
+    }
+
+    /// Issue #2785: the run lists `GET /api/state` and `GET /api/runs` answer name the plan
+    /// that superseded a stopped run, as the tracker finds it when it closes that run's step
+    /// issues (see [`crate::tracker::superseded_by`]): plan 4's run, cancelled on issue #10,
+    /// with plan 7, which did #10's work and merged pull request #9. Plan 7's own run isn't
+    /// named, and neither is plan 5's, stopped on an issue no plan did.
+    #[test]
+    fn the_run_lists_name_the_plan_that_superseded_a_stopped_run() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        tracked_run("r1", 4, 10, 11, false).save(&runs).unwrap();
+        tracked_run("r3", 5, 20, 13, false).save(&runs).unwrap();
+        tracked_run("r2", 7, 10, 12, true).save(&runs).unwrap();
+
+        let by = json!({ "run": "r2", "plan": 7, "pulls": [{ "number": 9, "url": PULL }] });
+        let issues = json!([{ "number": 10, "url": issue(10).url }]);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
+        assert_eq!(
+            lists.now(&profile).superseded,
+            [json!({ "id": "r1", "by": by, "issues": issues, "others": [], "left": [] })]
+        );
+    }
+
+    /// The run lists as a full read of every run record finds them: links, pending automatic
+    /// resumes and superseded runs.
+    fn full_read(
+        profile: &Profile,
+    ) -> (
+        Vec<crate::runs::RunLinks>,
+        Vec<crate::resume::automatic::PendingResume>,
+        Vec<Value>,
+    ) {
+        let dir = profile.runs_dir();
+        let going = going_resumes(profile);
+        let links = run_links(going, RunRecord::saved_resumes(&dir));
+        let auto_resumes = crate::resume::automatic::waiting_if_on(profile, &links);
+        let superseded = superseded_list(crate::tracker::superseded_by(&dir));
+        (links, auto_resumes, superseded)
+    }
+
+    fn derived(
+        lists: &RunLists,
+        profile: &Profile,
+    ) -> (
+        Vec<crate::runs::RunLinks>,
+        Vec<crate::resume::automatic::PendingResume>,
+        Vec<Value>,
+    ) {
+        let now = lists.now(profile);
+        let now = &*now;
+        (
+            now.links.clone(),
+            now.auto_resumes.clone(),
+            now.superseded.clone(),
+        )
+    }
+
+    /// Saves in `runs` a run superseded (r1, by r2), one still to supersede (r3), a run a
+    /// machine stopped with a pending automatic resume (r4), and one resuming r3 (r5).
+    fn save_run_lists_fixture(runs: &std::path::Path) {
+        tracked_run("r1", 4, 10, 11, false).save(runs).unwrap();
+        tracked_run("r2", 7, 10, 12, true).save(runs).unwrap();
+        tracked_run("r3", 5, 20, 13, false).save(runs).unwrap();
+        let stopped = StepState::Failed {
+            peer: Some("worker".into()),
+            error: "The worker went away.".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some("the worker went away".into()),
+        };
+        record("r4", "work @worker Do it", vec![("work", stopped)], 8)
+            .save(runs)
+            .unwrap();
+        std::fs::write(runs.join("r4").join("auto-resume.pending"), "").unwrap();
+        let mut resuming = record("r5", "work @worker Do it", vec![], 9);
+        resuming.resumes = Some("r3".into());
+        resuming.save(runs).unwrap();
+    }
+
+    /// #3364: the run lists worked out from the runs index match a full read of every record:
+    /// at first, after a run is saved (r6, which resumes r4, so its automatic resume goes),
+    /// after another process writes a run folder itself (r7, which supersedes r3), and after
+    /// another process removes run folders (r2, which superseded r1, and r5, which resumed
+    /// r3). What another process does shows with no change said (see [`RunLists::changed`]).
+    #[test]
+    fn the_run_lists_from_the_runs_index_match_a_full_read_of_the_records() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
+        let first = derived(&lists, &profile);
+        assert_eq!(first, full_read(&profile));
+        let (links, auto_resumes, superseded) = &first;
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(auto_resumes.len(), 1, "{auto_resumes:?}");
+        assert_eq!(superseded.len(), 1, "{superseded:?}");
+
+        let mut saved = record("r6", "work @worker Do it", vec![], 10);
+        saved.resumes = Some("r4".into());
+        saved.save(&runs).unwrap();
+        lists.changed();
+        let (links, auto_resumes, superseded) = derived(&lists, &profile);
+        assert_eq!(
+            (&links, &auto_resumes, &superseded),
+            (&full_read(&profile).0, &Vec::new(), &first.2)
+        );
+        assert_eq!(links.len(), 4, "{links:?}");
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        tracked_run("r7", 11, 20, 14, true)
+            .save(elsewhere.path())
+            .unwrap();
+        std::fs::create_dir_all(runs.join("r7")).unwrap();
+        std::fs::copy(
+            elsewhere.path().join("r7").join("run.json"),
+            runs.join("r7").join("run.json"),
+        )
+        .unwrap();
+        let now = derived(&lists, &profile);
+        assert_eq!(now, full_read(&profile));
+        let ids = |superseded: &[Value]| -> Vec<Value> {
+            superseded.iter().map(|s| s["id"].clone()).collect()
+        };
+        assert_eq!(ids(&now.2), [json!("r1"), json!("r3")]);
+
+        for id in ["r2", "r5"] {
+            std::fs::remove_dir_all(runs.join(id)).unwrap();
+        }
+        let now = derived(&lists, &profile);
+        assert_eq!(now, full_read(&profile));
+        assert_eq!(ids(&now.2), [json!("r3")], "r1's superseder went");
+        let mut linked: Vec<&str> = now.0.iter().map(|l| l.id.as_str()).collect();
+        linked.sort();
+        assert_eq!(linked, ["r4", "r6"], "r5's link to r3 went: {:?}", now.0);
+    }
+
+    /// #3364: after a run is saved, the run lists are worked out again without reading any
+    /// record: the index read none, and the older records, spoiled on disk, still count as
+    /// they were.
+    #[test]
+    fn after_a_run_is_saved_the_run_lists_read_no_other_record() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let index = crate::runs::index::RunIndex::open(&runs);
+        let lists = RunLists::new(index.clone());
+        derived(&lists, &profile);
+        let reads = index.records_read();
+
+        let mut saved = record("r6", "work @worker Do it", vec![], 10);
+        saved.resumes = Some("r1".into());
+        saved.save(&runs).unwrap();
+        let expected = full_read(&profile);
+        for id in ["r1", "r2", "r3", "r4", "r5"] {
+            std::fs::write(runs.join(id).join("run.json"), "{}").unwrap();
+        }
+        lists.changed();
+        assert_eq!(derived(&lists, &profile), expected);
+        assert_eq!(index.records_read(), reads, "no record was read");
+    }
+
+    /// #3364: a resuming run that ends while the run lists are worked out keeps its links: its
+    /// checkpoint, read first, goes and its record comes before the runs index is read.
+    #[test]
+    fn a_resuming_run_that_ends_while_the_run_lists_are_read_keeps_its_links() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let going = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "r6".into(),
+            plan: 10,
+            resumes: Some(crate::resume::Resuming {
+                run: "r4".into(),
+                ..Default::default()
+            }),
+            ..PlanProgress::default()
+        }
+        .save(&going);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
+        let handoff_runs = runs.clone();
+        *lists.between_reads.lock().unwrap() = Some(Box::new(move || {
+            let mut saved = record("r6", "work @worker Do it", vec![], 10);
+            saved.resumes = Some("r4".into());
+            saved.save(&handoff_runs).unwrap();
+            std::fs::remove_file(PlanProgress::path(&going, 10)).unwrap();
+        }));
+        let (links, _, _) = derived(&lists, &profile);
+        let r6 = links.iter().find(|l| l.id == "r6");
+        assert_eq!(
+            r6.and_then(|l| l.resumes.as_deref()),
+            Some("r4"),
+            "{links:?}"
+        );
+        assert_eq!(links, full_read(&profile).0);
+    }
+
     /// A running run's checkpoint keeps each running step's peer and what it last said it
     /// does, written when that changes (not for the model's activity alone) and dropped once
     /// the step ends, so `proofkin runs show` can say how long its check has run (#1109).
@@ -3592,6 +4437,76 @@ mod tests {
         assert!(kept.running("check", &StepState::Waiting));
         kept.save(dir.path());
         assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
+
+    /// Issue #2962: a step tried again now is kept so in the run's checkpoint at once, with the
+    /// steps skipped behind it: after a restart, the run sends them again, not as they ended,
+    /// and the step still runs with twice the timeout that cut it short.
+    #[test]
+    fn a_step_tried_again_now_stays_so_after_a_restart() {
+        use crate::plan::retry_now::{CutWork, retry};
+        use crate::plan::{NotEligible, Plan, Retries, RunRetries};
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let dir = profile.runs_in_progress_dir();
+        let text = "a @w:app timeout=1h Build it\nb @w:app Keep going\nc after a @w:app Then";
+        let failed = StepState::Failed {
+            peer: Some("w".into()),
+            error: "cancelled: it took longer than its timeout=1h".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: None,
+        };
+        let skipped = StepState::Skipped {
+            reason: "step a did not succeed".into(),
+        };
+        let kept = Arc::new(Mutex::new(PlanProgress {
+            run_id: "run-1".into(),
+            text: text.into(),
+            plan: 4,
+            ..PlanProgress::default()
+        }));
+        {
+            let mut kept = kept.lock().unwrap();
+            kept.step("a", &failed);
+            kept.step("c", &skipped);
+            kept.save(&dir);
+        }
+        let retries = RunRetries::new(Retries::default());
+        let keeping = (kept.clone(), dir.clone());
+        retries.set_keep(move |now, again| {
+            let mut kept = keeping.0.lock().unwrap();
+            kept.retried(now, again);
+            kept.save(&keeping.1);
+        });
+        let work = CutWork {
+            peer: "w".into(),
+            task_id: Some(7),
+            edits: 3,
+            files: vec!["src/lib.rs".into()],
+        };
+        retries.cut("a", work);
+        let plan = Plan::parse(text).unwrap();
+        let mut states = kept.lock().unwrap().resume().finished;
+        let retried = retry(&plan, &mut states, &retries.now(), "a").unwrap();
+        assert_eq!(retried.taken_back, ["c"]);
+        retries.retried("a", retried);
+
+        // The boss restarts: the run goes on from its checkpoint.
+        let bytes = std::fs::read(PlanProgress::path(&dir, 4)).unwrap();
+        let reloaded: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+        assert!(reloaded.resume().finished.is_empty(), "a and c run again");
+        let again = RunRetries::new(reloaded.retries).of("a").unwrap();
+        assert_eq!((again.cut_at, again.timeout), (3600, 7200));
+        assert_eq!(again.work.task_id, Some(7));
+        assert!(again.work.files.iter().any(|file| file == "src/lib.rs"));
+        assert_eq!(
+            crate::resume::retries::retry_now(&profile, "run-1", "a").unwrap_err(),
+            NotEligible::NotTimedOut,
+            "it runs again: there is nothing to try again"
+        );
     }
 
     #[test]
@@ -3684,6 +4599,9 @@ mod tests {
             chat: None,
             asked_again: None,
             restart: None,
+            retry: None,
+            outcome: None,
+            cancelling: false,
         }
     }
 }

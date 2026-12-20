@@ -261,6 +261,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         ("PUT", "/api/factory/agents/ask/budgets"),
         ("PUT", "/api/factory/agents/ask/watch"),
         ("POST", "/api/factory/agents/ask/improvements"),
+        ("POST", "/api/factory/agents/ask/proposals/pr-1/decline"),
         ("PUT", "/api/factory/agents/ask/publication"),
         ("GET", "/api/factory/catalog"),
         ("POST", "/api/factory/imports"),
@@ -489,6 +490,156 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         )
         .await;
     assert_eq!(metrics["versions"], json!([]));
+
+    // AC-22 (#3049): the release's work in a window, no task yet, with no baseline set; a
+    // window that can't be one, or a release it doesn't have, is refused.
+    let work = "/api/factory/agents/{name}/releases/{version}/work";
+    let done = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask/releases/1.0.0/work?since=30d",
+            work,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(
+        done["release"],
+        json!({ "agent": "ask", "version": "1.0.0" })
+    );
+    assert_eq!(done["activity"], "unused");
+    assert_eq!(done["tasks"], json!({ "value": 0, "refs": [] }));
+    assert_eq!(done["baselines"]["skills"], json!({}));
+    let window = &done["window"];
+    assert_eq!(
+        window["end_unix_ms"].as_u64().unwrap() - window["start_unix_ms"].as_u64().unwrap(),
+        30 * 24 * 3_600_000
+    );
+    let refused = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask/releases/1.0.0/work?since=7d&from=1",
+            work,
+            Value::Null,
+            400,
+        )
+        .await;
+    assert_eq!(refused["error"], "give since, or from and to, not both");
+    ui.call(
+        "GET",
+        "/api/factory/agents/ask/releases/1.0.0/work?since=0d",
+        work,
+        Value::Null,
+        400,
+    )
+    .await;
+    ui.call(
+        "GET",
+        "/api/factory/agents/ask/releases/9.9.9/work",
+        work,
+        Value::Null,
+        404,
+    )
+    .await;
+
+    // Its time-saved baselines: entered for the release and for a skill, shown with its work;
+    // one that is both or neither entered and measured, or zero, is refused; a measured one
+    // names tasks done without the agent, and one from a run it doesn't have is refused.
+    let baselines = "/api/factory/agents/{name}/releases/{version}/baselines";
+    let path = "/api/factory/agents/ask/releases/1.0.0/baselines";
+    let set = ui
+        .call(
+            "PUT",
+            path,
+            baselines,
+            json!({ "duration_ms": 1_800_000 }),
+            200,
+        )
+        .await;
+    assert_eq!(set["baseline"]["source"], "entered");
+    assert_eq!(set["baseline"]["duration_ms"], 1_800_000);
+    assert_eq!(set["baseline"]["by"], "boss");
+    let set = ui
+        .call(
+            "PUT",
+            path,
+            baselines,
+            json!({ "skill": "review", "duration_ms": 600_000 }),
+            200,
+        )
+        .await;
+    assert_eq!(set["skills"]["review"]["duration_ms"], 600_000);
+    for wrong in [
+        json!({ "duration_ms": 60_000, "tasks": [{ "run": "r1", "step": "a" }] }),
+        json!({ "skill": "review" }),
+        json!({ "duration_ms": 0 }),
+    ] {
+        ui.call("PUT", path, baselines, wrong, 400).await;
+    }
+    let refused = ui
+        .call(
+            "PUT",
+            path,
+            baselines,
+            json!({ "tasks": [{ "run": "20261124-091500-none", "step": "a" }] }),
+            404,
+        )
+        .await;
+    assert!(refused["error"].is_string(), "{refused}");
+    let shown = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask/releases/1.0.0/work",
+            work,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(shown["baselines"], set);
+    let cleared = ui
+        .call(
+            "DELETE",
+            &format!("{path}?skill=review"),
+            baselines,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(cleared["skills"], json!({}));
+    assert_eq!(cleared["baseline"]["duration_ms"], 1_800_000);
+
+    // The work done without the agent a measured baseline can come from: none run yet.
+    let comparable = "/api/factory/agents/{name}/comparable";
+    let found = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask/comparable?skill=review",
+            comparable,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(found["tasks"], json!([]));
+    assert_eq!(found["skill"], "review");
+    assert_eq!(found["median_ms"], json!(null));
+    let refused = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask/comparable?skill=a%20b",
+            comparable,
+            Value::Null,
+            400,
+        )
+        .await;
+    assert_eq!(refused["error"], "invalid skill name \"a b\"");
+    ui.call(
+        "GET",
+        "/api/factory/agents/nobody/comparable",
+        comparable,
+        Value::Null,
+        404,
+    )
+    .await;
 
     // AC-20: a second release, then back to the first on every deployment.
     let rollback = "/api/factory/agents/{name}/rollback";
@@ -722,6 +873,64 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         "only a release changes what runs"
     );
     assert_eq!(shown["proposals"][0]["id"], proposed["proposal"]["id"]);
+    assert_eq!(
+        shown["proposals"][0]["comparison"]["verdict"], "pending",
+        "{shown}"
+    );
+
+    // AC-25: the owner declines it: the draft it replaced is back, and what runs is as it was.
+    let decline = "/api/factory/agents/{name}/proposals/{id}/decline";
+    let id = proposed["proposal"]["id"].as_str().unwrap().to_owned();
+    let declined = ui
+        .call(
+            "POST",
+            &format!("/api/factory/agents/ask/proposals/{id}/decline"),
+            decline,
+            json!({ "note": "Not this way" }),
+            200,
+        )
+        .await;
+    assert_eq!(declined["declined"]["restored"], true, "{declined}");
+    assert_eq!(declined["declined"]["note"], "Not this way");
+    assert_ne!(
+        FactoryStore::of(&boss)
+            .draft("ask")
+            .unwrap()
+            .unwrap()
+            .blueprint["instructions"],
+        "Research it, and cite every source with its link.",
+        "the draft it replaced is back"
+    );
+    ui.call(
+        "POST",
+        &format!("/api/factory/agents/ask/proposals/{id}/decline"),
+        decline,
+        json!({}),
+        409,
+    )
+    .await;
+    ui.call(
+        "POST",
+        "/api/factory/agents/ask/proposals/pr-19990101-000000/decline",
+        decline,
+        json!({}),
+        404,
+    )
+    .await;
+    let shown = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask",
+            agent_view,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(
+        shown["active_version"], "1.0.0",
+        "declining changes nothing that runs"
+    );
+    assert!(shown["proposals"][0]["declined"].is_object(), "{shown}");
 
     // AC-26: published to a peer on the allowlist, released versions only.
     let publication = "/api/factory/agents/{name}/publication";

@@ -40,7 +40,7 @@
     {
       "id": "UX-2672-CLEAR-TASKS-UNDO",
       "area": "web-ui",
-      "claim": "Clearing plans and tasks is recoverable, so Clear finished, Clear selected and Clear finished under the filters or the find run at once, with no confirmation (#2672), and offer an inline Undo under the Tasks head that says what was cleared and what stays (\"Cleared 3 finished tasks; failed ones stay\", \"3 more finished are hidden and stay\"), said once in a polite status, not in a toast. Undo sends POST /api/tasks/restore with the clear's id and draws the cards it brings back, moving the focus to the Tasks heading; a refusal shows by the Undo in the agent's words and the Undo stays. An answer with no undo shows a toast and offers no Undo.",
+      "claim": "Clearing plans and tasks is recoverable, so Clear finished, Clear selected and Clear finished under the filters or the find run at once, with no confirmation (#2672), and offer an inline Undo under the Tasks head that says what was cleared and what stays (\"Cleared 3 finished tasks; failed, timed-out and lost-contact ones stay\", \"3 more finished are hidden and stay\"), said once in a polite status, not in a toast. Undo sends POST /api/tasks/restore with the clear's id and draws the cards it brings back, moving the focus to the Tasks heading; a refusal shows by the Undo in the agent's words and the Undo stays. An answer with no undo shows a toast and offers no Undo.",
       "tests": [
         "ui::finished_plans_and_tasks_can_be_picked_and_cleared_in_the_tasks_card",
         "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"

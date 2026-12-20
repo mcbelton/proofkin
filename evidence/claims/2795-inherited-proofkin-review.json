@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-INHERITED-PUT-BACK-2795",
+      "area": "plans",
+      "claim": "A step that puts a file in .proofkin/ that earlier work it applied changed, and that its own words don't name, back as it was before that work (deleting a file the work added, or undoing its edit) changes it, though the file is no longer in its diff: its worker refuses the commit, and keeps none of it as unfinished work when the worktree goes (issue #2795).",
+      "tests": [
+        "lib::worktree::a_step_putting_back_an_inherited_proofkin_file_it_doesnt_name_is_refused"
+      ]
+    },
+    {
+      "id": "PROOFKIN-INHERITED-CONFLICTS-2795",
+      "area": "plans",
+      "claim": "Earlier work whose merge leaves conflicts in a file of .proofkin/ that the receiving step doesn't name, which the step could commit neither resolved nor with its markers, fails the step before its model starts, saying to name the file as one the step changes; a step that names it gets the conflict to resolve (issue #2795).",
+      "tests": [
+        "lib::worktree::conflicts_in_an_inherited_proofkin_file_the_step_doesnt_name_fail_at_once"
+      ]
+    },
+    {
+      "id": "PROOFKIN-INHERITED-BASE-MOVE-2795",
+      "area": "plans",
+      "claim": "When a step's worktree is brought up to date with the repository, an inherited file in .proofkin/ the step doesn't name and left as the earlier work did is taken as git merges that work onto the new commit, so the step commits it with the upstream change; where that merge conflicts in such a file, the work stays on the commit it was on (issues #2795, #1943).",
+      "tests": [
+        "lib::worktree::an_inherited_proofkin_file_moves_with_the_steps_base"
+      ]
+    },
+    {
+      "id": "PROOFKIN-BASE-CHAIN-NAMES-2795",
+      "area": "plans",
+      "claim": "The files the work base=RUN:STEP may change in .proofkin/ are those named and changed, in the commits their signed records check, along its whole chain of earlier runs, however many runs long; a chain of run records that comes back to work it already holds fails rather than going round (issues #2795, #2899).",
+      "tests": [
+        "lib::plan::finished_runs::base_work_names_the_files_of_its_whole_chain_of_earlier_runs"
+      ]
+    }
+  ]
+}

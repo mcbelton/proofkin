@@ -4,14 +4,161 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
 
+// The files this fake shares with its test (state.json, calls.jsonl, pushes, an answer file) are
+// only ever replaced whole: written to a temporary file beside them, then renamed over them, so a
+// reader never sees one half-written (#3351). A line is added to one under shared.lock, which
+// the test takes too, so two calls never lose each other's lines.
+const pause = new Int32Array(new SharedArrayBuffer(4));
+function sleep(ms) {
+  Atomics.wait(pause, 0, 0, ms);
+}
+// Whether `error` is one Windows gives for a moment on a file another process has open or is
+// replacing: a rename over it, an open, or a removal tries again.
+function busy(error) {
+  return ["EPERM", "EACCES", "EBUSY"].includes(error.code);
+}
+let made = 0;
+function unique() {
+  return `${process.pid}-${process.hrtime.bigint()}-${made++}`;
+}
+// `file`'s text, or `missing` when it doesn't exist and `missing` is given. While Windows refuses
+// it, or it is missing with no `missing` given, it looks again for a few seconds.
+function readShared(file, missing) {
+  const until = Date.now() + 5000;
+  for (;;) {
+    try {
+      return fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT" && missing !== undefined) return missing;
+      if ((error.code !== "ENOENT" && !busy(error)) || Date.now() > until) throw error;
+      sleep(5);
+    }
+  }
+}
+function retryBusy(act) {
+  const until = Date.now() + 5000;
+  for (;;) {
+    try {
+      return act();
+    } catch (error) {
+      if (!busy(error) || Date.now() > until) throw error;
+      sleep(5);
+    }
+  }
+}
+function removeShared(file) {
+  retryBusy(() => fs.rmSync(file, { recursive: true, force: true }));
+}
+// Replaces `file` with `text`, through a temporary file beside it.
+function replaceShared(file, text) {
+  const temp = path.join(path.dirname(file), `.${path.basename(file)}.${unique()}.tmp`);
+  fs.writeFileSync(temp, text);
+  try {
+    retryBusy(() => fs.renameSync(temp, file));
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+// Adds `line` to `file` under shared.lock, and gives the text it had before. `missing` is its text
+// when it doesn't exist, if it may not.
+function appendShared(file, line, missing) {
+  return locked(() => {
+    const text = readShared(file, missing);
+    replaceShared(file, text + line + String.fromCharCode(10));
+    return text;
+  });
+}
+// Runs `change` holding shared.lock: a folder whose `owner` file names its holder ("<pid> <id>").
+// It appears whole: a folder with its owner already written is renamed into place, and a rename
+// onto a folder that isn't empty fails. It goes only by a rename to the folder named for its
+// holder in shared.lock.gone, which stays: a rename there of a later holder's lock fails, so
+// whoever takes a lock away, its holder or the next caller once its holder ended without letting
+// go, takes away only the one whose holder it read, never a live holder's.
+function locked(change) {
+  const lock = path.join(__dirname, "shared.lock");
+  const mine = `${process.pid} ${unique()}`;
+  fs.mkdirSync(path.join(__dirname, "shared.lock.gone"), { recursive: true });
+  const draft = path.join(__dirname, `.shared.lock.${unique()}.tmp`);
+  fs.mkdirSync(draft);
+  fs.writeFileSync(path.join(draft, "owner"), mine);
+  const until = Date.now() + 60000;
+  // Its owner is read only now and then: on Windows, a folder with a file open in it can't be
+  // renamed, which would hold its holder up as it lets go.
+  let look = Date.now() + 500;
+  for (;;) {
+    try {
+      fs.renameSync(draft, lock);
+      break;
+    } catch (error) {
+      const held = ["EEXIST", "ENOTEMPTY"].includes(error.code) || busy(error);
+      if (!held || Date.now() > until) {
+        removeShared(draft);
+        throw held ? new Error(`shared.lock still held by ${ownerOf(lock)}`) : error;
+      }
+      if (Date.now() > look) {
+        breakIfAbandoned(lock);
+        look = Date.now() + 500;
+      }
+      sleep(2);
+    }
+  }
+  try {
+    return change();
+  } finally {
+    const done = gone(mine);
+    retryBusy(() => {
+      try {
+        fs.renameSync(lock, done);
+      } catch (error) {
+        // Taken away already.
+        if (!fs.existsSync(done)) throw error;
+      }
+    });
+  }
+}
+function ownerOf(lock) {
+  return readShared(path.join(lock, "owner"), "");
+}
+// Where the lock of `holder` goes once taken away.
+function gone(holder) {
+  return path.join(__dirname, "shared.lock.gone", holder.replace(/[^0-9A-Za-z-]/g, "_"));
+}
+// Takes `lock` away if its holder's process ended. The rename fails if that lock went meanwhile,
+// so a live holder that took it since keeps it.
+function breakIfAbandoned(lock) {
+  const holder = ownerOf(lock);
+  const pid = Number(holder.split(" ")[0]);
+  if (!(pid > 0) || alive(pid)) return;
+  try {
+    fs.renameSync(lock, gone(holder));
+  } catch {}
+}
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
 const args = process.argv.slice(2);
 const log = path.join(__dirname, "calls.jsonl");
-const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
+const state = JSON.parse(readShared(path.join(__dirname, "state.json")));
 const boss = process["env"].GH_TOKEN === "boss-token";
 const threads = boss ? state.bossThreads ?? state.threads : state.threads;
-// #7's merges are recorded without a number; other pull requests' with theirs.
-const pullState = (prior) => prior.some((call) => call.op === "Merged" && call.variables.number === undefined)
-  ? "MERGED" : state.state;
+// #7's merges are recorded without a number; other pull requests' with theirs. Only the boss
+// reads `state.bossState` (#2805): its owner merged or closed #7, and the step's agent hasn't
+// seen it yet. `state.updateBranchGone`, when it is a state, is what the boss reads once
+// GitHub refused to update the branch for a head ref that doesn't exist.
+const pullState = (prior) => {
+  if (prior.some((call) => call.op === "Merged" && call.variables.number === undefined)) return "MERGED";
+  const gone = prior.some((call) => call.op === "BossUpdateBranch" && call.variables.gone);
+  if (boss && gone && typeof state.updateBranchGone === "string") return state.updateBranchGone;
+  if (boss && state.bossState) return state.bossState;
+  return state.state;
+};
 
 // For push tests this launcher also stands in for git. Refuse the first branch
 // push and pass subsequent pushes (and all other commands) to real git.
@@ -25,8 +172,7 @@ if (args[0] === "-C") {
   }
   if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
     const attempts = path.join(__dirname, "pushes");
-    const first = !fs.existsSync(attempts);
-    fs.appendFileSync(attempts, String(process.hrtime.bigint()) + String.fromCharCode(10));
+    const first = appendShared(attempts, String(process.hrtime.bigint()), "") === "";
     if (first || state.alwaysRefusePush) {
       if (state.moveHeadOnRefusal) {
         execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
@@ -41,8 +187,8 @@ if (args[0] === "-C") {
   process.exit(status ?? 1);
 }
 
-const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
-const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
+const prior = readShared(log).split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
+const record = (call) => appendShared(log, JSON.stringify(call));
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
 if (reruns && state.rerun) Object.assign(state, state.rerun);
@@ -52,6 +198,7 @@ if (jobReruns && state.jobRerun) Object.assign(state, state.jobRerun);
 const user = (login) => ({ login, __typename: "User" });
 const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread"];
 const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
+const unresolveOps = ["UnresolveReviewThread", "BossUnresolveReviewThread"];
 const replyMarker = "<!-- proofkin-review-reply -->";
 const statusFor = (commit) => prior.findLast((c) =>
   ["CommitStatus", "BossCommitStatus"].includes(c.op) && c.variables.commit === commit)?.variables;
@@ -66,7 +213,11 @@ const ciChecks = (commit) => !ciOn(commit) ? [] : [running.includes(ciOn(commit)
 const ciState = (commit) => !ciOn(commit) ? undefined : running.includes(ciOn(commit)) ? "PENDING"
   : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(ciOn(commit)) ? "SUCCESS" : "FAILURE";
 // The checks a test gives for `commit`: the boss's own list, or the list for its check head.
-const givenChecks = (commit) => boss && state.bossChecks ? state.bossChecks
+// With `state.bossChecksAfterCompare`, the boss's checks are those once it compared a ready head
+// with main, as when a check run was re-run right after the boss's check (#3042).
+const comparedOnce = () => prior.some((c) => c.op === "BossCompare");
+const givenChecks = (commit) => boss && state.bossChecksAfterCompare && comparedOnce()
+  ? state.bossChecksAfterCompare : boss && state.bossChecks ? state.bossChecks
   : state.checkHead === commit && state.checks ? state.checks : undefined;
 // The checks GitHub reports for `commit`: those the test gives, else the `ci` check; with
 // Proofkin's status when honored.
@@ -93,6 +244,26 @@ const realMerge = (pinned, number) => {
     "-c", "user.email=noreply@github.com", ...more], { encoding: "utf8" });
   assert.equal(git("merge", "-q", "--no-ff", "--no-edit", "-m", `Merge pull request #${number}`, pinned).status, 0);
   assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
+};
+const mainHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"],
+  { encoding: "utf8" }).trim();
+const target = state.baseRefName ?? "main";
+const targetHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", target],
+  { encoding: "utf8" }).trim();
+// With `state.mainMovesAfterBatchMerge` (a pull request's number), someone merges a commit into
+// main by hand right after that pull request's merge, before the boss reads main again: between
+// two members of a batch (#3115).
+const moveMainByHand = () => {
+  const from = mainHead();
+  const work = fs.mkdtempSync(path.join(__dirname, "hand-"));
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", "main", state.origin, work]);
+  const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=someone",
+    "-c", "user.email=someone@example.com", ...more], { encoding: "utf8" });
+  fs.writeFileSync(path.join(work, "by-hand.txt"), "Merged by hand");
+  assert.equal(git("add", "--", "by-hand.txt").status, 0);
+  assert.equal(git("commit", "-qm", "Merged by hand").status, 0);
+  assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
+  record({ op: "MainMovedByHand", variables: { from, to: git("rev-parse", "HEAD").stdout.trim() } });
 };
 
 if (args[0] === "pr") {
@@ -122,6 +293,8 @@ if (args[0] === "pr") {
       }
       if (state.realMerges) realMerge(pinned, number);
       record({ op: "Merged", variables: { head: pinned, number } });
+      record({ op: "MergeCommit", variables: { number, commit: mainHead() } });
+      if (state.mainMovesAfterBatchMerge === number) moveMainByHand();
       process.exit(0);
     }
     assert.equal(pullState(prior), "OPEN");
@@ -137,6 +310,7 @@ if (args[0] === "pr") {
     }
     if (state.realMerges) realMerge(pinned, 7);
     record({ op: "Merged", variables: { head: pinned } });
+    record({ op: "MergeCommit", variables: { commit: mainHead() } });
     // With `bossMergeAnswerAfter`, GitHub answers the merge only once the test writes that file
     // beside the log, so the step's agent sees the merge first (#1878). A test that fails before
     // writing it leaves no call behind: it answers after 2 minutes.
@@ -302,6 +476,11 @@ if (args.includes("repos/acme/app/pulls/7/update-branch")) {
     process.exit(1);
   };
   const main = execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"], { encoding: "utf8" }).trim();
+  // As when its owner merged or closed the pull request, and GitHub deleted its branch (#2805).
+  if (state.updateBranchGone) {
+    record({ op: "BossUpdateBranch", variables: { head: expected, base: main, gone: true } });
+    refuse("Head ref does not exist");
+  }
   if (expected !== head()) {
     record({ op: "BossUpdateBranch", variables: { head: expected, base: main, moved: true } });
     refuse("expected head sha didn't match current head ref.");
@@ -326,11 +505,39 @@ if (args.includes("repos/acme/app/pulls/7/update-branch")) {
 if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   assert.ok(boss, "only the boss compares a ready head with its base");
   assert.deepEqual(args.slice(0, 3), ["api", "--hostname", "github.com"]);
-  const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]main[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
+  // Whether a head the boss watches without its peer still contains the signed work, once the
+  // boss merged main into it (#3115): their merge base.
+  const ancestry = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]([0-9a-f]{40})[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
+  if (ancestry) {
+    const base = execFileSync("git", ["--git-dir", state.origin, "merge-base", ancestry[1],
+      ancestry[2]], { encoding: "utf8" }).trim();
+    record({ op: "BossAncestry", variables: { signed: ancestry[1], head: ancestry[2] } });
+    console.log(JSON.stringify({ merge_base_commit: { sha: base } }));
+    process.exit(0);
+  }
+  const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/](?:main|release)[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
   assert.ok(match, args.join(" "));
+  assert.ok(match[0].includes(`/compare/${target}...`));
   const behind = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
-    `${match[1]}..main`], { encoding: "utf8" }).trim());
-  record({ op: "BossCompare", variables: { head: match[1], behind } });
+    `${match[1]}..${target}`], { encoding: "utf8" }).trim());
+  // With `state.mainMovesAfterCheck`, someone else merges into main right after the boss's first
+  // compare that finds the head up to date, before the boss merges it (#3042).
+  const moves = state.mainMovesAfterCheck && behind === 0
+    && !prior.some((call) => call.op === "BossCompare" && call.variables.mainMoved);
+  if (moves) {
+    const git = (...more) => execFileSync("git", ["--git-dir", state.origin, "-c",
+      "user.name=someone", "-c", "user.email=someone@example.com", ...more],
+    { encoding: "utf8" }).trim();
+    const moved = git("commit-tree", "main^{tree}", "-p", "main", "-m", "Merged by hand");
+    git("update-ref", "refs/heads/main", moved);
+  }
+  // With `state.mergedByHandAfterCheck`, its owner merges the pull request with the boss's account
+  // right after the boss's first compare that finds it up to date, before the boss merges it.
+  if (state.mergedByHandAfterCheck && behind === 0 && pullState(prior) !== "MERGED") {
+    record({ op: "Merged", variables: { head: match[1], byHand: true } });
+  }
+  record({ op: "BossCompare", variables: moves ? { head: match[1], behind, mainMoved: true }
+    : { head: match[1], behind } });
   console.log(JSON.stringify({ behind_by: behind }));
   process.exit(0);
 }
@@ -338,8 +545,10 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
 // those its branch changes since main, then those `state.pullFiles` gives (with a renamed one's
 // `previous_filename`). GitHub fails the first `state.pullFilesFailures` reads with a server
 // error, which passes (#2300).
-const filesEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/pulls/7/files?"));
+const filesEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]pulls[/]\d+[/]files[?]/.test(arg));
 if (filesEndpoint) {
+  const number = Number(filesEndpoint.split("/")[4]);
+  const oid = headOf(number);
   assert.ok(boss, "only the boss reads the files a pull request changes");
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
@@ -353,10 +562,34 @@ if (filesEndpoint) {
     process.exit(1);
   }
   const changed = execFileSync("git", ["--git-dir", state.origin, "diff", "--name-only",
-    `main...${head()}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
-  const files = [...changed.map((filename) => ({ filename })), ...(state.pullFiles ?? [])];
-  record({ op: "BossPullRequestFiles", variables: { head: head(), page } });
+    `${other(number) ? "main" : target}...${oid}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
+  // With `state.retargetDuringFilesRead`, someone retargets the pull request and back during the
+  // boss's first read of its files: that read lists the other target's, without `state.pullFiles`.
+  const retargeted = !other(number) && state.retargetDuringFilesRead
+    && !prior.some((c) => c.op === "RetargetedAndBack");
+  if (retargeted) record({ op: "RetargetedAndBack", variables: { head: oid } });
+  const files = [...changed.map((filename) => ({ filename })),
+    ...(other(number) || retargeted ? [] : state.pullFiles ?? [])];
+  record({ op: "BossPullRequestFiles", variables: { head: oid, page } });
   console.log(JSON.stringify(files.slice((page - 1) * 100, page * 100)));
+  process.exit(0);
+}
+// The failed job's own log, which the step's agent reads while the job's run goes on (#2968):
+// `ownJobLogs` gives each read's answer, a log or null for GitHub's refusal.
+const ownLogEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+[/]logs$/.test(arg));
+if (ownLogEndpoint) {
+  assert.ok(!boss, "the step's agent reads its failed job's own log");
+  assert.equal(ownLogEndpoint, `repos/acme/app/actions/jobs/${state.failedJob ?? "713"}/logs`);
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  const n = prior.filter((call) => call.op === "OwnJobLog").length;
+  const answer = state.ownJobLogs?.[n] ?? null;
+  record({ op: "OwnJobLog", variables: { found: answer !== null } });
+  if (answer === null) {
+    fs.writeSync(2, "gh: Not Found (HTTP 404)");
+    process.exit(1);
+  }
+  fs.writeSync(1, answer);
   process.exit(0);
 }
 // A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and
@@ -475,9 +708,11 @@ if (runsMatch) {
       record({ op: "RerunFailedJobs", variables: { id: 42, head: head() } });
       console.log("{}");
     } else {
+      // The step's agent also reads it for its workflow's timeout while it goes on (#2968).
       assert.equal(method, "GET");
       record({ op: "RunAttempt", variables: { id: 42, attempt: reruns + 1 } });
-      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed" }));
+      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed",
+        path: ".github/workflows/ci.yml", head_sha: head() }));
     }
     process.exit(0);
   }
@@ -581,7 +816,9 @@ if (repoEndpoint) {
     reply(Object.keys(state.workflows).map((name) =>
       ({ name, path: `.github/workflows/${name}`, type: "file" })));
   }
-  match = repoEndpoint.match(/^repos[/]acme[/]app[/]contents[/][.]github[/]workflows[/]([^/]+)$/);
+  // A workflow file, at a commit when `ref` names one (as a run's head, #2968).
+  match = repoEndpoint.match(
+    /^repos[/]acme[/]app[/]contents[/][.]github[/]workflows[/]([^/?]+)(?:[?]ref=[0-9a-f]{40})?$/);
   assert.ok(match, args.join(" "));
   const text = state.workflows?.[match[1]];
   if (text === undefined) refuse(404, "Not Found");
@@ -592,7 +829,7 @@ if (repoEndpoint) {
 // answers its rulesets, and `state.protection` as its classic branch protection (none: the
 // branch isn't protected).
 const rulesEndpoint = args.find((arg) =>
-  arg === "repos/acme/app/rules/branches/main" || arg === "repos/acme/app/branches/main/protection");
+  arg === `repos/acme/app/rules/branches/${target}` || arg === `repos/acme/app/branches/${target}/protection`);
 if (rulesEndpoint) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   if (rulesEndpoint.startsWith("repos/acme/app/rules/")) {
@@ -635,13 +872,31 @@ function head() {
   return execFileSync("git", ["--git-dir", state.origin, "rev-parse", state.branch], { encoding: "utf8" }).trim();
 }
 const comments = (thread) => {
-  const replies = prior.filter((c) => replyOps.includes(c.op) && c.variables.id === thread.id)
-    .map((c, i) => ({ id: `${thread.id}-own-${i}`,
+  const own = prior.flatMap((c, at) =>
+    replyOps.includes(c.op) && c.variables.id === thread.id ? [{ c, at }] : []);
+  const replies = own.map(({ c }, i) => ({ id: `${thread.id}-own-${i}`,
       author: user(c.op === "BossReplyToReviewThread" ? "Boss" : "Worker"),
       body: c.variables.body, diffHunk: "" }));
+  // `thread.bossComment` comes right after the reply that first resolved the thread, or after
+  // its comments when the test set it resolved (#3363): the boss sees it at once, the step's
+  // agent once the boss opened the thread again.
+  const resolvedAt = prior.findIndex((c) => resolveOps.includes(c.op) && c.variables.id === thread.id);
+  const reopened = prior.some((c) => c.op === "BossUnresolveReviewThread" && c.variables.id === thread.id);
+  if (thread.bossComment && (resolvedAt >= 0 || thread.isResolved) && (boss || reopened)) {
+    const before = resolvedAt < 0 ? 0 : own.filter(({ at }) => at < resolvedAt).length;
+    return [...thread.comments, ...replies.slice(0, before), thread.bossComment, ...replies.slice(before)];
+  }
   return thread.followUp
     ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
     : [...thread.comments, ...replies];
+};
+// A thread is resolved as the last resolve or unresolve of it left it, else as the test set it;
+// `thread.resolvedAgain`: a person resolved it last.
+const resolvedNow = (thread) => {
+  if (thread.resolvedAgain) return true;
+  const last = prior.findLast((c) => [...resolveOps, ...unresolveOps].includes(c.op)
+    && c.variables.id === thread.id);
+  return last ? resolveOps.includes(last.op) : Boolean(thread.isResolved);
 };
 const known = (id) => threads.find((thread) => thread.id === id);
 
@@ -663,6 +918,14 @@ if (fails) {
   fs.writeSync(2, fails + String.fromCharCode(10));
   process.exit(1);
 }
+// The boss's first calls of each operation `state.bossFails` names fail that many times, as
+// when its sign-in is refused for a moment (#3363).
+const bossFailed = prior.filter((c) => c.op === "BossGithubFailed" && c.variables.op === op).length;
+if (boss && bossFailed < (state.bossFails?.[op] ?? 0)) {
+  record({ op: "BossGithubFailed", variables: { op } });
+  fs.writeSync(2, "gh: Bad credentials (HTTP 401)" + String.fromCharCode(10));
+  process.exit(1);
+}
 
 switch (op) {
   case "OpenedFrom":
@@ -676,12 +939,16 @@ switch (op) {
     break;
   case "PullRequestState": {
     assert.ok(query.includes("state mergeable"));
+    assert.ok(query.includes("baseRef { target { oid } }"));
+    assert.ok(query.includes("timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }"));
     if (other(variables.number)) {
       const n = variables.number;
       const oid = headOf(n);
+      const base = mainHead();
       data({ repository: { pullRequest: { id: `PR_${n}`, state: otherMerged(n) ? "MERGED" : "OPEN",
         mergedBy: otherMerged(n) ? user("boss") : null, mergeable: "MERGEABLE",
-        mergeStateStatus: "CLEAN", isDraft: false, baseRefName: "main",
+        mergeStateStatus: "CLEAN", isDraft: false, baseRefName: "main", baseRefOid: base,
+        baseRef: { target: { oid: base } }, baseRefChanges: { totalCount: 0 },
         commits: { nodes: [{ commit: { oid,
           statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ name: "ci" }] } } } }] },
         headRefName: state.pulls[String(n)].branch, headRefOid: oid, isCrossRepository: false } } });
@@ -694,7 +961,11 @@ switch (op) {
     // Which job each check run runs (#1717).
     assert.ok(query.includes("conclusion completedAt detailsUrl"));
     assert.ok(query.includes("checkSuite { status app { slug } }"));
-    const current = head();
+    // With `state.updateLag`, GitHub took the boss's Update branch but still shows the boss the
+    // head from before it, with that head's checks (#3115).
+    const lagged = boss && state.updateLag
+      && prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.updated)?.variables.head;
+    const current = lagged || head();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
     const updateConflict = prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.conflict
@@ -714,15 +985,42 @@ switch (op) {
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;
     const oid = (boss && state.bossHead) || current;
+    // With `state.requireUpToDate`, branch protection requires branches to be up to date: GitHub
+    // reports a head that lacks main's head `BEHIND` (#3115).
+    const behindMain = state.requireUpToDate && Number(execFileSync("git", ["--git-dir",
+      state.origin, "rev-list", "--count", `${oid}..main`], { encoding: "utf8" }).trim()) > 0;
+    // With `state.mergeableUnknown` (a count), GitHub computes the pull request's mergeability
+    // again for the boss's next that many reads, as once main moved (#3115).
+    const unknown = boss && prior.filter((c) => c.op === "MergeableUnknown").length
+      < (state.mergeableUnknown ?? 0);
+    if (unknown) record({ op: "MergeableUnknown", variables: { head: oid } });
+    const base = targetHead();
     data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
       mergedBy: pullState(prior) === "MERGED" ? user("boss") : null,
-      mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
-      mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : mergeState,
-      isDraft, baseRefName: "main", baseRefOid: state.conflict?.base ?? updateConflict?.variables.base,
+      mergeable: unknown ? "UNKNOWN" : conflict ? "CONFLICTING" : "MERGEABLE",
+      mergeStateStatus: unknown ? "UNKNOWN" : isDraft ? "DRAFT" : conflict ? "DIRTY"
+        : behindMain && mergeState === "CLEAN" ? "BEHIND" : mergeState,
+      isDraft, baseRefName: target,
+      baseRef: !boss && state.workerMissingBase ? null : { target: { oid: base } },
+      // Two base changes for each retarget and back.
+      baseRefChanges: { totalCount: 2 * prior.filter((c) => c.op === "RetargetedAndBack").length },
+      baseRefOid: state.conflict?.base ?? updateConflict?.variables.base ?? state.baseRefOid ?? base,
       commits: { nodes: [{ commit: { oid,
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,
       isCrossRepository: false } } });
+    break;
+  }
+  // The commit a pull request the boss merged left main at (#3115).
+  case "MergedPullRequest": {
+    assert.ok(boss);
+    const n = variables.number;
+    const number = n === 7 ? undefined : n;
+    assert.ok(n === 7 || other(n), `unexpected pull request #${n}`);
+    const merged = n === 7 ? pullState(prior) === "MERGED" : otherMerged(n);
+    const made = prior.findLast((c) => c.op === "MergeCommit" && c.variables.number === number);
+    data({ repository: { pullRequest: { state: merged ? "MERGED" : "OPEN",
+      mergeCommit: merged ? { oid: made?.variables.commit ?? mainHead() } : null } } });
     break;
   }
   case "PullRequestDeclineRevision": {
@@ -778,6 +1076,7 @@ switch (op) {
     data({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
     break;
   case "ReviewThreads":
+  case "ReopenedReviewThreads":
     assert.ok(query.includes("id isResolved isOutdated path line"));
     if (variables.id !== "PR_7") {
       assert.ok(other(Number(variables.id.replace("PR_", ""))), variables.id);
@@ -786,8 +1085,7 @@ switch (op) {
     }
     assert.equal(variables.id, "PR_7");
     data({ node: { reviewThreads: page(threads.map((thread) => ({
-      ...thread, comments: page(comments(thread), 2, null), isResolved: thread.isResolved
-        || prior.some((c) => resolveOps.includes(c.op) && c.variables.id === thread.id),
+      ...thread, comments: page(comments(thread), 2, null), isResolved: resolvedNow(thread),
     })), 4) } });
     break;
   case "ReviewThreadComments":
@@ -823,15 +1121,29 @@ switch (op) {
       && c.variables.id === variables.id));
     data({ resolveReviewThread: { thread: { isResolved: true } } });
     break;
+  case "UnresolveReviewThread":
+    assert.ok(boss);
+    assert.ok(query.includes("unresolveReviewThread"));
+    assert.ok(known(variables.id));
+    assert.ok(resolvedNow(known(variables.id)));
+    data({ unresolveReviewThread: { thread: { isResolved: false } } });
+    break;
   case "PullRequestUpdateComment":
     assert.equal(variables.id, "PR_7");
     data({ addComment: { clientMutationId: null } });
     break;
   // CI on a batch's branch: `state.batchChecks` holds it (e.g. "PENDING"); otherwise it fails
-  // when the batch has one of the heads in `state.batchFailWith`, and passes.
+  // when the batch has one of the heads in `state.batchFailWith`, and passes. The step's agent
+  // reads CI on the base commit it merges right before a push too (#2804): `state.baseChecks`,
+  // else it passed.
   case "BatchChecks": {
-    assert.ok(boss);
     assert.deepEqual([variables.owner, variables.name], ["acme", "app"]);
+    if (!boss) {
+      const rollup = state.baseChecks ?? "SUCCESS";
+      data({ repository: { object: { statusCheckRollup: { state: rollup,
+        contexts: { nodes: [{ name: "ci", conclusion: rollup }] } } } } });
+      break;
+    }
     const failing = (state.batchFailWith ?? []).some((sha) => spawnSync("git", ["--git-dir",
       state.origin, "merge-base", "--is-ancestor", sha, variables.oid]).status === 0);
     const rollup = state.batchChecks ?? (failing ? "FAILURE" : "SUCCESS");
@@ -859,13 +1171,20 @@ switch (op) {
   // or of another ready pull request a batch merges with it (#1174).
   case "PlanPullMerge":
     assert.ok(boss);
+    assert.ok(query.includes("baseRef { target { oid } }"));
+    // The target moves after the checks, while the PR's baseRefOid still names the old tip.
+    if (state.mainMovesBeforeMerge && !prior.some((c) => c.op === "MainMovedByHand")) {
+      moveMainByHand();
+    }
     if (other(variables.number)) {
       data({ repository: { pullRequest: { title: `Pull request #${variables.number}`,
-        baseRefName: "main", commits: { nodes: [{ commit: { message: "Other work" } }] } } } });
+        baseRefName: "main", baseRef: { target: { oid: mainHead() } },
+        commits: { nodes: [{ commit: { message: "Other work" } }] } } } });
       break;
     }
     assert.equal(variables.number, 7);
-    data({ repository: { pullRequest: { title: state.title ?? "Plan step", baseRefName: "main",
+    data({ repository: { pullRequest: { title: state.title ?? "Plan step", baseRefName: target,
+      baseRef: { target: { oid: targetHead() } },
       commits: { nodes: (state.commitMessages ?? ["Signed work"]).map((message) =>
         ({ commit: { message } })) } } } });
     break;

@@ -144,6 +144,12 @@ pub struct Question {
     /// Held in memory only: neither the log nor any state keeps them. Empty for a question
     /// from a peer or an agent, and for `proofkin standin ask`.
     pub before: Vec<Said>,
+    /// The messages after it there, oldest first, that the same read found (see
+    /// [`crate::draft_context::ThreadRead::around`]): topic routing and the answer get the
+    /// last of them as untrusted context too, to tell whether someone already answered it or
+    /// its asker withdrew or changed it, and the grounding check never does. Held in memory
+    /// only, like [`Question::before`]; empty where `before` is.
+    pub after: Vec<Said>,
     /// When it is its asker's answer to the clarifying question the stand-in asked them in
     /// its chat or thread (see [`Decision::Clarify`]), that clarifying question's entry in
     /// the stand-in's log: it is judged as a new question, its chat's cooldown doesn't hold
@@ -155,6 +161,10 @@ pub struct Question {
     /// [`super::chats`]). Never given to the model. None for a peer's question, and where
     /// nothing names it.
     pub chat_name: Option<String>,
+    /// Its formatting, for the owner's reading pane: a Teams message's HTML through the
+    /// sanitizer (see [`super::teams_html::question_html`]). Never given to the model, which
+    /// reads [`Question::text`]. None for a question in plain text, from a peer or an agent.
+    pub html: Option<String>,
 }
 
 /// The most messages before a question that topic routing and the answer get (see
@@ -182,37 +192,17 @@ impl Said {
     /// sender's name and its text on one line, and of those only the newest that fit in
     /// [`MAX_THREAD_CHARS`] characters, counting each one's name and text. The newest that
     /// doesn't fit whole is cut to what is left, ending with "…", and those before it are
-    /// left out.
+    /// left out (see [`crate::draft_context::newest`]).
     pub fn thread(earlier: &[Said]) -> Vec<Said> {
-        let mut left = MAX_THREAD_CHARS;
-        let mut kept = Vec::new();
-        let newest = earlier.iter().rev().map(|said| Said {
-            by: one_line(&said.by),
-            text: one_line(&said.text),
-        });
-        for said in newest
+        let lines: Vec<Said> = earlier
+            .iter()
+            .map(|said| Said {
+                by: one_line(&said.by),
+                text: one_line(&said.text),
+            })
             .filter(|said| !said.text.is_empty())
-            .take(MAX_THREAD_MESSAGES)
-        {
-            let name = said.by.chars().count();
-            let size = name + said.text.chars().count();
-            if size <= left {
-                left -= size;
-                kept.push(said);
-                continue;
-            }
-            let room = left.saturating_sub(name);
-            if room > 1 {
-                let text: String = said.text.chars().take(room - 1).collect();
-                kept.push(Said {
-                    text: format!("{}…", text.trim_end()),
-                    ..said
-                });
-            }
-            break;
-        }
-        kept.reverse();
-        kept
+            .collect();
+        crate::draft_context::newest(lines, MAX_THREAD_MESSAGES, MAX_THREAD_CHARS)
     }
 }
 

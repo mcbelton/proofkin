@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-PAGE-LOAD-TARGETS-3183",
+      "area": "web ui",
+      "claim": "Measured on the web UI as served (issue #3183). First load: asked with Accept-Encoding: br, gzip, the page and every static file its script and stylesheet tags load (not source maps) come back, each of at least ui::MIN_COMPRESS_BYTES as brotli, in at most 30% of their size, and the test prints the bytes each sends; a build that embeds the release bundle sends at most 1 MB of static files. Repeat visit: every one of those files says Cache-Control: public, max-age=31536000, immutable, and the page asked with its ETag in If-None-Match gets 304 with no body, so the visit sends 0 static bytes. API JSON (GET /api/state) comes as brotli for br, gzip and as gzip for gzip alone, smaller than sent as it is and the same JSON.",
+      "tests": [
+        "lib::ui::page_load::a_first_visit_gets_the_page_and_its_static_files_compressed",
+        "lib::ui::page_load::a_repeat_visit_sends_no_static_bytes",
+        "lib::ui::page_load::api_json_is_compressed"
+      ]
+    }
+  ]
+}

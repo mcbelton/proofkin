@@ -1,0 +1,108 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-CONTEXT-THREAD",
+      "area": "stand-in",
+      "claim": "Draft context, Teams (#2826): the gatherer reads a Teams message's chat, or its channel thread's replies and first message in the same Work IQ fetch, and marks each message before or after the question, which it leaves out. A channel thread keeps the newest messages, at most 20 and 8,000 characters counting each sender's name (the newest that doesn't fit whole is cut), oldest first.",
+      "tests": [
+        "lib::draft_context::a_thread_marks_each_message_before_or_after_the_question_and_leaves_the_question_out",
+        "lib::draft_context::a_channel_thread_keeps_the_newest_twenty_messages_within_eight_thousand_characters",
+        "lib::draft_context::a_channel_thread_reads_its_replies_and_first_message_in_one_call"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-CHAT-AROUND",
+      "area": "stand-in",
+      "claim": "Draft context, a chat read around its question (#3043, #3178): the gatherer reads a chat's newest page of 50 messages, then the messages sent before the question directly, with a createdDateTime filter, one fetch a read, for at most 5 reads in all, until it finds 15 messages before the question or those it keeps fill 8,000 characters. It keeps up to 15 messages before the question and 5 after it, the nearest first in turn within 8,000 characters (the first that doesn't fit whole is cut), oldest first, so a busy chat's draft gets the messages before the question. The Context choice's label and the queue context's reading say how many it keeps before and after the question, and why it stopped early: no earlier messages, 5 reads, the character cap, or a fetch that ignores the filter, which leaves the draft the newest page; it still drafts, and says it drafted without the earlier messages.",
+      "tests": [
+        "lib::draft_context::a_busy_chat_gives_the_fifteen_messages_before_the_question_and_five_after_it",
+        "lib::draft_context::a_chat_with_no_earlier_messages_gives_none_before_the_question_and_says_so",
+        "lib::draft_context::reading_back_through_a_chat_stops_at_five_pages_and_says_so",
+        "lib::draft_context::a_fetch_that_ignores_the_filter_keeps_the_newest_page_and_drafts_without_the_earlier"
+      ]
+    },
+    {
+      "id": "STAND-THREAD-READ-BACK",
+      "area": "stand-in",
+      "claim": "Triage and topic routing context (#3043, #3178): when an unread question a poll found in a chat has fewer than 10 messages before it among those read, the watcher reads the messages sent before the oldest message read directly (createdDateTime lt its time, newest first, $top=50), never by @odata.nextLink, batched with the poll's other pages and within its 5 pages, until the question has 10; a read only for that which can't be read counts neither as an unreadable chat nor as skipped new messages, and the checkpoint stays where the new messages end.",
+      "tests": [
+        "lib::standin::chats::watcher::a_question_short_of_earlier_messages_reads_those_before_it_directly_past_its_checkpoint"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-MAIL",
+      "area": "stand-in",
+      "claim": "Draft context, mail (#2826): the gatherer reads a mail's conversation by its conversationId in one fetch, each mail's own new part (uniqueBody) as text without drafts, oldest first, with the latest mail marked as the one the draft replies to.",
+      "tests": [
+        "lib::draft_context::a_mail_conversation_is_read_oldest_first_and_the_latest_mail_is_marked"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-CHOICE",
+      "area": "stand-in",
+      "claim": "Draft context, sources and choice (#2826): the gatherer lists each source with its count (the thread or conversation, the topic, its Microsoft 365 searches and MCP servers, and other allowed MCP servers off until added), and leaves out what the owner's choice turns off. Each source that is on costs one Work IQ read on the caller's budget and one turned off none. A source that can't be read, as when the budget is used up, leaves the draft with the message alone and says why in the line saying what the draft used. Thread text reaches the prompt inside its envelope, so an instruction in a later message stays data.",
+      "tests": [
+        "lib::draft_context::the_choice_lists_each_source_with_its_count_and_leaves_out_what_the_owner_picks",
+        "lib::draft_context::each_source_on_counts_one_read_on_the_budget_and_one_turned_off_none",
+        "lib::draft_context::a_source_that_cannot_be_read_leaves_the_message_alone_and_says_why",
+        "lib::draft_context::an_instruction_in_a_later_message_stays_inside_the_threads_envelope"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-STANDIN-DRAFT",
+      "area": "stand-in",
+      "claim": "The stand-in's Draft and Redraft (#2826) read the question's thread through the gatherer right before the model drafts, before and after the question, each message marked [before] or [after]. The prompt tells the model to answer what the asker asks now, and, when someone already answered the question or the asker withdrew or changed it, to say so instead of answering again, taking every fact only from the question and the topic's material, never from the thread. The owner's Context choice turns sources off: with This thread off nothing is read and the draft's used line says the owner turned it off. A thread that can't be read leaves the draft with the message alone, and the line says why. An instruction in a later message stays inside the thread's envelope as data. The reading pane's context lists each source with its count and the owner's choice, reading only the thread.",
+      "tests": [
+        "lib::standin::drafting::a_draft_uses_the_askers_clarification_after_the_question",
+        "lib::standin::drafting::a_question_someone_else_already_answered_is_drafted_as_answered",
+        "lib::standin::drafting::a_draft_with_this_thread_turned_off_reads_none_of_it_and_says_so",
+        "lib::standin::drafting::an_unreadable_thread_drafts_from_the_message_alone_and_says_why",
+        "lib::standin::drafting::an_instruction_in_a_later_message_is_not_followed",
+        "lib::standin::drafting::the_reading_pane_offers_each_source_with_its_count_and_reads_only_the_thread",
+        "lib::standin::drafting::a_redraft_sends_the_note_and_the_current_text",
+        "lib::standin::drafting::a_draft_returns_its_text_and_sources"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-STANDIN-REPLY",
+      "area": "stand-in",
+      "claim": "The stand-in's own replies (#2826) get the messages after a question that its poll read, in a section and envelope of their own, for topic routing and the answer, never the grounding check, and the log keeps none of them. When the model says someone already answered the question or its asker withdrew it, the stand-in takes a message instead of a second answer.",
+      "tests": [
+        "lib::standin::responding::a_question_answered_after_it_was_asked_takes_a_message_instead_of_a_second_answer",
+        "lib::standin::chats::deciding::the_thread_reaches_the_model_and_neither_the_log_nor_the_state_keeps_it"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-INBOX",
+      "area": "inbox",
+      "claim": "Inbox reply drafts read around their message (#2826): before the model drafts a handler's reply or reply-mail, Proofkin reads the item's Teams chat or thread, or its mail's conversation (conversationId), through the gatherer, as one Work IQ call on the handler's budget, with the request's Context choice. The model gets what was read in its envelope as data; a mail reply drafted from a conversation of 3 mails answers the latest mail, still to the asker alone. Turning the conversation off drafts without reading it, and a conversation that can't be read leaves the draft with the mail alone; in each case the proposal keeps the line saying what it used and why.",
+      "tests": [
+        "lib::inbox::actions::acting::a_mail_reply_drafted_from_a_three_mail_conversation_answers_the_latest_mail",
+        "lib::inbox::actions::acting::a_mail_reply_with_its_conversation_turned_off_drafts_without_it_and_says_so",
+        "lib::inbox::actions::acting::a_mail_reply_whose_conversation_cant_be_read_drafts_from_the_mail_alone_saying_why",
+        "lib::inbox::actions::a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_source"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-ASK",
+      "area": "chat",
+      "claim": "Ask's reply cards read around their message (#2826): a Teams reply card reads its chat or channel thread, and a mail reply card its mail's conversation, through the gatherer before the card shows it, audited as chat-action. A mail reply then answers the conversation's latest mail from someone else, its card showing that mail's sender and recipients without the owner. This agent's model redrafts the replies that read anything, without marking them edited, keeping the first words and needing a new sign-off; the card carries the line saying what it used.",
+      "tests": [
+        "lib::chat_actions::a_reply_reads_around_its_thread_or_conversation_and_answers_the_latest_mail",
+        "chat_actions::a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_text",
+        "chat_actions::a_replys_card_shows_the_mail_it_answers_as_work_iq_reads_it"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-UI",
+      "area": "web-ui",
+      "claim": "The web UI's Context choice (#2826): the stand-in's reply pane, an Inbox reply or reply-mail proposal and Ask's reply card each have a Context… button. It lists the sources a draft can read, each a labelled box ticked as the draft reads them unless told otherwise, with sources the owner may add marked and off. The stand-in's pane reads them from the agent when it first opens and sends the choice with Draft and Redraft only when the owner changed it. The Inbox saves the choice on the request, saying “Saving…”, so its handlers draft the replies again. Ask redrafts the card with it, saying “Redrafting…”. A refusal shows inline in the agent's words and keeps what was ticked, Escape and Cancel close the choice, and each shows the line saying what the draft used.",
+      "tests": [
+        "ui::the_standin_card_answers_a_queued_question_inline_sending_and_saving_it",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes",
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo",
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    }
+  ]
+}

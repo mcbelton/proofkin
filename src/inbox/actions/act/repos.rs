@@ -241,6 +241,14 @@ impl Action for Review {
         })
     }
 
+    /// One with the head it reviewed, once its pull request moved since (see
+    /// [`review_moved`]).
+    async fn moved(&self, acting: &Acting<'_>, change: &Change) -> Option<Made> {
+        let (number, reviewed) = (change.at_u64("pull")?, change.at_str("head")?);
+        let repository = Repository::of(acting, change).await.ok()?;
+        review_moved(&repository.head(number).await.ok()?, reviewed)
+    }
+
     /// A review on its own, as a COMMENT review on GitHub or a thread to resolve on Azure Repos.
     /// One with the head it reviewed is posted only while the pull request is still at that head,
     /// its threads on their lines: a review of GitHub with a comment for each (on that head), and
@@ -257,17 +265,12 @@ impl Action for Review {
             Ok(repository) => repository,
             Err(why) => return Made::Failed(why),
         };
-        let reviewed = change.at_str("head");
-        if let Some(reviewed) = reviewed {
+        if let Some(reviewed) = change.at_str("head") {
             match repository.head(number).await {
-                Ok(head) if head.eq_ignore_ascii_case(reviewed) => {}
                 Ok(head) => {
-                    return Made::Again(format!(
-                        "the pull request moved since its review: its head is {}, not {}, so its \
-                         review wasn't posted",
-                        short(&head),
-                        short(reviewed)
-                    ));
+                    if let Some(moved) = review_moved(&head, reviewed) {
+                        return moved;
+                    }
                 }
                 Err(why) => return Made::Failed(why),
             }
@@ -321,6 +324,20 @@ impl Action for Review {
         };
         undone(repository.delete_comments(number, made).await)
     }
+}
+
+/// What a review of the head `reviewed` comes to once its pull request's head is `head`:
+/// nothing while it is that one; else it isn't posted, and its handler runs on the request
+/// again, reviewing the new head first.
+fn review_moved(head: &str, reviewed: &str) -> Option<Made> {
+    (!head.eq_ignore_ascii_case(reviewed)).then(|| {
+        Made::Again(format!(
+            "the pull request moved since its review: its head is {}, not {}, so its review \
+             wasn't posted",
+            short(head),
+            short(reviewed)
+        ))
+    })
 }
 
 /// Posts `change`'s review of pull request `number` of `repository`, labeled `label` (see
@@ -566,6 +583,14 @@ impl Action for Approve {
         }
     }
 
+    /// One whose pull request moved since it was drafted (see [`approval_moved`]).
+    async fn moved(&self, acting: &Acting<'_>, change: &Change) -> Option<Made> {
+        let (number, drafted) = (change.at_u64("pull")?, change.at_str("head")?);
+        let reviewed = change.at.get("reviewed").and_then(Value::as_bool) == Some(true);
+        let repository = Repository::of(acting, change).await.ok()?;
+        approval_moved(&repository.head(number).await.ok()?, drafted, reviewed)
+    }
+
     /// Approves the pull request once its head is still the one drafted: on GitHub, an APPROVE
     /// review of that head; on Azure Repos, a comment, then the account's vote. One of the head
     /// a review found clean is made only once its required checks passed there: while they run,
@@ -581,22 +606,10 @@ impl Action for Approve {
             Err(why) => return Made::Failed(why),
         };
         match repository.head(number).await {
-            Ok(head) if head.eq_ignore_ascii_case(drafted) => {}
-            Ok(head) if reviewed => {
-                return Made::Again(format!(
-                    "the pull request moved since its review: its head is {}, not {}, so nothing \
-                     was approved",
-                    short(&head),
-                    short(drafted)
-                ));
-            }
             Ok(head) => {
-                return Made::Failed(format!(
-                    "the pull request changed since this approval was drafted: its head is {}, \
-                     not {}, so nothing was approved",
-                    short(&head),
-                    short(drafted)
-                ));
+                if let Some(moved) = approval_moved(&head, drafted, reviewed) {
+                    return moved;
+                }
             }
             Err(why) => return Made::Failed(why),
         }
@@ -695,6 +708,28 @@ impl Action for Approve {
         }
         undone(repository.delete_comments(number, made).await)
     }
+}
+
+/// What the approval of the head `drafted` comes to once its pull request's head is `head`:
+/// nothing while it is that one; else nothing is approved, and for the approval of a head a
+/// review found clean (`reviewed`), its handler runs on the request again, reviewing the new
+/// head first.
+fn approval_moved(head: &str, drafted: &str, reviewed: bool) -> Option<Made> {
+    if head.eq_ignore_ascii_case(drafted) {
+        return None;
+    }
+    let (head, drafted) = (short(head), short(drafted));
+    Some(if reviewed {
+        Made::Again(format!(
+            "the pull request moved since its review: its head is {head}, not {drafted}, so \
+             nothing was approved"
+        ))
+    } else {
+        Made::Failed(format!(
+            "the pull request changed since this approval was drafted: its head is {head}, not \
+             {drafted}, so nothing was approved"
+        ))
+    })
 }
 
 #[async_trait::async_trait]
@@ -1327,6 +1362,71 @@ impl Repository {
 
     /// [`Self::required_checks`] on GitHub.
     async fn github_checks(&self, number: u64, head: &str) -> Result<Checks, String> {
+        let (states, required) = self.github_states(number, head).await?;
+        let states: Vec<(String, Check)> = states
+            .into_iter()
+            .map(|(name, state, _)| (name, state))
+            .collect();
+        Ok(Checks::of(&states, Some(&required)))
+    }
+
+    /// The checks of pull request `number` that failed on its head `head` on GitHub, as
+    /// [`Self::required_checks`] counts them (those its base requires, or when it requires
+    /// none, every check reported on the head), each by its name with its GitHub Actions job's
+    /// ID when it is a job of this repository: none when none failed.
+    pub(in crate::inbox::actions) async fn failed_jobs(
+        &self,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, String> {
+        if !self.on_github() {
+            return Err("only GitHub's checks name their jobs".to_owned());
+        }
+        if !commit_ok(head) {
+            return Err(format!("{head:?} isn't a commit's ID"));
+        }
+        let (states, required) = self.github_states(number, head).await?;
+        Ok(states
+            .into_iter()
+            .filter(|(name, state, _)| {
+                *state == Check::Failed && (required.is_empty() || required.contains(name))
+            })
+            .map(|(name, _, job)| (name, job))
+            .collect())
+    }
+
+    /// The failed steps' log of GitHub Actions job `job` of this repository, read with its
+    /// account as a CI-fix round reads one ([`crate::pulls::ci::failed_job_log`]): redacted and
+    /// excerpted.
+    pub(in crate::inbox::actions) async fn failed_job_log(
+        &self,
+        job: u64,
+    ) -> anyhow::Result<String> {
+        let host = self.repo.host.as_str();
+        let target = format!("{host}/{}", self.repo.slug);
+        let args = crate::pulls::ci::failed_job_log_args(&target, job);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmd = self.cli.command(&args);
+        cmd.envs([
+            ("GH_TOKEN", self.token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", self.token.as_str()),
+            ("GH_HOST", host),
+        ]);
+        let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub didn't give the job's log in a minute"))??;
+        crate::pulls::ci::failed_job_log_of(&out).map(|log| log.text)
+    }
+
+    /// How each check reported on the head `head` of pull request `number` on GitHub stands,
+    /// by its name, its latest run's, with its GitHub Actions job's ID when it is a job of
+    /// this repository; and the checks its base branch requires, by its protection and its
+    /// rulesets.
+    async fn github_states(
+        &self,
+        number: u64,
+        head: &str,
+    ) -> Result<(Vec<(String, Check, Option<u64>)>, Vec<String>), String> {
         let slug = &self.repo.slug;
         let pull = self
             .github("GET", &format!("repos/{slug}/pulls/{number}"), None)
@@ -1364,7 +1464,7 @@ impl Repository {
         let runs = self.github("GET", &endpoint, None).await?;
         let endpoint = format!("repos/{slug}/commits/{head}/status");
         let statuses = self.github("GET", &endpoint, None).await?;
-        let mut states: Vec<(String, Check, u64)> = Vec::new();
+        let mut states: Vec<(String, Check, u64, Option<u64>)> = Vec::new();
         for run in runs["check_runs"].as_array().into_iter().flatten() {
             let Some(name) = run["name"].as_str() else {
                 continue;
@@ -1379,7 +1479,11 @@ impl Repository {
             } else {
                 Check::Failed
             };
-            states.push((name.to_owned(), state, run["id"].as_u64().unwrap_or(0)));
+            let job = run["details_url"].as_str().and_then(|url| {
+                crate::pulls::ci::actions_job(&self.repo.host, slug, url).map(|(_, job)| job.get())
+            });
+            let id = run["id"].as_u64().unwrap_or(0);
+            states.push((name.to_owned(), state, id, job));
         }
         for status in statuses["statuses"].as_array().into_iter().flatten() {
             let Some(name) = status["context"].as_str() else {
@@ -1390,16 +1494,16 @@ impl Repository {
                 Some("pending") => Check::Pending,
                 _ => Check::Failed,
             };
-            states.push((name.to_owned(), state, 0));
+            states.push((name.to_owned(), state, 0, None));
         }
         // A check run again keeps its name: its latest run counts.
         states.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
         states.dedup_by(|later, kept| later.0 == kept.0);
-        let states: Vec<(String, Check)> = states
+        let states = states
             .into_iter()
-            .map(|(name, state, _)| (name, state))
+            .map(|(name, state, _, job)| (name, state, job))
             .collect();
-        Ok(Checks::of(&states, Some(&required)))
+        Ok((states, required))
     }
 
     /// Sets the account's vote on pull request `number` on Azure Repos: `approve`, or `reset`.

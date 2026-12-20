@@ -9,7 +9,16 @@
 //! new direct ask brings it back (#2669): an item that @mentions the owner, requests their
 //! review, writes to them alone or assigns them something (see [`super::Ask`]) makes it wait
 //! for them again, to be triaged again, and it says who asked (see [`Back`]). The owner can also
-//! stop ignoring it themselves (see [`Requests::unignore`]). A handler's follow that
+//! stop ignoring it themselves (see [`Requests::unignore`]). The owner can also snooze it
+//! (#2621): it leaves the list until a time, or until something new comes to it, and then comes
+//! back on its own (see [`Snooze`]).
+//!
+//! A request waiting or new whose pull request merged or closed, whose review is no longer
+//! requested of the owner, or whose issue or work item closed or is no longer assigned to them
+//! is done elsewhere (#2892, see [`State::DoneElsewhere`] and [`Requests::done_elsewhere`]): it
+//! leaves the counts and stays until its retention ends. The owner can bring it back (see
+//! [`Requests::unignore_at`]), and then only what happens after that moves it again; a new
+//! direct ask brings it back too. A handler's follow that
 //! stops at its bounds hands its request over to the owner, and so does a built-in handler that
 //! declines one, such as a pull request too big to review (see [`Held`]).
 //!
@@ -42,8 +51,118 @@ pub enum State {
     Waiting,
     /// Triage said it is for the owner's information, or needs nothing.
     Triaged,
+    /// Done elsewhere (#2892): what it is about ended, or no longer asks the owner, as
+    /// [`Request::done_elsewhere`] says.
+    DoneElsewhere,
     /// The owner ignored it.
     Ignored,
+}
+
+/// Why a request is done elsewhere (#2892).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// Its pull request merged.
+    Merged,
+    /// Its pull request closed without merging.
+    Closed,
+    /// Its pull request no longer requests the owner's review, nor a team of theirs.
+    ReviewNotRequested,
+    /// Its issue closed.
+    IssueClosed,
+    /// Its work item closed.
+    WorkItemClosed,
+    /// Its issue or work item is no longer assigned to the owner.
+    Unassigned,
+}
+
+impl Reason {
+    /// Its name, as the API and the CLI show it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+            Self::ReviewNotRequested => "review_not_requested",
+            Self::IssueClosed => "issue_closed",
+            Self::WorkItemClosed => "work_item_closed",
+            Self::Unassigned => "unassigned",
+        }
+    }
+
+    /// What happened, in words: "merged", "no longer requests your review".
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Closed => "closed without merging",
+            Self::ReviewNotRequested => "no longer requests your review",
+            Self::IssueClosed | Self::WorkItemClosed => "closed",
+            Self::Unassigned => "is no longer assigned to you",
+        }
+    }
+}
+
+/// What showed a request was done elsewhere (#2892).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneElsewhere {
+    pub reason: Reason,
+    /// What it is about: `github.com/owner/repo#8`, or `organization/project#4521` for a work
+    /// item.
+    #[serde(rename = "ref")]
+    pub what: String,
+    /// When, in seconds since the Unix epoch: when it merged or closed, as its source says,
+    /// else when Proofkin read it.
+    pub at: u64,
+}
+
+/// What Proofkin keeps of its reads of what a request is about, for it to be done elsewhere
+/// (#2892): no more than times and flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watch {
+    /// When it was last read, in seconds since the Unix epoch: a failed read isn't one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<u64>,
+    /// When the owner, or a new direct ask, last brought it back from done elsewhere: only
+    /// what happens after then moves it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub back: Option<u64>,
+    /// Whether a read since then found it open.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// Whether a read since then found it asking the owner again, or the new review request
+    /// or assignment that brought it back asks them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
+}
+
+impl Watch {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// It came back from done elsewhere at `at`: only what happens after then moves it again.
+    fn came_back(&mut self, at: u64) {
+        *self = Self {
+            read: self.read,
+            back: Some(at),
+            open: false,
+            asked: false,
+        };
+    }
+}
+
+/// What a read found of what a request is about (see [`Requests::done_elsewhere`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact {
+    /// What it is about (see [`DoneElsewhere::what`]).
+    pub what: String,
+    /// How it ended, and when if its source said: none while it is open.
+    pub ended: Option<(Reason, Option<u64>)>,
+    /// Why it no longer asks the owner, when each thing the request asked of them (a review,
+    /// an assignment) is known to be gone.
+    pub dropped: Option<Reason>,
+    /// Whether one is known to still ask them.
+    pub asked: bool,
 }
 
 /// What triage said a request needs.
@@ -190,6 +309,25 @@ impl Back {
     }
 }
 
+/// The owner snoozed a request (#2621): it leaves the Inbox's list until its time, or, with
+/// none, until something new comes to it; a direct ask ends either (see [`Requests::add`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snooze {
+    /// When it comes back, in seconds since the Unix epoch: none, when something new comes to
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// When the owner snoozed it.
+    pub at: u64,
+}
+
+impl Snooze {
+    /// Whether it still holds at `now`.
+    pub fn holds(&self, now: u64) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+}
+
 /// Items about one thing, and what became of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -214,9 +352,31 @@ pub struct Request {
     /// [`Back`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<Back>,
+    /// What showed it was done elsewhere, while it is (see [`State::DoneElsewhere`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_elsewhere: Option<DoneElsewhere>,
+    /// Proofkin's reads of what it is about, for it to be done elsewhere (see [`Watch`]).
+    #[serde(default, skip_serializing_if = "Watch::is_empty")]
+    pub elsewhere: Watch,
+    /// The owner's Context choice for its reply drafts: what they read around the message
+    /// they answer (see [`crate::draft_context::Choice`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::draft_context::Choice::is_default"
+    )]
+    pub context: crate::draft_context::Choice,
+    /// The owner's snooze of it, kept after its time until something changes it (see
+    /// [`Request::snoozed_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed: Option<Snooze>,
 }
 
 impl Request {
+    /// Its snooze, if it holds at `now`: the request is out of the Inbox's list.
+    pub fn snoozed_at(&self, now: u64) -> Option<&Snooze> {
+        self.snoozed.as_ref().filter(|snooze| snooze.holds(now))
+    }
+
     /// Its items' refs, each once, in the order they came.
     pub fn refs(&self) -> Vec<&Ref> {
         let mut refs: Vec<&Ref> = Vec::new();
@@ -270,10 +430,21 @@ impl Request {
             .find_map(|item| item.account.as_ref())
     }
 
-    /// Whether triage should run on it: it isn't ignored, and it has no triage of its
-    /// revision.
+    /// When the Inbox last kept one of its items, in seconds since the Unix epoch.
+    pub fn last_seen(&self) -> u64 {
+        self.items.iter().map(|item| item.seen).max().unwrap_or(0)
+    }
+
+    /// Whether it is put away: ignored, or done elsewhere. Triage, a handler's hand-over and
+    /// retention leave it so.
+    pub fn put_away(&self) -> bool {
+        matches!(self.state, State::Ignored | State::DoneElsewhere)
+    }
+
+    /// Whether triage should run on it: it isn't ignored nor done elsewhere, and it has no
+    /// triage of its revision.
     pub fn needs_triage(&self) -> bool {
-        self.state != State::Ignored
+        !self.put_away()
             && self
                 .triage
                 .as_ref()
@@ -367,7 +538,10 @@ impl Requests {
     /// about one thing. The merged request is ignored only if all of them were; else it is
     /// triaged again. An item that asks the owner directly (see [`super::Ask`]) brings an
     /// ignored request back: it waits for them, to be triaged again, and says who asked (see
-    /// [`Back`]). Other items leave it ignored.
+    /// [`Back`]). So does one asked after the read that moved a request done elsewhere, which
+    /// then moves again only on what happens after it came back (see [`Watch::back`]). Other
+    /// items leave it ignored, or done elsewhere. An item that joins a request ends its snooze
+    /// until something new comes, and one that asks directly ends any snooze (see [`Snooze`]).
     pub fn add(&mut self, item: Item) -> Added {
         if let Some(request) = self
             .requests
@@ -390,10 +564,16 @@ impl Requests {
                 grades: Vec::new(),
                 held: None,
                 back: None,
+                done_elsewhere: None,
+                elsewhere: Watch::default(),
+                context: Default::default(),
+                snoozed: None,
             });
             return Added::New(id);
         };
         let back = Back::of(&item);
+        // Something new ends a snooze until there is; a direct ask ends any snooze.
+        let wakes = back.is_some();
         let mut merged = Vec::new();
         for &at in rest.iter().rev() {
             merged.push(self.requests.remove(at));
@@ -415,12 +595,33 @@ impl Requests {
             } else {
                 State::New
             };
+            request.done_elsewhere = None;
         }
-        if request.state == State::Ignored
-            && let Some(back) = back
-        {
+        // A done-elsewhere request comes back only on an ask made after the read that moved
+        // it: the notification of the merge that moved it may ask too.
+        let after_move = request.elsewhere.read.is_none_or(|read| item.at > read);
+        let returns = match request.state {
+            State::Ignored => true,
+            State::DoneElsewhere => after_move,
+            _ => false,
+        };
+        if returns && let Some(back) = back {
+            if request.state == State::DoneElsewhere {
+                request.done_elsewhere = None;
+                request.elsewhere.came_back(item.seen);
+                // A new review request or assignment that a read checks asks the owner again,
+                // as a read that found it would: once it is gone, the request moves again.
+                request.elsewhere.asked = matches!(
+                    (item.source, back.kind),
+                    (Source::Github, Ask::ReviewRequest | Ask::Assignment)
+                        | (Source::AzureBoards, Ask::Assignment)
+                );
+            }
             request.state = State::Waiting;
             request.back = Some(back);
+        }
+        if wakes || request.snoozed.as_ref().is_some_and(|s| s.until.is_none()) {
+            request.snoozed = None;
         }
         request.items.push(item);
         request.changed();
@@ -453,10 +654,11 @@ impl Requests {
     }
 
     /// Keeps `triage` for request `id`, with secrets redacted and its texts cut: one that says
-    /// it needs action makes it wait for the owner. An ignored request stays ignored.
+    /// it needs action makes it wait for the owner. An ignored request stays ignored, and one
+    /// done elsewhere stays so.
     pub fn record_triage(&mut self, id: &str, triage: Triage) -> Result<()> {
         let request = self.get_mut(id)?;
-        if request.state != State::Ignored {
+        if !request.put_away() {
             request.state = match triage.verdict {
                 Verdict::Act => State::Waiting,
                 Verdict::Fyi | Verdict::None => State::Triaged,
@@ -479,22 +681,65 @@ impl Requests {
     }
 
     /// The owner ignores request `id`, until a new direct ask brings it back (see
-    /// [`Requests::add`]).
+    /// [`Requests::add`]). Its snooze ends.
     pub fn ignore(&mut self, id: &str) -> Result<()> {
         let request = self.get_mut(id)?;
         request.state = State::Ignored;
         request.back = None;
+        request.done_elsewhere = None;
+        request.snoozed = None;
         Ok(())
     }
 
-    /// The owner stops ignoring request `id`: it stands where it stood before, as its triage
-    /// and its handler say. One a handler handed over to them waits for them; one with a
-    /// triage of its revision waits if that triage said it needs action, or is triaged; any
-    /// other is triaged again. Fails for a request that isn't ignored.
-    pub fn unignore(&mut self, id: &str) -> Result<()> {
+    /// The owner snoozes request `id` at `now` (#2621), until `until` (seconds since the Unix
+    /// epoch), or with none until something new comes to it (see [`Snooze`]): it leaves the
+    /// Inbox's list until then. Snoozing it again sets its time again. Fails for a request
+    /// ignored or done elsewhere, or a time not to come.
+    pub fn snooze_at(&mut self, id: &str, until: Option<u64>, now: u64) -> Result<()> {
         let request = self.get_mut(id)?;
-        if request.state != State::Ignored {
-            bail!("request {id} isn't ignored");
+        match request.state {
+            State::Ignored => bail!("request {id} is ignored"),
+            State::DoneElsewhere => bail!("request {id} is done elsewhere"),
+            _ => {}
+        }
+        if until.is_some_and(|until| until <= now) {
+            bail!("a snooze ends at a time to come");
+        }
+        request.snoozed = Some(Snooze { until, at: now });
+        Ok(())
+    }
+
+    /// The owner ends the snooze of request `id` at `now`: it is back in the Inbox's list.
+    /// Fails for a request not snoozed then.
+    pub fn unsnooze_at(&mut self, id: &str, now: u64) -> Result<()> {
+        let request = self.get_mut(id)?;
+        if request.snoozed_at(now).is_none() {
+            bail!("request {id} isn't snoozed");
+        }
+        request.snoozed = None;
+        Ok(())
+    }
+
+    /// [`Requests::unignore_at`] now.
+    pub fn unignore(&mut self, id: &str) -> Result<()> {
+        self.unignore_at(id, crate::runs::unix_now())
+    }
+
+    /// The owner stops ignoring request `id`, or brings it back from done elsewhere, at `now`
+    /// (seconds since the Unix epoch): it stands where it stood before, as its triage and its
+    /// handler say. One a handler handed over to them waits for them; one with a triage of its
+    /// revision waits if that triage said it needs action, or is triaged; any other is triaged
+    /// again. One brought back from done elsewhere moves there again only on what happens
+    /// after `now` (see [`Watch::back`]). Fails for a request that is neither.
+    pub fn unignore_at(&mut self, id: &str, now: u64) -> Result<()> {
+        let request = self.get_mut(id)?;
+        match request.state {
+            State::Ignored => {}
+            State::DoneElsewhere => {
+                request.done_elsewhere = None;
+                request.elsewhere.came_back(now);
+            }
+            _ => bail!("request {id} isn't ignored or done elsewhere"),
         }
         let current = request
             .triage
@@ -510,23 +755,101 @@ impl Requests {
         Ok(())
     }
 
-    /// The owner has request `id` triaged again, ignored or not: one a handler handed over to
-    /// them goes back to the handlers (see [`Held`]).
+    /// [`Requests::retriage_at`] now.
     pub fn retriage(&mut self, id: &str) -> Result<()> {
+        self.retriage_at(id, crate::runs::unix_now())
+    }
+
+    /// The owner has request `id` triaged again at `now`, ignored, done elsewhere or not: one a
+    /// handler handed over to them goes back to the handlers (see [`Held`]), and one done
+    /// elsewhere comes back as [`Requests::unignore_at`] brings it back.
+    pub fn retriage_at(&mut self, id: &str, now: u64) -> Result<()> {
         let request = self.get_mut(id)?;
+        if request.state == State::DoneElsewhere {
+            request.done_elsewhere = None;
+            request.elsewhere.came_back(now);
+        }
         request.triage = None;
         request.state = State::New;
         request.held = None;
         Ok(())
     }
 
+    /// What a read at `now` (seconds since the Unix epoch) found of what request `id` is
+    /// about (#2892), if it still waits for the owner or is new. A read is kept as one (see
+    /// [`Watch::read`]). The request is done elsewhere when its pull request merged or closed,
+    /// or its issue or work item closed, or when each thing it asked of the owner is gone (see
+    /// [`Fact`]); but after the owner brought it back, only once it closes after then, or
+    /// closes or stops asking them after a read found it open or asking again. Whether it
+    /// moved.
+    pub fn done_elsewhere(&mut self, id: &str, fact: &Fact, now: u64) -> bool {
+        let Ok(request) = self.get_mut(id) else {
+            return false;
+        };
+        if !matches!(request.state, State::Waiting | State::New) {
+            return false;
+        }
+        let watch = &mut request.elsewhere;
+        watch.read = Some(now);
+        let moved = match (fact.ended, fact.dropped) {
+            (Some((reason, at)), _) => {
+                let new = match watch.back {
+                    None => true,
+                    Some(back) => watch.open || at.is_some_and(|at| at > back),
+                };
+                new.then(|| (reason, at.unwrap_or(now)))
+            }
+            (None, Some(reason)) if watch.back.is_none() || watch.asked => Some((reason, now)),
+            (None, _) => None,
+        };
+        if let Some((reason, at)) = moved {
+            request.state = State::DoneElsewhere;
+            request.back = None;
+            request.snoozed = None;
+            request.done_elsewhere = Some(DoneElsewhere {
+                reason,
+                what: fact.what.clone(),
+                at,
+            });
+            request.elsewhere = Watch {
+                read: Some(now),
+                ..Watch::default()
+            };
+            return true;
+        }
+        if watch.back.is_some() {
+            watch.open |= fact.ended.is_none();
+            watch.asked |= fact.asked;
+        }
+        false
+    }
+
+    /// A query at `now` answered, but said nothing of what request `id` is about (#2892), such
+    /// as a pull request GitHub can't find: if it still waits for the owner or is new, it is
+    /// read again only after the hour, as after a read that found it.
+    pub fn read_nothing(&mut self, id: &str, now: u64) {
+        if let Ok(request) = self.get_mut(id)
+            && matches!(request.state, State::Waiting | State::New)
+        {
+            request.elsewhere.read = Some(now);
+        }
+    }
+
+    /// The owner's Context choice for request `id`'s reply drafts (see [`Request::context`]):
+    /// it is triaged again, so its handlers draft again with it.
+    pub fn choose_context(&mut self, id: &str, choice: crate::draft_context::Choice) -> Result<()> {
+        choice.check().map_err(anyhow::Error::msg)?;
+        self.get_mut(id)?.context = choice;
+        self.retriage(id)
+    }
+
     /// The handler of the kind `handler` hands request `id` over to the owner at `at`, for
     /// `why`, as its follow does at its bounds or its built-in does with a request it declines:
-    /// it waits for them (unless they ignored it), and no handler runs on it again until they
-    /// have it triaged again.
+    /// it waits for them (unless they ignored it, or it is done elsewhere), and no handler runs
+    /// on it again until they have it triaged again.
     pub fn hold(&mut self, id: &str, handler: &str, at: u64, why: &str) -> Result<()> {
         let request = self.get_mut(id)?;
-        if request.state != State::Ignored {
+        if !request.put_away() {
             request.state = State::Waiting;
         }
         request.held = Some(Held {
@@ -592,7 +915,7 @@ impl Requests {
             if request.items.len() < before {
                 removed += before - request.items.len();
                 request.triage = None;
-                if request.state != State::Ignored {
+                if !request.put_away() {
                     request.state = State::New;
                 }
                 request.changed();
@@ -650,6 +973,8 @@ mod tests {
             cc_only: false,
             answered: false,
             ask: None,
+            standing_ask: None,
+            conversation: None,
         };
         Item::keep(source, arrived, seen)
     }
@@ -961,6 +1286,59 @@ mod tests {
         assert_eq!(request.back, None);
     }
 
+    /// A snooze (#2621) holds a request out of the list until its time, and the counts leave it
+    /// out until then; one until something new ends when an item joins it, while one until a
+    /// time outlasts chatter and ends only on a direct ask. A snooze ending before now, or of a
+    /// request ignored, is refused, and ignoring a snoozed request ends its snooze.
+    #[test]
+    fn a_snooze_holds_until_its_time_or_until_something_new_comes() {
+        let mut requests = Requests::default();
+        let id = requests
+            .add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW))
+            .id()
+            .to_owned();
+        requests
+            .record_triage(&id, triage(Verdict::Act, 0))
+            .unwrap();
+        let waiting = |requests: &Requests, now| {
+            crate::inbox::view::counts(&requests.requests, now)["waiting"].clone()
+        };
+        requests.snooze_at(&id, Some(NOW + DAY), NOW).unwrap();
+        let request = requests.get(&id).unwrap();
+        assert!(request.snoozed_at(NOW + DAY - 1).is_some());
+        assert!(request.snoozed_at(NOW + DAY).is_none());
+        assert_eq!(waiting(&requests, NOW + 1), 0);
+        assert_eq!(waiting(&requests, NOW + DAY), 1);
+
+        let chatter = item(Source::Teams, "t1", "chat-7", WIDGETS_PR, NOW + 60);
+        requests.add(chatter);
+        assert!(requests.get(&id).unwrap().snoozed_at(NOW + 61).is_some());
+        let mut asked = item(Source::Teams, "t2", "chat-7", WIDGETS_PR, NOW + 120);
+        asked.ask = Some(Ask::Mention);
+        requests.add(asked);
+        assert_eq!(requests.get(&id).unwrap().snoozed, None);
+
+        requests.snooze_at(&id, None, NOW + 180).unwrap();
+        assert!(
+            requests
+                .get(&id)
+                .unwrap()
+                .snoozed_at(NOW + 10 * DAY)
+                .is_some()
+        );
+        let more = item(Source::Github, "g1", "widgets", WIDGETS_PR, NOW + 240);
+        requests.add(more);
+        assert_eq!(requests.get(&id).unwrap().snoozed, None);
+
+        let past = requests.snooze_at(&id, Some(NOW), NOW).unwrap_err();
+        assert!(past.to_string().contains("a time to come"), "{past}");
+        requests.snooze_at(&id, None, NOW).unwrap();
+        requests.ignore(&id).unwrap();
+        assert_eq!(requests.get(&id).unwrap().snoozed, None);
+        let ignored = requests.snooze_at(&id, None, NOW).unwrap_err();
+        assert!(ignored.to_string().contains("is ignored"), "{ignored}");
+    }
+
     /// Stop ignoring puts a request back where it stood (#2669): one whose triage of its
     /// revision said it needs action waits, one triaged as information is triaged, one a
     /// handler handed over waits, and one with no current triage is triaged again. It fails
@@ -1010,8 +1388,50 @@ mod tests {
         }
         assert!(requests.get(&stale).unwrap().needs_triage());
         let error = requests.unignore(&act).unwrap_err().to_string();
-        assert_eq!(error, format!("request {act} isn't ignored"));
+        assert_eq!(
+            error,
+            format!("request {act} isn't ignored or done elsewhere")
+        );
         assert!(requests.unignore("nope").is_err());
+    }
+
+    /// A new review request that brings a request back from done elsewhere (#2892) asks the
+    /// owner again: once it is gone, the first read after moves the request again, even when
+    /// no read saw it in between. A mention bringing it back doesn't: what the read finds gone
+    /// is the review request from before.
+    #[test]
+    fn a_review_request_that_brings_a_request_back_moves_it_again_once_it_is_gone() {
+        let fact = |dropped: Option<Reason>| Fact {
+            what: "github.com/contoso-labs/widgets#12".into(),
+            ended: None,
+            dropped,
+            asked: false,
+        };
+        for (source, ask, moves) in [
+            (Source::Github, Ask::ReviewRequest, true),
+            (Source::Teams, Ask::Mention, false),
+        ] {
+            let mut requests = Requests::default();
+            let mut first = item(Source::Github, "n1@1", "widgets", WIDGETS_PR, NOW);
+            first.ask = Some(Ask::ReviewRequest);
+            let id = requests.add(first).id().to_owned();
+            let gone = fact(Some(Reason::ReviewNotRequested));
+            assert!(requests.done_elsewhere(&id, &gone, NOW + 3600));
+
+            let mut again = item(source, "n1@2", "widgets", WIDGETS_PR, NOW + 4000);
+            again.ask = Some(ask);
+            requests.add(again);
+            assert_eq!(requests.get(&id).unwrap().state, State::Waiting);
+            let moved = requests.done_elsewhere(&id, &gone, NOW + 8000);
+            assert_eq!(moved, moves, "{ask:?}");
+            let state = requests.get(&id).unwrap().state;
+            let expected = if moves {
+                State::DoneElsewhere
+            } else {
+                State::Waiting
+            };
+            assert_eq!(state, expected, "{ask:?}");
+        }
     }
 
     /// Retention removes the items kept longer ago than the retention period and the grades

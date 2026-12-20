@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RETRY-NOW-2962",
+      "area": "plans",
+      "claim": "While a plan run goes on, a failed step can be tried again now, in place, only when its timeout cancelled it after it made progress (issue #2962): resume::retries::retry_now says so with the timeout that cancelled it, or why not: not_timed_out (for example a step whose checks failed), no_progress (cancelled before its member reported an edit) or run_ended. Tried again, the step waits again with every step skipped behind it, down the chain, while a step also skipped behind another failed step stays skipped; it goes to the member that kept its unfinished work, is told to go on from that work's branch, runs with twice the timeout of its last attempt, and its card says so. The work each timeout cut short and each step tried again are kept in the run's checkpoint at once, with the steps made to wait again no longer counted as ended,       so after a restart of the boss they run again and the step keeps its doubled timeout. A step tried again now leaves the resume queued for its run (issue #2961), which is cancelled once it names no other step.",
+      "tests": [
+        "lib::plan::running::a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout",
+        "lib::resume::retries::a_step_whose_checks_failed_cant_be_tried_again_now",
+              "lib::resume::queued::a_step_tried_again_now_leaves_the_resume_queued_for_its_run",
+        "lib::ui::a_step_tried_again_now_stays_so_after_a_restart"
+      ]
+    },
+    {
+      "id": "STEP-RETRY-NOW-API-2962",
+      "area": "plans",
+      "claim": "While a plan run goes on, POST /api/runs/{id}/steps/{step}/retry-now tries a failed step again now, in its run (issue #2962): a step its timeout cancelled after its member reported an edit runs again with twice that timeout (the answer gives timeout_secs and next_timeout_secs), the step skipped behind it waits again, and the run ends once all its steps are done. A failed step's retry in GET /api/state has now: true only where it is offered. The action is refused with an error that says why and its reason: 400 not_timed_out for a step that failed its check, 409 run_ended once the run has ended, and 404 for a run there isn't.",
+      "tests": [
+        "ui::try_again_now_runs_a_timed_out_step_again_in_its_run",
+        "ui::try_again_now_refuses_a_failed_check_and_an_ended_run"
+      ]
+    },
+    {
+      "id": "STEP-RETRY-NOW-UI-2962",
+      "area": "plans",
+      "claim": "On a failed step's card while its run goes on, the web UI offers Try again now (issue #2962) where the step's retry has now: true, next to Try again when the run stops (or Cancel retry, or an automatic resume's line). Its words and accessible name say it runs the step with twice its time (the timeout it runs with, such as timeout=7d, where the 7-day cap makes that less). It POSTs /api/runs/{id}/steps/{step}/retry-now once, busy and keeping the focus meanwhile, and on a refusal shows the agent's error, which says why, on the card. A step that failed its check, or one the agent doesn't mark, has no Try again now.",
+      "tests": [
+        "ui::try_again_now_shows_for_a_timed_out_step_asks_the_agent_and_shows_its_refusal"
+      ]
+    }
+  ]
+}

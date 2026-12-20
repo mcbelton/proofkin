@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-AS-OWNER-FLOW",
+      "area": "pull-requests",
+      "claim": "When the boss leaves a pull request step's merge to its owner because it changes .proofkin/ (issue #3040), the step's card shows that change: the .proofkin/ files the ready head changes, a moved file's old path too, and their diff as the host gives it, cut on the card past 12,000 bytes, with a hash of what changed there alone (each file's name, old name, status and patch, and the head when the host shows no patch for one). An unapproved change counts as Needs you. Once its owner approves that change (Merge as owner), the boss keeps the approval with the run, the note goes and the pull request joins its merge queue: it waits for its turn behind pull requests ahead of it, goes through the queue's checks (under the strict queue, that it contains main), and merges once, attended or watched by the boss without its peer; its card shows the change approved and by whom. When the branch updates, the boss reads the new head's files again: with the same .proofkin/ change, the approval stands and it merges the new head without asking again; with another, it drops the approval, records the drop in the audit log, leaves the merge to its owner again with the new change on the card, and doesn't merge it until that change is approved. An approval of another change than the head's never lets it merge.",
+      "tests": [
+        "lib::plan::owner_merge::a_proofkin_change_hashes_what_changed_there_alone",
+        "pull_reviews::owner_merge_approval_merges_in_queue_turn",
+        "pull_reviews::owner_merge_goes_through_queue",
+        "pull_reviews::owner_merge_completes_step",
+        "pull_reviews::owner_merge_keeps_approval_after_main_update",
+        "pull_reviews::owner_merge_asks_again_when_protected_diff_changes",
+        "pull_reviews::owner_merge_never_merges_unapproved"
+      ]
+    },
+    {
+      "id": "MERGE-AS-OWNER-BASE",
+      "area": "pull-requests",
+      "claim": "A Merge as owner approval records the head, target branch and target commit (#3366). Even at the same head, changing either the target branch or its commit makes the boss read the protected diff again. A matching diff keeps the approval; a different diff drops it, leaves the merge to the owner and asks again. Without a patch the hash covers both ends of the diff.",
+      "tests": [
+        "pull_reviews::owner_merge_asks_again_after_retarget_with_different_diff",
+        "pull_reviews::owner_merge_keeps_approval_after_retarget_with_same_diff",
+        "pull_reviews::owner_merge_rechecks_an_unattended_retarget_without_a_patch",
+        "pull_reviews::owner_merge_rechecks_the_live_base_commit_just_before_merging",
+        "pull_reviews::owner_merge_never_merges_unapproved",
+        "lib::plan::merges::a_train_sends_a_change_protected_on_the_new_base_back_to_its_own_run",
+        "lib::azure_repos::an_azure_pull_request_completes_with_the_merge_type_its_branch_policy_allows",
+        "lib::plan::owner_merge::a_proofkin_change_hashes_what_changed_there_alone",
+        "lib::ui::plan_controls::owner_merge_refuses_changed_diff"
+      ]
+    },
+    {
+      "id": "MERGE-AS-OWNER-API",
+      "area": "pull-requests",
+      "claim": "POST /api/plans/{id}/steps/{step}/merge-as-owner approves, for the plan's owner alone, the .proofkin/ change of a pull request step whose merge the boss left to them, as their card showed it: the files and diff_hash sent must be the card's (the files in any order), or it answers 409 saying the change differs, and 409 too before the boss left such a change to its owner; approving the same change again at the same head and base changes nothing and audits nothing more; 404 for a plan not running here. Only a request from this computer or one signed in with the profile's own GitHub account (in any case) is the owner; a request signed in with another GitHub account, or with any account to a profile that doesn't know its own, one through the agent's link or a session it made, and the stand-in get 403 saying why. A refused request approves and audits nothing; an approval is kept in the run's pauses with who, the head, the files and the hash, and audited once (kind owner_merge) with the run, step and pull request.",
+      "tests": [
+        "lib::ui::plan_controls::owner_merge_refuses_changed_diff",
+        "lib::ui::plan_controls::owner_merge_refuses_peer_request",
+        "lib::ui::plan_controls::owner_merge_refuses_link_session",
+        "lib::ui::plan_controls::owner_merge_refuses_stand_in"
+      ]
+    }
+  ]
+}

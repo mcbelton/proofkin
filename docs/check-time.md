@@ -7,7 +7,7 @@ fmt and clippy 3 more. On 2026-12-10 a review with `timeout=60m` whose model fin
 first attempt in about 45 minutes was cancelled at the hour while the runtime ran its checks:
 its finished work was thrown away, its plan failed, and a plan waiting for it waited for a
 person. So the time the runtime's checks take counts apart from a step's `timeout=`, as the
-time it waits in a queue does ([#1629](../README.md#squads-and-plans)) and the time it merges
+time it waits in a queue does ([#1629](plans.md#squads-and-plans)) and the time it merges
 its base branch in does ([merge time and timeouts](merge-time.md)).
 
 ## What counts apart
@@ -53,6 +53,47 @@ The boss counts them apart too when it estimates how long a step should take, to
 around a member's [usual absence](usual-absences.md#how-a-steps-expected-length-is-estimated):
 its timeout caps only its model's half hour, not its checks' usual time.
 
+## When `changed` would take too long
+
+Issue [#2790](https://github.com/mcbelton/proofkin/issues/2790). A change to core files can
+make `changed` select most of the suite, more than its 30 minutes allow, though the folder's
+CI runs the whole suite on the pull request. So, where that CI runs the tests:
+
+- **`changed` leaves them to CI** when the tests it would run are estimated at over 10 minutes
+  (the worker's recorded time for the folder's whole suite, its `test` check, scaled by the
+  share of the suite's tests selected), or, with no recorded time, when they are more than a
+  third of the suite. The step passes on fmt and clippy, the check says *left to CI: changed
+  selects N of M tests*, and the step's record lists `changed` as left to the pull request's
+  CI, whose verdict on the merged head then decides the step's claims. Where the folder's CI
+  doesn't run tests, `changed` runs them as before.
+- **A `changed` that times out after the model finished is a warning**, not a failure. The
+  step ends done with the warning on its card and in the pull request's description, and CI
+  decides. A test that fails, or a build error, still fails the check. A pull request's
+  review round does the same (#3365): it pushes its work, and its comment, card and replies
+  say "`changed` timed out on this worker; CI decides." A CI fix's `changed` that times out
+  still stops its try
+  ([details](pull-request-steps.md#a-review-round-whose-changed-timed-out)). On a loaded
+  worker, a review round's or CI fix's check that times out waits for the machine without
+  spending a try ([more](pull-request-steps.md)).
+- **Its tests get their own time** (issue
+  [#3365](https://github.com/mcbelton/proofkin/issues/3365)): building the test binaries
+  doesn't count against them ([more](#the-tests-own-time)).
+- **The checks tool selects the same tests** as the runtime's `changed` and names any test it
+  skipped, saying it ran a subset, so the model isn't told a run passed that the runtime's
+  won't.
+
+## The tests' own time
+
+Issue [#3365](https://github.com/mcbelton/proofkin/issues/3365). `changed` first builds the
+test binaries (`cargo test --no-run`), then runs the tests. Its tests get their own 30
+minutes, which start after the binaries are built, so a slow build, such as on a machine that
+is loaded, no longer takes time from the tests: before, one deadline covered both, and the
+tests got only what the build left of it (776 seconds on a loaded Dev Box). Each build has a
+30-minute limit of its own, so one that hangs still stops. A timeout says which part ran out
+of time: *timed out after 1800s building the tests* or *timed out after 776s running the
+tests*. Either is a `changed` timeout, left to the pull request's CI as above; a build error
+still fails the check.
+
 ## A timeout while its checks run
 
 A member that doesn't say it runs a step's checks, only its words show it (*running check
@@ -65,7 +106,7 @@ cancelled it while it ran its checks*.
 
 A step runs again so once in all, whether its timeout cancelled it while it merged or while
 it ran its checks. Its timeout cancelling it a second time fails it, as any timeout does;
-[Resume…](../README.md#run-resume) can then give it a new timeout. A step its timeout cancels
+[Resume…](plans.md#run-resume) can then give it a new timeout. A step its timeout cancels
 while its model works fails as before.
 
 A restart of the boss while the step runs again starts its clock over, as for any step, with

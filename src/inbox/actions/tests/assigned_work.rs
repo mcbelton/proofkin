@@ -195,7 +195,13 @@ fn the_assigned_work_handler_is_built_in_and_triage_names_its_kind() {
     let named: Vec<(&str, &str)> = builtins.iter().map(|b| (b.name(), b.kind())).collect();
     assert_eq!(
         named,
-        [("pr-review", "pr-review"), ("assigned-work", "work-item")]
+        [
+            ("pr-review", "pr-review"),
+            ("assigned-work", "work-item"),
+            ("repo-question", "repo-question"),
+            ("status-question", "status-question"),
+            ("build-failure", "build-failure"),
+        ]
     );
     let built_in = builtin::named(&builtins, "Assigned-Work").unwrap();
     let handler = Handler::of_builtin(built_in);
@@ -252,7 +258,16 @@ fn the_assigned_work_handler_is_built_in_and_triage_names_its_kind() {
     let listed = kept.to_json(&alice.profile, &builtins);
     let listed_builtins = listed["builtins"].as_array().unwrap();
     let names: Vec<&Value> = listed_builtins.iter().map(|b| &b["name"]).collect();
-    assert_eq!(names, [&json!("pr-review"), &json!("assigned-work")]);
+    assert_eq!(
+        names,
+        [
+            &json!("pr-review"),
+            &json!("assigned-work"),
+            &json!("repo-question"),
+            &json!("status-question"),
+            &json!("build-failure"),
+        ]
+    );
     let work = &listed_builtins[1];
     let shown = json!({
         "name": work["name"], "kind": work["kind"], "about": work["about"],

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "GITHUB-EVENTS-RELAY-FOLLOWS-HEAD",
+      "area": "github events",
+      "claim": "A worker's pull request step says its pull request's head, as it last read it, in each progress it reports, and sends its last progress again at once when that head changes (src/agent/pull_requests.rs, src/agent/connections.rs, #2803); the boss's relay follows that head, not only the one the step found ready to merge (src/agent/event_relay.rs), so a check event that names only the new head a round or base merge pushed reaches the step before CI passes, and one for the old head no longer does.",
+      "tests": [
+        "lib::agent::event_relay::the_relay_follows_the_head_each_progress_says_before_ci_passes"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-RENEWAL-LOOKS",
+      "area": "github events",
+      "claim": "When a repository's forward is renewed (src/github_events/forward.rs, #2803), the repository stops listening as soon as the old forward is killed: it says its forward is being renewed, its parts are woken and look every 60 s until the new forward says it is ready, and then it listens again, raising the reconnect counter.",
+      "tests": [
+        "lib::github_events::forward::a_renewal_looks_until_the_new_forward_says_it_is_ready"
+      ]
+    }
+  ]
+}

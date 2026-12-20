@@ -75,12 +75,14 @@ pub fn server(
 ) -> Result<McpServer> {
     let mut args = vec![
         "task-checks".to_owned(),
+        AGENT_VERSION_ARG.to_owned(),
+        VERSION.to_owned(),
         "--dir".to_owned(),
         dir.display().to_string(),
     ];
-    for (name, command) in checks {
+    for def in check_defs(checks) {
         args.push("--check".to_owned());
-        args.push(format!("{name}={command}"));
+        args.push(def);
     }
     if let Some(manifests) = deps {
         args.push(DEPS_ARG.to_owned());
@@ -126,8 +128,320 @@ pub fn server(
     })
 }
 
+/// The `--check` arguments [`server`] gives for `checks` (name, command).
+fn check_defs(checks: &[(String, String)]) -> Vec<String> {
+    checks
+        .iter()
+        .map(|(name, command)| format!("{name}={command}"))
+        .collect()
+}
+
+/// The checks of `checks` (name, command) the server [`server`] starts leaves out, as it can't
+/// serve them, each as "checks tool left out check …: why" for the task's progress and result
+/// (#3052). The server serves the others.
+pub fn left_out(checks: &[(String, String)]) -> Vec<String> {
+    crate::shares::servable_checks(&check_defs(checks))
+        .1
+        .into_iter()
+        .map(|note| format!("checks tool left out {note}"))
+        .collect()
+}
+
+/// Why a task's model gets no checks tool though it has work the tool would run (#2781), as
+/// its progress says it: `why` is "no task-checks program", "the round lacks full access",
+/// "the task has no check the tool runs" or "the provider is Codex".
+pub fn not_offered(why: &str) -> String {
+    format!("checks tool not offered: {why}")
+}
+
+/// How long [`probe`] waits for the server to answer as it starts.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most characters of the server's first line on stderr that [`probe`] keeps.
+const STDERR_KEPT: usize = 200;
+
+/// Starts `server` ([`server`]) as the model's provider will, and asks it for its tools
+/// (#2781): why the model can't have the checks tool when it fails, as "checks tool
+/// unavailable: task-checks exited 2 at start: error: …", with its first line on stderr,
+/// for the task's progress and result. A server of another Proofkin version that refuses an
+/// argument this one gives it fails so. None when it serves [`TOOL`]; the server it started
+/// stops either way.
+pub async fn probe(server: &McpServer) -> Option<String> {
+    probe_within(server, START_TIMEOUT)
+        .await
+        .err()
+        .map(|why| format!("checks tool unavailable: {why}"))
+}
+
+async fn probe_within(server: &McpServer, limit: Duration) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+
+    let program = server
+        .command
+        .as_deref()
+        .ok_or_else(|| "task-checks has no command".to_owned())?;
+    let mut child = tokio::process::Command::new(program)
+        .args(&server.args)
+        .envs(&server.env)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("task-checks couldn't start: {error}"))?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Err("task-checks couldn't start: no pipes to it".to_owned());
+    };
+    // Read as it comes, so a server that writes much to stderr doesn't block on it.
+    let said = tokio::spawn(async move {
+        let mut text = Vec::new();
+        let _ = stderr.take(16 * 1024).read_to_end(&mut text).await;
+        text
+    });
+    let answered = tokio::time::timeout(limit, ask_tools(stdin, stdout)).await;
+    let first_line = |text: Vec<u8>| {
+        let text = String::from_utf8_lossy(&text);
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+        let line: String = crate::redact::redact(line)
+            .0
+            .chars()
+            .take(STDERR_KEPT)
+            .collect();
+        Some(line)
+    };
+    match answered {
+        Ok(Ok(Ok(tools))) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            said.abort();
+            let served = tools["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == TOOL));
+            if served {
+                Ok(())
+            } else {
+                Err(format!("task-checks serves no `{TOOL}` tool"))
+            }
+        }
+        Ok(Ok(Err(refused))) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            said.abort();
+            Err(format!("task-checks refused to start: {refused}"))
+        }
+        // It closed its input or output: it exited, or is exiting.
+        Ok(Err(_)) => {
+            let exited = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => match status.code() {
+                    Some(code) => format!("exited {code}"),
+                    None => "was stopped".to_owned(),
+                },
+                _ => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    "closed its output".to_owned()
+                }
+            };
+            let line = tokio::time::timeout(Duration::from_secs(5), said)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(first_line);
+            Err(match line {
+                Some(line) => format!("task-checks {exited} at start: {line}"),
+                None => format!("task-checks {exited} at start"),
+            })
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            said.abort();
+            Err(format!(
+                "task-checks didn't answer within {} s of starting",
+                limit.as_secs()
+            ))
+        }
+    }
+}
+
+/// Initializes the server over `stdin` and `stdout` and lists its tools: the list's result,
+/// or the error message it answered with. An I/O error when it closes either.
+async fn ask_tools(
+    mut stdin: impl AsyncWrite + Unpin,
+    stdout: impl AsyncRead + Unpin,
+) -> std::io::Result<std::result::Result<Value, String>> {
+    let mut lines = BufReader::new(stdout).lines();
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": VERSIONS[0], "capabilities": {},
+            "clientInfo": { "name": "proofkin", "version": env!("CARGO_PKG_VERSION") },
+        } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    ];
+    let mut reply = Value::Null;
+    for message in messages {
+        if message["id"] == 2 {
+            let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            stdin.write_all(format!("{note}\n").as_bytes()).await?;
+        }
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        stdin.flush().await?;
+        reply = loop {
+            let Some(line) = lines.next_line().await? else {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            };
+            if let Ok(reply) = serde_json::from_str::<Value>(&line)
+                && reply["id"] == message["id"]
+            {
+                break reply;
+            }
+        };
+        if let Some(error) = reply.get("error") {
+            let said = error["message"].as_str().unwrap_or("an error");
+            return Ok(Err(crate::redact::redact(said).0));
+        }
+    }
+    Ok(Ok(reply["result"].clone()))
+}
+
 /// The argument of [`server`] that says what the manifests were when `deps` last ran.
 const DEPS_ARG: &str = "--deps";
+
+/// This program's version, which [`server`] passes as [`AGENT_VERSION_ARG`].
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The argument of [`server`] that names the version of the agent starting the server: one of
+/// another version refuses to serve it ([`version_refusal`], #2781).
+const AGENT_VERSION_ARG: &str = "--agent-version";
+
+/// The longest [`own_program`] waits for a binary to say its version.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why `proofkin task-checks` of this version doesn't serve an agent that says it runs
+/// `agent` (`--agent-version`), or none when they are the same release (#2781). A shared
+/// install's binary can be newer than an agent still running the release before it, and that
+/// agent's prompt and arguments are its own release's.
+pub fn version_refusal(agent: Option<&str>) -> Option<String> {
+    refusal(VERSION, agent)
+}
+
+/// [`version_refusal`] of a `proofkin task-checks` of version `ours`.
+fn refusal(ours: &str, agent: Option<&str>) -> Option<String> {
+    let Some(agent) = agent else {
+        return Some(format!(
+            "task-checks v{ours} refuses an agent that doesn't say its version: restart the \
+             agent after the upgrade"
+        ));
+    };
+    let agent = agent.strip_prefix('v').unwrap_or(agent);
+    if agent == ours {
+        return None;
+    }
+    let older = matches!(
+        (
+            ours.parse::<crate::upgrade::Version>(),
+            agent.parse::<crate::upgrade::Version>(),
+        ),
+        (Ok(ours), Ok(agent)) if ours < agent
+    );
+    let advice = if older {
+        "its install holds an older release; restart the agent or install its release again"
+    } else {
+        "restart the agent after the upgrade"
+    };
+    Some(format!(
+        "task-checks v{ours} refuses agent v{agent}: {advice}"
+    ))
+}
+
+/// The program an agent starts `proofkin task-checks` from, for one `configured` to (#2781):
+/// a binary of this agent's own version. Where an upgrade by another agent of the same install
+/// has replaced `configured` with another release, that is the binary this agent runs from
+/// when it can still be started: on Linux through `/proc`, on Windows under the name the
+/// upgrade moved it to. Otherwise `configured`, which [`server`] tells this agent's version,
+/// so it refuses with [`version_refusal`] rather than serving this agent silently.
+pub async fn own_program(configured: &Path) -> PathBuf {
+    own_of(&candidates(configured), runs_this_version)
+        .await
+        .unwrap_or_else(|| configured.to_path_buf())
+}
+
+/// The first of `candidates` that `ours` says runs this program's version.
+async fn own_of(candidates: &[PathBuf], ours: impl AsyncFn(&Path) -> bool) -> Option<PathBuf> {
+    for candidate in candidates {
+        if ours(candidate).await {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+/// Where a binary of this agent's version may be, for [`own_program`]: `configured` first.
+fn candidates(configured: &Path) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut found = vec![configured.to_path_buf()];
+    // A binary replaced while it runs stays reachable through its process, as long as it runs;
+    // Linux shows its old path with " (deleted)" after it.
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = std::env::current_exe()
+        && exe
+            .to_str()
+            .map(|path| path.strip_suffix(" (deleted)").unwrap_or(path))
+            .is_some_and(|path| Path::new(path) == configured)
+    {
+        found.push(PathBuf::from(format!("/proc/{}/exe", std::process::id())));
+    }
+    // An upgrade on Windows moves the binary it replaces aside (`proofkin.exe.old-SECONDS`),
+    // which stays while a process runs from it: newest first.
+    #[cfg(windows)]
+    if let (Some(dir), Some(name)) = (configured.parent(), configured.file_name()) {
+        let mut prefix = name.to_os_string();
+        prefix.push(".old-");
+        let mut old: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let seconds = name
+                    .to_str()?
+                    .strip_prefix(prefix.to_str()?)?
+                    .parse()
+                    .ok()?;
+                Some((seconds, entry.path()))
+            })
+            .collect();
+        old.sort_by(|a, b| b.cmp(a));
+        found.extend(old.into_iter().map(|(_, path)| path));
+    }
+    found
+}
+
+/// Whether the binary at `path` says it is this program's version (`--version`). What it said
+/// is kept until the file changes, so a round doesn't start it each time.
+async fn runs_this_version(path: &Path) -> bool {
+    type Seen = std::sync::Mutex<BTreeMap<PathBuf, ((u64, Option<std::time::SystemTime>), bool)>>;
+    static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    let stamp = (meta.len(), meta.modified().ok());
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some((at, ours)) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && *at == stamp
+    {
+        return *ours;
+    }
+    let ours = tokio::time::timeout(PROBE_TIMEOUT, crate::upgrade::try_binary(path))
+        .await
+        .is_ok_and(|shown| shown.is_ok_and(|shown| shown == format!("proofkin {VERSION}")));
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (stamp, ours));
+    ours
+}
 
 /// What the Cargo manifests in `dir` are, for [`server`] and [`deps_passed`]: a digest of
 /// them, or a value no digest is if it can't be made, so the model's next check runs `deps`
@@ -233,6 +547,15 @@ pub struct Offers {
     /// With --changed-from: the folder the checkouts for its checks go in.
     #[arg(long, value_name = "PATH", requires = "changed_from")]
     pub changed_root: Option<PathBuf>,
+    /// With --changed-from: the task's work goes to a pull request whose CI runs the folder's
+    /// tests, so check changed leaves a selection too large for this worker to it, as the
+    /// runtime's does (#2790).
+    #[arg(long, requires = "changed_from")]
+    pub changed_ci: bool,
+    /// With --changed-ci: the folder's check that runs its whole suite with the test command,
+    /// whose recorded time on this worker estimates how long the selection takes.
+    #[arg(long, value_name = "CHECK", requires = "changed_from")]
+    pub suite_check: Option<String>,
     /// Offer tests the model names.
     #[arg(long)]
     pub named_tests: bool,
@@ -270,6 +593,35 @@ impl Offers {
             offers.changed_root = Some(root.to_path_buf());
         }
         offers
+    }
+
+    /// Has its check changed leave a selection too large for this worker to the pull request's
+    /// CI, as the runtime's does where the task's work goes to a pull request whose CI runs the
+    /// folder's tests (#2790): estimated from this worker's recorded time for the folder's
+    /// suite check of `checks` ([`suite_check`]). Only where it offers check changed.
+    pub fn leave_to_ci(&mut self, checks: &BTreeMap<String, String>) {
+        if self.changed_from.is_some() {
+            self.changed_ci = true;
+            self.suite_check = suite_check(checks).map(str::to_owned);
+        }
+    }
+
+    /// The pull request CI its check changed leaves a selection too large for this worker to
+    /// ([`Offers::leave_to_ci`]), with the suite's recorded time in `slots`, as the runtime's
+    /// check reads it when it runs.
+    fn changed_ci(
+        &self,
+        slots: Option<&CheckSlots>,
+    ) -> Option<crate::changed_tests::PullRequestCi> {
+        self.changed_ci
+            .then(|| crate::changed_tests::PullRequestCi {
+                suite_millis: slots
+                    .zip(self.suite_check.as_deref())
+                    .and_then(|(slots, name)| {
+                        let command = self.test_command.as_deref()?;
+                        slots.history(name, command).typical_millis()
+                    }),
+            })
     }
 
     /// Where check `changed` compares the workspace from, if it is offered.
@@ -310,6 +662,12 @@ impl Offers {
         }
         if self.named_tests {
             args.push("--named-tests".to_owned());
+        }
+        if self.changed_ci {
+            args.push("--changed-ci".to_owned());
+        }
+        if let Some(name) = &self.suite_check {
+            args.extend(["--suite-check".to_owned(), name.clone()]);
         }
         if let Some(command) = &self.test_command {
             args.extend(["--test-command".to_owned(), command.clone()]);
@@ -374,6 +732,17 @@ pub fn test_command(checks: &BTreeMap<String, String>) -> Option<&str> {
         .chain(checks.values())
         .map(String::as_str)
         .find(|command| TestCommand::parse(command).is_some())
+}
+
+/// The name of the folder's check, of its `checks`, that runs its whole suite with its test
+/// command ([`test_command`]): the one whose recorded time on this worker estimates how long
+/// check changed's selection takes (see [`crate::changed_tests::choose`]).
+pub fn suite_check(checks: &BTreeMap<String, String>) -> Option<&str> {
+    let command = test_command(checks)?;
+    checks
+        .iter()
+        .find(|(_, c)| c.as_str() == command)
+        .map(|(name, _)| name.as_str())
 }
 
 /// Whether a call naming `item` in the workspace `dir` would run it, with what `offers` offers:
@@ -816,6 +1185,8 @@ pub struct Checks {
     slots: Result<CheckSlots>,
     /// The longest a call's runs may take: [`RUN_TIMEOUT`], or less ([`Checks::with_run_timeout`]).
     timeout: Duration,
+    /// The checks it was given but can't serve, each with why ([`Checks::leaving_out`]).
+    left_out: Vec<String>,
 }
 
 impl Checks {
@@ -830,7 +1201,15 @@ impl Checks {
             runs_file: None,
             slots: CheckSlots::for_user(),
             timeout: RUN_TIMEOUT,
+            left_out: Vec::new(),
         }
+    }
+
+    /// These checks, its description naming `left_out`, the checks it was given but can't
+    /// serve, each with why ([`crate::shares::servable_checks`], #3052).
+    pub fn leaving_out(mut self, left_out: Vec<String>) -> Self {
+        self.left_out = left_out;
+        self
     }
 
     /// These checks, each call's runs taking at most `limit`: never more than [`RUN_TIMEOUT`],
@@ -925,7 +1304,10 @@ impl Checks {
             )
         };
         if self.offers.start().is_some() {
-            description += " Check changed runs the Rust tests your change adds or edits, and the unit tests of the source files it changes, on your workspace as it is now, as the runtime runs it after you.";
+            description += " Check changed runs the Rust tests your change adds or edits, and the unit tests of the source files it changes, on your workspace as it is now, as the runtime runs it after you. If it can't run some of them by name, it names each and says it ran a subset.";
+            if self.offers.changed_ci {
+                description += " Where it selects too many for this worker, it runs none and passes saying they are left to the pull request's CI, as the runtime's check does.";
+            }
         }
         if self.offers.claims_tests.is_some() {
             description += &format!(
@@ -965,6 +1347,9 @@ impl Checks {
             " Use it to find mistakes while you work. Each call is one run: at most {MAX_RUNS} in this task, each up to {}; only the runs after you finish count.{deps}",
             crate::pulls::duration_words(self.timeout)
         );
+        if !self.left_out.is_empty() {
+            description += &format!(" It can't run, and left out: {}.", self.left_out.join("; "));
+        }
         let mut properties = serde_json::Map::new();
         if !names.is_empty() {
             properties.insert(
@@ -1076,10 +1461,14 @@ impl Checks {
         } else if name == CLAIMS_GATE && self.offers.claims_tests.is_some() {
             Ok(Asked::ClaimsGate)
         } else {
-            Err(format!(
+            let mut why = format!(
                 "there is no check {name:?}; this step's checks are: {}",
                 self.names().join(", ")
-            ))
+            );
+            if !self.left_out.is_empty() {
+                why += &format!("; it left out {}", self.left_out.join("; "));
+            }
+            Err(why)
         }
     }
 
@@ -1265,16 +1654,30 @@ impl Checks {
                     !ran.passed(),
                 );
             }
-            // As the runtime runs it after the model, from the commit the task started from.
+            // As the runtime runs it after the model, from the commit the task started from, and
+            // leaving to CI what it does: a pass on fewer tests than it selected says so (#2790).
             Asked::Changed => {
-                let r = crate::changed_tests::run(
+                let ci = self.offers.changed_ci(self.slots.as_ref().ok());
+                let (r, skipped) = crate::changed_tests::run_reporting(
                     &self.dir,
                     self.offers.start(),
+                    ci,
                     timeout,
                     &self.env,
                     &mut count,
                 )
                 .await;
+                if let Some((subset, not_run)) = subset_of(&skipped) {
+                    return said(
+                        format!(
+                            "{first}{}, but ran a subset: {subset}; {} of {MAX_RUNS} runs left\n\n{}\n\n{not_run}",
+                            how_it_went(&r.name, &r, None),
+                            MAX_RUNS - self.runs,
+                            output_of(&r)
+                        ),
+                        !r.passed,
+                    );
+                }
                 (r, None)
             }
             // As the runtime runs it after the model: no test runs, so it takes no check slot.
@@ -1292,6 +1695,7 @@ impl Checks {
                         exit_code: Some(1),
                         passed: false,
                         fails_without_change: false,
+                        timed_out_to_ci: false,
                         millis: 0,
                         output: format!("couldn't read the tests CI ran: {error:#}"),
                         cost: None,
@@ -1959,21 +2363,61 @@ fn output_of(r: &CheckResult) -> String {
     }
 }
 
+/// What a run of check changed that didn't run all it selected (`skipped`) ran, and each test
+/// and file it didn't run, every one named; none if it ran them all.
+fn subset_of(skipped: &crate::changed_tests::Skipped) -> Option<(String, String)> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut subset = Vec::new();
+    let mut not_run =
+        vec!["It ran a subset, so it passed or failed on the tests it ran alone.".to_owned()];
+    if !skipped.tests.is_empty() {
+        subset.push(format!(
+            "{} of the {} it selected, as it couldn't run {} by name",
+            skipped.selected - skipped.tests.len(),
+            plural(skipped.selected, "test", "tests"),
+            skipped.tests.len()
+        ));
+        not_run.push(format!(
+            "Not run, as it couldn't find them by name in their targets: {}.",
+            crate::worktree::conflicts_named(&skipped.tests)
+        ));
+    }
+    if !skipped.files.is_empty() {
+        subset.push(format!(
+            "none of the tests in {} with tests no Cargo target is known to hold",
+            plural(skipped.files.len(), "file", "files")
+        ));
+        not_run.push(format!(
+            "Not run, as no Cargo target is known to hold them: the tests in {}.",
+            crate::worktree::conflicts_named(&skipped.files)
+        ));
+    }
+    Some((subset.join(", and "), not_run.join("\n")))
+}
+
 /// Serves `checks` over stdin and stdout, a JSON-RPC message per line, until stdin closes
 /// (`proofkin task-checks`), and what `offers` says besides. In a step checked with `deps`,
 /// `deps` is what the workspace's manifests were when it last ran ([`Checks::with_deps`]).
 /// With `runs_file`, its runs count with those of the task's earlier model runs
 /// ([`TaskRuns`]). With `run_timeout`, a call's runs take at most that, if it is shorter than
-/// [`RUN_TIMEOUT`] ([`Checks::with_run_timeout`]).
+/// [`RUN_TIMEOUT`] ([`Checks::with_run_timeout`]). Its tool names `left_out`, the checks it was
+/// given but can't serve ([`Checks::leaving_out`]).
 pub async fn serve(
     dir: PathBuf,
     checks: BTreeMap<String, String>,
+    left_out: Vec<String>,
     deps: Option<String>,
     offers: Offers,
     runs_file: Option<PathBuf>,
     run_timeout: Option<Duration>,
 ) -> Result<()> {
-    let mut server = Checks::new(dir, checks).with_offers(offers);
+    let mut server = Checks::new(dir, checks)
+        .with_offers(offers)
+        .leaving_out(left_out);
     if let Some(manifests) = deps {
         server = server.with_deps(manifests);
     }
@@ -2558,6 +3002,8 @@ mod tests {
             server.args,
             [
                 "task-checks",
+                "--agent-version",
+                VERSION,
                 "--dir",
                 "/work/tree",
                 "--check",
@@ -2572,6 +3018,52 @@ mod tests {
         assert_eq!(Path::new(home), slots.home.as_path());
         assert_eq!(config["env"][SLOTS_ENV], slots.limit.to_string());
         assert_eq!(config["env"][QUICK_SECS_ENV], slots.quick_secs.to_string());
+    }
+
+    /// Issue #2781: on a shared install whose binary an upgrade by another agent replaced with
+    /// a newer release, an agent starts task-checks from the binary of its own release where it
+    /// still has one, and otherwise from the shared one, telling it the agent's version, which
+    /// it refuses, naming both versions. It never serves the agent silently.
+    #[tokio::test]
+    async fn an_agent_never_starts_a_newer_shared_binary_for_its_checks_silently() {
+        let shared = PathBuf::from("/opt/proofkin/proofkin");
+        let own = PathBuf::from("/opt/proofkin/proofkin.old-1765700000");
+        let ours = async |path: &Path| path == own.as_path();
+        assert_eq!(
+            own_of(&[shared.clone(), own.clone()], &ours).await,
+            Some(own.clone())
+        );
+        assert_eq!(own_of(std::slice::from_ref(&shared), &ours).await, None);
+        // A binary that doesn't say it is this release isn't used in its place.
+        let missing = std::env::temp_dir().join(format!("{}-proofkin", uuid::Uuid::new_v4()));
+        assert_eq!(own_program(&missing).await, missing);
+        let started = server(&shared, Path::new("/work"), &[], None, &Offers::default()).unwrap();
+        let at = started.args.iter().position(|arg| arg == AGENT_VERSION_ARG);
+        assert_eq!(
+            started.args.get(at.unwrap() + 1).map(String::as_str),
+            Some(VERSION)
+        );
+
+        assert_eq!(
+            refusal("0.56.18", Some("0.56.17")).as_deref(),
+            Some(
+                "task-checks v0.56.18 refuses agent v0.56.17: restart the agent after the upgrade"
+            )
+        );
+        assert_eq!(
+            refusal("0.56.17", Some("v0.56.18")).as_deref(),
+            Some(
+                "task-checks v0.56.17 refuses agent v0.56.18: its install holds an older \
+                 release; restart the agent or install its release again"
+            )
+        );
+        assert!(
+            refusal("0.56.18", None)
+                .unwrap()
+                .contains("doesn't say its version")
+        );
+        assert_eq!(refusal("0.56.18", Some("0.56.18")), None);
+        assert_eq!(version_refusal(Some(VERSION)), None);
     }
 
     const CRATE_MANIFEST: &str = concat!(
@@ -2818,6 +3310,8 @@ mod tests {
         #[derive(clap::Parser)]
         struct TaskChecks {
             #[arg(long)]
+            agent_version: Option<String>,
+            #[arg(long)]
             dir: PathBuf,
             #[arg(long = "check")]
             checks: Vec<String>,
@@ -2828,6 +3322,7 @@ mod tests {
         }
         let read = |server: &McpServer| {
             let parsed = <TaskChecks as clap::Parser>::try_parse_from(&server.args).unwrap();
+            assert_eq!(parsed.agent_version.as_deref(), Some(VERSION));
             assert_eq!(parsed.dir, Path::new("/work/tree"));
             assert!(parsed.deps.is_none());
             (parsed.checks, parsed.offers)
@@ -2845,6 +3340,8 @@ mod tests {
                 changed_prefix: Some("sub/".into()),
                 changed_repo: Some(repo.into()),
                 changed_root: Some(root.into()),
+                changed_ci: false,
+                suite_check: None,
                 named_tests: true,
                 test_command: Some("cargo test --locked".into()),
                 claims_tests: None,
@@ -3422,6 +3919,198 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Failed: `tests::fails`."), "{text}");
+    }
+
+    /// Runs git with `args` in `dir`, as a test's author, and what it printed.
+    fn git_at(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Commits the files of folder `dir` to a new Git repository there, and returns the commit.
+    fn committed(dir: &Path) -> String {
+        git_at(dir, &["init", "-q"]);
+        git_at(dir, &["config", "core.autocrlf", "false"]);
+        git_at(dir, &["add", "-A"]);
+        git_at(dir, &["commit", "-q", "-m", "start"]);
+        git_at(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Issue #2790: a worker gives the tool of a task whose work goes to a pull request whose CI
+    /// runs the tests what its check changed needs to choose the tests as the runtime's does:
+    /// for the same change, both select the same tests, and both run them, or both leave them
+    /// to that CI, from this worker's recorded time for the folder's suite check, or with none
+    /// recorded, from the share of the suite selected. The tool's answer then says what the
+    /// runtime's check says.
+    #[tokio::test]
+    async fn the_tool_and_the_runtime_choose_the_same_changed_tests_and_leave_the_same_to_ci() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let units = |n: usize| {
+            let tests: String = (0..n)
+                .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+                .collect();
+            format!("pub fn x() {{}}\n#[cfg(test)]\nmod tests {{\n{tests}}}\n")
+        };
+        // A suite of 6 tests, 4 of them in src/b.rs.
+        write_files(
+            dir,
+            &[
+                ("Cargo.toml", FIXTURE_MANIFEST),
+                ("src/lib.rs", "mod a;\nmod b;\n"),
+                ("src/a.rs", &units(2)),
+                ("src/b.rs", &units(4)),
+            ],
+        );
+        let base = committed(dir);
+        std::fs::write(
+            dir.join("src/b.rs"),
+            units(4).replace("pub fn x() {}", "pub fn x() { }"),
+        )
+        .unwrap();
+        let changes = crate::changed_tests::changes(dir, &base).await.unwrap();
+
+        let folder = BTreeMap::from([
+            ("lint".to_owned(), "cargo clippy".to_owned()),
+            ("test".to_owned(), "cargo test --locked".to_owned()),
+        ]);
+        let start = Some((base.as_str(), Path::new("")));
+        let mut offers = Offers::full_access(start, dir, &dir.join("co"), &folder);
+        let slots = CheckSlots {
+            home: home.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        assert_eq!(offers.changed_ci(Some(&slots)), None);
+        offers.leave_to_ci(&folder);
+        // As `proofkin task-checks` reads it back from its arguments.
+        #[derive(clap::Parser)]
+        struct TaskChecks {
+            #[command(flatten)]
+            offers: Offers,
+        }
+        let args = std::iter::once("task-checks".to_owned()).chain(offers.args());
+        let offers = <TaskChecks as clap::Parser>::try_parse_from(args)
+            .unwrap()
+            .offers;
+        assert_eq!(offers.suite_check.as_deref(), Some("test"));
+
+        // With a recorded time for the suite check, and with none, the tool and the runtime
+        // choose alike: 4 of 6 tests of a 9-minute suite run (an estimated 6 minutes), of a
+        // 16-minute one are left to CI (an estimated 10 min 40 s), and with no time recorded
+        // are left to CI (more than a third of the suite).
+        let record = |minutes: u64| {
+            let id = format!(
+                "test:{}",
+                crate::evidence::sha256_hex(b"cargo test --locked")
+            );
+            let mut runs = serde_json::Map::new();
+            runs.insert(
+                id,
+                json!([{ "millis": minutes * 60_000, "finished": true }]),
+            );
+            let file = home.path().join("check-slots/durations.json");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, Value::Object(runs).to_string()).unwrap();
+        };
+        for (minutes, left) in [(Some(9), false), (Some(16), true), (None, true)] {
+            if let Some(minutes) = minutes {
+                record(minutes);
+            } else {
+                std::fs::remove_file(home.path().join("check-slots/durations.json")).unwrap();
+            }
+            let runtime = crate::changed_tests::PullRequestCi {
+                suite_millis: minutes.map(|m| m * 60_000),
+            };
+            let tool = offers.changed_ci(Some(&slots));
+            assert_eq!(tool, Some(runtime), "{minutes:?}");
+            let by_tool = crate::changed_tests::choose(dir, &changes, tool.as_ref());
+            let by_runtime = crate::changed_tests::choose(dir, &changes, Some(&runtime));
+            assert_eq!(by_tool, by_runtime, "{minutes:?}");
+            assert_eq!(by_tool.selection.tests.len(), 4);
+            assert_eq!(by_tool.left_to_ci.is_some(), left, "{minutes:?}");
+        }
+
+        // With none recorded, the tool's run of check changed says what the runtime's does.
+        let start = offers.start().unwrap();
+        let runtime = crate::changed_tests::run(
+            dir,
+            Some(start),
+            Some(crate::changed_tests::PullRequestCi::default()),
+            RUN_TIMEOUT,
+            &[],
+            |_| {},
+        )
+        .await;
+        assert!(runtime.passed, "{}", runtime.output);
+        assert!(
+            runtime
+                .output
+                .starts_with("left to CI: changed selects 4 of 6 tests (more than 1 in 3 "),
+            "{}",
+            runtime.output
+        );
+        let mut server = Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offers);
+        server.slots = Ok(slots);
+        let left = call(&mut server, "changed").await;
+        let text = text_of(&left);
+        assert_eq!(left["isError"], false, "{text}");
+        assert!(
+            text.starts_with("check changed passed (exit code 0, ")
+                && text.ends_with(&format!("; 9 of 10 runs left\n\n{}", runtime.output)),
+            "{text}"
+        );
+    }
+
+    /// Issue #2790: a run of check changed through the tool that couldn't run a test it
+    /// selected by name names that test, and says it ran a subset, never plainly that it passed.
+    #[tokio::test]
+    async fn the_tools_changed_run_names_each_test_it_skipped_and_says_it_ran_a_subset() {
+        let (repo, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        write_files(
+            dir,
+            &[
+                (".cargo/config.toml", "[net]\noffline = true\n"),
+                (".gitignore", "/target\nCargo.lock\n"),
+                ("Cargo.toml", FIXTURE_MANIFEST),
+                ("src/lib.rs", FIXTURE_LIB),
+            ],
+        );
+        let base = committed(dir);
+        // The work adds a test the build leaves out, so no target lists it by its name.
+        let hidden = "\n    #[cfg(any())]\n    #[test]\n    fn never_built() {}\n}\n";
+        let lib = format!("{}{hidden}", FIXTURE_LIB.strip_suffix("}\n").unwrap());
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+
+        let mut server =
+            Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offered(dir, &base, None));
+        server.env = cargo_target(target.path());
+        let ran = call(&mut server, "changed").await;
+        let text = text_of(&ran);
+        assert_eq!(ran["isError"], false, "{text}");
+        assert!(
+            text.starts_with("check changed passed (exit code 0, ")
+                && text.contains(", but ran a subset: ")
+                && text.contains(" it selected, as it couldn't run 1 by name; 9 of 10 runs left"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "It ran a subset, so it passed or failed on the tests it ran alone.\nNot run, as \
+                 it couldn't find them by name in their targets: `tests::never_built`."
+            ),
+            "{text}"
+        );
     }
 
     /// Issue #1768: every call counts against the task's budget of runs, named tests and check

@@ -26,6 +26,8 @@ file.
   python scripts/evidence.py --no-gates --test-output FILE  # match saved test output
   python scripts/evidence.py --no-gates --test-output A --test-output B  # parts' results
   python scripts/evidence.py --no-gates --partition count:1/2  # half the tests, no claims
+  python scripts/evidence.py --no-gates --partition time:1/3 --times FILE  # a third, by time
+  python scripts/evidence.py --no-gates --test-output A --save-times FILE  # record test times
   python scripts/evidence.py --cargo-test  # run the tests with `cargo test` even with nextest
 
 It runs the tests with cargo-nextest (`cargo nextest run --profile evidence`, each test in a
@@ -38,8 +40,15 @@ the claims on all of them: a test that failed in any part failed, and a file it 
 fails the tests. PROOFKIN_CARGO names another cargo program to run.
 
 --partition SPEC runs only a part of the tests, with nextest's --partition (as count:1/2), and
-matches no claims, as no part's results prove them all: CI's Windows tests run in two halves
-that way, and a last job matches the claims on both halves' JUnit files (#2059). --gate
+matches no claims, as no part's results prove them all: CI's Windows tests run in parts that
+way, and a last job matches the claims on every part's JUnit file (#2059). --partition
+time:K/N --times FILE splits the tests by the per-test times in FILE instead (#2883): it lists
+the tests (`cargo nextest list`), gives a test without a recorded time the median of the
+recorded ones, assigns the longest first, each to the part with the least time so far, and
+runs part K with a copy of .config/nextest.toml whose evidence profile's default-filter is
+that part's tests. Without any recorded time for the tests, it splits them by name, as
+count:K/N. --save-times FILE, with --test-output, writes the per-test times of the nextest
+JUnit files read to FILE, for --times; it writes nothing when one can't be read. --gate
 NAME=RESULT reports a gate that ran elsewhere, as fmt and clippy in a CI job of their own: it
 passed only when RESULT is `success`.
 
@@ -54,6 +63,7 @@ import json
 import os
 import platform
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -285,6 +295,184 @@ def read_saved_results(paths):
     return (tests, sections, seconds), ", ".join(runners) or "none (no saved results read)", unread
 
 
+def junit_times(text):
+    """{binary id: {test name: seconds}} from nextest's JUnit file, by nextest's own names, as
+    `cargo nextest list` gives them."""
+    root = ElementTree.fromstring(text)
+    times = {}
+    suites = [root] if root.tag == "testsuite" else root.iter("testsuite")
+    for suite in suites:
+        for case in suite.findall("testcase"):
+            binary = case.get("classname") or suite.get("name", "")
+            name = case.get("name", "")
+            try:
+                secs = float(case.get("time", ""))
+            except ValueError:
+                continue
+            cases = times.setdefault(binary, {})
+            cases[name] = max(secs, cases.get(name, secs))
+    return times
+
+
+def save_times(paths, out):
+    """Writes the per-test times in the nextest JUnit files `paths` to `out`, as
+    {"tests": {binary id: {test name: seconds}}}, for --times. Writes nothing when a file can't
+    be read or has no times, so a part's missing results never become the latest times."""
+    times = {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            part = junit_times(text) if is_junit(text) else {}
+        except (OSError, ElementTree.ParseError):
+            part = {}
+        if not part:
+            print(f"   not saving the test times: {path} has none", flush=True)
+            return False
+        for binary, cases in part.items():
+            into = times.setdefault(binary, {})
+            for name, secs in cases.items():
+                into[name] = max(secs, into.get(name, secs))
+    folder = os.path.dirname(out)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"tests": times}, f, indent=1, sort_keys=True)
+    count = sum(len(cases) for cases in times.values())
+    print(f"   saved the times of {count} tests to {out}", flush=True)
+    return True
+
+
+def read_times(path):
+    """{(binary id, test name): seconds} that --save-times wrote to `path`; {} when there is no
+    such file or it can't be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    tests = saved.get("tests") if isinstance(saved, dict) else None
+    times = {}
+    for binary, cases in (tests if isinstance(tests, dict) else {}).items():
+        for name, secs in (cases if isinstance(cases, dict) else {}).items():
+            if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs >= 0:
+                times[(binary, name)] = float(secs)
+    return times
+
+
+def split_by_time(tests, times, parts):
+    """`tests` [(binary id, test name)] in `parts` parts of about the same time by their recorded
+    `times` {test: seconds}: the longest first, each to the part with the least time so far
+    (the first of them on a tie). A test without a time counts the median of the recorded times
+    of `tests`. ([[test] for each part], [seconds of each part]), or None when none of `tests`
+    has a time: then they split by name, with nextest's count partition."""
+    tests = sorted(set(tests))
+    known = [times[test] for test in tests if test in times]
+    if not known:
+        return None
+    median = statistics.median(known)
+    weight = {test: times.get(test, median) for test in tests}
+    split, loads = [[] for _ in range(parts)], [0.0] * parts
+    for test in sorted(tests, key=lambda test: (-weight[test], test)):
+        part = min(range(parts), key=lambda i: (loads[i], i))
+        split[part].append(test)
+        loads[part] += weight[test]
+    return split, loads
+
+
+def listed_tests(listing):
+    """[(binary id, test name)] in `cargo nextest list --message-format json`'s output: the tests
+    a run would run, not the ignored ones."""
+    suites = json.loads(listing).get("rust-suites") or {}
+    return sorted((suite.get("binary-id") or binary, name)
+                  for binary, suite in suites.items()
+                  for name, case in (suite.get("testcases") or {}).items()
+                  if ((case or {}).get("filter-match") or {}).get("status", "matches") == "matches")
+
+
+def filterset(tests):
+    """A nextest filterset that matches exactly `tests` [(binary id, test name)]."""
+    def text(value):
+        return re.sub(r"([\\),])", r"\\\1", value)
+    by_binary = {}
+    for binary, name in sorted(tests):
+        by_binary.setdefault(binary, []).append(name)
+    if not by_binary:
+        return "none()"
+    return " | ".join(
+        f"(binary_id(={text(binary)}) & ({' | '.join(f'test(={text(name)})' for name in names)}))"
+        for binary, names in by_binary.items())
+
+
+def part_config(config, tests):
+    """The nextest config text `config` with the evidence profile's default-filter set to match
+    exactly `tests`, so `cargo nextest run` with it runs only them."""
+    header = f"[profile.{NEXTEST_PROFILE}]"
+    line = f"default-filter = {json.dumps(filterset(tests))}"
+    lines = config.splitlines()
+    at = next((i for i, text in enumerate(lines) if text.strip() == header), None)
+    if at is None:
+        lines += ["", header, line]
+    else:
+        lines.insert(at + 1, line)
+    return "\n".join(lines) + "\n"
+
+
+def list_tests(env):
+    """[(binary id, test name)] of every test nextest runs, built as `cargo nextest run` builds
+    them, or None when they couldn't be listed (as when they don't build): its log is
+    logs/list.log."""
+    cmd = [cargo(), "nextest", "list", "--locked", "--profile", NEXTEST_PROFILE, "--color", "never",
+           "--message-format", "json"]
+    print(f"== list: {' '.join(cmd)}", flush=True)
+    log = os.path.join(LOGS, "list.log")
+    with open(log, "wb") as log_file:
+        proc = subprocess.run(cmd, cwd=REPO, env={**os.environ, **env}, stdout=subprocess.PIPE,
+                              stderr=log_file)
+    listing = proc.stdout.decode("utf-8", errors="replace")
+    try:
+        tests = listed_tests(listing) if proc.returncode == 0 else None
+    except (ValueError, AttributeError):
+        tests = None
+    print(f"   {'ok' if tests is not None else 'FAILED'} (log: target/evidence/logs/list.log)", flush=True)
+    return tests
+
+
+def time_partition(part, parts, times_file, env):
+    """The arguments that make `cargo nextest run` run part `part` of `parts` of the tests, split
+    by the recorded times in `times_file` (split_by_time): a config whose evidence profile runs
+    only that part's tests. Without a recorded time for any of them, nextest's
+    count:part/parts, the split by name. None when the tests couldn't be listed."""
+    by_name = ["--partition", f"count:{part}/{parts}"]
+    times = read_times(times_file) if times_file else {}
+    if not times:
+        print(f"   no recorded test times in {times_file or '(no --times)'}: splitting the tests by name "
+              f"(count:{part}/{parts})", flush=True)
+        return by_name
+    tests = list_tests(env)
+    if tests is None:
+        return None
+    split = split_by_time(tests, times, parts)
+    if split is None:
+        print(f"   none of the {len(tests)} tests has a recorded time: splitting them by name "
+              f"(count:{part}/{parts})", flush=True)
+        return by_name
+    groups, loads = split
+    timed = sum(test in times for test in tests)
+    print(f"   {len(tests)} tests split by time ({timed} with a recorded time, the others count the median): "
+          + ", ".join(f"part {i + 1} {len(group)} tests, {loads[i]:.0f} s" for i, group in enumerate(groups)),
+          flush=True)
+    try:
+        with open(os.path.join(REPO, ".config", "nextest.toml"), encoding="utf-8") as f:
+            config = f.read()
+    except OSError:
+        config = ""
+    path = os.path.join(OUT, f"nextest-part-{part}-of-{parts}.toml")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(part_config(config, groups[part - 1]))
+    return ["--config-file", path]
+
+
 def applies(evidence):
     os_name = evidence.get("os") if isinstance(evidence, dict) else None
     return os_name is None or (os_name == "unix") == (os.name != "nt")
@@ -383,7 +571,14 @@ def main():
                              "--partition's: a test that failed in any part failed")
     parser.add_argument("--partition", metavar="SPEC",
                         help="run only this part of the tests with cargo-nextest (its --partition, as "
-                             "count:1/2) and match no claims, as no part's results prove them all")
+                             "count:1/2, or time:K/N to split them by --times) and match no claims, as "
+                             "no part's results prove them all")
+    parser.add_argument("--times", metavar="FILE",
+                        help="with --partition time:K/N: the per-test times to split the tests by, as "
+                             "--save-times writes them; without any, they split by name, as count:K/N")
+    parser.add_argument("--save-times", metavar="FILE",
+                        help="with --test-output: write the per-test times of the nextest JUnit files "
+                             "read to FILE, for --times")
     parser.add_argument("--gate", metavar="NAME=RESULT", action="append", default=[],
                         help="also report gate NAME, which ran elsewhere (as in another CI job), with its "
                              "result there: it passed only when RESULT is success")
@@ -393,6 +588,16 @@ def main():
     if args.partition and (args.test_output or args.cargo_test or args.live):
         parser.error("--partition runs a part of the tests with cargo-nextest: "
                      "not with --test-output, --cargo-test or --live")
+    time_part = None
+    if args.partition and args.partition.startswith("time:"):
+        found = re.fullmatch(r"time:(\d+)/(\d+)", args.partition)
+        if not found or not 1 <= int(found.group(1)) <= int(found.group(2)):
+            parser.error(f"--partition {args.partition}: expected time:K/N, with K from 1 to N")
+        time_part = (int(found.group(1)), int(found.group(2)))
+    if args.times and not time_part:
+        parser.error("--times goes with --partition time:K/N")
+    if args.save_times and not args.test_output:
+        parser.error("--save-times goes with --test-output")
     elsewhere = {}
     for spec in args.gate:
         name, has_result, result = spec.partition("=")
@@ -435,12 +640,15 @@ def main():
         })
     # When `claims` is itself a check, tests of workers must not wait on its slot.
     # Nor on the machine's resources: the run was admitted already, the build just used the
-    # processors, and a CI runner's disk is small (see "Resource floors" in README.md).
+    # processors, and a CI runner's disk is small (see "Resource floors" in
+    # docs/accounts-and-profiles.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
     seconds, runner, unread, test_out = {}, "cargo test", [], ""
     if args.test_output:
         (tests, sections, seconds), runner, unread = read_saved_results(args.test_output)
         tests_ok = not unread and not sections and all(s != "FAILED" for s in tests.values())
+        if args.save_times:
+            save_times(args.test_output, args.save_times)
     else:
         nextest = None if args.cargo_test else nextest_version()
         if args.partition and not nextest:
@@ -457,11 +665,18 @@ def main():
                     if os.path.exists(junit):
                         os.remove(junit)
                 partition = ["--partition", args.partition] if args.partition else []
-                tests_ok, test_out = run("test", [cargo(), "nextest", "run", "--locked", "--no-fail-fast",
-                                                  "--profile", NEXTEST_PROFILE, "--color", "never", *partition],
-                                         env=test_env)
-                junit = next((path for path in junits if os.path.exists(path)), None)
+                if time_part:
+                    partition = time_partition(*time_part, args.times, test_env)
                 tests, sections = {}, {}
+                if partition is None:
+                    with open(os.path.join(LOGS, "list.log"), encoding="utf-8", errors="replace") as f:
+                        tests_ok, test_out = False, f.read()
+                else:
+                    tests_ok, test_out = run("test", [cargo(), "nextest", "run", "--locked", "--no-fail-fast",
+                                                      "--profile", NEXTEST_PROFILE, "--color", "never",
+                                                      *partition],
+                                             env=test_env)
+                junit = next((path for path in junits if os.path.exists(path)), None)
                 if junit:
                     with open(junit, encoding="utf-8", errors="replace") as f:
                         try:

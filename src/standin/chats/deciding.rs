@@ -458,7 +458,7 @@ impl NotPosted {
     }
 
     /// Whether the tenant's Work IQ refused the post (HTTP 403).
-    fn refused(self) -> bool {
+    pub(in crate::standin) fn refused(self) -> bool {
         matches!(self.failure, Failure::Policy | Failure::Status(403))
     }
 
@@ -479,9 +479,11 @@ impl NotPosted {
 /// with `create_entity` `/teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`
 /// (see [`channels::reply_in_thread`]). The only code that posts the stand-in's replies in
 /// Teams, and only a [`Reply`], which carries the label (see [`StandIn::reply`]), where the
-/// question was asked: as Teams HTML, `html`, when the writing step wrote it and the
-/// sanitizer let it through (see [`StandIn::write`]), else in plain text. It is sent once and
-/// never retried. Returns the posted message's ID; Work IQ's answer is never kept otherwise.
+/// question was asked, always as Teams HTML (#2825): `html`, when the writing step wrote it
+/// and the sanitizer let it through (see [`StandIn::write`]), else the reply's text as simple
+/// HTML, its paragraphs and line breaks kept (see [`teams_html::template_html`]). It is sent
+/// once and never retried. Returns the posted message's ID; Work IQ's answer is never kept
+/// otherwise.
 pub async fn post_reply(
     client: Option<&Client>,
     asked: &Asked,
@@ -490,13 +492,18 @@ pub async fn post_reply(
 ) -> Result<String, NotPosted> {
     let context = CallContext::local(Purpose::StandIn);
     let body = match html {
-        Some(html) => json!({ "contentType": "html", "content": html }),
-        None => plain(reply.text()),
+        Some(html) => html_body(html),
+        None => html_body(&teams_html::template_html(reply.text())),
     };
     let Some(thread) = &asked.thread else {
         return post_quoting(client, &context, &asked.chat, &asked.id, body).await;
     };
     post_in_thread(client, &context, &asked.chat, thread, body).await
+}
+
+/// A message's body of Teams HTML `html`, sanitized already, as Teams gets it.
+fn html_body(html: &str) -> Value {
+    json!({ "contentType": "html", "content": html })
 }
 
 /// A message's body of plain text `text`, as Teams gets it.
@@ -506,23 +513,37 @@ fn plain(text: &str) -> Value {
 
 /// Posts the owner's own answer `text` where `to` says, as [`post_reply`] posts a reply: in a
 /// chat, quoting the question; in a watched channel, in the question's thread. But as a
-/// command the owner gives (on the profile's budget), with `text` as it is: the owner's words
-/// carry no label, and one that started from the model's draft has it in `text` already (see
-/// [`super::super::answers`]). It is sent once and never retried.
+/// command the owner gives (on the profile's budget), with `text`'s words as they are: the
+/// owner's words carry no label, and one that started from the model's draft has it in `text`
+/// already (see [`super::super::answers`]). It goes as Teams HTML (#2825): `html`, sanitized
+/// already, when the caller has it (a held draft's, see [`super::super::drafts::send`]), else
+/// `text` read as Markdown and sanitized (see [`teams_html::from_markdown`]); in plain text
+/// only when that leaves nothing. It is sent once and never retried.
 /// Returns the posted message's ID.
 pub(in crate::standin) async fn post_owner_answer(
     client: Option<&Client>,
     to: &SendTo,
     text: &str,
+    html: Option<&str>,
 ) -> Result<String, NotPosted> {
     let context = CallContext::command();
+    let body = match html {
+        Some(html) => html_body(html),
+        None => match teams_html::from_markdown(text) {
+            Some(nodes) => html_body(&teams_html::html(&nodes)),
+            None => {
+                eprintln!("stand-in: the owner's answer had no HTML left, so it goes as text");
+                plain(text)
+            }
+        },
+    };
     match to {
         SendTo::Chat { chat, message, .. } => {
-            post_quoting(client, &context, chat, message, plain(text)).await
+            post_quoting(client, &context, chat, message, body).await
         }
         SendTo::Thread {
             channel, thread, ..
-        } => post_in_thread(client, &context, channel, thread, plain(text)).await,
+        } => post_in_thread(client, &context, channel, thread, body).await,
     }
 }
 
@@ -540,6 +561,25 @@ pub(super) async fn post_reaction(
     let change = reactions::set_reaction(&asked.chat, asked.thread.as_ref(), &asked.id, emoji)
         .ok_or(NotPosted::of(Failure::Failed))?;
     post_change(client, &context, &change).await.map(|_| ())
+}
+
+/// Adds `emoji` to the message `message` in the chat `chat`, or in `thread` of the channel
+/// `chat`, as [`post_reaction`] adds one, but as a command the owner gives (on the profile's
+/// budget): their choice to react to a question in the queue instead of replying (see
+/// [`super::super::answers::react`]). It is sent once and never retried.
+pub(in crate::standin) async fn post_owner_reaction(
+    client: Option<&Client>,
+    chat: &str,
+    thread: Option<&Thread>,
+    message: &str,
+    emoji: Emoji,
+) -> Result<(), NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let change = reactions::set_reaction(chat, thread, message, emoji)
+        .ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, &CallContext::command(), &change)
+        .await
+        .map(|_| ())
 }
 
 /// Posts `body` in `thread` of the channel `channel`, with Work IQ's `create_entity`
@@ -726,7 +766,7 @@ mod tests {
         guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
         let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
         let asked = message(id, guest, at, &text, &[]);
-        alice.serve(&messages(guest_chat), list(vec![asked], None));
+        alice.serve(&newest_sent(guest_chat), list(vec![asked], None));
     }
 
     #[tokio::test]
@@ -878,7 +918,7 @@ mod tests {
         alice.serve(CHATS, list(chats, None));
         let text = format!("<p>{QUESTION} And the release after that?</p>");
         let asked = message(id, adele(), at, &text, &[]);
-        alice.serve(&messages(ONE), list(vec![asked], None));
+        alice.serve(&newest_sent(ONE), list(vec![asked], None));
     }
 
     /// The Work IQ tools called so far, in the order of the audit file.
@@ -901,8 +941,8 @@ mod tests {
         alice.at("2026-12-15 09:02").await;
 
         // Adele's question and Megan's first get their replies, each posted once in its own
-        // chat, quoting the question, labeled, in plain text. Megan's second reaches her
-        // daily limit of one reply.
+        // chat, quoting the question, labeled, as simple Teams HTML (#2825). Megan's second
+        // reaches her daily limit of one reply.
         let posts = alice.posts();
         assert_eq!(posts.len(), 2);
         for (post, (chat, question)) in posts.iter().zip([(ONE, "one-2"), (GROUP, "group-1")]) {
@@ -911,9 +951,9 @@ mod tests {
             let body = &post["jsonBody"];
             assert_eq!(body["messageIds"], json!([question]));
             let reply = &body["replyMessage"]["body"];
-            assert_eq!(reply["contentType"], "text");
+            assert_eq!(reply["contentType"], "html");
             let text = reply["content"].as_str().unwrap();
-            assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+            assert!(text.starts_with("<p>Alice Smith's stand-in (AI)"), "{text}");
             assert!(text.contains("4 June"), "{text}");
             assert!(!text.contains(QUESTION), "{text}");
         }
@@ -932,7 +972,16 @@ mod tests {
             ]
         );
         let content = posts[0]["jsonBody"]["replyMessage"]["body"]["content"].as_str();
-        assert_eq!(entries[1].reply.as_deref(), content);
+        let reply = entries[1].reply.as_deref().unwrap();
+        assert_eq!(Some(teams_html::template_html(reply)).as_deref(), content);
+        // The template reply as simple HTML: a paragraph each, its lines apart by <br>.
+        let content = content.unwrap();
+        assert!(
+            content.starts_with("<p>Alice Smith's stand-in (AI)</p><p>")
+                && content.contains(" source<br>Sources: ")
+                && !content.contains('\n'),
+            "{content}"
+        );
         let limited = &entries[3];
         assert_eq!((limited.decision, limited.rule), (Decision::Skip, 4));
         assert!(
@@ -977,7 +1026,7 @@ mod tests {
         alice.serve(CHATS, list(group, None));
         let text = format!("<p><at id=\"0\">Alice</at> {QUESTION} and the build?</p>");
         let again = message("group-4", megan(), "2026-12-15 09:30", &text, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![again], None));
+        alice.serve(&newest_sent(GROUP), list(vec![again], None));
         alice.restart();
         alice.at("2026-12-15 09:32").await;
         let entries = alice.entries();
@@ -1079,7 +1128,8 @@ mod tests {
             if allowed {
                 assert!(matches!(entry.posting, Some(Posting::Posted { .. })));
                 let content = &posts[0]["jsonBody"]["replyMessage"]["body"]["content"];
-                assert_eq!(content.as_str(), Some(reply));
+                let html = teams_html::template_html(reply);
+                assert_eq!(content.as_str(), Some(html.as_str()));
             } else {
                 let Some(Posting::Failed { error, .. }) = &entry.posting else {
                     panic!("expected a held reply, got {:?}", entry.posting);
@@ -1479,15 +1529,15 @@ mod tests {
         assert_eq!(found[0].sender.id, MEGAN);
         assert_eq!(found[0].text, "Alice Smith QUESTION-TEXT Is it on track?");
 
-        // Megan's question gets its reply in its thread, labeled, in plain text. Adele's comes
-        // in the channel's cooldown, as in a chat.
+        // Megan's question gets its reply in its thread, labeled, as simple Teams HTML. Adele's
+        // comes in the channel's cooldown, as in a chat.
         let posts = alice.posts();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0]["parentUrl"], json!(thread("1001")));
         let body = &posts[0]["jsonBody"]["body"];
-        assert_eq!(body["contentType"], "text");
+        assert_eq!(body["contentType"], "html");
         let text = body["content"].as_str().unwrap();
-        assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+        assert!(text.starts_with("<p>Alice Smith's stand-in (AI)"), "{text}");
         assert!(
             text.contains("4 June") && !text.contains(QUESTION),
             "{text}"
@@ -1649,7 +1699,9 @@ mod tests {
             posts,
             [json!({
                 "parentUrl": thread("1001"),
-                "jsonBody": { "body": { "contentType": "text", "content": words } },
+                "jsonBody": {
+                    "body": { "contentType": "html", "content": format!("<p>{words}</p>") },
+                },
             })]
         );
         let tools = tools(&alice);
@@ -1853,7 +1905,7 @@ mod tests {
             "Free for lunch?",
             &[],
         );
-        alice.serve(&messages(ONE), list(vec![first], None));
+        alice.serve(&newest_sent(ONE), list(vec![first], None));
         alice.at("2026-12-15 09:02").await;
 
         alice.restart();
@@ -1868,7 +1920,7 @@ mod tests {
             "And lunch then?",
             &[],
         );
-        alice.serve(&messages(ONE), list(vec![again], None));
+        alice.serve(&newest_sent(ONE), list(vec![again], None));
         alice.at("2026-12-15 09:16").await;
 
         let chats = vec![
@@ -1878,10 +1930,10 @@ mod tests {
         alice.serve(CHATS, list(chats, None));
         let release = "When does the payments release ship?";
         let release = asks("release-1", adele(), "2026-12-15 09:30", release, &[]);
-        alice.serve(&messages(ONE), list(vec![release], None));
+        alice.serve(&newest_sent(ONE), list(vec![release], None));
         let text = "<at id=\"0\">Alice Smith</at> lunch on Friday?";
         let group = asks("group-1", megan(), "2026-12-15 09:31", text, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![group], None));
+        alice.serve(&newest_sent(GROUP), list(vec![group], None));
         alice.at("2026-12-15 09:32").await;
 
         // Back, then away again: a new absence.
@@ -1902,7 +1954,7 @@ mod tests {
             "lunch next week?",
             &[],
         );
-        alice.serve(&messages(ONE), list(vec![next], None));
+        alice.serve(&newest_sent(ONE), list(vec![next], None));
         alice.at("2026-12-15 11:06").await;
 
         let entries = alice.entries();
@@ -1965,9 +2017,10 @@ mod tests {
     /// A question in a Teams chat comes with the messages before it there, and one in a reply
     /// in a watched channel with those before it in its thread, the thread's first message
     /// included, as the poll read them: they reach topic routing and the answer as untrusted
-    /// context, never the grounding check, the writing step or the reply check, and no message
-    /// after the question does. Neither the stand-in's log, nor the watcher's checkpoints and
-    /// poll times, nor the agent's log, nor any other file of the profile keeps them.
+    /// context, never the grounding check, the writing step or the reply check, and so does
+    /// the message after the question in the chat, as context of its own. Neither the
+    /// stand-in's log, nor the watcher's checkpoints and poll times, nor the agent's log, nor
+    /// any other file of the profile keeps them.
     #[tokio::test]
     async fn the_thread_reaches_the_model_and_neither_the_log_nor_the_state_keeps_it() {
         let mut alice = Alice::new();
@@ -2004,7 +2057,7 @@ mod tests {
                 &[],
             ),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let first = "<p>THREAD-ROOT Rollout plan</p>";
         let changed = "2026-12-15 09:01:40";
         let roots = vec![root(
@@ -2043,6 +2096,9 @@ mod tests {
             said_by("Megan Bowen", "THREAD-REPLY Step two is done."),
         ];
         assert_eq!(found[1].before, in_thread);
+        let later = [said_by("Megan Bowen", "THREAD-AFTER")];
+        assert_eq!(found[0].after, later);
+        assert!(found[1].after.is_empty(), "{:?}", found[1].after);
         let answered = [
             ("group-2", Decision::Answer, 8, true),
             ("2002", Decision::Answer, 8, true),
@@ -2072,7 +2128,11 @@ mod tests {
                 assert!(!prompt.contains(QUESTION), "{prompt}");
             }
         }
-        assert!(!prompts.concat().contains("THREAD-AFTER"));
+        assert!(!prompts[5..].concat().contains("THREAD-AFTER"));
+        let after = crate::boundary::wrap("thread after", "Megan Bowen: THREAD-AFTER");
+        for prompt in &prompts[..2] {
+            assert!(prompt.contains(&after), "{prompt}");
+        }
 
         let lines = [alice.logged(), alice.decided()].concat().join("\n");
         assert!(!lines.contains("THREAD-"), "{lines}");
@@ -2099,7 +2159,7 @@ mod tests {
         alice.serve(CHATS, chats("2026-12-15 09:01"));
         let fixed = "<p><at id=\"0\">Alice</at> is it fixed?</p>";
         let asked = message("group-1", adele(), "2026-12-15 09:01", fixed, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![asked.clone()], None));
+        alice.serve(&newest_sent(GROUP), list(vec![asked.clone()], None));
         alice.prompts();
         alice.at("2026-12-15 09:02").await;
 
@@ -2109,7 +2169,7 @@ mod tests {
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0]["jsonBody"]["messageIds"], json!(["group-1"]));
         let content = &posts[0]["jsonBody"]["replyMessage"]["body"]["content"];
-        assert_eq!(content, clarifying);
+        assert_eq!(content, &json!(teams_html::template_html(clarifying)));
         let entries = alice.entries();
         let first = &entries[0];
         assert_eq!(first.decision, Decision::Clarify);
@@ -2135,7 +2195,7 @@ mod tests {
         let answer = message("group-2", adele(), "2026-12-15 09:03", answer, &[]);
         alice.serve(CHATS, chats("2026-12-15 09:03"));
         let group = vec![answer.clone(), posted.clone(), asked.clone()];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         alice.at("2026-12-15 09:04").await;
 
         let found = alice.found().concat();
@@ -2174,7 +2234,7 @@ mod tests {
                      Sources: payments-release: \"What the team knows\" (payments-release)\n\n\
                      Alice Smith can confirm when they're back.";
         let content = &posts[1]["jsonBody"]["replyMessage"]["body"]["content"];
-        assert_eq!(content, reply);
+        assert_eq!(content, &json!(teams_html::template_html(reply)));
 
         let thanks = message(
             "group-3",
@@ -2185,7 +2245,7 @@ mod tests {
         );
         alice.serve(CHATS, chats("2026-12-15 09:05"));
         let group = vec![thanks, answer, posted, asked];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         alice.at("2026-12-15 09:06").await;
         assert!(alice.found().is_empty());
         assert_eq!(alice.entries().len(), 2);
@@ -2200,7 +2260,7 @@ mod tests {
             "<p><at id=\"0\">Alice</at> {QUESTION} When does the payments release ship?</p>"
         );
         let asked = message(id, megan(), at, &text, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![asked], None));
+        alice.serve(&newest_sent(GROUP), list(vec![asked], None));
     }
 
     /// Where Alice's model writes the replies, each is posted as the Teams HTML it wrote, the
@@ -2457,7 +2517,8 @@ mod tests {
         busy(&alice);
         alice.at("2026-12-15 09:02").await;
 
-        let read = |alice: &Alice<FixedOffset>| alice.batches().concat().contains(&messages(GROUP));
+        let read =
+            |alice: &Alice<FixedOffset>| alice.batches().concat().contains(&newest_sent(GROUP));
         assert!(!read(&alice), "{:?}", alice.batches());
         let entries = alice.entries();
         assert!(

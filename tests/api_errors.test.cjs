@@ -152,6 +152,9 @@ async function slowState() {
   for (const [, name] of take("loadState").matchAll(/\b((?:load|render|sync)\w+)\(/g)) {
     if (name !== "loadState") page[name] = async () => {};
   }
+  // Nor how fresh the live parts say they are, or their runs (#2619).
+  page.renderLive = () => {};
+  page.liveRuns = async () => {};
   const busy = lateAnswer();
   answer = busy.answer;
   const loading = page.loadState();

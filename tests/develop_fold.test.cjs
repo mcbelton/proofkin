@@ -121,7 +121,7 @@ async function theHelpIsUnderAbout() {
   for (const hint of hints.filter(inField)) assert.ok(!about.contains(hint), `${hint.id} is below its field`);
   const help = hints.filter((n) => !inField(n));
   assert.deepEqual(help.map((h) => h.id), [
-    "develop-session-hint", "develop-lead-hint", "develop-project-hint", "develop-mode-hint", "develop-follow-hint",
+    "develop-session-hint", "develop-factory-hint", "develop-lead-hint", "develop-project-hint", "develop-mode-hint", "develop-follow-hint",
     "develop-watch-hint",
   ]);
   for (const hint of help) assert.ok(about.contains(hint), `${hint.id} is under About`);
@@ -146,7 +146,7 @@ async function theHelpIsUnderAbout() {
     [true, "h3", "Follow-through"],
   ]);
   const holds = {
-    "What a lead does": ["develop-session-hint"],
+    "What a lead does": ["develop-session-hint", "develop-factory-hint"],
     "Where it runs": ["develop-lead-hint", "develop-project-hint"],
     Changes: ["develop-mode-hint"],
     "Follow-through": ["develop-follow-hint", "develop-watch-hint"],

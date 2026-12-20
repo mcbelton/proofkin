@@ -18,8 +18,8 @@ use crate::factory::blueprint::Budgets;
 use crate::factory::deploy::{self, DeployAsk, Host};
 use crate::factory::lifecycle::{self, LifecycleRequest};
 use crate::factory::release::{self, Asked, Release};
-use crate::factory::store::{DeploymentRecord, DriftWatch, FactoryStore};
-use crate::factory::{RefusalKind, drift, metrics, refusal_kind};
+use crate::factory::store::{DeploymentRecord, DriftWatch, FactoryStore, Lifecycle};
+use crate::factory::{RefusalKind, drift, metrics, observe, refusal_kind};
 use crate::workers::Process;
 
 /// A factory refusal with the status code its contract gives it.
@@ -136,6 +136,7 @@ fn summary(s: &Shared, name: &str) -> Result<Value, ApiError> {
         "active_version": state.active_version,
         "versions": state.versions,
         "replacement": state.replacement,
+        "purge_after": state.purge_after,
         "deployments": state.deployments.iter().map(|d| deployment_view(s, d)).collect::<Vec<_>>(),
     }))
 }
@@ -352,7 +353,9 @@ pub(super) async fn set_lifecycle(
     Json(body): Json<LifecycleRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    known(&FactoryStore::of(&profile), &name)?;
+    let store = FactoryStore::of(&profile);
+    known(&store, &name)?;
+    let was = store.state(&name).ok().flatten().map(|st| st.state);
     let (state, stopped) =
         lifecycle::set(&profile, &name, &body, &profile.name).map_err(refused)?;
     if let Some(supervisor) = &s.info.workers {
@@ -360,7 +363,14 @@ pub(super) async fn set_lifecycle(
             supervisor.stop(worker).await;
         }
     }
-    s.system("info", format!("{name} is {} now", state.state));
+    // A retired agent given its deletion date later stays retired.
+    let line = match (was, &state.purge_after) {
+        (Some(Lifecycle::Retired), Some(after)) => {
+            format!("{name}'s releases, reports and builds go after {after}")
+        }
+        _ => format!("{name} is {} now", state.state),
+    };
+    s.system("info", line);
     s.send(json!({ "type": "factory", "agent": name }));
     Ok(Json(summary(&s, &name)?))
 }
@@ -442,6 +452,77 @@ pub(super) async fn set_watch(
 /// How many days of a drift watch's runs its page shows (its SLO's window).
 const TREND_DAYS: u64 = 28;
 
+/// Turning an agent's failure monitoring on or off. Turning it on answers its estimated
+/// budget impact and changes nothing until it is sent again with `confirm` (and the
+/// `estimate` the owner was shown: if it changed since, the new one is answered again).
+#[derive(Debug, Deserialize)]
+pub(super) struct MonitoringBody {
+    enabled: bool,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    estimate: Option<observe::BudgetImpact>,
+}
+
+pub(super) async fn set_monitoring(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<MonitoringBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let store = FactoryStore::of(&profile);
+    known(&store, &name)?;
+    let (set, status) = {
+        let (profile, name) = (profile.clone(), name.clone());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut set = observe::set(
+                &profile,
+                &name,
+                body.enabled,
+                body.confirm,
+                body.estimate.as_ref(),
+                &profile.name,
+            )?;
+            if set.monitoring.enabled && body.confirm && !set.confirm_needed {
+                // Its first look goes back as far as its estimate did.
+                observe::scan(&profile, &name)?;
+                set.monitoring = observe::monitoring(&FactoryStore::of(&profile), &name)?;
+            }
+            let state = FactoryStore::of(&profile).state(&name)?;
+            let status = observe::status(state.as_ref(), &set.monitoring);
+            Ok((set, status))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(refused)?
+    };
+    if !set.confirm_needed {
+        s.system(
+            "info",
+            if set.monitoring.enabled {
+                format!(
+                    "Failure monitoring of {name} on: {} observation{} so far",
+                    set.monitoring.observations.len(),
+                    if set.monitoring.observations.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )
+            } else {
+                format!("Failure monitoring of {name} off")
+            },
+        );
+        s.send(json!({ "type": "factory", "agent": name }));
+    }
+    Ok(Json(json!({
+        "enabled": set.monitoring.enabled,
+        "confirm_needed": set.confirm_needed,
+        "estimate": set.estimate,
+        "watch_status": status,
+    })))
+}
+
 /// A drift watch for the page: the watch, when it runs next, its last run, its trend (each
 /// run's pass rate over [`TREND_DAYS`] days) and its incidents.
 pub(super) fn watch_view(profile: &crate::profile::Profile, name: &str, w: &DriftWatch) -> Value {
@@ -486,8 +567,8 @@ pub(super) fn watch_view(profile: &crate::profile::Profile, name: &str, w: &Drif
 }
 
 /// Starts the factory's drivers for the owner's agent: sign-off requests for waiting
-/// releases, deployment canaries, drift watches and telemetry. A digital worker owns no
-/// factory of its own.
+/// releases, the trash of deleted agents, deployment canaries, drift watches and telemetry.
+/// A digital worker owns no factory of its own.
 pub(super) fn start(s: &AppState) {
     let profile = &s.info.profile;
     if profile.config.owner.is_some() {
@@ -497,6 +578,13 @@ pub(super) fn start(s: &AppState) {
     let changed: Arc<dyn Fn(&str) + Send + Sync> =
         Arc::new(move |name: &str| shared.send(json!({ "type": "factory", "agent": name })));
     crate::factory::signoff::spawn(FactoryStore::of(profile), s.agent.clone(), changed.clone());
+    // Agents deleted from the web UI go for good once their Undo time ends.
+    tokio::spawn(crate::factory::lifecycle::purge_trash(FactoryStore::of(
+        profile,
+    )));
+    tokio::spawn(watch_gone(FactoryStore::of(profile), s.clone()));
+    // Reads records only: it needs no worker supervisor.
+    tokio::spawn(observe::drive(profile.clone(), changed.clone()));
     if let (Some(supervisor), Ok(key)) = (s.info.workers.clone(), profile.identity()) {
         let host = Arc::new(Host {
             owner: profile.clone(),
@@ -526,5 +614,53 @@ pub(super) fn start(s: &AppState) {
             });
         tokio::spawn(crate::factory::drift::drive(host, changed, notify));
         tokio::spawn(crate::factory::telemetry::drive(profile.clone()));
+    }
+}
+
+/// How often [`watch_gone`] reads the names of the factory's agents.
+const GONE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tells the open pages of each agent that leaves the factory while Proofkin runs, deleted
+/// here or by another process (`proofkin factory delete`): a `factory` event that says
+/// `deleted`, so its list drops it and its open dialog closes. One deleted here is heard of
+/// from its route first. Its deletion is in the audit log, so one made and deleted between
+/// two looks is heard of too.
+async fn watch_gone(store: FactoryStore, s: AppState) {
+    // The names listed now, and the agents of the audit log's lines from `from` (from its end
+    // with `None`), with where they end.
+    let look = |store: FactoryStore, from: Option<u64>| async move {
+        tokio::task::spawn_blocking(move || {
+            let (lines, end) = match from {
+                Some(from) => store.audit_since(from).ok()?,
+                None => (
+                    Vec::new(),
+                    std::fs::metadata(store.audit_path()).map_or(0, |m| m.len()),
+                ),
+            };
+            let names = store.names().ok()?;
+            Some((names, lines, end))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let (mut known, mut read) = match look(store.clone(), None).await {
+        Some((names, _, end)) => (names, Some(end)),
+        None => (Vec::new(), None),
+    };
+    loop {
+        tokio::time::sleep(GONE_LOOK).await;
+        let Some((now, lines, end)) = look(store.clone(), read).await else {
+            continue;
+        };
+        let gone: std::collections::BTreeSet<&String> = known
+            .iter()
+            .chain(lines.iter().map(|l| &l.agent))
+            .filter(|n| !now.contains(n))
+            .collect();
+        for name in gone {
+            s.send(json!({ "type": "factory", "agent": name, "deleted": true }));
+        }
+        (known, read) = (now, Some(end));
     }
 }

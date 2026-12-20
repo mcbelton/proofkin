@@ -10,7 +10,32 @@
 // (right or wrong kind, right or wrong repository), and sees how often triage was right, per
 // kind: those four are all a request offers itself. An ignored one offers Stop ignoring in the
 // Ignored fold, and the row it brings back offers Undo in Ignore's place (#2669). One that came
-// back on its own, when someone asked the owner directly again, says who, how and when. Each
+// back on its own, when someone asked the owner directly again, says who, how and when. One done
+// elsewhere (its pull request merged or closed, its review or assignment gone, #2892) says why
+// and when under its Done elsewhere chip, which says what became of it, and counts nowhere.
+// Each request is a compact row (#2893): what it is about, its state, why it is the owner's
+// (GET /api/inbox's ask), how many hidden characters its text holds, and where, when and in how
+// many messages it was asked. Selecting a row shows its reading pane, with all the rest, beside
+// the list on a wide panel (a container query on the workspace) and under the row on a narrow
+// one. Each list is one tab stop: Up, Down, Home and End move between rows, Enter opens a row's
+// pane and Escape there goes back to it. Requests with the same reason, repository or place,
+// state and triage outcome fold into one group row with their count (#2893), newest first in it,
+// folded when it holds more than 3. A group offers the fix of its cause where there is one (no
+// handler takes pull request reviews there: Add a pr-review handler for the repository…, which
+// only opens the handler dialog, filled in), Snooze all N… and Ignore all, which asks first,
+// sends the group's IDs to POST /api/inbox/bulk and leaves Undo where the group was.
+// Snooze (#2621), from
+// a request's pane, a group or the selection bar, asks until when in one dialog (new activity,
+// an hour, tomorrow or Monday at 09:00, or a time picked), sends the IDs through the same bulk
+// route and leaves an inline Undo where they were; snoozed requests fold apart under Snoozed,
+// each offering Stop snoozing. Its loading, empty ("Nothing waits for you · checked 09:42 ·
+// Teams, GitHub OK", only when every source answered), no-match (with Clear filters) and
+// source-error (an alert naming the source, with Retry) states each look their own (#2621):
+// an error never shows as an empty Inbox. The list shows 50
+// rows or groups at a time, then Show 50 more, which keeps the focus (#2893), and never leaves
+// out a row selected, checked or last used. A live update (loadInbox({ live: true }) from
+// app.js) holds requests that came in behind "N new – show", and while the pointer or the focus
+// is in the list, waits until both have left it, so no row moves or goes under them. Each
 // connected repository's row (Settings › GitHub and the tracker) shows its Inbox settings, and Inbox
 // settings changes them (PUT /api/inbox/repos); a connected repository with no linked folder
 // here gets a row of its own there. A digital worker has no Inbox: the agent refuses it (403),
@@ -30,7 +55,7 @@
 // settings (#2193, GET /api/inbox/assigned-work): whether it takes work in work repositories
 // only, the owner's names on each host and the members that may run each repository's plans,
 // which Change… saves whole (PUT /api/inbox/assigned-work); and each plan it follows through
-// until its pull request merges, with Extend… and Stop. Under each request, the panel shows
+// until its pull request merges, with Extend… and Stop. In each request's reading pane, the panel shows
 // what its handlers did: its follows (GET /api/inbox/follows) with where they stand, their next
 // look and their deadline, Stop and Extend…; and its handlers' runs (GET /api/inbox/runs), each
 // proposal with what became of it by its policy: a practice draft to grade as the stand-in's
@@ -61,6 +86,59 @@ const inboxState = {
   grading: new Map(),
   /** Whether the ignored requests are shown. */
   ignoredOpen: false,
+  /** Whether the snoozed requests are shown (#2621). */
+  snoozedOpen: false,
+  /** What the snooze dialog snoozes (#2621): { ids, what (in words), at (where in the list its
+   * Undo shows), opener (the button that opened it) }; null while it is closed. */
+  snoozing: null,
+  /** Whether the dialog closed on a snooze, whose Undo takes the focus, not its opener. */
+  snoozeSent: false,
+  /** The snoozes whose Undo shows where their rows were (#2621), by their id: { id, ids (the
+   * requests snoozed), at (where in the list), refused (what wasn't snoozed, in words) }. */
+  snoozedUndos: new Map(),
+  snoozeSeq: 0,
+  /** Whether a load the owner waits on runs (#2621): the first, or Retry's. */
+  loading: false,
+  /** Whether the filters or the find hide every request of the list (#2621). */
+  noMatch: false,
+  /** The request whose reading pane shows (#2893), by its id; null for none. */
+  selected: null,
+  /** The row the keyboard was last on, by its data-row (a request's id, or a group's
+   * `group:` id): its list's one tab stop. */
+  cursor: null,
+  /** Whether each group of like requests is open, by its key, once the owner opened or folded
+   * it; until then one of more than INBOX_GROUP_FOLDED_OVER requests is folded. */
+  groupsOpen: new Map(),
+  /** What a group's buttons wait on ("ignore"), and why its last bulk call failed, by its key. */
+  groupBusy: new Map(),
+  groupErrors: new Map(),
+  /** The groups just ignored whose Undo shows where they were, by key: { id, ids (the requests
+   * still ignored), words, at (where in the list), refused (what wasn't ignored, in words) }. */
+  ignoredGroups: new Map(),
+  /** The requests checked for a bulk action (#2893), by id: only those shown in the list stay
+   * checked (see inboxSyncSelection). */
+  checked: new Set(),
+  /** How many requests the toolbar's filters hid at the last draw. */
+  filteredOut: 0,
+  /** The bulk action that runs ("ignore" or "triage"), or "". */
+  bulkBusy: "",
+  /** Why the last bulk call failed, in the agent's words. */
+  bulkError: "",
+  /** What the last bulk call did: { action, results: [{ id, ok, error, headline }] }, or null. */
+  bulkDone: null,
+  /** How many rows or groups the list draws (#2893), those the find hides not counted: a page
+   * of INBOX_PAGE, and another each Show more. */
+  page: 50,
+  /** The rows or groups the list drew and counts in its page, by their data-row, in its order. */
+  pageRows: [],
+  /** The requests the list draws, by id (#2893): those of the first answer, then those the
+   * owner showed with "N new – show". Null until the Inbox loads. */
+  seen: null,
+  /** A live update's GET /api/inbox answer, held while the pointer or the focus is in the list
+   * so its rows don't move under them (#2893); null when none waits. */
+  pending: null,
+  /** Whether the pointer is over the list. */
+  pointer: false,
   /** Whether the address #inbox waits for the panel to show before it brings it into view. */
   showPending: false,
   /** The row's control focus goes back to once it is enabled again: { id, key, fallback }. */
@@ -76,6 +154,8 @@ const inboxState = {
   runs: [],
   follows: [],
   handledError: "",
+  /** Whether GET /api/inbox/runs has answered once: until then `runs` isn't what they did. */
+  runsRead: false,
   /** What a proposal's or a follow's button waits on, by its key (a proposal's `run-n`, a
    * follow's `f-id`, or `hf-id` on its handler's card): "grade", "edit", "sign-off",
    * "decline", "undo", "extend" or "stop". */
@@ -132,20 +212,145 @@ const inboxState = {
   assignedForms: new Map(),
   /** The button that opened the assigned-work settings dialog. */
   assignedOpener: null,
+  /** The proposals whose "Approve and always allow …" the owner ticked (#2623), by key: the
+   * SHA-256 of the change it was ticked on, so a change that changed since shows it unticked. */
+  always: new Map(),
+  /** GET /api/inbox/standing-approvals's answer: { standing, days }; null until it loads. Why
+   * it couldn't be read or a standing approval revoked, in the agent's words; the standing
+   * approvals whose Revoke runs, by id. */
+  standing: null,
+  standingError: "",
+  revoking: new Set(),
   /** Answers older than the last request are dropped. */
   seq: 0,
   reposSeq: 0,
   handlersSeq: 0,
   assignedSeq: 0,
+  standingSeq: 0,
 };
 
-/** Where requests stand, in the order the panel lists them, each with its chip. */
+/** Where requests stand, in the order the panel lists them, each with its chip's status (the
+ * closed set, ui/app/12-status.js) and, beside it, the inbox's own words. */
 const INBOX_STATES = {
-  waiting: { rank: 0, chip: "waiting", text: "Waits for you" },
+  waiting: { rank: 0, chip: "needs_you", text: "Waits for you" },
   new: { rank: 1, chip: "waiting", text: "Not triaged yet" },
   triaged: { rank: 2, chip: "done", text: "Triaged" },
-  ignored: { rank: 3, chip: "skipped", text: "Ignored" },
+  done_elsewhere: { rank: 3, chip: "done", text: "Done elsewhere" },
+  snoozed: { rank: 4, chip: "paused", text: "Snoozed" },
+  ignored: { rank: 5, chip: "skipped", text: "Ignored" },
 };
+
+/** A status chip of the closed set (`key`) and, beside it after a space, `text`, what the inbox
+ * says of the item in its own words, where they say more than the chip. */
+function inboxStatusParts(key, text) {
+  const shown = text && text !== statusEntry(key)?.word && !(key === "needs_you" && text === "Waits for you");
+  return [statusNode(key), ...(shown ? [" ", el("span", { class: "status-detail", text })] : [])];
+}
+
+/** Why a request is done elsewhere (#2892), by its done_elsewhere.reason. */
+const INBOX_DONE_REASONS = {
+  merged: "merged",
+  closed: "closed",
+  review_not_requested: "review no longer requested of you",
+  issue_closed: "issue closed",
+  work_item_closed: "work item closed",
+  unassigned: "no longer assigned to you",
+};
+
+/** A done-elsewhere request's outcome, short, for its row's chip (#2893). */
+const INBOX_DONE_OUTCOMES = {
+  merged: "merged",
+  closed: "closed",
+  review_not_requested: "review not requested",
+  issue_closed: "issue closed",
+  work_item_closed: "work item closed",
+  unassigned: "unassigned",
+};
+
+/** Why a request is the owner's, by its `ask`, for its row's reason chip (#2893). */
+const INBOX_ASKS = {
+  review_request: "Review requested",
+  mention: "Mentions you",
+  assignment: "Assigned to you",
+  direct_message: "Message to you",
+};
+
+/** What a group of like requests is (#2893), by their `ask`. */
+const INBOX_GROUP_NOUNS = {
+  review_request: "review requests",
+  mention: "mentions",
+  assignment: "assignments",
+  direct_message: "messages to you",
+};
+
+/** A group of more than this many requests starts folded (#2893). */
+const INBOX_GROUP_FOLDED_OVER = 3;
+
+/** Where a group's Ignore all and its Undo, and the bulk actions on the checked requests, send
+ * their IDs (#2893): {"action", "ids"}, the action "ignore", "unignore", "triage", "snooze" or
+ * "unsnooze", answered {"results": [{"id", "ok", "error"}]}, a result for each ID. A snooze
+ * says until when too (#2621): {"until"}, a time to come in milliseconds since the Unix epoch,
+ * or "activity" for until there's new activity on the request. */
+const INBOX_BULK_PATH = "/api/inbox/bulk";
+
+/** How many rows or groups the list shows at first, and how many more each Show more adds
+ * (#2893). */
+const INBOX_PAGE = 50;
+
+/** How long an ignored group's Undo shows where the group was. */
+const INBOX_GROUP_UNDO_MS = 10 * 60_000;
+
+/** How long the first load may take before the panel shows it is reading (#2621): a quicker
+ * answer, or a digital worker's refusal, shows no flash of it. */
+const INBOX_LOADING_AFTER_MS = 1000;
+
+/** Whether request `r` is snoozed (#2621): the agent says so with its `snoozed`, { until_ms,
+ * at_ms }, while its snooze holds. An ignored one is ignored. */
+function inboxSnoozed(r) {
+  return Boolean(r.snoozed) && r.state !== "ignored";
+}
+
+/** Until when request `r` is snoozed, in words: "until 09:00", or "until there's new activity"
+ * when its until_ms is null; "" when it isn't snoozed. */
+function inboxSnoozedUntil(r) {
+  const s = r.snoozed;
+  if (!s || typeof s !== "object") return "";
+  return Number.isFinite(s.until_ms) ? `until ${stamp(s.until_ms)}` : "until there's new activity";
+}
+
+/** GET /api/inbox's `answer` with the requests it lists apart as snoozed (#2621) among its
+ * requests, so the panel folds them under Snoozed and counts them nowhere. */
+function inboxWithSnoozed(answer) {
+  const snoozed = Array.isArray(answer?.snoozed) ? answer.snoozed : [];
+  if (!snoozed.length) return answer;
+  const listed = answer.requests ?? [];
+  const ids = new Set(listed.map((r) => r.id));
+  return { ...answer, requests: [...listed, ...snoozed.filter((r) => !ids.has(r.id))], snoozed: [] };
+}
+
+/** When the snooze dialog's `choice` ends, by `now`'s clock (#2621), each in local time:
+ * { until, ms } (until in milliseconds since the Unix epoch, as the bulk route takes it, or
+ * "activity" with ms null), or { error } for a picked time (`picked`, a datetime-local value)
+ * that is missing or isn't after now. */
+function inboxSnoozeUntil(choice, now, picked = "") {
+  if (choice === "activity") return { until: "activity", ms: null };
+  const at = new Date(now);
+  if (choice === "hour") {
+    at.setTime(now + 3_600_000);
+  } else if (choice === "tomorrow" || choice === "monday") {
+    const days = choice === "tomorrow" ? 1 : ((8 - at.getDay()) % 7) || 7;
+    at.setDate(at.getDate() + days);
+    at.setHours(9, 0, 0, 0);
+  } else {
+    if (!picked) return { error: "Pick a date and a time." };
+    // A datetime-local value names no zone: Date reads it as local time.
+    const ms = new Date(picked).getTime();
+    if (!Number.isFinite(ms)) return { error: "Pick a date and a time." };
+    if (ms <= now) return { error: "Pick a time after now." };
+    at.setTime(ms);
+  }
+  return { until: at.getTime(), ms: at.getTime() };
+}
 
 /** What each verdict says a request needs. */
 const INBOX_VERDICTS = { act: "needs action", fyi: "for your information", none: "needs nothing" };
@@ -161,15 +366,43 @@ function inboxShown() {
 
 /** Loads the Inbox into its panel: the requests, and what the handlers did with them (their
  * runs and follows). A digital worker's agent refuses it: the panel stays hidden, and nothing
- * says so. Another failure shows in the panel, in the agent's words. */
-async function loadInbox() {
+ * says so. Another failure shows in the panel, in the agent's words. A `live` update (the page's
+ * refresh, not the owner's action) changes no row while the pointer or the focus is in the list:
+ * its requests wait until both leave it (see inboxCalmEnded). New requests, live or not, wait for
+ * "N new – show" (#2893). The first load says the panel is reading once it takes a while
+ * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). */
+async function loadInbox({ live = false, retry = false } = {}) {
   const seq = ++inboxState.seq;
-  const [inbox, runs, follows] = await Promise.allSettled(["/api/inbox", "/api/inbox/runs", "/api/inbox/follows"].map((path) => api(path)));
+  let timer = null;
+  if (retry) {
+    inboxState.loading = true;
+    inboxDrawStates();
+  } else if (!inboxState.info && inboxState.available && !inboxState.error && typeof setTimeout === "function") {
+    timer = setTimeout(() => {
+      if (seq !== inboxState.seq) return;
+      inboxState.loading = true;
+      renderInbox();
+    }, INBOX_LOADING_AFTER_MS);
+  }
+  const [inbox, runs, follows] = await Promise.allSettled([
+    // The requests update on their collection events (#3181): each read asks for what changed
+    // since the copy kept, and a 304 is nothing changed. The copy keeps the snoozed requests
+    // among the others, as a delta lists them. The runs and follows name no collection: the
+    // Inbox's events read them with it (what the handlers did moves its version), so nothing
+    // reads them, or the Inbox with them, on a timer.
+    readKept("/api/inbox", { list: "requests", whole: inboxWithSnoozed, reread: inboxReread }),
+    readKept("/api/inbox/runs", { list: "runs" }),
+    readKept("/api/inbox/follows", { list: "follows" }),
+  ]);
+  if (timer !== null) clearTimeout(timer);
   if (seq !== inboxState.seq) return;
+  const loading = inboxState.loading;
+  inboxState.loading = false;
   if (inbox.status === "rejected") {
     if (inbox.reason.status === 403) {
       inboxState.available = false;
       inboxState.info = null;
+      inboxState.pending = null;
     } else {
       inboxState.error = `The Inbox can't be read: ${inbox.reason.message}`;
     }
@@ -177,24 +410,113 @@ async function loadInbox() {
     const failed = inboxState.error;
     inboxState.available = true;
     inboxState.error = "";
-    inboxState.info = inbox.value;
-    if (runs.status === "fulfilled") inboxState.runs = runs.value.runs ?? [];
+    const answer = inboxWithSnoozed(inbox.value);
+    if (live && inboxState.info && inboxCalmHeld()) inboxState.pending = answer;
+    else inboxApply(answer);
+    if (runs.status === "fulfilled") {
+      inboxState.runs = runs.value.runs ?? [];
+      inboxState.runsRead = true;
+    }
     const followed = JSON.stringify(inboxState.follows);
     if (follows.status === "fulfilled") inboxState.follows = follows.value.follows ?? [];
     // The handlers' cards in Settings › Inbox list what each follows now.
     if (JSON.stringify(inboxState.follows) !== followed) renderInboxHandlers();
     const refused = [runs, follows].find((answer) => answer.status === "rejected");
     inboxState.handledError = refused ? `What your handlers did can't be read: ${refused.reason.message}` : "";
+    inboxDrawFresh();
     const was = inboxState.shown;
     inboxState.shown = inboxShown();
-    if (inboxState.shown === was && !failed) return;
+    if (inboxState.shown === was && !failed && !loading) return;
   }
   renderInbox();
   if (inboxState.showPending) inboxShowFromHash();
 }
 
+/** Reads the Inbox again on a collection event (#3181): a live update, which moves no row under
+ * the pointer or the focus (#2893). */
+function inboxReread() {
+  return loadInbox({ live: true });
+}
+
+/** Draws from GET /api/inbox's `answer` from now on (#2893). The list keeps drawing the requests
+ * it drew that are still there; one new waits for "N new – show", unless the list had none to
+ * draw: then it draws them all. */
+function inboxApply(answer) {
+  inboxState.info = answer;
+  inboxState.pending = null;
+  const ids = (answer?.requests ?? []).map((r) => r.id);
+  const kept = inboxState.seen ? ids.filter((id) => inboxState.seen.has(id)) : [];
+  inboxState.seen = new Set(kept.length ? kept : ids);
+}
+
+/** Whether the pointer or the focus is in the list (its rows and the Ignored fold), where a live
+ * update waits so no row moves or goes under them (#2893). */
+function inboxCalmHeld() {
+  const rows = $("#inbox-rows");
+  return Boolean(rows) && (inboxState.pointer || rows.contains(document.activeElement));
+}
+
+/** The pointer or the focus left the list: the live update held meanwhile, if any, is drawn now,
+ * once neither is in it. */
+function inboxCalmEnded() {
+  if (!inboxState.pending || inboxCalmHeld()) return;
+  inboxApply(inboxState.pending);
+  inboxState.shown = inboxShown();
+  renderInbox();
+}
+
+/** The ids of the requests the agent listed last that the list doesn't draw yet (#2893). */
+function inboxNewIds() {
+  const latest = inboxState.pending ?? inboxState.info;
+  const seen = inboxState.seen;
+  return seen ? (latest?.requests ?? []).filter((r) => !seen.has(r.id)).map((r) => r.id) : [];
+}
+
+/** "N new – show" over the list while new requests wait (#2893), in a status region that says
+ * so as their count changes. */
+function inboxDrawFresh() {
+  const button = $("#inbox-fresh-show");
+  if (!button) return;
+  const n = inboxNewIds().length;
+  const text = n ? `${n} new – show` : "";
+  button.hidden = !n;
+  if (button.textContent !== text) button.textContent = text;
+}
+
+/** "N new – show": draws the new requests in their places, with any live update held, and
+ * focuses the first of them the list shows (else its tab stop), as the button goes. */
+function inboxShowNew() {
+  const fresh = new Set(inboxNewIds());
+  if (!fresh.size) return;
+  if (inboxState.pending) inboxApply(inboxState.pending);
+  for (const id of fresh) inboxState.seen.add(id);
+  inboxState.shown = inboxShown();
+  renderInbox();
+  const first = [...$("#inbox-list").querySelectorAll("li[data-request]")].find((li) => fresh.has(li.dataset.request));
+  const button = first && (inboxRowShows(first) ? first.querySelector(".inbox-row-open")
+    : first.closest("[data-group]")?.querySelector(".inbox-group-toggle"));
+  const stop = button ?? inboxListButtons($("#inbox-list")).find((b) => b.getAttribute("tabindex") === "0");
+  if (stop) inboxFocusRow(stop.dataset.row);
+  else $("#inbox-h").focus();
+}
+
+/** Show N more: the list draws INBOX_PAGE more rows or groups (#2893). Focus stays on the button
+ * while more are left; the first row it drew becomes the list's tab stop, and gets the focus
+ * once nothing is left and the button goes. */
+function inboxShowMore() {
+  const before = inboxState.pageRows.length;
+  inboxState.page = before + INBOX_PAGE;
+  renderInbox();
+  const first = inboxState.pageRows[before];
+  if (!first) return;
+  inboxState.cursor = first;
+  inboxRove();
+  if ($("#inbox-more").hidden) inboxFocusRow(first);
+}
+
 /** The requests in the order the agent lists them: those waiting first, then those not triaged
- * yet, then the rest, then those ignored; each group asked last first. */
+ * yet, then the rest, then those done elsewhere, then those ignored; each group asked last
+ * first. */
 function inboxSorted(requests) {
   return [...requests].sort(inboxTriageOrder);
 }
@@ -205,11 +527,13 @@ function inboxTriageOrder(a, b) {
 }
 
 /** How many of the handlers' proposals wait for the owner: changes to sign off, and practice
- * drafts not graded yet. */
+ * drafts not graded yet. Those of a request done elsewhere or snoozed (#2621) don't count. */
 function inboxWaitingAnswers() {
   let signOffs = 0;
   let drafts = 0;
+  const done = new Set((inboxState.info?.requests ?? []).filter((r) => r.state === "done_elsewhere" || inboxSnoozed(r)).map((r) => r.id));
   for (const run of inboxState.runs) {
+    if (done.has(run.request)) continue;
     for (const p of run.proposals ?? []) {
       if (p.acted?.status === "asking") signOffs += 1;
       else if (p.acted?.status === "practice" && !p.acted.graded) drafts += 1;
@@ -218,7 +542,9 @@ function inboxWaitingAnswers() {
   return { signOffs, drafts };
 }
 
-/** Draws the panel from what the page knows. Focus that was in a request's row goes back to
+/** Draws the panel from what the page knows, the selected request's reading pane open under its
+ * row (a request no longer listed is no longer selected, and the pane keeps its scroll). Focus
+ * that was in a request's row goes back to
  * the same control of its row drawn again, else to the control the gone one names as its
  * fallback (what a proposal or a follow says it ended as), else to the row's first control, or
  * to the panel's heading once the row is gone; a field disabled while its request runs gets
@@ -227,29 +553,35 @@ function inboxWaitingAnswers() {
 function renderInbox() {
   const panel = $("#inbox-panel");
   if (!panel) return;
+  // The Needs you strip lists the requests that wait on you (ui/app/27-needs-you.js).
+  if (typeof renderNeedsYou === "function") renderNeedsYou();
   const info = inboxState.info;
-  const requests = info?.requests ?? [];
-  panel.hidden = !inboxState.available || (!inboxState.error && (!info || (!info.on && !requests.length)));
+  const all = info?.requests ?? [];
+  // New requests wait for "N new – show" (#2893); the header counts them already.
+  const requests = inboxState.seen ? all.filter((r) => inboxState.seen.has(r.id)) : all;
+  panel.hidden = !inboxState.available || (!inboxState.error && !inboxState.loading && (!info || (!info.on && !all.length)));
   const active = document.activeElement;
-  const row = panel.contains(active) ? active.closest("[data-request]") : null;
+  const row = panel.contains(active) ? active.closest("[data-request], [data-group], [data-group-undo], [data-snooze-undo]") : null;
   const lost = active === document.body || !active?.isConnected;
   const caret = typeof active?.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null;
-  const kept = row ? { id: row.dataset.request, key: active.dataset.inboxFocus, fallback: active.dataset.inboxFallback, caret }
-    : lost ? inboxState.refocus : null;
+  const attr = row ? ["data-request", "data-group", "data-group-undo", "data-snooze-undo"].find((a) => row.hasAttribute(a)) : null;
+  const kept = row ? {
+    attr, id: row.getAttribute(attr), key: active.dataset.inboxFocus, fallback: active.dataset.inboxFallback, caret,
+  } : lost ? inboxState.refocus : null;
   inboxState.refocus = null;
-  $("#inbox-error").textContent = [inboxState.error, inboxState.handledError].filter(Boolean).join(" ");
   const triageError = info?.triage_error;
   const failedTriage = $("#inbox-triage-error");
   failedTriage.hidden = !triageError;
   failedTriage.textContent = triageError ? `Triage couldn't run at its last look, ${stamp(triageError.at_ms)}: ${triageError.error}` : "";
   $("#inbox-off").hidden = !info || info.on;
-  // The toolbar (ui/pane-sections.js) filters and sorts them. Ignored ones fold apart, except
-  // while its Ignored chip is on: then they are listed with the rest.
+  // The toolbar (ui/pane-sections.js) filters and sorts them. Snoozed ones fold apart (#2621), and
+  // so do ignored ones, except while its Ignored chip is on: then they are listed with the rest.
   const sorted = typeof paneSectionShow === "function" ? paneSectionShow("inbox", requests, renderInbox) : inboxSorted(requests);
   const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
-  const open = together ? sorted : sorted.filter((r) => r.state !== "ignored");
+  const snoozed = sorted.filter(inboxSnoozed);
+  const open = sorted.filter((r) => !inboxSnoozed(r) && (together || r.state !== "ignored"));
   const ignored = together ? [] : sorted.filter((r) => r.state === "ignored");
-  const waiting = requests.filter((r) => r.state === "waiting").length;
+  const waiting = all.filter((r) => r.state === "waiting" && !inboxSnoozed(r)).length;
   const { signOffs, drafts } = inboxWaitingAnswers();
   $("#inbox-count").textContent = info ? [
     `${waiting} waiting`,
@@ -257,28 +589,208 @@ function renderInbox() {
     drafts ? `${drafts} ${drafts === 1 ? "draft" : "drafts"} to grade` : null,
   ].filter(Boolean).join(" · ") : "";
   const list = $("#inbox-list");
-  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it.
-  const found = (r) => (typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r));
-  list.replaceChildren(...open.map(found));
-  if (requests.length && !sorted.length) list.append(paneSectionNone());
-  $("#inbox-empty").hidden = !info || requests.length > 0;
+  // A request gone from the Inbox, or filtered out, is no longer selected.
+  if (inboxState.selected && !sorted.some((r) => r.id === inboxState.selected)) inboxState.selected = null;
+  const scroll = inboxState.selected ? $(`#inbox-${inboxState.selected}-reading`)?.scrollTop : 0;
+  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it; a done-elsewhere
+  // one counts in none of its counts (#2892). Like requests fold into a group (#2893), whose
+  // rows the find bar reads as the list's own (data-find-group).
+  const found = (r) => {
+    const row = typeof paneFindTag === "function" ? paneFindTag(inboxRow(r, true), paneFindInboxRecord(r)) : inboxRow(r, true);
+    if (r.state === "done_elsewhere") row.setAttribute("data-find-uncounted", "");
+    return row;
+  };
+  const items = inboxPage(inboxGroups(open).map((g) => (g.requests.length > 1 ? inboxGroupRow(g, found) : found(g.requests[0]))), kept);
+  // An ignored group's Undo shows where the group was, and a snooze's where its rows were.
+  const undos = [
+    ...[...inboxState.ignoredGroups].map(([key, gone]) => [gone.at, () => inboxIgnoredGroupItem(key, gone)]),
+    ...[...inboxState.snoozedUndos.values()].map((s) => [s.at, () => inboxSnoozeUndoItem(s)]),
+  ].sort((a, b) => a[0] - b[0]);
+  for (const [at, item] of undos) items.splice(Math.min(at, items.length), 0, item());
+  list.replaceChildren(...items);
   const fold = $("#inbox-ignored");
   fold.hidden = !ignored.length;
   fold.open = inboxState.ignoredOpen && ignored.length > 0;
   $("#inbox-ignored-summary").textContent = `Ignored (${ignored.length})`;
-  $("#inbox-ignored-list").replaceChildren(...ignored.map(inboxRow));
+  $("#inbox-ignored-list").replaceChildren(...ignored.map((r) => inboxRow(r)));
+  const nap = $("#inbox-snoozed");
+  nap.hidden = !snoozed.length;
+  nap.open = inboxState.snoozedOpen && snoozed.length > 0;
+  $("#inbox-snoozed-summary").textContent = `Snoozed (${snoozed.length})`;
+  $("#inbox-snoozed-list").replaceChildren(...snoozed.map((r) => inboxRow(r)));
+  // A filter that hides a checked request unchecks it (#2893).
+  inboxState.filteredOut = requests.length - sorted.length;
+  inboxSyncSelection();
+  // The filters or the find hide every request the list would show (#2621); its folds may still
+  // hold some.
+  const listed = requests.some((r) => !inboxSnoozed(r) && r.state !== "ignored");
+  const filtering = sorted.length < requests.length || Boolean(inboxFindTest());
+  inboxState.noMatch = listed && filtering && !inboxListIds().shown.length;
+  inboxDrawStates();
+  inboxRove();
+  inboxSyncReading(scroll);
+  inboxDrawFresh();
   renderInboxTallies(info?.tallies ?? {});
   if (!kept) return;
-  const again = panel.querySelector(`[data-request="${kept.id}"]`);
-  const hidden = !again || (fold.contains(again) && !fold.open);
+  const again = panel.querySelector(`[${kept.attr ?? "data-request"}="${kept.id}"]`);
+  const folded = again && !inboxRowShows(again) ? again.closest("[data-group]") : null;
+  const hidden = !again || [fold, nap].some((f) => f.contains(again) && !f.open) || Boolean(folded);
   const find = (key) => (key ? again.querySelector(`[data-inbox-focus="${key}"]`) : null);
-  const target = hidden ? null : find(kept.key) || find(kept.fallback) || again.querySelector("button, a");
+  // A row folded into its group gives focus to the group's toggle.
+  const target = folded ? folded.querySelector(".inbox-group-toggle")
+    : hidden ? null : find(kept.key) || find(kept.fallback) || again.querySelector("button, a");
   if (target?.disabled) {
     inboxState.refocus = kept;
     return;
   }
   (target ?? $("#inbox-h")).focus();
   if (target && kept.caret && target.dataset.inboxFocus === kept.key) target.setSelectionRange?.(...kept.caret);
+}
+
+/** GET /api/inbox's report of the sources that are on (#2621), each { name, checked (when it
+ * last read it, ms, or null), error (why its last read failed, or read only part of it, in the
+ * agent's words, or "") }; none when the agent doesn't report them. When the agent couldn't read
+ * them (`sources_error`), one that stands for them all, with why. */
+function inboxSources(info) {
+  if (info?.sources_error) return [{ name: "The Inbox's sources", checked: null, error: String(info.sources_error) }];
+  const sources = Array.isArray(info?.sources) ? info.sources.filter((s) => s.on !== false) : [];
+  return sources.map((s) => {
+    const error = s.error && typeof s.error === "object" ? s.error.error : s.error;
+    const partial = Boolean(s.error?.partial);
+    return {
+      name: String(s.name ?? s.source ?? "A source"),
+      checked: Number.isFinite(s.checked_ms) ? s.checked_ms : null,
+      error: error ? `${partial ? "read only in part, " : ""}${error}` : "",
+    };
+  });
+}
+
+/** `names` in a sentence: "Teams", "Teams and GitHub", "Teams, mail and GitHub". */
+function inboxAnd(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/** What the Inbox says with nothing to wait for (#2621): "Nothing waits for you · checked 09:42
+ * · Teams, GitHub OK", by `sources` (see inboxSources), the time the newest look, once every
+ * one of them was read. Before then, which weren't read yet: "Nothing here yet: GitHub hasn't
+ * been read yet · checked 09:42 · Teams OK". With no report of them, what fills it. */
+function inboxEmptyWords(sources) {
+  if (!sources.length) {
+    return "Nothing waits for you. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.";
+  }
+  const read = sources.filter((s) => s.checked !== null);
+  const unread = sources.filter((s) => s.checked === null);
+  return [
+    unread.length
+      ? `Nothing here yet: ${inboxAnd(unread.map((s) => s.name))} ${unread.length === 1 ? "hasn't" : "haven't"} been read yet`
+      : "Nothing waits for you",
+    read.length ? `checked ${stamp(Math.max(...read.map((s) => s.checked)))}` : null,
+    read.length ? `${read.map((s) => s.name).join(", ")} OK` : null,
+  ].filter(Boolean).join(" · ");
+}
+
+/** The sources of `failed` (see inboxSources) that couldn't be read, named, each with why. */
+function inboxSourcesErrorWords(failed) {
+  const verb = failed.length === 1 ? "its" : "their";
+  return `${inboxAnd(failed.map((s) => s.name))} couldn't be read at ${verb} last look, so the Inbox may miss what ${failed.length === 1 ? "it holds" : "they hold"}: `
+    + `${failed.map((s) => `${s.name}: ${s.error}`).join("; ")}`;
+}
+
+/** Sets `node`'s text to `text`, only when it changes, so a region (role alert or status) isn't
+ * read out again for nothing. */
+function inboxSetText(node, text) {
+  if (node && node.textContent !== text) node.textContent = text;
+}
+
+/** Draws which of the Inbox's states shows (#2621), each its own: loading (the first load, once
+ * it takes a while, or Retry's); the read's error, or the sources whose last read failed, named
+ * in an alert, with Retry; empty ("Nothing waits for you · checked …"), only when the Inbox was
+ * read and every source answered, so an error never reads as an empty Inbox; and no match, when
+ * the filters or the find hide every request, with Clear filters. */
+function inboxDrawStates() {
+  const info = inboxState.info;
+  const loading = inboxState.loading;
+  const sources = inboxSources(info);
+  const failed = sources.filter((s) => s.error);
+  inboxSetText($("#inbox-loading"), loading ? (info || inboxState.error ? "Reading the Inbox again…" : "Reading your Inbox…") : "");
+  // Cleared while Retry's load runs, so the same error said again is read out again.
+  inboxSetText($("#inbox-error"), loading ? "" : [inboxState.error, inboxState.handledError].filter(Boolean).join(" "));
+  inboxSetText($("#inbox-sources-error"), loading || !failed.length ? "" : inboxSourcesErrorWords(failed));
+  const retry = $("#inbox-retry-row");
+  if (retry) retry.hidden = !inboxState.error && !failed.length;
+  const requests = (info?.requests ?? []).filter((r) => !inboxState.seen || inboxState.seen.has(r.id));
+  const listed = requests.some((r) => !inboxSnoozed(r) && r.state !== "ignored");
+  const empty = $("#inbox-empty");
+  if (empty) {
+    empty.hidden = !info || loading || Boolean(inboxState.error) || failed.length > 0 || listed;
+    if (!empty.hidden) inboxSetText(empty, inboxEmptyWords(sources));
+  }
+  const none = $("#inbox-no-match");
+  if (none) none.hidden = loading || !inboxState.noMatch;
+}
+
+/** Retry: reads the Inbox again, its button saying "Retrying…" meanwhile. Once nothing failed,
+ * the button goes and focus goes to the panel's heading. */
+async function inboxRetry() {
+  const button = $("#inbox-retry");
+  await busyButton(button, "Retrying…", () => loadInbox({ retry: true }));
+  if ($("#inbox-retry-row").hidden && (document.activeElement === button || !document.activeElement?.isConnected)) $("#inbox-h").focus();
+}
+
+/** Clear filters: turns the toolbar's filters off and clears the find, so every request shows
+ * again; focus goes to the list's tab stop. */
+function inboxClearFilters() {
+  if (typeof paneSectionsBars !== "undefined") paneSectionsBars.get("inbox")?.clear();
+  if (typeof paneFindClear === "function") paneFindClear();
+  renderInbox();
+  const stop = inboxListButtons($("#inbox-list")).find((b) => b.getAttribute("tabindex") === "0");
+  if (stop) inboxFocusRow(stop.dataset.row);
+  else $("#inbox-h").focus();
+}
+
+/** Whether the find's test `hides` (see inboxFindTest) hides list item `li`: a request's row it
+ * doesn't match, or a group none of whose rows it matches. */
+function inboxFindHides(li, hides) {
+  if (!li.hasAttribute("data-find-group")) return hides(li);
+  return [...li.querySelectorAll("li[data-request]")].every(hides);
+}
+
+/** The rows and groups of `items` the list draws (#2893): the first inboxState.page of those the
+ * find bar keeps, with those it hides among them, and further as far as the last that holds the
+ * selected, focused (`kept`), checked or keyboard's row, so paging never takes one of those away.
+ * A group the find hides every row of is hidden too, as the find hides a row; its rows still
+ * count in the find's counts. Keeps which it counted in inboxState.pageRows, and draws Show more
+ * for the rest. */
+function inboxPage(items, kept) {
+  const hides = inboxFindTest();
+  const nested = (li) => [...li.querySelectorAll("li[data-request]")];
+  const keeps = (li) => !hides || !inboxFindHides(li, hides);
+  const rowOf = (li) => (li.hasAttribute("data-group") ? `group:${li.dataset.group}` : li.dataset.request);
+  const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked].filter(Boolean));
+  if (kept?.attr === "data-request") held.add(kept.id);
+  if (kept?.attr === "data-group") held.add(`group:${kept.id}`);
+  let last = -1;
+  items.forEach((li, i) => {
+    if (held.has(rowOf(li)) || nested(li).some((row) => held.has(row.dataset.request))) last = i;
+  });
+  const drawn = [];
+  const rows = [];
+  let total = 0;
+  items.forEach((li, i) => {
+    const counted = keeps(li);
+    if (li.hasAttribute("data-find-group")) li.classList.toggle("pane-find-miss", !counted);
+    if (counted) total += 1;
+    if (rows.length >= inboxState.page && i > last) return;
+    drawn.push(li);
+    if (counted) rows.push(rowOf(li));
+  });
+  inboxState.page = Math.max(inboxState.page, rows.length);
+  inboxState.pageRows = rows;
+  const left = total - rows.length;
+  $("#inbox-more").hidden = left <= 0;
+  $("#inbox-more-count").textContent = left > 0 ? `Showing ${rows.length} of ${total}` : "";
+  $("#inbox-more-show").textContent = left > 0 ? `Show ${Math.min(INBOX_PAGE, left)} more` : "Show more";
+  return drawn;
 }
 
 /** How often triage was right, per kind, by the owner's grades. */
@@ -301,9 +813,15 @@ function inboxTriageWords(t) {
   return `Triage: ${what}${t.repo ? ` in ${t.repo}` : ""}. ${t.confidence}% sure, ${by}, ${stamp(t.at_ms)}.`;
 }
 
-/** The status chip's words for `r`: one triaged before that waits to be triaged again says so. */
+/** The status chip's words for `r`: one triaged before that waits to be triaged again says so,
+ * and one done elsewhere says what became of it ("Done elsewhere: merged"). */
 function inboxStateText(r) {
+  if (inboxSnoozed(r)) return ["Snoozed", inboxSnoozedUntil(r)].filter(Boolean).join(" ");
   if (r.state === "new" && r.triage) return "To triage again";
+  const outcome = r.done_elsewhere?.reason;
+  if (r.state === "done_elsewhere" && Object.hasOwn(INBOX_DONE_OUTCOMES, outcome ?? "")) {
+    return `Done elsewhere: ${INBOX_DONE_OUTCOMES[outcome]}`;
+  }
   return INBOX_STATES[r.state]?.text ?? r.state;
 }
 
@@ -320,6 +838,15 @@ function inboxBackWords(back) {
   const how = INBOX_BACK_KINDS[back.kind];
   const when = Number.isFinite(back.at_ms) ? `, ${stamp(back.at_ms)}` : "";
   return `Back: ${back.by || "Someone"} asked you again${how ? ` ${how}` : ""}${when}`;
+}
+
+/** Why a request is done elsewhere, in a line: what became of what it is about, and when
+ * ("Done elsewhere: github.com/acme/app#8 merged 14:02"), from its done_elsewhere
+ * { reason, ref, at }, `at` in RFC 3339. */
+function inboxDoneElsewhereWords(done) {
+  const reason = INBOX_DONE_REASONS[done.reason] ?? String(done.reason ?? "").replaceAll("_", " ");
+  const at = typeof done.at === "string" ? Date.parse(done.at) : NaN;
+  return `Done elsewhere: ${[done.ref, reason, Number.isFinite(at) ? stamp(at) : null].filter(Boolean).join(" ")}`;
 }
 
 /** The owner's grade `g` of a triage in a line, with the kind they said was right. */
@@ -342,22 +869,785 @@ function inboxHold(button, held, busy = false) {
   return button;
 }
 
-/** Request `r`'s row: what it is about and its state; who sent its newest message and what
- * Proofkin checked of them, apart from what they wrote; where and when it was asked, and why it
- * came back from the ignored ones; what they wrote, folded; its triage and why, and the owner's
- * grade; then Open, Ignore (Stop ignoring once ignored, Undo once the owner stopped ignoring it),
- * Triage again and Grade…, all it offers itself; then what its handlers did with it. */
-function inboxRow(r) {
+/** Request `r`'s row, compact (#2893): one button that selects it, saying what it is about, why
+ * it is the owner's (its reason chip), how many hidden characters its text holds, where and when
+ * it was asked and in how many messages, and its state or, done elsewhere, its outcome; then,
+ * while it is selected, its reading pane (see inboxReading). A row of the list (`pickable`, not
+ * the Ignored fold's) has a checkbox before it, for the bulk actions (see inboxSyncSelection). */
+function inboxRow(r, pickable = false) {
   const id = `inbox-${r.id}`;
-  const busy = inboxState.busy.get(r.id);
-  const t = r.triage;
-  const look = INBOX_STATES[r.state] ?? INBOX_STATES.new;
-  const place = r.places.reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
+  const look = inboxSnoozed(r) ? INBOX_STATES.snoozed : INBOX_STATES[r.state] ?? INBOX_STATES.new;
+  const place = inboxNewestPlace(r);
+  const count = r.item_count ?? 1;
   const meta = [
     place ? `${place.source_name} in ${place.where}` : null,
     stamp(r.asked_ms),
-    r.item_count > 1 ? `${r.item_count} messages` : null,
+    `${count} ${count === 1 ? "message" : "messages"}`,
   ].filter(Boolean).join(" · ");
+  const selected = inboxState.selected === r.id;
+  const reason = Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
+  // Rule 12 (e2e/ux/untrusted.mjs): the count shows on the row, without opening anything.
+  const hidden = r.text ? mdHiddenCount(r.text) : 0;
+  const open = el("button", {
+    type: "button", class: "inbox-row-open", "data-inbox-focus": "row", "data-row": r.id,
+    "aria-expanded": selected ? "true" : "false", "aria-controls": selected ? `${id}-reading` : null,
+    onclick: () => inboxToggleRow(r.id),
+  },
+    el("span", { class: "inbox-row-top" },
+      el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(r.headline || "No subject")),
+      ...inboxStatusParts(look.chip, inboxStateText(r))),
+    el("span", { class: "inbox-row-sub" },
+      reason ? el("span", { class: "badge neutral inbox-reason", text: reason }) : null,
+      hidden ? el("span", { class: "badge warn inbox-row-hidden", text: `${hidden} hidden character${hidden === 1 ? "" : "s"}` }) : null,
+      el("span", { class: "inbox-row-meta" }, ...wholeWords(meta))));
+  return el("li", { class: "task inbox-request", "data-request": r.id, "aria-labelledby": `${id}-title` },
+    pickable ? el("div", { class: "inbox-row-line" }, inboxPickBox(r.id, `Select ${r.headline || "No subject"}`), open) : open,
+    selected ? inboxReading(r) : null);
+}
+
+/** The checkbox that checks row `row` (a request's id, or "group:" and a group's) for the bulk
+ * actions (#2893), named `label`; inboxSyncSelection sets whether it is checked. */
+function inboxPickBox(row, label) {
+  return el("input", {
+    type: "checkbox", class: "inbox-pick", "data-inbox-focus": "pick", "data-pick-row": row, "aria-label": label,
+    onchange: (e) => inboxPickChanged(e.currentTarget),
+  });
+}
+
+/** Where request `r` was asked last: its newest place, or null. */
+function inboxNewestPlace(r) {
+  return (r.places ?? []).reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
+}
+
+/** Which group of like requests `r` is in (#2893): the same reason, repository (or, with none,
+ * place), state and triage outcome (or, done elsewhere, what became of it). { key, repo, place }:
+ * the repository it is for, if any, and where it was asked in words ("widgets"). */
+function inboxGroupOf(r) {
+  const repo = r.triage?.repo || r.account || null;
+  const place = inboxNewestPlace(r);
+  const outcome = r.state === "done_elsewhere" ? `done:${r.done_elsewhere?.reason ?? ""}`
+    : r.triage ? `${r.triage.verdict}:${r.triage.kind ?? ""}` : "untriaged";
+  const where = repo ?? (place ? `${place.source}:${place.where}` : "");
+  return {
+    key: JSON.stringify([r.ask ?? "", where, r.state, outcome]),
+    repo,
+    place: repo ? repo.split("/").filter(Boolean).pop() ?? repo : place?.where ?? "",
+  };
+}
+
+/** A group key's id, for the page's ids and data attributes: "g" and its FNV-1a hash. */
+function inboxGroupId(key) {
+  let hash = 0x811c9dc5;
+  for (const ch of key) hash = Math.imul(hash ^ ch.codePointAt(0), 0x01000193) >>> 0;
+  return `g${hash.toString(16)}`;
+}
+
+/** `requests`, as listed, in groups of like requests (see inboxGroupOf): each { key, id, repo,
+ * place, requests } where its first request is listed, its requests newest first. */
+function inboxGroups(requests) {
+  const groups = new Map();
+  for (const r of requests) {
+    const of = inboxGroupOf(r);
+    if (!groups.has(of.key)) groups.set(of.key, { ...of, id: inboxGroupId(of.key), requests: [] });
+    groups.get(of.key).requests.push(r);
+  }
+  const all = [...groups.values()];
+  for (const g of all) g.requests.sort((a, b) => b.asked_ms - a.asked_ms);
+  return all;
+}
+
+/** What triage said of the requests of a group like `r`'s, in words, for its row; none for one
+ * done elsewhere or not triaged, whose chip says it. */
+function inboxGroupOutcome(r) {
+  const t = r.triage;
+  if (r.state === "done_elsewhere" || !t) return null;
+  if (t.verdict !== "act") return INBOX_VERDICTS[t.verdict] ?? null;
+  if (t.kind) return `needs action: ${t.kind}`;
+  return r.ask === "review_request" ? "no handler takes pull request reviews there" : "no handler takes them there";
+}
+
+/** Group `g`'s requests in words: "17 review requests in widgets". */
+function inboxGroupWhat(g) {
+  const noun = INBOX_GROUP_NOUNS[g.requests[0].ask] ?? "requests";
+  return `${g.requests.length} ${noun}${g.place ? ` in ${g.place}` : ""}`;
+}
+
+/** The pull request review handler made already, if the handlers are known: the one made from
+ * the built-in, or of its kind. */
+function inboxPrReviewHandler() {
+  return (inboxState.handlers?.handlers ?? []).find((h) => h.builtin === INBOX_PR_REVIEW || h.kind === INBOX_PR_REVIEW) ?? null;
+}
+
+/** The fix group `g`'s cause has, as its button says it, or null. Review requests no handler
+ * takes in a repository: a pull request review handler for it (to add, or to change once one is
+ * made), unless the agent offers no such built-in. */
+function inboxGroupFix(g) {
+  const r = g.requests[0];
+  const t = r.triage;
+  if (!g.repo || r.ask !== "review_request" || r.state === "done_elsewhere" || t?.verdict !== "act" || t.kind) return null;
+  const made = inboxPrReviewHandler();
+  if (made) return `Change the ${made.kind} handler for ${g.place}…`;
+  if (inboxState.handlers && !inboxBuiltin(INBOX_PR_REVIEW)) return null;
+  return `Add a ${INBOX_PR_REVIEW} handler for ${g.place}…`;
+}
+
+/** Whether group `g` shows its rows: as the owner left it, else while it holds at most
+ * INBOX_GROUP_FOLDED_OVER requests or the selected one. */
+function inboxGroupOpen(g) {
+  const chosen = inboxState.groupsOpen.get(g.key);
+  if (chosen !== undefined) return chosen;
+  return g.requests.length <= INBOX_GROUP_FOLDED_OVER || g.requests.some((r) => r.id === inboxState.selected);
+}
+
+/** Group `g`'s row (#2893): its checkbox, which checks its requests the list shows; a button that
+ * folds and opens it, saying how many requests of which
+ * reason, where, and what triage said of them, with their state chip (a done-elsewhere group's
+ * says what became of them, as its rows' do); the fix of its cause, if it has one, and Ignore
+ * all; why its last bulk call failed; then its rows, `row` drawing each, newest first. */
+function inboxGroupRow(g, row) {
+  const id = `inbox-${g.id}`;
+  const first = g.requests[0];
+  const look = INBOX_STATES[first.state] ?? INBOX_STATES.new;
+  const open = inboxGroupOpen(g);
+  const busy = inboxState.groupBusy.get(g.key);
+  const outcome = inboxGroupOutcome(first);
+  const title = `${inboxGroupWhat(g)}${outcome ? ` · ${outcome}` : ""}`;
+  const fix = inboxGroupFix(g);
+  const button = (key, text, attrs) => inboxHold(el("button", {
+    type: "button", class: "btn small", "data-inbox-focus": key, "aria-describedby": `${id}-title`, ...attrs,
+  }, text), Boolean(busy), busy === key);
+  const toggle = el("button", {
+    type: "button", class: "inbox-group-toggle", "data-inbox-focus": "toggle", "data-row": `group:${g.id}`,
+    "aria-expanded": open ? "true" : "false", "aria-controls": `${id}-rows`,
+    onclick: () => inboxToggleGroup(g),
+  },
+    el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(title)),
+    ...inboxStatusParts(look.chip, inboxStateText(first)));
+  return el("li", { class: "task inbox-group", "data-group": g.id, "data-find-group": "", "aria-labelledby": `${id}-title` },
+    el("div", { class: "inbox-group-head" },
+      inboxPickBox(`group:${g.id}`, `Select the ${inboxGroupWhat(g)}`),
+      toggle,
+      el("div", { class: "task-actions" },
+        fix ? button("fix", fix, {
+          title: "Opens the handler dialog filled in for this repository: nothing is saved until you save it",
+          onclick: (e) => inboxFixGroup(g, e.currentTarget),
+        }) : null,
+        first.state === "ignored" || first.state === "done_elsewhere" ? null : button("snooze", `Snooze all ${g.requests.length}…`, {
+          title: "Put every request of this group away until a time you choose, or until there's new activity: Undo brings them back",
+          onclick: (e) => inboxSnoozeGroup(g, e.currentTarget),
+        }),
+        button("ignore", busy === "ignore" ? "Ignoring…" : `Ignore all ${g.requests.length}`, {
+          title: "Ignore every request of this group: each stays ignored until someone asks you directly again or you stop ignoring it",
+          onclick: () => inboxIgnoreGroup(g),
+        }))),
+    el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.groupErrors.get(g.key) ?? "" }),
+    el("ol", { class: "task-list inbox-group-rows", id: `${id}-rows`, "aria-labelledby": `${id}-title`, hidden: !open },
+      ...g.requests.map(row)));
+}
+
+/** Folds group `g`, or opens it. Folded, it is no longer read from: its selected request isn't. */
+function inboxToggleGroup(g) {
+  const open = !inboxGroupOpen(g);
+  inboxState.groupsOpen.set(g.key, open);
+  if (!open && g.requests.some((r) => r.id === inboxState.selected)) inboxState.selected = null;
+  inboxState.cursor = `group:${g.id}`;
+  renderInbox();
+}
+
+/** Opens the handler dialog for group `g`'s fix (see inboxGroupFix), from `button`: Add a
+ * handler with the pull request review built-in picked, or the one made already to change, with
+ * the group's repository named in each of its actions' policies. It saves nothing: the owner
+ * does, with the dialog's own button. The handlers are read first if the page hasn't yet. */
+async function inboxFixGroup(g, button) {
+  if (buttonBusy(button)) return;
+  inboxState.groupErrors.delete(g.key);
+  if (!inboxState.handlers) await busyButton(button, "Opening…", loadInboxHandlers);
+  if (!inboxState.handlers) {
+    inboxState.groupErrors.set(g.key, inboxState.handlersError || "Your Inbox actions can't be read.");
+    renderInbox();
+    return;
+  }
+  const made = inboxPrReviewHandler();
+  await openInboxHandler(made?.kind ?? null, button, made ? null : INBOX_PR_REVIEW);
+  if ($("#inbox-handler-dialog").open) inboxHandlerFillRepo(g.repo);
+}
+
+/** Sends `action` ("ignore", "unignore", "triage", "snooze" or "unsnooze") for the requests `ids`
+ * in one call, with `more` in its body (a snooze's until): a result for each, { id, ok, error },
+ * in the order of `ids`; one the agent didn't answer for is refused. */
+async function inboxBulk(action, ids, more = {}) {
+  const answer = await api(INBOX_BULK_PATH, { method: "POST", body: JSON.stringify({ action, ids, ...more }) });
+  const results = new Map((answer?.results ?? []).map((x) => [x.id, x]));
+  return ids.map((id) => results.get(id) ?? { id, ok: false, error: "the agent didn't answer for it" });
+}
+
+/** The requests of `refused` (bulk results) that weren't `done` ("ignored"), each with why, in
+ * the agent's words: three at most, then how many more. */
+function inboxRefusedWords(refused, done) {
+  const requests = inboxState.info?.requests ?? [];
+  const named = refused.slice(0, 3).map((x) => {
+    const r = requests.find((q) => q.id === x.id);
+    return `${r?.headline || x.id}: ${x.error || "refused"}`;
+  });
+  const more = refused.length > 3 ? `; and ${refused.length - 3} more` : "";
+  return `${refused.length} couldn't be ${done}: ${named.join("; ")}${more}.`;
+}
+
+/** Ignores every request of group `g`, once the owner says so, naming how many: in one call
+ * (INBOX_BULK_PATH), its button saying "Ignoring…" meanwhile. Where the group was, Undo then
+ * shows for those ignored, with focus on it, and those the agent refused are named there with
+ * why; when it refused them all, or the call failed, the group says why. */
+async function inboxIgnoreGroup(g) {
+  if (inboxState.groupBusy.has(g.key)) return;
+  const what = inboxGroupWhat(g);
+  const yes = await confirmDialog({
+    title: `Ignore all ${what}?`,
+    body: "Each stays ignored, under Ignored, until someone asks you directly again or you stop ignoring it. Undo brings them back.",
+    confirm: `Ignore all ${g.requests.length}`,
+    irreversible: true,
+  });
+  if (!yes) return;
+  const ids = g.requests.map((r) => r.id);
+  const at = [...$("#inbox-list").children].findIndex((li) => li.dataset.group === g.id);
+  inboxState.groupBusy.set(g.key, "ignore");
+  inboxState.groupErrors.delete(g.key);
+  renderInbox();
+  let results = null;
+  try {
+    results = await inboxBulk("ignore", ids);
+  } catch (err) {
+    inboxState.groupErrors.set(g.key, `Couldn't ignore them: ${err.message}`);
+  }
+  inboxState.groupBusy.delete(g.key);
+  const ignored = (results ?? []).filter((x) => x.ok).map((x) => x.id);
+  const refused = (results ?? []).filter((x) => !x.ok);
+  const said = refused.length ? inboxRefusedWords(refused, "ignored") : "";
+  for (const id of ignored) {
+    inboxState.grading.delete(id);
+    inboxState.unignored.delete(id);
+    inboxState.errors.delete(id);
+    if (inboxState.selected === id) inboxState.selected = null;
+  }
+  if (ignored.length) {
+    const before = inboxState.ignoredGroups.get(g.key);
+    inboxState.ignoredGroups.set(g.key, {
+      id: g.id, ids: [...new Set([...(before?.ids ?? []), ...ignored])], at: Math.max(0, at), refused: said,
+    });
+  } else if (said) {
+    inboxState.groupErrors.set(g.key, said);
+  }
+  if (results) await loadInbox();
+  renderInbox();
+  if (!ignored.length) return;
+  const host = $(`#inbox-list [data-group-undo="${g.id}"]`);
+  offerUndo({
+    key: `inbox-group:${g.key}`, host, what: `Ignored ${what}`, ms: INBOX_GROUP_UNDO_MS,
+    restore: () => inboxUnignoreGroup(g.key),
+    undone: () => {
+      inboxState.ignoredGroups.delete(g.key);
+      renderInbox();
+      const back = $(`#inbox-list [data-row="group:${g.id}"]`) ?? $(`#inbox-list [data-row="${ignored[0]}"]`);
+      if (back) inboxFocusRow(back.dataset.row);
+    },
+    gone: () => {
+      inboxState.ignoredGroups.delete(g.key);
+      renderInbox();
+    },
+    focusAfter: () => $("#inbox-h"),
+  });
+  host?.querySelector("[data-undo]")?.focus();
+}
+
+/** An ignored group's Undo (see inboxIgnoreGroup): stops ignoring the requests it still holds
+ * in one call, then reads the Inbox again. Those the agent refused stay in it, and its error
+ * names them. */
+async function inboxUnignoreGroup(key) {
+  const ignored = inboxState.ignoredGroups.get(key);
+  if (!ignored) return;
+  const results = await inboxBulk("unignore", ignored.ids);
+  const refused = results.filter((x) => !x.ok);
+  ignored.ids = refused.map((x) => x.id);
+  ignored.refused = "";
+  await loadInbox();
+  renderInbox();
+  if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
+}
+
+/** Where ignored group `ignored` was: its Undo, while it shows, and what wasn't ignored. */
+function inboxIgnoredGroupItem(key, ignored) {
+  return el("li", { class: "inbox-group-undo empty", "data-group-undo": ignored.id },
+    undoOffered(`inbox-group:${key}`),
+    ignored.refused ? el("p", { class: "form-error", role: "alert", text: ignored.refused }) : null);
+}
+
+// ---------- Snooze (#2621) ----------
+// The reading pane's Snooze…, a group's Snooze all N… and the bulk bar's Snooze N requests… open
+// one dialog that asks until when; it sends the IDs in one bulk call, and an inline Undo shows
+// where their rows were. Snoozed requests fold apart under Snoozed, whose rows offer Stop snoozing.
+
+/** Where in the list the item `test` picks is (a row, or a group holding it): its index, else 0. */
+function inboxListAt(test) {
+  return Math.max(0, [...$("#inbox-list").children].findIndex(test));
+}
+
+/** Whether list item `li` is request `id`'s row, or a group holding it. */
+function inboxHolds(li, id) {
+  return li.dataset.request === id || Boolean(li.querySelector?.(`[data-request="${id}"]`));
+}
+
+/** The reading pane's Snooze…: the snooze dialog for request `r`, opened from `opener`. */
+function inboxSnoozeOne(r, opener) {
+  inboxOpenSnooze({ ids: [r.id], what: `“${r.headline || "No subject"}”`, at: inboxListAt((li) => inboxHolds(li, r.id)), opener });
+}
+
+/** A group's Snooze all N…: the snooze dialog for every request of group `g`. */
+function inboxSnoozeGroup(g, opener) {
+  inboxOpenSnooze({ ids: g.requests.map((r) => r.id), what: inboxGroupWhat(g), at: inboxListAt((li) => li.dataset.group === g.id), opener });
+}
+
+/** The bulk bar's Snooze N requests…: the snooze dialog for the checked requests the list shows,
+ * and no other (#2893); its Undo shows where the first of them was. */
+function inboxSnoozeChecked(opener) {
+  if (inboxState.bulkBusy || buttonBusy(opener)) return;
+  inboxSyncSelection();
+  const ids = inboxListIds().shown.filter((id) => inboxState.checked.has(id));
+  if (!ids.length) return;
+  inboxOpenSnooze({
+    ids, what: `${ids.length} ${ids.length === 1 ? "request" : "requests"}`, at: inboxListAt((li) => inboxHolds(li, ids[0])),
+    opener, bulk: true,
+  });
+}
+
+/** The snooze dialog's Until radios. */
+function inboxSnoozeRadios() {
+  return [...document.querySelectorAll('#inbox-snooze-dialog input[name="inbox-snooze-until"]')];
+}
+
+/** Shows the dialog's date and time field only while A time you pick is chosen. */
+function inboxSnoozeSyncPick() {
+  $("#inbox-snooze-at-field").hidden = !$("#inbox-snooze-pick").checked;
+}
+
+/** Clears the snooze dialog's errors. */
+function inboxSnoozeClearErrors() {
+  for (const node of document.querySelectorAll("#inbox-snooze-form .form-error")) node.textContent = "";
+  $("#inbox-snooze-at").removeAttribute("aria-invalid");
+}
+
+/** Opens the snooze dialog for `target` (see inboxState.snoozing): Tomorrow at 09:00 chosen,
+ * focus on it. */
+function inboxOpenSnooze(target) {
+  const dialog = $("#inbox-snooze-dialog");
+  if (!dialog || dialog.open) return;
+  inboxState.snoozing = target;
+  inboxState.snoozeSent = false;
+  const n = target.ids.length;
+  $("#inbox-snooze-dialog-h").textContent = n === 1 ? "Snooze a request" : `Snooze ${n} requests`;
+  $("#inbox-snooze-what").textContent = `Snoozes ${target.what}.`;
+  inboxSnoozeClearErrors();
+  for (const radio of inboxSnoozeRadios()) radio.checked = radio.value === "tomorrow";
+  $("#inbox-snooze-at").value = "";
+  inboxSnoozeSyncPick();
+  dialog.showModal();
+  $("#inbox-snooze-tomorrow").focus();
+}
+
+/** Snoozes what the dialog snoozes until the time chosen, in one bulk call (INBOX_BULK_PATH), its
+ * button saying "Snoozing…" meanwhile. A picked time that is missing or past is said under its
+ * field, sending nothing; a failed call, or one refusing them all, in the dialog, which keeps
+ * what was chosen. Then the dialog closes and Undo shows where their rows were, with focus on it,
+ * naming until when, and those the agent refused with why. */
+async function submitInboxSnooze(e) {
+  e.preventDefault();
+  const save = $("#inbox-snooze-save");
+  const target = inboxState.snoozing;
+  if (!target || save.disabled || buttonBusy(save)) return;
+  inboxSnoozeClearErrors();
+  const choice = inboxSnoozeRadios().find((radio) => radio.checked)?.value ?? "tomorrow";
+  const when = inboxSnoozeUntil(choice, Date.now(), $("#inbox-snooze-at").value);
+  if (when.error) {
+    const field = $("#inbox-snooze-at");
+    $("#inbox-snooze-at-error").textContent = when.error;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+    return;
+  }
+  if (target.bulk) {
+    // Only those still checked and shown: a live update may have hidden or unchecked some while
+    // the dialog was open, as inboxBulkAct rechecks after its confirmation.
+    inboxSyncSelection();
+    const still = new Set(inboxListIds().shown.filter((id) => inboxState.checked.has(id)));
+    const ids = target.ids.filter((id) => still.has(id));
+    if (!ids.length) {
+      $("#inbox-snooze-error").textContent = "None of these requests is selected and shown any more: nothing was snoozed.";
+      return;
+    }
+    if (ids.length < target.ids.length) {
+      target.ids = ids;
+      target.what = `${ids.length} ${ids.length === 1 ? "request" : "requests"}`;
+    }
+  }
+  let results;
+  try {
+    results = await busyButton(save, "Snoozing…", () => inboxBulk("snooze", target.ids, { until: when.until }));
+  } catch (err) {
+    showRequestError($("#inbox-snooze-error"), err);
+    return;
+  }
+  const snoozed = results.filter((x) => x.ok).map((x) => x.id);
+  const refused = results.filter((x) => !x.ok);
+  if (!snoozed.length) {
+    $("#inbox-snooze-error").textContent = inboxRefusedWords(refused, "snoozed");
+    return;
+  }
+  for (const id of snoozed) {
+    inboxState.checked.delete(id);
+    inboxState.errors.delete(id);
+    inboxState.grading.delete(id);
+    // Folded away with the snoozed ones, it is no longer the one read.
+    if (inboxState.selected === id) inboxState.selected = null;
+  }
+  if (target.bulk) {
+    inboxState.bulkDone = null;
+    inboxState.bulkError = "";
+    inboxDrawBulkDone();
+  }
+  const id = `snooze-${++inboxState.snoozeSeq}`;
+  const what = snoozed.length === target.ids.length ? target.what : `${snoozed.length} of ${target.ids.length} requests`;
+  const until = when.ms === null ? "until there's new activity" : `until ${stamp(when.ms)}`;
+  inboxState.snoozedUndos.set(id, { id, ids: snoozed, at: target.at, refused: refused.length ? inboxRefusedWords(refused, "snoozed") : "" });
+  inboxState.snoozeSent = true;
+  $("#inbox-snooze-dialog").close();
+  await loadInbox();
+  renderInbox();
+  const host = $(`#inbox-list [data-snooze-undo="${id}"]`);
+  if (!host) return;
+  offerUndo({
+    key: `inbox-snooze:${id}`, host, what: `Snoozed ${what} ${until}`, ms: INBOX_GROUP_UNDO_MS,
+    restore: () => inboxUnsnoozeUndo(id),
+    undone: () => {
+      inboxState.snoozedUndos.delete(id);
+      renderInbox();
+      const row = snoozed.map((x) => $(`#inbox-list [data-request="${x}"]`)).find(Boolean);
+      const button = row && (inboxRowShows(row) ? row.querySelector(".inbox-row-open")
+        : row.closest("[data-group]")?.querySelector(".inbox-group-toggle"));
+      if (button) inboxFocusRow(button.dataset.row);
+      else $("#inbox-h").focus();
+    },
+    gone: () => {
+      inboxState.snoozedUndos.delete(id);
+      renderInbox();
+    },
+    focusAfter: () => $("#inbox-h"),
+  });
+  host.querySelector("[data-undo]")?.focus();
+}
+
+/** A snooze's Undo (see submitInboxSnooze): stops snoozing the requests it still holds in one
+ * call, then reads the Inbox again. Those the agent refused stay in it, and its error names
+ * them. */
+async function inboxUnsnoozeUndo(id) {
+  const snooze = inboxState.snoozedUndos.get(id);
+  if (!snooze) return;
+  const results = await inboxBulk("unsnooze", snooze.ids);
+  const refused = results.filter((x) => !x.ok);
+  snooze.ids = refused.map((x) => x.id);
+  snooze.refused = "";
+  await loadInbox();
+  renderInbox();
+  if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
+}
+
+/** Where snooze `snooze`'s rows were: its Undo, while it shows, and what wasn't snoozed. */
+function inboxSnoozeUndoItem(snooze) {
+  return el("li", { class: "inbox-snooze-undo empty", "data-snooze-undo": snooze.id },
+    undoOffered(`inbox-snooze:${snooze.id}`),
+    snooze.refused ? el("p", { class: "form-error", role: "alert", text: snooze.refused }) : null);
+}
+
+/** A snoozed request's Stop snoozing: brings request `r` back now, its button saying "Stopping…"
+ * meanwhile; a refusal shows in its pane in the agent's words. Focus stays on its row's pane, on
+ * Snooze… once it is back in the list. */
+async function inboxUnsnoozeOne(r) {
+  if (inboxState.busy.has(r.id)) return;
+  inboxState.busy.set(r.id, "unsnooze");
+  inboxState.errors.delete(r.id);
+  renderInbox();
+  let done = false;
+  try {
+    const [result] = await inboxBulk("unsnooze", [r.id]);
+    done = result.ok;
+    if (!done) inboxState.errors.set(r.id, result.error || "The agent didn't stop snoozing it.");
+  } catch (err) {
+    inboxState.errors.set(r.id, err.message);
+  }
+  inboxState.busy.delete(r.id);
+  if (done) await loadInbox();
+  renderInbox();
+}
+
+/** Wires the snooze dialog (guarded with the page's other dialogs). */
+function initInboxSnooze() {
+  $("#inbox-snooze-form").addEventListener("submit", submitInboxSnooze);
+  // Enabled only once its form is wired, so it can't close the dialog as if it had snoozed.
+  $("#inbox-snooze-save").disabled = false;
+  $("#inbox-snooze-cancel").addEventListener("click", () => $("#inbox-snooze-dialog").close());
+  for (const radio of inboxSnoozeRadios()) radio.addEventListener("change", inboxSnoozeSyncPick);
+  $("#inbox-snooze-at").addEventListener("input", (e) => {
+    e.target.removeAttribute("aria-invalid");
+    $("#inbox-snooze-at-error").textContent = "";
+  });
+  // Back to the button that opened it, drawn again meanwhile, else to its row; not after a
+  // snooze, whose Undo takes the focus.
+  $("#inbox-snooze-dialog").addEventListener("close", () => {
+    const target = inboxState.snoozing;
+    inboxState.snoozing = null;
+    if (!target || inboxState.snoozeSent) return;
+    const opener = target.opener?.isConnected && !target.opener.hidden ? target.opener : null;
+    (opener ?? $(`#inbox-panel [data-row="${target.ids[0]}"]`) ?? $("#inbox-h")).focus();
+  });
+}
+
+/** What a bulk action (#2893) says: while it runs, of each request it did or refused, and of
+ * them all. */
+const INBOX_BULK_WORDS = {
+  ignore: { busy: "Ignoring…", ok: "ignored", refused: "not ignored", failed: "Couldn't ignore them", did: (what) => `Ignored ${what}` },
+  triage: {
+    busy: "Asking…", ok: "triaged again at the agent's next look", refused: "not triaged again",
+    failed: "Couldn't have them triaged again", did: (what) => `Asked to triage ${what} again`,
+  },
+};
+
+/** What hides a row of the list as the page's find bar (ui/pane-find.js) does, by its text and
+ * its record: a test of a row's <li>, or null while the find finds nothing or the page has none. */
+function inboxFindTest() {
+  if (typeof paneFindQuery !== "function" || typeof paneFindParse !== "function") return null;
+  const parsed = paneFindParse(paneFindQuery());
+  if (!paneFindActive(parsed)) return null;
+  return (li) => !paneFindMatch(parsed, li.textContent, li.paneFind ?? null);
+}
+
+/** The ids of the requests of the list's rows (#2893), in its order: all, and those it shows,
+ * which the find bar doesn't hide (the toolbar's filters drew only those they keep). A folded
+ * group's show, as its row stands for them. */
+function inboxListIds() {
+  const rows = [...($("#inbox-list")?.querySelectorAll("li[data-request]") ?? [])];
+  const hides = inboxFindTest();
+  return {
+    all: rows.map((li) => li.dataset.request),
+    shown: rows.filter((li) => !hides?.(li)).map((li) => li.dataset.request),
+  };
+}
+
+/** The requests of `shown` (a Set of ids) checkbox `box` checks: its row's, or its group's. */
+function inboxPickIds(box, shown) {
+  const row = box.dataset.pickRow;
+  const ids = row.startsWith("group:")
+    ? [...(box.closest("[data-group]")?.querySelectorAll("li[data-request]") ?? [])].map((li) => li.dataset.request)
+    : [row];
+  return ids.filter((id) => shown.has(id));
+}
+
+/** Keeps only the requests the list shows checked (#2893): a filter or the find that hides a
+ * checked one unchecks it, as does a request gone from the list. Then sets each checkbox (a
+ * group's is checked when all of its shown requests are, mixed when some are) and draws the bulk
+ * bar: "Ignore 4 requests", "Triage 4 again", and "4 of 12 shown selected · 3 hidden by
+ * filters" (those the toolbar's filters and the find hide). The bar shows while a request is
+ * checked, a bulk action runs, or what the last one did shows. */
+function inboxSyncSelection() {
+  const { all, shown } = inboxListIds();
+  const showing = new Set(shown);
+  for (const id of [...inboxState.checked]) if (!showing.has(id)) inboxState.checked.delete(id);
+  for (const box of $("#inbox-list")?.querySelectorAll(".inbox-pick") ?? []) {
+    const ids = inboxPickIds(box, showing);
+    const checked = ids.filter((id) => inboxState.checked.has(id)).length;
+    box.checked = checked > 0 && checked === ids.length;
+    box.indeterminate = checked > 0 && checked < ids.length;
+  }
+  const bar = $("#inbox-bulk");
+  if (!bar) return;
+  const n = inboxState.checked.size;
+  const busy = inboxState.bulkBusy;
+  bar.hidden = !n && !busy && !inboxState.bulkDone && !inboxState.bulkError;
+  const hidden = inboxState.filteredOut + all.length - shown.length;
+  $("#inbox-bulk-count").textContent = n
+    ? `${n} of ${shown.length} shown selected${hidden ? ` · ${hidden} hidden by filters` : ""}` : "";
+  const buttons = {
+    snooze: [$("#inbox-bulk-snooze"), `Snooze ${n} ${n === 1 ? "request" : "requests"}…`],
+    ignore: [$("#inbox-bulk-ignore"), `Ignore ${n} ${n === 1 ? "request" : "requests"}`],
+    triage: [$("#inbox-bulk-triage"), `Triage ${n} again`],
+  };
+  for (const [action, [button, text]] of Object.entries(buttons)) {
+    button.textContent = busy === action ? INBOX_BULK_WORDS[action].busy : text;
+    button.hidden = !n;
+    if (busy === action) button.setAttribute("data-busy", "");
+    else button.removeAttribute("data-busy");
+  }
+  const close = $("#inbox-bulk-clear");
+  close.textContent = n ? "Clear selection" : "Close";
+  for (const button of [buttons.snooze[0], buttons.ignore[0], buttons.triage[0], close]) {
+    if (busy) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  }
+  $("#inbox-bulk-error").textContent = inboxState.bulkError;
+}
+
+/** Draws what the last bulk action did (#2893): how many of the requests it sent it did, and
+ * under that, each request's result, in the agent's words for those it refused (open then). */
+function inboxDrawBulkDone() {
+  const box = $("#inbox-bulk-done");
+  if (!box) return;
+  const done = inboxState.bulkDone;
+  box.hidden = !done;
+  if (!done) {
+    // What the bar no longer says it did has no Undo.
+    undoOffers.get("inbox-bulk")?.end();
+    $("#inbox-bulk-said").textContent = "";
+    $("#inbox-bulk-list").replaceChildren();
+    return;
+  }
+  const words = INBOX_BULK_WORDS[done.action];
+  const total = done.results.length;
+  const refused = done.results.filter((x) => !x.ok).length;
+  const what = `${total - refused} of ${total} ${total === 1 ? "request" : "requests"}`;
+  $("#inbox-bulk-said").textContent = `${words.did(what)}${refused ? `; ${refused} couldn't be` : ""}.`;
+  $("#inbox-bulk-results").open = refused > 0;
+  $("#inbox-bulk-list").replaceChildren(...done.results.map((x) => el("li", {
+    class: x.ok ? null : "inbox-bulk-refused", "data-result": x.id,
+  }, ...wholeWords(`${x.headline}: ${x.ok ? words.ok : `${words.refused}: ${x.error || "refused"}`}`))));
+}
+
+/** A checkbox changed (#2893): its row's request, or its group's shown ones, are checked or not,
+ * and its row is its list's tab stop. */
+function inboxPickChanged(box) {
+  const ids = inboxPickIds(box, new Set(inboxListIds().shown));
+  for (const id of ids) {
+    if (box.checked) inboxState.checked.add(id);
+    else inboxState.checked.delete(id);
+  }
+  inboxState.cursor = box.dataset.pickRow;
+  inboxSyncSelection();
+  inboxRove();
+}
+
+/** Does `action` ("ignore" or "triage") to the checked requests the list shows, and to no other
+ * (#2893): their IDs in one call (INBOX_BULK_PATH), its button saying so meanwhile. Ignoring more
+ * than one asks first, naming how many, as it settles requests the owner may not have opened.
+ * Those done are no longer checked; those refused stay checked, and the bar says what became of
+ * each, with an inline Undo for those ignored. A failed call says why in the bar. Focus on a
+ * button gone, once nothing is checked, goes to what it did. */
+async function inboxBulkAct(action) {
+  if (inboxState.bulkBusy) return;
+  inboxSyncSelection();
+  let ids = inboxListIds().shown.filter((id) => inboxState.checked.has(id));
+  if (!ids.length) return;
+  if (action === "ignore" && ids.length > 1) {
+    const yes = await confirmDialog({
+      title: `Ignore ${ids.length} requests?`,
+      body: "Each stays ignored, under Ignored, until someone asks you directly again or you stop ignoring it. Undo brings them back.",
+      confirm: `Ignore ${ids.length} requests`,
+      irreversible: true,
+    });
+    if (!yes || inboxState.bulkBusy) return;
+    // Only those still checked and shown once the owner said so.
+    inboxSyncSelection();
+    const still = new Set(inboxListIds().shown.filter((id) => inboxState.checked.has(id)));
+    ids = ids.filter((id) => still.has(id));
+    if (!ids.length) return;
+  }
+  const headlines = new Map((inboxState.info?.requests ?? []).map((r) => [r.id, r.headline || "No subject"]));
+  inboxState.bulkBusy = action;
+  inboxState.bulkError = "";
+  inboxState.bulkDone = null;
+  inboxDrawBulkDone();
+  inboxSyncSelection();
+  let results = null;
+  try {
+    results = await inboxBulk(action, ids);
+  } catch (err) {
+    inboxState.bulkError = `${INBOX_BULK_WORDS[action].failed}: ${err.message}`;
+  }
+  inboxState.bulkBusy = "";
+  const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
+  for (const x of results ?? []) {
+    if (!x.ok) continue;
+    inboxState.checked.delete(x.id);
+    inboxState.errors.delete(x.id);
+    if (action !== "ignore") continue;
+    inboxState.grading.delete(x.id);
+    inboxState.unignored.delete(x.id);
+    // Folded away with the ignored ones, it is no longer the one read.
+    if (!together && inboxState.selected === x.id) inboxState.selected = null;
+  }
+  if (results) {
+    inboxState.bulkDone = { action, results: results.map((x) => ({ ...x, headline: headlines.get(x.id) ?? x.id })) };
+    inboxDrawBulkDone();
+    const ignored = action === "ignore" ? results.filter((x) => x.ok).map((x) => x.id) : [];
+    if (ignored.length) inboxOfferBulkUndo(ignored);
+    await loadInbox();
+  }
+  const pressed = document.activeElement;
+  renderInbox();
+  if (pressed?.hidden && $("#inbox-bulk").contains(pressed)) $("#inbox-bulk-said").focus();
+}
+
+/** The bar's inline Undo of a bulk Ignore (#2893), while it says what it did: stops ignoring the
+ * requests `ids` it ignored, in one call (INBOX_BULK_PATH). Those the agent refused stay in it,
+ * and its error names them. Done, the bar says nothing more of it, and focus goes to the first
+ * of them back in the list. */
+function inboxOfferBulkUndo(ids) {
+  const all = [...ids];
+  let left = [...ids];
+  const n = ids.length;
+  offerUndo({
+    key: "inbox-bulk", host: $("#inbox-bulk-undo"), what: `Ignored ${n} ${n === 1 ? "request" : "requests"}`,
+    ms: INBOX_GROUP_UNDO_MS,
+    restore: async () => {
+      const results = await inboxBulk("unignore", left);
+      const refused = results.filter((x) => !x.ok);
+      left = refused.map((x) => x.id);
+      await loadInbox();
+      if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
+    },
+    undone: () => {
+      inboxState.bulkDone = null;
+      inboxDrawBulkDone();
+      renderInbox();
+      const row = all.map((id) => $(`#inbox-list [data-request="${id}"]`)).find(Boolean);
+      const button = row && (inboxRowShows(row) ? row.querySelector(".inbox-row-open")
+        : row.closest("[data-group]")?.querySelector(".inbox-group-toggle"));
+      if (button) inboxFocusRow(button.dataset.row);
+      else $("#inbox-h").focus();
+    },
+    focusAfter: () => $("#inbox-h"),
+  });
+}
+
+/** Clear selection, or Close once nothing is checked: unchecks every request and takes away what
+ * the last bulk action did; the bar hides, and focus goes back to the list's row. */
+function inboxBulkClose() {
+  if (inboxState.bulkBusy) return;
+  inboxState.checked.clear();
+  inboxState.bulkDone = null;
+  inboxState.bulkError = "";
+  inboxDrawBulkDone();
+  inboxSyncSelection();
+  const stop = inboxListButtons($("#inbox-list")).find((b) => b.getAttribute("tabindex") === "0");
+  if (stop) inboxFocusRow(stop.dataset.row);
+  else $("#inbox-h").focus();
+}
+
+/** Request `r`'s reading pane (#2893), beside the list on a wide panel and under its row on a
+ * narrow one: what it is about, whole; who sent its newest message and what Proofkin checked of
+ * them, apart from what they wrote; why it came back from the ignored ones, or why it is done
+ * elsewhere; what they wrote, folded; its triage and why, and the owner's grade; then Open,
+ * Ignore (Stop ignoring once ignored, Undo once the owner stopped ignoring it), Triage again and
+ * Grade…, all it offers itself; then what its handlers did with it. Escape in it goes back to
+ * its row. */
+function inboxReading(r) {
+  const id = `inbox-${r.id}`;
+  const busy = inboxState.busy.get(r.id);
+  const t = r.triage;
   const grading = inboxState.grading.get(r.id);
   // Why a request not triaged yet waits, when the agent's next look can't triage it (#2564).
   const untriaged = inboxState.info?.untriaged;
@@ -372,6 +1662,9 @@ function inboxRow(r) {
   ] : [el("p", { class: "muted small", text: untriaged ?? "Not triaged yet: the agent triages it at its next look." })];
   // Why an ignored request is back: someone asked the owner directly again (#2669).
   const back = r.back && r.state !== "ignored" ? el("p", { class: "small inbox-back" }, ...wholeWords(inboxBackWords(r.back))) : null;
+  // Why it no longer waits: its pull request, issue or work item was done elsewhere (#2892).
+  const doneElsewhere = r.state === "done_elsewhere" && r.done_elsewhere
+    ? el("p", { class: "small" }, ...wholeWords(inboxDoneElsewhereWords(r.done_elsewhere))) : null;
   const places = r.places.length > 1 ? el("details", { class: "inbox-places" },
     el("summary", { text: `Asked in ${r.places.length} places` }),
     el("ul", {}, ...r.places.map((p) => el("li", {},
@@ -380,13 +1673,14 @@ function inboxRow(r) {
   const button = (key, text, attrs) => inboxHold(el("button", {
     type: "button", class: "btn small", "data-inbox-focus": key, "aria-describedby": `${id}-title`, ...attrs,
   }, text), Boolean(busy), busy === key);
-  return el("li", { class: "task inbox-request", "data-request": r.id, "aria-labelledby": `${id}-title` },
-    el("div", { class: "task-top" },
-      el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(r.headline || "No subject")),
-      el("span", { class: `status ${look.chip}`, "data-wait": r.state === "waiting" ? "person" : null, text: inboxStateText(r) })),
+  const pane = el("div", {
+    class: "inbox-reading", id: `${id}-reading`, role: "region", "aria-labelledby": `${id}-heading`, tabindex: "-1",
+    "data-inbox-focus": "reading",
+  },
+    el("h3", { class: "inbox-reading-h", id: `${id}-heading` }, ...wholeWords(r.headline || "No subject")),
     inboxOrigin(r),
-    el("p", { class: "task-meta" }, ...wholeWords(meta)),
     back,
+    doneElsewhere,
     inboxBody(r),
     ...lines,
     places,
@@ -395,6 +1689,18 @@ function inboxRow(r) {
     el("div", { class: "task-actions" },
       r.link ? externalLink(r.link, "Open", `Open it in ${r.places.find((p) => p.link === r.link)?.source_name ?? "its source"}`,
         { class: "btn small", "data-icon": "external", "data-inbox-focus": "open" }) : null,
+      // Snooze before Ignore (#2621): most of what the owner puts off they mean to come back to.
+      // The agent snoozes no request ignored or done elsewhere.
+      r.state === "ignored" || r.state === "done_elsewhere" ? null : inboxSnoozed(r)
+        ? button("unsnooze", busy === "unsnooze" ? "Stopping…" : "Stop snoozing", {
+          "data-inbox-fallback": "snooze", title: "Bring it back from the snoozed ones now, with the other requests",
+          onclick: () => inboxUnsnoozeOne(r),
+        })
+        : button("snooze", "Snooze…", {
+          "data-inbox-fallback": "unsnooze",
+          title: "Put it away until a time you choose, or until there's new activity: Undo brings it back",
+          onclick: (e) => inboxSnoozeOne(r, e.currentTarget),
+        }),
       r.state === "ignored"
         ? button("unignore", busy === "unignore" ? "Stopping…" : "Stop ignoring", {
           "data-inbox-fallback": "undo", title: "Bring it back from the ignored ones, with the other requests",
@@ -419,6 +1725,129 @@ function inboxRow(r) {
         onclick: () => inboxToggleGrade(r),
       }) : null),
     inboxHandled(r));
+  pane.addEventListener("keydown", (e) => {
+    // A form in the pane keeps its own Escape (closing it, or nothing while it saves).
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.target.closest?.("form")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    inboxFocusRow(r.id);
+  });
+  return pane;
+}
+
+/** The rows' buttons the arrow keys move between, in the order they show: the list's (a group's
+ * toggle, then its rows' while it is open), then the Snoozed and Ignored folds' while open. */
+function inboxRowButtons() {
+  return [
+    ...inboxListButtons($("#inbox-list")),
+    ...inboxFolds().flatMap(([fold, list]) => (fold.open && !fold.hidden ? inboxListButtons(list) : [])),
+  ];
+}
+
+/** The folds under the list, each [its details, its list]: Snoozed (#2621), then Ignored. */
+function inboxFolds() {
+  return [[$("#inbox-snoozed"), $("#inbox-snoozed-list")], [$("#inbox-ignored"), $("#inbox-ignored-list")]];
+}
+
+/** The buttons of list `list`'s rows and groups that show (#2893): not those of a folded
+ * group's rows, nor, in the list the find searches, those of the rows and groups it hides. */
+function inboxListButtons(list) {
+  const hides = list.id === "inbox-list" ? inboxFindTest() : null;
+  const found = (b) => !hides || !inboxFindHides(b.closest(b.matches(".inbox-group-toggle") ? "li[data-group]" : "li[data-request]"), hides);
+  return [...list.querySelectorAll(".inbox-row-open, .inbox-group-toggle")].filter((b) => inboxRowShows(b) && found(b));
+}
+
+/** Whether `node`, in a list, shows: it isn't in a folded group's rows. */
+function inboxRowShows(node) {
+  return !node.closest(".inbox-group-rows")?.hidden;
+}
+
+/** Makes one row of each list its tab stop (#2893): the row the keyboard was last on, else the
+ * selected one, else its first; the other rows' buttons are reached with the arrow keys. A
+ * group's toggle is a row as these are. The tab stop's checkbox is reached with Tab too; the
+ * other rows' are not. */
+function inboxRove() {
+  for (const list of [$("#inbox-list"), ...inboxFolds().map(([, list]) => list)]) {
+    const buttons = inboxListButtons(list);
+    const at = (id) => buttons.find((b) => b.dataset.row === id);
+    const stop = at(inboxState.cursor) ?? at(inboxState.selected) ?? buttons[0];
+    for (const b of list.querySelectorAll(".inbox-row-open, .inbox-group-toggle")) b.setAttribute("tabindex", b === stop ? "0" : "-1");
+    for (const box of list.querySelectorAll(".inbox-pick")) box.setAttribute("tabindex", box.dataset.pickRow === stop?.dataset.row ? "0" : "-1");
+  }
+}
+
+/** Focuses the row `id` (a request's id, or "group:" and a group's), as its list's tab stop. */
+function inboxFocusRow(id) {
+  inboxState.cursor = id;
+  inboxRove();
+  $(`#inbox-panel [data-row="${id}"]`)?.focus();
+}
+
+/** Selects request `id`, showing its reading pane, or none (null), and draws the panel again. */
+function inboxSelect(id) {
+  inboxState.selected = id;
+  if (id) inboxState.cursor = id;
+  renderInbox();
+}
+
+/** Selects request `id` and shows its row, whatever hid it (#2619): one waiting for "N new –
+ * show" is drawn, the toolbar's filters and the find are cleared when they hide it, and its
+ * folded group shows its rows. */
+function inboxReveal(id) {
+  inboxState.seen?.add(id);
+  inboxSelect(id);
+  const row = () => $(`#inbox-list [data-request="${id}"]`);
+  const hides = inboxFindTest();
+  if (inboxState.selected !== id || (row() && hides?.(row()))) {
+    if (typeof paneSectionsBars !== "undefined") paneSectionsBars.get("inbox")?.clear();
+    if (typeof paneFindClear === "function") paneFindClear();
+    inboxSelect(id);
+  }
+  const rows = row()?.closest(".inbox-group-rows");
+  if (rows?.hidden) {
+    rows.closest("li[data-group]")?.querySelector(".inbox-group-toggle")?.click();
+    inboxSelect(id);
+  }
+}
+
+/** A click on a row: selects it, or unselects it when it was selected. */
+function inboxToggleRow(id) {
+  inboxSelect(inboxState.selected === id ? null : id);
+}
+
+/** The rows' keys, only while a row's button (or a group's toggle) has focus (#2893): Up and
+ * Down move to the row before or after it, Home and End to the first and last, and Enter on a
+ * request's row opens its reading pane and moves focus into it; on a group's toggle, Enter folds
+ * or opens the group, as a click does. */
+function inboxRowKeys(e) {
+  const button = e.target;
+  if (!button.matches?.(".inbox-row-open, .inbox-group-toggle") || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const id = button.dataset.row;
+  if (e.key === "Enter") {
+    if (!button.matches(".inbox-row-open")) return;
+    e.preventDefault();
+    inboxSelect(id);
+    $(`#inbox-${id}-reading`)?.focus();
+    return;
+  }
+  const buttons = inboxRowButtons();
+  const at = buttons.indexOf(button);
+  const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: buttons.length - 1 }[e.key];
+  if (to === undefined || at < 0) return;
+  e.preventDefault();
+  const next = buttons[Math.max(0, Math.min(to, buttons.length - 1))];
+  inboxFocusRow(next.dataset.row);
+}
+
+/** Marks the workspace as reading while the selected request's pane shows, so a wide panel
+ * lays the list and the pane side by side; and keeps the pane's scroll from before. */
+function inboxSyncReading(scroll) {
+  const workspace = $("#inbox-workspace");
+  const pane = inboxState.selected ? $(`#inbox-${inboxState.selected}-reading`) : null;
+  const shown = Boolean(pane) && !inboxFolds().some(([fold]) => fold.contains(pane) && !fold.open) && inboxRowShows(pane);
+  if (shown) workspace.setAttribute("data-reading", "");
+  else workspace.removeAttribute("data-reading");
+  if (pane && scroll) pane.scrollTop = scroll;
 }
 
 /** What Proofkin checked of who sent a request's newest message (GET /api/inbox's `standing`,
@@ -461,25 +1890,33 @@ function inboxBody(r) {
   return details;
 }
 
-/** Keeps request `r` as the agent answered it, with how often triage is right. */
+/** Keeps request `r` as the agent answered it, with how often triage is right: in what the panel
+ * draws, and in a live update held meanwhile, so drawing that one later doesn't undo it. */
 function inboxKeep(answer) {
   const info = inboxState.info;
   if (!info) return;
   const r = answer.request;
   const listed = { ...r };
   delete listed.items;
-  info.requests = info.requests.map((x) => (x.id === r.id ? listed : x));
-  info.tallies = answer.tallies;
-  const counts = {};
-  for (const state of Object.keys(INBOX_STATES)) counts[state] = info.requests.filter((x) => x.state === state).length;
-  info.counts = counts;
+  for (const held of [info, inboxState.pending].filter(Boolean)) {
+    held.requests = held.requests.map((x) => (x.id === r.id ? listed : x));
+    held.tallies = answer.tallies;
+    const counts = {};
+    for (const state of Object.keys(INBOX_STATES)) {
+      // Snoozed is no state of the agent's: a snoozed request counts nowhere (#2621), as one
+      // done elsewhere doesn't (#2892).
+      if (state === "done_elsewhere" || state === "snoozed") continue;
+      counts[state] = held.requests.filter((x) => x.state === state && !inboxSnoozed(x)).length;
+    }
+    held.counts = counts;
+  }
   inboxState.shown = inboxShown();
 }
 
 /** Ignores request `r`, stops ignoring it or has it triaged again (`what`): the button says so
  * while it waits, and a refusal shows on its row in the agent's words. Once ignored, a request
- * folded away gives focus to the next request's first control, else to the Ignored fold's
- * summary. Once the owner stops ignoring it, its row offers Undo, which ignores it again, in
+ * folded away gives focus to the next request's row, else to the Ignored fold's summary, and
+ * is no longer the one read. Once the owner stops ignoring it, its row offers Undo, which ignores it again, in
  * Ignore's place, and focus goes there. */
 async function inboxChange(r, what) {
   if (inboxState.busy.has(r.id)) return;
@@ -496,6 +1933,9 @@ async function inboxChange(r, what) {
       inboxState.grading.delete(r.id);
       inboxState.unignored.delete(r.id);
       ignored = true;
+      // Folded away with the ignored ones, it is no longer the one read.
+      const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
+      if (!together && inboxState.selected === r.id) inboxState.selected = null;
     } else if (what === "unignore") {
       inboxState.unignored.add(r.id);
     }
@@ -508,15 +1948,15 @@ async function inboxChange(r, what) {
   if (ignored && listed.includes(r.id)) inboxFocusAfterIgnore(r.id, after);
 }
 
-/** Moves focus on from request `id`, just ignored, when it left the list: to the first control
- * of the first of `after` (the requests listed after it) still listed, else to the Ignored
- * fold's summary. */
+/** Moves focus on from request `id`, just ignored, when it left the list: to the row of the first
+ * of `after` (the requests listed after it) still listed, else to the Ignored fold's summary. */
 function inboxFocusAfterIgnore(id, after) {
   const list = $("#inbox-list");
   if (list.querySelector(`[data-request="${id}"]`)) return;
-  const next = after.map((other) => list.querySelector(`[data-request="${other}"]`)).find(Boolean);
+  const next = after.map((other) => list.querySelector(`[data-request="${other}"]`)).find((row) => row && inboxRowShows(row));
   inboxState.refocus = null;
-  const target = next?.querySelector("button, a") ?? $("#inbox-ignored-summary");
+  if (next) return inboxFocusRow(next.dataset.request);
+  const target = $("#inbox-ignored-summary");
   if (target && !target.closest("[hidden]")) target.focus();
   else $("#inbox-h").focus();
 }
@@ -685,29 +2125,32 @@ const INBOX_OUTCOMES = {
   failed: "its model's answer wasn't what Proofkin asked for",
 };
 
-/** Where a follow stands, with its chip: between its looks it waits for others. */
+/** Where a follow stands, with its chip's status (ui/app/12-status.js) and its own words:
+ * between its looks it waits for others; one that ran out of time timed out, and one out of
+ * runs is the owner's again. */
 const INBOX_FOLLOW_STATES = {
-  following: { text: "Following", chip: "waiting", wait: "external" },
+  following: { text: "Following", chip: "waiting" },
   done: { text: "Done", chip: "done" },
-  "timed-out": { text: "Handed to you: out of time", chip: "cancelled" },
-  "runs-spent": { text: "Handed to you: out of runs", chip: "cancelled" },
-  stopped: { text: "Stopped", chip: "skipped" },
+  "timed-out": { text: "Handed to you: out of time", chip: "timed_out" },
+  "runs-spent": { text: "Handed to you: out of runs", chip: "needs_you" },
+  stopped: { text: "Stopped", chip: "cancelled" },
 };
 
-/** What became of a proposal by its policy, with its chip; a practice draft and a change that
- * wait for the owner wait for a person. */
+/** What became of a proposal by its policy, with its chip's status and its own words; a
+ * practice draft, a change that waits for the owner and one whose outcome isn't known need
+ * them. */
 const INBOX_PROPOSAL_STATES = {
   off: { text: "Off", chip: "skipped" },
-  practice: { text: "Waits for your grade", chip: "waiting", wait: "person" },
+  practice: { text: "Waits for your grade", chip: "needs_you" },
   graded: { text: "Graded", chip: "done" },
-  asking: { text: "Waits for your sign-off", chip: "waiting", wait: "person" },
-  declined: { text: "Declined", chip: "skipped" },
+  asking: { text: "Waits for your sign-off", chip: "needs_you" },
+  declined: { text: "Declined", chip: "cancelled" },
   making: { text: "Being made", chip: "running" },
   done: { text: "Done", chip: "done" },
   failed: { text: "Failed", chip: "failed" },
-  uncertain: { text: "Outcome unknown", chip: "cancelled" },
+  uncertain: { text: "Outcome unknown", chip: "needs_you" },
   undoing: { text: "Being undone", chip: "running" },
-  undone: { text: "Undone", chip: "skipped" },
+  undone: { text: "Undone", chip: "cancelled" },
   proposed: { text: "Not acted on", chip: "waiting" },
 };
 
@@ -779,6 +2222,7 @@ async function inboxReloadRuns() {
   try {
     const answer = await api("/api/inbox/runs");
     inboxState.runs = answer.runs ?? [];
+    inboxState.runsRead = true;
     inboxState.handledError = "";
   } catch (err) {
     inboxState.handledError = `What your handlers did can't be read: ${err.message}`;
@@ -841,7 +2285,7 @@ function inboxFollowNode(f, view = "panel") {
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-inbox-focus": `${key}-what` },
         ...wholeWords(what)),
-      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+      ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
     f.why ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(f.why))) : null,
     f.evidence ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(`What showed it: ${f.evidence}`))) : null,
@@ -1112,6 +2556,7 @@ function inboxProposalSaid(run, p, acted, key) {
       return said(...wholeWords(inboxSentence(notes.join("; "))));
     }
     case "asking":
+      if (acted.practice) return said("Its handler practices now, so nothing of it is sent: take the handler live to sign it off.");
       return said("Nothing is made until you sign it off: then exactly this change is made, once.");
     case "making":
       return said("Being made, once: nothing makes it again.");
@@ -1146,6 +2591,30 @@ function inboxProposalSaid(run, p, acted, key) {
   }
 }
 
+/** The trust labels of proposal `acted`'s card (#2623), each words and an icon in an element of
+ * its own: on a draft, whether its handler practices, so nothing of it is sent, or is live, so
+ * its sign-off posts as the account named; that it is a draft, nothing sent yet, and who gets
+ * it; and the AI label its post carries. On a change made, who posted it for the owner, when.
+ * None for a proposal not acted on, or one that ended otherwise. */
+function inboxProposalLabels(acted) {
+  if (!acted) return null;
+  const label = acted.change?.at?.label;
+  if (acted.status === "done") {
+    return label ? trustLabel("ai", [...wholeWords(`Posted by ${label} for you, `), stamp((acted.ended?.at ?? acted.at) * 1000)]) : null;
+  }
+  if (!["practice", "asking"].includes(acted.status)) return null;
+  const bound = acted.bound;
+  const audience = bound?.kind === "send" && bound.audience?.length ? `for ${bound.audience.join(", ")}` : `to ${acted.change?.target ?? ""}`;
+  let mode;
+  if (acted.status === "practice" || acted.practice) mode = trustLabel("practice", "PRACTICE – nothing is sent");
+  else mode = trustLabel("live", wholeWords(acted.posts_as ? `LIVE – posts as ${acted.posts_as}` : "LIVE – posts for real once you sign it off"));
+  return [
+    mode,
+    trustLabel("draft", wholeWords(`Draft – nothing sent · ${audience}`)),
+    label ? trustLabel("ai", wholeWords(`AI draft: it posts with the label ${label}`)) : null,
+  ];
+}
+
 /** Exactly the change a proposal's action drafted, folded: what it acts on, where exactly, its
  * title and text, and the SHA-256 a sign-off names. */
 function inboxExactChange(key, change, digest) {
@@ -1175,8 +2644,8 @@ function inboxExactChange(key, change, digest) {
 
 /** Proposal `p`'s card, number `n` of run `run`: its action and where it stands; what it acts
  * on and in which repository; the policy it went by and why; its title and text (the change its
- * action drafted, where it drafted one); what that came to; its exact change; the grade or edit
- * form open under it; its error; and its buttons. */
+ * action drafted, where it drafted one); what that came to; what a reply's draft read (#2826);
+ * its exact change; the grade, edit or Context form open under it; its error; and its buttons. */
 function inboxProposalNode(run, p, n) {
   const key = `${run.id}-${n}`;
   const id = `inbox-p-${key}`;
@@ -1184,25 +2653,31 @@ function inboxProposalNode(run, p, n) {
   const state = inboxProposalState(acted);
   const look = INBOX_PROPOSAL_STATES[state] ?? { text: state, chip: "waiting" };
   const open = inboxState.answerForms.get(key);
-  const form = (open?.kind === "grade" && acted?.status === "practice") || (open?.kind === "edit" && acted?.status === "asking") ? open : null;
+  const form = (open?.kind === "grade" && acted?.status === "practice") || (open?.kind === "edit" && acted?.status === "asking")
+    || (open?.kind === "context" && inboxContextChoosable(run, p)) ? open : null;
   const change = acted?.change ?? null;
   const title = change ? change.title : p.title;
   const text = change ? change.text : p.text;
   return el("li", { class: "inbox-proposal", "data-proposal": key, "data-state": state },
     el("div", { class: "inbox-proposal-top" },
       el("span", { class: "inbox-proposal-title", id: `${id}-h` }, ...wholeWords(inboxAction(p.action)?.name ?? p.action)),
-      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+      ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "inbox-proposal-target" }, ...wholeWords([inboxCapital(p.target), p.repo ? `in ${p.repo}` : null].filter(Boolean).join(" · "))),
     el("p", { class: "muted small" }, ...wholeWords(inboxPolicyWords(p, acted))),
+    inboxProposalLabels(acted),
     form?.kind === "edit" ? null : el("div", { class: "inbox-proposal-change" },
       title ? el("p", { class: "inbox-proposal-change-title" }, el("span", { class: "muted", text: "Title: " }), ...wholeWords(title)) : null,
       // Focusable, so that a long text scrolls from the keyboard too. Drafted from what other
       // people wrote: each hidden character shows as a marker (#2624).
       el("pre", { class: "inbox-proposal-text", tabindex: "0" }, mdShow(text ?? "", { untrusted: true }))),
     inboxProposalSaid(run, p, acted, key),
+    acted?.status === "asking" && !acted.practice ? approvalBound(acted.bound, { id: `${id}-bound` }) : null,
+    inboxStandingOffer(run, p, n),
+    p.context?.line ? el("p", { class: "muted small inbox-proposal-used", id: `${id}-used` }, ...wholeWords(p.context.line)) : null,
     change && !form ? inboxExactChange(key, change, acted.digest) : null,
     form?.kind === "grade" ? inboxDraftGradeForm(run, p, n, form) : null,
     form?.kind === "edit" ? inboxEditForm(run, p, n, form) : null,
+    form?.kind === "context" ? inboxContextForm(run, p, n, form) : null,
     el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.answerErrors.get(key) ?? "" }),
     inboxRetryButton(run, p, n),
     inboxProposalButtons(run, p, n, form));
@@ -1211,7 +2686,7 @@ function inboxProposalNode(run, p, n) {
 /** Proposal `p`'s buttons, by where it stands: Grade… on a practice draft; Edit…, Decline and
  * the button that signs off exactly the change shown on one that waits for the owner's sign-off,
  * named for what it does (Post the reply, Approve, …); Undo on a change made whose host lets it
- * be undone. */
+ * be undone; and Context… on a reply's draft not yet made (#2826). */
 function inboxProposalButtons(run, p, n, form) {
   const key = `${run.id}-${n}`;
   const id = `inbox-p-${key}`;
@@ -1238,14 +2713,101 @@ function inboxProposalButtons(run, p, n, form) {
       }),
       button("decline", busy === "decline" ? "Declining…" : "Decline", { "data-icon": "reject", onclick: () => inboxDecline(run, p, n) }),
       button("sign", busy === "sign-off" ? verb.doing : verb.sign, {
-        class: "btn small primary inbox-sign-off", "data-icon": verb.icon, disabled: Boolean(form) || !acted.digest,
+        class: "btn small primary inbox-sign-off", "data-icon": verb.icon, disabled: Boolean(form) || !acted.digest || Boolean(acted.practice),
+        "aria-describedby": acted.bound && !acted.practice ? `${id}-h ${id}-bound` : `${id}-h`,
         title: "Signs off exactly the change shown, and makes it, once", onclick: () => inboxSignOff(run, p, n),
       }));
   }
   if (acted?.status === "done" && acted.undo?.can) {
     buttons.push(button("undo", busy === "undo" ? "Undoing…" : "Undo", { onclick: () => inboxUndo(run, p, n) }));
   }
+  if (inboxContextChoosable(run, p)) {
+    buttons.push(button("context", "Context…", {
+      "aria-expanded": form?.kind === "context" ? "true" : "false", "aria-controls": `${id}-context`,
+      "aria-describedby": p.context?.line ? `${id}-h ${id}-used` : `${id}-h`,
+      onclick: () => inboxToggleContext(run, p, n),
+    }));
+  }
   return buttons.length ? el("div", { class: "inbox-answer-buttons" }, ...buttons) : null;
+}
+
+/** Whether a Context choice may be made for proposal `p` of run `run` (#2826): a reply's draft
+ * that read what is around it, not yet made, of a request still listed. */
+function inboxContextChoosable(run, p) {
+  const acted = p.acted ?? null;
+  return Boolean(p.context?.sources?.length) && (!acted || ["practice", "asking"].includes(acted.status))
+    && Boolean(run.request) && Boolean(inboxState.info?.requests?.some((r) => r.id === run.request));
+}
+
+/** Opens the Context form of proposal `p`, ticked as its request chose (else as its draft read),
+ * or closes it. */
+function inboxToggleContext(run, p, n) {
+  const key = `${run.id}-${n}`;
+  if (inboxState.answerForms.get(key)?.kind === "context") {
+    inboxCloseForm(key, `${key}-context`);
+    return;
+  }
+  const request = inboxState.info?.requests?.find((r) => r.id === run.request);
+  inboxState.answerForms.set(key, { kind: "context", pick: draftContextPick(request?.context ?? p.context.choice), busy: false, error: "" });
+  inboxState.answerErrors.delete(key);
+  renderInbox();
+  inboxFocus(`${key}-context-source-0`);
+}
+
+/** The Context form of proposal `p`: what its request's reply drafts read, each source a box,
+ * then Cancel and Draft again. */
+function inboxContextForm(run, p, n, form) {
+  const key = `${run.id}-${n}`;
+  const id = `inbox-p-${key}`;
+  const back = { "data-inbox-fallback": `${key}-context` };
+  const sources = draftContextSources(`${id}-context`, p.context.sources, form.pick, {
+    disabled: form.busy, legend: "What its reply drafts read", described: `${id}-context-error`,
+    boxAttrs: (at) => ({ "data-inbox-focus": `${key}-context-source-${at}`, ...back }),
+  });
+  const node = el("form", {
+    class: "inbox-answer-form", id: `${id}-context`, novalidate: true,
+    "aria-label": `What its reply drafts read: ${inboxAction(p.action)?.name ?? p.action}, ${p.target}`,
+  },
+  el("p", { class: "muted small", text: "Once saved, the request is triaged again, and its handlers draft its replies again with what you tick. Nothing is sent." }),
+  sources,
+  form.pick.leftOut.size ? el("p", { class: "muted small", text: "The messages you left out stay left out." }) : null,
+  el("p", { class: "form-error", id: `${id}-context-error`, role: "alert", text: form.error }),
+  el("div", { class: "form-actions" },
+    inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-context-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-context`) }, "Cancel"), form.busy),
+    inboxHold(el("button", { type: "submit", class: "btn small primary", "data-inbox-focus": `${key}-context-save`, ...back }, form.busy ? "Saving…" : "Draft again"), form.busy, true)));
+  node.addEventListener("submit", (e) => {
+    e.preventDefault();
+    return inboxSaveContext(run, p, n);
+  });
+  node.addEventListener("keydown", (e) => inboxFormKeys(e, key, `${key}-context`));
+  return node;
+}
+
+/** Saves the Context choice of proposal `p`'s request: the agent keeps it with the request and
+ * triages it again, so its handlers draft again with it. Draft again says "Saving…" meanwhile;
+ * a refusal shows in the form in the agent's words, keeping what was ticked. */
+async function inboxSaveContext(run, p, n) {
+  const key = `${run.id}-${n}`;
+  const form = inboxState.answerForms.get(key);
+  if (!form || form.kind !== "context" || form.busy) return;
+  form.busy = true;
+  form.error = "";
+  renderInbox();
+  try {
+    const answer = await api(`/api/inbox/requests/${encodeURIComponent(run.request)}/context`, {
+      method: "POST", body: JSON.stringify(draftContextChoice(form.pick, true)),
+    });
+    inboxKeep(answer);
+    inboxState.answerForms.delete(key);
+    renderInbox();
+    toast("Saved what its replies read: its handlers draft them again");
+    inboxFocus(`${key}-context`);
+  } catch (err) {
+    form.busy = false;
+    form.error = err.message;
+    renderInbox();
+    inboxFocus(`${key}-context-source-0`);
+  }
 }
 
 /** Opens the grade form of proposal `p`'s practice draft, with its grade if it has one, or
@@ -1416,7 +2978,7 @@ function inboxEditForm(run, p, n, form) {
   el("div", { class: "field" },
     el("label", { for: text.id, text: plan ? "Plan" : "Text" }),
     text,
-    el("span", { class: "muted small", id: `${id}-edit-text-hint`, text: hint })),
+    el("span", { class: "muted small", id: `${id}-edit-text-hint` }, ...wholeWords(hint))),
   el("p", { class: "form-error", id: `${id}-edit-error`, role: "alert", text: form.error }),
   el("div", { class: "form-actions" },
     inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-edit-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-edit`) }, "Cancel"), form.busy),
@@ -1465,10 +3027,11 @@ async function inboxSaveEdit(run, p, n) {
  * with `body`: its button says so meanwhile, and the card then shows how it ended. A refusal
  * shows on the card in the agent's words, with the runs read again: its change may have changed,
  * or been answered in another tab. It carries an idempotency key (#2670): `retry`'s, so Retry
- * sends the same answer as the same request, else a new one. */
+ * sends the same answer as the same request, else a new one. Returns the agent's answer, or
+ * null when it refused or wasn't asked. */
 async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
   const key = `${run.id}-${n}`;
-  if (inboxState.answering.has(key)) return;
+  if (inboxState.answering.has(key)) return null;
   inboxState.answering.set(key, answer);
   inboxState.answerErrors.delete(key);
   renderInbox();
@@ -1480,10 +3043,16 @@ async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
     const answered = await api(inboxProposalPath(run.id, n, answer), options);
     inboxState.retries.delete(key);
     inboxKeepRun(answered.run);
+    if (answer === "sign-off" && body?.always) inboxStandingGranted(key, answered);
+    return answered;
   } catch (err) {
-    inboxState.answerErrors.set(key, err.message);
-    inboxState.retries.set(key, { answer, body, key: idempotency });
+    inboxState.answerErrors.set(key, approvalRefusal(err));
+    // An approval refused as changed since its card showed it is never sent again as it was
+    // (#2623): the owner looks at it again first.
+    if (err?.body?.reason === "changed") inboxState.retries.delete(key);
+    else inboxState.retries.set(key, { answer, body, key: idempotency });
     await inboxReloadRuns();
+    return null;
   } finally {
     inboxState.answering.delete(key);
     renderInbox();
@@ -1496,7 +3065,7 @@ async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
 function inboxRetryApplies(p, retry) {
   const acted = p.acted ?? null;
   if (retry.answer === "undo") return acted?.status === "done" && Boolean(acted.undo?.can);
-  if (retry.answer === "sign-off" && retry.body?.digest !== acted?.digest) return false;
+  if (retry.answer === "sign-off" && retry.body?.digest !== (acted?.bound?.digest ?? acted?.digest)) return false;
   return acted?.status === "asking";
 }
 
@@ -1516,12 +3085,69 @@ function inboxRetryButton(run, p, n) {
     }, busy ? "Retrying…" : "Retry"), Boolean(busy), true));
 }
 
-/** Signs off exactly the change proposal `p`'s card shows, by its SHA-256, and the agent makes
- * it, once. */
-function inboxSignOff(run, p, n) {
-  const digest = p.acted?.digest;
-  if (!digest || p.acted?.status !== "asking" || inboxState.answerForms.has(`${run.id}-${n}`)) return null;
-  return inboxAnswer(run, p, n, "sign-off", { digest });
+/** Whether proposal `p` may be signed off with a standing approval granted too (#2623): it
+ * waits for the owner's sign-off, its handler is live, and the agent offers one for it. Only
+ * the agent decides: never for a merge, a new audience or wider access. */
+function inboxStandingOffered(p) {
+  const acted = p.acted ?? null;
+  return acted?.status === "asking" && !acted.practice && acted.standing?.offer === true && Boolean(acted.standing.label);
+}
+
+/** Whether the owner ticked proposal `p`'s "Approve and always allow …", on the change it shows
+ * now: one ticked on a change that changed since counts as unticked. */
+function inboxAlwaysTicked(key, p) {
+  const ticked = inboxState.always.get(key);
+  return ticked !== undefined && ticked === (p.acted?.bound?.digest ?? p.acted?.digest) && inboxStandingOffered(p);
+}
+
+/** Proposal `p`'s "Approve and always allow <action> in <repo> for 30 days" (#2623), in the
+ * agent's words, never ticked until the owner ticks it, and what it does under it; none where
+ * the agent doesn't offer it. */
+function inboxStandingOffer(run, p, n) {
+  if (!inboxStandingOffered(p)) return null;
+  const key = `${run.id}-${n}`;
+  const id = `inbox-p-${key}`;
+  const busy = inboxState.answering.has(key);
+  const box = el("input", {
+    type: "checkbox", id: `${id}-always`, class: "inbox-always", "data-inbox-focus": `${key}-always`,
+    "data-inbox-fallback": `${key}-said`, checked: inboxAlwaysTicked(key, p), "aria-describedby": `${id}-always-hint`,
+    onchange: (e) => {
+      if (e.currentTarget.checked) inboxState.always.set(key, p.acted.bound?.digest ?? p.acted.digest);
+      else inboxState.always.delete(key);
+    },
+  });
+  if (busy) inboxHold(box, true);
+  const standing = p.acted.standing;
+  return el("div", { class: "inbox-standing-offer" },
+    el("label", { class: "check" }, box, el("span", {}, ...wholeWords(standing.label))),
+    el("p", { class: "muted small", id: `${id}-always-hint` }, ...wholeWords(
+      `Then this handler makes ${standing.action} changes in ${standing.repo} without asking you, for ${standing.days} days, `
+      + "unless one goes to someone new or reads more. Revoke it any time in Settings › Inbox.")));
+}
+
+/** Signs off exactly the change proposal `p`'s card shows, by the digest its card showed (what
+ * its sign-off is bound to, #2623), and the agent makes it, once. None while its handler
+ * practices. With its "Approve and always allow …" ticked, the sign-off grants that standing
+ * approval too: the toast says until when, and a grant the agent refused shows on the card. */
+async function inboxSignOff(run, p, n) {
+  const key = `${run.id}-${n}`;
+  const digest = p.acted?.bound?.digest ?? p.acted?.digest;
+  if (!digest || p.acted?.status !== "asking" || p.acted.practice || inboxState.answerForms.has(key)) return null;
+  return inboxAnswer(run, p, n, "sign-off", inboxAlwaysTicked(key, p) ? { digest, always: true } : { digest });
+}
+
+/** What became of the standing approval proposal `key`'s sign-off asked for, by the agent's
+ * answer `answered`: the toast says until when it allows what, and a grant the agent refused
+ * shows on the card, in its words. */
+function inboxStandingGranted(key, answered) {
+  inboxState.always.delete(key);
+  const granted = answered.standing ?? null;
+  if (granted?.error) {
+    inboxState.answerErrors.set(key, `Signed off, but no standing approval was granted: ${granted.error}`);
+  } else if (granted) {
+    toast(`Signed off, and ${granted.action} in ${granted.repo} is allowed until ${stamp(granted.expires_ms)}`);
+    loadInboxStanding().catch(() => {});
+  }
 }
 
 /** Declines the change proposal `p` waits for the owner's sign-off with: nothing of it is made. */
@@ -1884,6 +3510,29 @@ const INBOX_HANDLER_INPUTS = {
  * (#2189). */
 const INBOX_PR_REVIEW = "pr-review";
 
+/** What the dialog says of each built-in handler (#2618): what it does, in Start from, and,
+ * for one that acts in a single repository, which one its actions' policies apply in, and a
+ * note under an action's policy. A built-in it doesn't list says the line it covers. */
+const INBOX_BUILTIN_GUIDE = {
+  "pr-review": { short: "Reviews the pull requests you are asked to review" },
+  "assigned-work": { short: "Plans the issues and work items assigned to you" },
+  "repo-question": {
+    short: "Answers questions about one of your repositories",
+    repo: "the repository the question is about",
+  },
+  "status-question": {
+    short: "Answers where an issue, work item, pull request, plan or release stands",
+    repo: "the repository the question is about",
+  },
+  "build-failure": {
+    short: "Plans a fix when a check fails on a pull request you opened",
+    repo: "the pull request's repository",
+    notes: {
+      plan: "Your pull request's branch: Proofkin never pushes to it. A plan that starts opens its own pull request with the fix. Practice drafts the plan for you to grade, Ask waits for your sign-off, and Auto starts it on its own only while you are away.",
+    },
+  },
+};
+
 /** Whether a handler practices or is live, in words. */
 const INBOX_MODE_WORDS = {
   practice: "Practice: it drafts every change for you to grade",
@@ -1913,6 +3562,102 @@ const INBOX_RULE_OF_TWO_WAIT_MS = 300;
 function inboxCapital(text) {
   const said = String(text ?? "");
   return said.charAt(0).toLocaleUpperCase() + said.slice(1);
+}
+
+/** Loads the owner's standing approvals (#2623) into Settings › Inbox › Standing approvals. A
+ * digital worker's agent has none: its owner's agent has the Inbox. */
+async function loadInboxStanding() {
+  const seq = ++inboxState.standingSeq;
+  try {
+    const answer = await api("/api/inbox/standing-approvals");
+    if (seq !== inboxState.standingSeq) return;
+    inboxState.standing = answer;
+    inboxState.standingError = "";
+  } catch (err) {
+    if (seq !== inboxState.standingSeq) return;
+    if (err.status === 403) inboxState.available = false;
+    else inboxState.standingError = `The standing approvals can't be read: ${err.message}`;
+  }
+  renderInboxStanding();
+}
+
+/** Draws Settings › Inbox › Standing approvals: each one that still stands, with what it
+ * allows, where, when it ends and how often it was used, and its Revoke; and its error. Focus
+ * that was on a Revoke goes back to it drawn again. */
+function renderInboxStanding() {
+  const list = $("#inbox-standing");
+  if (!list) return;
+  $("#inbox-standing-section").hidden = !inboxState.available;
+  $("#inbox-standing-error").textContent = inboxState.standingError;
+  const answer = inboxState.standing;
+  if (!answer) {
+    if (inboxState.standingError) list.replaceChildren();
+    return;
+  }
+  const active = document.activeElement;
+  const kept = list.contains(active) ? active.dataset.inboxFocus : null;
+  const standing = answer.standing ?? [];
+  list.replaceChildren(...standing.map(inboxStandingItem), ...(standing.length ? [] : [el("li", {
+    class: "empty muted small",
+    text: "None. Tick “Approve and always allow …” as you sign off a change to make the next ones like it without asking.",
+  })]));
+  if (kept) list.querySelector(`[data-inbox-focus="${kept}"]`)?.focus();
+}
+
+/** Standing approval `a`'s row: what it allows and where, which handler has it, when it was
+ * granted and ends, how often it was used, and its Revoke. */
+function inboxStandingItem(a) {
+  const id = `inbox-standing-${a.id}`;
+  const busy = inboxState.revoking.has(a.id);
+  const action = inboxAction(a.action)?.name ?? inboxCapital(a.action);
+  const used = a.used ? `used ${a.used} ${a.used === 1 ? "time" : "times"}, last ${stamp(a.last_used_ms)}` : "not used yet";
+  return el("li", { class: "inbox-standing-item", "data-standing-approval": a.id },
+    el("div", { class: "inbox-standing-text" },
+      el("p", { class: "inbox-standing-what", id: `${id}-h` }, ...wholeWords(`${action} in ${a.repo}`)),
+      el("p", { class: "muted small" }, ...wholeWords(
+        `Handler ${a.handler} · granted ${stamp(a.granted_ms)} · ends ${stamp(a.expires_ms)} · ${used}`))),
+    inboxHold(el("button", {
+      type: "button", class: "btn small", "data-icon": "reject", "data-inbox-focus": `standing-${a.id}-revoke`,
+      "aria-describedby": `${id}-h`, onclick: () => revokeInboxStanding(a),
+    }, busy ? "Revoking…" : "Revoke"), inboxState.revoking.size > 0, busy));
+}
+
+/** Revokes standing approval `a` at once: from its next use on, the changes it allowed wait for
+ * the owner's sign-off again. The list then shows those that still stand, focus on the next
+ * one's Revoke (else the section's heading); a refusal shows under the heading, in the agent's
+ * words, with the list read again. */
+async function revokeInboxStanding(a) {
+  if (inboxState.revoking.size) return;
+  inboxState.revoking.add(a.id);
+  inboxState.standingError = "";
+  renderInboxStanding();
+  const held = $("#inbox-standing")?.contains(document.activeElement) ? document.activeElement : null;
+  const at = (inboxState.standing?.standing ?? []).findIndex((s) => s.id === a.id);
+  let next = null;
+  try {
+    const answer = await api(`/api/inbox/standing-approvals/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+    inboxState.standingSeq += 1;
+    inboxState.standing = answer;
+    const left = answer.standing ?? [];
+    next = left[Math.min(Math.max(at, 0), left.length - 1)] ?? null;
+    toast(`Revoked: ${a.action} in ${a.repo} waits for your sign-off again`);
+  } catch (err) {
+    inboxState.standingError = `It wasn't revoked: ${err.message}`;
+    if (err.status === 404) {
+      const error = inboxState.standingError;
+      await loadInboxStanding();
+      inboxState.standingError = error;
+    }
+  } finally {
+    inboxState.revoking.delete(a.id);
+    renderInboxStanding();
+  }
+  // Focus moves only from the Revoke that was drawn away, not from where the owner went since.
+  const now = document.activeElement;
+  if (now && now !== document.body && now !== held) return;
+  const target = next && !inboxState.standingError
+    ? $(`#inbox-standing [data-inbox-focus="standing-${next.id}-revoke"]`) : null;
+  (target ?? $("#inbox-standing-h"))?.focus();
 }
 
 /** Loads the handlers, and what a handler can be given, into Settings › Inbox. A digital
@@ -1961,6 +3706,8 @@ function renderInboxHandlers() {
     caret: typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null,
   } : null;
   const handlers = answer.handlers ?? [];
+  // Policies changed since they were drawn: their history is read again (#2622).
+  if (typeof settingsHistoryWatch === "function") settingsHistoryWatch("handler.", handlers.map((h) => [h.kind, h.actions, h.auto]));
   // A handler listed again, such as restored in another tab, no longer offers its Undo.
   for (const [kind, removed] of [...inboxState.removedHandlers]) {
     if (!handlers.some((h) => h.kind === kind)) continue;
@@ -2083,6 +3830,13 @@ function inboxHandlerFollows(h) {
     el("ul", { class: "inbox-follows", role: "list", "aria-labelledby": id }, ...follows.map((f) => inboxFollowNode(f, "settings"))));
 }
 
+/** Whether handler `h` only practices or is live, as a trust label on its card (#2623): live,
+ * where its real posts go and as whom, as the agent says it. */
+function inboxHandlerModeLabel(h) {
+  if (h.mode === "practice") return trustLabel("practice", "PRACTICE – nothing is sent");
+  return h.destination ? trustLabel("live", wholeWords(`LIVE – posts to ${h.destination}`)) : null;
+}
+
 /** Handler `h`'s card: its kind, whether it is on and the built-in it is, what it covers, its
  * Rule of Two's legs, what it does, then Change…, Turn off (or on) and Remove, and what it
  * follows now. */
@@ -2095,9 +3849,15 @@ function inboxHandlerItem(h) {
       el("span", { class: h.on ? "badge ok" : "badge neutral", text: h.on ? "On" : "Off" }),
       h.mode === "practice" ? el("span", { class: "badge neutral", text: "Practice" }) : null,
       h.builtin ? el("span", { class: "badge neutral" }, ...wholeWords(`Built in: ${h.builtin}`)) : null),
+    inboxHandlerModeLabel(h),
     h.about_shown ? el("p", { class: "inbox-handler-about" }, ...wholeWords(h.about_shown)) : null,
     inboxHandlerLegs(h, id),
     inboxHandlerFacts(h),
+    inboxHandlerOrigins(h, id),
+    // Its policies' last change, with History… (#2622).
+    typeof settingsHistoryHolder === "function"
+      ? settingsHistoryHolder(`handler.${h.kind.trim().toLowerCase()}.policies`, `the handler ${h.kind}'s policies`)
+      : null,
     el("div", { class: "inbox-handler-buttons" },
       button({ "data-icon": "edit", "data-handler-change": "", "data-inbox-focus": "change", onclick: (e) => openInboxHandler(h.kind, e.currentTarget) }, "Change…"),
       button({
@@ -2107,6 +3867,74 @@ function inboxHandlerItem(h) {
       }, h.on ? "Turn off" : "Turn on"),
       button({ class: "btn small danger", "data-icon": "trash", "data-handler-remove": "", "data-inbox-focus": "remove", onclick: (e) => removeInboxHandler(h, e.currentTarget) }, "Remove")),
     inboxHandlerFollows(h));
+}
+
+/** Inbox policies from the least an action does to the most. */
+function inboxPolicyRank(policy) {
+  return ["off", "practice", "ask", "auto"].indexOf(policy);
+}
+
+/** Where each of handler `h`'s action policies comes from (#2622), under its facts (`id`, the
+ * card's id): each action's policy for other repositories, its default or set for this handler,
+ * and each repository's own, set for that repository over that policy; each set one with its own
+ * Reset. Nothing from an agent that serves no origins. */
+function inboxHandlerOrigins(h, id) {
+  const origins = h.policy_origins ?? [];
+  if (!origins.length) return null;
+  const items = origins.flatMap((o) => {
+    const action = inboxAction(o.action)?.name ?? o.action;
+    const row = (key, words, origin, name, repo) => el("li", { "data-origin-key": key, tabindex: "-1" },
+      el("span", { class: "inbox-origin-name", text: words }),
+      originLine(origin, { name, reset: (button) => resetInboxPolicy(h, o.action, repo, button) }));
+    return [
+      row(o.action, `${action}: ${originValueWords(o.policy?.value)}`, o.policy, `${action}'s policy for ${h.kind}`, null),
+      ...(o.repos ?? []).map((r) => row(`${o.action} ${r.repo}`, `${action} in ${r.repo}: ${originValueWords(r.origin?.value)}`,
+        r.origin, `${action}'s policy in ${r.repo} for ${h.kind}`, r.repo)),
+    ];
+  });
+  return el("div", { class: "inbox-handler-origins" },
+    el("span", { class: "muted small", id: `${id}-origins-h`, text: "Where its policies come from" }),
+    el("ul", { class: "setting-origins", role: "list", "aria-labelledby": `${id}-origins-h` }, ...items));
+}
+
+/** Reset (#2622): takes away `repo`'s own policy for handler `h`'s `action`, so that it takes the
+ * policy for other repositories again; without a repo, gives that policy its default. One that
+ * lowers what the action does applies at once; one that raises it asks first, naming what it then
+ * does. Focus goes to the policy's line, or the action's when the repository's goes. */
+async function resetInboxPolicy(h, action, repo, button) {
+  if (buttonBusy(button)) return;
+  const o = (h.policy_origins ?? []).find((x) => x.action === action);
+  const origin = repo ? o?.repos?.find((r) => r.repo === repo)?.origin : o?.policy;
+  if (!origin) return;
+  const name = inboxAction(action)?.name ?? action;
+  const where = repo ? ` in ${repo}` : "";
+  if (inboxPolicyRank(origin.fallback) > inboxPolicyRank(origin.value)) {
+    const ok = await confirmDialog({
+      title: `Reset ${name}${where} to ${origin.fallback}?`,
+      body: `The handler ${h.kind} then takes ${name}${where} at ${origin.fallback}, which does more than the ${origin.value} you set.`,
+      confirm: `Reset to ${origin.fallback}`,
+      irreversible: true,
+    });
+    if (!ok) return;
+  }
+  try {
+    const answer = await busyButton(button, "Resetting…", () =>
+      api(`/api/inbox/actions/${encodeURIComponent(h.kind)}/reset`, {
+        method: "POST", body: JSON.stringify(repo ? { action, repo } : { action }),
+      }));
+    inboxState.handlers = answer.handlers;
+    inboxState.handlersError = "";
+    inboxState.handlerNotice = answer.notice ?? "";
+    renderInboxHandlers();
+    toast(`Reset ${name}${where} for ${h.kind} to ${origin.fallback}`);
+  } catch (err) {
+    inboxState.handlersError = err.message;
+    renderInboxHandlers();
+  }
+  const card = document.querySelector(`#inbox-handlers [data-handler="${h.kind}"]`);
+  const rows = [...(card?.querySelectorAll("[data-origin-key]") ?? [])];
+  const key = repo ? `${action} ${repo}` : action;
+  (rows.find((r) => r.dataset.originKey === key) ?? rows.find((r) => r.dataset.originKey === action) ?? card?.querySelector("h4"))?.focus();
 }
 
 /** Turns handler `h` off, or on: its button says so meanwhile, keeping its focus (busyButton),
@@ -2238,7 +4066,7 @@ function inboxHandlerFill(handler) {
   const builtins = answer.builtins ?? [];
   $("#inbox-handler-builtin-field").hidden = Boolean(handler) || !builtins.length;
   $("#inbox-handler-builtin").replaceChildren(el("option", { value: "", text: "A kind of your own" }),
-    ...builtins.map((b) => el("option", { value: b.name, text: `${b.name}: ${b.about}` })));
+    ...builtins.map((b) => el("option", { value: b.name, text: `${b.name}: ${INBOX_BUILTIN_GUIDE[b.name]?.short ?? b.about}` })));
   $("#inbox-handler-builtin").value = "";
   const kind = $("#inbox-handler-kind");
   kind.value = handler?.kind ?? "";
@@ -2252,7 +4080,7 @@ function inboxHandlerFill(handler) {
   $("#inbox-handler-instructions").value = handler?.instructions ?? "";
   inboxHandlerFillSkills(handler?.skills ?? []);
   inboxHandlerFillMcp(handler?.mcp ?? {});
-  inboxHandlerFillActions(handler?.actions ?? {});
+  inboxHandlerFillActions(handler?.actions ?? {}, handler?.builtin ? inboxBuiltin(handler.builtin) : null);
   const auto = handler?.auto ?? "away";
   for (const radio of document.querySelectorAll('#inbox-handler-form input[name="inbox-handler-auto"]')) radio.checked = radio.value === auto;
   inboxHandlerFillSettings(handler?.builtin ?? null, handler?.settings ?? {});
@@ -2456,27 +4284,52 @@ async function inboxHandlerRuleNow(seq) {
 
 /** The dialog's actions: one row for each action the agent lists, ticked with its policies where
  * the handler (`given`) takes it; an action not ticked shows its default policy once ticked,
- * approving at ask. */
-function inboxHandlerFillActions(given) {
+ * approving at ask. A handler made from a built-in that allows only some actions (`builtin`, as
+ * the agent lists it) shows only those, each saying which repository its policy applies in,
+ * and says when its auto acts only while the owner is away (#2618). */
+function inboxHandlerFillActions(given, builtin = null) {
   const forbidden = inboxState.handlers.auto_approvals_forbidden_by;
   const note = $("#inbox-handler-approve-forbidden");
   note.hidden = !forbidden;
   note.replaceChildren(...wholeWords(forbidden ? `Automatic approvals are forbidden by ${forbidden}: approving asks you, or is off, wherever it doesn't approve on its own already.` : ""));
-  $("#inbox-handler-actions").replaceChildren(...(inboxState.handlers.actions ?? []).map((info) => inboxHandlerActionRow(info, given[info.action])));
+  const allowed = builtin?.allowed_actions ?? null;
+  const offered = (inboxState.handlers.actions ?? []).filter((info) => !allowed || allowed.includes(info.action));
+  $("#inbox-handler-actions").replaceChildren(...offered.map((info) => inboxHandlerActionRow(info, given[info.action], builtin)));
+  $("#inbox-handler-auto-away").hidden = !builtin?.auto_only_when_away;
+}
+
+/** The actions the dialog's rows take now, with their policies and the repositories picked for
+ * their own, as a handler's actions are given. */
+function inboxHandlerTicked() {
+  const given = {};
+  for (const row of $("#inbox-handler-actions").children) {
+    if (!row.inputs?.take.checked) continue;
+    const repos = {};
+    for (const line of row.repos.children) if (line.inputs.repo.value) repos[line.inputs.repo.value] = line.inputs.policy.value;
+    given[row.dataset.action] = { policy: row.inputs.policy.value, repos };
+  }
+  return given;
 }
 
 /** Action `info`'s row (`{action, about, policy}`): ticked when the handler takes it, then its
- * policy where no repository has one of its own, each repository's own, and Add a repository. */
-function inboxHandlerActionRow(info, given) {
+ * policy where no repository has one of its own, each repository's own, and Add a repository.
+ * For a handler made from `builtin`, the hint says which repository its policy applies in, and
+ * its note for the action follows it, as the policy's description. */
+function inboxHandlerActionRow(info, given, builtin = null) {
   const name = info.action;
   const id = `inbox-handler-action-${name}`;
+  const guide = builtin ? INBOX_BUILTIN_GUIDE[builtin.name] ?? null : null;
   const take = el("input", {
     type: "checkbox", class: "inbox-handler-take", id: `${id}-take`, checked: Boolean(given), "aria-describedby": "inbox-handler-actions-error",
   });
   const policy = inboxHandlerPolicySelect(name, given?.policy ?? info.policy, false, null);
   policy.id = `${id}-policy`;
-  policy.setAttribute("aria-describedby", `${id}-policy-hint`);
+  const noteText = guide?.notes?.[name] ?? "";
+  policy.setAttribute("aria-describedby", [`${id}-policy-hint`, noteText ? `${id}-policy-note` : ""].filter(Boolean).join(" "));
   const ruleNote = inboxHandlerRuleNote(policy);
+  const hint = guide?.repo
+    ? `It applies in ${guide.repo}, unless that repository has a policy of its own below.`
+    : "Where no repository below has a policy of its own, and where a request names none.";
   const repos = el("div", { class: "pair-rows inbox-handler-repos", id: `${id}-repos` });
   for (const [repo, set] of Object.entries(given?.repos ?? {})) repos.append(inboxHandlerRepoRow(name, repo, set, set));
   const connected = (inboxState.repos ?? []).some((r) => r.connected);
@@ -2492,7 +4345,8 @@ function inboxHandlerActionRow(info, given) {
       el("label", { for: policy.id, text: "Its policy" }),
       policy,
       ruleNote,
-      el("span", { class: "muted small", id: `${id}-policy-hint`, text: "Where no repository below has a policy of its own, and where a request names none." })),
+      el("span", { class: "muted small", id: `${id}-policy-hint`, text: hint }),
+      noteText ? el("span", { class: "muted small", id: `${id}-policy-note`, text: noteText }) : null),
     repos,
     connected ? add : el("p", { class: "muted small", text: "Connect a repository to give it a policy of its own here." }));
   take.addEventListener("change", () => {
@@ -2545,6 +4399,18 @@ function inboxHandlerRepoRow(action, repo, policy, saved) {
   return row;
 }
 
+/** Names repository `repo` in the policies of each action the dialog's handler takes, at the
+ * action's policy (#2893), where it isn't named already; the owner sees them before saving. */
+function inboxHandlerFillRepo(repo) {
+  const same = (name) => name.toLowerCase() === repo.toLowerCase();
+  for (const row of document.querySelectorAll("#inbox-handler-actions li.inbox-handler-action")) {
+    if (!row.inputs?.take.checked) continue;
+    const named = [...row.repos.querySelectorAll("select")].some((s) => same(s.value));
+    if (!named) row.repos.append(inboxHandlerRepoRow(row.dataset.action, repo, row.inputs.policy.value, null));
+  }
+  inboxHandlerRuleLater();
+}
+
 /** Shows the follow's fields once it is ticked, and the condition's with a condition of the
  * owner's own. */
 function inboxHandlerSyncFollow() {
@@ -2570,10 +4436,12 @@ function inboxHandlerPickBuiltin() {
     kind.value = builtin.kind;
     kind.setAttribute("readonly", "");
     inboxHandlerFillMode(builtin.mode ?? "live");
-    inboxHandlerFillActions(builtin.actions ?? {});
+    inboxHandlerFillActions(builtin.actions ?? {}, builtin);
     inboxHandlerFillFollow(builtin.follow ?? null);
   } else {
     kind.removeAttribute("readonly");
+    // A kind of the owner's own may take any action again, keeping those ticked.
+    inboxHandlerFillActions(inboxHandlerTicked());
   }
   inboxHandlerFillSettings(builtin?.name ?? null, {});
 }
@@ -2834,7 +4702,9 @@ function inboxHandlerDraft() {
 
 /** Adds the dialog's handler, or saves the one it changes: its button says "Saving…"
  * meanwhile; a refusal shows under the field the agent names, in its words, keeping what was
- * typed. Saved, the card shows it, and what the agent said of approving on its own. */
+ * typed. Saved, the card shows it, and what the agent said of approving on its own. Taking a
+ * handler from practice to live asks first, naming where its real posts go, and sends that
+ * `destination` (#2623): where the agent's differs by then, it asks again with the agent's. */
 async function submitInboxHandler(e) {
   e.preventDefault();
   const save = $("#inbox-handler-save");
@@ -2843,20 +4713,49 @@ async function submitInboxHandler(e) {
   const body = inboxHandlerBody();
   if (!body) return;
   const editing = inboxState.handlerEditing;
-  try {
-    const answer = await busyButton(save, "Saving…", () => (editing
-      ? api(`/api/inbox/actions/${encodeURIComponent(editing.kind)}`, { method: "PUT", body: JSON.stringify(body) })
-      : api("/api/inbox/actions", { method: "POST", body: JSON.stringify(body) })));
-    inboxState.handlers = answer.handlers;
-    inboxState.handlersError = "";
-    inboxState.handlerNotice = answer.notice ?? "";
-    inboxState.handlerSaved = answer.handler.kind;
-    renderInboxHandlers();
-    $("#inbox-handler-dialog").close();
-    toast(editing ? `Saved the handler ${answer.handler.kind}` : `Added the handler ${answer.handler.kind}`);
-  } catch (err) {
-    inboxHandlerShowError(err);
+  const goesLive = Boolean(editing) && editing.mode === "practice" && body.mode === "live";
+  if (goesLive) {
+    if (!await inboxConfirmLive(editing.kind, editing.destination, false)) return;
+    body.destination = editing.destination ?? "";
   }
+  for (;;) {
+    try {
+      const answer = await busyButton(save, "Saving…", () => (editing
+        ? api(`/api/inbox/actions/${encodeURIComponent(editing.kind)}`, { method: "PUT", body: JSON.stringify(body) })
+        : api("/api/inbox/actions", { method: "POST", body: JSON.stringify(body) })));
+      inboxState.handlers = answer.handlers;
+      inboxState.handlersError = "";
+      inboxState.handlerNotice = answer.notice ?? "";
+      inboxState.handlerSaved = answer.handler.kind;
+      renderInboxHandlers();
+      $("#inbox-handler-dialog").close();
+      toast(editing ? `Saved the handler ${answer.handler.kind}` : `Added the handler ${answer.handler.kind}`);
+    } catch (err) {
+      const now = err.body?.field === "destination" ? err.body.destination : null;
+      if (goesLive && typeof now === "string" && now !== body.destination) {
+        if (!await inboxConfirmLive(editing.kind, now, Boolean(body.destination))) return;
+        body.destination = now;
+        continue;
+      }
+      inboxHandlerShowError(err);
+    }
+    return;
+  }
+}
+
+/** Asks before handler `kind` goes live (#2623): its changes then post for real, as the
+ * accounts `destination` names, and a post can't be taken back. `changed` says where they go
+ * changed since its card showed it. Resolves true once confirmed. */
+function inboxConfirmLive(kind, destination, changed) {
+  const where = destination || "nowhere yet: none of its actions is at ask or auto";
+  return confirmDialog({
+    title: `Take the handler ${kind} live?`,
+    body: `${changed ? "Where it posts changed since you looked. " : ""}Live, what it makes is posted for real, not drafted for practice: `
+      + `${where}. A post can't be taken back. To try it first, keep it in practice.`,
+    confirm: `Take ${kind} live`,
+    irreversible: true,
+    focusFallback: () => $("#inbox-handler-save"),
+  });
 }
 
 // ---------- the assigned-work handler: Settings › Inbox › Inbox actions (#2193) ----------
@@ -2968,7 +4867,7 @@ function inboxAssignedFollowNode(f) {
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-assigned-focus": `${f.id}-what` },
         ...wholeWords(`${f.what} until ${f.until_shown}`)),
-      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+      ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
     f.why ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(f.why))) : null,
     f.evidence ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(`What showed it: ${f.evidence}`))) : null,
@@ -3278,6 +5177,14 @@ function initInboxHandlers() {
     inboxState.handlerOpener = null;
     inboxState.handlerSaved = null;
     const change = (kind) => (kind ? document.querySelector(`#inbox-handlers [data-handler="${kind}"] [data-handler-change]`) : null);
+    // Opened from an Inbox group's fix (#2893): back to it, drawn again with what was saved.
+    const group = opener?.closest?.("[data-group]")?.dataset.group;
+    if (group) {
+      renderInbox();
+      const fix = $(`#inbox-list [data-group="${group}"] [data-inbox-focus="fix"]`);
+      (fix ?? $(`#inbox-list [data-row="group:${group}"]`) ?? $("#inbox-h"))?.focus();
+      return;
+    }
     const target = change(saved) || (opener?.isConnected ? opener : null) || change(editing) || $("#inbox-handler-add");
     target?.focus();
   });
@@ -3288,7 +5195,44 @@ function initInbox() {
   const fold = $("#inbox-ignored");
   fold.addEventListener("toggle", () => {
     if (!fold.hidden) inboxState.ignoredOpen = fold.open;
+    inboxSyncReading();
   });
+  const nap = $("#inbox-snoozed");
+  nap.addEventListener("toggle", () => {
+    if (!nap.hidden) inboxState.snoozedOpen = nap.open;
+    inboxSyncReading();
+  });
+  for (const list of [$("#inbox-list"), $("#inbox-snoozed-list"), $("#inbox-ignored-list")]) {
+    list.addEventListener("keydown", inboxRowKeys);
+    // A row the owner tabbed or clicked to is its list's tab stop from then on.
+    list.addEventListener("focusin", (e) => {
+      if (e.target.matches?.(".inbox-pick")) inboxState.cursor = e.target.dataset.pickRow;
+      else if (e.target.matches?.(".inbox-row-open, .inbox-group-toggle")) inboxState.cursor = e.target.dataset.row;
+      else return;
+      inboxRove();
+    });
+  }
+  // The bulk actions on the checked requests (#2893), and Snooze (#2621).
+  $("#inbox-bulk-snooze").addEventListener("click", (e) => inboxSnoozeChecked(e.currentTarget));
+  $("#inbox-bulk-ignore").addEventListener("click", () => inboxBulkAct("ignore"));
+  $("#inbox-bulk-triage").addEventListener("click", () => inboxBulkAct("triage"));
+  $("#inbox-bulk-clear").addEventListener("click", inboxBulkClose);
+  // The Inbox's states (#2621): Retry, and Clear filters when they hide every request.
+  $("#inbox-retry").addEventListener("click", inboxRetry);
+  $("#inbox-clear-filters").addEventListener("click", inboxClearFilters);
+  // Paging, and the live updates that wait while the pointer or the focus is in the list (#2893).
+  $("#inbox-more-show").addEventListener("click", inboxShowMore);
+  $("#inbox-fresh-show").addEventListener("click", inboxShowNew);
+  const rows = $("#inbox-rows");
+  rows.addEventListener("pointerenter", () => {
+    inboxState.pointer = true;
+  });
+  rows.addEventListener("pointerleave", () => {
+    inboxState.pointer = false;
+    inboxCalmEnded();
+  });
+  // Once the focus has moved: a row drawn again keeps it in the list.
+  rows.addEventListener("focusout", () => Promise.resolve().then(inboxCalmEnded));
   $("#inbox-repo-form").addEventListener("submit", submitInboxRepo);
   // As the handler dialog's: enabled only once its form is wired (#2563).
   $("#inbox-repo-save").disabled = false;
@@ -3314,6 +5258,7 @@ function initInbox() {
   });
   if ($("#inbox-handler-dialog")) initInboxHandlers();
   if ($("#inbox-assigned-dialog")) initInboxAssigned();
+  if ($("#inbox-snooze-dialog")) initInboxSnooze();
   if (typeof window !== "undefined") window.addEventListener("hashchange", inboxShowFromHash);
   inboxShowFromHash();
 }

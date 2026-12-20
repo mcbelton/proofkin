@@ -82,7 +82,8 @@ struct ResumingRun {
 
 /// Saved evidence runs, newest first, a page of them that a search keeps (see [`RunsQuery`]),
 /// with how many it keeps in all (`total`) and the cursor of the older page (`next`); and the
-/// runs resuming them now.
+/// runs resuming them now. The runs come from the profile's index of them (#3180), not a read
+/// of each record, and the answer is made off the server's workers.
 pub(super) async fn list_runs(
     State(s): State<AppState>,
     Query(query): Query<RunsQuery>,
@@ -112,15 +113,20 @@ pub(super) async fn list_runs(
     } else {
         None
     };
+    tokio::task::spawn_blocking(move || listed_runs(&s, &filter, query.before.as_deref(), limit))
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
+/// What [`list_runs`] answers. It blocks.
+fn listed_runs(
+    s: &Shared,
+    filter: &crate::runs::search::Filter,
+    before: Option<&str>,
+    limit: Option<usize>,
+) -> Value {
     let profile = &s.info.profile;
-    let saved = || {
-        RunRecord::list(&profile.runs_dir()).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("{e:#}") })),
-            )
-        })
-    };
     // If a checkpoint disappears during the read, its saved run follows.
     let mut resuming: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
         .into_iter()
@@ -151,27 +157,37 @@ pub(super) async fn list_runs(
             })
         })
         .collect();
-    let runs = saved()?;
+    let runs = s.runs_index.runs();
     resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
-    let page = crate::runs::search::page(runs, &filter, query.before.as_deref(), limit);
-    // With the links and the pending automatic resumes `GET /api/state` has, so the page
-    // keeps them as runs change.
-    let (links, auto_resumes) = s.run_lists(&s.profile_now());
-    Ok(Json(json!({
+    let page = crate::runs::search::page(runs.iter(), filter, before, limit);
+    // With the links, the pending automatic resumes and the superseded runs `GET /api/state`
+    // has, so the page keeps them as runs change.
+    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
+    json!({
         "runs": page.runs,
         "total": page.total,
         "next": page.next,
         "resuming": resuming,
         "run_links": links,
         "auto_resumes": auto_resumes,
-    })))
+        "run_superseded": superseded,
+    })
 }
 
 /// Each run, saved or still going, that resumes another or is resumed (see
-/// [`crate::runs::RunLinks`]).
-pub(super) fn run_links(profile: &Profile) -> Vec<crate::runs::RunLinks> {
-    // If a checkpoint disappears during the read, its saved run follows.
-    let going: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
+/// [`crate::runs::RunLinks`]): `going` as [`going_resumes`] read them, then `saved`, as the
+/// runs index keeps them, read after, so a run that ends between the two reads is in `saved`.
+pub(super) fn run_links(
+    going: Vec<crate::runs::RunResume>,
+    saved: Vec<crate::runs::RunResume>,
+) -> Vec<crate::runs::RunLinks> {
+    crate::runs::RunLinks::of(saved.into_iter().chain(going))
+}
+
+/// What each run still going resumes, from its checkpoint. Read them before the saved runs:
+/// if a checkpoint disappears during the read, its saved run follows.
+pub(super) fn going_resumes(profile: &Profile) -> Vec<crate::runs::RunResume> {
+    std::fs::read_dir(profile.runs_in_progress_dir())
         .into_iter()
         .flatten()
         .flatten()
@@ -191,9 +207,7 @@ pub(super) fn run_links(profile: &Profile) -> Vec<crate::runs::RunLinks> {
                 resumes: resumes.map(|resuming| resuming.run),
             })
         })
-        .collect();
-    let saved = RunRecord::saved_resumes(&profile.runs_dir());
-    crate::runs::RunLinks::of(saved.into_iter().chain(going))
+        .collect()
 }
 
 /// One run: its summary, the Markdown report and a fresh signature check.
@@ -504,6 +518,9 @@ pub(super) async fn open_run_pull_request(
         chat: None,
         asked_again: None,
         restart: None,
+        retry: None,
+        outcome: None,
+        cancelling: false,
     };
     s.add_task(&view);
     s.system(
@@ -525,6 +542,7 @@ pub(super) async fn open_run_pull_request(
         plan: run.plan,
         step: None,
         task: Some(task_id),
+        repair: None,
     };
     let shared = s.clone();
     let handle = tokio::spawn(async move {
@@ -708,6 +726,9 @@ pub(super) async fn audit(
                     Some(("peer_name_text", name.describe()))
                 }
                 crate::audit::AuditRecord::FixMain(fix) => Some(("fix_main_text", fix.describe())),
+                crate::audit::AuditRecord::OwnerMerge(owner) => {
+                    Some(("owner_merge_text", owner.describe()))
+                }
                 crate::audit::AuditRecord::InboxCall(call) => {
                     Some(("inbox_call_text", call.describe()))
                 }

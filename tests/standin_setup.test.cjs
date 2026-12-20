@@ -301,7 +301,12 @@ async function setupRoute(step, action, body) {
 
 /// What the agent answers `method path body`.
 async function answer(method, p, body) {
-  if (method === "GET" && p === "/api/standin") return { body: standin() };
+  if (method === "GET" && p === "/api/standin") {
+    // The Stand-in dialog's read of the stand-in waits on this promise before it answers, while
+    // one is set.
+    await agent.reading;
+    return { body: standin() };
+  }
   if (method === "GET" && p === "/api/standin/listening") return { body: listening() };
   if (method === "GET" && p.startsWith("/api/standin/chats")) {
     return { body: { chats: [{ id: DESIGN, name: "Design review", kind: "group" }, { id: LUNCH, name: "Lunch", kind: "group" }], more: false } };
@@ -673,6 +678,75 @@ test("Left at a step, the flow reopens from the place's row at the step where it
   assert.equal(words(rowOf("Lunch").querySelector(".standin-setup-progress")), "Set-up at Skills and read-only tools (Subject saved, Sources saved).");
   await openFlow("Lunch");
   assert.equal(heading(), "Step 3 of 6: Skills and read-only tools");
+});
+
+test("Done gives the focus back to a row that already says the flow finished, under a note ID of its place's own", async () => {
+  await reset();
+  await openFlow("Lunch");
+  for (let step = 0; step < STEPS.length; step += 1) await fire($("#standin-setup-skip"), "click");
+  assert.equal(heading(), "All steps done");
+  let reread;
+  agent.reading = new Promise((resolve) => { reread = resolve; });
+
+  // As the focus lands, before the stand-in is read again, the row says where the flow is.
+  await fire($("#standin-setup-form"), "submit");
+  assert.ok(!flowDialog().open, "Done closed the flow");
+  const row = setupOf("Lunch");
+  assert.equal(document.activeElement, row);
+  const [note] = refs(row, "aria-describedby");
+  const skipped = STEPS.map(([, shown]) => `${shown} skipped`).join(", ");
+  assert.equal(words(note), `Set-up finished (${skipped}).`);
+
+  // Read again with a place listed before it, the row is drawn at another index, and its note
+  // keeps its ID.
+  agent.chats.unshift(chat(DESIGN, "Design review"));
+  reread();
+  await S.standinSetup.closing;
+  assert.equal(document.activeElement, setupOf("Lunch"));
+  assert.equal(setupOf("Lunch").getAttribute("aria-describedby"), note.id);
+  assert.equal(words(refs(setupOf("Lunch"), "aria-describedby")[0]), `Set-up finished (${skipped}).`);
+  assert.equal(document.querySelectorAll("#standin-listened-list li.standin-entry").indexOf(rowOf("Lunch")), 1);
+});
+
+test("However the flow closes, the focus the browser gives back lands on a row that already says where the flow is", async () => {
+  const skipped = (n) => STEPS.slice(0, n).map(([, shown]) => `${shown} skipped`).join(", ");
+  for (const how of ["cancel", "escape", "done"]) {
+    await reset();
+    const opener = setupOf("Lunch");
+    await openFlow("Lunch");
+    const steps = how === "done" ? STEPS.length : 1;
+    for (let step = 0; step < steps; step += 1) await fire($("#standin-setup-skip"), "click");
+    // As the browser closes a modal dialog: the focus goes back to what had it as it opened,
+    // if that is still in the page, before the dialog's close event fires.
+    const dialog = flowDialog();
+    const focus = Element.prototype.focus;
+    let first = null;
+    Element.prototype.focus = function () {
+      if (!first && !dialog.open) first = { at: this, says: refs(this, "aria-describedby").map(words).join(" ") };
+      return focus.call(this);
+    };
+    dialog.close = function (...args) {
+      if (this.open) {
+        this.removeAttribute("open");
+        if (opener.isConnected) opener.focus();
+      }
+      return Object.getPrototypeOf(this).close.apply(this, args);
+    };
+    try {
+      if (how === "done") {
+        await fire($("#standin-setup-form"), "submit");
+        await S.standinSetup.closing;
+      } else {
+        await leave(how);
+      }
+    } finally {
+      Element.prototype.focus = focus;
+      delete dialog.close;
+    }
+    assert.equal(first?.at, opener, `${how}: the focus goes back to the button that opened the flow`);
+    assert.equal(first.says, how === "done" ? `Set-up finished (${skipped(STEPS.length)}).` : `Set-up at ${STEPS[1][1]} (${skipped(1)}).`,
+      `${how}: as the focus lands, the row says where the flow is`);
+  }
 });
 
 test("Skip skips a step, leaving what it sets as it is, and the flow goes on", async () => {

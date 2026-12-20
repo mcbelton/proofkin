@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::merge::{self, Following, MergeMode};
-use super::repair::{Repair, Workers};
+use super::repair::{Answer, Repair, RepairAsk, RepairMode, Workers};
 use super::{
     Account, Cited, Github, Lesson, Store, development_skill, ensure_commit, git, line, same, says,
     words,
@@ -64,7 +64,7 @@ const SAID: &str = "the development skill says it already";
 const TWICE: &str = "an earlier lesson waiting says it";
 
 /// One tending at a time in this process: two would open two lessons pull requests.
-static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A lessons pull request the boss opened for a repository, until it merges or closes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +164,9 @@ pub struct OpenPull {
     /// Its repair assignment (#2816), if it has had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repair: Option<Repair>,
+    /// The boss found it needs a repair when it last looked (#2889): its checks failed or a
+    /// review asks for changes, at the head GitHub checked. A round may run on it already.
+    pub repair_needed: bool,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -175,6 +178,9 @@ pub struct Listing {
     pub on: bool,
     /// Who merges its lessons pull requests (#2462): `ask` by default.
     pub merge: MergeMode,
+    /// Whether the boss starts its lessons pull requests' repairs by itself (#2889):
+    /// `automatic` by default.
+    pub repairs: RepairMode,
     /// Its clone keeps skills in `.proofkin/skills/`: lessons need its development skill.
     pub skills: bool,
     /// Its open lessons pull request, if it has one.
@@ -257,6 +263,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
         repository: repo.slug.clone(),
         on: !store.off,
         merge: store.merge,
+        repairs: store.repairs,
         skills: keeps_skills(&repo.path),
         pull_request: store.pull.as_ref().map(|pull| {
             let following = &pull.following;
@@ -272,6 +279,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
                 repair: pull.repair.clone(),
+                repair_needed: following.needs_repair(),
             }
         }),
         lessons,
@@ -287,11 +295,295 @@ fn keeps_skills(root: &Path) -> bool {
     })
 }
 
-/// The line `lesson` adds to the development skill's Lessons section: its text, then its
-/// evidence, each piece its pull request, round and commit.
+/// The line `lesson` adds to the development skill's Lessons section: its text, with its
+/// link, image and HTML syntax in code spans ([`spanned`]), then its evidence, each piece its
+/// pull request, round and commit.
 pub fn line_of(lesson: &Lesson) -> String {
     let evidence: Vec<String> = lesson.evidence.iter().map(piece).collect();
-    format!("- {} (evidence: {})", lesson.text, evidence.join(", "))
+    let text = spanned(&lesson.text).unwrap_or_else(|_| lesson.text.clone());
+    lesson_line(&text, &evidence.join(", "))
+}
+
+/// A lesson's line in the skill: its `text`, then its `evidence`.
+fn lesson_line(text: &str, evidence: &str) -> String {
+    format!("- {text} (evidence: {evidence})")
+}
+
+/// Lesson `text` as its line renders it in the skill: plain text and code spans only (#2810).
+/// The link, image and HTML syntax it has outside code spans (`[…](…)`, `![…](…)`,
+/// `[…][…]`, a `[…]` the rest of the skill may define, a `[label]:` that starts a line, `<tag>`,
+/// `<address@host>`) goes in code spans, each with a fence of more backticks than any run in
+/// `text` and taking in the backticks and code spans right beside it, which would otherwise run
+/// into its fence. Text without such syntax, and the code spans it has, stay as they are.
+/// [`LIVE`] when it can't be put in a code span safely, or its line would still render a link,
+/// an image, HTML or a link reference definition.
+pub(super) fn spanned(text: &str) -> Result<String, &'static str> {
+    let ranges = live(text);
+    if ranges.is_empty() {
+        return if renders_plain(text) {
+            Ok(text.to_owned())
+        } else {
+            Err(LIVE)
+        };
+    }
+    let bytes = text.as_bytes();
+    let longest = (0..bytes.len()).map(|at| run(bytes, at)).max();
+    let mut out = String::with_capacity(text.len() + 8 * ranges.len());
+    let mut at = 0;
+    for (start, end) in ranges {
+        let quoted = &text[start..end];
+        if quoted.contains(['\n', '\r']) {
+            return Err(LIVE);
+        }
+        out.push_str(&text[at..start]);
+        out += &crate::outbound::code_span(quoted, longest.unwrap_or(0));
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    // What it renders as again: nothing live is left outside a code span.
+    if live(&out).is_empty() && renders_plain(&out) {
+        Ok(out)
+    } else {
+        Err(LIVE)
+    }
+}
+
+/// Whether `text`, written as a lesson's line, renders no link, image, HTML or link reference
+/// definition, even with a reference the rest of the skill defines, and leaves its evidence
+/// plain text after it: a definition would take the evidence as its title, and make `[label]`
+/// a link anywhere in the skill.
+fn renders_plain(text: &str) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    const EVIDENCE: &str = "#1 ci-1 abcdef123456";
+    let line = lesson_line(text, EVIDENCE);
+    let mut parser = resolving(&line);
+    let mut plain = String::new();
+    for event in parser.by_ref() {
+        match event {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. })
+            | Event::Html(_)
+            | Event::InlineHtml(_) => return false,
+            Event::Text(said) => plain.push_str(&said),
+            _ => {}
+        }
+    }
+    parser.reference_definitions().iter().next().is_none()
+        && plain.ends_with(&format!("(evidence: {EVIDENCE})"))
+}
+
+/// Whether `markdown` renders a link or an image, or defines a link reference, even with a
+/// reference the rest of the skill defines.
+pub(super) fn renders_link(markdown: &str) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    let mut parser = resolving(markdown);
+    let linked = parser
+        .by_ref()
+        .any(|event| matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })));
+    linked || parser.reference_definitions().iter().next().is_some()
+}
+
+/// A CommonMark parser of `markdown` that takes each reference it doesn't define as a link,
+/// since the rest of the skill it goes in may define it.
+fn resolving<'a>(
+    markdown: &'a str,
+) -> pulldown_cmark::Parser<'a, impl pulldown_cmark::BrokenLinkCallback<'a>> {
+    use pulldown_cmark::{BrokenLink, CowStr, Options, Parser};
+    let defined = |_: BrokenLink<'a>| Some((CowStr::Borrowed(""), CowStr::Borrowed("")));
+    Parser::new_with_broken_link_callback(markdown, Options::empty(), Some(defined))
+}
+
+/// `line`, a line of Markdown, without its code spans: each a space instead.
+pub(super) fn outside_code(line: &str) -> String {
+    let (spans, _) = code_spans(line.as_bytes());
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        out.push_str(&line[at..start]);
+        out.push(' ');
+        at = end;
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+/// An email autolink, `<address@host>`, as CommonMark reads it, from where it starts.
+static EMAIL_AUTOLINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    let label = "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?";
+    regex::Regex::new(&format!(
+        r"^<[a-zA-Z0-9.!#$%&'*+/=?^_`{{|}}~-]+@{label}(?:\.{label})*>"
+    ))
+    .expect("the email autolink pattern compiles")
+});
+
+/// Why a lesson whose text quotes link, image or HTML syntax that can't be put in a code span
+/// is refused.
+pub(super) const LIVE: &str =
+    "it quotes link, image or HTML syntax that can't be put in a code span safely";
+
+/// The byte ranges of `text` that hold link, image or HTML syntax outside its code spans, as
+/// CommonMark reads them, each widened over the code spans, backticks and backslashes right
+/// beside it: in order, none overlapping or touching.
+fn live(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let (spans, escaped) = code_spans(bytes);
+    let prose = |at: usize| !escaped[at] && !spans.iter().any(|&(s, e)| (s..e).contains(&at));
+    let word_end = |at: usize| {
+        (at..bytes.len())
+            .find(|&end| bytes[end].is_ascii_whitespace())
+            .unwrap_or(bytes.len())
+    };
+    let mut found = Vec::new();
+    for at in (0..bytes.len()).filter(|&at| prose(at)) {
+        match bytes[at] {
+            // A tag, a comment or an autolink, a URI's or an email address's: up to the first
+            // `>`, which ends it in a code span too.
+            b'<' if bytes
+                .get(at + 1)
+                .is_some_and(|&next| next.is_ascii_alphabetic() || b"/!?".contains(&next))
+                || EMAIL_AUTOLINK.is_match(&text[at..]) =>
+            {
+                let end = (at + 1..bytes.len()).find(|&end| bytes[end] == b'>');
+                found.push((at, end.map_or_else(|| word_end(at), |end| end + 1)));
+            }
+            // A link or an image, inline (`[…](…)`), by reference (`[…][…]`), or by a `[…]`
+            // the rest of the skill may define: from its `[` (and `!`) to the `)` or `]` that
+            // closes the `(` or `[` after it, or to its `]`. A link reference definition,
+            // `[label]:` where a line starts, takes in its `:`: it would make `[label]` a link
+            // anywhere in the skill, and take the evidence as its title.
+            b']' => {
+                let opened = opening(bytes, at, &prose);
+                let mut start = opened.unwrap_or(at);
+                if start > 0 && bytes[start - 1] == b'!' && prose(start - 1) {
+                    start -= 1;
+                }
+                let end = match bytes.get(at + 1) {
+                    Some(&open @ (b'(' | b'[')) => {
+                        let close = if open == b'(' { b')' } else { b']' };
+                        let end = closing(bytes, at + 1, (open, close), &prose);
+                        end.map_or_else(|| word_end(at), |end| end + 1)
+                    }
+                    Some(b':') if opened.is_some_and(|s| starts_line(bytes, s)) => at + 2,
+                    // A label needs more than blanks to be a reference.
+                    _ if opened.is_some_and(|s| {
+                        bytes[s + 1..at].iter().any(|b| !b.is_ascii_whitespace())
+                    }) =>
+                    {
+                        at + 1
+                    }
+                    _ => continue,
+                };
+                found.push((start, end));
+            }
+            _ => {}
+        }
+    }
+    found.sort_unstable();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (mut start, mut end) in found {
+        loop {
+            let (was_start, was_end) = (start, end);
+            for &(s, e) in &spans {
+                if s <= end && e >= start {
+                    start = start.min(s);
+                    end = end.max(e);
+                }
+            }
+            if start > 0 && matches!(bytes[start - 1], b'`' | b'\\') {
+                start -= 1;
+            }
+            if bytes.get(end) == Some(&b'`') {
+                end += 1;
+            }
+            if (start, end) == (was_start, was_end) {
+                break;
+            }
+        }
+        match ranges.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.0 = last.0.min(start);
+                last.1 = last.1.max(end);
+            }
+            _ => ranges.push((start, end)),
+        }
+    }
+    ranges
+}
+
+/// The `[` in `bytes`' prose that the `]` at `at` closes, if one does.
+fn opening(bytes: &[u8], at: usize, prose: &impl Fn(usize) -> bool) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..at).rev().filter(|&i| prose(i)) {
+        match bytes[i] {
+            b']' => depth += 1,
+            b'[' if depth == 0 => return Some(i),
+            b'[' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The closing byte of `pair` in `bytes`' prose that closes its opening one at `at`, if one
+/// does.
+fn closing(
+    bytes: &[u8],
+    at: usize,
+    (open, close): (u8, u8),
+    prose: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (at..bytes.len()).filter(|&i| prose(i)) {
+        match bytes[i] {
+            b if b == open => depth += 1,
+            b if b == close && depth <= 1 => return Some(i),
+            b if b == close => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether only blanks and list or block quote markers come before `at` on its line of
+/// `bytes`, so that a `[` there can start a link reference definition.
+fn starts_line(bytes: &[u8], at: usize) -> bool {
+    bytes[..at]
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n' && b != b'\r')
+        .all(|&b| b.is_ascii_digit() || b" \t>-*+.)".contains(&b))
+}
+
+/// The code spans of `bytes`, a line of Markdown, as CommonMark finds them: each a run of
+/// backticks to the next run as long; and which bytes a backslash outside them escapes.
+fn code_spans(bytes: &[u8]) -> (Vec<(usize, usize)>, Vec<bool>) {
+    let mut spans = Vec::new();
+    let mut escaped = vec![false; bytes.len()];
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => {
+                escaped[at + 1] = true;
+                at += 2;
+            }
+            b'`' => {
+                let n = run(bytes, at);
+                let close = (at + n..bytes.len())
+                    .find(|&i| bytes[i - 1] != b'`' && run(bytes, i) == n)
+                    .map(|close| close + n);
+                if let Some(close) = close {
+                    spans.push((at, close));
+                }
+                at = close.unwrap_or(at + n);
+            }
+            _ => at += 1,
+        }
+    }
+    (spans, escaped)
+}
+
+/// How many backticks `bytes` has in a row from `at`.
+fn run(bytes: &[u8], at: usize) -> usize {
+    bytes[at..].iter().take_while(|&&b| b == b'`').count()
 }
 
 /// A piece of evidence as a lesson's line cites it: `#12 ci-1 c1c1c1c1c1c1`.
@@ -450,25 +742,86 @@ pub(super) async fn tend_with(
     mode: MergeMode,
     now: u64,
 ) -> Result<Vec<String>> {
+    Ok(
+        tend_asked(github, workers, profile, repo, by, mode, None, now)
+            .await?
+            .0,
+    )
+}
+
+/// [`tend_with`], with the repair round its owner `asked` for now of its lessons pull request
+/// numbered as it says, if any (#2889): what it said, and what became of their ask, when its
+/// lessons pull request was followed to a repair. An ask follows only that pull request, while
+/// it is still the open one: it opens none.
+#[allow(clippy::too_many_arguments)]
+async fn tend_asked(
+    github: &dyn Github,
+    workers: Option<&dyn Workers>,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    mode: MergeMode,
+    asked: Option<(u64, &RepairAsk)>,
+    now: u64,
+) -> Result<(Vec<String>, Option<Answer>)> {
     let _one = TENDING.lock().await;
     let store = Store::read(&profile.dir, repo)?;
+    // Checked once no other tending runs: one may have followed the pull request it asks about
+    // to its end, or opened another, meanwhile.
+    if let Some((number, _)) = asked {
+        let why = if store.off {
+            Some(format!("development lessons are off for {}", repo.slug))
+        } else if store.pull.as_ref().is_none_or(|pull| pull.number != number) {
+            Some(format!(
+                "#{number} isn't {}'s open lessons pull request",
+                repo.slug
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Ok((Vec::new(), Some(refused(why))));
+        }
+    }
     if store.off {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let mut said = Vec::new();
+    let mut answer = None;
     if let Some(pull) = &store.pull {
         let mut outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
         if outcome == PullOutcome::Open {
-            let follows = merge::follow(github, workers, profile, repo, by, mode, now).await?;
+            let follows = merge::follow(
+                github,
+                workers,
+                profile,
+                repo,
+                by,
+                mode,
+                asked.map(|(_, ask)| ask),
+                now,
+            )
+            .await?;
             said.extend(follows.said);
+            answer = follows.answer;
             if !follows.merged {
                 // Still open, or closed or reopened by the boss: the next tending goes on.
-                return Ok(said);
+                return Ok((said, answer));
             }
             outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
         }
+        if outcome != PullOutcome::Open && asked.is_some() {
+            // Merged or closed: the next tending follows it up and proposes what waits.
+            let answer = answer.or_else(|| {
+                Some(refused(format!(
+                    "#{} of {} is no longer open",
+                    pull.number, repo.slug
+                )))
+            });
+            return Ok((said, answer));
+        }
         let merged = match outcome {
-            PullOutcome::Open => return Ok(said),
+            PullOutcome::Open => return Ok((said, answer)),
             PullOutcome::Merged(commit) => Some(commit),
             PullOutcome::Closed => None,
         };
@@ -477,10 +830,111 @@ pub(super) async fn tend_with(
             .pull
             .filter(|open| open.number == pull.number)
             .unwrap_or_else(|| pull.clone());
+        super::repair::closed(&pull, workers);
         said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
     }
     said.extend(propose(github, profile, repo, by, now).await?);
-    Ok(said)
+    Ok((said, answer))
+}
+
+/// Its owner's ask for a repair round refused, because of `why`.
+fn refused(why: String) -> Answer {
+    Answer::Refused {
+        why,
+        confirm: false,
+    }
+}
+
+/// Runs one repair round of linked repository `repo`'s open lessons pull request `number` now,
+/// as its owner `owner` asked from `from` (#2889, see [`super::repair`]), with the boss's
+/// GitHub account, as `boss`, and `workers`: the boss follows it first, as it does every hour,
+/// and the round starts only while it needs a repair and none runs. What the boss said, and
+/// what became of the ask; a round that starts is audited.
+#[allow(clippy::too_many_arguments)]
+pub async fn repair_now(
+    profile: &Profile,
+    boss: &By,
+    workers: &dyn Workers,
+    repo: &Repo,
+    number: u64,
+    asked: &RepairAsk,
+    owner: &By,
+    from: &str,
+) -> Result<(Vec<String>, Answer)> {
+    let github = Account::new(profile.github()?);
+    let now = crate::runs::unix_now();
+    repair_now_with(
+        &github, workers, profile, repo, boss, number, asked, owner, from, now,
+    )
+    .await
+}
+
+/// [`repair_now`], asking GitHub with `github`, at `now`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn repair_now_with(
+    github: &dyn Github,
+    workers: &dyn Workers,
+    profile: &Profile,
+    repo: &Repo,
+    boss: &By,
+    number: u64,
+    asked: &RepairAsk,
+    owner: &By,
+    from: &str,
+    now: u64,
+) -> Result<(Vec<String>, Answer)> {
+    let merge = Store::read(&profile.dir, repo)?.merge;
+    let (said, answer) = tend_asked(
+        github,
+        Some(workers),
+        profile,
+        repo,
+        boss,
+        merge,
+        Some((number, asked)),
+        now,
+    )
+    .await?;
+    let open = Store::read(&profile.dir, repo)?
+        .pull
+        .filter(|pull| pull.number == number);
+    let answer = answer.unwrap_or_else(|| Answer::Refused {
+        why: match open.and_then(|pull| pull.following.waiting) {
+            Some(waiting) => format!("no repair round can start now: {waiting}"),
+            None => format!("#{number} of {} is no longer open", repo.slug),
+        },
+        confirm: false,
+    });
+    if let Answer::Started { worker, round } = &answer {
+        let pull = Store::read(&profile.dir, repo)?.pull;
+        // Whether the round runs on a worker that isn't theirs, as it was started: not what
+        // the ask sent.
+        let confirmed = pull
+            .as_ref()
+            .and_then(|pull| pull.repair.as_ref())
+            .is_some_and(|repair| repair.confirmed && repair.round == *round);
+        let url = pull
+            .map(|pull| pull.url)
+            .unwrap_or_else(|| format!("#{number}"));
+        audit(
+            profile,
+            repo,
+            owner,
+            "",
+            format!(
+                "repair round {round} of development lessons pull request {url} of {} asked of \
+                 {worker}{} by {} from {from}",
+                repo.slug,
+                if confirmed {
+                    ", confirmed though not theirs"
+                } else {
+                    ""
+                },
+                owner.name
+            ),
+        );
+    }
+    Ok((said, answer))
 }
 
 /// Follows up lessons pull request `pull` of `repo` once it merged as commit `merged`, or
@@ -771,7 +1225,9 @@ fn deduplicated(
     let mut fresh: Vec<Lesson> = Vec::new();
     let mut left_out = Vec::new();
     for lesson in waiting {
-        let why = if says(text, &lesson.text) {
+        let why = if let Err(why) = spanned(&lesson.text) {
+            Some(why)
+        } else if says(text, &lesson.text) {
             Some(SAID)
         } else if rejected
             .iter()
@@ -1587,5 +2043,167 @@ mod tests {
             with_lessons("## lessons\n## Layout\n", &lines),
             "## lessons\n\n- One. (evidence: #1 ci-1)\n\n## Layout\n"
         );
+    }
+
+    /// What `markdown` renders, as CommonMark reads it: its links' and images' destinations
+    /// and its HTML; its code spans; and its plain text.
+    fn rendered(markdown: &str) -> (Vec<String>, Vec<String>, String) {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let (mut live, mut code, mut text) = (Vec::new(), Vec::new(), String::new());
+        for event in Parser::new(markdown) {
+            match event {
+                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    live.push(dest_url.to_string())
+                }
+                Event::Html(html) | Event::InlineHtml(html) => live.push(html.to_string()),
+                Event::Code(quoted) => code.push(quoted.to_string()),
+                Event::Text(plain) => text.push_str(&plain),
+                _ => {}
+            }
+        }
+        (live, code, text)
+    }
+
+    #[test]
+    fn a_lesson_quoting_link_image_or_html_syntax_is_written_with_it_in_code_spans() {
+        let cases = [
+            (
+                "Treat Azure Repos' ![alt](url =WxH) as an image.",
+                "Treat Azure Repos' `![alt](url =WxH)` as an image.",
+                vec!["![alt](url =WxH)"],
+            ),
+            (
+                "Link docs as [text](path), never bare (see #12).",
+                "Link docs as `[text](path)`, never bare (see #12).",
+                vec!["[text](path)"],
+            ),
+            (
+                "Treat <img> as <image>, since parsers turn one into the other.",
+                "Treat `<img>` as `<image>`, since parsers turn one into the other.",
+                vec!["<img>", "<image>"],
+            ),
+            // The fence is longer than any run of backticks in the lesson, and takes in a code
+            // span right beside the syntax, which would otherwise run into it.
+            (
+                "Escape [`x`](y(z)) and `a`<b> alike.",
+                "Escape ``[`x`](y(z))`` and `` `a`<b> `` alike.",
+                vec!["[`x`](y(z))", "`a`<b>"],
+            ),
+            // At the line's start, and nested brackets.
+            (
+                "![a [b] c](d) and [![x](y)](z) nest.",
+                "`![a [b] c](d)` and `[![x](y)](z)` nest.",
+                vec!["![a [b] c](d)", "[![x](y)](z)"],
+            ),
+            // At its end, next to the evidence, whose `)` would otherwise close the link.
+            (
+                "Never end a line with <br> or [x](",
+                "Never end a line with `<br>` or `[x](`",
+                vec!["<br>", "[x]("],
+            ),
+            // A longer run of backticks elsewhere in the text makes the fence longer.
+            (
+                "Run ``a`b`` before [x](y).",
+                "Run ``a`b`` before ```[x](y)```.",
+                vec!["a`b", "[x](y)"],
+            ),
+            // An email autolink, even one starting with a digit or punctuation.
+            (
+                "Mail <1@localhost> or <+x@a.b> instead.",
+                "Mail `<1@localhost>` or `<+x@a.b>` instead.",
+                vec!["<1@localhost>", "<+x@a.b>"],
+            ),
+        ];
+        for (n, (text, written, quoted)) in cases.into_iter().enumerate() {
+            let lesson = waiting(n as u64, text, 0);
+            let line = line_of(&lesson);
+            let evidence = format!("(evidence: #{} ci-1 {})", 20 + n, "d4".repeat(6));
+            assert_eq!(line, format!("- {written} {evidence}"));
+            let skill = with_lessons("# Dev\n\nRun it.\n", &[line]);
+            let (live, code, plain) = rendered(&skill);
+            assert!(live.is_empty(), "{live:?} in {skill}");
+            assert_eq!(code, quoted, "{skill}");
+            assert!(!plain.contains("](") && !plain.contains('<'), "{plain}");
+            assert!(plain.contains(&evidence), "{plain}");
+        }
+        // As it was, the lesson made a link and a tag.
+        let (live, _, _) = rendered("- Link [text](path) and <img>.");
+        assert_eq!(live, ["path", "<img>"]);
+    }
+
+    #[test]
+    fn a_lesson_already_in_code_spans_or_without_syntax_is_written_unchanged() {
+        for text in [
+            "Quote `![alt](url =WxH)`, `[text](path)` and ``<img alt=`x`>`` in code spans.",
+            "Run `cargo fmt` before pushing: CI checks it (a < b, c > d, [ ] and (y)).",
+            "Keep \\<img> and \\[text\\](path) escaped.",
+        ] {
+            assert_eq!(spanned(text).as_deref(), Ok(text));
+            let lesson = waiting(1, text, 0);
+            assert!(line_of(&lesson).starts_with(&format!("- {text} (evidence: ")));
+        }
+    }
+
+    #[test]
+    fn a_lesson_defining_or_using_a_link_reference_is_written_with_it_in_code_spans() {
+        let cases = [
+            (
+                "[x]: https://example.com/evil",
+                "`[x]:` https://example.com/evil",
+            ),
+            (
+                "Read [x] before you change the docs.",
+                "Read `[x]` before you change the docs.",
+            ),
+            ("Read [the guide][x] too.", "Read `[the guide][x]` too."),
+            (
+                "> [y]: /docs, and ![a][] too.",
+                "> `[y]:` /docs, and `![a][]` too.",
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (n, (text, written)) in cases.into_iter().enumerate() {
+            let line = line_of(&waiting(n as u64, text, 0));
+            assert_eq!(
+                line,
+                format!(
+                    "- {written} (evidence: #{} ci-1 {})",
+                    20 + n,
+                    "d4".repeat(6)
+                )
+            );
+            lines.push(line);
+        }
+        // Even where the rest of the skill defines each reference, none is a link.
+        let defined = "# Dev\n\nRun it.\n\n[x]: https://example.com/evil\n[a]: /a.png\n";
+        let skill = with_lessons(defined, &lines);
+        let (live, _, plain) = rendered(&skill);
+        assert!(live.is_empty(), "{live:?} in {skill}");
+        for n in 20..24 {
+            let evidence = format!("(evidence: #{n} ci-1 {})", "d4".repeat(6));
+            assert!(plain.contains(&evidence), "{evidence} not in {plain}");
+        }
+        // As they were, the first lesson defined a link the others used, and the render check
+        // catches such a definition on its own.
+        let raw: Vec<String> = cases
+            .iter()
+            .map(|(text, _)| format!("- {text} (evidence: #1 ci-1)"))
+            .collect();
+        let (live, _, _) = rendered(&raw.join("\n"));
+        assert_eq!(
+            live,
+            ["https://example.com/evil", "https://example.com/evil"]
+        );
+        assert!(!renders_plain("[x]: https://example.com/evil"));
+    }
+
+    #[test]
+    fn a_lesson_whose_syntax_cant_be_put_in_a_code_span_fails_its_checks() {
+        let text = "Close each tag <img\nsrc> on its line.";
+        assert_eq!(spanned(text), Err(LIVE));
+        let ok = waiting(2, "Quote <img> in a code span.", 0);
+        let (fresh, left_out) = deduplicated(&[waiting(1, text, 0), ok.clone()], "", &[]);
+        assert_eq!(fresh, [ok]);
+        assert_eq!(left_out, [(format!("{:016x}", 1), LIVE)]);
     }
 }

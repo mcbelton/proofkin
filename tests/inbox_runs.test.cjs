@@ -4,7 +4,8 @@
 // and an API that records each request and answers as the agent's GET /api/inbox, GET
 // /api/inbox/runs and GET /api/inbox/follows would, and as its answers to a proposal (POST
 // /api/inbox/runs/{run}/proposals/{n}/{grade,edit,sign-off,decline,undo}) and to a follow (POST
-// /api/inbox/follows/{id}/{extend,stop}) would.
+// /api/inbox/follows/{id}/{extend,stop}) would, and as its answer to a request's Context choice
+// (POST /api/inbox/requests/{id}/context, #2826) would.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -54,7 +55,11 @@ const rowOf = (id) => panel.querySelector(`[data-request="${id}"]`);
 const control = (key) => panel.querySelector(`[data-inbox-focus="${key}"]`);
 const card = (key) => panel.querySelector(`[data-proposal="${key}"]`);
 const followCard = (id) => panel.querySelector(`[data-follow="${id}"]`);
-const chip = (node) => words(node.querySelector(".status"));
+/// A card's status chip's word and, after " · ", the inbox's own words beside it, if any.
+const chip = (node) => {
+  const detail = node.querySelector(".status-detail");
+  return detail ? `${words(node.querySelector(".status"))} · ${words(detail)}` : words(node.querySelector(".status"));
+};
 const lines = (node) => node.querySelectorAll("p").filter((p) => p.textContent).map(words);
 const buttons = (node) => node.querySelector(".inbox-answer-buttons")?.children.map(words) ?? [];
 const deferred = () => {
@@ -107,7 +112,7 @@ const draft = {
 const reply = {
   action: "reply", target: "the Teams thread of item 1", policy: "auto", text: "I'll review it today.",
   acted: {
-    status: "asking", policy: "ask", at: 9, digest: "d2",
+    status: "asking", policy: "ask", at: 9, digest: "d2", posts_as: "Ada Lovelace (ada@acme.test)",
     why: "you aren't away, and this handler acts on its own only while you are: it asks you",
     change: change("reply", "the Teams thread of item 1", null, { chat: "19:design@thread.v2", message: "1700000000001", label }, "I'll review it today."),
   },
@@ -135,6 +140,7 @@ const issue = {
   action: "file", target: `the repository ${APP}`, repo: APP, policy: "ask", title: "Passkey sign-in fails on Safari", text: "Steps to reproduce: sign in on Safari 17.",
   acted: {
     status: "asking", policy: "ask", at: 9, digest: "d5",
+    bound: { kind: "send", text: "Steps to reproduce: sign in on Safari 17.", destination: `the repository ${APP} (repo ${APP})`, audience: [], digest: "d5" },
     change: change("file", `the repository ${APP}`, APP, { repo: APP, label }, "Steps to reproduce: sign in on Safari 17.", "Passkey sign-in fails on Safari"),
   },
 };
@@ -174,18 +180,23 @@ const kept = (changed, n) => {
   assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   // What waits for the owner counts in the panel's head.
   assert.equal(words($("#inbox-count")), "2 waiting · 2 to sign off · 1 draft to grade");
-  // The request still offers only its own four buttons; what its handlers did shows under them.
-  const row = rowOf("a1b2c3d4");
-  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Ignore", "Triage again", "Grade…"]);
-  assert.equal(words(row.querySelector(".inbox-handled-h")), "What your handlers did");
+  // The request still offers only its own four buttons, in its reading pane (#2893); what its
+  // handlers did shows under them.
+  const select = (id) => rowOf(id).querySelector(".inbox-row-open").click();
+  select("b2c3d4e5");
+  assert.ok(rowOf("b2c3d4e5").querySelector(".inbox-reading"));
   assert.equal(rowOf("b2c3d4e5").querySelector(".inbox-handled"), null, "nothing for a request no handler did anything with");
+  select("a1b2c3d4");
+  const row = rowOf("a1b2c3d4");
+  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Snooze…", "Ignore", "Triage again", "Grade…"]);
+  assert.equal(words(row.querySelector(".inbox-handled-h")), "What your handlers did");
 
   // ---------- its follows ----------
   // Where each stands, with its runs and looks, its next look and its deadline, or how it ended.
   let following = followCard("5e6f7a8b");
   assert.equal(words(following.querySelector(".inbox-follow-what")), `review follows pull request ${APP}#12 until its pull request is approved`);
-  assert.equal(chip(following), "Following");
-  assert.equal(following.querySelector(".status").getAttribute("data-wait"), "external");
+  assert.equal(chip(following), "Waiting · Following");
+  assert.equal(following.querySelector(".status").getAttribute("data-status"), "waiting");
   assert.deepEqual(lines(following), ["1 of 10 runs · 3 looks · looks next at 5000 · last looked at 4000 · stops by at 2000000"]);
   assert.deepEqual(buttons(following), ["Extend…", "Stop"]);
   const ended = followCard("6f7a8b9c");
@@ -217,32 +228,41 @@ const kept = (changed, n) => {
   ]);
   assert.equal(words(ran.querySelector(".inbox-run-notes summary")), "What it dropped or left out (1)");
   assert.deepEqual(ran.querySelectorAll(".inbox-run-notes li").map(words), ["Dropped: a merge: the handler may not take it"]);
-  // A practice draft: what it would post, as plain text, its exact change folded with its
+  // A practice draft: that it only practices, is a draft and carries the AI label, each a label
+  // of its own (#2623), what it would post, as plain text, its exact change folded with its
   // SHA-256, and Grade….
   let drafted = card("0c1d2e3f-1");
   assert.equal(words(drafted.querySelector(".inbox-proposal-title")), "Comment");
-  assert.equal(chip(drafted), "Waits for your grade");
-  assert.equal(drafted.querySelector(".status").getAttribute("data-wait"), "person");
+  assert.equal(chip(drafted), "Needs you · Waits for your grade");
+  assert.equal(drafted.querySelector(".status").getAttribute("data-status"), "needs_you");
   assert.deepEqual(lines(drafted), [
     `Issue ${APP}#3 · in ${APP}`,
     "Policy practice.",
+    "PRACTICE – nothing is sent",
+    `Draft – nothing sent · to issue ${APP}#3`,
+    "AI draft: it posts with the label Ada Lovelace's stand-in (AI)",
     "A practice draft: nothing was made. Your grade tells how this handler would do.",
   ]);
+  assert.deepEqual(drafted.querySelectorAll(".trust-label").map((l) => [l.getAttribute("data-trust"), l.children[0].localName]),
+    [["practice", "svg"], ["draft", "svg"], ["ai", "svg"]], "each label has words and an icon");
   assert.equal(drafted.querySelector("pre.inbox-proposal-text").textContent, "The release notes need the new date.");
   assert.equal(drafted.querySelector("pre.inbox-proposal-text").getAttribute("tabindex"), "0", "a long text scrolls from the keyboard");
   assert.equal(words(drafted.querySelector(".inbox-proposal-exact summary")), "Exact change");
   const exact = drafted.querySelector(".inbox-proposal-exact pre").textContent;
   assert.match(exact, /^comment on issue github\.com\/acme\/app#3, in github\.com\/acme\/app\nrepo: github\.com\/acme\/app\nissue: 3\nlabel: Ada Lovelace's stand-in \(AI\)\n\nThe release notes need the new date\.\n\nSHA-256 of the change: d1$/);
   assert.deepEqual(buttons(drafted), ["Grade…"]);
-  // A change that waits for the owner's sign-off, auto having asked: Edit…, Decline, and the
-  // button that signs it off, named for what it does.
+  // A change that waits for the owner's sign-off, auto having asked: live, posting as the account
+  // named (#2623); Edit…, Decline, and the button that signs it off, named for what it does.
   let signing = card("0c1d2e3f-2");
   assert.equal(words(signing.querySelector(".inbox-proposal-title")), "Reply in Teams");
-  assert.equal(chip(signing), "Waits for your sign-off");
-  assert.equal(signing.querySelector(".status").getAttribute("data-wait"), "person");
+  assert.equal(chip(signing), "Needs you · Waits for your sign-off");
+  assert.equal(signing.querySelector(".status").getAttribute("data-status"), "needs_you");
   assert.deepEqual(lines(signing), [
     "The Teams thread of item 1",
     "Policy ask, not its own auto: you aren't away, and this handler acts on its own only while you are: it asks you",
+    "LIVE – posts as Ada Lovelace (ada@acme.test)",
+    "Draft – nothing sent · to the Teams thread of item 1",
+    "AI draft: it posts with the label Ada Lovelace's stand-in (AI)",
     "Nothing is made until you sign it off: then exactly this change is made, once.",
   ]);
   assert.deepEqual(buttons(signing), ["Edit…", "Decline", "Post the reply"]);
@@ -251,14 +271,32 @@ const kept = (changed, n) => {
   // A change made that its host lets be undone; one it doesn't, saying why, its link no link.
   assert.equal(chip(card("0c1d2e3f-3")), "Done");
   assert.equal(words(card("0c1d2e3f-3").querySelector(".inbox-proposal-said")), "Done. Open");
+  assert.equal(words(card("0c1d2e3f-3").querySelector('[data-trust="ai"]')), "Posted by Ada Lovelace's stand-in (AI) for you, at 10000");
   assert.equal(card("0c1d2e3f-3").querySelector(".inbox-proposal-said a").getAttribute("href"), "https://github.com/acme/app/pull/12#pullrequestreview-7");
   assert.deepEqual(buttons(card("0c1d2e3f-3")), ["Undo"]);
-  assert.deepEqual(lines(card("0c1d2e3f-4")).slice(2), ["Done.", "It can't be undone: GitHub keeps a review once it is posted."]);
+  assert.deepEqual(lines(card("0c1d2e3f-4")).slice(3), ["Done.", "It can't be undone: GitHub keeps a review once it is posted."]);
   assert.equal(card("0c1d2e3f-4").querySelector("a"), null);
   assert.deepEqual(buttons(card("0c1d2e3f-4")), []);
-  // An issue to file: its title too.
+  // An issue to file: its title too, and what its sign-off approves exactly (#2623), which its
+  // button names too.
   assert.equal(words(card("0c1d2e3f-5").querySelector(".inbox-proposal-change-title")), "Title: Passkey sign-in fails on Safari");
+  assert.equal(words($("#inbox-p-0c1d2e3f-5-bound")), `Approves exactly this text, to the repository ${APP} (repo ${APP}): any change needs a new look`);
+  assert.equal(control("0c1d2e3f-5-sign").getAttribute("aria-describedby"), "inbox-p-0c1d2e3f-5-h inbox-p-0c1d2e3f-5-bound");
   assert.deepEqual(buttons(card("0c1d2e3f-5")), ["Edit…", "Decline", "File it"]);
+  // One bound to a pull request's head names it; one whose handler practices now is never
+  // signed off, and says why.
+  const asNode = vm.runInContext("inboxProposalNode", sandbox);
+  const headBound = {
+    ...approval, policy: "ask",
+    acted: { ...approval.acted, status: "asking", policy: "ask", ended: null, undo: null, bound: { kind: "head", head: "4f2a9c1", digest: "d3" } },
+  };
+  assert.equal(words(asNode(run, headBound, 9).querySelector('[data-trust="bound"]')), "Approves exactly head 4f2a9c1: a newer push needs a new look");
+  const practicing = asNode(run, { ...headBound, acted: { ...headBound.acted, practice: true } }, 9);
+  assert.equal(words(practicing.querySelector('[data-trust="practice"]')), "PRACTICE – nothing is sent");
+  assert.equal(practicing.querySelector('[data-trust="live"]'), null);
+  assert.equal(practicing.querySelector('[data-trust="bound"]'), null);
+  assert.equal(words(practicing.querySelector(".inbox-proposal-said")), "Its handler practices now, so nothing of it is sent: take the handler live to sign it off.");
+  assert.equal(practicing.querySelector(".inbox-sign-off").disabled, true);
 
   // A refresh that changes nothing draws nothing.
   const before = card("0c1d2e3f-1");
@@ -316,7 +354,7 @@ const kept = (changed, n) => {
   assert.equal(requests.splice(0).length, 1);
   assert.equal(form(), null);
   drafted = card("0c1d2e3f-1");
-  assert.equal(chip(drafted), "Graded");
+  assert.equal(chip(drafted), "Done · Graded");
   assert.equal(words(drafted.querySelector(".inbox-proposal-said")), `Your grade: small edits, at 12000; as you edited it: ${edited}`);
   assert.equal(document.activeElement, control("0c1d2e3f-1-grade"));
   assert.equal(control("0c1d2e3f-1-grade").getAttribute("aria-expanded"), "false");
@@ -360,19 +398,27 @@ const kept = (changed, n) => {
   assert.equal(editForm(), null);
   assert.equal(card("0c1d2e3f-2").querySelector("pre.inbox-proposal-text").textContent, "I'll review it this afternoon.");
   assert.equal(document.activeElement, control("0c1d2e3f-2-edit"));
-  // A sign-off the agent refuses, its change having changed in another tab, says why on the
-  // card, which shows the change as it is now: nothing was made.
+  // A sign-off the agent refuses, its change having changed in another tab, says so (#2623) on
+  // the card, which shows the change as it is now: nothing was made.
   const elsewhere = actedAs(rewritten, 2, { ...rewritten.proposals[1].acted, digest: "d2c", change: { ...reply.acted.change, text: "I'll review it tomorrow." } });
   agent.runs = [elsewhere];
   const changed = "this isn't the change that waits for your sign-off: it changed since you were shown it, so check it, then sign it off again";
-  answer = (call) => (call.startsWith("POST") ? { status: 409, body: { error: changed } } : listing(call));
+  answer = (call) => (call.startsWith("POST") ? { status: 409, body: { error: changed, reason: "changed" } } : listing(call));
   control("0c1d2e3f-2-sign").focus();
   await fire(control("0c1d2e3f-2-sign"), "click");
   assert.deepEqual(requests.splice(0), ['POST /api/inbox/runs/0c1d2e3f/proposals/2/sign-off {"digest":"d2b"}', "GET /api/inbox/runs"]);
-  assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), changed);
+  assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), `Changed since you looked — review again: ${changed}`);
   assert.equal(control("0c1d2e3f-2-retry"), null, "no Retry of a sign-off whose change changed");
   assert.equal(card("0c1d2e3f-2").querySelector("pre.inbox-proposal-text").textContent, "I'll review it tomorrow.");
   assert.equal(document.activeElement, control("0c1d2e3f-2-sign"));
+  // One the agent refuses as changed though the card's digest is still the change's, what it
+  // is bound to having moved (#2623), offers no Retry either: the owner looks again first.
+  const moved = "the pull request changed since this approval was drafted: its head is 9f8e7d6c5b4a, not 4f2a9c1d3e5b, so nothing was approved";
+  answer = (call) => (call.startsWith("POST") ? { status: 409, body: { error: moved, reason: "changed" } } : listing(call));
+  await fire(control("0c1d2e3f-2-sign"), "click");
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/runs/0c1d2e3f/proposals/2/sign-off {"digest":"d2c"}', "GET /api/inbox/runs"]);
+  assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), `Changed since you looked — review again: ${moved}`);
+  assert.equal(control("0c1d2e3f-2-retry"), null, "no Retry of a sign-off refused as changed");
   // Signed off as shown: the button says so while the change is made, once; then the card says
   // how it ended, where focus goes, and its Undo.
   const posting = actedAs(elsewhere, 2, {
@@ -427,7 +473,7 @@ const kept = (changed, n) => {
   release(kept(declined, 5));
   await retried;
   assert.equal(control("0c1d2e3f-5-retry"), null);
-  assert.equal(chip(card("0c1d2e3f-5")), "Declined");
+  assert.equal(chip(card("0c1d2e3f-5")), "Cancelled · Declined");
   assert.equal(words(card("0c1d2e3f-5").querySelector(".inbox-proposal-said")), "Declined by you: nothing was made.");
   assert.deepEqual(buttons(card("0c1d2e3f-5")), []);
   assert.equal(document.activeElement, card("0c1d2e3f-5").querySelector(".inbox-proposal-said"));
@@ -452,7 +498,7 @@ const kept = (changed, n) => {
   confirmWith(true);
   await undoing;
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/runs/0c1d2e3f/proposals/3/undo"]);
-  assert.equal(chip(card("0c1d2e3f-3")), "Undone");
+  assert.equal(chip(card("0c1d2e3f-3")), "Cancelled · Undone");
   assert.equal(words(card("0c1d2e3f-3").querySelector(".inbox-proposal-said")), "Undone.");
   assert.deepEqual(buttons(card("0c1d2e3f-3")), []);
 
@@ -531,7 +577,7 @@ const kept = (changed, n) => {
   release({ body: { follow: stopped } });
   await stopping;
   following = followCard("5e6f7a8b");
-  assert.equal(chip(following), "Stopped");
+  assert.equal(chip(following), "Cancelled · Stopped");
   assert.deepEqual(lines(following), ["1 of 15 runs · 3 looks · ended at 20000", "Stopped by you."]);
   assert.deepEqual(buttons(following), []);
   assert.equal(document.activeElement, following.querySelector(".inbox-follow-what"));
@@ -598,6 +644,66 @@ const kept = (changed, n) => {
   answer = listing;
   await S.loadInbox();
   requests.length = 0;
+  // ---------- what a reply's draft reads (#2826) ----------
+  // A reply's draft says what it used, and Context… lists what its request's drafts can read,
+  // each source a box, a source it couldn't read saying why under them.
+  const sources = [
+    { key: "thread", kind: "thread", label: "This thread: 3 messages (none after the question)", on: true, default_on: true },
+    { key: "topic:release", kind: "topic", label: "The topic release: 2 entries", on: true, default_on: true, why: "it couldn't be read: the topic's file is missing" },
+  ];
+  const used = "Used: This thread: 3 messages (none after the question). No new messages since the question.";
+  const reading = { ...run, id: "2f3a4b5c", at: 18, at_ms: 18000, dropped: [], proposals: [{ ...reply, context: { line: used, sources } }] };
+  agent.runs = [agent.runs[0], reading];
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(words(card("2f3a4b5c-1").querySelector(".inbox-proposal-used")), used);
+  assert.deepEqual(buttons(card("2f3a4b5c-1")), ["Edit…", "Decline", "Post the reply", "Context…"]);
+  assert.ok(!buttons(card("0c1d2e3f-2")).includes("Context…"), "a draft that read nothing around it offers none");
+  assert.ok(!buttons(card("0c1d2e3f-4")).includes("Context…"), "nor one made");
+  await fire(control("2f3a4b5c-1-context"), "click");
+  const contextForm = () => $("#inbox-p-2f3a4b5c-1-context");
+  const boxes = () => contextForm().querySelectorAll(".draft-context-list input");
+  assert.deepEqual(contextForm().querySelectorAll(".draft-context-list label").map(words), sources.map((s) => s.label));
+  assert.deepEqual(boxes().map((b) => b.checked), [true, true]);
+  assert.equal(words($("#inbox-p-2f3a4b5c-1-context-hint")), "The topic release: 2 entries: it couldn't be read: the topic's file is missing.");
+  assert.equal(document.activeElement, boxes()[0]);
+  assert.equal(control("2f3a4b5c-1-context").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(contextForm().querySelector(".form-actions").children.map(words), ["Cancel", "Draft again"]);
+  // A refusal shows in the form in the agent's words, keeping what was ticked.
+  boxes()[0].checked = false;
+  await fire(boxes()[0], "change");
+  const refusal = "each of off is a key or an ID of 1 to 300 characters";
+  answer = (call) => (call.startsWith("POST") ? { status: 400, body: { error: refusal, field: "context" } } : listing(call));
+  await fire(contextForm(), "submit");
+  assert.equal(words($("#inbox-p-2f3a4b5c-1-context-error")), refusal);
+  assert.deepEqual(boxes().map((b) => b.checked), [false, true]);
+  assert.equal(document.activeElement, boxes()[0]);
+  // Saved with the request, which its handlers draft again with; Draft again says "Saving…".
+  const choice = { off: ["thread"], left_out: [], added: [] };
+  release = deferred();
+  const choosing = fire(contextForm(), "submit");
+  await tick();
+  assert.equal(words(control("2f3a4b5c-1-context-save")), "Saving…");
+  release({ body: { request: { ...asked, context: { off: ["thread"] } }, tallies: {} } });
+  await choosing;
+  assert.deepEqual(requests.splice(0), [
+    `POST /api/inbox/requests/a1b2c3d4/context ${JSON.stringify(choice)}`, `POST /api/inbox/requests/a1b2c3d4/context ${JSON.stringify(choice)}`,
+  ]);
+  assert.equal(contextForm(), null);
+  assert.deepEqual(toasts.splice(0), [{ text: "Saved what its replies read: its handlers draft them again", kind: undefined }]);
+  assert.equal(document.activeElement, control("2f3a4b5c-1-context"));
+  // Opened again, it is ticked as the request chose; Escape closes it, sending nothing.
+  answer = listing;
+  await fire(control("2f3a4b5c-1-context"), "click");
+  assert.deepEqual(boxes().map((b) => b.checked), [false, true]);
+  await fire(boxes()[1], "keydown", { key: "Escape" });
+  assert.equal(contextForm(), null);
+  assert.equal(document.activeElement, control("2f3a4b5c-1-context"));
+  assert.deepEqual(requests, []);
+  inbox.requests = [asked, other];
+  agent.runs = [agent.runs[0]];
+  await S.loadInbox();
+  requests.length = 0;
   // ---------- what can't be read ----------
   answer = (call) => (call === "GET /api/inbox/runs" ? { status: 500, body: { error: "parsing inbox/runs.json: expected value" } } : listing(call));
   await S.loadInbox();
@@ -606,7 +712,7 @@ const kept = (changed, n) => {
   assert.ok(card("0c1d2e3f-1"), "the runs last read stay");
   assert.deepEqual(toasts, []);
 
-  console.log("ok: under each request, the Inbox panel shows its handlers' follows with Extend… and Stop, and their runs, each proposal with what became of it: a practice draft to grade, a change to edit, sign off by its SHA-256 or decline, and Undo where its host allows");
+  console.log("ok: under each request, the Inbox panel shows its handlers' follows with Extend… and Stop, and their runs, each proposal with what became of it: a practice draft to grade, a change to edit, sign off by its SHA-256 or decline, and Undo where its host allows; a reply's draft says what it used, and Context… saves what its request's drafts read");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

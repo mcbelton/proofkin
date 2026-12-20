@@ -118,7 +118,7 @@ function renderWorkiqChecks() {
     el("ul", { class: "workiq-check-list" }, ...report.checks.map((c) => {
       const [cls, label] = WORKIQ_RESULT[c.result] ?? ["skipped", c.result];
       return el("li", { class: "workiq-check" },
-        el("span", { class: `status ${cls}`, text: label }),
+        el("span", { class: `tag ${cls}`, text: label }),
         el("span", { class: "mono", text: c.name }),
         el("span", { class: "workiq-detail", text: c.detail }),
         c.fix ? el("span", { class: "workiq-fix", text: `Fix (${WORKIQ_FIXER[c.fix.who] ?? c.fix.who}): ${c.fix.action}` }) : null);
@@ -279,8 +279,20 @@ async function signOutWorkiq() {
 
 // ---------- tracker ----------
 let tracker = null;
+/// A `tracker` event: what the agent found on the trackers changed (#3180), so the card loads
+/// again once it was ever asked for, even while that first answer is on its way.
+function onTrackerEvent() {
+  if (loadTracker.asks) loadTracker().catch(() => {});
+}
+
+/// Loads the Tracker card: `loadTracker.asks` counts its asks, and an answer older than the one
+/// it shows (`loadTracker.shown`) is dropped.
 async function loadTracker() {
-  tracker = await api("/api/tracker");
+  const ask = loadTracker.asks = (loadTracker.asks || 0) + 1;
+  const answer = await api("/api/tracker");
+  if (ask < (loadTracker.shown || 0)) return;
+  loadTracker.shown = ask;
+  tracker = answer;
   // Messages link #N to the tracker's issues.
   redrawChats();
   trackRepoLookups.clear();
@@ -292,12 +304,18 @@ async function loadTracker() {
   box.replaceChildren();
   const btn = $("#tracker-btn");
   // Linking a GitHub repository needs a GitHub sign-in; an Azure DevOps project doesn't (#1891).
-  btn.hidden = false;
+  // Not before the agent read the trackers, so a link isn't made over one it hasn't shown.
+  btn.hidden = tracker.state_at_ms === null;
   // Plan › From an issue… lists the open issues of the tracker's GitHub repository to plan.
   $("#plan-from-issue").hidden = !tracker.linked || trackerInBoards(tracker.tracker);
   const linked = tracker.linked || Boolean(tracker.tasks);
   btn.textContent = linked ? "Change" : "Link";
   btn.setAttribute("aria-label", linked ? "Change the tracker" : "Link a tracker");
+  // The agent hasn't read the trackers yet: a tracker event loads the card once it has.
+  if (tracker.state_at_ms === null) {
+    box.append(el("p", { class: "muted small", role: "status", text: "Reading the trackers…" }));
+    return;
+  }
   if (!tracker.linked) {
     box.append(el("p", { class: "muted small", text: "Choose a repository in a plan, or link a tracker to use it by default: a GitHub repository, where a tracked run gets an issue with a sub-issue per step, or an Azure DevOps project, where it gets a work item in Azure Boards with a Task per step." }));
     if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "To track runs on GitHub, sign in to GitHub first (above)." }));
@@ -343,8 +361,9 @@ function renderTracker(box, t, status, tasks = false) {
   if (status.waiting?.length) box.append(waitingRuns(status.waiting));
   box.append(el("div", { class: "repo-actions" },
     tasks ? null : el("button", { type: "button", class: "btn small", onclick: openTrackerItems }, t.board ? "Board items" : "Open issues"),
-    !tasks && t.board ? el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: (e) => addAllToBoard(t, e.currentTarget) }, "Add existing issues") : null,
+    !tasks && t.board ? el("button", { "data-icon": "add", type: "button", class: "btn small", id: "board-add-btn", onclick: () => openBoardAddDialog(t) }, "Add existing issues") : null,
     el("button", { type: "button", class: "btn small danger", onclick: () => unlinkTracker(tasks) }, tasks ? "Stop tracking tasks" : "Stop tracking")));
+  if (!tasks && t.board) box.append(boardAddStatus(t, status.board_add));
 }
 
 /** Whether tracker link `t` (GET /api/tracker's) names an Azure DevOps project, whose Azure
@@ -393,22 +412,208 @@ function waitingRuns(runs) {
     el("button", { "data-icon": "refresh", type: "button", class: "btn small", onclick: (e) => syncTracker(e.currentTarget) }, "Check now"));
 }
 
-/** Puts every issue and pull request of the tracker's repository on its board. */
-async function addAllToBoard(t, button) {
+// ---------- Add existing issues (#2814) ----------
+// Which count of the dialog is the latest, its answer and the choice it counted, the wait
+// before counting typed numbers, and the wait before looking again at a running add.
+const boardAdd = { seq: 0, preview: null, counted: null, typing: null, watch: null };
+
+/** Opens Add existing issues for tracker link `t`, with what was chosen last time, and counts
+ * what that adds. */
+function openBoardAddDialog(t) {
+  $("#board-add-desc").textContent = `Puts issues of ${t.repo} on the board ${t.board.title}.`;
+  $("#board-add-error").textContent = "";
+  syncBoardAddFields();
+  $("#board-add-dialog").showModal();
+  $("#board-add-form").querySelector("input[name=board-add-which]:checked")?.focus();
+  return countBoardAdd();
+}
+
+/** The dialog's choice: `open` (open issues not on the board), `numbers` or `all`. */
+function boardAddWhich() {
+  return $("#board-add-form").querySelector("input[name=board-add-which]:checked")?.value ?? "open";
+}
+
+/** Shows the numbers field while numbers are chosen. */
+function syncBoardAddFields() {
+  $("#board-add-numbers-field").hidden = boardAddWhich() !== "numbers";
+}
+
+/** The issue numbers in `text` ("2804, 2805", "#2804 #2805"), each once: `{ numbers }`, or
+ * `{ problem }` in words. */
+function boardAddNumbers(text) {
+  const words = text.split(/[\s,;]+/).filter(Boolean);
+  if (!words.length) return { problem: "Type the numbers of the issues to add, such as 2804, 2805." };
+  const numbers = [];
+  for (const word of words) {
+    const digits = word.replace(/^#/, "");
+    if (!/^\d+$/.test(digits) || Number(digits) < 1) {
+      return { problem: `${word} isn't an issue number: type numbers such as 2804, 2805.` };
+    }
+    if (!numbers.includes(Number(digits))) numbers.push(Number(digits));
+  }
+  if (numbers.length > 100) return { problem: `That's ${numbers.length} numbers: add up to 100 at a time.` };
+  return { numbers };
+}
+
+/** What POST /api/tracker/add (and its preview) gets for the dialog's choice: `{ body }`, or
+ * `{ problem }` with the numbers typed. */
+function boardAddChoice() {
+  const which = boardAddWhich();
+  if (which === "all") return { body: { open: true, closed: true } };
+  if (which === "numbers") {
+    const typed = boardAddNumbers($("#board-add-numbers").value);
+    return typed.problem ? typed : { body: { numbers: typed.numbers } };
+  }
+  return { body: { open_issues: true } };
+}
+
+/** Says `text` on the numbers field, or nothing. */
+function boardAddProblem(text) {
+  const field = $("#board-add-numbers");
+  $("#board-add-numbers-error").textContent = text;
+  if (text) field.setAttribute("aria-invalid", "true");
+  else field.removeAttribute("aria-invalid");
+}
+
+/** Counts what the dialog's choice adds, adding nothing, and says it; the Add button says how
+ * many it adds. An answer to an earlier choice is dropped. */
+async function countBoardAdd() {
+  clearTimeout(boardAdd.typing);
+  const seq = ++boardAdd.seq;
+  const count = $("#board-add-count");
+  const submit = $("#board-add-submit");
+  boardAdd.preview = null;
+  submit.textContent = "Add";
+  $("#board-add-error").textContent = "";
+  boardAddProblem("");
+  const choice = boardAddChoice();
+  if (choice.problem) {
+    count.textContent = "";
+    // Nothing typed yet isn't a mistake until Add is pressed.
+    if ($("#board-add-numbers").value.trim()) boardAddProblem(choice.problem);
+    return;
+  }
+  count.textContent = "Counting…";
+  try {
+    const preview = await api("/api/tracker/add/preview", { method: "POST", body: JSON.stringify(choice.body) });
+    if (seq !== boardAdd.seq) return;
+    boardAdd.preview = preview;
+    boardAdd.counted = JSON.stringify(choice.body);
+    count.textContent = preview.text;
+    if (preview.adding) submit.textContent = `Add ${nOf(preview.adding, "item")}`;
+  } catch (err) {
+    if (seq !== boardAdd.seq) return;
+    count.textContent = "";
+    $("#board-add-error").textContent = err.message;
+  }
+}
+
+/** Counts again a moment after the numbers are typed; until then, what was counted is gone. */
+function boardAddTyped() {
+  clearTimeout(boardAdd.typing);
+  boardAdd.preview = null;
+  $("#board-add-submit").textContent = "Add";
+  boardAdd.typing = setTimeout(countBoardAdd, 400);
+}
+
+/** Starts the add the dialog chose, once it is counted: Add before then counts it first, adding
+ * nothing. It runs on in the agent: the card shows how far it is. */
+async function submitBoardAdd(e) {
+  e.preventDefault();
+  const button = $("#board-add-submit");
   if (buttonBusy(button)) return;
-  const ok = await confirmDialog({
-    title: `Put ${t.repo}'s issues on the board?`,
-    body: "Every issue and pull request goes on it: open issues to do, open pull requests in review, closed and merged ones done. Statuses already set stay.",
-    confirm: "Put issues on the board",
-    irreversible: true,
-  });
-  if (!ok) return;
+  $("#board-add-error").textContent = "";
+  const choice = boardAddChoice();
+  if (choice.problem) {
+    boardAddProblem(choice.problem);
+    $("#board-add-numbers").focus();
+    return;
+  }
+  boardAddProblem("");
+  if (!boardAdd.preview || boardAdd.counted !== JSON.stringify(choice.body)) {
+    await countBoardAdd();
+    return;
+  }
   try {
     const res = await busyButton(button, "Adding…", () =>
-      api("/api/tracker/add", { method: "POST", body: JSON.stringify({ open: true, closed: true }) }));
+      api("/api/tracker/add", { method: "POST", body: JSON.stringify(choice.body) }));
     if (!res) return;
-    const added = res.added.filter((a) => !a.already).length;
-    toast(`Put ${added} on ${t.board.title}; ${res.added.length - added} were on it already${res.problems.length ? ` (${nOf(res.problems.length, "problem")}: see the activity feed)` : ""}`);
+    boardAdd.seq += 1;
+    $("#board-add-dialog").close();
+    showBoardAdd(res.add);
+  } catch (err) {
+    $("#board-add-error").textContent = err.message;
+  }
+}
+
+/** The Tracker card's lines for Add existing issues of tracker link `t`: how far the running add
+ * (`add`, GET /api/tracker/add's) is, else what the last one did. */
+function boardAddStatus(t, add) {
+  const box = el("div", { id: "board-add-status", class: "small", "data-repo": t.repo });
+  fillBoardAdd(box, add);
+  return box;
+}
+
+/** Shows `add` in `box`, and looks again in a moment while it runs. */
+function fillBoardAdd(box, add) {
+  const mine = add && add.repo === box.getAttribute("data-repo") ? add : null;
+  box.replaceChildren(...(mine ? boardAddLines(mine) : []));
+  clearTimeout(boardAdd.watch);
+  boardAdd.watch = mine?.state === "running" ? setTimeout(lookAtBoardAdd, 2000) : null;
+}
+
+/** Shows `add` (GET /api/tracker/add's) on the Tracker card; once the add it watched ends, says
+ * what it did. */
+function showBoardAdd(add) {
+  const was = tracker?.board_add;
+  if (tracker) tracker.board_add = add;
+  const box = $("#board-add-status");
+  if (box) fillBoardAdd(box, add);
+  if (add && add.state !== "running" && was?.state === "running" && was.started_ms === add.started_ms) {
+    toast(add.error ? `Adding ${add.what} to the board failed: ${add.error}` : add.summary, add.error ? "error" : undefined);
+  }
+}
+
+/** Looks how far the running add is. */
+async function lookAtBoardAdd() {
+  boardAdd.watch = null;
+  try {
+    const res = await api("/api/tracker/add");
+    showBoardAdd(res.add);
+  } catch {
+    // The agent may be busy or restarting: look again later.
+    boardAdd.watch = setTimeout(lookAtBoardAdd, 10_000);
+  }
+}
+
+/** What the card says of `add`. */
+function boardAddLines(add) {
+  if (add.state === "running") {
+    const far = add.total == null ? "Reading what to add…" : `Added ${add.done} of ${add.total}…`;
+    const stop = el("button", { type: "button", class: "btn small", onclick: (e) => stopBoardAdd(e.currentTarget) }, "Stop adding");
+    if (add.stopping) markBusy(stop, "Stopping…");
+    return [
+      el("p", {}, `Adding ${add.what} to the board, since ${stamp(add.started_ms)}. ${far}`),
+      el("p", { class: "muted" }, "It keeps going if you leave this page."),
+      el("div", { class: "repo-actions" }, stop),
+    ];
+  }
+  const when = add.ended_ms ? ` (${stamp(add.ended_ms)})` : "";
+  if (add.state === "failed") {
+    return [el("p", { class: "warn-text" }, `Adding ${add.what} to the board failed${when}: ${add.error}`)];
+  }
+  return [
+    el("p", {}, `${add.summary}${when}`),
+    add.problems.length ? el("ul", { class: "warn-text" }, ...add.problems.map((p) => el("li", { text: p }))) : null,
+  ];
+}
+
+/** Stops the running add before its next batch. */
+async function stopBoardAdd(button) {
+  if (buttonBusy(button)) return;
+  try {
+    const res = await busyButton(button, "Stopping…", () => api("/api/tracker/add", { method: "DELETE" }));
+    if (res) showBoardAdd(res.add);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -1059,9 +1264,9 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan it: #${i.number}`,
-          title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, for you to check and run",
-          onclick: () => trackerWholeTree(ctx, tree.key, i, row,
-            (item, every, at) => planFromItem(item, every, repo, at, { claimed })),
+          title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, with the folder's plan conventions applied, for you to check and run",
+          onclick: (event) => busyButton(event.currentTarget, null, () => trackerWholeTree(ctx, tree.key, i, row,
+            (item, every, at) => planFromItem(item, every, repo, at, { claimed }))),
         }, "Plan it"),
         el("button", {
           type: "button", class: "btn small", "aria-label": `Draft with a model: a plan for #${i.number}`,
@@ -1188,8 +1393,8 @@ function trackerUnitNode(parent, members, ctx) {
       el("button", {
         type: "button", class: "btn small", "aria-label": `Plan it: ${names} together`,
         title: `A plan for these sub-issues of ${parent.ref}: a step per open issue at the bottom of their trees, after the steps for what each needs`,
-        onclick: () => trackerWholeTree(ctx, parent.key, parent.plan.item, li,
-          (item, every, at) => planFromItem(item, every, ctx.repo, at, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names })),
+        onclick: (event) => busyButton(event.currentTarget, null, () => trackerWholeTree(ctx, parent.key, parent.plan.item, li,
+          (item, every, at) => planFromItem(item, every, ctx.repo, at, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names }))),
       }, "Plan it")),
     el("ul", { class: "tracker-tree", "aria-label": `${names}, one piece of work` }, ...members.map((m) => trackerSubNode(m, ctx))));
   return li;
@@ -1253,27 +1458,45 @@ function kindOfLabels(labels = []) {
  * of its open sub-issue tree (or one for it), after the steps for what it needs, on #any in
  * the first folder a worker shares, of the kind its labels say. The issues a plan has
  * (`claimed`) are left out; with `only`, so are the item's sub-issues it doesn't name, and
- * `name` says which sub-issues the plan is for. A cycle in what its issues need shows in
- * `row`, the item's line, instead. */
-function planFromItem(item, all, repo, row, { claimed = null, only = null, name = null } = {}) {
+ * `name` says which sub-issues the plan is for. The agent then applies the folder's plan
+ * conventions to it (POST /api/plans/conventions, #2890), as the plan check's Apply the
+ * conventions does: their squad, verify=, checks:, and a pull request step with their
+ * pr_labels where they ship through pull requests; a folder without conventions keeps it as
+ * it is. A cycle in what its issues need, or the agent's refusal, shows in `row`, the item's
+ * line, instead, and Board items stays open. */
+async function planFromItem(item, all, repo, row, { claimed = null, only = null, name = null } = {}) {
   const workers = state.peers.filter((p) => p.capabilities.length);
   const share = workers.flatMap((p) => p.shares ?? []).find((s) => s.name !== "data");
   const kind = kindOfLabels(item.labels);
   const made = planTree.plan(item, all, { repo, target: share ? `#any:${share.name}` : "#any", kind, claimed, only });
   row?.querySelector(".form-error")?.remove();
+  const failed = (message) => (row
+    ? row.append(el("p", { class: "form-error", role: "alert", text: message }))
+    : toast(message, "error"));
   if (made.error) {
-    row?.append(el("p", { class: "form-error", role: "alert", text: made.error }));
+    failed(made.error);
     return;
   }
+  // Only the last Plan it asked for fills the composer.
+  const ask = (planFromItem.asked = (planFromItem.asked ?? 0) + 1);
+  let applied;
+  try {
+    applied = await api("/api/plans/conventions", { method: "POST", body: JSON.stringify({ text: made.text }) });
+  } catch (err) {
+    if (ask === planFromItem.asked) failed(err.message);
+    return;
+  }
+  if (ask !== planFromItem.asked) return;
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
   state.playbook = null;
   const composer = $("#composer-input");
-  composer.value = made.text;
+  composer.value = applied.text;
   // Checks the plan and brings Track on GitHub and Kind up to date with it.
   composer.dispatchEvent(new Event("input", { bubbles: true }));
   composer.focus();
-  toast(`A plan for ${name ?? `#${item.number}`}: check who does each step and how it is checked, then run it`);
+  const notes = applied.notes?.length ? `. ${applied.notes.join(". ")}.` : "";
+  toast(`A plan for ${name ?? `#${item.number}`}: check who does each step and how it is checked, then run it${notes}`);
 }
 
 /** The issue Draft with a model… was opened on from Board items, with its tree and needs
@@ -1291,6 +1514,10 @@ function draftFromItem(item, all, repo, claimed = null) {
   issue.value = `#${item.number}`;
   issue.removeAttribute("aria-invalid");
   showPlanDraftIssueHint();
+  // The editor opened on this issue: Discard keeps it, and the kept draft follows (#2894); a
+  // drafting session for another issue ends.
+  planDraftOpenedWith("issue");
+  planDraftIssueChanged();
 }
 
 /** The tree and needs Draft with a model… sends for issue `issue` (as typed), if any. */
@@ -1453,8 +1680,11 @@ function draftFromSuggestion(s) {
     issue.value = trackerSuggestRef(s);
     issue.removeAttribute("aria-invalid");
     showPlanDraftIssueHint();
+    planDraftOpenedWith("issue");
+    planDraftIssueChanged();
   }
   $("#plan-draft-goal").value = trackerSuggestGoal(s);
+  planDraftOpenedWith("goal");
 }
 
 // ---------- audit log ----------
@@ -1588,6 +1818,13 @@ function auditItem(e) {
       el("span", { class: "task-title", text: e.fix_main_text ?? `Fix main first: ${e.repo}#${e.issue} ${e.fix_main}` }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
+  // Not a task: the owner approved a step's .proofkin/ change to merge as owner, or the boss
+  // dropped that approval when the change differed (#3040).
+  if (e.owner_merge) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.owner_merge_text ?? `Merge as owner: step ${e.step} ${e.owner_merge}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
   // Not a task: the Inbox looked at GitHub or Azure DevOps with the owner's account (#2192),
   // never saying what it read.
   if (e.inbox_call) {
@@ -1637,7 +1874,7 @@ function auditItem(e) {
   return el("li", { class: "audit-item" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: `${e.peer} · ${draft ? "Plan draft" : `#${e.task_id}`} · ${e.team ? "Team step" : providerLabel(e.provider)}${e.model ? ` · ${e.model}` : ""}` }),
-      el("span", { class: `status ${OUTCOME_CLASS[e.outcome] ?? ""}`, text: OUTCOME_TEXT[e.outcome] ?? e.outcome })),
+      el("span", { class: `tag ${OUTCOME_CLASS[e.outcome] ?? ""}`, text: OUTCOME_TEXT[e.outcome] ?? e.outcome })),
     el("div", { class: "task-meta", text: `${stamp(e.ts_ms)} · ${access} · ${duration(e.duration_ms)} · ${e.prompt_chars} chars, sha256 ${e.prompt_sha256.slice(0, 10)}` }),
     e.usage ? el("div", { class: "task-meta", title: "As its provider reported it", text: `Used ${usageText(e.usage)}` }) : null,
     e.origin ? el("div", { class: "task-meta", text: origin }) : null,

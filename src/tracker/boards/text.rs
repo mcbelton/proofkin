@@ -213,7 +213,7 @@ pub(super) fn task_description(
         facts.push(format!(
             "Checks: {}{}",
             list(&step.checks),
-            step.attempts
+            step.task_attempts()
                 .filter(|a| *a > 1)
                 .map(|a| format!(" (up to {a} attempts)"))
                 .unwrap_or_default()

@@ -130,6 +130,11 @@ pub struct RunHolds {
     /// The whole plan's pause (see [`Paused::plan`]): a paused plan doesn't merge either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Pause>,
+    /// The `.proofkin/` changes its owner approved with Merge as owner (see
+    /// [`Paused::owner_merges`], #3040), kept as the run's evidence of who approved which
+    /// change. A run that resumes it doesn't take them over: its owner approves again there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
 }
 
 impl RunHolds {
@@ -141,6 +146,7 @@ impl RunHolds {
             steps: paused.steps.clone(),
             planned: paused.planned_holds.clone(),
             plan: paused.plan.clone(),
+            owner_merges: paused.owner_merges.clone(),
         }
     }
 
@@ -251,11 +257,37 @@ pub struct Paused {
     /// (#1132), until the boss takes the request up.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub merge_retries: BTreeSet<String>,
+    /// The head each of those asks was for, as its card showed it (#2623): the boss tries the
+    /// merge again only while the pull request's ready head is still that one. Asks kept by an
+    /// older release name none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge_retry_heads: BTreeMap<String, String>,
     /// Pull request steps whose owner released them from the merge hold of a failing main with
     /// Merge anyway (#1879), and the issue that held them: the boss merges them while that issue
     /// is open; a new break holds them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merged_anyway: BTreeMap<String, u64>,
+    /// Pull request steps whose `.proofkin/` change its owner approved with Merge as owner
+    /// (#3040): the boss merges such a step's pull request in its turn while what it changes
+    /// in `.proofkin/` hashes the same, and drops the approval once it doesn't.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
+}
+
+/// Its owner's approval of the `.proofkin/` change of a pull request step (see
+/// [`Paused::owner_merges`]): who, when, the head, base and files their card showed, and the
+/// hash the boss checks again after either tip moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMergeApproval {
+    pub by: String,
+    pub at: u64,
+    pub head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
+    pub files: Vec<String>,
+    pub diff_hash: String,
 }
 
 /// That pull request `pull` (its URL) was told its merge is held, or released.
@@ -291,7 +323,9 @@ impl Paused {
             && self.planned_holds.is_empty()
             && self.merge_told.is_empty()
             && self.merge_retries.is_empty()
+            && self.merge_retry_heads.is_empty()
             && self.merged_anyway.is_empty()
+            && self.owner_merges.is_empty()
             && self.met.is_empty()
             && self.not_overlaps.is_empty()
     }
@@ -462,12 +496,29 @@ impl RunPauses {
         self.change(|p| p.merge_retries.insert(id.to_owned()))
     }
 
-    /// Takes up the request to try step `id`'s merge again: whether there was one.
-    pub(crate) fn take_merge_retry(&self, id: &str) -> bool {
+    /// Asks the boss to try again the merge of step `id` it left to its owner, of head `head`
+    /// alone, as its card showed it (#2623): a later head isn't merged on this ask. False if
+    /// that was asked already, for that head.
+    pub fn retry_merge_of(&self, id: &str, head: &str) -> bool {
+        self.change(|p| {
+            let head_changed =
+                p.merge_retry_heads.insert(id.to_owned(), head.to_owned()) != Some(head.to_owned());
+            p.merge_retries.insert(id.to_owned()) || head_changed
+        })
+    }
+
+    /// Takes up the request to try step `id`'s merge again: none if there was none, else the
+    /// head it was asked for, if it named one.
+    pub(crate) fn take_merge_retry(&self, id: &str) -> Option<Option<String>> {
         if !self.tx.borrow().merge_retries.contains(id) {
-            return false;
+            return None;
         }
-        self.change(|p| p.merge_retries.remove(id))
+        let mut head = None;
+        let taken = self.change(|p| {
+            head = p.merge_retry_heads.remove(id);
+            p.merge_retries.remove(id)
+        });
+        taken.then_some(head)
     }
 
     /// Releases step `id`'s pull request from the merge hold of failing main's issue `issue`
@@ -479,6 +530,38 @@ impl RunPauses {
     /// The issue of a failing main whose merge hold step `id`'s owner released it from.
     pub fn merged_anyway(&self, id: &str) -> Option<u64> {
         self.tx.borrow().merged_anyway.get(id).copied()
+    }
+
+    /// Notes its owner's approval of step `id`'s `.proofkin/` change (#3040, Merge as owner);
+    /// false if they approved that change already, at the same head and base. An approval of
+    /// the same change at another revision replaces the earlier one, which no longer confirms
+    /// the card.
+    pub fn approve_owner_merge(&self, id: &str, approval: OwnerMergeApproval) -> bool {
+        self.change(|p| {
+            let same = p.owner_merges.get(id).is_some_and(|kept| {
+                kept.diff_hash == approval.diff_hash
+                    && kept.head == approval.head
+                    && kept.base == approval.base
+                    && kept.base_commit == approval.base_commit
+            });
+            if !same {
+                p.owner_merges.insert(id.to_owned(), approval);
+            }
+            !same
+        })
+    }
+
+    /// Its owner's approval of step `id`'s `.proofkin/` change, if any.
+    pub fn owner_merge(&self, id: &str) -> Option<OwnerMergeApproval> {
+        self.tx.borrow().owner_merges.get(id).cloned()
+    }
+
+    /// Drops its owner's approval of step `id`'s `.proofkin/` change, which no longer is what
+    /// the pull request changes there: what was dropped.
+    pub(crate) fn drop_owner_merge(&self, id: &str) -> Option<OwnerMergeApproval> {
+        let dropped = self.owner_merge(id)?;
+        self.change(|p| p.owner_merges.remove(id).is_some())
+            .then_some(dropped)
     }
 
     /// Holds step `id`'s merge for its plan's `merge=hold`, once per run: false if it was
@@ -1324,6 +1407,26 @@ mod tests {
         assert!(last.pauses_only().is_unset());
     }
 
+    /// Issue #3366: an approval of the same `.proofkin/` change at a later base replaces an
+    /// earlier one that no longer confirms the card; the very same approval again doesn't.
+    #[test]
+    fn an_owner_approval_of_the_same_change_at_another_base_replaces_the_earlier_one() {
+        let pauses = RunPauses::default();
+        let approval = |base_commit: &str| OwnerMergeApproval {
+            by: "you".into(),
+            at: 1,
+            head: "h".repeat(40),
+            base: "main".into(),
+            base_commit: base_commit.into(),
+            files: vec![".proofkin/plan-conventions.md".into()],
+            diff_hash: "same".into(),
+        };
+        assert!(pauses.approve_owner_merge("ship", approval("1")));
+        assert!(!pauses.approve_owner_merge("ship", approval("1")));
+        assert!(pauses.approve_owner_merge("ship", approval("2")));
+        assert_eq!(pauses.owner_merge("ship").unwrap().base_commit, "2");
+    }
+
     /// Issue #2454: a run whose record kept no holds has the merge holds its audit log says
     /// it had at its end: each hold of its steps that no release followed, with its who, from
     /// where and since when, and what `merge=hold` held, released or not. A hold or release of
@@ -1420,6 +1523,7 @@ mod tests {
                 steps: BTreeMap::new(),
                 planned: ["ship".to_owned()].into(),
                 plan: None,
+                owner_merges: BTreeMap::new(),
             })
         );
         assert_eq!(RunHolds::audited(&path, "run-2", &BTreeMap::new()), None);

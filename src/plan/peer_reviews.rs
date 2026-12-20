@@ -119,7 +119,9 @@ fn evidence_summary(plan: &Plan, id: &str, states: &BTreeMap<String, StepState>)
             .filter(|c| !c.passed)
             .map(|c| c.name.as_str())
             .collect();
-        let checks = if evidence.checks.is_empty() {
+        let checks = if evidence.checks.is_empty() && !evidence.not_affected.is_empty() {
+            "no checks: its change touches none of their files".to_owned()
+        } else if evidence.checks.is_empty() {
             "no checks".to_owned()
         } else if failed.is_empty() {
             format!("{} checks passed", evidence.checks.len())
@@ -250,10 +252,9 @@ impl PeerReviews {
             return;
         };
         if let Some(reviews) = self.steps.get_mut(&step.id) {
-            let pushed = progress
-                .pull_round
-                .as_ref()
-                .is_some_and(|round| round.pushed && round.kind != RoundKind::Conflict);
+            let pushed = progress.pull_round.as_ref().is_some_and(|round| {
+                round.pushed && !matches!(round.kind, RoundKind::Conflict | RoundKind::Update)
+            });
             if pushed
                 && reviews.prepared.is_some()
                 && let Some(round) = reviews.track.pushed()

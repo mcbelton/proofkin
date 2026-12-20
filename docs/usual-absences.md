@@ -50,7 +50,7 @@ its other work), as a run the absence would cut off is worse than a wait. Its ca
 50 min, and this step should take about 1 h 10 min*
 
 If no other member can run it, it starts as before. A step pinned to a peer (`@peer`) stays
-with its peer; while the peer is away it [follows its squad](../README.md#plan-move) after its
+with its peer; while the peer is away it [follows its squad](plans.md#plan-move) after its
 grace. Once the member it went to reports its own progress, the step's card in Tasks and on
 the plan graph still says why it went there (its card's `placed`, see
 [the plan view's data](plan-view-data.md)).

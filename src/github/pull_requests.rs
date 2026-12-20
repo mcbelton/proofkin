@@ -4,8 +4,28 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::pulls::approvals;
 use crate::pulls::merge_rules::{self, MergeRules};
+use crate::pulls::{PullBase, approvals};
+
+fn pull_base(pr: &serde_json::Value) -> Result<PullBase> {
+    let branch = pr["baseRefName"]
+        .as_str()
+        .filter(|base| safe_branch(base))
+        .context("GitHub didn't report the pull request's base branch")?;
+    // baseRefOid can lag the branch (and survives deletion). Only the live ref pins the diff.
+    let commit = pr["baseRef"]["target"]["oid"]
+        .as_str()
+        .filter(|oid| full_commit_id(oid))
+        .context("GitHub didn't identify the pull request's base commit")?;
+    Ok(PullBase {
+        branch: branch.to_owned(),
+        commit: commit.to_owned(),
+    })
+}
+
+/// Why [`GithubCredentials::check_unattended_pull`] finds a pull request not ready when its
+/// head's rollup failed.
+pub(crate) const CHECKS_FAILED: &str = "failed GitHub checks need to be fixed";
 
 impl GithubCredentials {
     pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
@@ -116,6 +136,8 @@ impl GithubCredentials {
                 "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
                         id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        baseRef { target { oid } }
+                        baseRefChanges: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }
                         author { login }
                         mergedBy { login }
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
@@ -132,6 +154,83 @@ impl GithubCredentials {
                 serde_json::json!({ "owner": owner, "name": name, "number": number }),
             )
             .await
+    }
+
+    /// Lists every check of `pr`, pull request `number`'s state as [`Self::pull_request_state`]
+    /// read it, in its head's rollup (#3032): when GitHub said more than its first page of
+    /// checks exist, reads them all again, page by page, in their place. Fails when the head
+    /// moved meanwhile.
+    pub(crate) async fn read_whole_rollup(
+        &self,
+        slug: &str,
+        number: u64,
+        pr: &mut serde_json::Value,
+    ) -> Result<()> {
+        const CONTEXTS: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
+        let more = |contexts: &serde_json::Value| contexts["pageInfo"]["hasNextPage"].as_bool();
+        if pr.pointer(CONTEXTS).and_then(more) != Some(true) {
+            return Ok(());
+        }
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
+        let mut nodes = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let data = reviews::confirmed(
+                GhApi::new(self.clone())
+                    .graphql(
+                        "query PullRequestRollupPage($owner: String!, $name: String!, $number: Int!, $after: String) {
+                            repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                                headRefOid
+                                commits(last: 1) { nodes { commit { oid statusCheckRollup {
+                                    contexts(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
+                                        ... on CheckRun {
+                                            name status conclusion completedAt detailsUrl
+                                            checkSuite { status app { slug } }
+                                        }
+                                        ... on StatusContext { context state }
+                                    } }
+                                } } } }
+                            } }
+                        }",
+                        serde_json::json!({
+                            "owner": owner, "name": name, "number": number, "after": after
+                        }),
+                    )
+                    .await?,
+            )?;
+            let page = &data["repository"]["pullRequest"];
+            if page["headRefOid"].as_str() != Some(head.as_str())
+                || page["commits"]["nodes"][0]["commit"]["oid"].as_str() != Some(head.as_str())
+            {
+                bail!("the pull request's head changed while its checks were read");
+            }
+            let contexts = page
+                .pointer(CONTEXTS)
+                .context("GitHub didn't list the head's checks")?;
+            nodes.extend(
+                contexts["nodes"]
+                    .as_array()
+                    .context("GitHub didn't list the head's checks")?
+                    .iter()
+                    .cloned(),
+            );
+            if more(contexts) != Some(true) {
+                break;
+            }
+            let cursor = contexts["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|cursor| after.as_deref() != Some(*cursor))
+                .context("GitHub didn't say where the head's next checks start")?;
+            after = Some(cursor.to_owned());
+        }
+        let contexts = pr
+            .pointer_mut(CONTEXTS)
+            .context("the pull request's checks aren't listed")?;
+        *contexts = serde_json::json!({ "pageInfo": { "hasNextPage": false }, "nodes": nodes });
+        Ok(())
     }
 
     pub(crate) async fn comment_on_pull_request(&self, id: &str, body: &str) -> Result<()> {
@@ -203,7 +302,9 @@ impl GithubCredentials {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
         }
-        let data = reviews::confirmed(self.pull_request_state(slug, pull.number).await?)?;
+        let state =
+            retry_transient(Repeat::Safe, || self.pull_request_state(slug, pull.number)).await?;
+        let data = reviews::confirmed(state)?;
         let pr = &data["repository"]["pullRequest"];
         check_plan_pull_branch(pr, branch)?;
         match pr["state"].as_str() {
@@ -223,7 +324,7 @@ impl GithubCredentials {
         let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
         let checks = crate::pulls::rollup_state(rollup);
         if matches!(checks.as_deref(), Some("FAILURE" | "ERROR")) {
-            bail!("failed GitHub checks need to be fixed");
+            bail!(CHECKS_FAILED);
         }
         // An open thread needs a person or worker even when branch protection blocks the PR.
         let id = self.check_plan_review_threads(slug, pr, false).await?;
@@ -261,7 +362,13 @@ impl GithubCredentials {
                 }
             }
         }
-        check_plan_pull_clean(pr, false, false)?;
+        let behind = seen.behind_ok
+            && pr["mergeStateStatus"].as_str() == Some("BEHIND")
+            && pr["mergeable"].as_str() == Some("MERGEABLE")
+            && pr["isDraft"].as_bool() == Some(false);
+        if !behind {
+            check_plan_pull_clean(pr, false, false)?;
+        }
         // Without branch protection GitHub reports a head clean before its CI starts.
         if !crate::pulls::ci_started(pr) {
             return Ok(UnattendedPull::Waiting(format!(
@@ -269,11 +376,17 @@ impl GithubCredentials {
             )));
         }
         ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
-        self.require_pull_ancestry(slug, signed, head).await?;
+        retry_transient(Repeat::Safe, || {
+            self.require_pull_ancestry(slug, signed, head)
+        })
+        .await?;
+        let base = pull_base(pr)?;
         let ready = ReadyPullRequest {
             number: pull.number,
             url: pull.url.clone(),
             head: head.to_owned(),
+            base: base.branch,
+            base_commit: base.commit,
             without_ci: None,
         };
         Ok(UnattendedPull::Ready { id, ready })
@@ -297,14 +410,12 @@ impl GithubCredentials {
             .await
             .context("GitHub didn't answer the commit comparison")?
             .context("running the GitHub CLI (gh)")?;
-        if !out.status.success() {
-            bail!(
-                "GitHub couldn't compare the signed work to the pull request's head: {}",
-                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
-            );
-        }
-        let compared: serde_json::Value =
-            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        let compared = gh_answer(
+            out.status.success(),
+            &out.stdout,
+            &out.stderr,
+            "GitHub couldn't compare the signed work to the pull request's head",
+        )?;
         if compared["merge_base_commit"]["sha"].as_str() != Some(signed) {
             bail!("the branch no longer contains the signed work");
         }
@@ -327,14 +438,12 @@ impl GithubCredentials {
             .await
             .context("GitHub didn't answer the commit comparison")?
             .context("running the GitHub CLI (gh)")?;
-        if !out.status.success() {
-            bail!(
-                "GitHub couldn't compare the pull request's head to its base branch: {}",
-                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
-            );
-        }
-        let compared: serde_json::Value =
-            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        let compared = gh_answer(
+            out.status.success(),
+            &out.stdout,
+            &out.stderr,
+            "GitHub couldn't compare the pull request's head to its base branch",
+        )?;
         let behind = compared["behind_by"]
             .as_u64()
             .context("GitHub's commit comparison didn't say how far behind the head is")?;
@@ -493,7 +602,12 @@ impl GithubCredentials {
         let mut reread = false;
         loop {
             let mut unmet = Vec::new();
-            let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+            // A read that fails for a moment, or whose answer couldn't be read, is made again
+            // (#3351).
+            let state =
+                retry_transient(Repeat::Safe, || self.pull_request_state(slug, ready.number))
+                    .await?;
+            let data = reviews::confirmed(state)?;
             let pr = &data["repository"]["pullRequest"];
             if pr["state"].as_str() != Some("OPEN") {
                 bail!("GitHub didn't report the pull request as open");
@@ -502,6 +616,8 @@ impl GithubCredentials {
                 bail!("the pull request's head changed on GitHub");
             }
             check_plan_pull_branch(pr, branch)?;
+            let target = pull_base(pr)?;
+            target.require(ready)?;
             // Waiting for CI won't resolve a conflict or mark a draft ready for review.
             if pr["mergeable"].as_str() == Some("CONFLICTING")
                 || pr["isDraft"].as_bool() != Some(false)
@@ -589,10 +705,7 @@ impl GithubCredentials {
                 let read = match rules.take().filter(|_| !reread) {
                     Some(read) => read,
                     None => {
-                        let base = pr["baseRefName"]
-                            .as_str()
-                            .filter(|base| safe_branch(base))
-                            .context("GitHub didn't report the pull request's base branch")?;
+                        let base = &target.branch;
                         // Subscribed before the read, so a change during it isn't missed.
                         rules_wait
                             .get_or_insert_with(|| {
@@ -621,20 +734,20 @@ impl GithubCredentials {
                 check_plan_pull_clean(pr, replaced, queue)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
                 if strict {
-                    let base = pr["baseRefName"]
-                        .as_str()
-                        .filter(|base| !base.is_empty())
-                        .context("GitHub didn't report the pull request's base branch")?;
-                    if self.base_missing(slug, base, &ready.head).await? {
+                    let missing = retry_transient(Repeat::Safe, || {
+                        self.base_missing(slug, &target.branch, &ready.head)
+                    })
+                    .await?;
+                    if missing {
                         return Ok(PlanMergeCheck::Behind {
-                            base: base.to_owned(),
+                            base: target.branch,
                         });
                     }
                 }
                 if without_ci {
-                    return Ok(PlanMergeCheck::WithoutCi(id));
+                    return Ok(PlanMergeCheck::WithoutCi(id, target));
                 }
-                return Ok(PlanMergeCheck::Ready(id));
+                return Ok(PlanMergeCheck::Ready(id, target));
             }
             // A check run still unfinished past its limit, while its workflow run says its job
             // is done, is stuck (#1623): its job is re-run once, then it is left to a person.
@@ -722,24 +835,28 @@ impl GithubCredentials {
         Ok(id.to_owned())
     }
 
-    /// Whether the pull request `ready` names was merged (#1132): `Some(true)` by this
-    /// account at the ready head (a merge whose answer was lost), `Some(false)` otherwise,
-    /// and `None` while it isn't merged.
-    pub(crate) async fn plan_pull_merged(
+    /// Whether the pull request `ready` names is open, merged (by this account at the ready
+    /// head, a merge whose answer was lost, #1132, or otherwise) or closed without a merge
+    /// (#2805).
+    pub(crate) async fn plan_pull_state(
         &self,
         slug: &str,
         ready: &ReadyPullRequest,
-    ) -> Result<Option<bool>> {
+    ) -> Result<PullState> {
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
         let pr = &data["repository"]["pullRequest"];
-        if pr["state"].as_str() != Some("MERGED") {
-            return Ok(None);
+        match pr["state"].as_str() {
+            Some("OPEN") => Ok(PullState::Open),
+            Some("CLOSED") => Ok(PullState::Closed),
+            Some("MERGED") => {
+                let by_boss = pr["headRefOid"].as_str() == Some(ready.head.as_str())
+                    && pr["mergedBy"]["login"]
+                        .as_str()
+                        .is_some_and(|login| login.eq_ignore_ascii_case(&self.user));
+                Ok(PullState::Merged { by_boss })
+            }
+            _ => bail!("GitHub didn't report whether the pull request is open"),
         }
-        let by_boss = pr["headRefOid"].as_str() == Some(ready.head.as_str())
-            && pr["mergedBy"]["login"]
-                .as_str()
-                .is_some_and(|login| login.eq_ignore_ascii_case(&self.user));
-        Ok(Some(by_boss))
     }
 
     /// The paths pull request `ready` changes at its ready head, as GitHub lists its files,
@@ -751,12 +868,28 @@ impl GithubCredentials {
         slug: &str,
         ready: &ReadyPullRequest,
     ) -> Result<Vec<String>> {
+        let files = self.plan_pull_files(host, slug, ready).await?;
+        Ok(files
+            .into_iter()
+            .flat_map(|file| std::iter::once(file.filename).chain(file.previous_filename))
+            .collect())
+    }
+
+    /// The files pull request `ready` changes at its ready head, as [`Self::plan_pull_paths`]
+    /// reads them, with how each changed, its blob ID and its patch where GitHub gives them
+    /// (#3040).
+    pub(crate) async fn plan_pull_files(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<crate::pulls::ChangedFile>> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
         }
-        self.plan_pull_at_head(slug, ready).await?;
+        let retargets = self.plan_pull_at_head(slug, ready).await?.1;
         let api = GhApi::new(self.clone());
-        let mut paths = Vec::new();
+        let mut changed = Vec::new();
         for page in 1..=30 {
             let endpoint = format!(
                 "repos/{slug}/pulls/{}/files?per_page=100&page={page}",
@@ -770,19 +903,35 @@ impl GithubCredentials {
                 let path = file["filename"]
                     .as_str()
                     .context("GitHub didn't name a file the pull request changes")?;
-                paths.push(path.to_owned());
-                paths.extend(file["previous_filename"].as_str().map(str::to_owned));
+                let text = |key: &str| file[key].as_str().map(str::to_owned);
+                changed.push(crate::pulls::ChangedFile {
+                    filename: path.to_owned(),
+                    previous_filename: text("previous_filename"),
+                    status: text("status"),
+                    patch: text("patch").filter(|patch| !patch.trim().is_empty()),
+                });
             }
             if files.len() < 100 {
-                self.plan_pull_at_head(slug, ready).await?;
-                return Ok(paths);
+                let (base, after) = self.plan_pull_at_head(slug, ready).await?;
+                if after != retargets {
+                    // Retargeted and back while the pages were read: they may list another
+                    // target's files, though both ends of the diff look the same again.
+                    return Err(crate::pulls::BaseChanged(base).into());
+                }
+                return Ok(changed);
             }
         }
         bail!("GitHub lists only the first 3,000 files a pull request changes")
     }
 
-    /// Fails unless GitHub reports pull request `ready` open at its ready head.
-    async fn plan_pull_at_head(&self, slug: &str, ready: &ReadyPullRequest) -> Result<()> {
+    /// Pin both ends of the diff before and after reading the pages of files, with how many
+    /// times the pull request's base was changed: a retarget and back leaves both ends as they
+    /// were, but not that count.
+    async fn plan_pull_at_head(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<(PullBase, u64)> {
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
         let pr = &data["repository"]["pullRequest"];
         if pr["state"].as_str() != Some("OPEN") {
@@ -791,7 +940,12 @@ impl GithubCredentials {
         if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
             bail!("the pull request's head changed on GitHub");
         }
-        Ok(())
+        let base = pull_base(pr)?;
+        base.require(ready)?;
+        let retargets = pr["baseRefChanges"]["totalCount"]
+            .as_u64()
+            .context("GitHub didn't count the changes of the pull request's base branch")?;
+        Ok((base, retargets))
     }
 
     /// Merges the base branch into the branch of the pull request `ready` names through
@@ -827,6 +981,8 @@ impl GithubCredentials {
                     Ok(BranchUpdate::Conflict)
                 } else if said.contains("expected head sha") {
                     Ok(BranchUpdate::HeadMoved)
+                } else if said.contains("head ref does not exist") {
+                    Ok(BranchUpdate::HeadGone)
                 } else {
                     Err(error)
                 }
@@ -849,8 +1005,7 @@ impl GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<MergeStart> {
         let api = GhApi::new(self.clone());
-        let pull = self.plan_pull_merge_info(slug, ready.number).await?;
-        let rules = merge_rules::read(&api, slug, &pull.base).await;
+        let rules = merge_rules::read(&api, slug, &ready.base).await;
         let needs = &rules.rules;
         if needs.policy.required > 0
             || needs.policy.code_owners
@@ -863,6 +1018,7 @@ impl GithubCredentials {
             if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
                 bail!("the pull request's head changed on GitHub");
             }
+            pull_base(pr)?.require(ready)?;
             let unmet = self.rules_unmet(slug, ready.number, pr, &rules).await?;
             if !unmet.is_empty() {
                 bail!(
@@ -871,8 +1027,19 @@ impl GithubCredentials {
                 );
             }
         }
+        let queued = needs.merge_queue
+            && matches!(
+                self.merge_queue_state(slug, ready).await?,
+                QueueState::Queued
+            );
+        // Check the target after the rules and queue reads, just before merging or enqueuing.
+        let pull = self.plan_pull_merge_info(slug, ready.number).await?;
+        pull.base.require(ready)?;
+        if queued {
+            return Ok(MergeStart::Queued);
+        }
         if needs.merge_queue {
-            return self.enqueue_plan_pull(slug, id, ready).await;
+            return self.enqueue_plan_pull(id, ready).await;
         }
         let Some(method) = rules.method() else {
             bail!(
@@ -945,7 +1112,7 @@ impl GithubCredentials {
             .graphql(
                 "query PlanPullMerge($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-                        title baseRefName
+                        title baseRefName baseRef { target { oid } }
                         commits(first: 100) { nodes { commit { message } } }
                     } }
                 }",
@@ -954,10 +1121,7 @@ impl GithubCredentials {
             .await?;
         let data = reviews::confirmed(reply)?;
         let pr = &data["repository"]["pullRequest"];
-        let base = pr["baseRefName"]
-            .as_str()
-            .filter(|base| safe_branch(base))
-            .context("GitHub didn't report the pull request's base branch")?;
+        let base = pull_base(pr)?;
         let messages = pr["commits"]["nodes"]
             .as_array()
             .into_iter()
@@ -965,7 +1129,7 @@ impl GithubCredentials {
             .filter_map(|node| node["commit"]["message"].as_str().map(str::to_owned))
             .collect();
         Ok(PlanPullInfo {
-            base: base.to_owned(),
+            base,
             title: pr["title"].as_str().unwrap_or_default().to_owned(),
             messages,
         })
@@ -1017,17 +1181,9 @@ impl GithubCredentials {
         Ok(unmet)
     }
 
-    /// Adds pull request `id` to its base branch's merge queue at its ready head (#2496), unless
-    /// it is in the queue already. GitHub's refusal is a [`MergeRefusal`].
-    async fn enqueue_plan_pull(
-        &self,
-        slug: &str,
-        id: &str,
-        ready: &ReadyPullRequest,
-    ) -> Result<MergeStart> {
-        if let QueueState::Queued = self.merge_queue_state(slug, ready).await? {
-            return Ok(MergeStart::Queued);
-        }
+    /// Adds pull request `id` to its base branch's merge queue at its ready head (#2496).
+    /// GitHub's refusal is a [`MergeRefusal`].
+    async fn enqueue_plan_pull(&self, id: &str, ready: &ReadyPullRequest) -> Result<MergeStart> {
         let reply = GhApi::new(self.clone())
             .graphql(
                 "mutation EnqueuePullRequest($id: ID!, $head: GitObjectID!) {
@@ -1094,13 +1250,9 @@ impl GithubCredentials {
     }
 
     /// The base branch of pull request `number` (#1174).
-    pub(crate) async fn plan_pull_base(&self, slug: &str, number: u64) -> Result<String> {
+    pub(crate) async fn plan_pull_base(&self, slug: &str, number: u64) -> Result<PullBase> {
         let data = reviews::confirmed(self.pull_request_state(slug, number).await?)?;
-        let base = data["repository"]["pullRequest"]["baseRefName"]
-            .as_str()
-            .filter(|base| safe_branch(base))
-            .context("GitHub didn't report the pull request's base branch")?;
-        Ok(base.to_owned())
+        pull_base(&data["repository"]["pullRequest"])
     }
 
     /// Opens a pull request from `head` into the repository's branch; returns its URL.
@@ -1216,6 +1368,10 @@ pub(crate) struct UnattendedSeen {
     pub(crate) bare: Option<(String, std::time::Instant)>,
     /// How CI stands on its head, which its step's card shows (#1399).
     pub(crate) ci: Option<crate::protocol::Ci>,
+    /// Set by the caller under the strict merge queue: a head GitHub reports `BEHIND` its base
+    /// branch, as when branch protection requires branches to be up to date, is otherwise
+    /// ready, and the queue brings it up to date in its turn (#3115).
+    pub(crate) behind_ok: bool,
 }
 
 /// How CI stands on the head of pull request `pr` (as
@@ -1236,10 +1392,10 @@ fn unattended_ci(pr: &serde_json::Value) -> crate::protocol::Ci {
 /// What the boss's check of a ready pull request found.
 pub(crate) enum PlanMergeCheck {
     /// Its CI passed: the pull request's ID, to merge it.
-    Ready(String),
+    Ready(String, PullBase),
     /// Its repository has no CI, and the checks its folder's agent ran and signed passed
     /// (#1153): the pull request's ID, to merge it.
-    WithoutCi(String),
+    WithoutCi(String, PullBase),
     /// Its CI passed, but the head doesn't contain the base branch's current commit.
     Behind { base: String },
     /// A check of its head was stuck in progress (#1623): the boss re-ran its job once, and
@@ -1261,6 +1417,22 @@ pub(crate) enum BranchUpdate {
     Conflict,
     /// The branch's head isn't the ready head any more: someone else changed it.
     HeadMoved,
+    /// GitHub said the branch doesn't exist ("Head ref does not exist", #2805): as when the
+    /// pull request was merged or closed, and its branch deleted, meanwhile.
+    HeadGone,
+}
+
+/// Whether a pull request is open, merged or closed without a merge (#2805).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PullState {
+    Open,
+    /// Merged: `by_boss` by the boss's account at the ready head (a merge whose answer was
+    /// lost), or by someone else.
+    Merged {
+        by_boss: bool,
+    },
+    /// Closed without a merge.
+    Closed,
 }
 
 /// What [`GithubCredentials::merge_plan_pull`] did (#2496).
@@ -1287,7 +1459,7 @@ pub(crate) enum QueueState {
 
 /// What the boss's merge of a pull request reads of it first.
 struct PlanPullInfo {
-    base: String,
+    base: PullBase,
     title: String,
     messages: Vec<String>,
 }
@@ -1439,6 +1611,25 @@ pub(crate) async fn pull_head_author(
             String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
+}
+
+/// The JSON answer of a `gh api` call that succeeded (`success`) or not, printing `stdout`
+/// and `stderr`. A failure is `failed`, then GitHub's words; an answer that isn't JSON, or the
+/// CLI failing to read JSON itself, is [`super::UNREADABLE`] instead (#3351), which passes.
+fn gh_answer(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    failed: &str,
+) -> Result<serde_json::Value> {
+    let said = String::from_utf8_lossy(stderr);
+    if !success {
+        if super::unparsable_json(&said) {
+            return Err(super::unreadable(&said));
+        }
+        bail!("{failed}: {}", crate::github_policy::in_words(said.trim()));
+    }
+    serde_json::from_slice(stdout).map_err(|_| super::unreadable(&String::from_utf8_lossy(stdout)))
 }
 
 /// Whether `login` can be a GitHub account's login: letters, digits and hyphens (not first
@@ -1650,5 +1841,63 @@ mod tests {
             reviewer_refusal("gh: Not Found (HTTP 404)", "acme/app"),
             "Not Found (HTTP 404)"
         );
+    }
+
+    /// The merge checks' head-to-base comparison when gh's answer isn't JSON (#3351): a
+    /// half-written answer, or a gh that failed reading JSON itself, is "gh's answer couldn't
+    /// be read", which passes, and the check asks again and goes on with the next answer,
+    /// saying why it waits. A real refusal to compare still names the comparison, and isn't
+    /// asked again.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_gh_answer_to_a_merge_check_is_its_own_error_and_is_asked_again() {
+        const FAILED: &str = "GitHub couldn't compare the pull request's head to its base branch";
+        let crashed = b"<anonymous_script>:1\n{\"args\":[\"api\"],\"cwd\":\"C:\\\\\n\n\
+            SyntaxError: Expected ',' or '}' after property value in JSON at position 42\n";
+        let answers: [(bool, &[u8], &[u8]); 2] = [
+            (true, b"{\"status\":\"ahead\",\"behind_by\":", b""),
+            (false, b"", crashed),
+        ];
+        for (success, stdout, stderr) in answers {
+            let error = gh_answer(success, stdout, stderr, FAILED).unwrap_err();
+            let words = format!("{error:#}");
+            assert!(words.starts_with(crate::github::UNREADABLE), "{words}");
+            assert!(!words.contains(FAILED), "{words}");
+            assert!(!words.contains('\n'), "{words}");
+            assert_eq!(
+                Transient::of(&words),
+                Some(Transient::Unreadable),
+                "{words}"
+            );
+        }
+        let refused = gh_answer(false, b"", b"gh: Not Found (HTTP 404)\n", FAILED).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.starts_with(FAILED), "{refused}");
+        assert_eq!(Transient::of(&refused), None);
+
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = std::sync::Arc::clone(&notes);
+        let report = Box::new(move |note| noted.lock().unwrap().push(note));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let compare = || async {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = if call == 0 {
+                gh_answer(false, b"", crashed, FAILED)
+            } else {
+                gh_answer(true, b"{\"behind_by\":0}", b"", FAILED)
+            };
+            answer.map(|answer| answer["behind_by"].as_u64() != Some(0))
+        };
+        let behind = crate::github::PUSH_PROGRESS
+            .scope(report, retry_transient(Repeat::Safe, compare))
+            .await;
+        assert!(!behind.unwrap());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            *notes.lock().unwrap(),
+            ["a call to GitHub failed (gh's answer couldn't be read); trying again in 5 s"]
+        );
+        let refuse = || async { gh_answer(false, b"", b"gh: Not Found (HTTP 404)", FAILED) };
+        let refused = retry_transient(Repeat::Safe, refuse).await.unwrap_err();
+        assert!(format!("{refused:#}").starts_with(FAILED));
     }
 }

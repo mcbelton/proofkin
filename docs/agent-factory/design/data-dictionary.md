@@ -32,6 +32,15 @@ Rules that apply to every field:
 | DraftRequest | template | string, a template name | No | Public | Start the draft from a template | Kept with the draft's provenance | The template to start from |
 | DraftRequest | name | string, a profile name | No | Internal | Name the agent | As long as the agent | The agent's name; the model proposes one when it is missing |
 | DraftRequest | provider | string: copilot, claude or codex | No | Internal | Choose whose model writes the draft | Kept with the draft's provenance | The first provider the profile is signed in to by default |
+| DraftRequest | variant | boolean | No | Internal | Draft a variant on purpose when agents here already fit its goal | Not stored | False by default: the matching agents are answered first and nothing is drafted |
+| MatchRequest | goal | string | No | Confidential | Find the agents that already fit what the owner wants | Not stored | What the agent should do, in the owner's words; each sentence is a need |
+| MatchRequest | needs | array of strings, at most 50 | No | Internal | Name the capabilities the agent must have | Not stored | access:LEVEL, mcp:SERVER[/TOOL], check:NAME, workiq:SOURCE, skill:NAME or delegate |
+| Matches | outcome | string: exact, ambiguous or missing | Yes | Internal | Say whether one agent fits, several need a choice, or none fits | Not stored | Exact only when exactly one usable release covers every need |
+| Matches | needs | array of strings | Yes | Confidential | Show the goal's needs as read | Not stored | The goal's sentences and capabilities, in the owner's words |
+| Matches | picked | {agent, version} | No | Internal | Name the release to reuse | Not stored | Absent unless the outcome is exact |
+| Matches | matches | array of {agent, version, title, standing, publisher, fit, covered, gaps, evidence, notes} | Yes | Internal | Show each fitting agent, best first, with what it covers and lacks and the report its release passed | Not stored | Covered and gaps name the goal's needs; evidence names the evaluation report, its signer and pass rate |
+| Matches | passed_over | array of {agent, version, why} | No | Internal | Say why a release that would fit is never a match | Not stored | Retired, unverified or unauthorized releases |
+| Matches | offer | string | Yes | Internal | Offer the owner a choice before a new draft | Not stored | What to reuse, what to choose from, or that nothing fits |
 | Blueprint | schema | string | Yes | Public | Version the format | As long as the blueprint | Always proofkin.agent-blueprint/v1 |
 | Blueprint | name | string, a profile name | Yes | Internal | Name the agent in plans, workers and the registry | As long as the agent | Unique among the profile's agents, plugin agents and factory agents |
 | Blueprint | title | string, at most 80 characters | Yes | Internal | Show the agent | As long as the agent | A short title, e.g. Financial analyst |
@@ -66,6 +75,7 @@ Rules that apply to every field:
 | Draft | problems | array of Problem | Yes | Internal | Say what must change before building | Not stored (computed) | Empty when it passes validation |
 | Draft | provenance | object {source, provider, model, effort, template, description_sha256, at} | Yes | Internal | Record what wrote the draft | As long as the agent; copied into releases | How it was first written (`model`, `template` or `file`): which model wrote it, from which template, and a hash of the description (not its text) |
 | Draft | tries | integer, 0 to 3 | Yes | Internal | Show how many tries the model needed | Kept with the provenance | Model tries until it passed or gave up; 0 when no model wrote it |
+| Draft | proposal | Proposal | No | Internal | Show the improvement proposal a draft is | Kept with the proposal | Only in the answer to an improvement |
 | CheckRequest | folders | array of shared folder names | No | Internal | Check against these deployment folders | Not stored | Defaults to the blueprint's deploy folders |
 | CheckResult | passed | boolean | Yes | Public | Say whether it can be built | Not stored | True when no problem is an error |
 | CheckResult | problems | array of Problem | Yes | Internal | List errors and warnings with fixes | Not stored | Least-privilege warnings included |
@@ -125,6 +135,10 @@ Rules that apply to every field:
 | AgentSummary | active_version | string or null | No | Internal | Say which release agent=name uses | As long as the agent | Null for drafts and imports not yet evaluated |
 | AgentSummary | versions | array of semantic versions | Yes | Internal | List releases | As long as the agent | Newest first |
 | AgentSummary | deployments | array of Deployment | Yes | Internal | Show where it runs | As long as the agent | Its digital workers |
+| AgentSummary | watch_status | WatchStatus | No | Internal | Show whether its failures are watched | Not stored (computed) | From its failure monitoring and drift watch; the agent's detail adds its monitoring and newest 50 observations |
+| AgentSummary | monitoring | object {enabled, since, by, accepted, total, observations} or null | No | Internal | Show its failure monitoring and what it observed | agents/<name>/monitoring.json, as long as the agent | In the agent's detail only (null in the list): whether it is on, who last turned it on or off and when, the estimate they accepted, how many observations it keeps, and its newest 50 Observations |
+| AgentSummary | proposals | array of Proposal | No | Internal | Show its improvement proposals | Kept with the proposals | In the agent's detail only: its newest 10, each with its comparison |
+| AgentSummary | purge_after | string (date-time) or null | No | Internal | Say when a retired agent's records go | agents/<name>/state.json, as long as the agent | Set by retiring it with purge, or by asking for purge once it is retired; its releases, reports and builds are deleted after it |
 | DeployRequest | version | string, semantic version | No | Internal | Choose the release | Kept with the deployment | Defaults to the active release |
 | DeployRequest | folders | array of shared folder names | No | Internal | Choose where it works | Kept with the deployment | None or empty: the release's deploy folders; refused when that names none too |
 | DeployRequest | start | boolean | No | Internal | Start it now | Kept with the deployment | Also starts it with the owner's agent |
@@ -143,18 +157,117 @@ Rules that apply to every field:
 | RollbackRequest | reason | string, at most 500 characters | Yes | Internal | Explain the rollback | Audited | Shown in the audit and the agent's history |
 | LifecycleRequest | state | string: deprecated, retired or active | Yes | Internal | Move the agent through its lifecycle | Audited | active undoes a deprecation; a retired agent can't come back |
 | LifecycleRequest | replacement | string, an agent name | No | Internal | Point plans to what to use instead | As long as the agent | Named in plan check warnings |
-| LifecycleRequest | reason | string, at most 500 characters | Yes | Internal | Explain the change | Audited | Shown in the history |
+| LifecycleRequest | reason | string, at most 500 characters | No | Internal | Explain the change | Audited | Shown in the history; retiring needs one, giving a retired agent its purge date doesn't |
+| LifecycleRequest | purge | boolean | No | Internal | Delete a retired agent's records after the retention | Audited | With retired: its releases, reports and builds go 90 days from now; a retired agent without that date gets it, and nothing is deleted at once |
+| AgentDeleted | name | string, an agent name | Yes | Internal | Name the agent deleted | Not stored | An agent with no release: a draft, or an import that never became active |
+| AgentDeleted | by | string, a profile name | Yes | Personal | Say who deleted it, for the toast | trash/<id>/trashed.json for its 10 minutes, then the audit | The owner's profile name |
+| AgentDeleted | at | string (date-time) | Yes | Internal | Say when it was deleted | trash/<id>/trashed.json for its 10 minutes | To the millisecond |
+| AgentDeleted | undo_ms | integer | Yes | Internal | Say how long Undo is offered | Not stored | 600000: 10 minutes, as a deleted conversation |
+| AgentDeleted | undo_until | string (date-time) or null | No | Internal | Say when it is removed for good | Not stored (computed) | Its draft, builds, evaluations and history are removed from the trash after it |
+| AgentRestored | name | string, an agent name | Yes | Internal | Name the agent restored | Not stored | Back as it was when deleted |
+| AgentRestored | by | string, a profile name | Yes | Personal | Say who restored it, for the toast | Audited | The owner's profile name |
+| AgentRestored | deleted_by | string, a profile name | Yes | Personal | Say who had deleted it | Audited | From its trashed.json |
+| AgentRestored | deleted_at | string (date-time) | Yes | Internal | Say when it had been deleted | Not stored | From its trashed.json |
 | Metrics | agent | string | Yes | Internal | Name the agent | Not stored (computed from the audit) | The agent's name |
 | Metrics | since | string (date-time) | Yes | Internal | Say what period is shown | Not stored | Start of the period; 7 days by default |
 | Metrics | versions | array of {version, tasks, done, failed, refused, p50_secs, p95_secs, attempts, check_pass_rate, models, usage} | Yes | Internal | Compare versions in use | Not stored (the audit keeps the entries 90 days) | Usage is tokens where the provider reports them; never prompt text |
 | Budgets | tasks_per_day | integer | No | Internal | Stop runaway agents | As long as the deployment | Tasks the agent takes per day, from everyone |
 | Budgets | attempts | integer, 1 to 5 | No | Internal | Cap retries | As long as the deployment | Most attempts per task |
 | Budgets | timeout_secs | integer, seconds | No | Internal | Cap time per task | As long as the deployment | Tasks are cancelled after it |
+| WorkMetrics | release | object {agent, version} | Yes | Internal | Name the release whose work is shown | Not stored (computed from the boss's run records) | The release asked for |
+| WorkMetrics | window | object {start_unix_ms, end_unix_ms} | Yes | Internal | Say what period is shown | Not stored | 7 days before now by default; a task counts in the window it ended in |
+| WorkMetrics | activity | string: used, unused or unknown | Yes | Internal | Tell no work apart from missing records | Not stored | unused only when every record needed was read |
+| WorkMetrics | scanned | array of WorkRef | Yes | Internal | Show what an unused window looked at | Not stored | The runs read |
+| WorkMetrics | tasks | Count | Yes | Internal | Count the release's tasks | Not stored | Each counted once, in the run it ran in |
+| WorkMetrics | purposes | object of Count: production, automatic_retry, manual_retry | Yes | Internal | Keep production work apart from retries | Not stored | Evaluations, canaries and drift watches are in evaluations |
+| WorkMetrics | outcomes | object of Count, one per way a task ended | Yes | Internal | Show how tasks ended | Not stored | Timed out and Lost contact are never counted as Failed |
+| WorkMetrics | kinds | array of [kind, Count] | Yes | Internal | Show what work it did | Not stored | The step's own skill, else the agent's capability |
+| WorkMetrics | plans | Count | Yes | Internal | Show which plans used it | Not stored | Plan numbers |
+| WorkMetrics | runs | Count | Yes | Internal | Show which runs used it | Not stored | Run ids |
+| WorkMetrics | repeated_use | boolean or null | Yes | Internal | Show reuse | Not stored | Whether more than one plan used it; null when unknown |
+| WorkMetrics | interventions | object of Count | Yes | Internal | Show what people had to do | Not stored | Sign-offs answered, changes asked, manual retries, cancellations, pauses and takeovers |
+| WorkMetrics | checks | object of Count | Yes | Internal | Show the checks' results | Not stored | Counts only: the output stays in the task's evidence |
+| WorkMetrics | durations | object {total_ms, median_ms, refs} | Yes | Internal | Show how long tasks took | Not stored | Null when unknown |
+| WorkMetrics | usage | object {recorded, reported, unreported} | Yes | Internal | Show usage | Not stored | Only what tasks reported, never prompt text |
+| WorkMetrics | evaluations | object {evaluation, canary, drift} | Yes | Internal | Keep tests of the release apart from its work | Not stored | Each with its runs and outcomes |
+| WorkMetrics | time_saved | object {total_ms, tasks} | Yes | Internal | Show time saved with its baseline | Not stored | Each passed task's baseline minus its duration; unknown, never zero, without a baseline |
+| WorkMetrics | task_list | array of tasks | Yes | Internal | Name each task counted | Not stored | Run, step, purpose, outcome and kind; never its text |
+| WorkMetrics | gaps | array of {kind, id, why} | Yes | Internal | Say what is missing | Not stored | Each record that couldn't be read |
+| WorkMetrics | baselines | ReleaseBaselines | Yes | Internal | Show the baselines time saved uses | As long as the agent (baselines.json) | Empty when none is set; null when they can't be read (a baselines gap says why); who set each is Baseline.by |
+| Count | value | integer or null | Yes | Internal | Count | Not stored | Null when a record it needs is missing: unknown, never zero |
+| Count | refs | array of WorkRef | Yes | Internal | Link a count to its evidence | Not stored | What was counted |
+| WorkRef | ref | string: run, plan, task, check, event or eval_run | Yes | Internal | Say what kind of record it is | Not stored | Decides which other fields it has |
+| WorkRef | run | string, a run id | No | Internal | Open the run | Not stored | For run, task, check and event |
+| WorkRef | plan | integer | No | Internal | Open the plan | Not stored | For plan |
+| WorkRef | step | string | No | Internal | Name the step | Not stored | For task, check and event |
+| WorkRef | task | integer | No | Internal | Name the task | Not stored | A task's number, when it has one |
+| WorkRef | check | string | No | Internal | Name the check | Not stored | For check |
+| WorkRef | at_unix_ms | integer | No | Internal | Say when it happened | Not stored | For event |
+| WorkRef | evaluation | string | No | Internal | Open the evaluation | Not stored | For eval_run |
+| WorkRef | case | string | No | Internal | Name the case | Not stored | For eval_run |
+| WorkRef | candidate | integer | No | Internal | Name the candidate | Not stored | For eval_run |
+| WorkRef | repetition | integer | No | Internal | Name the repetition | Not stored | For eval_run |
+| Baseline | source | string: entered or measured | Yes | Internal | Say where the baseline came from | As long as the agent | factory/agents/<name>/baselines.json |
+| Baseline | duration_ms | integer | No | Internal | Measure time saved | As long as the agent | Entered: the owner's estimate of the work without the agent |
+| Baseline | median_ms | integer | No | Internal | Measure time saved | As long as the agent | Measured: the median of its tasks' durations |
+| Baseline | tasks | array of {run, step, duration_ms} | No | Internal | Show what a measured baseline came from | As long as the agent | Tasks done without the agent; never their text |
+| Baseline | by | string | Yes | Personal | Say who set it | As long as the agent | The owner's profile name |
+| Baseline | at | string (date-time) | Yes | Internal | Say when it was set | As long as the agent | RFC 3339, when the owner set it |
+| ReleaseBaselines | release | object {agent, version} | Yes | Internal | Name the release the baselines are of | Not stored | The release asked for |
+| ReleaseBaselines | baseline | Baseline or null | Yes | Internal | Measure the release's time saved | As long as the agent | Used for tasks with no skill baseline; null when none is set |
+| ReleaseBaselines | skills | object, skill to Baseline | Yes | Internal | Measure a skill's time saved | As long as the agent | A skill's baseline wins over the release's |
+| BaselineRequest | skill | string | No | Internal | Set a skill's baseline | Kept as the baseline | The release's when empty |
+| BaselineRequest | duration_ms | integer, at least 1 | No | Internal | Enter a baseline | Kept as the baseline | One of duration_ms or tasks |
+| BaselineRequest | tasks | array of {run, step} | No | Internal | Measure a baseline | Kept as the baseline | Finished tasks done without the agent |
+| Comparables | skill | string or null | No | Internal | Say which skill's tasks are listed | Not stored | The skill asked for; null for all |
+| Comparables | median_ms | integer or null | No | Internal | Show the median a measured baseline would have | Not stored | Of the tasks listed; null when none is |
+| Comparables | tasks | array of {run, step, plan, skill, text, duration_ms, ended_unix_ms} | Yes | Internal | Offer tasks to measure a baseline from | Not stored (from the boss's run records) | Newest first; text is the first line of the step's own words, cut to 120 characters |
+| Comparables | omitted | integer | Yes | Internal | Say the list stopped early | Not stored | How many more than the 200 listed there were |
+| Comparables | gaps | array of {kind, id, why} | Yes | Internal | Say which runs couldn't be read | Not stored | Runs whose record or ledger is unreadable, left out of the list |
 | Watch | when | string, a schedule (daily 03:00, every 6h) | Yes | Internal | Say when the evaluation runs | As long as the agent | Same forms as proofkin schedule add --when |
 | Watch | fail_after | integer, 1 to 10 | Yes | Internal | Avoid alerting on one flaky run | As long as the agent | Failed runs in a row that open an incident |
 | Watch | enabled | boolean | Yes | Internal | Pause and resume the watch | As long as the agent | A paused watch runs nothing |
 | ImprovementRequest | cases | array of eval case ids | No | Internal | Say what to improve | Kept with the proposal | Defaults to every failing case of the last evaluation |
 | ImprovementRequest | note | string, at most 2,000 characters | No | Confidential | Guide the proposal | Kept with the proposal | The owner's guidance to the model |
+| ImprovementRequest | observations | array of observation ids (O1...) | No | Internal | Improve on real failures | Kept with the observations | The failing cases their regression drafts come from join cases; each is marked with the proposal |
+| Proposal | id | string, pr-YYYYMMDD-HHMMSS | Yes | Internal | Name the proposal | agents/<name>/proposals/<id>.json, as long as the agent | When it was proposed |
+| Proposal | at | date-time | Yes | Internal | Say when it was proposed | As the proposal | UTC |
+| Proposal | by | string, a profile name | Yes | Personal | Say who asked for it | As the proposal | The owner's profile, or the agent that asked |
+| Proposal | basis | string | Yes | Internal | Say what it improves | As the proposal | release 1.2.0, or the draft |
+| Proposal | cases | array of eval case ids | Yes | Internal | Say which cases it improves | As the proposal | Named, from observations, or every failing case |
+| Proposal | regression | array of eval case ids | Yes | Internal | Name the regression cases it adds | As the proposal | `<case>-regression`, and `O<n>-regression` for an observed failed task or drift incident (none of its suite's own cases failed) the model wrote |
+| Proposal | observations | array of observation ids | No | Internal | Link it to the real failures it improves on | As the proposal | Each observation is marked with the proposal too |
+| Proposal | unwritten | array of eval case ids | No | Internal | Say which observed regression cases the owner still has to write | As the proposal | A failed task's text isn't kept, so the model may not write its case |
+| Proposal | diff | array of strings, a line each | Yes | Confidential | Show what it changes | As the proposal | Over the blueprint of its basis: instructions, skills, requirements and cases, never capabilities |
+| Proposal | instructions | array of strings, a line each | Yes | Confidential | Show its instructions next to the basis's | As the proposal | Line by line, marked + and - |
+| Proposal | note | string, at most 2,000 characters | No | Confidential | Keep the owner's guidance | As the proposal | Redacted for secrets before it is kept |
+| Proposal | build | string, SHA-256 | No | Internal | Say which evaluations are its | As the proposal | Its draft's build; a release of it waits for the owner's sign-off, and a declined one's isn't released |
+| Proposal | evaluation | object or null | No | Internal | Show how its evaluation is going | Not stored (computed) | Its build's newest full evaluation |
+| Proposal | comparison | ProposalComparison | Yes | Internal | Compare it with what runs | Not stored (computed) | Its evaluation next to the active release's |
+| Proposal | declined | object {at, by, note, restored} | No | Personal | Record that the owner declined it | As the proposal | Who declined it, when and why (the note redacted), and whether its draft went back to the one it replaced |
+| ProposalComparison | active | object {evaluation, build, version, state, gate, model, own, adversarial} | No | Internal | Show the active release's evaluation | Not stored (computed) | The newest full evaluation of its build that passed or failed (a cancelled one isn't a baseline) on the model it runs on, else the one it was released from |
+| ProposalComparison | proposal | object {evaluation, build, state, gate, model, own, adversarial} | No | Internal | Show the proposal's evaluation | Not stored (computed) | Its build's newest full evaluation, its runs on the release's model; pending when it didn't run on that model |
+| ProposalComparison | cases | array of {case, active, proposal, change} | Yes | Internal | Show each case's change | Not stored (computed) | change is improved, regressed, same, added, removed or pending; counts only, never inputs or outputs |
+| ProposalComparison | verdict | string: better, worse, mixed, same, pending or no-active | Yes | Internal | Say whether it is better | Not stored (computed) | Worse whenever the release passed the gate and it didn't |
+| ProposalComparison | text | string | Yes | Internal | Say it in words | Not stored (computed) | Built from the fields above |
+| DeclineRequest | note | string, at most 2,000 characters | No | Confidential | Say why it is declined | Kept with the proposal, redacted, and in the agent's history | Optional |
+| MonitoringRequest | enabled | boolean | Yes | Internal | Turn failure monitoring on or off | As long as the agent | Off by default; turning it off keeps the observations |
+| MonitoringRequest | confirm | boolean | No | Internal | Accept the budget impact | Not stored | Without it, turning monitoring on only answers its estimate and changes nothing |
+| MonitoringRequest | estimate | object {model_calls, days, failed_tasks, drift_incidents, observations_a_week, runs_per_regression_case, drift_tasks_a_day, drift_tasks_per_case_a_day, tasks_per_day, text} | No | Internal | Accept exactly the budget impact the owner saw | Kept as the accepted estimate when it is still the one | Counts only; needed with confirm: without it, or if it changed since it was shown, nothing turns on and the current one is answered |
+| Monitoring | enabled | boolean | Yes | Internal | Say whether failures are watched | As long as the agent | Whether failure monitoring is on |
+| Monitoring | confirm_needed | boolean | Yes | Internal | Ask the owner to accept the estimate | Not stored | True when turning it on waits for confirm |
+| Monitoring | estimate | object {model_calls, days, failed_tasks, drift_incidents, observations_a_week, runs_per_regression_case, drift_tasks_a_day, drift_tasks_per_case_a_day, tasks_per_day, text} | No | Internal | Show the budget impact before opting in | The accepted one is kept with the monitoring | Counts only: what it would have observed over 30 days, and what each regression case adds to evaluations; monitoring makes no model calls |
+| Monitoring | watch_status | WatchStatus | Yes | Internal | Show whether the agent is watched | Not stored (computed) | The agent's watch status once the change is made |
+| WatchStatus | state | string: unwatched, watching or attention | Yes | Internal | Show whether the agent is watched | Not stored (computed) | attention while a drift incident is open or an observation has no proposal |
+| WatchStatus | monitoring | boolean | Yes | Internal | Say whether failure monitoring is on | Not stored (computed) | From the agent's monitoring |
+| WatchStatus | drift | string: off, paused, on or incident | Yes | Internal | Show its drift watch | Not stored (computed) | From the agent's drift watch |
+| WatchStatus | open | integer | Yes | Internal | Count observations to act on | Not stored (computed) | Observations without an improvement proposed from them |
+| WatchStatus | observations | integer | Yes | Internal | Count observations | Not stored (computed) | All the agent keeps |
+| WatchStatus | last_observed | date-time | No | Internal | Show when a failure was last observed | Not stored (computed) | Absent before the first |
+| WatchStatus | text | string | Yes | Internal | Say it in words | Not stored (computed) | Built from the fields above |
+| Observation | id, kind, happened, observed, version, summary | strings | Yes | Internal | Record a real failure of a watched agent | agents/<name>/monitoring.json, the newest 500, as long as the agent | kind is failed-task or drift-incident; the summary is built from counts and ids, never prompt, output, error or incident text |
+| Observation | evidence | object {worker, task_id, run, attempts, checks, secs, model, incident, monitor, evaluation, own, adversarial, failed_cases, link} | Yes | Internal | Point to the failure's evidence | As the observation | References only: the worker's audit entry, the plan run, the ops incident and the evaluation |
+| Observation | regression | array of {id, from_case, requirement, expect, todo} | Yes | Internal | Draft a regression case | As the observation | Names the failing case and its expectation kinds, never their input or values; an improvement writes the case. One without a failing case of the suite's own (a failed task, or a drift incident only built-in attacks or the gate failed) is `O<n>-regression`, for the owner or the model to write |
 | Publication | peers | array of peer names | Yes | Personal | Choose who sees the agent | Until the owner unpublishes | Peers on the owner's allowlist |
 | Publication | versions | array of semantic versions | Yes | Internal | Choose which releases they see | Until the owner unpublishes | Released versions only |
 | Catalog | entries | array of CatalogEntry | Yes | Internal | List agents published to me | Not stored (from connected peers) | Only what each publisher granted this profile |
@@ -238,6 +351,7 @@ erDiagram
 | `factory/agents/<name>/releases/<version>/release.json` | The signed manifest and approvals | Until the agent is purged |
 | `factory/agents/<name>/state.json` | Lifecycle state, active version, deployments, history; its drift watch with its last run, its publication, and where an import came from | As long as the agent |
 | `factory/agents/<name>/proposals/<id>.json` | Improvement proposals: the cases, failed tasks' outcomes and note they came from, the draft they replaced and the one they propose | As long as the agent |
+| `factory/agents/<name>/baselines.json` | Time-saved baselines by release and skill: a duration entered, or the tasks a median was measured from, with who set it and when | As long as the agent |
 | `ops/metrics.jsonl`, `ops/incidents.jsonl` (monitor `factory:<name>`) | Each drift run's pass rate, and the incidents failed runs open | As the ops logs keep them |
 | `factory/imported/<publisher>/<name>/<version>/` | Imported bundles: the publisher's signed release, its files and fixtures, and its report without its runs' outputs | Until removed |
 | `knowledge/<lessons topic>.md` | Lessons from verified results, with labels | The blueprint's retention (90 days by default) |

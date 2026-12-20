@@ -14,10 +14,15 @@
 //!   pull requests with the owner as a reviewer, in the connected repositories' projects.
 //!
 //! The Inbox looks only while a connected repository is on for it (see [`InboxRepos::on`]).
+//! After each GitHub or Azure Boards look, it reads what the requests from that source waiting
+//! for the owner are about, at most once an hour each, and moves those done elsewhere (see
+//! [`elsewhere`]).
 //! Each source looks every [`SourceSettings::every_mins`] minutes: twice as often while the
 //! owner is away, three times less often once it found nothing for [`QUIET_SECS`] (see
 //! [`pace`]). A look is one small call when nothing changed. A failed look waits longer each
-//! time it fails again, up to [`MAX_BACKOFF_SECS`].
+//! time it fails again, up to [`MAX_BACKOFF_SECS`]; the source keeps why until a look reads all
+//! of it, so the Inbox's list shows a source that can't be read apart from an empty Inbox (see
+//! [`Failing`]).
 //!
 //! Each source has a daily budget of calls ([`SourceSettings::calls_per_day`]); once it is
 //! spent, the source stops looking until midnight. Teams and mail read on the stand-in's own
@@ -53,6 +58,7 @@ use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 
 pub mod azure;
+pub mod elsewhere;
 pub mod github;
 pub mod mail;
 pub mod teams;
@@ -246,8 +252,44 @@ pub struct Looks<C> {
     /// The last line the agent logged about it, so as not to say it again each look.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
+    /// Why its last look failed, or read only part of it, until a look reads all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Failing>,
     pub calls: Calls,
     pub checkpoint: C,
+}
+
+/// Why a source's last look failed (#2621), for the Inbox to show it apart from an empty Inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failing {
+    /// Why, in a line, secrets redacted.
+    pub why: String,
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// Whether it read part of the source: some accounts, chats or channels, not all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+impl Failing {
+    /// The most characters of why kept.
+    const MAX_WHY_CHARS: usize = 500;
+
+    fn new(why: &str, at: u64, partial: bool) -> Self {
+        Self {
+            why: super::cut(&super::redacted(why), Self::MAX_WHY_CHARS),
+            at,
+            partial,
+        }
+    }
+}
+
+/// How a source stands, as the Inbox's list shows it: when it last looked, and why that look
+/// failed if it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checked<'a> {
+    pub last: Option<u64>,
+    pub failed: Option<&'a Failing>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -311,6 +353,20 @@ impl State {
             Source::Mail => self.mail.due(now),
             Source::Github => self.github.due(now),
             Source::AzureBoards => self.azure_boards.due(now),
+        }
+    }
+
+    /// How `source` stands: when it last looked, and why that look failed.
+    pub fn checked(&self, source: Source) -> Checked<'_> {
+        let (last, failed) = match source {
+            Source::Teams => (self.teams.last, &self.teams.failed),
+            Source::Mail => (self.mail.last, &self.mail.failed),
+            Source::Github => (self.github.last, &self.github.failed),
+            Source::AzureBoards => (self.azure_boards.last, &self.azure_boards.failed),
+        };
+        Checked {
+            last,
+            failed: failed.as_ref(),
         }
     }
 }
@@ -569,6 +625,9 @@ pub struct Looker {
     subs: HashMap<String, Subscription>,
     /// Told when one of them hears an event, or connects.
     wake: Arc<Notify>,
+    /// Until when each query of what requests are about that failed waits, by its repository
+    /// or project (see [`elsewhere`]).
+    elsewhere: HashMap<String, u64>,
 }
 
 impl Looker {
@@ -615,6 +674,7 @@ impl Looker {
             hub: None,
             subs: HashMap::new(),
             wake: Arc::new(Notify::new()),
+            elsewhere: HashMap::new(),
         }
     }
 
@@ -794,7 +854,7 @@ impl Looker {
                         store: self.store.as_ref(),
                         audit: &self.audit,
                     };
-                    if source == Source::Github {
+                    let looks_calls = if source == Source::Github {
                         let looks = &mut state.github;
                         let mut meter =
                             Meter::new(&mut looks.calls, set.calls_per_day, &today, None);
@@ -804,6 +864,7 @@ impl Looker {
                         if let Some(at) = held_back.filter(|_| !failed) {
                             looks.next = Some(looks.next.map_or(at, |next| next.min(at)));
                         }
+                        &mut looks.calls
                     } else {
                         let looks = &mut state.azure_boards;
                         let mut meter =
@@ -817,6 +878,33 @@ impl Looker {
                         )
                         .await;
                         ctx.settle(looks, found);
+                        &mut looks.calls
+                    };
+                    // Then what the requests from it are about, on the same share of calls.
+                    let mut meter = Meter::new(looks_calls, set.calls_per_day, &today, None);
+                    let moved = elsewhere::look(
+                        &tools,
+                        &mut meter,
+                        &self.profile,
+                        &mut self.elsewhere,
+                        source,
+                        &on,
+                        now,
+                    )
+                    .await;
+                    match moved {
+                        Ok(0) => {}
+                        Ok(n) => (self.log)(&format!(
+                            "inbox: {n} request{} done elsewhere",
+                            if n == 1 { " was" } else { "s were" }
+                        )),
+                        Err(e) => {
+                            let line = format!("inbox: {e:#}");
+                            if self.said.as_deref() != Some(line.as_str()) {
+                                (self.log)(&line);
+                                self.said = Some(line);
+                            }
+                        }
                     }
                 }
             }
@@ -901,6 +989,9 @@ impl Settle<'_> {
                         }
                         if look.problems.is_empty() {
                             looks.said = None;
+                            looks.failed = None;
+                        } else {
+                            looks.failed = Some(Failing::new(&look.problems.join("; "), now, true));
                         }
                         looks.next = Some(now + pace);
                         if new + joined > 0 {
@@ -943,6 +1034,7 @@ impl Settle<'_> {
     /// each time it fails again, up to [`MAX_BACKOFF_SECS`].
     fn failed<C>(&self, looks: &mut Looks<C>, why: String, wait: u64, pace: u64) {
         looks.failures = looks.failures.saturating_add(1);
+        looks.failed = Some(Failing::new(&why, self.now, false));
         let backoff = pace
             .saturating_mul(1 << looks.failures.min(10))
             .min(MAX_BACKOFF_SECS)

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-TESTS-GET-THEIR-OWN-TIME-3365",
+      "area": "checks",
+      "claim": "Check changed builds the test binaries before it runs its tests, and the build's time doesn't count against the tests' time, so a build slower than that time no longer times the tests out. The build has a limit of its own, so one that hangs still stops, and the check says which part timed out: 'timed out after Ns building the tests' or '... running the tests', which still counts as a timeout the pull request's CI can decide (issue #3365).",
+      "tests": [
+        "lib::changed_tests::a_slow_build_no_longer_cuts_the_changed_checks_tests_time_and_a_hung_one_stops",
+        "lib::evidence::only_a_timeout_or_a_known_machine_error_stops_a_check"
+      ]
+    }
+  ]
+}

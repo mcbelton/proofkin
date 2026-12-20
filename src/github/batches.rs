@@ -575,6 +575,7 @@ mod tests {
         Null,
         Bool(bool),
         Text(String),
+        List(Vec<Value>),
     }
 
     impl Value {
@@ -583,6 +584,7 @@ mod tests {
                 Value::Null => false,
                 Value::Bool(b) => *b,
                 Value::Text(t) => !t.is_empty(),
+                Value::List(_) => true,
             }
         }
     }
@@ -593,6 +595,7 @@ mod tests {
                 Value::Null => Ok(()),
                 Value::Bool(b) => write!(f, "{b}"),
                 Value::Text(t) => f.write_str(t),
+                Value::List(_) => f.write_str("Array"),
             }
         }
     }
@@ -613,9 +616,10 @@ mod tests {
     }
 
     /// Evaluates a GitHub Actions expression of `!`, `&&`, `||`, `==`, `!=`, parentheses,
-    /// quoted strings, context names, calls without arguments (`failure()`) and
-    /// `startsWith(a, b)`, as GitHub would with `values`: `&&` and `||` give one of their
-    /// operands. A name or call not in `values` fails the test.
+    /// quoted strings, context names (`needs.*.result` too), calls without arguments
+    /// (`failure()`), `startsWith(a, b)` and `contains(list, item)`, as GitHub would with
+    /// `values`: `&&` and `||` give one of their operands. A name or call not in `values` fails
+    /// the test.
     fn value_of(expression: &str, values: &std::collections::HashMap<String, Value>) -> Value {
         let mut tokens = Vec::new();
         let mut chars = expression.chars().peekable();
@@ -634,7 +638,7 @@ mod tests {
                 c if c.is_ascii_alphanumeric() || c == '_' => {
                     let mut name = c.to_string();
                     while let Some(c) =
-                        chars.next_if(|c| c.is_ascii_alphanumeric() || "_-.".contains(*c))
+                        chars.next_if(|c| c.is_ascii_alphanumeric() || "_-.*".contains(*c))
                     {
                         name.push(c);
                     }
@@ -717,6 +721,11 @@ mod tests {
                                     .to_lowercase()
                                     .starts_with(&start.to_string().to_lowercase()),
                             ),
+                            ("contains", [Value::List(items), item]) => {
+                                Value::Bool(items.iter().any(|each| {
+                                    each.to_string().eq_ignore_ascii_case(&item.to_string())
+                                }))
+                            }
                             _ => panic!("unexpected call {name}{args:?}"),
                         }
                     }
@@ -759,8 +768,9 @@ mod tests {
     }
 
     /// What a run's expressions see: an `event` on `git_ref`, after its jobs ended with
-    /// `outcome` (`success` or `failure`), and `changes` (which runs only on pull requests)
-    /// ended with `changes` and said `image`.
+    /// `outcome` (`success`, `failure`, or `cancelled` as GitHub ends a job at its time limit,
+    /// with the run not cancelled), and `changes` (which runs only on pull requests) ended with
+    /// `changes` and said `image`.
     fn run_values(
         event: &str,
         git_ref: &str,
@@ -785,6 +795,10 @@ mod tests {
         for job in ["test", "image", "ux", "test-windows"] {
             values.insert(format!("needs.{job}.result"), text(outcome));
         }
+        values.insert(
+            "needs.*.result".to_owned(),
+            Value::List(vec![text(outcome)]),
+        );
         values
     }
 
@@ -815,15 +829,16 @@ mod tests {
             }
             for job in jobs {
                 let condition = job_if(&workflow, job);
-                for outcome in ["success", "failure"] {
+                for outcome in ["success", "failure", "cancelled"] {
                     let on_batch = run_values("push", batch, outcome, "skipped", "");
                     assert!(
                         !evaluate(&condition, &on_batch),
                         "{name} {job} runs on a batch push ({outcome}): {condition}"
                     );
                     let on_main = run_values("push", main, outcome, "skipped", "");
+                    // A job cancelled at its time limit is looked into too (#3120).
                     let expected = match job {
-                        "report-failure" => outcome == "failure",
+                        "report-failure" => outcome != "success",
                         "close-failure-issue" => outcome == "success",
                         _ => true,
                     };
@@ -891,7 +906,7 @@ mod tests {
                 "github.event.pull_request.number",
                 pull.map_or(Value::Null, text),
             ),
-            ("matrix.half", text("1")),
+            ("matrix.part", text("1")),
         ] {
             values.insert(key.to_owned(), value);
         }
@@ -909,7 +924,8 @@ mod tests {
         let main = "refs/heads/main";
         let windows_jobs = [
             "fmt-clippy",
-            "test-windows-half",
+            "test-windows-times",
+            "test-windows-part",
             "wait-for-test-windows",
             "test-windows",
         ];

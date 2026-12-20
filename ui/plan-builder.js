@@ -299,6 +299,8 @@ const planBuilder = (() => {
       : [field(`${k}-target`, "Who does it", who, "A peer and one of the folders it shares with you, any member of a squad, or Microsoft 365 Copilot"),
         field(`${k}-todo`, "What to do", todo),
         agentField(s, k),
+        // The factory agent the check recommends it, or the release its agent= runs (#3048).
+        el("div", { class: "pb-agent-pick", "data-agent-pick": k }),
         skillsField(s, k), checksField(s, k), provesField(s, k, planText.valuesOf(s, "verify").length > 0),
         waitsField(s, k), moreOptions(s, k)];
     return el("li", { class: `pb-step${s.approve ? " signoff" : ""}${s.team ? " team" : ""}${s.pr ? " pr" : ""}`, "data-card": k }, head, ...body,
@@ -852,6 +854,7 @@ const planBuilder = (() => {
     const undo = removal && undoOffered(UNDO_KEY);
     if (undo) root().querySelector(`[data-section="${removal.kind}s"]`).append(undo);
     marks();
+    agentPicks();
     const target = focusNext ?? key;
     focusNext = null;
     const node = target && root().querySelector(`[data-key="${CSS.escape(target)}"]`);
@@ -1028,6 +1031,24 @@ const planBuilder = (() => {
   function checked(res) {
     check = res;
     marks();
+    agentPicks();
+  }
+
+  /// On each agent task's card, the factory agent the check recommends it, to accept, change
+  /// or decline, or the release its agent= runs and why that release is unavailable (#3048):
+  /// nothing for a step the check says neither of. Drawn when the cards or the check change,
+  /// not as you type, so a choice being made stays.
+  function agentPicks() {
+    if (!plan) return;
+    const agents = check?.agents;
+    const kept = planAgentsKept(agents);
+    for (const slot of root().querySelectorAll("[data-agent-pick]")) {
+      const id = itemOf("step", Number(slot.dataset.agentPick.slice(1)))?.id;
+      const said = kept.find((k) => k.step === id);
+      const rec = (agents?.recommendations ?? []).find((r) => r.step === id);
+      slot.replaceChildren(...[said ? planAgentKept(said) : null,
+        rec ? planAgentPick(rec, editor(), $("#plan-editor-check")) : null].filter(Boolean));
+    }
   }
 
   // ---------- the Graph view ----------

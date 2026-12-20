@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "UI-OPS-START-STATE-KEPT-3180",
+      "area": "ui",
+      "claim": "GET /api/ops (the health dashboard: monitors, incidents, runs, audit, knowledge) and GET /api/start (Get started's steps, with the GitHub CLI's accounts from gh auth status) answer within 100 ms from their state as last worked out (src/ui/cached.rs, issue #3180), with state_at_ms (null until the first time) and state_refreshing, and keep their fields; ?refresh=1 starts a refresh at once. The slow work runs in the background: when the state is stale (15 s for ops, 5 s for start) and a page asks, and as soon as something in it changes: an ops event (a monitor, a knowledge topic or its sharing) for /api/ops, and a change to the checklist (a peer joins, a sign-in, a linked repository or shared folder, an allowlist change, invites, workers, limits, folders changed on the Tools screen) for /api/start. A refresh that changes the state sends an ops or start event, and the pages load again; after their own actions they wait for the refresh. While a refresh takes 1.5 s (ops) or runs a gh auth status that takes 2 s (start, started by sharing a folder before the steps went stale), requests answer within 100 ms with the last state and state_refreshing true, and the refresh's state then replaces it.",
+      "tests": [
+        "ui::get_started_answers_within_100_ms_from_its_last_steps_while_a_slow_gh_refresh_runs",
+        "ui::the_health_dashboard_answers_within_100_ms_from_its_last_state_while_a_slow_refresh_runs",
+        "ui::get_started_shows_without_folders_and_hides_once_a_repository_is_linked",
+        "ui::ui_shows_health_knowledge_and_fills_in_playbooks",
+        "ui::the_knowledge_api_shows_and_changes_each_topics_and_skills_sharing_scope",
+        "ui::the_knowledge_section_imports_from_microsoft_365_through_a_dialog",
+        "ui::importing_from_microsoft_365_says_where_it_cut_and_keeps_more_or_fewer_when_asked",
+        "ui::deleting_a_knowledge_topic_needs_the_token_and_names_the_stand_in_topics_using_it",
+        "ui::the_import_dialog_keeps_more_or_fewer_results_and_the_list_says_cut",
+        "ui::delete_topic_confirms_with_the_stand_in_topics_and_redraws_the_knowledge_list",
+        "ui::the_knowledge_page_shows_a_topics_scope_and_changes_it_and_only_the_owner_can_change_it"
+      ]
+    }
+  ]
+}

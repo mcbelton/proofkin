@@ -1,5 +1,6 @@
 // Fake gh for Fix main first (#1879, tests/fix_main.rs): GitHub's REST API for one repository,
-// acme/app, read from state.json next to this script, and written back as the boss changes it.
+// acme/app, and the tracker's few GraphQL calls on its issues, read from state.json next to
+// this script, and written back as the boss changes it.
 // `state.issues` are its issues; `state.runs` its workflow runs, each at its latest attempt with
 // its earlier ones in `attempts`, the failed jobs of which a re-run gives the result
 // `state.rerun[id]` says. With `state.rerun_first[id]`, another agent re-runs them a moment
@@ -44,6 +45,73 @@ if (args[0] === "run") {
     process.exit(1);
   }
   process.stdout.write(log);
+  process.exit(0);
+}
+if (args[1] === "graphql") {
+  // The tracker's GraphQL calls on acme/app's issues, as Fix main first closes what is left of
+  // a resolved issue (#2813): an issue's `parent` names its parent issue's number, its node id
+  // is `I<number>`, and `closeIssue` keeps the `state_reason` it was asked for.
+  const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));
+  const name = query.trim().split(/[\s({]/)[1];
+  fs.appendFileSync(path.join(__dirname, "calls.jsonl"),
+    JSON.stringify({ method: "GRAPHQL", endpoint: name, body: variables }) + String.fromCharCode(10));
+  const url = "https://github.com/acme/app";
+  const node = (issue) => ({
+    id: `I${issue.number}`, number: issue.number, title: issue.title, body: issue.body ?? "",
+    url: `${url}/issues/${issue.number}`, state: (issue.state ?? "open").toUpperCase(),
+    stateReason: (issue.state ?? "open") === "closed" ? (issue.state_reason ?? "COMPLETED") : null,
+  });
+  const withSubs = (issue) => {
+    const subs = state.issues.filter((sub) => sub.parent === issue.number);
+    return {
+      ...node(issue),
+      parent: issue.parent ? { number: issue.parent, repository: { nameWithOwner: "acme/app" } } : null,
+      subIssues: { nodes: subs.map(node) },
+      subIssuesSummary: {
+        total: subs.length,
+        completed: subs.filter((sub) => (sub.state ?? "open") === "closed").length,
+      },
+      projectItems: { nodes: [] },
+      labels: { nodes: (issue.labels ?? []).map((label) => ({ name: label })) },
+    };
+  };
+  let data;
+  if (name === "Repo") {
+    data = {
+      viewer: { id: "U1", login: "alice" },
+      repository: { id: "R1", url, visibility: "PRIVATE" },
+    };
+  } else if (name === "Issues") {
+    data = { repository: {} };
+    for (const match of query.matchAll(/n([0-9]+): issue\(number: ([0-9]+)\)/g)) {
+      const issue = state.issues.find((i) => i.number === Number(match[2]));
+      data.repository[`n${match[1]}`] = issue ? withSubs(issue) : null;
+    }
+  } else if (query.trim().startsWith("mutation")) {
+    data = {};
+    for (const [, alias, field] of query.matchAll(/(m[0-9]+): (\w+)\(input: \$m[0-9]+\)/g)) {
+      const input = variables[alias];
+      const number = Number(String(input.subjectId ?? input.issueId ?? "").slice(1));
+      const issue = state.issues.find((i) => i.number === number);
+      if (field === "addComment" && issue) {
+        const comments = state.comments ?? [];
+        const now = new Date().toISOString();
+        state.comments = [...comments, {
+          id: Math.max(0, ...comments.map((c) => c.id ?? 0)) + 1, issue: number, body: input.body,
+          author: state.login ?? "alice", created_at: now, updated_at: now,
+        }];
+      }
+      if (field === "closeIssue" && issue) {
+        issue.state = "closed";
+        issue.state_reason = input.stateReason ?? "COMPLETED";
+      }
+      data[alias] = { clientMutationId: null };
+    }
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+  } else {
+    throw new Error(`Unexpected query: ${query}`);
+  }
+  console.log(JSON.stringify({ data }));
   process.exit(0);
 }
 const at = args.indexOf("--method");

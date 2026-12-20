@@ -19,8 +19,8 @@ use crate::factory::blueprint::{Catalog, Problem, from_value, has_errors, name_p
 use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::routing::Route;
 use crate::factory::runner::{self, Judges, Request, Runner};
-use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, now};
-use crate::factory::{capabilities, draft, improve, templates};
+use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, UNDO_MS, now};
+use crate::factory::{capabilities, draft, improve, observe, reuse, templates};
 use crate::llm::{Executor, ExecutorConfig, Provider, SdkExecutor};
 
 fn status(code: StatusCode, message: impl ToString) -> ApiError {
@@ -99,6 +99,13 @@ pub(super) struct NewDraft {
     /// The provider whose model writes it (default: the first the profile is signed in to).
     #[serde(default)]
     pub provider: Option<Provider>,
+    /// What it must have, as a goal's needs say it (`access:full`, `mcp:pdf/read_pdf`): the
+    /// model's draft asks for each, and the agents offered first are matched against them.
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// Draft it even when an agent here already fits its goal: a variant made on purpose.
+    #[serde(default)]
+    pub variant: bool,
 }
 
 pub(super) async fn create_draft(
@@ -106,8 +113,42 @@ pub(super) async fn create_draft(
     Json(body): Json<NewDraft>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let by = owner(&s);
-    let draft = new_draft(&s, body, &by).await?;
-    Ok((StatusCode::CREATED, Json(draft)))
+    let (code, answer) = new_draft(&s, body, &by).await?;
+    Ok((code, Json(answer)))
+}
+
+/// What a goal asks of an agent, to find the agents that already fit it.
+#[derive(Debug, Deserialize)]
+pub(super) struct MatchAsk {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub needs: Vec<String>,
+}
+
+/// The matches `found`, as the contract shows them, with the offer to make the owner.
+fn matches_json(found: &reuse::Found) -> Value {
+    let mut value = serde_json::to_value(found).unwrap_or_default();
+    value["offer"] = json!(found.offer());
+    value
+}
+
+/// The owner's identity key, which signs the releases and reports a match must have here.
+fn owner_id(s: &Shared) -> String {
+    s.agent.id().to_string()
+}
+
+/// `POST /api/factory/matches`: the factory's agents that fit a goal, best first, with the
+/// one to reuse when exactly one fits it wholly (#3046).
+pub(super) async fn match_agents(
+    State(s): State<AppState>,
+    Json(body): Json<MatchAsk>,
+) -> Result<Json<Value>, ApiError> {
+    let goal =
+        reuse::Goal::new(&body.goal, &body.needs).map_err(|e| bad_request(format!("{e:#}")))?;
+    let store = FactoryStore::of(&s.profile_now());
+    let found = reuse::find(&store, &owner_id(&s), &goal).map_err(internal)?;
+    Ok(Json(matches_json(&found)))
 }
 
 /// An executor that runs `provider`: the agent's, when it serves it, else one started for
@@ -133,8 +174,14 @@ pub(super) async fn executor_for(
     Ok((started.clone(), Some(started)))
 }
 
-/// Makes draft `body` asks for; `by` made it.
-pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Value, ApiError> {
+/// Makes draft `body` asks for; `by` made it: `201 Created` with the draft. Unless it is a
+/// variant made on purpose, the agents that already fit its goal come first: `200 OK` with
+/// them and the offer, and no draft (#3046).
+pub(super) async fn new_draft(
+    s: &Shared,
+    body: NewDraft,
+    by: &str,
+) -> Result<(StatusCode, Value), ApiError> {
     let profile = s.profile_now();
     let catalog = Catalog::of(&profile).map_err(internal)?;
     let template = body
@@ -160,20 +207,53 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
             bad_request(problem.message)
         });
     }
-    let (draft, what) = match body.description {
+    let description = match body.description.as_deref().map(str::trim) {
+        Some("") => {
+            return Err(bad_request(
+                "the description is empty: say what the agent should do",
+            ));
+        }
+        Some(d) if d.chars().count() > draft::MAX_DESCRIPTION => {
+            return Err(bad_request(format!(
+                "the description is over {} characters: say it in fewer words",
+                draft::MAX_DESCRIPTION
+            )));
+        }
+        d => d,
+    };
+    if description.is_none() && template.is_none() {
+        return Err(bad_request(
+            "describe what the agent should do, or start from a template",
+        ));
+    }
+    let needs = body
+        .needs
+        .iter()
+        .map(|n| reuse::Need::parse(n))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    if needs.len() > reuse::MAX_NEEDS {
+        return Err(bad_request(format!(
+            "a draft has at most {} needs",
+            reuse::MAX_NEEDS
+        )));
+    }
+    if !needs.is_empty() && description.is_none() {
+        return Err(bad_request(
+            "describe what the agent should do: what it must have goes to the model that \
+             writes it from your description",
+        ));
+    }
+    let store = FactoryStore::of(&profile);
+    let goal = reuse::goal_of_draft(template, description, &needs);
+    let id = || Ok(owner_id(s));
+    if let Some(found) =
+        reuse::before_draft(&store, id, goal.as_ref(), body.variant).map_err(internal)?
+    {
+        return Ok((StatusCode::OK, matches_json(&found)));
+    }
+    let (draft, what) = match description {
         Some(description) => {
-            let description = description.trim();
-            if description.is_empty() {
-                return Err(bad_request(
-                    "the description is empty: say what the agent should do",
-                ));
-            }
-            if description.chars().count() > draft::MAX_DESCRIPTION {
-                return Err(bad_request(format!(
-                    "the description is over {} characters: say it in fewer words",
-                    draft::MAX_DESCRIPTION
-                )));
-            }
             let provider = match body.provider {
                 Some(p) if catalog.providers.contains(&p) => p,
                 Some(p) => {
@@ -195,6 +275,7 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
                 name: &name,
                 description,
                 template,
+                needs: &needs,
                 provider,
             };
             let progress = |line: String| {
@@ -240,7 +321,6 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
             (draft, format!("drafted from template {template}"))
         }
     };
-    let store = FactoryStore::of(&profile);
     store
         .create_draft(&name, &draft, by, &what)
         .map_err(|e| conflict(format!("{e:#}")))?;
@@ -250,7 +330,7 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
     }
     let problems = runner::draft_problems(&store, &name, &draft.blueprint, &catalog.without(&name));
     s.send(json!({ "type": "factory" }));
-    Ok(draft_json(&draft, &problems))
+    Ok((StatusCode::CREATED, draft_json(&draft, &problems)))
 }
 
 fn draft_of(store: &FactoryStore, name: &str) -> Result<Draft, ApiError> {
@@ -303,7 +383,7 @@ pub(super) fn put_draft(
         }));
     }
     store
-        .save_draft(
+        .edit_draft(
             name,
             &Draft {
                 blueprint: blueprint.clone(),
@@ -312,11 +392,88 @@ pub(super) fn put_draft(
             by,
             "edited",
         )
-        .map_err(internal)?;
+        .map_err(super::releases::refused)?;
     let problems = runner::draft_problems(&store, name, &blueprint, &catalog_of(s, name)?);
     s.send(json!({ "type": "factory" }));
     // No release yet to ask for more than (see crate::factory::capabilities::increases).
     Ok(check_result(&problems, Vec::new()))
+}
+
+/// `DELETE /api/factory/drafts/{name}`: deletes an agent with no release (a draft, or an
+/// import that never became active) to the factory's trash, from which
+/// `POST /api/factory/drafts/{name}/restore` ([`restore_draft`]) brings it back unchanged for
+/// [`UNDO_MS`]. An agent with releases is refused (it is retired instead), as is one whose
+/// evaluation runs.
+pub(super) async fn delete_draft(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let by = owner(&s);
+    if crate::profile::validate_name(&name).is_err() {
+        return Err(not_found(format!("the factory has no agent '{name}'")));
+    }
+    let store = FactoryStore::of(&s.info.profile);
+    if let Some(id) = evaluating(&s, &store, &name) {
+        return Err(conflict(format!(
+            "evaluation {id} of {name} runs: cancel it first, then delete {name}"
+        )));
+    }
+    let trashed = store
+        .trash(&name, &by, chrono::Utc::now())
+        .map_err(super::releases::refused)?;
+    s.system(
+        "info",
+        format!(
+            "{by} deleted {name}: Undo brings it back for {} minutes",
+            UNDO_MS / 60_000
+        ),
+    );
+    s.send(json!({ "type": "factory", "agent": name, "deleted": true, "by": by }));
+    Ok(Json(json!({
+        "name": name,
+        "by": trashed.by,
+        "at": trashed.at,
+        "undo_ms": UNDO_MS,
+        "undo_until": trashed
+            .until()
+            .map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    })))
+}
+
+/// `POST /api/factory/drafts/{name}/restore`: brings back agent `name`, deleted with
+/// [`delete_draft`] less than [`UNDO_MS`] ago, as it was. Refused when the factory has an
+/// agent of that name again.
+pub(super) async fn restore_draft(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let by = owner(&s);
+    if crate::profile::validate_name(&name).is_err() {
+        return Err(not_found(format!("the factory has no agent '{name}'")));
+    }
+    let trashed = FactoryStore::of(&s.info.profile)
+        .restore(&name, &by, chrono::Utc::now())
+        .map_err(super::releases::refused)?;
+    s.system("info", format!("{by} restored {name}"));
+    s.send(json!({ "type": "factory", "agent": name, "restored": true, "by": by }));
+    Ok(Json(json!({
+        "name": name,
+        "by": by,
+        "deleted_by": trashed.by,
+        "deleted_at": trashed.at,
+    })))
+}
+
+/// The evaluation of agent `name` this agent runs, if any.
+fn evaluating(s: &Shared, store: &FactoryStore, name: &str) -> Option<String> {
+    let running: Vec<String> = s.evaluations.lock().unwrap().keys().cloned().collect();
+    running.into_iter().find(|id| {
+        store
+            .evaluation(id)
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.agent == name)
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -395,6 +552,22 @@ fn evaluation_brief(e: &Evaluation, running: bool) -> Value {
     })
 }
 
+/// How many observations an agent's page shows, newest first.
+const SHOWN_OBSERVATIONS: usize = 50;
+
+/// An agent's failure monitoring for the page: whether it is on, the estimate its owner
+/// accepted, and its newest observations.
+pub(super) fn monitoring_view(m: &observe::Monitoring) -> Value {
+    json!({
+        "enabled": m.enabled,
+        "since": m.since,
+        "by": m.by,
+        "accepted": m.accepted,
+        "total": m.observations.len(),
+        "observations": m.observations.iter().take(SHOWN_OBSERVATIONS).collect::<Vec<_>>(),
+    })
+}
+
 /// An agent as the contract lists it, with its draft's problems and its latest
 /// evaluations.
 fn agent_json(
@@ -445,6 +618,8 @@ fn agent_json(
                 .count()
         })
         .unwrap_or(0);
+    let monitoring = observe::monitoring(store, name).map_err(internal)?;
+    let watch_status = observe::status(state.as_ref(), &monitoring);
     Ok(json!({
         "name": name,
         "title": title,
@@ -490,6 +665,10 @@ fn agent_json(
             Some(w) => json!({ "when": w.when, "fail_after": w.fail_after, "enabled": w.enabled, "incident_open": w.incident.is_some(), "last": w.last }),
             None => Value::Null,
         },
+        // Whether its real failures are watched (failure monitoring, its drift watch), and
+        // what was observed of them: references and drafted regression cases, never text.
+        "watch_status": watch_status,
+        "monitoring": if all { monitoring_view(&monitoring) } else { Value::Null },
         "history": if all {
             state.as_ref().map(|st| st.history.iter().rev().take(30).cloned().collect::<Vec<_>>()).unwrap_or_default()
         } else {
@@ -544,8 +723,8 @@ pub(super) async fn get_agent(
         agent["choices"] = choices(&catalog, &s.info.profile);
     }
     // An import has no draft: its blueprint is its bundle's, and it is evaluated here on the
-    // models of this profile's accounts.
-    if let Ok(Some((version, build))) = crate::factory::catalog::pending(&store, &name)
+    // models of this profile's accounts (again, when it was released on its publisher's report).
+    if let Ok(Some((version, build))) = crate::factory::catalog::to_evaluate(&store, &name)
         && let Ok(bp) = runner::blueprint_of(&build)
     {
         let offers = eval_peer(&s).map(|p| p.offers);
@@ -642,7 +821,7 @@ pub(super) async fn evaluate(
     let store = FactoryStore::of(&profile);
     let known = crate::profile::validate_name(name).is_ok()
         && (store.draft(name).ok().flatten().is_some()
-            || crate::factory::catalog::pending(&store, name)
+            || crate::factory::catalog::to_evaluate(&store, name)
                 .ok()
                 .flatten()
                 .is_some());
@@ -981,6 +1160,10 @@ pub(super) struct ImprovementBody {
     pub provider: Option<Provider>,
     #[serde(default = "yes")]
     pub evaluate: bool,
+    /// Observations of the agent's real failures to improve on (see
+    /// [`crate::factory::observe`]): the cases their regression drafts come from join `cases`.
+    #[serde(default)]
+    pub observations: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -997,19 +1180,62 @@ fn improvement_refused(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// A proposal for the page: without the draft it replaced, with its evaluation's state.
+/// A proposal for the page: without the draft it replaced (or its fingerprint), with its
+/// evaluation's state and its comparison with the active release's evaluation.
 pub(super) fn proposal_view(store: &FactoryStore, name: &str, p: &improve::Proposal) -> Value {
     let mut value = json!(p);
     if let Some(object) = value.as_object_mut() {
         object.remove("previous_draft");
+        object.remove("draft_sha256");
         object.insert(
             "evaluation".into(),
             improve::evaluation_of(store, name, p)
                 .map(|e| evaluation_brief(&e, store.evaluation_running()))
                 .unwrap_or(Value::Null),
         );
+        object.insert("comparison".into(), json!(improve::compare(store, name, p)));
     }
     value
+}
+
+/// What declining a proposal says, as the contract has it.
+#[derive(Debug, Deserialize)]
+pub(super) struct DeclineBody {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// The owner declines a proposal: its draft goes back to what it replaced, and what runs
+/// stays as it was.
+pub(super) async fn decline_proposal(
+    State(s): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+    Json(body): Json<DeclineBody>,
+) -> Result<Json<Value>, ApiError> {
+    let by = owner(&s);
+    let store = FactoryStore::of(&s.profile_now());
+    let declined =
+        improve::decline(&store, &name, &id, &by, body.note.as_deref()).map_err(|e| {
+            match crate::factory::refusal_kind(&e) {
+                Some(crate::factory::RefusalKind::NotFound) => not_found(format!("{e:#}")),
+                Some(crate::factory::RefusalKind::Invalid) => bad_request(format!("{e:#}")),
+                Some(_) => conflict(format!("{e:#}")),
+                None => internal(format!("{e:#}")),
+            }
+        })?;
+    s.system(
+        "info",
+        format!(
+            "Improvement {id} of {name} declined: {}; what runs stays as it was",
+            if declined.declined.as_ref().is_some_and(|d| d.restored) {
+                "its draft went back to the one it replaced"
+            } else {
+                "the draft, changed since, stays"
+            }
+        ),
+    );
+    s.send(json!({ "type": "factory", "agent": name }));
+    Ok(Json(proposal_view(&store, &name, &declined)))
 }
 
 pub(super) async fn propose_improvement(
@@ -1020,8 +1246,14 @@ pub(super) async fn propose_improvement(
     let by = owner(&s);
     let profile = s.profile_now();
     let store = FactoryStore::of(&profile);
-    let material = improve::material(&profile, &name, &body.cases, body.note.as_deref())
-        .map_err(improvement_refused)?;
+    let material = improve::material(
+        &profile,
+        &name,
+        &body.cases,
+        body.note.as_deref(),
+        &body.observations,
+    )
+    .map_err(improvement_refused)?;
     let catalog = Catalog::of(&profile).map_err(internal)?.without(&name);
     let provider = match body.provider {
         Some(p) if catalog.providers.contains(&p) => p,
@@ -1058,6 +1290,7 @@ pub(super) async fn propose_improvement(
     let proposed = proposed.map_err(|e| internal(format!("{e:#}")))?;
     let proposal =
         improve::keep(&store, &material, &proposed, &by, &profile.skills()).map_err(internal)?;
+    observe::mark_proposed(&store, &name, &body.observations, &proposal.id).map_err(internal)?;
     s.system(
         "info",
         format!(

@@ -184,15 +184,8 @@ impl Machine {
     /// Why a task can't start now, if the machine is short of memory or disk space, or its
     /// agents already run as many tasks as its budget allows.
     pub fn hold_task(&self) -> Option<String> {
-        let limits = self.limits();
-        if let Some(gauge) = &self.admission {
-            let mut volumes = vec![self.home.clone()];
-            if let Some(dir) = &self.worktrees {
-                volumes.extend(crate::resources::worktree_roots(dir));
-            }
-            if let Some(why) = gauge.hold_with(Work::Task, &volumes, &limits) {
-                return Some(why);
-            }
+        if let Some(why) = self.short_of_resources() {
+            return Some(why);
         }
         let budget = self.budget()?;
         let running = match self.running_tasks() {
@@ -203,6 +196,31 @@ impl Machine {
             }
         };
         (running >= budget).then(|| budget_text(running, budget))
+    }
+
+    /// Why a task can't start now for the machine's memory or disk space, if it can't: either
+    /// is under its floor.
+    fn short_of_resources(&self) -> Option<String> {
+        let gauge = self.admission.as_ref()?;
+        let mut volumes = vec![self.home.clone()];
+        if let Some(dir) = &self.worktrees {
+            volumes.extend(crate::resources::worktree_roots(dir));
+        }
+        gauge.hold_with(Work::Task, &volumes, &self.limits())
+    }
+
+    /// Why a task running here may be slowed by the machine's load (#3365): its memory or disk
+    /// space is under its floor, or its agents run as many tasks as its budget allows, others
+    /// besides that task among them. None when neither, or it can't tell.
+    pub fn loaded(&self) -> Option<String> {
+        if let Some(why) = self.short_of_resources() {
+            return Some(why);
+        }
+        let budget = self.budget()?;
+        let running = self.running_tasks().ok()?;
+        (running > 1 && running >= budget).then(|| {
+            format!("its agents ran {running} tasks, as many as the machine's budget allows")
+        })
     }
 
     /// Like the check slots, these files stay in place and only a held lock counts.

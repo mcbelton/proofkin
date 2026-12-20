@@ -45,6 +45,16 @@
 // gh signed in with it, or the login `logins` gives that token. Its follow-throughs list a
 // repository's pull requests (`gh api repos/<owner>/<repo>/pulls?state=all…`), newest first, each
 // with its description (a pull request's `body`).
+//
+// The status-question handler (#2618) reads when a pull request merged (`merged_at`, once it
+// says `merged`) and its merge commit (`mergeCommit`), and a repository's releases (`releases`,
+// by owner/repo, newest first: each `{ tag, published_at, draft, prerelease, commits }`), one by
+// its tag, and whether a commit is in one (`gh api …/compare/<commit>...<tag>`: ahead once its
+// `commits` list the commit, diverged otherwise; one with `fail`, an HTTP status, fails so).
+// The build-failure handler (#2618) reads the failed steps' log of a GitHub Actions job (`gh run
+// view --repo <host/owner/repo> --job <id> --log-failed`): its `jobLogs` entry, by job ID, with
+// a token that reads the repository; a job with no entry fails, as gh does for a job it can't
+// find.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -125,6 +135,14 @@ if (args[0] === "auth" && args[1] === "token") {
       permissions: { admin: false, maintain: false, push: write, triage: false, pull: true },
     }));
   }
+} else if (args[0] === "run" && args[1] === "view" && args.includes("--log-failed")) {
+  const slug = (flag("--repo") || "").split("/").slice(-2).join("/");
+  const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
+  if (!tokens[process.env.GH_TOKEN] && !signedInToken) fail(401, "Bad credentials");
+  if (!repos.includes(slug) && !(inbox.repos || {})[slug]) fail(404, "Not Found");
+  const logged = (inbox.jobLogs || {})[flag("--job")];
+  if (logged === undefined) fail(404, "Not Found");
+  process.stdout.write(logged);
 } else if (args[0] === "webhook" && args[1] === "forward") {
   forward();
 } else if (args[0] === "extension" && args[1] === "list") {
@@ -208,8 +226,10 @@ function forward() {
 // repos/<owner>/<repo>.
 //
 // Their pull request reviews (#2189) also read a pull request's `title` and `body`, its head's
-// `branch` (feature unless it says otherwise) and its base commit (`baseSha`, b's unless it says
-// otherwise); its `files` (`gh api …/pulls/<n>/files`, each `{ filename, status, additions,
+// `branch` (feature unless it says otherwise) and the repository that branch is in (`headRepo`:
+// `{ full_name }`, the pull request's own unless it says otherwise, or null for a deleted fork),
+// and its base commit (`baseSha`, b's unless it says otherwise); its `files` (`gh api
+// …/pulls/<n>/files`, each `{ filename, status, additions,
 // deletions, patch }`, 100 a page), its conversation's `comments` and its `review_comments`
 // (each `{ user: { login }, body }`, and `path` and `line` for one on its lines); the protection
 // of a base branch (`branches`, by name: its required status checks' `contexts`, unprotected
@@ -265,11 +285,17 @@ function actions(slug, rest, write) {
       number: Number(m[1]),
       state: found.state || "open",
       merged: found.merged === true,
+      merged_at: found.merged === true ? "2026-12-01T09:00:00Z" : null,
+      merge_commit_sha: found.mergeCommit || null,
       mergeable: found.mergeable === undefined ? null : found.mergeable,
       draft: found.draft === true,
       title: found.title || "A change",
       body: found.body || null,
-      head: { sha: found.head, ref: found.branch || "feature" },
+      head: {
+        sha: found.head,
+        ref: found.branch || "feature",
+        repo: found.headRepo === undefined ? { full_name: slug } : found.headRepo,
+      },
       base: { ref: found.base || "main", sha: found.baseSha || "b".repeat(40) },
       user: { login: found.author || "ben" },
       additions: found.additions || 0,
@@ -369,10 +395,37 @@ function actions(slug, rest, write) {
     if (!issue) fail(404, "Not Found");
     Object.assign(issue, body);
     save();
-    console.log(JSON.stringify({ number: Number(m[1]), state: issue.state }));
+  } else if (rest === "/releases" && method === "GET") {
+    console.log(JSON.stringify(releases(slug).map(release)));
+  } else if ((m = rest.match(/^\/releases\/tags\/([^/]+)$/)) && method === "GET") {
+    const found = releases(slug).find((one) => one.tag === m[1]);
+    if (!found) fail(404, "Not Found");
+    console.log(JSON.stringify(release(found)));
+  } else if ((m = rest.match(/^\/compare\/([0-9a-f]+)\.\.\.([^/]+)$/)) && method === "GET") {
+    const found = releases(slug).find((one) => one.tag === m[2]);
+    if (!found) fail(404, "Not Found");
+    if (found.fail) fail(found.fail, "Server Error");
+    const ahead = (found.commits || []).includes(m[1]);
+    console.log(JSON.stringify({ status: ahead ? "ahead" : "diverged" }));
   } else {
     fail(404, "Not Found");
   }
+}
+
+// The releases of repository `slug` (see above), newest first.
+function releases(slug) {
+  return (inbox.releases || {})[slug] || [];
+}
+
+// A release, as GitHub shows it.
+function release(found) {
+  return {
+    tag_name: found.tag,
+    name: found.name || found.tag,
+    draft: found.draft === true,
+    prerelease: found.prerelease === true,
+    published_at: found.draft ? null : found.published_at,
+  };
 }
 
 // The comments on pull request `number`'s lines that the actions posted (see reviewThreads), as
@@ -432,7 +485,8 @@ function reviewThreads(slug, number) {
 
 // GitHub's GraphQL API, `gh api graphql --input <file>`, for the pull request reviews (#2189):
 // a pull request's review threads (see reviewThreads), and resolving one, which adds a line to
-// <log>.writes.jsonl.
+// <log>.writes.jsonl. For the Inbox's done elsewhere (#2892), the pull requests and issues of a
+// repository, each `n<number>: issueOrPullRequest(number: <number>)` (see doneElsewhere).
 function graphql() {
   const input = flag("--input");
   const body = input ? JSON.parse(fs.readFileSync(input, "utf8")) : {};
@@ -440,7 +494,9 @@ function graphql() {
   const variables = body.variables || {};
   const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
   if (!tokens[process.env.GH_TOKEN] && !signedInToken) fail(401, "Bad credentials");
-  if (query.includes("resolveReviewThread")) {
+  if (query.includes("issueOrPullRequest")) {
+    doneElsewhere(query, variables);
+  } else if (query.includes("resolveReviewThread")) {
     inbox.resolved = { ...(inbox.resolved || {}), [variables.id]: true };
     fs.writeFileSync(inboxPath, JSON.stringify(inbox));
     const line = { method: "POST", endpoint: "graphql", body: { resolveReviewThread: variables.id } };
@@ -453,5 +509,55 @@ function graphql() {
     console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } }));
   } else {
     fail(400, "unexpected query");
+  }
+}
+
+// The pull requests and issues the Inbox reads to tell whether a request was done elsewhere
+// (#2892): `things`, by owner/repo#number, each `{ type }` (PullRequest or Issue), its `state`
+// (OPEN unless it says, MERGED or CLOSED), `mergedAt` and `closedAt`, its `reviewers` (each a
+// login, or `{ team: [logins] }`) and `assignees` (logins); the login of the token in gh's
+// environment is the viewer. One that isn't there answers null with an error naming it, and gh
+// exits with an error, printing the data too; `graphqlFail` (an HTTP status) fails the query.
+function doneElsewhere(query, variables) {
+  if (inbox.graphqlFail) fail(inbox.graphqlFail, "Server Error");
+  const host = flag("--hostname") || "github.com";
+  const token = process.env.GH_TOKEN;
+  const signedInAs = Object.entries(signedIn[host] || {}).find(([, given]) => given === token);
+  const viewer = signedInAs ? signedInAs[0] : (inbox.logins || {})[token];
+  const person = (login) => ({ isViewer: login === viewer });
+  const list = (nodes) => ({ totalCount: nodes.length, nodes });
+  const slug = `${variables.owner}/${variables.name}`;
+  const repository = {};
+  const errors = [];
+  for (const [, alias, number] of query.matchAll(/(\w+): issueOrPullRequest\(number: (\d+)\)/g)) {
+    const thing = (inbox.things || {})[`${slug}#${number}`];
+    if (!thing) {
+      repository[alias] = null;
+      const message = `Could not resolve to an issue or pull request with the number of ${number}.`;
+      errors.push({ type: "NOT_FOUND", path: ["repository", alias], message });
+      continue;
+    }
+    const answer = {
+      __typename: thing.type,
+      state: thing.state || "OPEN",
+      closedAt: thing.closedAt || null,
+      assignees: list((thing.assignees || []).map(person)),
+    };
+    if (thing.type === "PullRequest") {
+      answer.mergedAt = thing.mergedAt || null;
+      answer.reviewRequests = list((thing.reviewers || []).map((reviewer) => ({
+        requestedReviewer: reviewer.team
+          ? { __typename: "Team", members: list(reviewer.team.map(person)) }
+          : { __typename: "User", ...person(reviewer) },
+      })));
+    }
+    repository[alias] = answer;
+  }
+  const answer = { data: { repository } };
+  if (errors.length) answer.errors = errors;
+  console.log(JSON.stringify(answer));
+  if (errors.length) {
+    console.error("gh: Could not resolve to an issue or pull request");
+    process.exit(1);
   }
 }

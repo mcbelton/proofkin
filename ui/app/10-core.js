@@ -57,6 +57,47 @@ const ICONS = {
   download: ["M12 4v12", "M7 11l5 5 5-5", "M5 20h14"],
 };
 
+/** A trust label (#2623, docs/ux-guidelines.md 8.5 and 8.9): whether a card only practices or
+ * acts live, that it is a draft and who it goes to, that an AI wrote it, or what its approval
+ * is bound to. Words and an icon in an element of its own, never color alone and never part of
+ * the drafted text, so that text can't imitate or hide it. `kind` is practice, live, draft, ai
+ * or bound; `parts` its words (text or nodes). */
+function trustLabel(kind, parts, attrs = {}) {
+  const paths = {
+    practice: ["M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0z", "M5.6 5.6l12.8 12.8"],
+    live: ["M12 12h.01", "M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7", "M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"],
+    draft: ["M4 20h4L19 9l-4-4L4 16z", "M13 7l4 4"],
+    ai: ["M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z", "M19 15v4M17 17h4"],
+    bound: ["M6 11h12v9H6z", "M8 11V7a4 4 0 0 1 8 0v4"],
+  }[kind] ?? [];
+  return el("p", { class: `trust-label trust-${kind}`, "data-trust": kind, ...attrs }, icon(paths), el("span", {}, ...[parts].flat()));
+}
+
+/** What an approval is bound to (#2623), as its card's data says (`bound`), in a trust label:
+ * the head SHA a sign-off or a merge approves, or that a send approves exactly its text, where
+ * it goes and who gets it. A new push or any change to them refuses the approval. None
+ * without a binding. */
+function approvalBound(bound, attrs = {}) {
+  if (!bound) return null;
+  if (bound.kind === "head") {
+    return trustLabel("bound", ["Approves exactly head ", el("code", { class: "mono", text: String(bound.head ?? "") }),
+      ": a newer push needs a new look"], attrs);
+  }
+  const to = bound.destination ? [", to ", ...wholeWords(bound.destination)] : [];
+  const who = bound.audience?.length ? [", for ", ...wholeWords(bound.audience.join(", "))] : [];
+  return trustLabel("bound", ["Approves exactly this text", ...to, ...who, ": any change needs a new look"], attrs);
+}
+
+/** What the page says of a refused approval `err` (#2623): one the server refused as changed
+ * since its card showed it (`"reason": "changed"`) says "Changed since you looked — review
+ * again", with the server's own words after it; any other, the server's words. */
+function approvalRefusal(err) {
+  const changed = "Changed since you looked — review again";
+  const why = String(err?.message ?? "");
+  if (err?.body?.reason !== "changed" || why.startsWith(changed)) return why;
+  return why ? `${changed}: ${why}` : changed;
+}
+
 // ---------- theme ----------
 const THEME_KEY = "p2pagents-theme";
 const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -581,6 +622,64 @@ function undoOffered(key) {
   return undoOffers.get(key)?.node ?? null;
 }
 
+// ---------- where a setting's value comes from (#2622) ----------
+// An overridable setting (an Inbox handler's policy in a repository, an allowlist entry's grant,
+// a folder's Where CI's checks run) comes with its origin, as the agent serves it
+// (src/overrides.rs): { value, source: default | set | inherited, level, from, fallback,
+// modified, shown }. Settings says it in words, marks it Modified, and gives it its own Reset.
+
+/** A setting's value in words, as the agent's own words do: a text as it is, a list joined by
+ * commas ("none" when empty), a switch on or off. */
+function originValueWords(value) {
+  if (value === null || value === undefined) return "none";
+  if (typeof value === "boolean") return value ? "on" : "off";
+  if (Array.isArray(value)) return value.length ? value.map(originValueWords).join(", ") : "none";
+  return String(value);
+}
+
+/** Where `origin`'s value comes from, in words: "Default: ask", "Set for this repository" or
+ * "Inherited from Where CI's checks run"; `say` puts a value in words. */
+function originWords(origin, say = originValueWords) {
+  if (!origin) return "";
+  if (origin.source === "default") return `Default: ${say(origin.fallback)}`;
+  if (origin.source === "set" && origin.level) return `Set for this ${origin.level}`;
+  if (origin.source === "inherited" && origin.from) return `Inherited from ${origin.from}`;
+  return origin.shown ?? "";
+}
+
+/** What `origin`, set at its own level, falls back to without it, which its Reset gives it, in
+ * words: "default: practice", or "inherits from Where CI's checks run: left to CI". */
+function originFallbackWords(origin, say = originValueWords) {
+  return origin.from ? `inherits from ${origin.from}: ${say(origin.fallback)}` : `default: ${say(origin.fallback)}`;
+}
+
+/** The line that says where a setting's value comes from (`origin`, see above): its words, and,
+ * when set at its own level, what Reset gives it, a "Modified" badge when that differs from its
+ * value (in words, never by its color alone), and its own Reset. `name` names the setting for
+ * Reset ("Reset tasks an hour for alice"); `reset(button)` runs on Reset; `id` is the line's,
+ * and Reset is `data-reset`. Nothing without an origin (an older agent serves none). */
+function originLine(origin, { id = null, name, say = originValueWords, reset = null } = {}) {
+  if (!origin) return null;
+  const set = origin.source === "set";
+  const words = set ? `${originWords(origin, say)} · ${originFallbackWords(origin, say)}` : originWords(origin, say);
+  return el("span", {
+    class: "setting-origin small", id, "data-origin": origin.source, "data-modified": String(Boolean(origin.modified)),
+  },
+  origin.modified ? el("span", { class: "badge warn", text: "Modified" }) : null,
+  el("span", { class: "setting-origin-words" }, ...wholeWords(words)),
+  set && reset ? el("button", {
+    type: "button", class: "btn small", "data-reset": "", "aria-label": `Reset ${name}`,
+    title: `Takes away this setting of its own: ${originFallbackWords(origin, say)}`,
+    onclick: (e) => reset(e.currentTarget),
+  }, "Reset") : null);
+}
+
+/** How many of `origins` (a list, nulls skipped) are modified: they differ from what they
+ * inherit, or from their default. */
+function originsModified(origins) {
+  return origins.filter((origin) => origin?.modified).length;
+}
+
 // ---------- sections drawn while they show (#2332) ----------
 // A section the page draws again as its state changes (Tasks, the connected peers, the lists of
 // Settings) isn't drawn while it is hidden: a collapsed pane or card, the other panes on a phone,
@@ -898,12 +997,14 @@ async function openNewLink(e) {
  * doubt is in the slow list: it then waits as long as it always did. Answering a request for
  * approval (#2349), under /api/develop/approvals/ or /api/approvals/, is too: a lead's approval
  * answers at once, its change made by the agent, but rejecting one, or answering a peer's,
- * reaches it. */
+ * reaches it. Cancelling a task or a plan's run, DELETE /api/tasks/{id}, is too: it answers once
+ * the peers told to stop its work confirm it, up to 20 s (#2620). */
 function requestLimit(path) {
   const route = path.split("?")[0];
   if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
   const slow = [
-    /^\/api\/plans(\/draft|\/improve|\/check)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
+    /^\/api\/tasks\/\d+$/,
+    /^\/api\/plans(\/draft|\/improve|\/check|\/conventions)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
     /^\/api\/ideas(\/check|\/preview)?$/, /^\/api\/standin\/(try|chats|teams|setup)(\/|$)/,
     /^\/api\/standin\/queue\/[^/]+\/(answer|send|draft)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/standin\/topics\/[^/]+\/sources(\/[^/]+\/refresh)?$/,
@@ -945,17 +1046,25 @@ async function api(path, options = {}) {
   // Once the session has ended nothing more goes out: the agent refuses the token.
   if (authLost) throw new Error(SESSION_ENDED);
   if (!token) throw new Error("Open the agent's link to sign in.");
+  // `answered`, when given, gets the answer's status and ETag (#3181); a read sent with
+  // If-None-Match that the agent answers 304, nothing changed, resolves null.
+  const { answered, ...sent } = options;
   // Only a change, which a button sends, has a limit (#2020). The page's own reads, such as
   // /api/state, wait as long as a busy agent takes to answer them, as they always did.
-  const read = (options.method ?? "GET").toUpperCase() === "GET";
+  const read = (sent.method ?? "GET").toUpperCase() === "GET";
   const res = await limitedFetch(path, {
-    ...options,
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(options.headers || {}) },
+    ...sent,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(sent.headers || {}) },
   }, read ? 0 : requestLimit(path));
+  if (answered) {
+    answered.status = res.status;
+    answered.etag = res.headers?.get?.("ETag") ?? null;
+  }
   if (res.status === 401) {
     showAuthError();
     throw new Error(SESSION_ENDED);
   }
+  if (res.status === 304) return null;
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(body.error || `${res.status} ${res.statusText}`);
@@ -964,6 +1073,210 @@ async function api(path, options = {}) {
     throw err;
   }
   return body;
+}
+
+/** The collections the page keeps a copy of (#3181), by the path each is read from: what the
+ * agent answered last (`answer`), its `version` and `etag`, the collection's `name` (null for
+ * an answer that names none), and `reread`, which reads it again when the agent says it
+ * changed. `wanted` is the newest version an event told of. */
+function keptReads() {
+  keptReads.all ??= new Map();
+  return keptReads.all;
+}
+
+/** Whether GET `answer` is one the agent versions (#3181): it names its `collection` and its
+ * `version`, a number that only grows. */
+function keptVersioned(answer) {
+  return typeof answer?.collection === "string" && Number.isSafeInteger(answer?.version);
+}
+
+/** A versioned `answer` without the fields every versioned answer has, so what is left is the
+ * endpoint's own (its counts, say). */
+function keptOwn(answer) {
+  const own = { ...answer };
+  for (const field of ["collection", "version", "since", "full", "items", "added", "changed", "removed"]) delete own[field];
+  return own;
+}
+
+/** List `listed` with `delta`'s items merged in by id (#3181): its `removed` ids gone, each of
+ * its `changed` and `added` items in place of the one with its id, or else at the end. Sorted
+ * by `order`, if given. A new list: `listed` doesn't change. */
+function keptMerge(listed, delta, order = null) {
+  const items = (xs) => (Array.isArray(xs) ? xs : []);
+  const byId = new Map(items(listed).map((item) => [item?.id, item]));
+  for (const id of items(delta?.removed)) byId.delete(id !== null && typeof id === "object" ? id.id : id);
+  for (const item of [...items(delta?.changed), ...items(delta?.added)]) byId.set(item?.id, item);
+  const merged = [...byId.values()];
+  return order ? merged.sort(order) : merged;
+}
+
+/** What a read of kept collection `entry` resolves: a copy of its answer, so the page's own
+ * changes to it don't change the copy kept, made by `normalize` if given. */
+function keptAnswer(entry, normalize) {
+  const answer = entry.answer;
+  const copy = answer && typeof answer === "object" && !Array.isArray(answer) ? { ...answer } : answer;
+  return normalize ? normalize(copy) : copy;
+}
+
+/** Reads the collection at `path` (#3181), and keeps a copy so the next read asks only for what
+ * changed: GET path?since=<version> once the agent versions it (its answer names its
+ * `collection` and `version`) and it is a list (`list`, the field its items are in), and always
+ * If-None-Match with the ETag of the answer kept. A 304 is nothing changed: it resolves the copy
+ * kept. A delta ({ full: false, added, changed, removed }) is merged into the copy's list by id
+ * (keptMerge, in `order` if given), as is each of the answer's other `lists` that comes as a
+ * delta of its own ({ added, changed, removed }, the queue's reactions); a full answer
+ * ({ full: true, items }) replaces it, made by `whole` if given, and one older than the copy is
+ * left out, as is a delta from a version the copy is no longer at (two reads at once): then what
+ * changed since the copy's is read. An answer with no version is kept as it is, and read whole
+ * next time. `normalize`, if given, makes what resolves (the copy keeps the agent's), and
+ * `reread` reads it again when a collection event says it changed (onCollectionEvent). */
+async function readKept(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null } = {}) {
+  const all = keptReads();
+  const entry = all.get(path) ?? { answer: null, version: null, etag: null, name: null, reread: null, wanted: null };
+  if (reread) entry.reread = reread;
+  all.set(path, entry);
+  const kept = entry.answer !== null;
+  const since = kept && list && entry.version !== null;
+  // The version the delta asked for is of: another read may move the copy on meanwhile.
+  const asked = since ? entry.version : null;
+  const ask = since ? `${path}${path.includes("?") ? "&" : "?"}since=${encodeURIComponent(entry.version)}` : path;
+  const answered = {};
+  const options = { answered };
+  // Set by the page, If-None-Match makes the browser leave its cache out: the 304 comes here.
+  if (kept && entry.etag) Object.assign(options, { cache: "no-store", headers: { "If-None-Match": entry.etag } });
+  let answer = await api(ask, options);
+  if (answer === null || answered.status === 304) {
+    if (kept) return keptAnswer(entry, normalize);
+    answer = await api(path);
+  }
+  const etag = answered.status === 200 || answered.status === undefined ? answered.etag ?? null : null;
+  if (!keptVersioned(answer)) {
+    Object.assign(entry, { answer, version: null, etag, name: null });
+    return keptAnswer(entry, normalize);
+  }
+  // An answer older than the copy (two reads at once, a copy kept or not when they began)
+  // changes nothing.
+  if (entry.version !== null && answer.version < entry.version) return keptCaughtUp(entry, normalize);
+  if (!list) {
+    Object.assign(entry, { answer, version: answer.version, etag, name: answer.collection });
+    return keptCaughtUp(entry, normalize);
+  }
+  const own = keptOwn(answer);
+  const delta = answer.full === false && kept && since;
+  // A delta from a version the copy is no longer at (another read moved it on) can't be merged
+  // into it: the copy is as new, or what changed since its version is read.
+  if (delta && entry.version !== asked) {
+    if (entry.version !== null && answer.version <= entry.version) return keptCaughtUp(entry, normalize);
+    return readKept(path, { list, order, lists, whole, normalize, reread });
+  }
+  let merged;
+  if (delta) {
+    merged = { ...entry.answer, ...own, [list]: keptMerge(entry.answer[list], answer, order) };
+    for (const field of lists) {
+      const part = own[field];
+      if (part && typeof part === "object" && !Array.isArray(part)) merged[field] = keptMerge(entry.answer[field], part);
+    }
+  } else {
+    const items = Array.isArray(answer.items) ? answer.items : Array.isArray(own[list]) ? own[list] : [];
+    merged = { ...own, [list]: [...items] };
+    if (whole) merged = whole(merged);
+  }
+  Object.assign(entry, { answer: merged, version: answer.version, etag, name: answer.collection });
+  return keptCaughtUp(entry, normalize);
+}
+
+/** What the page keeps of the collection read at `path` now, as a read of it resolves it, or
+ * null before a read of it answered (#3181): a read that waited for others shows this, which a
+ * read that ended meanwhile may have made newer than its own answer. */
+function keptLatest(path, normalize = null) {
+  const entry = keptReads().get(path);
+  return entry && entry.answer !== null ? keptAnswer(entry, normalize) : null;
+}
+
+/** The newest version an event told of, by collection (#3181), whether or not the page kept a
+ * copy of it then. */
+function keptHeard() {
+  keptHeard.all ??= new Map();
+  return keptHeard.all;
+}
+
+/** keptAnswer, once `entry` is read again if an event told of a newer version of its collection
+ * than its read answered (#3181): an event that came while its first read ran, before the page
+ * knew which collection the read was of, so onCollectionEvent couldn't match it. Once for each
+ * version heard, so an agent whose versions went back isn't read again and again. */
+function keptCaughtUp(entry, normalize) {
+  const heard = keptHeard().get(entry.name);
+  if (entry.reread && heard !== undefined && entry.version !== null && heard > entry.version && heard > (entry.chased ?? -Infinity)) {
+    entry.chased = heard;
+    entry.wanted = Math.max(entry.wanted ?? heard, heard);
+    rereadKept(entry.reread);
+  }
+  return keptAnswer(entry, normalize);
+}
+
+/** A `collection` event (#3181), { collection, version, changes }: each kept copy of that
+ * collection older than `version` is read again, with since, once at a time. */
+function onCollectionEvent(msg) {
+  if (typeof msg?.collection !== "string") return;
+  const version = Number.isSafeInteger(msg.version) ? msg.version : null;
+  // A read that runs now may answer from before it: keptCaughtUp reads that one again.
+  if (version !== null) keptHeard().set(msg.collection, Math.max(keptHeard().get(msg.collection) ?? version, version));
+  const due = new Set();
+  for (const entry of keptReads().values()) {
+    if (entry.name !== msg.collection || !entry.reread) continue;
+    if (version !== null && entry.version !== null && version <= entry.version) continue;
+    if (version !== null) entry.wanted = Math.max(entry.wanted ?? version, version);
+    due.add(entry.reread);
+  }
+  for (const reread of due) rereadKept(reread);
+}
+
+/** Runs `reread`, one at a time (#3181): a call while it runs runs it once more afterwards, if
+ * a copy it reads is still older than an event said, so a change made during a read isn't
+ * missed. A read that fails, or that a loader caught the failure of, leaving a copy older than
+ * an event said, is tried again a few times, each after twice as long, not again and again: then
+ * the next event, or the stream's next open, reads it again. */
+function rereadKept(reread) {
+  // How often a read is tried again, and after how long at first and at most.
+  const retries = 6;
+  const retryMs = 1000;
+  const retryMaxMs = 30000;
+  rereadKept.running ??= new Map();
+  const running = rereadKept.running.get(reread);
+  if (running) {
+    running.again = true;
+    return running.done;
+  }
+  const behind = () => [...keptReads().values()].some((e) => e.reread === reread && e.wanted !== null && (e.version === null || e.version < e.wanted));
+  const run = { again: false, done: null };
+  rereadKept.running.set(reread, run);
+  run.done = (async () => {
+    try {
+      for (let tries = 0; ; tries += 1) {
+        do {
+          run.again = false;
+          try {
+            await reread();
+          } catch {
+            // Tried again below while a copy it reads is behind.
+          }
+        } while (run.again && behind());
+        if (tries >= retries || !behind() || authLost) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs * 2 ** tries, retryMaxMs)));
+      }
+    } finally {
+      rereadKept.running.delete(reread);
+    }
+  })();
+  return run.done;
+}
+
+/** Reads again the kept copies whose answer named no collection (#3181): no event says when
+ * those change, so the page's slow refresh reads them, as it reads slow panels. */
+function rereadUnversioned() {
+  const due = new Set();
+  for (const entry of keptReads().values()) if (entry.reread && entry.name === null) due.add(entry.reread);
+  return Promise.all([...due].map(rereadKept));
 }
 
 /** Whether `err` is the agent's refusal of new work while it restarts in a moment to finish

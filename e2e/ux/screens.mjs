@@ -3,7 +3,8 @@
 // run in the page on its root). A screen may name its own window `sizes` (else the check's), and
 // with `axe: "all"` fails on every issue axe finds, not only the serious ones. A screen's `watch`
 // runs before it opens, given the page and the test agent, and returns `failures()`, findings
-// of its own once it is open (rule 12, ux/untrusted.mjs). With
+// of its own once it is open (rule 12, ux/untrusted.mjs). A screen with `stale` refuses an
+// approval as changed on purpose, and fails if none was (rule 14, ux/stale-approvals.mjs). With
 // `agent: "squads"`, it opens on a test agent of its own whose squads file has New from an idea's
 // long squad (fixtures.mjs). `plans` are the test agent's plan ids (seed.mjs): the running
 // plan and the one-row plan; `conversations` its chat conversations' ids: the Ask an agent one,
@@ -17,13 +18,15 @@ import { graphFit } from "./plan-graph.mjs";
 import { tableFit } from "./plan-table.mjs";
 import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
 import { MEMORY, memoryItem, openMemory } from "./chat-memory.mjs";
-import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
+import { STANDIN_TRIAL, longPollHistory, pollsFolded, standinLayout } from "./standin.mjs";
 import { boardItemsFlow } from "./board-items.mjs";
 import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 import { PAGED, servePages } from "./pages.mjs";
 import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
 import { LONG_PLAN, PLAN_EDITOR_SIZES, PLAN_EDITOR_VIEWS, openPlanEditor, planEditorFooter } from "./plan-editor.mjs";
 import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
+import { openLongInbox } from "./inbox-long.mjs";
+import { openStaleSignOff, openStandingList } from "./inbox-standing.mjs";
 import { watchUntrusted } from "./untrusted.mjs";
 import { UNTRUSTED } from "../agent/seed.mjs";
 
@@ -175,6 +178,8 @@ export const SCREENS = [
   {
     name: "Next steps in Microsoft 365",
     root: "#main",
+    // Rule 14: its Send of a draft edited elsewhere is refused as changed.
+    stale: true,
     open: async (page) => {
       // Under an Ask an agent conversation's answers, the next steps in Microsoft 365 they point
       // to (#1745, e2e/ux/chat-actions.mjs): a card in each state, one with a recipient that
@@ -197,6 +202,7 @@ export const SCREENS = [
       // and its card asks for a new sign-off of the draft as it is now.
       await page.locator(`#chat-action-${NEXT_STEPS.resign}-make`).click();
       await expect(card("resign")).toHaveAttribute("data-state", "changed");
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-error`)).toContainText("Changed since you looked — review again");
       await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-error`)).toContainText("changed since its card showed it");
       await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-make`)).toBeEnabled();
     },
@@ -391,6 +397,40 @@ export const SCREENS = [
     open: async (page, { plans }) => {
       await openTasks(page, plans);
       await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+    },
+  },
+  {
+    name: "Tasks: Activity…",
+    root: "#activity-dialog",
+    sizes: [{ width: 1440, height: 900 }, { width: 390, height: 844 }],
+    open: async (page, { plans }) => {
+      // A step's activity log (#2783): its card shows its latest 3 events, newest last, and says
+      // "moved by you" once at most; Activity… shows its whole log by attempt, the newest open
+      // with its newest 20 lines and its earlier ones folded, the older folded to its summary.
+      await openTasks(page, plans);
+      const card = page.locator(`#plan-${plans.running} li.task`, {
+        has: page.locator(".task-title", { hasText: "Step wire-passkey-sign-in" }),
+      }).first();
+      const latest = card.locator(".step-log-latest li");
+      await expect(latest).toHaveCount(3, { timeout: 30000 });
+      await expect(latest.last()).toContainText("edited src/login/passkey-button.tsx (+3/−1)");
+      expect(((await card.innerText()).match(/moved by you/g) ?? []).length).toBeLessThanOrEqual(1);
+      await card.locator("button[data-activity]").click();
+      const dialog = page.locator("#activity-dialog");
+      await expect(dialog).toBeVisible();
+      await expect(page.locator("#activity-h")).toHaveText("Activity of step wire-passkey-sign-in");
+      const rounds = dialog.locator(".activity-round");
+      await expect(rounds).toHaveCount(2);
+      const [newest, older] = [rounds.nth(0), rounds.nth(1)];
+      await expect(newest.locator(".activity-round-title")).toContainText("Attempt 2 · on builder-one");
+      await expect(newest).toHaveJSProperty("open", true);
+      await expect(newest.locator(".activity-lines").last().locator("li")).toHaveCount(20);
+      await expect(newest.locator(".activity-earlier > summary")).toHaveText("Show 3 earlier lines");
+      await expect(newest.locator(".activity-earlier")).toHaveJSProperty("open", false);
+      await expect(older).toHaveJSProperty("open", false);
+      await expect(older.locator(".activity-summary")).toBeVisible();
+      await expect(older.locator(".activity-summary")).toHaveText("2 edits, 1 command (1 failed), 1 check (1 failed)");
+      await expect(older.locator(".activity-lines")).toBeHidden();
     },
   },
   {
@@ -652,17 +692,34 @@ export const SCREENS = [
     open: async (page, { plans }) => {
       // The Inbox's requests (start.mjs writes them, seed.mjs's inboxFiles): two waiting, one
       // asked in two places, one graded, the one from outside, and the ignored one, unfolded; the
-      // first one's grade form open.
+      // first one selected, its reading pane showing with its grade form open. The two mails for
+      // your information fold into one group, open as it holds two (#2893).
       await openTasks(page, plans);
       const panel = page.locator("#inbox-panel");
       await expect(panel).toBeVisible();
-      await expect(page.locator("#inbox-list > li.inbox-request")).toHaveCount(4);
+      await expect(page.locator("#inbox-list li.inbox-request")).toHaveCount(4);
+      await expect(page.locator("#inbox-list > li.inbox-group")).toHaveCount(1);
+      await expect(page.locator("#inbox-list > li.inbox-group .inbox-group-toggle")).toHaveAttribute("aria-expanded", "true");
       await page.locator("#inbox-ignored-summary").click();
       await expect(page.locator("#inbox-ignored-list > li.inbox-request")).toHaveCount(1);
+      await page.locator('#inbox-list [data-request="1a2b3c4d"] .inbox-row-open').click();
+      await expect(page.locator("#inbox-1a2b3c4d-reading")).toBeVisible();
       await page.locator('#inbox-list [data-request="1a2b3c4d"] [data-inbox-focus="grade"]').click();
       await expect(page.locator("#inbox-1a2b3c4d-grade")).toBeVisible();
       await expect(page.locator("#inbox-tallies > li")).toHaveCount(1);
       await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox: a long queue",
+    root: "#inbox-panel",
+    open: async (page, { plans }) => {
+      // #2893: 110 requests (ux/inbox-long.mjs), as the agent would list them after a busy week:
+      // 40 review requests in widgets folded into one group, two small groups open, then the
+      // others alone, the first 50 rows or groups with Show more; the newest selected, its
+      // reading pane beside the list at 1024 px and under its row elsewhere, and the one under
+      // it checked, with the bulk bar.
+      await openLongInbox(page, () => openTasks(page, plans));
     },
   },
   {
@@ -672,7 +729,7 @@ export const SCREENS = [
     watch: watchUntrusted,
     open: async (page, { plans }) => {
       // The request whose text is hostile (seed.mjs, UNTRUSTED), its row in view as the Inbox
-      // lists it.
+      // lists it, not selected: its count of hidden characters shows on the row itself.
       await openTasks(page, plans);
       const row = page.locator(`#inbox-list [data-request="${UNTRUSTED.id}"]`);
       await expect(row).toBeVisible();
@@ -712,11 +769,13 @@ export const SCREENS = [
     name: "Inbox: what the handlers did",
     root: "#inbox-panel",
     open: async (page, { plans }) => {
-      // Under the first request, its handler's follow and run (start.mjs writes them,
-      // seed.mjs's inboxFiles): the practice draft's grade form open on small edits, its text to
-      // edit, and the approval that waits for the sign-off, its edit form open.
+      // Under the first request, selected, its handler's follow and run in its reading pane
+      // (start.mjs writes them, seed.mjs's inboxFiles): the practice draft's grade form open on
+      // small edits, its text to edit, and the approval that waits for the sign-off, its edit
+      // form open.
       await openTasks(page, plans);
       const row = page.locator('#inbox-list [data-request="1a2b3c4d"]');
+      await row.locator(".inbox-row-open").click();
       await expect(row.locator(".inbox-follow")).toHaveCount(1);
       await expect(row.locator(".inbox-proposal")).toHaveCount(3);
       await row.locator('[data-inbox-focus="7b8c9d0e-1-grade"]').click();
@@ -725,6 +784,27 @@ export const SCREENS = [
       await row.locator('[data-inbox-focus="7b8c9d0e-2-edit"]').click();
       await expect(row.locator("#inbox-p-7b8c9d0e-2-edit-text")).toBeVisible();
       await row.locator(".inbox-handled").scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox: a sign-off refused as changed",
+    root: "#inbox-panel",
+    // Rule 14: the agent refuses the sign-off as changed since its card showed it.
+    stale: true,
+    open: async (page, { plans }) => {
+      // The first request's run, its sign-off offering "Approve and always allow …" (#2623,
+      // e2e/ux/inbox-standing.mjs), ticked and signed off: refused, its card shows the change as
+      // it is now, unticked, and says "Changed since you looked — review again".
+      await openStaleSignOff(page, () => openTasks(page, plans));
+    },
+  },
+  {
+    name: "Settings: Inbox, standing approvals",
+    root: "#settings",
+    open: async (page) => {
+      // Settings › Inbox › Standing approvals (#2623): two, each with its action, repository,
+      // end and Revoke.
+      await openStandingList(page, () => openSettings(page, "inbox"));
     },
   },
   {
@@ -896,6 +976,42 @@ export const SCREENS = [
       await adding.locator("summary").click();
       await expect(page.locator("#standin-find-form")).toBeVisible();
       // Measured whole, and shown from its top: the click scrolled the tab down to the section.
+      await page.locator("#standin-panel-listening").evaluate((panel) => { panel.scrollTop = 0; });
+    },
+  },
+  {
+    name: "Stand-in dialog: Where it listens, a long poll history",
+    root: "#standin-dialog",
+    measure: standinLayout,
+    sizes: [{ width: 390, height: 844 }, { width: 1440, height: 900 }],
+    open: async (page) => {
+      // Polls with 28 unnamed chats and a listed one (#2784; e2e/ux/standin.mjs): a summary and
+      // four lines, the reads folded until Show reads… is pressed from the keyboard, then their
+      // table, a row per place, measured open.
+      await page.route((url) => url.pathname === "/api/standin", async (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const response = await route.fetch();
+        const info = await response.json();
+        await route.fulfill({ response, json: { ...info, polls: longPollHistory(info.polls) } });
+      });
+      await openStandin(page, "listening");
+      await expect(page.locator("#standin-read-h")).toHaveText("Polls");
+      await expect(page.locator("#standin-read-summary")).toContainText("Last 24 h: 29 chats (18 group, 8 meeting, 3 1:1) read");
+      await expect(page.locator("#standin-read-list > li")).toHaveText([
+        /^Design review/, /^17 group chats/, /^8 meeting chats/, /^3 1:1 chats/,
+      ]);
+      const toggle = page.getByRole("button", { name: "Show reads…", exact: true });
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await toggle.scrollIntoViewIfNeeded();
+      expect(await page.evaluate(pollsFolded)).toBeNull();
+      await toggle.focus();
+      await page.keyboard.press("Enter");
+      const hide = page.getByRole("button", { name: "Hide reads", exact: true });
+      await expect(hide).toBeFocused();
+      await expect(hide).toHaveAttribute("aria-expanded", "true");
+      const table = page.getByRole("region", { name: "Chats and channels read in the last 24 h", exact: true });
+      await expect(table.locator("tbody tr")).toHaveCount(29);
+      // Measured whole, and shown from its top: Polls, below the form, scrolled its footer away.
       await page.locator("#standin-panel-listening").evaluate((panel) => { panel.scrollTop = 0; });
     },
   },

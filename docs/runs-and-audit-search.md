@@ -44,6 +44,24 @@ and `next`, the cursor of the older page (`null` on the last one). It also has `
 A request without any of these parameters still answers every run, with `total` and a `null`
 `next`, as it did before them. Any of them, `limit` included, makes it a page.
 
+The runs come from an index the web UI keeps of them (#3180), not from reading every run's
+`run.json` on each request. The index reads them once when the web UI starts. After that, a
+run Proofkin saves (new, or saved again because its state changed) updates the index, and a
+run folder that appears or is removed, such as by another `proofkin` process, is found when
+the runs folder changes. A `run.json` saved again by another process (its modified time or
+size changed) is read again in the background, at most every 10 seconds while the runs are
+asked for, so it shows within about 10 seconds. A `limit` copies only that many runs from the
+index.
+
+The run links, pending automatic resumes and superseded runs that `GET /api/runs` and
+`GET /api/state` answer (`run_links`, `auto_resumes`, `run_superseded`) come from the same
+index (#3364): beside each run's summary it keeps the run it resumes, its automatic try, the
+automatic resume the boss would make of it, and what the tracker needs to tell whether a later
+plan superseded it. After a run is saved, the lists are worked out again from the index
+without reading any other run's `run.json`. A run folder another process adds or removes, or
+a record it saves again, changes the lists as soon as the index finds it (see above), without
+waiting for a run saved here.
+
 ```powershell
 $h = @{ Authorization = "Bearer $token" }
 $page = Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d" -Headers $h
@@ -55,7 +73,7 @@ Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d&before
 | Parameter | What it keeps |
 | --- | --- |
 | `q` | Entries with each word in their text, step, pull request, plan, run or peer. |
-| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `peer_name`, `fix_main`, `inbox_call`, `inbox_run`, `inbox_act`. |
+| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `peer_name`, `fix_main`, `owner_merge`, `inbox_call`, `inbox_run`, `inbox_act`. |
 | `by` | Who did it, one or more of `you`, `lead` (a lead session), `boss` (the agent on its own, such as an automatic merge or a schedule) and `peer` (a peer's task or request). |
 | `from` | Where it was asked, one or more of `web_ui`, `cli`, `lead` and `schedule`. An entry that doesn't say where it came from matches none of them. |
 | `since`, `until` | Entries written with a time in that span. |

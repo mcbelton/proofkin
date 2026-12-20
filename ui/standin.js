@@ -66,6 +66,8 @@ const standinState = {
   // and why questions get only take-a-message replies in each channel listed since the dialog
   // opened, by its team's and its own IDs (see standinReadersKey).
   listening: null, found: null, readers: {},
+  // Whether Polls' table of the chats and channels read (Show reads…) is open.
+  readsOpen: false,
   // Where it listens' mention names, as its chips show them until they are saved.
   mentions: [],
   // The topic form as it was filled (see standinTopicNow), to tell when it has changed.
@@ -299,6 +301,12 @@ function standinPollNotes(polls) {
 function renderStandin() {
   const info = standinState.info;
   if (!info) return;
+  // Its settings changed since they were drawn: their history is read again (#2622). What it
+  // read and polled last isn't a setting.
+  if (typeof settingsHistoryWatch === "function") {
+    const { polls: _polls, away: { read: _read, ...away } = {}, ...settings } = info;
+    settingsHistoryWatch("standin.", { ...settings, away });
+  }
   standinShowName(info.name);
   const toggle = $("#standin-toggle");
   toggle.hidden = false;
@@ -369,6 +377,7 @@ async function openStandin(tab, opener) {
   $("#standin-find-status").textContent = "";
   standinState.found = null;
   standinState.readers = {};
+  standinState.readsOpen = false;
   renderStandinFound();
   renderStandinTopics();
   renderStandinNever();
@@ -2252,7 +2261,7 @@ function standinListenedEntry(kind, place, index) {
   const answers = standinPlaceAnswers(kind, place, index, name);
   const status = standinPlaceStatus(kind, place, index, name);
   // Set up answering here (ui/standin-setup.js), on a page that has it.
-  const setup = typeof standinSetupRow === "function" ? standinSetupRow(kind, place, index, name) : null;
+  const setup = typeof standinSetupRow === "function" ? standinSetupRow(kind, place, name) : null;
   mode.addEventListener("change", () => {
     place.mode = mode.value;
     when.disabled = place.mode === "off";
@@ -2329,7 +2338,7 @@ async function standinSaveListening() {
   standinShowUnsaved();
   renderStandinFound();
   toast("Where it listens saved");
-  // Last poll names the chats it read as the saved settings know them.
+  // Polls names the chats it read as the saved settings know them.
   await loadStandin();
 }
 
@@ -2451,17 +2460,159 @@ async function standinTeamChannels(team, button) {
   standinWords($("#standin-find-status"), `${team.name || team.id} has ${n} ${n === 1 ? "channel" : "channels"} you can see.`);
 }
 
-/// Last poll, in the tab: when the agent last polled, and the chats and channels the polls
-/// read, each with when, those read last first.
+// How far back Polls looks, in milliseconds, and the most rows Show reads lists.
+const STANDIN_READ_SPAN_MS = 24 * 60 * 60 * 1000;
+const STANDIN_READ_ROWS = 30;
+
+/// Each kind of chat or channel a poll reads (Place in src/standin/polls.rs): its name where
+/// the stand-in keeps none, as the server gives it, then in words, alone and counted.
+const STANDIN_READ_KINDS = {
+  group: { unnamed: "a group chat", label: "Group chat", one: "group chat", many: "group chats", short: "group" },
+  meeting: { unnamed: "a meeting chat", label: "Meeting chat", one: "meeting chat", many: "meeting chats", short: "meeting" },
+  "one-on-one": { unnamed: "a 1:1 chat", label: "1:1 chat", one: "1:1 chat", many: "1:1 chats", short: "1:1" },
+  channel: { unnamed: "a channel", label: "Channel", one: "channel", many: "channels", short: "channel" },
+};
+
+/// How many chats and channels `reads` holds, as "3 chats read", "1 chat and 2 channels read"
+/// or "nothing read"; with `kinds`, the chats by kind too: "28 chats (17 group, 8 meeting, 3
+/// 1:1) read".
+function standinReadTally(reads, kinds = false) {
+  const channels = reads.filter((place) => place.kind === "channel").length;
+  const chats = reads.length - channels;
+  const byKind = Object.entries(STANDIN_READ_KINDS).filter(([kind]) => kind !== "channel")
+    .map(([kind, words]) => [reads.filter((place) => place.kind === kind).length, words.short])
+    .filter(([n]) => n).map(([n, short]) => `${n} ${short}`);
+  const parts = [];
+  if (chats) parts.push(`${chats} ${chats === 1 ? "chat" : "chats"}${kinds && byKind.length ? ` (${byKind.join(", ")})` : ""}`);
+  if (channels) parts.push(`${channels} ${channels === 1 ? "channel" : "channels"}`);
+  return parts.length ? `${parts.join(" and ")} read` : "nothing read";
+}
+
+/// The lines of Polls for `reads` (those read last first): the chats and channels without a
+/// name of their own one line per kind, with how many and when one was last read; a named one
+/// (a listed chat, a watched channel) a line of its own. Lines read last first.
+function standinReadLines(reads) {
+  const lines = new Map();
+  for (const place of reads) {
+    const kind = STANDIN_READ_KINDS[place.kind];
+    const unnamed = Boolean(kind) && place.name === kind.unnamed;
+    const key = unnamed ? place.kind : `${place.kind}\n${place.team ?? ""}\n${place.id}`;
+    const line = lines.get(key);
+    if (line) line.count += 1;
+    else lines.set(key, { place, kind, unnamed, count: 1 });
+  }
+  return [...lines.values()].map(({ place, kind, unnamed, count }) => el("li", { class: "standin-read-line" },
+    el("span", { class: "standin-grow" }, ...wholeWords(unnamed ? `${count} ${count === 1 ? kind.one : kind.many}` : place.name)),
+    el("span", {
+      class: "muted small",
+      text: unnamed ? `last read ${stamp(place.at_ms)}` : `${kind ? `${kind.label}, ` : ""}read ${stamp(place.at_ms)}`,
+    })));
+}
+
+// What became of a question in the stand-in's log, as Show reads… counts it in a place: a reply
+// that wasn't posted (a dry run, or its posting failed) counts as that, whatever it decided.
+const STANDIN_READ_FOUND = [
+  ["answer", "answered"], ["practice", "would have answered"], ["dry-run", "not posted (dry run)"],
+  ["failed", "not posted (posting failed)"], ["clarify", "asked to clarify"],
+  ["take-message", "message taken"], ["answer-candidate", "left to the model"], ["skip", "skipped"],
+];
+
+/// What the polls found in the chat or channel `place` since `since`: the questions asked there
+/// that the stand-in's log holds, counted by what became of them, as "2 questions: 1 answered,
+/// 1 skipped", or "No question"; not known while the log isn't read. The polls keep no more
+/// than which places they read, so this comes from the log (#2784).
+function standinReadFound(place, since) {
+  const log = standinState.log?.log;
+  if (!Array.isArray(log)) return "Not known: the log isn't read";
+  const same = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
+  const asked = log.filter((entry) => entry.at_ms >= since && same(entry.where, place.id)
+    && (place.kind !== "channel" || same(entry.team_id, place.team)));
+  if (!asked.length) return "No question";
+  const counts = new Map();
+  for (const entry of asked) {
+    const posted = entry.posting?.result;
+    const decision = entry.practice || posted === "practice" ? "practice"
+      : posted === "dry-run" || posted === "failed" ? posted : entry.decision;
+    counts.set(decision, (counts.get(decision) ?? 0) + 1);
+  }
+  const parts = STANDIN_READ_FOUND.filter(([decision]) => counts.has(decision))
+    .map(([decision, words]) => `${counts.get(decision)} ${words}`);
+  return `${asked.length} ${asked.length === 1 ? "question" : "questions"}: ${parts.join(", ")}`;
+}
+
+/// Show reads…'s table: each chat and channel of `reads` a row, with its kind, when it was last
+/// read and what the polls found there since `since`, at most STANDIN_READ_ROWS of them.
+function standinReadTable(reads, since) {
+  const rows = reads.slice(0, STANDIN_READ_ROWS).map((place) => el("tr", {},
+    el("td", {}, ...wholeWords(place.name)),
+    el("td", { text: STANDIN_READ_KINDS[place.kind]?.label ?? place.kind }),
+    el("td", { text: stamp(place.at_ms) }),
+    el("td", { text: standinReadFound(place, since) })));
+  const more = reads.length - rows.length;
+  const table = el("div", { class: "standin-read-table", role: "region", "aria-label": "Chats and channels read in the last 24 h", tabindex: "0" },
+    el("table", {},
+      el("caption", { class: "muted small", text: "Read in the last 24 h, last first" }),
+      el("thead", {}, el("tr", {},
+        el("th", { scope: "col", text: "Place" }),
+        el("th", { scope: "col", text: "Kind" }),
+        el("th", { scope: "col", text: "Last read" }),
+        el("th", { scope: "col", text: "Found" }))),
+      el("tbody", {}, ...rows)));
+  return more > 0
+    ? [table, el("p", { class: "muted small", text: `And ${more} more read earlier in the last 24 h.` })]
+    : [table];
+}
+
+/// Polls, in the tab (#2784): when the agent last polled and what that poll read; what the polls
+/// read in the last 24 h, the chats by kind, and when the agent wasn't running when polls were
+/// due, an outage still going on included; a line per kind of unnamed chat and per named place
+/// read; and, folded under Show reads…, a table of them.
 function renderStandinRead() {
   const polls = standinState.info.polls;
-  standinWords($("#standin-read-when"), `${standinLastPoll(polls)}.`);
   const read = polls.read ?? [];
-  $("#standin-read-list").replaceChildren(...(read.length
-    ? read.map((place) => el("li", { class: "standin-entry" },
-      el("span", { class: "standin-grow" }, ...wholeWords(place.name)),
-      el("span", { class: "muted small", text: `read ${stamp(place.at_ms)}` })))
-    : [el("li", { class: "empty muted small", text: "No chat read yet: each chat and channel the polls read shows here, with when." })]));
+  const last = polls.last_ms
+    ? `Last poll ${stamp(polls.last_ms)}, ${polls.service ? "by the agent's sign-in service" : "by an agent you started yourself"}: ${standinReadTally(read.filter((place) => place.at_ms === polls.last_ms))}`
+    : "No poll yet: the agent polls your Teams chats only while it runs";
+  standinWords($("#standin-read-when"), `${last}.`);
+  const since = Date.now() - STANDIN_READ_SPAN_MS;
+  const recent = read.filter((place) => place.at_ms >= since);
+  const earlier = read.length - recent.length;
+  const summary = $("#standin-read-summary");
+  if (polls.last_ms || read.length) {
+    const gaps = (polls.gaps ?? []).filter((gap) => gap.to_ms >= since);
+    const shown = gaps.slice(0, 3).map((gap) => `${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}`).join("; ");
+    const more = gaps.length > 3 ? ` and ${gaps.length - 3} earlier` : "";
+    const gapsText = gaps.length ? `not running when polls were due ${shown}${more}` : "";
+    // An outage still going on is in overdue_ms only: it joins gaps once polls resume or stop.
+    const overdue = polls.overdue_ms ? `no poll since one was due ${stamp(polls.overdue_ms)}` : "";
+    const missed = [overdue, gapsText].filter(Boolean).join("; ") || "no gaps";
+    const older = earlier ? ` ${earlier} more read before then.` : "";
+    standinWords(summary, `Last 24 h: ${standinReadTally(recent, true)}, ${missed}.${older}`);
+  } else {
+    summary.replaceChildren();
+  }
+  summary.hidden = !summary.textContent;
+  const empty = read.length ? "No chat read in the last 24 h." : "No chat read yet: each chat and channel the polls read shows here, with when.";
+  $("#standin-read-list").replaceChildren(...(recent.length
+    ? standinReadLines(recent)
+    : [el("li", { class: "empty muted small", text: empty })]));
+  const toggle = $("#standin-read-toggle");
+  const history = $("#standin-read-history");
+  const open = standinState.readsOpen && recent.length > 0;
+  toggle.hidden = !recent.length;
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.textContent = open ? "Hide reads" : "Show reads…";
+  // A redraw (a live update, the log read again) keeps the focus in the table it replaces.
+  const focused = history.contains(document.activeElement);
+  history.hidden = !open;
+  history.replaceChildren(...(open ? standinReadTable(recent, since) : []));
+  if (focused) (open ? history.querySelector(".standin-read-table") : toggle.hidden ? null : toggle)?.focus();
+}
+
+/// Opens or folds Polls' table of the chats and channels read.
+function standinToggleReads() {
+  standinState.readsOpen = !standinState.readsOpen;
+  renderStandinRead();
 }
 
 // ---------- Learn from this place (#1844) ----------
@@ -3187,24 +3338,36 @@ const STANDIN_LOG_PAGE = 20;
 // The buttons of a question in the queue, which keep focus when the queue shows again.
 const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-draft-send", ".standin-draft-edit", ".standin-draft-discard", ".standin-grade"];
 
-/// Reads the queue, the digest and the log, and shows them where they changed. Messages keeps
-/// the message picked, and a button in it or a row of its list that had focus keeps it.
-async function loadStandinLog() {
-  const read = async (path, error, what) => {
+/// Reads the queue, the digest and the log, or only the `parts` of them named ("queue",
+/// "digest", "log"), and shows them where they changed. Messages keeps the message picked, and a
+/// button in it or a row of its list that had focus keeps it. Each updates on its collection
+/// event (#3181), which reads only that one: a read asks for what changed since the copy kept,
+/// and a 304 is nothing changed, so nothing is drawn again.
+async function loadStandinLog(parts = ["queue", "digest", "log"]) {
+  const paths = { queue: "/api/standin/queue", digest: "/api/standin/digest", log: "/api/standin/log" };
+  const read = async (part, error, what, kept) => {
+    if (!parts.includes(part)) return null;
     try {
-      const answer = await api(path);
+      await readKept(paths[part], { ...kept, reread: standinReread(part) });
       $(error).textContent = "";
-      return answer;
+      // A read of this part alone, on its event, may have kept a newer answer while this one
+      // waited for the others: what shows is the newest.
+      return { part };
     } catch (err) {
       $(error).textContent = `Couldn't read the stand-in's ${what}: ${err.message}`;
       return null;
     }
   };
-  const [queue, digest, log] = await Promise.all([
-    read("/api/standin/queue", "#standin-messages-error", "queue"),
-    read("/api/standin/digest", "#standin-digest-error", "digest"),
-    read("/api/standin/log", "#standin-log-error", "log"),
-  ]);
+  const [queue, digest, log] = (await Promise.all([
+    // Waiting for you lists the oldest first; the log the newest first. The reactions that wait
+    // come with the queue, merged by their question's ID.
+    read("queue", "#standin-messages-error", "queue", {
+      list: "queue", order: (a, b) => (a.at_ms ?? 0) - (b.at_ms ?? 0), lists: ["reactions"],
+    }),
+    // The digest is no list: a read of it asks only whether it changed (If-None-Match).
+    read("digest", "#standin-digest-error", "digest", {}),
+    read("log", "#standin-log-error", "log", { list: "log", order: (a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0) }),
+  ])).map((done) => (done ? keptLatest(paths[done.part]) : null));
   // A queue read again replaces what an action on it refused.
   if (queue) $("#standin-queue-error").textContent = "";
   const queueChanged = queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue);
@@ -3213,6 +3376,8 @@ async function loadStandinLog() {
   if (logChanged) standinState.log = log;
   if (queueChanged) renderStandinQueue();
   else if (logChanged) renderStandinMessages();
+  // Show reads… counts what the log holds of each place read.
+  if (logChanged && standinState.info && $("#standin-dialog")?.open) renderStandinRead();
   if (queue && JSON.stringify(queue.reactions ?? []) !== JSON.stringify(standinState.reactions)) {
     const focused = document.activeElement?.closest?.("#standin-reactions li")?.dataset.id;
     standinState.reactions = queue.reactions ?? [];
@@ -3223,6 +3388,14 @@ async function loadStandinLog() {
     standinState.digest = digest;
     renderStandinDigest();
   }
+}
+
+/// What reads the stand-in's `part` ("queue", "digest" or "log") again on its collection event
+/// (#3181): the same function each time, so events that come during a read make one more read.
+function standinReread(part) {
+  standinReread.each ??= new Map();
+  if (!standinReread.each.has(part)) standinReread.each.set(part, () => loadStandinLog([part]));
+  return standinReread.each.get(part);
 }
 
 /// Who asked `entry`: their name, and their ID when it says more.
@@ -3335,15 +3508,102 @@ function standinQuestionNodes(blocks) {
   });
 }
 
+// ---------- a question's and a draft's Teams formatting, drawn inert (#2825) ----------
+
+// The tags of the sanitized Teams HTML the API gives (src/standin/teams_html.rs TAGS) but
+// links, and the element the page draws each as.
+const STANDIN_HTML_TAGS = { p: "p", br: "br", ul: "ul", ol: "ol", li: "li", b: "strong", i: "em", code: "code", pre: "pre" };
+// The entities such HTML is written with, and those a browser reads as often.
+const STANDIN_HTML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u00a0" };
+
+/// `text`, HTML text or an attribute's value, with its entities read; one it doesn't know stays
+/// as written.
+function standinHtmlEntities(text) {
+  return text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (whole, name) => {
+    if (name[0] !== "#") return STANDIN_HTML_ENTITIES[name.toLowerCase()] ?? whole;
+    const code = /^#x/i.test(name) ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  });
+}
+
+/// `html`, a question's `question_html` or a draft's `html` as the API gives them, as a tree of
+/// `{ text }` and `{ tag, href, children }`. It is read here, never by the browser's HTML
+/// parser, so nothing in it becomes an element of the page by itself: a tag of
+/// STANDIN_HTML_TAGS or a link becomes a node, any other tag and a comment go (the text inside
+/// stays text), an end tag closes the nearest open one of its name, and entities are read.
+function standinHtmlTree(html) {
+  const source = String(html ?? "");
+  const root = { tag: "", children: [] };
+  const open = [root];
+  const text = (part) => {
+    if (part) open.at(-1).children.push({ text: standinHtmlEntities(part) });
+  };
+  let last = 0;
+  for (const m of source.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+    text(source.slice(last, m.index));
+    last = m.index + m[0].length;
+    const tag = m[2]?.toLowerCase();
+    if (!tag || (tag !== "a" && !Object.hasOwn(STANDIN_HTML_TAGS, tag))) continue;
+    if (m[1]) {
+      const at = open.findLastIndex((node) => node.tag === tag);
+      if (at > 0) open.length = at;
+      continue;
+    }
+    const href = tag === "a" ? /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(m[3]) : null;
+    const node = { tag, href: href ? standinHtmlEntities(href[1] ?? href[2]).trim() : "", children: [] };
+    open.at(-1).children.push(node);
+    if (tag !== "br") open.push(node);
+  }
+  text(source.slice(last));
+  return root.children;
+}
+
+/// The text a tree's `nodes` read (standinHtmlTree).
+function standinHtmlText(nodes) {
+  return nodes.map((node) => (node.text !== undefined ? node.text : standinHtmlText(node.children))).join("");
+}
+
+/// A tree's `nodes` (standinHtmlTree) as the page's own elements, drawn inert as text from
+/// outside is (ui/markdown.js, #2624): text only in text nodes, each hidden character shown as a
+/// marker; the formatting the tags keep; and a link only to a web address whose host shows, that
+/// host after its text, opening in a new tab with no referrer. Any other link shows its text
+/// only. Nothing it draws loads anything.
+function standinHtmlNodes(nodes) {
+  const refs = { untrusted: true };
+  return nodes.flatMap((node) => {
+    if (node.text !== undefined) return mdShow(node.text, refs);
+    if (node.tag === "a") {
+      const label = standinHtmlText(node.children).trim() || node.href;
+      const linkable = /^https?:[/][/]./i.test(node.href) && !mdHiddenCount(node.href) && mdHost(node.href) !== "";
+      return linkable ? [mdLink(label, node.href, refs)] : standinHtmlNodes(node.children);
+    }
+    const tag = STANDIN_HTML_TAGS[node.tag];
+    return [tag === "br" ? el("br") : el(tag, {}, ...standinHtmlNodes(node.children))];
+  });
+}
+
+/// `html`, sanitized Teams HTML from the API, drawn inert (standinHtmlNodes) in a `tag` element
+/// with `attrs`: first a note of how many hidden characters it holds, if any.
+function standinFormatted(tag, attrs, html) {
+  const tree = standinHtmlTree(html);
+  return el(tag, { ...attrs, class: `${attrs.class ?? ""} standin-formatted md`.trim() },
+    mdHiddenNote(standinHtmlText(tree)), ...standinHtmlNodes(tree));
+}
+
 /// The question of `entry` as the queue, the log and the reactions show it (`where`): under
 /// "Question:", in a block of its own apart from what was asked when and the reply, laid out as
-/// it was asked (see [`standinQuestionBlocks`]). A long one shows clamped, with a button that
-/// shows it whole and folds it again, which a redraw keeps; where it fits, the button goes.
+/// it was asked (see [`standinQuestionBlocks`]), or, for a Teams question with its formatting
+/// (`question_html`, #2825), with that formatting, drawn inert (see [`standinFormatted`]). A
+/// long one shows clamped, with a button that shows it whole and folds it again, which a redraw
+/// keeps; where it fits, the button goes.
 function standinQuestionShown(entry, where) {
   const text = standinQuestion(entry) ?? "";
   const blocks = standinQuestionBlocks(text);
   const id = `standin-question-${where}-${String(entry.id).replace(/[^\w-]/g, "_")}`;
-  const body = el("blockquote", { class: "standin-quote standin-question-text", id }, ...standinQuestionNodes(blocks));
+  const quote = { class: "standin-quote standin-question-text", id };
+  const body = entry.question_html
+    ? standinFormatted("blockquote", quote, entry.question_html)
+    : el("blockquote", quote, ...standinQuestionNodes(blocks));
   const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", id: `${id}-label`, text: "Question:" }), body);
   if (standinQuestionLines(blocks) <= STANDIN_QUESTION_LINES && text.length <= STANDIN_QUESTION_CHARS) return box;
   const key = `${where} ${entry.id}`;
@@ -4231,8 +4491,48 @@ function standinHeldWhy(draft) {
     el("p", { class: "muted" }, ...wholeWords(`Its topic ${held.topic} reads systems live through ${tools}, and it would have posted to someone else's question in a live place: so it waits for you to send, and the asker got the take-a-message reply.`)));
 }
 
+// The kinds of response a draft may suggest (#3044), by the name the API gives: in words, and
+// whether the kind comes with answer text to send.
+const STANDIN_KINDS = {
+  answer: { shown: "Answer in writing", text: true },
+  confirm: { shown: "Confirm in writing", text: true },
+  ack: { shown: "Acknowledge briefly", text: true },
+  react: { shown: "React with an emoji instead of replying", text: false },
+  fyi: { shown: "Nothing needed: it's for your information", text: false },
+  owner: { shown: "Only you can decide", text: false },
+};
+
+/// The kind of response `drafted` (a draft, held or asked for) suggests: `{kind, why, emoji}`,
+/// the emoji only for a reaction. Null for a draft that names no kind, or one this page doesn't
+/// know.
+function standinKindOf(drafted) {
+  const kind = drafted?.kind;
+  if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(STANDIN_KINDS, kind)) return null;
+  return { kind, why: drafted.why ?? "", emoji: kind === "react" ? drafted.emoji ?? null : null };
+}
+
+/// The text `drafted` gives to send (`answer`, or `text` as older drafts give it): none for a
+/// kind that sends no text, whatever the model put there, so advice about replying never
+/// reaches Your answer (#3044).
+function standinDraftedText(drafted) {
+  const kind = standinKindOf(drafted);
+  if (kind && !STANDIN_KINDS[kind.kind].text) return "";
+  const text = typeof drafted?.answer === "string" ? drafted.answer : drafted?.text;
+  return typeof text === "string" ? text : "";
+}
+
+/// The suggestion `kind` in words: "Suggested: …", with a reaction's emoji and what it means.
+function standinKindWords(kind) {
+  const emoji = kind.emoji ? standinEmoji(kind.emoji) : null;
+  const means = emoji && emoji.means !== emoji.emoji ? ` (${emoji.means})` : "";
+  return `Suggested: ${STANDIN_KINDS[kind.kind].shown}${emoji ? `: ${emoji.emoji}${means}` : ""}.`;
+}
+
 /// The stand-in's draft answer to `entry`, as the stand-in wrote it or the owner edited it,
-/// with its topic and sources, and whether it was edited, sent or discarded.
+/// with its formatting where the draft keeps it as Teams HTML (`html`, #2825), drawn inert as a
+/// question is; with its topic and sources, and whether it was edited, sent or discarded. A
+/// draft that suggests a kind of response (#3044) says so first, with why, and shows text only
+/// for a kind that sends it.
 function standinDraft(entry) {
   const draft = entry.draft;
   if (!draft) return null;
@@ -4242,10 +4542,17 @@ function standinDraft(entry) {
   if (draft.sent?.result === "failed") notes.push(`Not sent ${stamp(draft.sent.at * 1000)}: ${draft.sent.error}`);
   if (draft.discarded) notes.push(`Discarded by you ${stamp(draft.discarded * 1000)}: the message stays taken`);
   const sources = draft.sources ?? [];
+  const kind = standinKindOf(draft);
+  const text = !kind || STANDIN_KINDS[kind.kind].text;
   return el("div", { class: "standin-draft small" },
     standinHeldWhy(draft),
-    el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }),
-    el("p", { class: "standin-reply", text: draft.answer }),
+    kind ? el("p", { class: "standin-draft-kind" },
+      el("strong", { text: standinKindWords(kind) }),
+      kind.why ? el("span", { class: "muted", text: ` ${standinSentence(kind.why)}` }) : null) : null,
+    text ? el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }) : null,
+    !text ? null : draft.html
+      ? standinFormatted("div", { class: "standin-reply standin-written" }, draft.html)
+      : el("p", { class: "standin-reply", text: standinDraftedText(draft) }),
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map(standinSource)) : null,
     notes.length ? el("p", { class: "muted", text: `${notes.join(". ")}.` }) : null);
 }
@@ -4257,9 +4564,12 @@ function standinDraftSendTo(entry) {
 }
 
 /// A held draft's Send (disabled where it can't be sent, and while a reply to it is being
-/// written, even hidden, which sends with its own button), Edit… and Discard.
+/// written, even hidden, which sends with its own button), Edit…, Answer… and Discard. A draft
+/// whose suggested kind sends no text (#3044) has no Send: Answer… offers that kind's action,
+/// and Draft a reply anyway.
 function standinDraftActions(entry, who, asked) {
   const about = `the stand-in's answer to ${who}'s question, asked ${asked}`;
+  const sends = Boolean(standinDraftedText(entry.draft));
   const send = el("button", {
     type: "button", class: "btn small standin-draft-send", "data-icon": "send",
     "aria-label": `Send ${about}`, disabled: !standinSendable(entry) || standinComposers.has(entry.id), text: "Send",
@@ -4283,7 +4593,7 @@ function standinDraftActions(entry, who, asked) {
     "aria-label": `Discard ${about}`, text: "Discard",
   });
   discard.addEventListener("click", () => standinDraftDiscard(entry, discard));
-  return [send, edit, answer, discard];
+  return [sends ? send : null, edit, answer, discard].filter(Boolean);
 }
 
 /// What the digest covers, in words.
@@ -4642,11 +4952,15 @@ const STANDIN_COMPOSE_PREVIEW = 120;
 // typed, a draft the model is working on and a send's idempotency key outlive the pane's
 // redraws and the owner reading other messages; whether it is hidden; whether Your answer is
 // the model's draft (`drafted`, sent with its AI label), the draft's sources, what it was
-// drafted without and the Microsoft 365 search it ran; what Undo brings back (`before`); the
+// drafted without, the Microsoft 365 search it ran and the line of what it used (`used`); what
+// the owner chose it reads (`context`: what the agent said it would read, and what is ticked,
+// #2826); what Undo brings back (`before`); the
 // draft the model is working on (`busy`: its button, the button's label and what it holds);
 // whether the message no longer takes it (`gone`); where it went when the reply started
-// (`shownTo`); and what the form held then (`initial`). In memory only: nothing of a reply is
-// saved or sent until the owner sends or saves it, and reloading the page drops it.
+// (`shownTo`); what the form held then (`initial`); the kind of response the last draft
+// suggested (`kind`, #3044); and the stand-in's questions for the owner on show (`questions`,
+// #3045), whose answers the agent keeps once a draft sends them. In memory only: nothing of a
+// reply is saved or sent until the owner sends or saves it, and reloading the page drops it.
 const standinComposers = new Map();
 
 /// The values of the reply `state`'s fields, to tell whether it changed since it started.
@@ -4658,6 +4972,7 @@ function standinComposeValues(state) {
     send: parts.send?.checked ?? false,
     save: parts.save?.checked ?? false,
     topic: parts.save?.checked ? parts.topic.value : "",
+    answers: parts["questions-list"] ? standinComposeAnswerFields(state).map((f) => f.value).join("\n") : "",
   };
 }
 
@@ -4703,12 +5018,17 @@ function standinComposeNew(entry, mode) {
   const error = (name) => part(`${name}-error`, "p", { class: "form-error field-error", role: "alert" });
   const state = {
     id: entry.id, entry, mode, who, prefix: p, parts, form: null, hidden: false, gone: false, busy: null,
-    drafted: false, sources: [], leftOut: [], searched: null, before: null,
+    drafted: false, sources: [], leftOut: [], searched: null, used: null, before: null,
+    kind: null, questions: [],
+    context: { read: null, loading: false, pick: draftContextPick(null) },
     shownTo: standinSendable(entry) ? entry.send_to.shown : null, initial: null,
   };
   const held = edit ? null : entry.held_draft ?? null;
   const text = part("text", "textarea", { rows: edit ? "6" : "8", maxlength: "4000", "aria-describedby": ids("text-hint", "text-error") });
-  text.value = edit ? entry.draft.answer : held?.text ?? "";
+  // A held draft whose kind sends no text leaves Your answer empty (#3044).
+  state.kind = held ? standinKindOf(entry.draft) : null;
+  text.value = edit ? standinDraftedText(entry.draft)
+    : held && (!state.kind || STANDIN_KINDS[state.kind.kind].text) ? held.text ?? "" : "";
   const fields = [];
   if (edit) {
     fields.push(el("div", { class: "field" },
@@ -4720,8 +5040,8 @@ function standinComposeNew(entry, mode) {
       }),
       error("text")));
   } else {
-    state.drafted = Boolean(held);
-    state.sources = held?.sources ?? [];
+    state.drafted = Boolean(held) && Boolean(text.value);
+    state.sources = state.drafted ? held.sources ?? [] : [];
     const never = entry.no_draft ?? null;
     const note = part("note", "input", { type: "text", maxlength: "500", "aria-describedby": ids("note-hint", "note-error") });
     const sendable = standinSendable(entry);
@@ -4737,6 +5057,20 @@ function standinComposeNew(entry, mode) {
     const first = topics.includes(own) ? own : topics[0];
     if (first) topic.value = first;
     fields.push(
+      part("kind", "div", { class: "standin-compose-kind", hidden: true },
+        part("kind-body", "div", { class: "standin-compose-kind-body" }),
+        part("kind-status", "p", { class: "muted small standin-compose-kind-status", role: "status" }),
+        error("kind")),
+      part("questions", "fieldset", { class: "field draft-questions standin-compose-questions", hidden: true },
+        el("legend", { text: "The stand-in's questions for you" }),
+        part("questions-list", "div", { class: "draft-questions-list" }),
+        part("questions-hint", "span", {
+          class: "muted small",
+          text: "Only you can say these. Answer what you can and press Draft again: the draft takes your answers as your own facts, and they stay with this message until it is answered or done. A question you leave empty stays open. Skip and draft drafts a reply without them.",
+        }),
+        el("div", { class: "standin-compose-row" },
+          part("again", "button", { type: "button", class: "btn", "data-icon": "refresh", text: "Draft again" }),
+          part("skip", "button", { type: "button", class: "btn", text: "Skip and draft" }))),
       el("div", { class: "field" },
         el("label", { for: text.id, text: "Your answer" }),
         text,
@@ -4748,11 +5082,17 @@ function standinComposeNew(entry, mode) {
       part("drafting", "div", { class: "standin-compose-drafting", hidden: Boolean(never) },
         el("div", { class: "standin-compose-row" },
           part("draft", "button", { type: "button", class: "btn", "data-icon": "sparkle", "aria-describedby": ids("draft-hint"), text: "Draft" }),
-          part("undo", "button", { type: "button", class: "btn", "data-icon": "reset", hidden: true, text: "Undo" })),
+          part("undo", "button", { type: "button", class: "btn", "data-icon": "reset", hidden: true, text: "Undo" }),
+          part("context-toggle", "button", {
+            type: "button", class: "btn", "aria-expanded": "false", "aria-controls": `${p}-context`, text: "Context…",
+          })),
         part("draft-hint", "span", {
           class: "muted small",
-          text: "Asks the stand-in's model for an answer in your voice, from the question, the messages before it, the topic's knowledge, your earlier answers and, where the topic has a Microsoft 365 search, what that search finds in your Microsoft 365 now. It replaces Your answer; Undo brings back what was there. Nothing is sent.",
+          text: "Asks the stand-in's model for an answer in your voice, from the question, the messages of its thread or the mails of its conversation, the topic's knowledge, your earlier answers and, where the topic has a Microsoft 365 search, what that search finds in your Microsoft 365 now. Context… shows what it reads, to leave some out or add an MCP source. It replaces Your answer; Undo brings back what was there. Nothing is sent.",
         }),
+        part("context", "div", { class: "standin-compose-context", hidden: true },
+          part("context-body", "div", { class: "standin-compose-context-body" }),
+          error("context")),
         part("sources", "div", { class: "standin-compose-sources small", hidden: true }),
         el("div", { class: "field" },
           el("label", { for: note.id, text: "How should it change?" }),
@@ -4822,6 +5162,9 @@ function standinComposeNew(entry, mode) {
     parts.draft.addEventListener("click", () => standinComposeDraft(state, false));
     parts.redraft.addEventListener("click", () => standinComposeDraft(state, true));
     parts.undo.addEventListener("click", () => standinComposeUndo(state));
+    parts.again.addEventListener("click", () => standinComposeDraft(state, false, { button: parts.again }));
+    parts.skip.addEventListener("click", () => standinComposeDraft(state, false, { button: parts.skip, kind: "answer", skip: true }));
+    parts["context-toggle"].addEventListener("click", () => standinComposeContextToggle(state));
     // Your answer emptied is no longer the model's draft: what is typed next is the owner's own.
     text.addEventListener("input", () => {
       if (text.value.trim() || !state.drafted) return;
@@ -4829,6 +5172,7 @@ function standinComposeNew(entry, mode) {
       state.sources = [];
       state.leftOut = [];
       state.searched = null;
+      state.used = null;
       standinComposeDrafted(state);
     });
     // Enter in How should it change? redrafts, rather than sending the answer.
@@ -4838,6 +5182,10 @@ function standinComposeNew(entry, mode) {
       standinComposeDraft(state, true);
     });
     standinComposeDrafted(state);
+    if (!entry.no_draft) {
+      standinComposeKindShow(state);
+      standinComposeQuestionsShow(state, entry.questions ?? [], standinKeptAnswers(entry.kept_answers));
+    }
   }
   state.initial = standinComposeValues(state);
   standinComposeShow(state);
@@ -4930,7 +5278,9 @@ function standinComposeSync(state, entry) {
     }
     if (!topics.length) parts.save.checked = false;
     parts.save.disabled = state.gone || !topics.length;
-    for (const name of ["draft", "redraft", "undo"]) able(parts[name], state.gone);
+    for (const name of ["draft", "redraft", "undo", ...STANDIN_KIND_BUTTONS]) {
+      if (parts[name]) able(parts[name], state.gone || (name === "kind-send" && !now));
+    }
     standinComposeDrafted(state);
   }
   standinComposeShow(state);
@@ -5028,14 +5378,16 @@ function standinComposeShow(state) {
           : "Goes nowhere yet: tick Send to asker, Save to topic, or both.";
 }
 
-/// Shows what the reply `state` knows of the draft in Your answer: its sources, the Microsoft
-/// 365 search it ran and what it was drafted without, Undo when there is something to bring
-/// back, and hints that say whether sending or saving it adds the stand-in's AI label.
+/// Shows what the reply `state` knows of the draft in Your answer: what it used (#2826), its
+/// sources, the Microsoft 365 search it ran and what it was drafted without, Undo when there is
+/// something to bring back, and hints that say whether sending or saving it adds the stand-in's
+/// AI label.
 function standinComposeDrafted(state) {
-  const { parts, entry, drafted, sources, leftOut, searched, before } = state;
+  const { parts, entry, drafted, sources, leftOut, searched, used, before } = state;
   const shown = sources.map((s) => (s.shown ? el("li", { text: s.shown }) : standinSource(s)));
-  parts.sources.hidden = !drafted || (!shown.length && !leftOut.length && !searched);
+  parts.sources.hidden = !drafted || (!shown.length && !leftOut.length && !searched && !used);
   parts.sources.replaceChildren(...[
+    used ? el("p", { class: "muted standin-compose-used", text: used }) : null,
     shown.length ? el("p", { class: "muted", text: "The draft's sources:" }) : null,
     shown.length ? el("ul", { class: "plain-list" }, ...shown) : null,
     searched ? el("p", { class: "muted", text: `Searched Microsoft 365: ${searched}.` }) : null,
@@ -5055,6 +5407,81 @@ function standinComposeDrafted(state) {
       : "Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time.";
 }
 
+/// Context… on the reply `state` (#2826): shows what its draft reads, read from the agent the
+/// first time it shows, or hides it again, keeping what was ticked.
+function standinComposeContextToggle(state) {
+  const { parts } = state;
+  const open = parts.context.hidden;
+  parts.context.hidden = !open;
+  parts["context-toggle"].setAttribute("aria-expanded", String(open));
+  if (open && !state.context.read && !state.context.loading) return standinComposeContextLoad(state);
+  return null;
+}
+
+/// Reads what a draft of the reply `state` would read (its thread or conversation, and the
+/// sources it could read), asking no model; it lands in this reply unless it was discarded.
+async function standinComposeContextLoad(state) {
+  const { context, parts } = state;
+  context.loading = true;
+  parts["context-error"].textContent = "";
+  standinComposeContextShow(state);
+  let read = null;
+  let failed = null;
+  try {
+    read = await api(`/api/standin/queue/${encodeURIComponent(state.id)}/context`);
+  } catch (err) {
+    failed = err;
+  }
+  if (standinComposers.get(state.id) !== state) return;
+  context.loading = false;
+  context.read = read;
+  if (failed) parts["context-error"].textContent = failed.message;
+  standinComposeContextShow(state);
+}
+
+/// Draws what a draft of the reply `state` reads: how much changed since the question, each
+/// source with a box, and each message of its thread (or mail of its conversation) with one,
+/// the messages held while the thread is unticked. Unread yet, it says so; unreadable, it offers
+/// to read again.
+function standinComposeContextShow(state) {
+  const { parts, prefix, context } = state;
+  const body = parts["context-body"];
+  if (context.loading) {
+    body.replaceChildren(el("p", { class: "muted small", role: "status", text: "Reading what the draft would read…" }));
+    return;
+  }
+  const read = context.read;
+  if (!read) {
+    body.replaceChildren(
+      el("p", { class: "muted small", text: "Proofkin couldn't read what the draft would read." }),
+      el("button", {
+        type: "button", class: "btn small", id: `${prefix}-context-again`, onclick: () => standinComposeContextLoad(state),
+      }, "Read again"));
+    return;
+  }
+  const sources = read.sources ?? [];
+  const mails = Boolean(read.mails?.length);
+  const messages = mails ? read.mails : read.thread ?? [];
+  const around = sources.find((source) => source.key === "thread" || source.key === "conversation");
+  const held = Boolean(around) && !draftContextTicked(context.pick, around);
+  const redraw = () => standinComposeContextShow(state);
+  const focused = document.activeElement && body.contains(document.activeElement) ? document.activeElement.id : null;
+  const since = draftContextSince(read.since);
+  const limits = read.over_limits
+    ? `${draftContextCount(read.over_limits, mails ? "older mail" : "older message")} past the draft's limits ${read.over_limits === 1 ? "isn't" : "aren't"} listed.`
+    : "";
+  body.replaceChildren(...[
+    since ? el("p", { class: "muted small", text: since }) : null,
+    draftContextSources(`${prefix}-context`, sources, context.pick, { changed: redraw, described: `${prefix}-context-error` }),
+    messages.some((message) => message.id && !message.asked)
+      ? draftContextMessages(`${prefix}-context`, messages, context.pick, {
+        mails, disabled: held, note: [held ? `Tick ${mails ? "the mail's conversation" : "the thread"} to choose among them.` : "", limits].filter(Boolean).join(" "),
+      })
+      : null,
+  ].filter(Boolean));
+  if (focused) document.getElementById(focused)?.focus();
+}
+
 /// Shows `err` in the reply `state` next to the field it names, in the server's words, and
 /// moves focus there while the reply shows; an error that names none of its fields shows in
 /// its `fallback` part.
@@ -5072,20 +5499,32 @@ function standinComposeError(state, err, fallback = "error") {
 
 /// Drafts Your answer of the reply `state` with the stand-in's model: a new draft (`redraft`
 /// false, as How should it change? says when it says something), or Your answer rewritten as
-/// it says. The draft replaces Your answer, which Undo brings back; a draft that fails keeps
-/// what was typed and says why, by the field the server names. The owner may read other
+/// it says. A new draft sends the owner's answers to the stand-in's questions (#3045), those
+/// answered and those whose kept answer was cleared, unless `how.skip`; `how.kind` asks for that kind ("answer": Draft a reply
+/// anyway, Skip and draft); `how.button` is the button pressed, Draft or Redraft by default.
+/// The draft replaces Your answer, which Undo brings back, with its text only for a kind that
+/// sends text, and shows the kind it suggests and its questions (#3044); asked for a reply in
+/// writing (`how.kind`, or a redraft), a draft that still suggests a kind that sends no text
+/// leaves Your answer as it was, and says so; a draft that fails
+/// keeps what was typed and says why, by the field the server names. The owner may read other
 /// messages, or hide the reply, meanwhile: the draft lands in this reply all the same, unless
 /// it was discarded.
-async function standinComposeDraft(state, redraft) {
+async function standinComposeDraft(state, redraft, how = {}) {
   const { parts } = state;
   if (state.busy || state.gone || buttonBusy(parts.submit)) return;
   const entry = state.entry;
   standinClearErrors(state.form);
   parts.error.textContent = "";
+  parts["kind-status"].textContent = "";
   const note = parts.note.value.trim();
   const body = redraft ? { note, text: parts.text.value } : note ? { note } : {};
-  const button = redraft ? parts.redraft : parts.draft;
-  const others = [parts.draft, parts.redraft, parts.undo, parts.submit].filter((b) => b !== button && !b.disabled);
+  if (how.kind) body.kind = how.kind;
+  const answers = redraft || how.skip ? [] : standinComposeAnswers(state);
+  if (answers.length) body.answers = answers;
+  const choice = draftContextChoice(state.context.pick);
+  if (choice) body.context = choice;
+  const button = how.button ?? (redraft ? parts.redraft : parts.draft);
+  const others = [...standinComposeDraftButtons(state), parts.submit].filter((b) => b !== button && !b.disabled);
   // Busy as busyButton makes a button (#2670), with the others held, but given back at once
   // when the reply is discarded mid-draft.
   const busy = { button, label: [...button.childNodes], release: standinHoldButtons([button, ...others]) };
@@ -5107,30 +5546,54 @@ async function standinComposeDraft(state, redraft) {
     if (failed.body?.field === "never") {
       state.entry.no_draft = failed.message;
       parts.drafting.hidden = true;
+      parts.kind.hidden = true;
+      parts.questions.hidden = true;
       parts.never.hidden = false;
       parts.never.textContent = `No draft: ${standinSentence(failed.message)}`;
       if (standinComposeShown(state)) parts.text.focus();
+    } else if (failed.body?.field === "context") {
+      // What it reads was refused: said under the choice, shown, the focus on Context….
+      parts["context-error"].textContent = failed.message;
+      if (parts.context.hidden) standinComposeContextToggle(state);
+      if (standinComposeShown(state)) parts["context-toggle"].focus();
     } else {
       standinComposeError(state, failed, "draft-error");
     }
     if (state.hidden) renderStandinReader();
     return;
   }
-  const { drafted: was, sources, leftOut, searched } = state;
-  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched };
-  parts.text.value = drafted.text;
-  state.drafted = true;
-  // A redraft names no sources of its own: the text it rewrote keeps its draft's.
-  if (!drafted.redraft || !was) {
-    state.sources = drafted.sources ?? [];
-    state.leftOut = drafted.left_out ?? [];
-    state.searched = drafted.searched ?? null;
+  const { drafted: was, sources, leftOut, searched, used, kind: suggested } = state;
+  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched, used, kind: suggested };
+  state.kind = standinKindOf(drafted);
+  // Asked for a reply in writing, a draft that still suggests a kind that sends no text wrote
+  // no reply: Your answer stays as the owner left it (#3044).
+  const unwritten = (redraft || how.kind === "answer") && state.kind && !STANDIN_KINDS[state.kind.kind].text;
+  const said = unwritten ? parts.text.value : standinDraftedText(drafted);
+  if (!unwritten) {
+    parts.text.value = said;
+    state.drafted = Boolean(said);
+    // A redraft names no sources of its own: the text it rewrote keeps its draft's.
+    if (!drafted.redraft || !was) {
+      state.sources = drafted.sources ?? [];
+      state.leftOut = drafted.left_out ?? [];
+      state.searched = drafted.searched ?? null;
+    }
+    state.used = drafted.used || state.used;
   }
   standinComposeDrafted(state);
-  if (standinComposeShown(state)) parts.text.focus();
+  standinComposeKindShow(state);
+  const asked = drafted.questions ?? [];
+  if ("questions" in drafted || "kept_answers" in drafted) {
+    standinComposeQuestionsShow(state, asked, standinKeptAnswers(drafted.kept_answers));
+  }
+  if (standinComposeShown(state)) standinComposeDraftFocus(state).focus();
   // Hidden, its start shows the draft.
   else if (state.hidden) renderStandinReader();
-  toast(drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
+  const kind = state.kind && !STANDIN_KINDS[state.kind.kind].text ? state.kind : null;
+  toast(unwritten ? `The model still suggests: ${STANDIN_KINDS[kind.kind].shown}. Write the reply yourself, or draft again`
+    : asked.length && !said ? "The stand-in asks you first: answer its questions, then Draft again"
+      : kind ? `The stand-in suggests: ${STANDIN_KINDS[kind.kind].shown}`
+        : drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
 }
 
 /// Gives back what a draft the model is working on held: Your answer to edit, its button's
@@ -5145,6 +5608,194 @@ function standinComposeIdle(state) {
   busy.button.replaceChildren(...busy.label);
 }
 
+// ---------- a draft's suggested kind of response (#3044) and its questions for you (#3045) ----------
+
+// The buttons of a reply's suggestion and questions, by their parts' names: each there only
+// while what offers it shows.
+const STANDIN_KIND_BUTTONS = ["again", "skip", "anyway", "react", "kind-send", "kind-done"];
+
+/// The buttons of the reply `state` that draft or act on a draft, as they show now: what a
+/// request beside them holds.
+function standinComposeDraftButtons(state) {
+  const { parts } = state;
+  return ["draft", "redraft", "undo", ...STANDIN_KIND_BUTTONS].map((name) => parts[name]).filter(Boolean);
+}
+
+/// The owner's answers the agent keeps for a message (`[{question, answer}]`), by question.
+function standinKeptAnswers(kept) {
+  const answers = new Map();
+  for (const a of Array.isArray(kept) ? kept : []) {
+    if (typeof a?.question === "string" && typeof a.answer === "string") answers.set(a.question, a.answer);
+  }
+  return answers;
+}
+
+/// The boxes of the stand-in's questions the reply `state` shows, one per question.
+function standinComposeAnswerFields(state) {
+  return [...state.parts["questions-list"].querySelectorAll("textarea")];
+}
+
+/// The owner's answers to the questions the reply `state` shows, as a draft sends them
+/// (`[{question, answer}]`): those answered, and those whose kept answer was cleared, empty, so
+/// the agent opens them again; an empty box leaves its question open.
+function standinComposeAnswers(state) {
+  if (state.parts.questions.hidden) return [];
+  return standinComposeAnswerFields(state)
+    .map((field) => ({ question: field.getAttribute("data-question"), answer: field.value.trim() }))
+    .filter((a) => a.answer || state.keptAnswers?.has(a.question));
+}
+
+/// Shows the stand-in's `questions` for the owner (`[{question, from}]`, `from` the message it
+/// comes from) in the reply `state`, as the plan drafter shows its own: each with a box for its
+/// answer, filled with what was typed in it or else the answer `kept` (by question), then each
+/// question answered before that the draft no longer asks, with its answer, so the owner can
+/// change it. None hides them.
+function standinComposeQuestionsShow(state, questions, kept) {
+  const { parts, prefix } = state;
+  const typed = new Map(standinComposeAnswerFields(state).map((f) => [f.getAttribute("data-question"), f.value]));
+  const shown = questions.filter((q) => typeof q?.question === "string" && q.question.trim());
+  for (const question of kept.keys()) {
+    if (!shown.some((q) => q.question === question)) shown.push({ question, from: "" });
+  }
+  state.questions = shown;
+  state.keptAnswers = kept;
+  parts["questions-list"].replaceChildren(...shown.map((q, at) => {
+    const id = `${prefix}-question-${at}`;
+    const from = typeof q.from === "string" ? q.from.trim() : "";
+    const field = el("textarea", {
+      id, rows: "2", maxlength: "1000", "data-question": q.question,
+      "aria-describedby": [from ? `${id}-from` : null, `${prefix}-questions-hint`].filter(Boolean).join(" "),
+    });
+    field.value = typed.get(q.question) || kept.get(q.question) || "";
+    return el("div", { class: "field" },
+      el("label", { for: id }, ...wholeWords(q.question)),
+      field,
+      from ? el("span", { class: "muted small", id: `${id}-from` }, ...wholeWords(`From: ${from}`)) : null);
+  }));
+  parts.questions.hidden = !shown.length;
+}
+
+/// Shows the kind of response the reply `state`'s draft suggests (#3044) above Your answer:
+/// what it is and why, with its action (React with the emoji, Send for a reply in writing, Mark
+/// done for an FYI), and Draft a reply anyway, which drafts an answer. None hides it.
+function standinComposeKindShow(state) {
+  const { parts, prefix, kind } = state;
+  for (const name of ["anyway", "react", "kind-send", "kind-done"]) delete parts[name];
+  parts.kind.hidden = !kind;
+  if (!kind) {
+    parts["kind-body"].replaceChildren();
+    return;
+  }
+  const make = (name, text, icon, off, act) => {
+    const button = el("button", {
+      type: "button", class: "btn", id: `${prefix}-${name}`, "aria-describedby": `${prefix}-kind-why`,
+      ...(icon ? { "data-icon": icon } : {}), disabled: state.gone || off, text,
+    });
+    button.addEventListener("click", () => act(button));
+    parts[name] = button;
+    return button;
+  };
+  const emoji = kind.emoji ? standinEmoji(kind.emoji).emoji : "";
+  const action = kind.kind === "react" ? make("react", `React ${emoji}`.trim(), null, !kind.emoji, (b) => standinComposeReact(state, b))
+    : kind.kind === "fyi" ? make("kind-done", "Mark done", null, false, (b) => standinComposeMarkDone(state, b))
+      : STANDIN_KINDS[kind.kind].text ? make("kind-send", "Send", "send", !standinComposeGoes(state), () => standinComposeKindSend(state))
+        : null;
+  const anyway = make("anyway", "Draft a reply anyway", "sparkle", false,
+    (b) => standinComposeDraft(state, false, { button: b, kind: "answer" }));
+  parts["kind-body"].replaceChildren(
+    el("p", { class: "standin-compose-kind-line" }, el("strong", { text: standinKindWords(kind) })),
+    el("p", { class: "muted small", id: `${prefix}-kind-why` }, ...wholeWords(kind.why ? `Why: ${standinSentence(kind.why)}` : "")),
+    el("div", { class: "standin-compose-row" }, action, anyway));
+}
+
+/// Where focus goes once a draft lands in the reply `state`: the first question left open when
+/// the draft asks before it answers, the suggested kind's action when it sends no text, else
+/// Your answer.
+function standinComposeDraftFocus(state) {
+  const { parts } = state;
+  const open = standinComposeAnswerFields(state).find((field) => !field.value.trim());
+  if (open && !parts.text.value) return open;
+  if (state.kind && !STANDIN_KINDS[state.kind.kind].text) return parts.react ?? parts["kind-done"] ?? parts.anyway;
+  return parts.text;
+}
+
+/// Send, for a kind that replies in writing: sends Your answer to the asker, as Send to asker
+/// does (and saves it too while Save to topic is ticked).
+function standinComposeKindSend(state) {
+  const { parts } = state;
+  if (parts.send.disabled) return null;
+  parts.send.checked = true;
+  standinComposeShow(state);
+  return standinComposeAnswer(state);
+}
+
+/// React, for a reaction instead of a reply: adds the suggested emoji to the message through
+/// the stand-in's reactions and Work IQ, which marks the message done: the reply goes with it,
+/// and the next message that waits shows, as after Mark done. Where reactions are refused
+/// there, the reaction stays a suggestion, the message still waits, and the reply says why; a
+/// refusal of the request shows in the server's words.
+async function standinComposeReact(state, button) {
+  const { parts, kind } = state;
+  if (state.busy || state.gone || !kind?.emoji || buttonBusy(parts.submit)) return;
+  parts["kind-error"].textContent = "";
+  parts["kind-status"].textContent = "";
+  const { emoji } = standinEmoji(kind.emoji);
+  const before = standinListedIds();
+  const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.submit, parts.hide, parts.cancel]
+    .filter((b) => b !== button && !b.disabled));
+  let answer;
+  try {
+    answer = await standinBusy(button, "Reacting…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(state.id)}/react`, { method: "POST", body: JSON.stringify({ emoji: kind.emoji }) }));
+  } catch (err) {
+    if (standinComposers.get(state.id) === state) parts["kind-error"].textContent = err.message;
+    return;
+  } finally {
+    release();
+  }
+  if (!answer?.reacted) {
+    if (standinComposers.get(state.id) !== state) return;
+    const why = standinSentence(answer?.why ?? "");
+    parts["kind-status"].textContent = `Not added: the reaction ${emoji} stays a suggestion.${why ? ` ${why}` : ""}`;
+    return;
+  }
+  const shown = standinState.selected === state.id;
+  if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.entry);
+  renderStandinQueue();
+  if (shown) standinQueueNext(before, state.id, ".standin-done").focus();
+  toast(`Reacted with ${emoji} to ${state.who}'s message, and marked it done`);
+}
+
+/// Mark done, for an FYI: marks the message done, as Done does, and the reply goes with it. The
+/// next message that waits shows, as after Done; a refusal shows in the server's words.
+async function standinComposeMarkDone(state, button) {
+  const { parts } = state;
+  if (state.busy || state.gone || buttonBusy(parts.submit)) return;
+  parts["kind-error"].textContent = "";
+  const before = standinListedIds();
+  const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.submit, parts.hide, parts.cancel]
+    .filter((b) => b !== button && !b.disabled));
+  let answer;
+  try {
+    answer = await standinBusy(button, "Marking done…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(state.id)}/done`, { method: "POST" }));
+  } catch (err) {
+    if (standinComposers.get(state.id) === state) parts["kind-error"].textContent = err.message;
+    return;
+  } finally {
+    release();
+  }
+  const shown = standinState.selected === state.id;
+  if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.done);
+  renderStandinQueue();
+  if (shown) standinQueueNext(before, state.id, ".standin-done").focus();
+  toast(`Marked done: ${state.who}'s question`);
+}
+
 /// Brings back Your answer as it was before the last draft, and whether it was drafted.
 function standinComposeUndo(state) {
   const before = state.before;
@@ -5154,8 +5805,11 @@ function standinComposeUndo(state) {
   state.sources = before.sources;
   state.leftOut = before.leftOut;
   state.searched = before.searched;
+  state.used = before.used;
+  state.kind = before.kind;
   state.before = null;
   standinComposeDrafted(state);
+  standinComposeKindShow(state);
   state.parts.text.focus();
 }
 
@@ -5186,7 +5840,7 @@ async function standinComposeAnswer(state) {
   const save = parts.save.checked;
   if (send && standinComposeMoved(state) && !(await standinComposeConfirmMove(state))) return;
   const body = { text: parts.text.value, send, topic: save ? parts.topic.value : null, drafted: state.drafted };
-  const release = standinHoldButtons([parts.draft, parts.redraft, parts.undo, parts.hide, parts.cancel].filter((b) => !b.disabled));
+  const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.hide, parts.cancel].filter((b) => !b.disabled));
   let answer;
   try {
     answer = await standinBusy(parts.submit, send ? "Sending…" : "Saving…", (key) =>
@@ -5539,6 +6193,7 @@ async function standinToggle() {
   submit("#standin-find-form", standinFind);
   submit("#standin-learn-form", standinLearnStart);
   $("#standin-learn-stop").addEventListener("click", standinLearnStop);
+  $("#standin-read-toggle").addEventListener("click", standinToggleReads);
   $("#standin-learn-topic").addEventListener("change", (e) => {
     standinState.learnTopic = e.target.value;
   });

@@ -10,6 +10,7 @@
   <title>Proofkin</title>
   <link rel="icon" id="favicon" href="data:,">
   <link rel="stylesheet" href="/app.css?v={{version}}">
+  <!-- bundled: scripts -->
   <script src="/plan-text.js?v={{version}}" defer></script>
   <script src="/plan-layout.js?v={{version}}" defer></script>
   <script src="/plan-summary.js?v={{version}}" defer></script>
@@ -37,6 +38,7 @@
   <script src="/plans-graph.js?v={{version}}" defer></script>
   <script src="/plans-view.js?v={{version}}" defer></script>
   <script src="/develop.js?v={{version}}" defer></script>
+  <script src="/develop-factory.js?v={{version}}" defer></script>
   <script src="/docs.js?v={{version}}" defer></script>
   <script src="/idea.js?v={{version}}" defer></script>
   <script src="/repo-skill.js?v={{version}}" defer></script>
@@ -52,13 +54,17 @@
   <script src="/workers.js?v={{version}}" defer></script>
   <script src="/factory.js?v={{version}}" defer></script>
   <script src="/factory-share.js?v={{version}}" defer></script>
+  <script src="/factory-work.js?v={{version}}" defer></script>
   <script src="/connect.js?v={{version}}" defer></script>
   <script src="/tunnel.js?v={{version}}" defer></script>
+  <script src="/devices.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
   <script src="/standin-setup.js?v={{version}}" defer></script>
   <script src="/inbox.js?v={{version}}" defer></script>
+  <script src="/settings-history.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
   <script src="/start.js?v={{version}}" defer></script>
+  <!-- /bundled -->
 </head>
 <body>
   <section class="session-banner" id="session-banner" role="alert" aria-labelledby="session-h" hidden>
@@ -116,6 +122,10 @@
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
     </div>
+    <div class="live-control">
+      <button type="button" class="btn small" id="live-pause" aria-pressed="false" aria-describedby="live-paused" title="Hold new messages, tasks and evidence runs until you resume" data-icon="pause">Pause live updates</button>
+      <span class="muted small" id="live-paused" hidden></span>
+    </div>
     <button type="button" class="btn small" id="docs-open" title="Read the Markdown documents and diagrams of a run's result, a shared folder or a linked repository" data-icon="documents">Documents</button>
     <a class="btn small" id="start-open" href="#start" title="The steps from a model sign-in to the first plan on your repository" hidden data-icon="start">Get started</a>
     <a class="btn small settings-link" id="settings-open" href="#settings">
@@ -134,6 +144,7 @@
       </button>
     </div>
   </header>
+  <div class="live-banner" id="live-banner" hidden></div>
   <div class="restart-banner" id="restart-banner" hidden>
     <p id="restart-message" role="status"></p>
     <p class="muted small">Until it's back, it turns away new chat questions, plan drafts, Develop turns, tasks and checks: ask again then.</p>
@@ -179,6 +190,7 @@
         <button type="button" class="pane-btn" id="main-max" aria-expanded="false" aria-controls="main" aria-label="Maximize the conversation">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
         </button>
+        <span class="live-stamp muted small" id="feed-live" hidden></span>
         <div class="feed-filter" id="feed-filter" role="radiogroup" aria-label="Show in the conversation">
           <button type="button" role="radio" data-feed-show="all" aria-checked="true">All</button>
           <button type="button" role="radio" data-feed-show="chat" aria-checked="false" tabindex="-1">Messages</button>
@@ -364,6 +376,15 @@
                       <li>Files issues, runs and resumes plans, and reviews pull requests for you.</li>
                       <li>Its sessions are listed beside the conversation.</li>
                     </ul>
+                    <div class="develop-about-part" id="develop-factory-hint">
+                      <h4>An agent for the work</h4>
+                      <ul class="develop-about-list">
+                        <li>Suggest an agent for this work matches your latest message with your Factory's agents, by its reuse rules.</li>
+                        <li>When several may fit, you choose one; when none fits, it offers a new agent drafted from your words.</li>
+                        <li>Nothing changes until you choose: using an agent or creating a draft asks first.</li>
+                        <li>Neither grants access, or releases or deploys anything.</li>
+                      </ul>
+                    </div>
                   </section>
                   <section class="form-section" aria-labelledby="develop-about-where-h">
                     <div class="form-section-head">
@@ -524,6 +545,10 @@
             <h3 id="develop-made-h">What it made</h3>
             <ul class="develop-chips" id="develop-made-list" aria-labelledby="develop-made-h"></ul>
           </div>
+          <div class="develop-factory" id="develop-factory" hidden>
+            <button type="button" class="btn small" id="develop-factory-suggest" aria-describedby="develop-factory-hint" data-icon="sparkle">Suggest an agent for this work</button>
+            <p class="form-error" id="develop-factory-error" role="alert"></p>
+          </div>
           <div class="develop-turn" id="develop-turn">
             <p class="develop-turn-line">
               <span class="spinner" id="develop-turn-spinner" aria-hidden="true" hidden></span>
@@ -625,6 +650,7 @@
       <div class="pane-head">
         <span class="pane-title">Tasks</span>
         <span class="pane-counts" id="tasks-pane-counts"></span>
+        <button type="button" class="pane-needs-you" id="tasks-pane-needs-you" aria-expanded="false" aria-controls="tasks-pane" title="Expand the tasks pane at what needs you" hidden><span id="tasks-pane-needs-you-count"></span><span class="visually-hidden">: show them</span></button>
         <span class="pane-actions">
           <button type="button" class="pane-btn" id="tasks-pane-max" aria-expanded="false" aria-controls="tasks-pane" aria-label="Maximize the tasks pane">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
@@ -645,6 +671,11 @@
           <ul></ul>
         </nav>
       </div>
+      <section id="needs-you" class="needs-you-strip" aria-labelledby="needs-you-h" hidden>
+        <h2 id="needs-you-h" class="needs-you-head" tabindex="-1">Needs you</h2>
+        <ol class="needs-you-list" id="needs-you-list"></ol>
+        <div id="needs-you-fold"></div>
+      </section>
       <section id="approvals-panel" class="approvals-panel" aria-labelledby="approvals-h" hidden>
         <div class="card-head panel-head">
           <h2 id="approvals-h">Waiting for your approval</h2>
@@ -674,15 +705,57 @@
           <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
         </details>
         <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
-        <p class="form-error" id="inbox-error" role="alert"></p>
+        <p class="muted small" id="inbox-loading" role="status"></p>
+        <p class="form-error pane-find-keep" id="inbox-error" role="alert"></p>
+        <p class="form-error pane-find-keep" id="inbox-sources-error" role="alert"></p>
+        <div class="inbox-retry pane-find-keep" id="inbox-retry-row" hidden>
+          <button type="button" class="btn small" id="inbox-retry" data-icon="refresh" title="Read the Inbox again, with what its sources answered at their last look">Retry</button>
+        </div>
         <p class="small" id="inbox-triage-error" hidden></p>
-        <p class="muted small" id="inbox-empty" hidden>Nothing asked of you yet. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.</p>
+        <p class="muted small" id="inbox-empty" hidden>Nothing waits for you.</p>
         <div class="task-filter-host" id="inbox-filter-host" hidden></div>
-        <ol class="task-list" id="inbox-list"></ol>
-        <details class="inbox-ignored" id="inbox-ignored" hidden>
-          <summary id="inbox-ignored-summary">Ignored</summary>
-          <ol class="task-list" id="inbox-ignored-list"></ol>
-        </details>
+        <div class="inbox-no-match pane-find-keep" id="inbox-no-match" hidden>
+          <p class="muted small" id="inbox-no-match-text">No request matches the filters or the find.</p>
+          <button type="button" class="btn small" id="inbox-clear-filters" title="Turn off the Inbox's filters and clear the find, to show every request again">Clear filters</button>
+        </div>
+        <div class="inbox-bulk" id="inbox-bulk" role="group" aria-label="Selected requests" hidden>
+          <p class="small inbox-bulk-count" id="inbox-bulk-count" role="status"></p>
+          <div class="task-actions">
+            <button type="button" class="btn small" id="inbox-bulk-snooze" title="Put the checked requests the list shows away until a time you choose, or until there's new activity: Undo brings them back">Snooze…</button>
+            <button type="button" class="btn small" id="inbox-bulk-ignore" title="Ignore the checked requests the list shows: each stays ignored until someone asks you directly again or you stop ignoring it">Ignore</button>
+            <button type="button" class="btn small" id="inbox-bulk-triage" data-icon="refresh" title="Have the checked requests the list shows triaged again at the agent's next look">Triage again</button>
+            <button type="button" class="btn small" id="inbox-bulk-clear">Clear selection</button>
+          </div>
+          <p class="form-error" id="inbox-bulk-error" role="alert"></p>
+          <div class="inbox-bulk-done" id="inbox-bulk-done" hidden>
+            <p class="small" id="inbox-bulk-said" role="status" tabindex="-1"></p>
+            <div id="inbox-bulk-undo"></div>
+            <details class="inbox-bulk-results" id="inbox-bulk-results">
+              <summary>Each request's result</summary>
+              <ul id="inbox-bulk-list"></ul>
+            </details>
+          </div>
+        </div>
+        <div class="inbox-fresh" id="inbox-fresh" role="status">
+          <button type="button" class="btn small" id="inbox-fresh-show" title="Add the requests that came in since the list was drawn, each in its place" hidden></button>
+        </div>
+        <div class="inbox-workspace" id="inbox-workspace">
+          <div class="inbox-rows" id="inbox-rows">
+            <ol class="task-list" id="inbox-list" aria-label="Requests"></ol>
+            <div class="inbox-more" id="inbox-more" hidden>
+              <p class="muted small" id="inbox-more-count"></p>
+              <button type="button" class="btn small" id="inbox-more-show" title="Add the next rows of the list under these">Show more</button>
+            </div>
+            <details class="inbox-snoozed" id="inbox-snoozed" hidden>
+              <summary id="inbox-snoozed-summary">Snoozed</summary>
+              <ol class="task-list" id="inbox-snoozed-list" aria-label="Snoozed requests"></ol>
+            </details>
+            <details class="inbox-ignored" id="inbox-ignored" hidden>
+              <summary id="inbox-ignored-summary">Ignored</summary>
+              <ol class="task-list" id="inbox-ignored-list" aria-label="Ignored requests"></ol>
+            </details>
+          </div>
+        </div>
         <section class="inbox-tallies" aria-labelledby="inbox-tallies-h">
           <h3 id="inbox-tallies-h">How often triage was right</h3>
           <p class="muted small">By your grades, per kind of request, for as long as the Inbox keeps them.</p>
@@ -713,6 +786,7 @@
             <span class="count" id="task-count"></span>
           </span>
         </div>
+        <p class="live-stamp muted small" id="tasks-live" hidden></p>
         <div class="task-clear-bar" id="task-clear-bar" role="group" aria-label="Clear the selected tasks" hidden>
           <button type="button" class="btn small" id="select-failed-btn" data-icon="select">Select failed</button>
           <button type="button" class="btn small" id="select-finished-btn" data-icon="select">Select all finished</button>
@@ -783,6 +857,7 @@
             <span class="count" id="runs-count"></span>
           </span>
         </div>
+        <p class="live-stamp muted small" id="runs-live" hidden></p>
         <p class="muted small">Every plan run is saved with a verdict per claim, and so is every task that asked for checks or committed work. A claim is proven only by checks the peers' runtimes ran (or a sign-off), signed with their keys.</p>
         <div class="task-filter-host" id="runs-filter-host" hidden></div>
         <p class="form-error pane-pages-error pane-find-keep" id="runs-error" role="alert"></p>
@@ -820,6 +895,11 @@
       <label for="settings-search">Find a setting</label>
       <input type="search" id="settings-search" autocomplete="off" spellcheck="false" aria-describedby="settings-search-hint">
       <p class="muted small" id="settings-search-hint">Type part of a setting's name or of what it does, such as GitHub or budget. Escape clears it.</p>
+      <label class="check">
+        <input type="checkbox" id="settings-modified" aria-describedby="settings-modified-hint">
+        <span>Modified only</span>
+      </label>
+      <p class="muted small" id="settings-modified-hint">Shows only the settings with a value of their own that differs from what they inherit or their default; each such value has its own Reset.</p>
       <p class="small" id="settings-search-status" role="status"></p>
     </div>
     <div class="settings-body">
@@ -1139,7 +1219,13 @@
             <div class="card-head"><h3 id="setting-ci-checks-h">Where CI's checks run</h3></div>
             <div class="setting-about"></div>
             <span id="plan-checks-control"></span>
+            <p id="plan-checks-origin"></p>
             <p class="muted small setting-what" id="plan-checks-hint">Where steps whose work goes to a pull request run the checks the folder's pull request CI also runs: on the worker, left to that CI, or whichever finished them faster. A plan's <code>checks:</code> line overrides it.</p>
+            <div id="plan-checks-folders" hidden>
+              <h4 class="small" id="plan-checks-folders-h">Each folder</h4>
+              <ul class="checks-folders" id="plan-checks-folder-list" aria-labelledby="plan-checks-folders-h"></ul>
+              <p class="muted small">A folder inherits the place above unless you set its own here; its Reset makes it inherit again.</p>
+            </div>
             <p class="form-error" id="plan-checks-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-without-ci-h" data-setting="without-ci">
@@ -1218,7 +1304,7 @@
               <button type="button" role="switch" class="merge-switch" id="plan-merge-queue" aria-checked="false" aria-describedby="plan-merge-queue-state plan-merge-queue-why plan-merge-queue-hint" aria-disabled="true">One at a time (merge queue)</button>
               <p class="small merge-state" id="plan-merge-queue-state" aria-live="polite">Loading…</p>
               <p class="small merge-state" id="plan-merge-queue-why"></p>
-              <p class="muted small" id="plan-merge-queue-hint">On: each pull request is brought up to date with main and merges only after its CI passes again. This is slower, but two pull requests can't break main together. Off: each merges as soon as its CI passes. This is faster, but pull requests that pass at the same time can conflict or break main.</p>
+              <p class="muted small" id="plan-merge-queue-hint">On: each pull request is brought up to date with main and merges only after its CI passes again. This is slower, but two pull requests can't break main together. Off: each merges as soon as its CI passes. This is faster, but pull requests that pass at the same time can conflict or break main. GitHub's merge API pins only a pull request's head, not main, so someone merging by hand right before the boss can still slip in: turn on "Require branches to be up to date before merging" in the base branch's protection rules so GitHub refuses those merges too.</p>
               <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
             </div>
             <div class="merge-part">
@@ -1234,7 +1320,7 @@
             <p class="muted small" id="plan-merge-rules-hint">Your plans' pull requests whose merge waits for their base branch's rules, approvals or GitHub's merge queue, and how the boss merges each. The boss never bypasses the rules: to merge one anyway, bypass them on GitHub or Azure DevOps yourself.</p>
             <ul class="merge-holds" id="plan-merge-rules" aria-labelledby="plan-merge-rules-h" aria-describedby="plan-merge-rules-hint"></ul>
             <h4 class="merge-holds-h" id="lessons-pulls-h" tabindex="-1">Lessons pull requests</h4>
-            <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. When its checks fail or a review asks for changes, one of your own peers repairs it on its branch: its row says which, the head the boss verified, its round, its retries and why the boss stopped. Who merges it is set in its repository's Lessons, on the GitHub card.</p>
+            <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. When its checks fail or a review asks for changes, one of your own peers repairs it on its branch, as its repository's repair setting says: its row says which, the head the boss verified, its round, its retries and why the boss stopped. Address now runs a round on the worker you pick. Who merges it and whether the boss repairs it by itself are set in its repository's Lessons, on the GitHub card.</p>
             <ul class="merge-holds" id="lessons-pulls" aria-labelledby="lessons-pulls-h" aria-describedby="lessons-pulls-hint"></ul>
             <p class="form-error" id="lessons-pulls-error" role="alert"></p>
             <h4 class="merge-holds-h" id="deps-repos-h" tabindex="-1">Dependabot and Renovate pull requests</h4>
@@ -1304,6 +1390,12 @@
               <p class="inbox-assigned-follows-h" id="inbox-assigned-follows-h">What it follows through</p>
               <ul class="inbox-follows" id="inbox-assigned-follows" role="list" aria-labelledby="inbox-assigned-follows-h"></ul>
             </section>
+            <section class="form-section inbox-standing-approvals" id="inbox-standing-section" aria-labelledby="inbox-standing-h">
+              <h4 id="inbox-standing-h" tabindex="-1">Standing approvals</h4>
+              <p class="muted small inbox-standing-about">What you allowed a handler to do without asking, as you signed off a change: one action in one repository, for 30 days. Never a merge, a reply to someone new, or a change that reads more. Revoke takes effect at once: the next change like it waits for your sign-off.</p>
+              <p class="form-error" id="inbox-standing-error" role="alert"></p>
+              <ul class="inbox-standing-list" id="inbox-standing" role="list" aria-labelledby="inbox-standing-h"><li class="empty muted small">Loading…</li></ul>
+            </section>
           </section>
         </section>
         <section class="settings-section" id="settings-standin" aria-labelledby="settings-standin-h">
@@ -1321,6 +1413,7 @@
             </div>
             <div class="setting-about"></div>
             <div id="standin"><p class="muted small">Loading…</p></div>
+            <div class="settings-history-line" id="standin-history" data-history="standin." data-history-name="the stand-in's settings" hidden></div>
             <p class="form-error field-error" id="standin-card-error" role="alert"></p>
             <button type="button" class="btn small" id="standin-try-open" data-icon="chat">Try a question…</button>
             <div class="standin-part standin-messages">
@@ -1414,8 +1507,10 @@
               <button type="button" class="btn small primary" id="factory-new-btn">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
               </button>
+              <button type="button" class="btn small" id="factory-find-btn">Find an agent</button>
               <button type="button" class="btn small" id="factory-catalog-btn" aria-label="From peers">From peers <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
             </div>
+            <p class="muted small" id="factory-notice" role="status"></p>
             <ul class="list" role="list" id="factory-list"></ul>
           </section>
         </section>
@@ -1437,6 +1532,12 @@
                         <div id="tunnel"></div>
                         <p class="form-error" id="tunnel-error" role="alert"></p>
                       </section>
+          <section class="card setting" aria-labelledby="setting-devices-h" data-setting="devices">
+            <div class="card-head"><h3 id="setting-devices-h">Signed-in devices</h3></div>
+            <div class="setting-about"></div>
+            <div id="devices"><p class="muted small">Loading…</p></div>
+            <p class="form-error" id="devices-error" role="alert"></p>
+          </section>
         </section>
         <section class="settings-section" id="settings-tools" aria-labelledby="settings-tools-h">
           <h2 id="settings-tools-h" tabindex="-1">Tools and MCP servers</h2>
@@ -1571,8 +1672,9 @@
           <details class="draft-earlier" id="plan-draft-earlier" hidden>
             <summary id="plan-draft-earlier-summary">Your earlier answers</summary>
             <ol class="draft-earlier-list" id="plan-draft-earlier-list"></ol>
-            <p class="muted small" id="plan-draft-earlier-hint">Draft plan sends these again with every draft, as your decisions, so the plan keeps them. Closing the plan editor forgets them.</p>
+            <p class="muted small" id="plan-draft-earlier-hint">Draft plan sends these again with every draft, as your decisions, so the plan keeps them. Closing the plan editor, naming another issue or clearing it, emptying the goal or pressing Start over forgets them.</p>
           </details>
+          <p class="muted small" id="plan-draft-session-note" role="status" aria-live="polite"></p>
           <div class="field" id="plan-draft-note-field" hidden>
             <label for="plan-draft-note">What should change?</label>
             <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>
@@ -1611,6 +1713,7 @@
           <p class="muted small" id="plan-draft-status" role="status" aria-live="polite"></p>
           <p class="form-error" id="plan-draft-error" role="alert"></p>
           <div class="dialog-actions">
+            <button type="button" class="btn" id="plan-draft-restart" title="Starts a new drafting session: your answers so far aren't sent with the next draft" hidden>Start over</button>
             <button type="button" class="btn" id="plan-draft-cancel">Cancel</button>
             <button type="submit" class="btn primary" id="plan-draft-submit" disabled data-icon="sparkle">Draft plan</button>
           </div>
@@ -1921,6 +2024,55 @@
         </div>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="lessons-repair-dialog" aria-labelledby="lessons-repair-h" aria-describedby="lessons-repair-why">
+    <div class="lessons-repair-picker">
+      <form id="lessons-repair-form" novalidate>
+        <h2 id="lessons-repair-h">Address the lessons pull request now</h2>
+        <p class="small" id="lessons-repair-why"></p>
+        <fieldset class="field" aria-describedby="lessons-repair-hint lessons-repair-error">
+          <legend>Worker that repairs it</legend>
+          <div class="lessons-repair-workers" id="lessons-repair-workers"></div>
+          <p class="muted small" id="lessons-repair-hint">One round runs on the worker you pick, on the pull request's branch, and counts toward its rounds. Your workers that may repair it come first. A peer that isn't yours runs it only once you confirm; the others say what they miss.</p>
+        </fieldset>
+        <div class="dialog-footer">
+          <p class="form-error" id="lessons-repair-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button type="button" class="btn" id="lessons-repair-cancel">Cancel</button>
+            <button type="submit" class="btn primary" id="lessons-repair-submit">Address now</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="lessons-repair-confirm-dialog" role="alertdialog" aria-labelledby="lessons-repair-confirm-h" aria-describedby="lessons-repair-confirm-body lessons-repair-confirm-own">
+    <div class="dialog-body">
+      <h2 id="lessons-repair-confirm-h">Run this round on a peer that isn't yours?</h2>
+      <p id="lessons-repair-confirm-body"></p>
+      <p class="muted small" id="lessons-repair-confirm-own">Or mark it yours, on its allowlist entry: then it repairs lessons pull requests as your other workers do, with no confirmation, and it also may use account-backed MCP offers without being named on each one, and gets your linked repositories' folders without a GitHub check.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="lessons-repair-confirm-cancel">Cancel</button>
+        <button type="button" class="btn" id="lessons-repair-confirm-mark">Mark yours…</button>
+        <button type="button" class="btn primary" id="lessons-repair-confirm-ok">Run this round</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="owner-merge-dialog" role="alertdialog" aria-labelledby="owner-merge-h" aria-describedby="owner-merge-body owner-merge-files owner-merge-then">
+    <div class="dialog-body">
+      <h2 id="owner-merge-h">Merge as its owner?</h2>
+      <div id="owner-merge-details" role="region" aria-label="Change to approve" tabindex="0">
+        <p id="owner-merge-body">Confirming approves this .proofkin/ change<span id="owner-merge-scope"></span> in these files:</p>
+        <ul class="owner-merge-files" id="owner-merge-files"></ul>
+        <p id="owner-merge-then">The pull request then merges through the merge queue like any other. If the head or base changes, the boss keeps your approval only if the .proofkin/ change stays the same. Otherwise it asks you again.</p>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="owner-merge-cancel">Cancel</button>
+        <button type="button" class="btn primary" id="owner-merge-ok">Merge as owner</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="tools-dialog" class="wide tall" aria-labelledby="tools-dialog-h">
@@ -2393,10 +2545,13 @@
         </section>
         <section class="form-section" aria-labelledby="standin-read-h">
           <div class="form-section-head">
-            <h3 id="standin-read-h">Last poll</h3>
+            <h3 id="standin-read-h">Polls</h3>
             <p class="form-section-about muted small" id="standin-read-when"></p>
           </div>
-          <ul class="list standin-entries" id="standin-read-list" role="list" aria-labelledby="standin-read-h"></ul>
+          <p class="small" id="standin-read-summary" hidden></p>
+          <ul class="standin-read-lines" id="standin-read-list" role="list" aria-labelledby="standin-read-h"></ul>
+          <button type="button" class="btn small standin-read-toggle" id="standin-read-toggle" aria-expanded="false" aria-controls="standin-read-history" hidden>Show reads…</button>
+          <div class="standin-read-history" id="standin-read-history" hidden></div>
         </section>
       </section>
 
@@ -2936,12 +3091,68 @@
         <textarea id="factory-description" rows="4" maxlength="4000" aria-describedby="factory-description-hint"></textarea>
         <span class="muted small" id="factory-description-hint">For example: Analyze quarterly reports, flag risks and write a summary. Your model writes the draft from your words, read-only in an empty folder. Without words, the template is the draft.</span>
       </div>
+      <div class="field">
+        <label for="factory-new-needs">What it must have <span class="muted">(optional, with what it should do)</span></label>
+        <input id="factory-new-needs" type="text" maxlength="4000" spellcheck="false" autocomplete="off" aria-describedby="factory-new-needs-hint">
+        <span class="muted small" id="factory-new-needs-hint">Separated by commas: access:full, mcp:SERVER or mcp:SERVER/TOOL, check:NAME, workiq:SOURCE, skill:NAME or delegate. Your model's draft asks for each.</span>
+      </div>
+      <p class="factory-offer" id="factory-new-offer" role="status"></p>
+      <div class="factory-matches" id="factory-new-matches" hidden></div>
       <div class="dialog-footer">
         <p class="muted small" id="factory-new-progress" role="status"></p>
         <p class="form-error" id="factory-new-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="factory-new-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="factory-new-submit" data-icon="sparkle">Create draft</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="develop-factory-dialog" aria-labelledby="develop-factory-h" data-discard="this draft">
+    <form method="dialog" id="develop-factory-form" novalidate>
+      <h2 id="develop-factory-h">Create a draft agent?</h2>
+      <p class="muted small">A new agent, prefilled from your words. Creating it adds a draft only, with read-only access: nothing is evaluated, released or deployed, and you check and evaluate it before it works.</p>
+      <h3 class="small">What it is for</h3>
+      <p class="small" id="develop-factory-purpose"></p>
+      <h3 class="small">What it must do</h3>
+      <ul class="develop-resume-steps" id="develop-factory-requirements"></ul>
+      <div class="field">
+        <label for="develop-factory-name">Name</label>
+        <input id="develop-factory-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="develop-factory-name-hint develop-factory-dialog-error">
+        <span class="muted small" id="develop-factory-name-hint">How plans name it, for example fin-analyst. Use letters, digits, '-', '_' and '.'.</span>
+      </div>
+      <div class="dialog-footer">
+        <p class="form-error" id="develop-factory-dialog-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="develop-factory-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="develop-factory-submit" data-icon="sparkle">Create draft</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="factory-find-dialog" class="wide" aria-labelledby="factory-find-h">
+    <form method="dialog" id="factory-find-form" novalidate>
+      <h2 id="factory-find-h">Find an agent</h2>
+      <p class="muted small">The agents here that already do what you need, before you make another: the release that would be used, how much of your goal it covers, the evaluation behind it and why it falls short. Retired agents, and releases that don't verify or that you didn't authorize, are never offered.</p>
+      <div class="field">
+        <label for="factory-find-goal">What it should do</label>
+        <textarea id="factory-find-goal" rows="3" maxlength="4000" aria-describedby="factory-find-goal-hint"></textarea>
+        <span class="muted small" id="factory-find-goal-hint">Each sentence is one need, for example: Answer the question first. Cite the file and line behind every claim.</span>
+      </div>
+      <div class="field">
+        <label for="factory-find-needs">What it must have <span class="muted">(optional)</span></label>
+        <input id="factory-find-needs" type="text" maxlength="4000" spellcheck="false" autocomplete="off" aria-describedby="factory-find-needs-hint">
+        <span class="muted small" id="factory-find-needs-hint">Separated by commas: access:full, mcp:SERVER or mcp:SERVER/TOOL, check:NAME, workiq:SOURCE, skill:NAME or delegate.</span>
+      </div>
+      <p class="factory-offer" id="factory-find-offer" role="status"></p>
+      <div class="factory-matches" id="factory-find-matches" hidden></div>
+      <div class="dialog-footer">
+        <p class="form-error" id="factory-find-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="factory-find-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="factory-find-submit">Find agents</button>
         </div>
       </div>
     </form>
@@ -3683,6 +3894,17 @@
         <p class="muted small" id="repo-lessons-merge-hint">The boss merges a lessons pull request only once its checks pass, it can merge, no review asks for changes and nothing holds it, and only if it changes nothing but lessons: anything else is left to you. Once I approve: the boss asks you on Settings › Merging. After an hour ready: it merges unless you close it first; a lesson whose evidence is a review by someone you don't trust still asks you.</p>
         <p class="form-error" id="repo-lessons-merge-error" role="alert"></p>
       </div>
+      <div class="field merge-part">
+        <label for="repo-lessons-repairs">Repairs of its lessons pull requests</label>
+        <select id="repo-lessons-repairs" aria-describedby="repo-lessons-repairs-state repo-lessons-repairs-hint repo-lessons-repairs-error" disabled>
+          <option value="automatic">Automatic</option>
+          <option value="ask">Ask me</option>
+          <option value="off">Off</option>
+        </select>
+        <p class="small merge-state" id="repo-lessons-repairs-state" aria-live="polite"></p>
+        <p class="muted small" id="repo-lessons-repairs-hint">When its checks fail or a review asks for changes. Automatic: one of your own workers repairs it on its branch by itself. Ask me: nothing runs until you choose Address now on its row, on Settings › Merging, and pick the worker. Off: the boss only says why it waits; Address now still runs a round when you ask.</p>
+        <p class="form-error" id="repo-lessons-repairs-error" role="alert"></p>
+      </div>
       <div class="repo-lessons-body" id="repo-lessons-list" role="region" aria-label="Lessons" tabindex="0"></div>
     </div>
   </dialog>
@@ -3832,11 +4054,12 @@
         <p class="small" id="inbox-handler-approve-forbidden" hidden></p>
         <ul class="inbox-handler-actions" id="inbox-handler-actions" role="list" aria-labelledby="inbox-handler-actions-h"></ul>
         <p class="form-error field-error" id="inbox-handler-actions-error" role="alert"></p>
-        <fieldset class="field" id="inbox-handler-auto" aria-describedby="inbox-handler-auto-hint inbox-handler-auto-error">
+        <fieldset class="field" id="inbox-handler-auto" aria-describedby="inbox-handler-auto-hint inbox-handler-auto-away inbox-handler-auto-error">
           <legend>When auto acts</legend>
           <label class="check"><input type="radio" name="inbox-handler-auto" value="away" checked><span>Only while you are away</span></label>
           <label class="check"><input type="radio" name="inbox-handler-auto" value="always"><span>Always</span></label>
           <span class="muted small" id="inbox-handler-auto-hint">Away: while your Outlook automatic replies are on, as the stand-in reads them; otherwise auto asks you. Either way, approving on its own stays only in the repositories you opt in.</span>
+          <span class="muted small" id="inbox-handler-auto-away" hidden>This built-in handler acts on its own only while you are away, even at Always.</span>
           <p class="form-error field-error" id="inbox-handler-auto-error" role="alert"></p>
         </fieldset>
         <div class="field inbox-handler-rule" id="inbox-handler-legs" hidden>
@@ -3977,6 +4200,31 @@
     </form>
   </dialog>
 
+  <dialog id="inbox-snooze-dialog" aria-labelledby="inbox-snooze-dialog-h">
+    <form id="inbox-snooze-form" novalidate>
+      <h2 id="inbox-snooze-dialog-h">Snooze</h2>
+      <p class="muted small" id="inbox-snooze-what"></p>
+      <fieldset class="field" aria-describedby="inbox-snooze-hint">
+        <legend>Until</legend>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-activity" value="activity"><span>There's new activity on it</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-hour" value="hour"><span>In an hour</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-tomorrow" value="tomorrow" checked><span>Tomorrow at 09:00</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-monday" value="monday"><span>Monday at 09:00</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-pick" value="pick"><span>A time you pick</span></label>
+        <div class="inbox-snooze-at" id="inbox-snooze-at-field" hidden>
+          <label class="field"><span>Date and time</span><input id="inbox-snooze-at" type="datetime-local" aria-describedby="inbox-snooze-at-error"></label>
+          <p class="form-error field-error" id="inbox-snooze-at-error" role="alert"></p>
+        </div>
+        <p class="muted small" id="inbox-snooze-hint">Snoozed requests wait under Snoozed and come back to the list at that time. Undo brings them back now.</p>
+      </fieldset>
+      <p class="form-error" id="inbox-snooze-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="inbox-snooze-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="inbox-snooze-save" disabled>Snooze</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="inbox-assigned-dialog" aria-labelledby="inbox-assigned-dialog-h">
     <form id="inbox-assigned-form" novalidate>
       <h2 id="inbox-assigned-dialog-h">Assigned work settings</h2>
@@ -4017,6 +4265,34 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="tracker-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="tracker-submit" data-icon="link">Link</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="board-add-dialog" aria-labelledby="board-add-h" aria-describedby="board-add-desc">
+    <form method="dialog" id="board-add-form" novalidate>
+      <h2 id="board-add-h">Add existing issues</h2>
+      <p class="small" id="board-add-desc"></p>
+      <fieldset class="field">
+        <legend>Add</legend>
+        <div class="share-checks">
+          <label class="check"><input type="radio" name="board-add-which" value="open" checked><span>Open issues not on the board</span></label>
+          <label class="check"><input type="radio" name="board-add-which" value="numbers"><span>Issues by number</span></label>
+          <label class="check"><input type="radio" name="board-add-which" value="all"><span>Everything: every issue and pull request, open and closed</span></label>
+        </div>
+      </fieldset>
+      <div class="field" id="board-add-numbers-field" hidden>
+        <label for="board-add-numbers">Issue or pull request numbers</label>
+        <input id="board-add-numbers" type="text" placeholder="e.g. 2804, 2805…" spellcheck="false" autocomplete="off" inputmode="numeric" aria-describedby="board-add-numbers-hint board-add-numbers-error">
+        <span class="muted small" id="board-add-numbers-hint">Separate them with commas or spaces; up to 100.</span>
+        <p class="form-error field-error" id="board-add-numbers-error" role="alert"></p>
+      </div>
+      <p class="small" id="board-add-count" aria-live="polite"></p>
+      <p class="muted small">Open issues go to do, open pull requests in review, closed and merged ones done; statuses already set stay. It keeps going if you leave this page, and you can stop it.</p>
+      <p class="form-error" id="board-add-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="board-add-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="board-add-submit" data-icon="add">Add</button>
       </div>
     </form>
   </dialog>
@@ -4129,6 +4405,33 @@
       </div>
       <p class="muted small" id="result-desc"></p>
       <div class="result-view" id="result-body" tabindex="-1"></div>
+    </div>
+  </dialog>
+
+  <dialog id="activity-dialog" class="wide tall" aria-labelledby="activity-h" aria-describedby="activity-desc">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="activity-h">Activity</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="activity-close" data-icon="close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="activity-desc"></p>
+      <div class="activity-view" id="activity-body" tabindex="-1"></div>
+    </div>
+  </dialog>
+
+  <dialog id="settings-history-dialog" class="wide" aria-labelledby="settings-history-h" aria-describedby="settings-history-desc">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="settings-history-h" tabindex="-1">History</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="settings-history-close" data-icon="close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="settings-history-desc"></p>
+      <p class="form-error" id="settings-history-error" role="alert"></p>
+      <ol class="settings-history-list" id="settings-history-list" aria-labelledby="settings-history-h"></ol>
     </div>
   </dialog>
 
@@ -4432,6 +4735,7 @@
   </dialog>
 
   <p class="visually-hidden" id="undo-status" role="status"></p>
+  <p class="visually-hidden" id="needs-you-status" role="status"></p>
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

@@ -94,7 +94,8 @@
 // (`az boards work-item show`, which shows them when set), and asks whether one work item is
 // assigned to the signed-in user (a query of its `[System.Id]`); its follow-throughs list the
 // repository's pull requests of any status (`az repos pr list --status all`, each with its
-// `description`).
+// `description`). Its done elsewhere (#2892) reads the state, assignee and `closed` or
+// `stateChanged` time of the work items whose IDs a query lists, without `@Me`.
 //
 // Their pull request reviews (#2189) read who opened a pull request (`createdBy`) and what it
 // changes, without the local repository: Git's commit diffs list the `changes` of the pull
@@ -1157,14 +1158,16 @@ if (command.startsWith("account show")) {
   inRepository();
   const filter = flag("filter") || "";
   if (!filter.startsWith("heads/")) fail("unexpected ref filter");
-  const listed = originGit(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"])
+  const refs = state.origin ? originGit(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"])
     .split("\n")
     .filter(Boolean)
     .map((line) => {
       const [name, objectId] = line.split(" ");
       return { name, objectId };
-    })
-    .filter((ref) => ref.name.startsWith(`refs/${filter}`));
+    }) : state.prs.map((pr) => ({
+      name: pr.targetRefName, objectId: state.targetTip ?? pr.lastMergeTargetCommit.commitId,
+    }));
+  const listed = refs.filter((ref) => ref.name.startsWith(`refs/${filter}`));
   console.log(JSON.stringify(listed));
 } else if (command === "repos pr create") {
   inRepository();
@@ -1461,6 +1464,22 @@ if (command.startsWith("account show")) {
   const id = (wiql.match(/\[System\.Id\] = (\d+)/) || [])[1];
   const ids = (wiql.match(/\[System\.Id\] IN \(([\d, ]+)\)/) || [])[1];
   const asOf = (wiql.match(/ ASOF '([^']+)'\s*$/) || [])[1];
+  if (ids && !asOf && wiql.includes("[System.State]") && !wiql.includes("@Me")) {
+    // The Inbox's done elsewhere (#2892): the state, assignee and when it closed (`closed`) or
+    // last changed state (`stateChanged`) of each listed work item, whoever it is assigned to.
+    const wanted = ids.split(",").map((n) => n.trim());
+    const listed = boards()
+      .items.filter((item) => wanted.includes(String(item.id)))
+      .map((item) => {
+        const listedItem = shown(item);
+        listedItem.fields["System.Id"] = item.id;
+        if (item.closed) listedItem.fields["Microsoft.VSTS.Common.ClosedDate"] = item.closed;
+        if (item.stateChanged) listedItem.fields["Microsoft.VSTS.Common.StateChangeDate"] = item.stateChanged;
+        return listedItem;
+      });
+    console.log(JSON.stringify(listed));
+    process.exit(0);
+  }
   if (!wiql.includes("[System.AssignedTo] = @Me")) fail("unexpected query", 2);
   let listed;
   if (ids || asOf) {

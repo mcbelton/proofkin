@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PERF-CI-JOB",
+      "area": "web ui",
+      "claim": "The web UI performance check runs in CI as the perf job of .github/workflows/ux.yml: on the pull requests the UX check's paths take, on pushes to main, nightly and by hand, never on a batch branch, while the UX check's jobs keep running on every event they did. It needs no other job and none needs it, and continue-on-error keeps its failure out of the workflow's result, so it never blocks a merge or a release. It builds the test agent on the release's bundle and runs e2e/perf's spec alone (its project perf), which adds its report to the job's summary. The spec's own failure fails nothing: the next step judges the results it saved, so the job fails only on a missed budget whose mode is fail, and a missed warn budget or a check that saved nothing leaves it passing. That step turns each missed budget into a GitHub annotation (a warning for a warn budget, naming it and by how much it was missed), and the job uploads results.json and summary.md as the perf-report artifact. Nightly and by hand only, it also runs the check's own tests on two regressions (its project regressions), whose failure only warns (#3185).",
+      "tests": [
+        "build_profiles::the_perf_check_runs_on_ui_pull_requests_main_and_nightly_and_never_blocks_the_ux_check",
+        "ui::the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them"
+      ]
+    }
+  ]
+}

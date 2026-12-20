@@ -271,10 +271,12 @@ const sortBy = async (id, value) => {
 };
 const entry = (id) => $(`#pane-find-sections [data-section="${id}"]`);
 
-/** The Tasks pane as index.html has it, with the find bar on it and the sections set up. */
+/** The Tasks pane as index.html has it, with the find bar on it and the sections set up, and
+ * the Needs you strip's status line, which the page keeps outside the panes. */
 function pane(win, storage) {
   body.replaceChildren();
   mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
+  mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
   S.paneSectionsInit({ win, storage, profile: "work" });
   return S.paneFind({ win, storage, profile: "work", now: () => NOW });
 }
@@ -320,15 +322,18 @@ async function inboxCases() {
   assert.equal($("#inbox-ignored").hidden, true);
   assert.deepEqual(plain(S.paneSectionState("inbox").on), { source: ["teams"], state: ["ignored"] });
 
-  // A grade that none of them has: a placeholder says the filters hide them.
+  // A grade that none of them has: the Inbox says the filters hide them all, and offers Clear
+  // filters (#2621).
   await fire(chip("inbox", "grade", "right"), "click");
-  assert.deepEqual($("#inbox-list").children.map((li) => li.textContent),
-    ["None shown: the filters hide them. Clear shows them all."]);
-  assert.equal(classes($("#inbox-list").children[0]).includes("empty"), true);
+  assert.deepEqual($("#inbox-list").children, []);
+  assert.equal($("#inbox-no-match").hidden, false);
+  assert.equal($("#inbox-no-match").textContent.replace(/\s+/g, " ").trim(), "No request matches the filters or the find. Clear filters");
+  assert.equal($("#inbox-empty").hidden, true);
 
   // Clear, then a kind and the newest first.
   await fire($("#inbox-filter-clear"), "click");
   assert.equal(win.location.hash, "#tasks");
+  assert.equal($("#inbox-no-match").hidden, true);
   await fire(chip("inbox", "kind", "review"), "click");
   assert.deepEqual(ids("#inbox-list"), ["r1", "r3"]);
   await fire(chip("inbox", "kind", "review"), "click");
@@ -358,6 +363,34 @@ async function inboxCases() {
   drawInbox(REQUESTS);
   assert.deepEqual(ids("#inbox-list"), ["r4"]);
   assert.equal(chip("inbox", "grade", "wrong").getAttribute("aria-pressed"), "true");
+}
+
+// Requests done elsewhere (#2892) are listed and found, but count in neither the toolbar's count
+// nor the find bar's.
+async function inboxDoneElsewhereCases() {
+  const find = pane(fakeWindow(), fakeStorage());
+  const done = [1, 2, 3, 4, 5, 6].map((n) => request(`d${n}`, "done_elsewhere", "github", NOW - n * HOUR, {
+    done_elsewhere: { reason: "merged", ref: `github.com/acme/app#${n}`, at: "2025-01-31T11:00:00Z" },
+  }));
+  drawInbox([REQUESTS[0], ...done]);
+  assert.equal(host("inbox").hidden, false);
+  assert.equal($("#inbox-filter-count").textContent, "1");
+  // Alike, the six fold into one group (#2893), whose rows the find bar reads as the list's own.
+  assert.equal($("#inbox-list").querySelectorAll("li.inbox-group").length, 1);
+  const listed = () => [...ids("#inbox-list").filter(Boolean), ...ids("#inbox-list .inbox-group-rows")];
+  assert.equal(listed().length, 7);
+  const input = $("#pane-find-input");
+  input.value = "Request";
+  await fire(input, "input");
+  find.refresh();
+  assert.equal(listed().length, 7);
+  assert.match(entry("inbox").textContent, / 1 of 1$/);
+  input.value = "Request d1";
+  await fire(input, "input");
+  find.refresh();
+  assert.deepEqual(listed(), ["d1"]);
+  assert.match(entry("inbox").textContent, / 0 of 1$/);
+  assert.equal(Boolean(entry("inbox").querySelector("a")), true);
 }
 
 async function otherSectionsCases() {
@@ -597,6 +630,7 @@ async function libraryFindCases() {
   specCases();
   librarySpecCases();
   await inboxCases();
+  await inboxDoneElsewhereCases();
   await otherSectionsCases();
   await libraryCases();
   await libraryFindCases();

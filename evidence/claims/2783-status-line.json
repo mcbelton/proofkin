@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STEP-STATUS-LINE-2783-1",
+      "area": "ui",
+      "claim": "A running step's progress line on its card in Tasks says each fact once (issue #2783): its round and why it ran, its attempt, what it fixes and the peer it runs on, with who moved it there, from where and why, folded into one line, such as CI fix 3 (asked for) · attempt 1 of 2 · fixing `test` and 3 Windows checks · on cpc3-peer2 (moved by you from belton-devbox) for 14 min. Several failed checks of one workflow are counted rather than named. The peer's took over the pull request from … and the boss's asked to follow the pull request from … parts that say the same move go into that line, so neither the line nor the card's why-it-went-there line beside it says moved by you again; a move from another peer stays apart, and a line with no round or move shows as its peer said it.",
+      "tests": [
+        "ui::a_steps_card_says_why_the_boss_sent_it_where_it_runs",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when"
+      ]
+    }
+  ]
+}

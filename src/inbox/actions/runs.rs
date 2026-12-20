@@ -121,6 +121,10 @@ pub struct Proposal {
     /// can't take yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted: Option<Acted>,
+    /// For a reply's draft: what Proofkin read around the message it answers, and the owner's
+    /// Context choice it was drafted with (see [`crate::draft_context`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::draft_context::Used>,
 }
 
 /// How far Proofkin got with a proposal, by its policy (see [`super::policies`]).
@@ -237,6 +241,10 @@ pub struct SignedOff {
     pub digest: String,
     /// When, in seconds since the Unix epoch.
     pub at: u64,
+    /// The standing approval that signed it off for them, by its ID (see
+    /// [`super::standing`]): none when they signed it off themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<String>,
 }
 
 /// How a proposal ended.
@@ -568,6 +576,10 @@ impl Runs {
                 text: cut(&redacted(&proposal.text), MAX_TEXT_CHARS),
                 target: cut(&redacted(&proposal.target), MAX_NOTE_CHARS),
                 at: redacted_at(proposal.at),
+                context: proposal.context.map(|mut used| {
+                    used.line = cut(&redacted(&used.line), MAX_LINE_CHARS);
+                    used
+                }),
                 ..proposal
             })
             .collect();

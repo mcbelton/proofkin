@@ -2,7 +2,7 @@
 
 This guide says where to look when a plan step fails, stalls or is slow, and what to do.
 It is for any owner of a boss and its workers. For install, sign-in and connection
-errors, see the [README's Troubleshooting](../README.md#troubleshooting) table.
+errors, see the [Troubleshooting](#troubleshooting) table at the end of this page.
 
 In the examples, `boss` is the boss's profile, `worker` a worker's profile and `app` a
 folder the worker shares. Use your own names.
@@ -12,6 +12,7 @@ folder the worker shares. Use your own names.
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
+- [A step or round without the checks tool](#a-step-or-round-without-the-checks-tool)
 - [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
 - [A worker whose builds run slow](#a-worker-whose-builds-run-slow)
@@ -40,6 +41,7 @@ Read what the boss already knows before you change anything.
 | The feed's **Activity** view | What the agent did, in order, each line with its time: steps sent and ended, peers that came and went, resumes, merges, upgrades. The terminal prints the same lines. |
 | The evidence run (**Evidence runs**, then the run) | How each step ended, with its signed result, its checks and their output, and the runs it resumes or is resumed by. |
 | `GET /api/state` | `tasks` (each step's card, with its progress), `feed` (the Activity lines), `peers` (each connected peer's `version`, `load`, `machine` and `housekeeping`), `approvals`, `me` (this agent, with its `version`), and `seq` (the snapshot's watermark for `/api/events`, whose sequence numbers start over on agent restart). |
+| `GET /api/inbox`, `GET /api/standin/log`, `GET /api/standin/queue` and `GET /api/standin/digest` | Each collection with its version. `?since=<version>` answers only what was added, changed or removed since, and `304 Not Modified` (with `ETag` and `If-None-Match`) answers when nothing changed. `/api/events` says which collection changed, with its version and the changed items ([more](web-ui.md#changes-drive-the-updates-not-a-timer)). |
 | `GET /api/runs` and `GET /api/runs/{id}` | The saved runs, newest first; one run's `summary` (with `resumes` and `resumed_by`), its `report`, its `pull_requests`, and `resume`, which says what resuming it would reuse and run, or why it can't be resumed (`refused`). `GET /api/runs` searches and pages them, back to the first ([Searching evidence runs and the audit log](runs-and-audit-search.md)). |
 | `GET /api/audit` | The audit log, newest first, 50 entries at a time, searched by words, kind, who, where from and time, and paged back to its first entry ([Searching evidence runs and the audit log](runs-and-audit-search.md#get-apiaudit)). |
 | `proofkin runs stats`, `GET /api/runs/stats` and the web UI's **Performance** view (under **Evidence runs**) | Where each plan run's time went (the plan's waits, slot and hourly-limit waits, member waits, the model, each check, CI), largest first, its premium requests by step, where its models spent their time (tool calls by kind and shell class, model turns with provider retries and rate-limit waits, the members' load, checks' build apart from run; [more](run-ledger.md#time-inside-a-model-attempt)), its bottleneck flags with the plan change each suggests, and the tasks per day and per member, from the runs' ledgers ([Stats](run-ledger.md#stats), [Bottleneck flags](run-ledger.md#bottleneck-flags), [what each flag suggests](plan-conventions.md#what-a-runs-bottleneck-flags-suggest)). |
@@ -80,11 +82,11 @@ name or number that changes.
 | --- | --- | --- |
 | `<peer> stopped before it finished the task` | The peer's agent shut down or restarted in the middle of the task (Ctrl+C, an upgrade, a service restart). Every step running there fails at the same moment with this line. | Nothing at first: it is a machine stop, so the boss resumes the run on its own (see [Did it resume?](#did-it-resume)). |
 | `<peer> went offline before it finished the task` | The peer was taken offline (**Availability**) while it ran the task. | Also a machine stop: the boss resumes it. Bring the peer back online, or let a squad step move. |
-| `lost the connection to <peer>; waiting up to 900 s for it to come back`, `lost the connection to <peer> again; waiting up to <n> s more for it to come back, 900 s in all` | The step's member dropped while it had the step. The boss waits for it up to 15 minutes (900 s) of awake time, added up over its drops while the step waits: the member coming back ends the wait, but not what it used of the 15 minutes, so a drop less than 15 minutes after it came back waits only for what is left (the second message). A member that stayed connected 15 minutes or longer after coming back gets the whole 15 minutes again for its next drop (the first message). | Wait: once the member is back, the step goes on there, or is sent to it again (next rows). If a member keeps dropping, check its network, and that its machine stays awake ([keeping the machine awake](../README.md#keeping-the-machine-awake)). |
+| `lost the connection to <peer>; waiting up to 900 s for it to come back`, `lost the connection to <peer> again; waiting up to <n> s more for it to come back, 900 s in all` | The step's member dropped while it had the step. The boss waits for it up to 15 minutes (900 s) of awake time, added up over its drops while the step waits: the member coming back ends the wait, but not what it used of the 15 minutes, so a drop less than 15 minutes after it came back waits only for what is left (the second message). A member that stayed connected 15 minutes or longer after coming back gets the whole 15 minutes again for its next drop (the first message). | Wait: once the member is back, the step goes on there, or is sent to it again (next rows). If a member keeps dropping, check its network, and that its machine stays awake ([keeping the machine awake](plans.md#keeping-the-machine-awake)). |
 | `<peer> is back and still has it` | The step's member came back from a lost connection and says it still has the step: it runs it, has it queued, or kept its result. | Nothing: the step goes on there, and its card then says what the member says of it. |
-| `sent again to <peer>, which came back without it` | The step's member came back from a lost connection without the step: its agent restarted meanwhile, say. The boss sent the step to it again at once, as new work, and the feed says `Plan run <run>: step <step> sent again to <peer>, which came back without it`. A step is sent again this way only once. | Wait: the step runs there again. |
-| `<peer> came back without it and can't take it again: <why>`, `<peer> came back without it a second time` | The step's member came back from a lost connection without the step, and the boss didn't send it again: the member no longer serves the step's provider (`<peer> doesn't serve <provider>`) or no longer shares its folder (`<peer> shares no folder '<folder>' with you`), or the step had already been sent to it again once. The feed warns `Plan run <run>: step <step> not sent again to <peer>, which came back without it: <why>` (or `… a second time`). | Nothing at first: the step moves as when its member stays away; on a squad, it goes to another member at once (`moved here: <peer>: …`). If a member keeps coming back without its steps, find out why its agent restarts ([more](../README.md#plan-step-reconnect)). |
-| `peer disconnected before returning a result`, `peer disconnected before returning a result: its connection dropped <n> times while the step waited, 900 s away in all` | A plan step's member was away 15 minutes (900 s) of awake time in all, over its drops that added up while the step waited (the `lost the connection` row above). The second message comes after two or more such drops. For an ordinary task, its peer was away longer than the 60 s task grace. | Nothing at first: the step moves as when its member stays away, or the boss resumes it as a machine stop ([more](../README.md#plan-step-reconnect)). |
+| `sent again to <peer>, which came back without it` | The step's member came back from a lost connection without the step: its agent restarted meanwhile, say. The boss sent the step to it again at once, as new work, and the feed says `Plan run <run>: step <step> sent again to <peer>, which came back without it`. A step is sent again this way only once, unless the connection it went on again was lost before the member said anything of it. If the member came back on a newer release, the feed also warns `Plan run <run>: <peer> restarted to upgrade to v<release> before step <step>'s result reached the boss`. | Wait: the step runs there again. |
+| `<peer> came back without it and can't take it again: <why>`, `<peer> came back without it a second time` | The step's member came back from a lost connection without the step, and the boss didn't send it again: the member no longer serves the step's provider (`<peer> doesn't serve <provider>`) or no longer shares its folder (`<peer> shares no folder '<folder>' with you`), or the step had already been sent to it again once. The feed warns `Plan run <run>: step <step> not sent again to <peer>, which came back without it: <why>` (or `… a second time`). | Nothing at first: the step moves as when its member stays away; on a squad, it goes to another member at once (`moved here: <peer>: …`). If a member keeps coming back without its steps, find out why its agent restarts ([more](internet-p2p.md#plan-step-reconnect)). |
+| `peer disconnected before returning a result`, `peer disconnected before returning a result: its connection dropped <n> times while the step waited, 900 s away in all` | A plan step's member was away 15 minutes (900 s) of awake time in all, over its drops that added up while the step waited (the `lost the connection` row above). The second message comes after two or more such drops. For an ordinary task, its peer was away longer than the 60 s task grace. | Nothing at first: the step moves as when its member stays away, or the boss resumes it as a machine stop ([more](internet-p2p.md#plan-step-reconnect)). |
 | `its kept work needs edit access in a folder shared with --worktrees; '<folder>' on <peer> isn't`, `this automatic resume doesn't send it back to <peer>, where it stopped` | The step was moved to `<peer>` (**Move to…**, or by a lead session), which is connected but can't take it. Either the step goes on from the work its last member kept when it stopped, which `<peer>`'s folder can't take (or `<peer>` would refuse the step's model, `model=<model> would be refused for <provider>: <peer> allows only …`, or may not get the work's Microsoft 365 labels), or the run is an automatic resume, which doesn't send a squad step back to the member it stopped on. The step fails, and it isn't a machine stop: the boss doesn't resume it. A peer the step was only tried on before, one that turned it down say, takes it ([more](#moving-a-step-to-another-peer)). | [Resume the run](#resuming-by-hand), the step on a peer that can take it (`--on STEP=@peer:folder`), or once you have fixed what the message names. |
 | `waiting for <peer>, which has the branch from step <step>, to come back` | A pull request step's turn came while the member that made its branch wasn't connected (it restarted, say): only that member can open the pull request, so the step waits for it as a running step waits for its peer, up to 15 minutes (900 s) of awake time. With `to finish its upgrade and come back`, the member installs or restarts onto an upgrade the boss asked for. | Wait: the step opens its pull request there once the member is back. If it isn't back in time, the step fails. On a squad, it says how a resume ships it from the work the run kept, on another member (next row), and the boss doesn't resume it by itself. Pinned to the member, it is `<peer> is not connected`, a machine stop the boss resumes ([more](pull-request-branch-holder.md)). |
 | ``<peer> holds the branch from step <step> and is offline: resume with `<pr-step>: again` to ship it from the kept work on another member`` | Pull request step `<pr-step>`, on a squad, couldn't open its pull request: only the member that made its branch, in step `<step>`, can, and it wasn't back within the 15 minutes the step waited for it (row above). With `hasn't come back from its upgrade`, it was installing or restarting onto one. With `is no longer on the allowlist`, it was removed from it, and the step failed at once, without waiting. The run kept step `<step>`'s work as a patch (`runs/<id>/<step>.patch`). It isn't a machine stop: the boss doesn't resume it. | [Resume the run](#resuming-by-hand) with the step run again where the plan put it: **Run it again**, the default, in **Resume…**, `proofkin runs resume <id> --profile boss`, or `{"steps": {"<pr-step>": {"how": "again"}}}`. If the member is still away, step `<step>` runs again from the patch on an online member of the squad that can take the pull request step, with edit access in its folder shared with `--worktrees`, on v0.56.14 or later, and with a grant for the Microsoft 365 labels of the work, if it holds any. That member commits the patch as it was, without the model, signs it, and the pull request opens there; meanwhile the pull request step's card says `waiting for step <step> to be made again from its kept work: …`. The model runs only if the patch no longer applies cleanly, to resolve the conflicts. If the member is back, the pull request opens there as before ([more](pull-request-branch-holder.md#shipping-from-the-kept-work)). |
@@ -100,21 +102,22 @@ name or number that changes.
 | `attempt 2 of 3: the model is working, told what failed (fmt)` | An earlier attempt's checks failed; this one has their output. | Wait. If the last attempt fails too, read the check output in the evidence run. |
 | `attempt 2 of 3: the model is working, going on from where its last run stopped` | The earlier attempt's model run stopped; this one goes on from the work it left. | Wait. |
 | `attempt 3 of 3: the model is working, going on past the 1 h limit (once)` | The last attempt's model run reached the provider's time limit after changing files, so it goes on once more from where it stopped. The step's checks then decide as usual; a second time-out fails the step. | Wait. If the step fails, split it or give it more `attempts=`. |
-| `attempt 2 of 3: the model is working, told what failed (files it may not change)` | In a `--worktrees` folder, the earlier attempt's work changed files its task may not change, such as a file in `.proofkin/` its step doesn't name; this one is told each and why, to put it back and keep the rest of its work ([more](../README.md#what-tasks-may-do)). | Wait. If the last attempt leaves one, the step fails with `the model changed files its task may not change` (below). |
+| `attempt 2 of 3: the model is working, told what failed (files it may not change)` | In a `--worktrees` folder, the earlier attempt's work changed files its task may not change, such as a file in `.proofkin/` its step doesn't name; this one is told each and why, to put it back and keep the rest of its work ([more](security-model.md#what-tasks-may-do)). | Wait. If the last attempt leaves one, the step fails with `the model changed files its task may not change` (below). |
 | `attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed` | The worker runs the step's checks (`verify=`), in order, after the model. | Wait. A check waiting for a check slot counts in the peer's `checks_waiting` ([Slow work](#slow-work-and-overload)). |
 | `the model changed nothing` | The attempt left no change, and a later step builds on this step's work. A model that ran git commit itself, though told not to, still changed what its commits changed: the runtime folds them into the task's one signed commit and its result says so; only commits that end where the step started (a change and its revert) count as nothing. | Make the task clearer, or resume with `--send-back`. |
-| `the patch may not change .proofkin/plan-conventions.md: .proofkin/plan-conventions.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | The step applies earlier work (`apply=`, `base=`) that changes a file in the repository's `.proofkin/`, and its own words don't name that file as one it changes, so nothing is applied and the step fails. Its model's edits there get the same reason, without the `the patch may not change` start (in the agent's terminal as `copilot: denied …` or `claude: denied …`). A path after *Read first*, *Follow* or *see* doesn't count as one it changes ([more](../README.md#what-tasks-may-do)). | Name the file in the step's text as a file it changes, then run the plan again. |
-| `the model changed files its task may not change, so none of its work was committed: .proofkin/skills/x.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | In a `--worktrees` folder, the task's model changed a file in the repository's `.proofkin/` that the step's own words don't name as one it changes, past its file tools: with a shell command, through Codex, or in a commit of its own. All of a task's work is checked before it is committed: while the task has attempts left, the next one is told each such file and why, to put it back and keep the rest of its work. Once its last attempt leaves one, the step fails, naming each such file (the first 20), and none of its work is committed, not even as unfinished work. A file no task may write (`<path> may contain credentials`, `<path> is tool configuration that could run code; edit it yourself`) or a link (`<path> is a symbolic link or submodule, which a task may not commit`) fails it the same way ([more](../README.md#what-tasks-may-do)). | If the step should change the file, name it in the step's text as a file it changes, then run the plan again. Otherwise tell the step to leave it alone. |
-| `CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `test`` | A pull request's GitHub check failed, and the boss asked the folder's agent to fix it. A pull request gets at most 2 CI fixes and 3 rounds in all, review rounds included. Past that, the one CI fix Retry starts on a head says `CI fix <n>, asked for`, such as `CI fix 2, asked for` after two review rounds and one CI fix. | Wait, then [review the fix](#commits-the-boss-adds-to-a-pull-request). |
+| `the patch may not change .proofkin/plan-conventions.md: .proofkin/plan-conventions.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | The step applies earlier work (`apply=`, `base=`) that changes a file in the repository's `.proofkin/` that neither the step's own words nor those of the steps that made that work (along its own chain, #2795) name as one it changes, or that a step named without changing it in the commit the boss recorded, or that several of those steps changed but not every one named (#2899), so nothing is applied and the step fails. A worker from before #2795 checks the work against the step's own words only. Its model's edits there get the same reason, without the `the patch may not change` start (in the agent's terminal as `copilot: denied …` or `claude: denied …`). A path after *Read first*, *Follow* or *see* doesn't count as one it changes ([more](security-model.md#what-tasks-may-do)). | Name the file as a file it changes in the text of the step that makes that change, then run the plan again. |
+| `the model changed files its task may not change, so none of its work was committed: .proofkin/skills/x.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | In a `--worktrees` folder, the task's model changed a file in the repository's `.proofkin/` that the step's own words don't name as one it changes, past its file tools: with a shell command, through Codex, or in a commit of its own. All of a task's work is checked before it is committed: while the task has attempts left, the next one is told each such file and why, to put it back and keep the rest of its work. Once its last attempt leaves one, the step fails, naming each such file (the first 20), and none of its work is committed, not even as unfinished work. A file no task may write (`<path> may contain credentials`, `<path> is tool configuration that could run code; edit it yourself`) or a link (`<path> is a symbolic link or submodule, which a task may not commit`) fails it the same way ([more](security-model.md#what-tasks-may-do)). | If the step should change the file, name it in the step's text as a file it changes, then run the plan again. Otherwise tell the step to leave it alone. |
+| `CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `test`` | A pull request's GitHub check failed, and the boss asked the folder's agent to fix it. A pull request gets at most 2 CI fixes and 3 rounds in all, review rounds included. Past that, the one CI fix **Try another round** starts on a head says `CI fix <n>, asked for`, such as `CI fix 2, asked for` after two review rounds and one CI fix. | Wait, then [review the fix](#commits-the-boss-adds-to-a-pull-request). |
 | `waiting for GitHub checks on `abc1234` (Fix CI: `test`)` | The fix was pushed; the boss waits for CI on that commit. | Wait. |
 | `waiting for GitHub checks on `abc1234` (CI fix 1 of 2 didn't run: no check fails there now)` | The CI fix waited for a free slot, and once it had one, no check failed on the head any more: someone ran the failed check again and it passed, or its new attempt still runs. Only the latest attempt of each check run counts. The fix used none of the pull request's rounds ([more](ci-fix-logs.md#the-checks-failing-once-it-has-its-slot)). | Wait. A check that fails later gets a CI fix. |
 | `waiting for GitHub checks on `def5678` (CI fix 1 of 2 didn't run: the pull request's head moved from `abc1234` while it waited for a slot)` | Someone pushed to the branch while the CI fix waited for a free slot. The fix didn't run and used none of the rounds; the step follows the new head. | Wait. |
 | `CI fix 1 of 2: CI changed while the round waited for its slot: fixing failed check `ux`` | The checks failing on the head changed while the CI fix waited for a free slot. It fixes those failing once it has its slot, each with its latest attempt's log. | Wait. |
 | `CI needs a person: `test`` | The fix failed. A sign-in or permission GitHub refused fails it at once; a failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). The boss also commented on the pull request. Once the rounds are used up, the card says so instead, as in the next two rows. | Fix it yourself, or **Try another round** on the card (`POST /api/pr/retry`). |
-| `waiting for a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` failed on `abc1234`; Retry starts one more CI fix` | The pull request's checks failed on its head, and the 3 rounds its review rounds and CI fixes share are used up, so no CI fix starts by itself, whatever made the head: a review round's commit too. | Fix it yourself, or **Try another round** on the card (`POST /api/pr/retry`): it starts one CI fix on that head (`CI fix 2, asked for`), and the step records it for that head. If every try of that fix stopped for the machine or GitHub's connection, it doesn't count: the head keeps its Retry. |
-| `waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), and `test` still fails on `abc1234` after the CI fix Retry started` | The CI fix that Retry started on that head didn't fix it. A head gets one such fix: the card no longer offers **Try another round**, and another Retry on the same head starts none. The folder's agent keeps that record only while it runs: after a restart, Retry can start one more. | Push a fix yourself. Its new head gets its own Retry if its checks fail. |
+| `waiting for a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` failed on `abc1234`; Try another round starts one more CI fix` | The pull request's checks failed on its head, and the 3 rounds its review rounds and CI fixes share are used up, so no CI fix starts by itself, whatever made the head: a review round's commit too. | Fix it yourself, or **Try another round** on the card (`POST /api/pr/retry`): it starts one CI fix on that head (`CI fix 2, asked for`), and the step records it for that head. If every try of that fix stopped for the machine or GitHub's connection, it doesn't count: the head keeps its **Try another round**. |
+| `waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), and `test` still fails on `abc1234` after the CI fix Try another round started` | The CI fix that **Try another round** started on that head didn't fix it. A head gets one such fix: the card no longer offers **Try another round**, and another **Try another round** on the same head starts none. The folder's agent keeps that record only while it runs: after a restart, **Try another round** can start one more. | Push a fix yourself. Its new head gets its own **Try another round** if its checks fail. |
 | `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
 | `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
+| `merging main at `abc1234` before the push: checking the merge` | `main` moved on before the step opened its pull request, or while a review round, CI fix or update round worked. The folder's agent merges it into what it is about to push and checks the merge with the step's own checks (#2804). The comment then says `Merged main at `abc1234` right before the push.`, or why the push left main out: the merge conflicts and the round couldn't resolve it (the conflict round follows; the step that opens a pull request always leaves it to that round), a check failed with it merged (an update round fixes that), CI failed on main's latest commit, or main couldn't be read or merged ([more](pull-request-steps.md)). | Wait. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `review comments need a person: <why>` | The review round ended on what waiting doesn't mend: GitHub refused its sign-in or a permission, Proofkin couldn't read the review threads, the round declined a person's thread and fixed none (`declined review threads from people are still open`), its model failed or its model's work failed its checks, or the head or threads changed while it worked. Its comment marks its threads as tried, so no later round takes them up by itself. A failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). | Fix what it names, such as a sign-in (`gh auth login` on the worker) or a declined thread (answer or resolve it on GitHub), then **Try another round** or **Address review comments** on the card. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped, or one of its checks timed out or ran out of disk space or memory. It is tried again after 10 minutes, then after 30. A CI fix's check that runs the whole suite and timed out (`...: check test timed out after 1800s`) is left to the pull request's CI on its next tries, which run the failing tests CI's log names, by name, instead (#2246); another check that timed out runs again. | Wait, or **Try again** now. |
@@ -122,6 +125,7 @@ name or number that changes.
 | `trying again at 14:05 UTC: the last try stopped for the machine: the model timed out after 60 minutes; the next try goes on from its 14 changed files` | The round's model run timed out on its last attempt. A review round or CI fix keeps what it changed and hadn't committed for its next try, as a moved round does: that try applies it (`review round 1 of 3: applied what its last try changed and hadn't committed when the model timed out after 60 minutes; its model goes on from them`) and its model goes on from there. A run that changed nothing (`…, having changed nothing; the next try starts over`), and a conflict update, start over ([more](#when-a-rounds-model-times-out)). | Wait, or **Try again** now. If a round keeps timing out, split what its review threads ask into a follow-up issue. |
 | `a call to GitHub failed (TLS handshake timeout); trying again in 5 s` | A review round's or CI fix's call to GitHub failed for a moment: a TLS handshake or other timeout, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. It is made again up to three more times, after 5, 15 and 40 seconds; a reply or comment only when GitHub surely didn't get it. Sign-in and permission errors aren't ([more](#when-github-fails-during-a-round)). | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
 | `waiting for GitHub: trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...` | The call above, or a push, still failed after its own tries. The review round or CI fix waits as after a machine stop: it is tried again after 10 minutes, then after 30. It keeps its model's work once that passed its checks, and comments only when it ends, so its review threads aren't marked as tried meanwhile. | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
+| `gh's answer couldn't be read: ...; the boss checks it again` | The GitHub CLI's answer to one of the boss's merge checks wasn't JSON: it was cut off, or gh itself failed reading JSON. The checks asked again after 5, 15 and 40 seconds, and every answer was unreadable. The pull request keeps its place in the merge queue, and the boss checks it again; it doesn't leave the merge to you for this (#3351). | Wait. If it keeps happening, check that `gh` works on the boss's machine (`gh api user`). |
 | `review round 1 of 3: going on with its last try's checked work, without running the model again`, ``CI fix 1 of 2: going on with its last try's checked fix of failed check `test`, without running the model again`` | An earlier try's call to GitHub kept failing after the model's work passed its checks. This try pushes that work unless GitHub has it, then replies to and resolves the review threads it hasn't. A head that moved before the round pushed or replied drops that work: the model works again on the new head. Once a review round pushed or replied, it goes on only while the head still has what it pushed or replied about ([more](#when-github-fails-during-a-round)). | Wait. |
 | `review comments need a person: GitHub's connection kept failing (TLS handshake timeout): ...`, ``CI needs a person: `test`: GitHub's connection kept failing (TLS handshake timeout)`` | GitHub failed the round's last try too, and the round has no tries left. Unless it pushed its fix or replied to a thread first, it doesn't count as one of the pull request's rounds, and doesn't mark its review threads as tried. | Once GitHub answers again, **Try another round** on the card (`POST /api/pr/retry`): the round starts over, its model too. |
 | `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
@@ -130,13 +134,13 @@ name or number that changes.
 | `2 review threads need you` | Open review threads from people. | Answer them on GitHub. |
 | `ready for you to merge` | Green, and automatic merges are off. | Merge it, or `proofkin plans merge auto --profile boss`. |
 | ``ready to merge once sign-off `ok` is approved`` | Green, and the boss merges it once that sign-off is approved, whether the folder's agent follows the pull request or the boss watches it without its peer (#1517). A sign-off that runs after the pull request step, directly or through other steps, doesn't hold its merge (#1510). | Answer the sign-off (`/approvals`). |
-| ``no check run from `windows.yml` (label `windows`) appeared on `abc1234` in 5 minutes: the boss merges without it`` | The step labeled its pull request (`labels=`, or its repository's `pr_labels:`), and the label starts a workflow, but no check run from it appeared on the ready head in the 5 minutes the boss waits for one. A check run GitHub skipped, as for another label, doesn't count. The boss merges once the head's other checks passed (#1646, [the checks a label starts](../README.md#labeled-checks)). | If the workflow should have run, look for its run in Actions, and check that the default branch's copy runs on `pull_request` events of type `labeled` for that label. Then run it on the merged commit, by hand if it doesn't run on main by itself. |
+| ``no check run from `windows.yml` (label `windows`) appeared on `abc1234` in 5 minutes: the boss merges without it`` | The step labeled its pull request (`labels=`, or its repository's `pr_labels:`), and the label starts a workflow, but no check run from it appeared on the ready head in the 5 minutes the boss waits for one. A check run GitHub skipped, as for another label, doesn't count. The boss merges once the head's other checks passed (#1646, [the checks a label starts](pull-request-steps.md#labeled-checks)). | If the workflow should have run, look for its run in Actions, and check that the default branch's copy runs on `pull_request` events of type `labeled` for that label. Then run it on the merged commit, by hand if it doesn't run on main by itself. |
 | ``re-ran `windows / test-windows`, cancelled on `abc1234`: waiting for it``, `` `windows / test-windows` was cancelled on `abc1234` and no other run replaced it: re-running it once its workflow run finishes `` | A check run on the head was cancelled, and no other run of its job replaced it, so the step re-runs its GitHub Actions job, once per head and job on its own (#1717). GitHub re-runs no job of a workflow run that hasn't finished: the step re-runs it once the run has. Its comment on the pull request saves the re-run, so a restart doesn't re-run it again ([more](cancelled-checks.md#the-step-re-runs-its-job-once)). | Wait. The head isn't merged until a run of the job passed. |
-| `` `windows / test-windows` was cancelled on `abc1234` and no other run replaced it: re-run it, or press Retry ``, ``…: GitHub refused to re-run it (<why>); re-run it, or press Retry`` | The step's re-run was cancelled too, or GitHub refused to re-run the job though its workflow run finished. The step re-runs nothing more on its own, and the boss doesn't merge the head ([more](cancelled-checks.md#when-a-person-is-needed)). | **Try another round** on the card (`POST /api/pr/retry`) re-runs the job once; if GitHub refused, first fix what it said. Or re-run the job on GitHub. |
+| `` `windows / test-windows` was cancelled on `abc1234` and no other run replaced it: re-run it, or press Try another round ``, ``…: GitHub refused to re-run it (<why>); re-run it, or press Try another round`` | The step's re-run was cancelled too, or GitHub refused to re-run the job though its workflow run finished. The step re-runs nothing more on its own, and the boss doesn't merge the head ([more](cancelled-checks.md#when-a-person-is-needed)). | **Try another round** on the card (`POST /api/pr/retry`) re-runs the job once; if GitHub refused, first fix what it said. Or re-run the job on GitHub. |
 | `` `build` was cancelled on `abc1234` and no other run replaced it: re-run it; the step re-runs only GitHub Actions jobs `` | A check run of another app than GitHub Actions was cancelled, or one of GitHub Actions that isn't a job of the repository's workflows, as one an action made. The step can't re-run it, so its card offers no Retry. | Re-run it where it runs. |
 | ``the boss left the merge to you: `test-windows` was cancelled on `abc1234` and no other run replaced it`` | A run of a check the merge waits for was cancelled after the step called the head ready, and no other run of its job replaced it. | Once a run of the job passed, **Try the merge again** on the card. |
-| `the boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own (.proofkin/plan-conventions.md)` | The pull request changes the repository's `.proofkin/`, its skills or plan conventions. The boss never merges such a change on its own, even with automatic merges on (#2300, [more](../README.md#what-the-boss-does-by-itself)). | Review the change, then merge it, or **Try the merge again** on the card to have the boss merge it. |
-| `the boss left the merge to you: GitHub lists only the first 3,000 files a pull request changes, so it couldn't check whether the pull request changes .proofkin/` | The boss couldn't read every file the ready head changes, so it can't tell whether the pull request leaves `.proofkin/` alone. | Check its files, then merge it, or **Try the merge again** on the card. |
+| `the boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own (.proofkin/plan-conventions.md)` | The pull request changes the repository's `.proofkin/`, its skills or plan conventions. The boss never merges such a change on its own, even with automatic merges on (#2300, [more](plans.md#what-the-boss-does-by-itself)). | Read the diff of the protected files on the card, then **Merge as owner…** to approve that change; the pull request then goes through the merge queue ([the merge queue table](#why-is-my-pull-request-waiting-in-the-merge-queue) has the details, #3040). Or merge it yourself. **Try the merge again** doesn't have the boss merge it: it reads the files again and still leaves it to you. |
+| `the boss left the merge to you: GitHub lists only the first 3,000 files a pull request changes, so it couldn't check whether the pull request changes .proofkin/` | The boss couldn't read every file the ready head changes, so it can't tell whether the pull request leaves `.proofkin/` alone. | Check its files, then merge it yourself. **Try the merge again** on the card has the boss read them again, which helps only when a read failed for a moment. |
 | `waiting for a free slot on worker (1 task ahead)` | The worker runs 2 tasks at a time; this one is queued (`next in line`, `1 task ahead`, `N tasks ahead`). | Wait, or [move the step](#moving-a-step-to-another-peer) to a less busy peer. See [Slow work](#slow-work-and-overload). |
 | `waiting for a free slot on this machine: 3 of 3 in use (next in line)` | The machine's task budget (`PROOFKIN_MACHINE_TASKS` or `--machine-tasks`) caps the tasks its agents run at once, all together, and they run that many; this one is queued and starts when a task ends on any of them. A squad step moves as soon as a member on another machine can start it now, never to another agent on this machine (the same machine ID), whatever that agent last reported; while none can, it waits here (#2266). | Wait, or raise the machine's budget (`proofkin agent limits --machine-tasks`), or add a member on another machine to the squad. |
 | `CI fix 2 of 3: waiting for a free slot on this machine: 1 of 1 in use (next in line); its CI-fix round waits on office: no other member of #devboxes can start it now: office2 is on office's machine, which has no free slot (1 of 1 in use)` | The pull request step's round waits for its machine's task budget (`--machine-tasks`), which other work fills. No other member of the squad can start the round now: the boss never moves it to another agent on that machine (the same machine ID), whatever that agent last reported, so it sends no task and stops none while the round waits. The round starts on office once a slot there frees up (#2266). | Wait, or raise the machine's budget (`proofkin agent limits --machine-tasks`), or add a member on another machine to the squad. |
@@ -150,9 +154,9 @@ name or number that changes.
 | `folder 'app' on belton-devbox-ai holds contoso.ghe.com/acme/app, a work repository (it is on GitHub Enterprise, contoso.ghe.com), and belton-devbox-ai is a personal machine: work repositories stay on managed machines` | The member refused a task in its folder itself, before its model ran: the folder holds a work repository's clone, by its host or its owner's work accounts, and its machine isn't company-managed, as it tells its bosses. Its folder is a clone made before this rule, or one shared by hand; a boss on this release doesn't send such a task (#2311). | Run the task on a member on a managed machine. If belton-devbox-ai's machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again. |
 | `contoso.ghe.com/acme/app is a work repository (it is on GitHub Enterprise, contoso.ghe.com), and this is a personal machine: work repositories stay on managed machines.`; on a machine not known to be managed it says `…, and this is a machine not known to be managed: …` and ends `If it is company-managed, say so: proofkin agent device managed --profile alice` | `proofkin repo link`, `proofkin start`, `proofkin join`, `proofkin repo create` or a new repository, or Connect a repository (on this machine, or asked of this member's agent by its owner's) tried to clone a work repository on a machine that isn't company-managed, by what its owner set or its agent found out. Nothing was cloned or shared. Connect's stages after the clone say it after `the stages after the clone read <repository> from a copy on this machine, as only your peers have it:` when only your peers have it, as they would read your own copy. The reason in the parentheses is `it is on Azure Repos`, `it is on GitHub Enterprise, <host>`, `its account <login>@<host> is a work account`, `its token names no account, and <login>@<host> on its host is a work account` (connected with a token on a host where you marked an account as work), `the agent that asks for it says so` (the asking agent, or the boss whose invite `proofkin join` redeems, has the account marked as work; this one doesn't) or `its accounts can't be read: <why>` (every repository counts as a work one then). | On a personal machine, don't clone it there: work on it from a member on a managed machine. If the machine is company-managed, run the command the message names, then try again. If the repository isn't a work one because its account is marked as work by mistake, unmark it (`proofkin github work <login> --off --profile alice`); one connected with a token, connect with its gh auth account instead. For `its accounts can't be read`, fix or restore the profile file the reason names, then try again. |
 | `dev.azure.com/acme/app/app is a work repository (it is on Azure Repos): only managed machines get it`, then a line for each member left out: `builder: a personal machine, so it isn't cloned there: work repositories stay on managed machines`, or ``laptop: a machine not known to be managed, so it isn't cloned there: work repositories stay on managed machines; if it is company-managed, run `proofkin agent device managed` there and start its agent again (upgrading an older release), then Connect again`` | Connect a repository (`proofkin repo connect <url> --squad S`, or the web UI's) left the member out of a work repository's clone stage: its machine is personal, or not known to be managed. The members on managed machines go on, and the ones left out aren't asked. When none is left, the clone stage fails with these lines, so you can try it again. For your own digital worker on this machine, the line says ``run `proofkin agent device managed --profile <you>`, then Connect again``. | Nothing for a personal machine: the repository goes only to managed members. For a company-managed one, run the command on that machine, start its agent again (or upgrade an older release), then Connect again: the members that have the folder keep it. |
-| `devbox2 is a personal machine, and contoso.ghe.com/acme/new would be a work repository (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines` | A new repository ([New repository on a worker](../README.md#new-repository-starting-an-app), or From an idea's) would be a work repository, as it is made on a GitHub Enterprise host or with an account you marked as work, and the peer asked to link it is on a machine that isn't company-managed. Nothing is made. For a squad, the member is left out and named instead. | Link it on a worker on a managed machine. If devbox2's machine is company-managed, run `proofkin agent device managed` there, start its agent again and try again. |
+| `devbox2 is a personal machine, and contoso.ghe.com/acme/new would be a work repository (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines` | A new repository ([New repository on a worker](lifecycle.md#new-repository-starting-an-app), or From an idea's) would be a work repository, as it is made on a GitHub Enterprise host or with an account you marked as work, and the peer asked to link it is on a machine that isn't company-managed. Nothing is made. For a squad, the member is left out and named instead. | Link it on a worker on a managed machine. If devbox2's machine is company-managed, run `proofkin agent device managed` there, start its agent again and try again. |
 | `document Plan.docx holds Microsoft 365 content, and devbox2, which would run this, is a personal machine: Microsoft 365 content stays on managed machines. Send the message without it, or to a peer on a managed machine` (also a `knowledge topic` or a `linked page`) | A message or step attaches Microsoft 365 content, and the peer that would run it is on a machine that isn't company-managed, even though its grant covers the content's labels (#2311). The message is refused before anything of it is sent. A message sent to a squad skips such members instead, its card saying so, and goes to a member on a managed machine. | Send it without that attachment, or to a peer on a managed machine by name or to a squad with one. If devbox2's machine is company-managed, run `proofkin agent device managed` there and start its agent again. |
-| ``belton-devbox is not connected; waking belton-devbox's Dev Box `beltoalb` (starting…)``; also `(checking it…)`, and ``lost the connection to belton-devbox; waking …; its 900 s wait for it to come back starts once it runs`` | The member is away and its owner turned on [waking its Dev Box](../README.md#waking-a-members-dev-box) (`proofkin peers devbox-wake belton-devbox on`). The boss read its Dev Box and started it with your Azure sign-in, and follows the start. A step the member was running doesn't count the time toward its reconnect grace until the Dev Box runs. | Nothing: the card goes on to *belton-devbox's Dev Box `beltoalb` is running*, the member's agent connects and the step goes on there. |
+| ``belton-devbox is not connected; waking belton-devbox's Dev Box `beltoalb` (starting…)``; also `(checking it…)`, and ``lost the connection to belton-devbox; waking …; its 900 s wait for it to come back starts once it runs`` | The member is away and its owner turned on [waking its Dev Box](internet-p2p.md#waking-a-members-dev-box) (`proofkin peers devbox-wake belton-devbox on`). The boss read its Dev Box and started it with your Azure sign-in, and follows the start. A step the member was running doesn't count the time toward its reconnect grace until the Dev Box runs. | Nothing: the card goes on to *belton-devbox's Dev Box `beltoalb` is running*, the member's agent connects and the step goes on there. |
 | ``couldn't wake belton-devbox's Dev Box `beltoalb`: its start failed: …``; also `it was started 4 minutes ago, and Proofkin starts a Dev Box at most once every 15 minutes: not again for 11 min`, `it wasn't running 30 minutes after it was asked to start`, and the reasons that the Azure sign-in, Node.js 18 or later or the Dev Box isn't there | The boss couldn't make the member's Dev Box run. It starts a Dev Box at most once every 15 minutes, counted per Dev Box, and never stops or hibernates one, so a failed start isn't tried again before then. The time a step the member was running waited counts toward its reconnect grace after all. | Read the reason. Sign in to Azure on the boss's machine (`az login`), install Node.js 18 or later there, check that the sign-in has the Dev Box User role on the project, or start the Dev Box by hand. `proofkin doctor` checks the server's install and the sign-in. |
 | `MCP server 'workiq' in 'app' is Work IQ, and devbox2 is a personal machine: Microsoft 365 content stays on managed machines`; on a machine not known to be managed it says `… is a machine not known to be managed: …` and ends ``; if it is company-managed, run `proofkin agent device managed` there and start its agent again`` | A task or step asked for the Work IQ server of a member's folder (`mcp=workiq`), and that member's machine isn't company-managed as its hello tells, so its agent refused it before its model ran: a member serves its Work IQ to no peer's task there, whatever their grant (`--m365-tools`) (#2311). A plan places such steps only on managed members; this comes from a task sent to the member by name, or from a boss on an older release. | Send it to a member on a managed machine, or without `mcp=workiq`. If devbox2's machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again. |
 | **Not known to be company-managed: its agent couldn't tell, or its release doesn't say** (a peer's card, under **Details**) | The member's last hello told nothing of its machine: its agent can't find it out (Linux, or the command failed) and its owner never said, or it runs a release from before this rule. Work repositories and Microsoft 365 content stay off it. | If its machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again, or upgrade it. Otherwise nothing: it keeps personal work. |
@@ -182,7 +186,9 @@ name or number that changes.
 
 While the boss runs, it resumes a run whose failed steps all stopped for the machine: a
 peer stopped or went offline, a model run or check stopped (such as a timeout or an
-out-of-memory error), or GitHub refused a pull request push after its retries.
+out-of-memory error), or GitHub refused a pull request push after its retries, or its own
+`timeout=` cancelled it (#2961). A step its timeout cancelled runs again with twice the
+timeout it ran with, at most 7 days (`timeout=1h` runs again with `timeout=2h`, then `4h`).
 
 - It waits **5 minutes** before the first resume and **20 minutes** before the second.
   After two, it tells the owner if the run stops again.
@@ -229,6 +235,11 @@ It never resumes on its own:
   `message`).
 - A resume that is scheduled but hasn't started is kept as `auto-resume.pending` in the
   run's folder. Nothing else shows it until it starts.
+- While the run still goes on, each of its failed steps says what comes next (`retry` on the
+  step's task in `GET /api/state`, #2961): `automatic` when the boss will resume it by these
+  rules once the steps in `waits_for` end (with `automatic_n` of `automatic_of`, the try),
+  `queued` when you queued its resume, or `offer` when it waits for you. A plan whose failed
+  steps are all `automatic` or `queued` isn't in **Needs you**.
 
 ### Resuming by hand
 
@@ -242,10 +253,57 @@ with its current one, or `{"how": "again", "timeout": "2h"}` for the step).
 A resume by hand takes over a pending automatic one: the boss's retry is dropped
 (`automatic resume of run <id> was turned off or taken over`).
 
+### A failed step while its run goes on
+
+A failed step can't be resumed until its run stops, but it needn't wait for you (#2961). Its
+card says what comes next:
+
+- Where an automatic resume will follow, it says so and names the step it waits for, for
+  example `Tries again when add ends (automatic resume 1 of 2), with twice the time` (a
+  step its timeout cancelled runs again with twice its timeout). The plan isn't under
+  **Needs you**.
+- Otherwise it offers **Try again when the run stops**. That queues a resume with the
+  choices of the **Resume…** dialog: the step, **Run it again** or **Send its work back**,
+  and a new timeout. Proofkin makes the resume once the run's last step ends; the card
+  names the step it waits for. The queued resume replaces the automatic one, is kept across
+  a restart of the boss, and can be cancelled on the card. A plan waiting on it isn't under
+  **Needs you** either.
+- **Try again now** (#2962) is offered beside it for a step that timed out after making
+  progress (kept work or edits), only while the run goes on. It runs the step again now,
+  inside the running run, from its kept work and with twice its timeout, without waiting
+  for the run's other steps. The steps skipped behind it go back to waiting. A step that
+  failed for another reason, such as a check that found a problem, or timed out with no
+  progress, doesn't offer it, and the action refuses it and says why. The retry survives a
+  restart of the boss.
+- In the API, `POST /api/runs/{id}/queued-resume` queues it (the body of
+  `POST /api/runs/{id}/resume`) and `DELETE /api/runs/{id}/queued-resume` cancels it. When
+  the boss makes it, the feed says `Made the resume queued for run <id>: run <next>`; if it
+  can't, `run <id> needs the owner: could not make its queued resume: <why>`. Cancelling the
+  run drops the queued resume too.
+
+A step its timeout cancelled after its model made edits can also be tried again now, in the
+run that is still going (#2962). It runs again on the member that kept its unfinished work,
+going on from that work, with twice the timeout of its last attempt; its card says
+`tried again now with timeout=<new>: its timeout=<old> cut it short after <n> edits`. The
+steps skipped behind it, and those skipped behind them, wait again and start once it is done.
+A step that is also behind another failed step stays skipped. This survives a restart of the
+boss. A resume queued for the run no longer runs the step once the run stops, and is cancelled
+if it named only that step. The boss refuses other steps and says why:
+
+- `it didn't time out`: for example its checks failed. Resume the run once it stops.
+- `it made no progress before its timeout cancelled it`: there is no work to go on from.
+- `its run already ended`: resume the run instead.
+
+On the card, **Try again now, with twice the time** does it, next to **Try again when the run
+stops**; a refusal shows on the card in those words. In the API,
+`POST /api/runs/{id}/steps/{step}/retry-now` does it, and a failed step's `retry` in
+`GET /api/state` has `now: true` where it is offered.
+
 A run is resumed once. A second resume is refused:
 
 - `run <id> was already resumed in run <next>`: resume the newer run instead.
-- `run <id> is still going: it can be resumed once it has stopped`
+- `run <id> is still going: it can be resumed once it has stopped` (queue the resume with
+  **Try again when the run stops** instead, [above](#a-failed-step-while-its-run-goes-on))
 - `run <id> is being resumed by run <next>, which is still going`
 - `every step of run <id> is done: there is nothing to resume`
 - `run <id> is another agent's: only the agent that ran it resumes it`
@@ -426,7 +484,10 @@ member lacks the tool its repository's hook setup needs (`pre-commit`, `lefthook
 husky) or its hook environments. The check's output says what is missing, on which member and
 how to install it, and Doctor's hook lines say it too. Install it on that member and restart
 its agent, or drop `hooks` from `verify:`
-([Git hooks](connect-repository.md#git-hooks)).
+([Git hooks](connect-repository.md#git-hooks)). It also fails, naming the hooks it found, on a
+member with no sandbox to run them in: on Linux, install Bubblewrap (the `bubblewrap` package)
+and allow unprivileged user namespaces; Windows has no such sandbox yet, so leave `hooks` to
+Linux or macOS members.
 
 **A model's own builds (Windows).** When a model builds or tests Rust code in its shell on a
 Windows worker and stops at `linker 'link.exe' not found` or `failed to find tool "cl.exe"`,
@@ -435,6 +496,18 @@ Copilot CLI starts with the `PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDI
 Visual Studio developer prompt and the model's sandbox reads the folders they name in Visual
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
+
+**Cargo doesn't start in a model's shell.** When a model reports that Cargo can't create
+`~\.rustup` or `~\.cargo`, the toolchain home may be a junction or symbolic link (into a Dev
+Drive, say) whose target the sandbox can't reach. `proofkin doctor` then shows a
+`MISS toolchain home` line, and the agent warns when it starts. Each names the home, where it
+leads and what to do. Where the target is missing, Cargo can't use it outside the sandbox
+either: mount the drive it is on, link the home to the folder the toolchain is in, or set
+`CARGO_HOME` or `RUSTUP_HOME` to that folder by a path with a drive letter. Where Rustup's
+home holds Cargo's home or a credential folder, move it to a folder of its own and set
+`RUSTUP_HOME` to it. Where Cargo's home is or lies in a credential folder, by its name or
+where it leads, move it out and set `CARGO_HOME` to its new folder. An agent sees these
+variables as they were when it started: restart it after setting them.
 
 ## A test the sandbox blocked
 
@@ -448,7 +521,7 @@ CI:
   with `0xC0000022` (see [a test that fails at its git
   clone](#a-test-that-fails-at-its-git-clone-in-the-sandbox)).
 
-**Cause.** The model's shell runs in [the shell sandbox](../README.md#the-shell-sandbox-full),
+**Cause.** The model's shell runs in [the shell sandbox](security-model.md#the-shell-sandbox-full),
 which blocks loopback with the rest of the network. It stays blocked: loopback would let a
 model reach the agents' own loopback services, their MCP server, A2A and the web UI. On
 Windows it also denies the named objects Git's MSYS `sh.exe` creates, which aren't files, so
@@ -485,11 +558,78 @@ such tests in its shell can be told in the step's text to run them with `run_che
 tool isn't offered (Codex), or where it runs no Rust tests by name (the folder has no
 `cargo test` or `cargo nextest run` check with options only), the checks after the model
 still run those tests. Names by `TARGET::NAME` need a `cargo test` check: with
-`cargo nextest run`, name tests as nextest prints them.
+`cargo nextest run`, name tests as nextest prints them. A round or step that should have the
+tool and doesn't says so ([a step or round without the checks
+tool](#a-step-or-round-without-the-checks-tool)).
 
 **Verify.** The tool's answer says how each named test went, or how a loop went. What the
 model learns from it is never evidence: the step passes or fails on the checks the runtime
 runs after the model, and only those are in its evidence.
+
+## A step or round without the checks tool
+
+**Symptoms.** A plan step's or pull request round's card warns `Checks tool unavailable: …`
+or `Checks tool not offered: …`, and that tests that need loopback, or Git's `sh.exe` on
+Windows, can't (or couldn't) run in the model's shell, only in the checks after it. Its model
+ran those tests in its shell and they failed
+([a test the sandbox blocked](#a-test-the-sandbox-blocked)), or it didn't run them at all
+(issue #2781).
+
+**When a step or round offers the tool.** All of these must hold:
+
+- the worker has its `task-checks` program: the one `proofkin task-checks` starts, from the
+  worker's own install;
+- the step or round has `full` access, and, for a step, a check the tool runs (a check with
+  a command of its own, or a `cargo test` check for tests named by `TARGET::NAME`);
+- the provider isn't Codex.
+
+If one doesn't, the model works without the tool, and its card says why while it works and
+while the checks after it run:
+`checks tool not offered:` no task-checks program, the task (or round) lacks full access,
+the task has no check the tool runs, or the provider is Codex.
+
+The tool must also start. Before the model runs, the agent starts the tool's server once
+itself, with the MCP handshake and its tool list. If it exits at start, doesn't answer
+within 30 s, refuses the handshake or serves no `run_check`, the model works without it:
+
+- the card says why, for example `checks tool unavailable: task-checks exited 2 at start:
+  error: unexpected argument '--named-tests' found` (its exit code and first line on stderr,
+  with secrets hidden);
+- the step's output or the round's result ends `Its model worked without the checks tool
+  (…).`, so the card's warning stays after the step or round ends;
+- its prompt doesn't mention `run_check`: the model isn't told to run tests through a tool
+  it doesn't have.
+
+Only the checks the runtime runs after the model count either way, and they run outside the
+sandbox, so the step or round still passes or fails on them.
+
+**A check the tool left out.** The tool serves only checks whose names have letters, digits,
+`-`, `_` and `.`. It leaves out any other and still serves the rest; the tool's description,
+its answer to a call naming that check, and the step's or round's activity and result say
+`checks tool left out check "…": …` (issue #3052). That check still runs after the model.
+
+**A mismatch of versions.** The checks tool runs only at the agent's own version. On
+[agents that share one install](internet-p2p.md#shared-install-upgrades), another agent of the
+install may have upgraded the binary under a running agent that hasn't restarted onto it.
+The running agent then starts the tool from the binary it runs from, while that can still be
+started (on Linux through `/proc`, on Windows under the `.old-` name the upgrade moved it
+to). Otherwise it starts the install's binary, which refuses to serve it with a message
+naming both versions, such as `task-checks v0.56.18 refuses agent v0.56.17: restart the
+agent after the upgrade`, and the card shows that as above. An install's binary from before
+this check exits with `unexpected argument '--agent-version' found` instead. Either way it
+never serves another release's agent silently.
+
+**Fix.** Read the reason on the card. For a version mismatch, restart the older agent onto
+the install's version, or upgrade it (`proofkin peers upgrade <name> --profile boss`). A
+peer that holds pull request branches [upgrades between
+rounds](pull-request-branch-holder.md#a-peer-that-holds-branches-upgrades-between-rounds).
+For another failure at start, compare the install binary's `proofkin --version` with the
+agent's version on its card. For `not offered`, give the step `full` access, a check with a
+command, or a Copilot or Claude model. Tests that need loopback in the meantime wait for CI,
+or for a round on a member that has the tool.
+
+**Verify.** The next step's or round's card has no checks tool warning while its model
+works.
 
 ## A test that fails at its git clone in the sandbox
 
@@ -503,7 +643,7 @@ after the model and in CI. In Proofkin these are the tests in `tests/pull_review
 
 **Cause.** A `git clone`, fetch or push over a local path starts Git's MSYS `sh.exe`, which
 creates named objects under `\BaseNamedObjects` as it starts. The model's shell runs in
-[the shell sandbox](../README.md#the-shell-sandbox-full), which denies that. A sandbox policy
+[the shell sandbox](security-model.md#the-shell-sandbox-full), which denies that. A sandbox policy
 can't allow it: a policy grants file paths, and a named object isn't one. The test isn't
 broken; it can't run in the model's shell.
 
@@ -720,9 +860,10 @@ step of the pull request's `ci` run for Linux. For a Windows CI comparison, add 
 label to the pull request (ci then runs the Windows tests on each push, see
 [How long CI takes](#how-long-ci-takes)) or run the
 [`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
-pushes to `main` and nightly at 03:00 UTC. It runs the tests in two halves at once, each on a
-runner of its own: each half's `Tests (half 1 of 2)` or `Tests (half 2 of 2)` step builds all
-the tests and runs half of them, and fmt and clippy run in the `fmt-clippy` job. Its
+pushes to `main` and nightly at 03:00 UTC. It runs the tests in three parts at once, each on a
+runner of its own: each part's `Tests (part 1 of 3)` to `Tests (part 3 of 3)` step builds all
+the tests and runs a third of them, split by `main`'s latest recorded test times, and fmt and
+clippy run in the `fmt-clippy` job. Its
 `report-failure` job, which follows `test-windows`, opens or updates the
 **Windows CI is failing on main** issue for failed runs on `main` or on the schedule, and
 lists their failing tests when `test-windows` left its evidence report
@@ -733,7 +874,17 @@ branches leave it open. A pass on a commit that is no longer `main`'s head, as w
 consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
 The
 `ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
-Both issues, and the UX check's, open labeled `P0`.
+Both issues, and the UX check's, open labeled `P0`. On `main`, each also reports a job GitHub
+cancelled after it ran past its time limit (a lost runner): the issue gets a line `` Job `test`
+was cancelled after running past its time limit in attempt 1. `` and then `GitHub kept its log:
+yes` or `no`, and `No other job failed.` when none did.
+`scripts/ci_cancelled.py` tells these jobs apart by the annotation GitHub adds to them
+("exceeded the maximum execution time"). A job a person cancelled is not reported. [Fix main
+first](fix-main-first.md#a-job-github-cancelled) re-runs such a job once: if no other job
+failed and it passes, the issue closes with no `flaky` label and no plan, and a plan is drafted
+only if the re-run fails too (#3120). If the script can't read the run's jobs, their
+annotations or, after 3 tries, whether GitHub kept a log, the issue names no such job, and
+when no other job failed `report-failure` fails rather than guess.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
@@ -777,6 +928,31 @@ each job does to stay short (issue #1120):
   wait 10 ms per second they report (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and
   45 s (40 s for a call), and the test of a worker run by
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
+- **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
+  the evidence step about one run in ten from 12-17: no log at all, or "The runner has
+  received a shutdown signal". It began with ubuntu-26.04's image 20261214: a VM that runs out
+  of memory loses its runner, with no out-of-memory line in the log
+  (actions/runner-images#15179). The library's unit-test build (`proofkin` lib test) takes up
+  to 10 GB while the library itself takes 6 GB, and the runner has 15.7 GB of memory and 3 GB
+  of swap. So the job first adds 16 GB of swap, on `/mnt` (the runner's temporary disk, so
+  swapping doesn't hold up the build and the runner's log on `/`; on `/` where `/mnt` isn't a
+  disk of its own), and removes the runner's toolchains it doesn't use (Android, .NET, GHC,
+  CodeQL: about 25 GB), in the background. The evidence step runs in a cgroup of its own
+  (`scripts/ci_capped.sh`, its shell) capped at 13 GB of memory: past that it swaps, and when
+  memory and swap are both used up the
+  kernel ends one of its processes, the test or compiler its log then names, while the runner
+  keeps the memory it needs to answer GitHub. When the machine as a whole still runs short,
+  [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or test process and
+  leaves the runner's own processes alone.
+  `scripts/ci_machine.py` samples the machine every 10 s: available memory, swap, free disk,
+  processes, memory and I/O stalls (`/proc/pressure`), the evidence cgroup's memory and the
+  processes the kernel ended in it, and the biggest processes. The **Machine report** step
+  prints the least memory and disk the job left, the most it stalled, what the cgroup used and
+  any process ended for memory, and puts `machine.md` and `machine.log` in the
+  `evidence-report` artifact. The script also posts its latest sample as the commit status
+  `ci / machine` (always successful, so it holds nothing), every minute and every 15 s while
+  memory is short or the machine stalls, so a run that still loses its runner leaves its last
+  sample on the commit: `gh api repos/mcbelton/proofkin/commits/<sha>/statuses`.
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
   `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
@@ -794,23 +970,52 @@ each job does to stay short (issue #1120):
   none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its jobs
   skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
   also runs on `main`, nightly at 03:00 UTC and by hand.
-- **The Windows tests in two halves** (#2059). Wherever `windows.yml` runs them, on its own
-  or in `ci`'s call, it runs them as two jobs at once, `test-windows (half 1)` and
-  `test-windows (half 2)`, each with half of every test binary's tests
-  (`scripts/evidence.py --partition count:1/2` and `count:2/2`, nextest's partitions), and
-  fmt and clippy once, in `fmt-clippy`. Then its `test-windows` job checks the claims on both
-  halves' JUnit files (`--test-output` once for each), with fmt and clippy's results as its
-  gates (`--gate`), and keeps the report, summary and `evidence-report-windows` artifact the
-  one job had. It fails naming any test that failed in either half, and when a half left no
-  results or a job it needs failed. `report-failure` and `close-failure-issue` follow it, and
-  the boss waits for both halves and then for `test-windows` before it merges a pull request
-  its step labeled `windows` ([the checks a label starts](../README.md#labeled-checks)). On a
-  pull request and on a merge-queue batch branch, `wait-for-test-windows` keeps a check of the run in progress until
-  `test-windows` starts, as GitHub adds that check run only once both halves finished: a boss
+- **The Windows tests in three parts, split by time** (#2059, #2883). Wherever `windows.yml`
+  runs them, on its own or in `ci`'s call, it runs them as three jobs at once,
+  `test-windows (part 1)` to `test-windows (part 3)`, and fmt and clippy once, in
+  `fmt-clippy`. The parts split the tests by the time each took in `main`'s latest run
+  (`scripts/evidence.py --partition time:K/3 --times`): the longest first, each to the part
+  with the least time so far, and a new test, without a recorded time, counts the median. So
+  the parts end within a couple of minutes of each other, where splitting by name (nextest's
+  `count:1/2`) left halves of 27.9 and 20.8 minutes. Three, not two: even balanced, two
+  halves would take about 24 minutes each. Each part lists the tests (`cargo nextest list`)
+  and runs its own through a copy of `.config/nextest.toml` whose `default-filter` names
+  them. `test-windows` saves every test's time from the parts' JUnit files (`--save-times`)
+  and uploads them as `windows-test-times`; on `main`, `save-test-times` keeps them in the
+  Actions cache, and `test-windows-times` restores the latest of them at the next run's start
+  and hands the same file to every part. Pull requests and batch branches read `main`'s
+  times but never save their own. Until a run on `main` has saved them, or when the cache
+  can't be read, the parts split the tests by name (`count:K/3`). A push to a pull request or
+  batch branch cancels the older run's `test-windows-times`, and that run's parts then don't
+  start: started after the newer run's, they would cancel them. Then its `test-windows`
+  job checks the claims on every part's JUnit files (`--test-output` once for each), with
+  fmt and clippy's results as its gates (`--gate`), and keeps the report, summary and
+  `evidence-report-windows` artifact the one job had. It is the one required check: it runs
+  whatever the parts and `fmt-clippy` ended with, and passes only when every part and fmt
+  and clippy passed. It fails naming any test that failed in any part, and when a part left
+  no results or a job it needs failed, was cancelled or was skipped, so it is never skipped
+  for a part that didn't finish. It runs on pushes to
+  `main`, on the merge queue's `proofkin/queue/**` batch branches, nightly, by hand, and on
+  pull requests labeled `windows`. `report-failure` and `close-failure-issue` follow it, and
+  the boss waits for every part and then for `test-windows` before it merges a pull request
+  its step labeled `windows` ([the checks a label starts](pull-request-steps.md#labeled-checks)). On a
+  pull request and on a merge-queue batch branch, `wait-for-test-windows` keeps a check of the
+  run in progress until `test-windows` starts, as GitHub adds that check run only once every
+  part finished: a boss
   on an earlier release, or a merge that reads only the head's checks, never finds them all
   passed in between. In a trial (run 48718290308), each half's tests took 345 to 395 s
   against 894 s for all of them in one job, and each half's evidence step ended 10 to 12
   minutes sooner. More tests at once on one runner gained about 10%, for slower tests.
+- **The UX check in shards** (#2883). `ux.yml` runs its tests in shards at once, `ux-shard (1)`,
+  `ux-shard (2)` and so on, each on a runner of its own, as many as the one shard list in its
+  matrix (Playwright's `--shard`): change that list to change the count. Each shard uploads a
+  blob report, and the `ux` job, named as the one job that ran them all before, merges them
+  into the `ux-report` and `ux-summary` artifacts and the job's summary, and fails unless every
+  shard passed. It runs on every event the workflow runs on (pushes to `main` and to
+  merge-queue batch branches, UI pull requests, nightly and by hand), so branch protection, the
+  merge queue and a release still wait for `ux`. On a pull request and on a batch branch,
+  `wait-for-ux` keeps a check of the run in progress until `ux` is on it, as
+  `wait-for-test-windows` does. The one job took 35 to 43 minutes (12-16).
 
 Before, measured on CI run 47608108023 for #1108 (2026-12-05), with no cache:
 
@@ -836,15 +1041,15 @@ commits, they are authored and committed by the folder owner's GitHub account (i
 public or noreply email), never as `proofkin <proofkin@localhost>`. They are signed when the
 owner's git signs commits, and they end with `Co-authored-by:` and `AI-Model:` trailers that
 name the AI agent and model that made the change (see
-[Pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+[Pull request steps](pull-request-steps.md)).
 Their subjects:
 
 | Subject | Round |
 | --- | --- |
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
-| `Merge <base> into <branch>` | A conflict update, a merge queue update (main moved since the pull request's CI ran), or a CI fix or review round on a head behind its base |
-| `Fix the merge of <base> into <branch>` | A conflict or merge queue update whose merge failed its checks: the fix on top of the merge |
+| `Merge <base> into <branch>` | A conflict update, a merge queue update (main moved since the pull request's CI ran), a CI fix or review round on a head behind its base, or the base taken right before a push ([below](#each-push-takes-the-latest-base)) |
+| `Fix the merge of <base> into <branch>` | A conflict or merge queue update whose merge failed its checks because of the merge: the fix on top of the merge. A check that fails at the base too gets none ([below](#what-an-update-round-checks)) |
 
 List them:
 
@@ -860,6 +1065,61 @@ comments only once it ends, and its later try pushes the commit an earlier try m
 checked, unless the head moved meanwhile (see
 [When GitHub fails during a round](#when-github-fails-during-a-round)).
 
+### Each push takes the latest base
+
+Issues [#2804](https://github.com/mcbelton/proofkin/issues/2804) and
+[#2973](https://github.com/mcbelton/proofkin/issues/2973). The agent merges the
+pull request's latest base into its branch right before each push, so a head isn't already
+behind when CI first runs on it and the merge queue needn't update it again. This covers the
+push that opens the pull request, and the push of each review round, CI fix and conflict
+update, however long the wait or the round before it took:
+
+- **Its own base.** It fetches the pull request's base branch, whatever it is (`main`,
+  `master` or another), and merges it in if the head lacks any of it. It never rebases and
+  never force-pushes, so review threads keep their place and signed commits and proof notes
+  stay valid. The commit is `Merge <base> into <branch>`.
+- **A conflicting base is resolved in the same round.** When the base that moved conflicts with
+  what a review, CI-fix or conflict round is about to push, the round resolves the conflict
+  with its model, under the same scope rules and checks as a conflict round, and pushes once,
+  so CI runs once. If the model can't resolve it, the scope rule refuses it or the checks
+  fail, the push leaves the base out and the round's comment says why; the step's conflict
+  round follows. The step that opens a pull request still leaves a conflicting base to its
+  conflict round, and a lessons repair's round leaves it to the boss.
+- **The merged result is checked.** The step's own `verify=` checks (such as fmt and clippy)
+  run on it again. If they fail, or change a tracked file (as a formatter does), the round
+  pushes what it had checked, without the base, and says why it didn't take it.
+- **A failing base isn't taken.** The agent doesn't merge a base commit whose CI failed, such
+  as a red `main` during [Fix main first](fix-main-first.md): the push keeps the base the pull
+  request has, and its comment says which commit it left out and why. A base commit whose CI
+  hasn't finished, or can't be read, is taken.
+- **The comment names the base.** The comment of each push names the base commit it merged in
+  (`Merged main at 1a2b3c4 right before the push.`), or the one it left out.
+
+### What an update round checks
+
+Issue [#2849](https://github.com/mcbelton/proofkin/issues/2849). An update round that merges
+the base into the branch cleanly, as the boss's merge queue asked, checks the merge with the
+step's own `verify=` checks, such as `verify=fmt,clippy,changed`, and leaves the rest, the
+whole suite and the folder's pull request checks included, to the pull request's CI, as a CI
+fix does: it runs the failing tests CI named, not the whole suite. It leaves a whole-suite
+check of the step's own, such as `test`, to that CI only where that CI runs the folder's
+tests; otherwise it runs it on the merge, as the signed work did. A round that resolves
+conflicts checks its resolution as before, with the folder's lint checks and pull request
+checks.
+
+A check that fails after a clean merge counts as the merge's only if it doesn't fail at the
+base too. The round runs it at the base, on the same worker, as a CI fix does to check whether
+a test fails without the change:
+
+- **It passes at the base:** the merge broke it, and the fix commit follows
+  (`Fix the merge of <base> into <branch>`).
+- **It fails at the base too:** the failure is the worker's own, such as its git settings,
+  its environment variables or the devices it detects. The round says so, pushes no fix and
+  changes nothing in the pull request for it; CI decides.
+
+The round's summary says which checks ran where (on the worker, at the base, left to CI),
+and never says it left a check to CI that it ran.
+
 ### What a CI fix may change
 
 A CI fix is told to fix the cause of the failed check, change nothing else, and never
@@ -871,7 +1131,7 @@ checks, it is also told to run the checks and, by name, only the tests it adds o
 to leave to that CI a test that fails only in a parallel run on the worker but passes alone,
 noting it in its reply instead of changing unrelated tests for it (see
 **Which tests a review round or CI fix runs** in
-[Pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+[Pull request steps](pull-request-steps.md)).
 When CI's claims gate alone failed, the round is a fix of the claims: it is told to fix the
 claims files, and to change source or tests only when a test a claim cites is really missing
 ([a failure of the claims gate alone](ci-fix-logs.md#a-failure-of-the-claims-gate-alone)).
@@ -1020,7 +1280,7 @@ own account: whether the account can push there, and whether single sign-on, an 
 list, conditional access or the enterprise boundary refuses it. It asks at start, within a
 minute of a folder being linked or shared, and every hour, and tells its peers. The boss's
 **Peers** list shows a warning chip on the peer for each folder whose check failed, saying what
-GitHub answered ([GitHub policies](../README.md#enterprise-networks-and-github-policies)). A
+GitHub answered ([GitHub policies](internet-p2p.md#enterprise-networks-and-github-policies)). A
 chip that gives a time failed for a moment, and its agent checks again by itself; one without a
 time waits for a person (#1600):
 
@@ -1094,7 +1354,8 @@ refusals already kept.
 
 With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
 pull requests in turn per repository, each tested on the latest main, up to 4 together in a
-batch (the strict merge queue, the default). A pull request's CI tests its head merged with
+batch (the strict merge queue, the default), or in a train behind the first one while its CI
+runs on its main merge. A pull request's CI tests its head merged with
 main as main was
 when CI ran; another pull request merging meanwhile can break that combination without a
 conflict. The plan card and `proofkin runs show <id> --profile boss` say where it is:
@@ -1103,14 +1364,82 @@ conflict. The plan card and `proofkin runs show <id> --profile boss` say where i
 | --- | --- | --- |
 | **2nd in the merge queue for acme/app, after #1082** | The pull requests before it merge first, in the order they became ready | Nothing. Each takes one CI run, plus one more if main moved |
 | **in batch 2 of 3 with #1159 and #1170 · CI on the batch, 4 min so far** | It is tested together with the others on a `proofkin/queue/<n>` branch: main with each merged in, in queue order, with one CI run | Nothing. If CI passes, they merge in that order; if it fails, the batch is split to find the one that breaks it, which leaves the queue for its CI-fix round while the others merge |
+| **in train proofkin/queue/4 for acme/app, 2nd of 3, on top of #5: waiting for CI on the train, 4 min so far, and for #5's own CI; then it merges right after #5 with no CI run of its own** | #5, first in the queue, waits for CI on its merge of main. The ready ones after it are tested on top of it: main, #5's head, then theirs, in queue order, with one CI run. The first's card says **in train proofkin/queue/4 for acme/app, 1st of 3, with #9 and #7 tested on top of it: …** and what its own CI waits for | Nothing. Once #5 merges at the head the train tested, the others merge on the train's passing CI. If #5's head changes, the train no longer counts; if the train fails, it is split as a batch is |
 | **2nd in the merge queue for acme/app, after #5 · one at a time: CI doesn't run on batch branches: add 'proofkin/queue/\*\*' to the push branches of .github/workflows/ci.yml** | The repository's workflows don't run CI on pushes to batch branches, so its pull requests aren't tested together | Add what it names to the workflow on main; the boss reads the workflows again every 10 minutes |
-| **1st in the merge queue for acme/app: waiting for its agent to merge main in, and for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: main moved since its CI ran** | Its passing CI ran on an older main, so GitHub's **Ready to merge** doesn't say the merge still builds. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again. The line below says since when | Nothing, unless CI fails; the other pull requests wait meanwhile |
+| **1st in the merge queue for acme/app: waiting for its agent to merge main in, and for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: main moved since its CI ran** | Its passing CI ran on an older main, so GitHub's **Ready to merge** doesn't say the merge still builds. The folder's agent merges main in (`Merge main into <branch>`, with a `Fix the merge of main into <branch>` commit if the merge fails the step's checks) and CI runs again. The line below says since when | Nothing, unless CI fails; while CI runs on the merge, the next ready pull requests are tested on top of it in a train (below) |
+| **1st in the merge queue for acme/app: waiting for its agent to resolve its conflict with main, and for CI on the merge; GitHub couldn't merge main in; it lets #9 go ahead of it, and gets its place back once ready again …** | It waits for more than CI: here the step's conflict round resolves a conflict with main. It steps aside so the next one that may merge goes on (*waiting for its agent to report it ready again* for another round) | Nothing; once ready again it has its place back, before the ones that went on meanwhile, however long its round took. Only CI on its merge counts toward the hour CI may run while it keeps its place |
 | **1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it keeps its place …** | The folder's agent can't merge main in: it runs a release older than v0.53.0, isn't connected, or didn't push within 5 minutes. The boss merged main in through GitHub's **Update branch** (a merge commit) instead, and CI runs again | Nothing, unless CI fails or runs longer than an hour; then it leaves the queue |
+| **1st in the merge queue for acme/app**, with the pull request ahead of it not counted | A pull request ahead of it resolves a conflict with main in its agent's round, or waits for anything but CI on its head (such as another round of its agent), so it steps aside and lets the next ready pull request that may merge go first (issue [#3041](https://github.com/mcbelton/proofkin/issues/3041)). GitHub merging main in for the boss counts as such a wait for the few seconds it takes | Nothing. Once the one that stepped aside is ready again, it gets its place back among the others, before those that joined after it, and merges when its CI passes on the new main |
+| **in train proofkin/queue/4 for acme/app, 2nd of 3, on top of #5: CI passed on the train; waiting for #5's own CI, then it merges right after #5 with no CI run of its own** | CI passed on the train. The train merges once #5 has passed its own CI at the head the train tested, and main is still where the train was built | Nothing. Then the card says **… CI passed on the train and on #5; the boss merges it in order**, and those after #5 merge on the train's passing CI, in queue order, without a CI run of their own on the new main |
+| **2nd in the merge queue for acme/app, after #5** again, after a train | The train stopped: #5 got ready at another head than the one the train tested, it waits for more than CI, it failed, it left the queue, one after it is no longer ready, one before it in the queue is back in line, or main moved, so the train's CI no longer counts | Nothing. The pull requests take their turns again, in a batch or a new train |
+| **it broke train proofkin/queue/4 for acme/app: it left the merge queue for its CI-fix round, and joins it again at the end once ready** (or **batch**) | CI failed on the train or batch. As for a failing batch, the boss tests halves and single pull requests to find the one that breaks it, and the others merge. This one then failed its own CI, so it is the one that broke it; its card says so for up to an hour | Nothing. Its agent fixes its CI, and it joins at the end of the queue once ready |
 | No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), CI on its update ran longer than an hour, or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
-| No place, and the step runs a conflict update | Merging main in through GitHub hit a conflict: it left the queue so the next one goes on, while the step's conflict round resolves it | Nothing; once ready again it joins at the end of the queue |
 | **the boss left the merge to you: main moved since its CI ran, and this step doesn't merge main into its branch (update=off)** | The step may not update its branch | Merge main in yourself, or merge the pull request by hand |
-| **the boss left the merge to you: main moved since its CI ran, and GitHub didn't merge it in: …** | GitHub refused to update the branch for another reason than a conflict, such as the boss's token lacking write access | Fix what GitHub said; merge main in or merge the pull request yourself |
-| No place, and **the boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own (.proofkin/plan-conventions.md)** | Its ready head changes the repository's `.proofkin/`, which the boss never merges on its own, so it never joined the queue ([more](../README.md#what-the-boss-does-by-itself)) | Review it and merge it yourself, or **Try the merge again** on the card to have the boss merge it |
+| **the boss left the merge to you: main moved since its CI ran, and GitHub didn't merge it in: …** | GitHub refused to update the branch for another reason than a conflict, such as the boss's token lacking write access, an HTTP 422 while the pull request is still open, or the branch of the still-open pull request was deleted (*its branch doesn't exist there*) | Fix what GitHub said; merge main in or merge the pull request yourself |
+| **the pull request was closed** | The pull request was closed, not merged, before or after the boss's update or merge attempt. It leaves the queue with this note | Reopen it if it should go on |
+| No place, and no note | The pull request was merged, by hand or by the queue, before or after the boss's update or merge attempt | Nothing: the step ends as merged |
+| No place, and **the boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own (.proofkin/plan-conventions.md)** | Its ready head changes the repository's `.proofkin/`, which the boss never merges on its own, so it waits outside the queue ([more](plans.md#what-the-boss-does-by-itself)). The card shows the protected files and their diff. The plan is under **Needs you** while it waits, and the step keeps waiting without your approval | Read the diff on the card, then **Merge as owner…**. The run records your approval of that change at its head and base. The pull request then goes through the merge queue like any other. If the head or base moves, or the pull request targets another branch, the boss checks the `.proofkin/` diff again. Only an unchanged diff keeps the approval. A changed diff makes the card ask again and an old confirmation is refused. Only the owner can approve, not a peer, a link session or a stand-in ([#3040](https://github.com/mcbelton/proofkin/issues/3040), [#3366](https://github.com/mcbelton/proofkin/issues/3366)) |
+
+The boss checks the pull request's state around each update and merge attempt (issue
+[#2805](https://github.com/mcbelton/proofkin/issues/2805)). It reads it before it asks GitHub
+to update the branch (**Update branch**) and again after any error, and before any
+*left the merge to you* note from a merge attempt, such as *GitHub didn't report the pull
+request as open* on **Try the merge again**:
+
+- **Merged:** the pull request leaves the queue with no note. The boss never asks a person to
+  merge a pull request that is already merged, even if the owner merged it by hand while the
+  update was pending and GitHub answered the update with HTTP 422 (*head ref does not exist*,
+  as it deleted the branch).
+- **Closed:** the note says it was closed.
+- **Open:** an error stays as above, with GitHub's words.
+
+The folder's agent does the same after an update round that pushed nothing: it reads the pull
+request again, clears its wait note and polls at once, and never reports the head ready from
+the reading it took before the round. If the pull request was merged during the round, no
+ready report goes out for the old head and the step ends as merged at once.
+
+Right before each merge try, the boss checks the pull request again: that it still contains
+main's current commit, and that it is still first in its queue (issue
+[#3042](https://github.com/mcbelton/proofkin/issues/3042)). Main may have moved since its
+CI check, through a person's merge or another boss's, and the pull request may have lost its
+place while the boss waited for its CI. If main moved, its agent merges main in as above and
+it keeps its place while CI runs on the merge, and steps aside while its agent resolves a
+conflict (above); if it isn't first anymore, it waits for its turn again, at the end of
+the queue if it left it. A check that waits for CI stops as soon as the pull request isn't
+first anymore, so the one that is goes on. A pull request the boss was about to merge
+before the strict merge queue was turned on joins the queue's end instead of merging.
+
+A pull request the boss watches without its peer, such as one in a run resumed after its
+folder's agent went away, follows the same queue (issue
+[#3115](https://github.com/mcbelton/proofkin/issues/3115)). Under the strict queue it merges
+only in its turn and only when its head holds the latest base. Until its turn its card says
+**ready to merge; waiting for its turn: 2nd in the merge queue for acme/app, after #5**. In
+its turn the boss reads main again right before the merge; if main moved, it merges main in
+through GitHub's **Update branch** itself (**waiting for CI on the merge: the boss merged
+main in through GitHub (worker is gone); it keeps its place**) and merges once CI passes on
+that head. It never merges ahead of a pull request that keeps its place, nor on CI from
+before main moved. A head GitHub reports behind main (`BEHIND`, under **Require branches to
+be up to date before merging**) takes its turn the same way, to be brought up to date. While
+GitHub makes it wait, for example while it computes mergeability again after the one before
+it merged, it keeps its place for up to 2 minutes; paused, or with its merge held, it leaves
+the queue so those after it go on. With the queue off it merges as soon as its CI passed, as
+before.
+
+A batch reads the base again before each member's merge and before each retry, and compares
+it with the commit the batch's own last merge made (as GitHub or Azure DevOps reports it). If
+someone else moved it, for example by merging a pull request by hand right after one member's
+merge, the batch stops without merging the next member and is made again on the new base, so
+it never merges a combination CI didn't test.
+
+GitHub's merge API pins only the head (`sha`), not the base. So only branch protection's
+**Require branches to be up to date before merging** (a branch protection rule or a ruleset)
+makes the base check atomic on GitHub's side: GitHub then refuses a merge whose head doesn't
+hold the base, even when someone merges in the moment between the boss's check and its merge.
+Turn it on for the base branch of every repository the strict queue merges into. The boss's
+checks narrow the window; this setting closes it. It costs the batches' savings: a batch
+merges each pull request at its own head, which doesn't hold the batch's earlier merges, so
+GitHub refuses every member after the first, and the boss brings each pull request up to date
+and runs CI on it alone, one at a time. Choose between the safety and the shared CI runs.
 
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,
@@ -1143,7 +1472,7 @@ GitHub or Azure DevOps yourself: there is no bypass button.
 
 ## A tracked run's step issues
 
-A [tracked run](../README.md#tracked-work) has an issue on GitHub, with a sub-issue for each
+A [tracked run](lifecycle.md#tracked-work) has an issue on GitHub, with a sub-issue for each
 step. Each step's task carries its issue: the worker's commit references it
 (`Refs: acme/app#15`), and the pull request with the step's work names it in a `Closes` line,
 so GitHub closes it when the pull request merges. A pull request step's task carries its own
@@ -1157,7 +1486,7 @@ issues is in the feed (`Tracker: …`) and in the evidence run's tracking proble
 
 **After a restart.** The web UI keeps a run's step issues with it as they are made, with the
 steps whose issues are still to make. A run that
-[goes on after its agent restarts](../README.md#plan-resume) uses the issues it had, those
+[goes on after its agent restarts](plans.md#plan-resume) uses the issues it had, those
 made late included, so none is made twice, and the tasks it sends carry them. It makes those
 still to make once GitHub allows it, looking first for any GitHub made meanwhile, and each
 follows its step from where it is, even one that ended before the restart. If the run ends
@@ -1183,10 +1512,121 @@ it with `track: #N`: a run closes only an issue it made. These stay as they are:
 - one whose step's work waits for a pull request the run didn't open;
 - one a person reopened after the run closed it.
 
+**Earlier runs that didn't pass.** Runs on the same issue, such as
+[Fix main first](fix-main-first.md)'s tries on a `P0` issue, each make step issues, and those of a
+run that failed or was cancelled would keep the issue from closing. So when a run that passed
+ends and its pull requests merged, it also closes as not planned the step issues still open
+that earlier ended runs on its issue (its `track: #N`, or an issue a step names with
+`issue=#N`) made, when those runs didn't pass (#2813). It works per issue (#2975): a plan
+finished only the issues of its work that are closed as completed once it passed, and a step
+issue closes only once the issue it was made for is finished so, by that plan or an earlier
+one. That issue is the earlier run's `track: #N`; for a run that made its own issue, it is
+every issue the run worked on (those its steps name with `issue=#N`), so its step issues wait
+until all of them are finished. A step with `issue=#N` works on #N itself, which stays as it
+is. A run with `track: #10` and a step on `issue=#20` loses its step issues once a later plan
+finishes #10, while the step issues of a run that made its own issue for #10 and #20 stay open
+until #20 is finished too. A plan that passes but leaves its issue open closes nothing. It
+leaves alone the runs it resumes, other runs that passed, a running plan's step issues, closed
+issues and sub-issues a person made. Each gets a comment naming the plan that did the work:
+
+```text
+⏭️ Plan 137 (run `20261206-101500-1a2b3`) passed and pull request #12 merged, doing the work plan 136 (run `20261205-235915-688d4`) was for. That run ended without finishing it, so its step `check` won't be done: this issue is closed as not planned.
+```
+
+Once every issue the earlier run worked on is finished, its issue, if the run made it, closes
+as completed when nothing under it is open, as below.
+
+**Left over from before the fix.** Runs that ended before the release that fixes #2813 left
+such step issues open, and issues *In progress* on the board after their plan ended. The first
+`proofkin tracker sync --profile boss` (or **Check now** on the **Tracker** card) after the
+upgrade cleans them up once: it closes those step issues as not planned, as above, and takes
+each open issue *In progress* that no running plan on this agent works on back to the status it
+had before its last plan (*Ready* if that isn't known), clearing its `Agent` field and, when
+its last plan is known, commenting what it merged and left. One that none of this agent's runs
+worked on but whose `Agent` names someone stays: it may be another agent's plan. It reports
+what it did in the feed
+(or the command's output). It is recorded in the profile's `tracker-cleanups.json` once it ran
+with no problem; after a problem, such as a run kept for a restart that can't be read (then it
+changes nothing), the next sync tries again. To run it again, remove `"2813"` from that file.
+
 A run's issue left open for its sub-issues is closed once they all are, checked every 10
 minutes by a running agent: the **Tracker** card lists it under *Left open until their
 sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
 be closed at once.
+
+### Leftover step issues, board status and new issues
+
+These rules keep the tracker true to the plans that ran
+([#2813](https://github.com/mcbelton/proofkin/issues/2813),
+[#2785](https://github.com/mcbelton/proofkin/issues/2785),
+[#2814](https://github.com/mcbelton/proofkin/issues/2814)).
+
+**A plan that finishes an issue's work closes that issue's leftovers from earlier runs.**
+Earlier runs on the same issue can leave step issues open: a step that failed, one skipped
+after another step failed, or one a later run superseded. They stay "back to do" and would keep
+the parent open for ever. When a plan passes with its pull requests merged and the issue they
+were for is closed as completed, the step issues earlier failed, skipped or superseded runs
+left for that issue are closed **as not planned**: those of runs tracked on it (`track: #N`),
+and those of runs that made their own issue once every issue they worked on is finished. Step
+issues still needed for another issue's work stay open, and a plan that passes but leaves its
+issue open, having done only part of the work, closes none. Each close gets a comment naming
+the plan that did the work, and the parent issue then closes as above
+([#2975](https://github.com/mcbelton/proofkin/issues/2975)).
+
+**A resolved incident closes with its stale step issues.** When a *Fix main first* incident is
+resolved and main is green again, its open step issues from failed or skipped runs close the
+same way, as not planned, with a comment naming the plan, and the incident's issue closes
+with them.
+
+**"In progress" means a plan works on the issue now.** When a plan ends and its issue stays
+open, because only part of it merged, the issue goes back to the board status it had before
+the plan started (*Ready* when that isn't known) and its *Agent* is cleared. A comment says
+what merged and what is left. It no longer shows *In progress* with an agent's name when no
+plan works on it.
+
+**One-time cleanup after an upgrade.** The first tracker sync after upgrading runs a one-time
+cleanup of the issues already stuck this way: leftover step issues of work another plan
+finished, and issues still *In progress* with no plan working on them. It runs on
+`proofkin tracker sync --profile boss` or the **Tracker** card's **Check now**, not on the
+running agent's periodic check. An issue *In progress* that none of this agent's runs worked
+on, but whose *Agent* names someone, stays as it is: on a board several agents share, it may be
+another agent's plan, running now.
+
+**A stopped plan's card leads with where its work is.** When a stopped run goes on in another
+plan, through a resume or a continuation (`base=`), its card's first line says so (*Its work
+goes on in plan 2393 · ship runs there on belton-cpc3-peer2*). How it stopped (*Earlier, ship
+was cancelled by you at 11:08 PM.*) is history under it, and the step's chip reads *in plan
+2393*, goes to that plan, and has a ring instead of a coloured dot on the old card. A failed
+run is *No longer needed* when later plans on its issues (its `track: #N`, and those its steps
+name with `issue=#N`) passed with their pull requests merged and closed every one of them as
+completed: the plans the tracker names when it closes the run's leftover step issues. Its card
+says which issues and plan (*No longer needed: #2698
+fixed by plan 2312 (#2707)*), keeps its evidence and leaves *Needs you*. **Resume…** then asks
+first. While some of its issues are still open, it stays in *Needs you*, **Resume…** doesn't
+ask first, and its card says which a later plan finished (*#10 finished by plan 2312 (#2707);
+still to do: #20*) (#2975). An issue another plan finished is said with that plan (*#15 by
+another plan*). Nothing changes in what the runs did or keep.
+
+**Issues filed outside Proofkin reach the board.** Each time the tracker looks, the tracked
+repository's open issues filed since its last look, such as ones made with `gh issue create`,
+go on the board as *Ready*, so **Board items** lists them. Only issues filed by the tracker's
+account or by someone who can push to the repository (its owner, members and collaborators)
+go on it: an issue anyone else files, as anyone can on a public repository, stays off the
+board, and **Add existing issues** with its number adds it. The first look after linking only
+notes where it is. `proofkin tracker link <owner/repo> --new-issues label:<name>` narrows this
+to issues with that label, and `--new-issues off` turns it off.
+
+**Add existing issues asks what to add.** It says first how many items it will add, and
+offers:
+
+- the open issues that aren't on the board (the default);
+- the issue numbers you type, such as `2804, 2805`, and only those (the `numbers` of
+  `POST /api/tracker/add`);
+- everything: every issue and pull request.
+
+While it runs, it shows its progress (*Added 182 of 410…*) and keeps going if you leave the
+page. When it ends, the result stays, and it says what was added: *Added 410 items: 7 open
+issues to Ready, 403 closed ones to Done.*
 
 ## Slow work and overload
 
@@ -1207,7 +1647,7 @@ machine `id`, oldest first, each dated by the boss's clock (`at_ms`).
 
 The web UI's **Peers** list and `/peers` show the same; `proofkin machines --profile boss`
 prints each machine's last hour as charts with its checks' typical costs (see
-[Machine telemetry](../README.md#machine-telemetry)). A check that takes most of a machine's
+[Machine telemetry](accounts-and-profiles.md#machine-telemetry)). A check that takes most of a machine's
 memory shows there as its peak memory.
 
 - **Task slots** are per agent: a serving agent runs 2 tasks at a time and queues the rest.
@@ -1221,7 +1661,7 @@ memory shows there as its peak memory.
 - A `perf` check runs alone: it waits until every check slot is free, takes them all, and
   the checks queued after it wait until it ends, so a busy machine can hold it back for a
   while. Quick checks that skip the queue aren't held back
-  ([Performance tests](../README.md#performance-tests-perf)).
+  ([Performance tests](commands.md#performance-tests-perf)).
 - So two workers on one machine don't double its builds: a squad picks the least loaded
   machine, and `checks_waiting` shows checks held back.
 - A machine's task budget (`PROOFKIN_MACHINE_TASKS` or `--machine-tasks`) caps the tasks of
@@ -1230,7 +1670,7 @@ memory shows there as its peak memory.
   an agent without one doesn't erase it ([what the card says](#a-machines-task-budget-and-the-bosss-proposals)).
   By the last report of any member on a machine, the boss places no squad step on an agent of
   a machine with no free slot while a member on another machine can take it, and moves none
-  there, nor a pull request step's round ([more](../README.md#squads-and-plans)).
+  there, nor a pull request step's round ([more](plans.md#squads-and-plans)).
 - An agent in WSL counts with its Windows host's agents, against the budget they report, once
   they confirm it. One that says as it starts that bosses count it as a machine of its own
   says why: see [When it can't](wsl-host.md#when-it-cant).
@@ -1252,7 +1692,7 @@ What usually makes a pull request slow:
 ### A machine's task budget and the boss's proposals
 
 The boss reviews its peers' machines every minute and may propose a lower machine task budget
-for one under pressure ([capacity](../README.md#capacity)). Its card under **Connected peers**
+for one under pressure ([capacity](accounts-and-profiles.md#capacity)). Its card under **Connected peers**
 shows what it proposed and what you can do about it.
 
 | You see | What it means, and what to do |
@@ -1268,7 +1708,7 @@ shows what it proposed and what you can do about it.
 
 When a step's peer is busy or slow, or must go away, move the step: **Move to…** on its card
 (or **Move…** on its chip) opens **Move step**, where you pick a connected peer or squad that
-can run it in its folder ([more](../README.md#plan-move)). A step that hasn't started, or is
+can run it in its folder ([more](plans.md#plan-move)). A step that hasn't started, or is
 queued, just goes there, even to a peer it was on before, such as a member of its squad that
 turned it down. If that peer can't take it for another reason, the step fails saying why
 ([messages](#what-the-messages-mean)), not `<peer> is not connected`. A running step stops on
@@ -1296,7 +1736,7 @@ does (#1600):
   the step.*). Let it finish where it runs to keep its work.
 
 A pull request step moves once its pull request is open, and the peer it goes to takes the
-pull request over ([more](../README.md#plan-move-running)). A round in progress:
+pull request over ([more](plans.md#plan-move-running)). A round in progress:
 
 - **A review round or CI fix goes with the step.** Its peer stops the round and hands on what
   it changed and hadn't committed, as a patch from the commit it worked on (build and tool
@@ -1319,7 +1759,7 @@ anyway), the changes are over 4 MB, or either peer runs an older release.
 
 To move many steps at once, **Move to…** on a plan's card, or **Move its steps to…** on a
 peer's card (under **Details**), moves them all, the running ones now
-([more](../README.md#plan-move-all)).
+([more](plans.md#plan-move-all)).
 
 ## Plan check messages
 
@@ -1332,12 +1772,12 @@ The plan check runs as you type in the web UI and before a plan starts.
 | `step review checks the work of impl on the same peer (worker): name another peer, or use a squad` | A warning: a step that checks another step's work (`apply=`) runs on the peer that made it. Name another peer, or a squad. |
 | `step review checks the work of impl on the same peer (worker): only worker in #dev can run it` | A warning: the squad has only one member that can run the step, and it made the work. Add a member, or name another peer. |
 | ``it reviews the work with attempts=1: a whole-change review often passes its model's hour, and its run then goes on past it only once; give it `attempts=2` so its work goes on in another attempt`` | A note (`review-attempts`) on a review step (named `review`, `code-review`, `review-a` and the like, or its text starting with *Review*) with `verify=` checks and one attempt. The plan still runs. **Give it attempts=2**, or add `attempts=2` yourself. Drafted plans give such steps `attempts=2`. |
-| A note about a review step written as "change nothing" with `verify=` and `attempts=1` | A note: when its checks fail on the work it reviews, the plan sends that work back to the steps that made it, with the review's findings and the checks' output, then reviews it again, at most 2 times; after that the review fails and its card offers **Fix with these findings** and **Try again** ([more](../README.md#review-that-changes-nothing)). Findings it reports while its checks pass don't send the work back. Let the review fix what it finds and report what it changed, unless you want a report only. |
+| A note about a review step written as "change nothing" with `verify=` and `attempts=1` | A note: when its checks fail on the work it reviews, the plan sends that work back to the steps that made it, with the review's findings and the checks' output, then reviews it again, at most 2 times; after that the review fails and its card offers **Fix with these findings** and **Try again** ([more](evidence-driven-development.md#review-that-changes-nothing)). Findings it reports while its checks pass don't send the work back. Let the review fix what it finds and report what it changed, unless you want a report only. |
 | `it asks for runs on Linux, and no member of #devboxes runs Linux: w1 and w2 run Windows` | A warning: the step asks for runs on an operating system, and every member of its squad told the boss its OS, none of them that one. A step asks with `os=linux` (or `windows`, `macos`), or with a clear request in its text: an instruction to run, test, build, check or reproduce there (*Run the tests on Linux*, *then run 200-run loops on Linux and Windows*, *On macOS, run the e2e tests*), or a run passing there that the step waits for or must make true (*once the loops pass on Linux*, *the tests must pass on Windows*). A system only mentioned doesn't count: in a statement (*CI runs on Linux*, *fix the test that fails on Windows*), as what something is about (*the notes on Windows support*), in a sentence that says not to, or in backticks. On a sign-off, it names the squads of the steps it runs after (`no member of #devboxes, where the steps it checks run,`); on a step that names a peer, `no peer it may run on (w1)`. Peers on an older release tell no OS, and a squad with such a member gets no warning. | Add a member that runs that OS to the squad, or move that part to a step on such a peer. If the step doesn't need that OS, take out its `os=`, or reword the request. If the plan runs as it is and the steps report they couldn't run there, a delegated sign-off waits for you rather than send them back. |
 | `belton-devbox-ai is a personal machine, and folder 'app' there is a work repository (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines. Pin the step to a member on a managed machine.` On a machine not known to be managed it says `belton-devbox-ai is a machine not known to be managed, and …` and ends ``…Pin the step to a member on a managed machine, or, if belton-devbox-ai's machine is company-managed, run `proofkin agent device managed` there and start its agent again.`` For a step with Microsoft 365 content it says `…, and the step carries Microsoft 365 content: Microsoft 365 content stays on managed machines.`; for a step or sign-off given the results of a step in a work repository's folder, `…, and the step is given the results of step 'build' in folder 'app', a work repository's (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines.` | An error: the step is pinned to a member whose machine isn't company-managed, in a folder there that is a [work repository's](work-repositories.md#what-makes-a-repository-a-work-repository), it is given the results of a step in one (directly or through other steps, whatever its own folder), or it carries [Microsoft 365 content](work-repositories.md#microsoft-365-content). A fallback (`or #squad`) doesn't help: the pinned member is still refused. Pin the step to a member on a managed machine, or send it to a squad, whose placement skips such members. If the machine is company-managed, run `proofkin agent device managed --profile <its profile>` there, start its agent again, and check the plan again. |
 | `no online member of #devs that can run it is on a managed machine: belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines` | An error: the step goes to #devs (or `#any`) in a work repository's folder, it is given the results of a step in one, or it carries Microsoft 365 content, and every online member that can run it is on a machine that isn't company-managed, so placement would skip each. Bring a member on a managed machine online, add one to the squad, or, if a member's machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again. |
-| `Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proofkin-repos/alice/shop stays at commit 1a2b3c4, made 41 hours ago, not brought up to date with its repository: the update would overwrite its local changes` | A warning (`old_clone`): the boss couldn't bring its clone of the folder's repository up to date, so it read the clone's plan conventions and skills as they are. The plan still runs. In the clone, do what the reason says: stash the local changes (`git stash`); switch back to the linked branch (`it has branch … checked out, not main`); push the commits the repository hasn't, or move them to another branch (`its main has 2 commits the repository's hasn't`). For `couldn't fetch the repository's main`, check that the repository's host can be reached and that its account works: `proofkin github status --profile alice` names the profile's GitHub account, and a repository connected to an account of its own (on Azure Repos, every one) uses that account ([Repository accounts](repository-accounts.md#after-it-is-connected)). For `a task works in it now`, wait for the task to end. The next check brings the clone up to date ([the boss's linked clones](../README.md#linked-clones)). |
-| `it asks to change a path no task may change: config/.env.local may contain credentials. If it only reads or mentions the path, name it after "Read first:", "Follow" or "see"` | An error on a model step, so the plan doesn't start: its own words ask to change a path no task may change wherever it runs, and the reason is the one its task would be given: `<path> may contain credentials` (`.env` or a `.env.*` file, `*.pem`, an SSH key such as `id_ed25519` or anything under `.ssh`, in `.proofkin/` too), `<path> is tool configuration that could run code; edit it yourself` (`.git/hooks/pre-commit`, `.git/config` and the rest of `.git/`, `.vscode/`, `.github/hooks/`, `.mcp.json`, `.gitmodules` and the like) or `<path> is outside the workspace` (an absolute path, `~/…`, or a path `..` leads out of its folder). Such a name counts with or without an extension (#2443). The check counts the files a step changes as the overlap warnings do: a path counts only in a sentence that says the step changes it (*Change*, *Add … to*, *Edit*, *Remove … from* or *Create*, or a list under one), not where it says not to change it (*don't change X*, *leave X as it is*) or cites it (*as X asks*). If the step only reads or mentions the path (a test that `.proofkin/x.pem` stays refused, or *add `.env` to .gitignore*, say), put it after *Read first:*, *Follow* or *see*; otherwise make that change yourself, as no task may. A file in `.proofkin/` that isn't a credential file passes once the step names it as a file it changes ([more](../README.md#what-tasks-may-do)). |
+| `Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proofkin-repos/alice/shop stays at commit 1a2b3c4, made 41 hours ago, not brought up to date with its repository: the update would overwrite its local changes` | A warning (`old_clone`): the boss couldn't bring its clone of the folder's repository up to date, so it read the clone's plan conventions and skills as they are. The plan still runs. In the clone, do what the reason says: stash the local changes (`git stash`); switch back to the linked branch (`it has branch … checked out, not main`); push the commits the repository hasn't, or move them to another branch (`its main has 2 commits the repository's hasn't`). For `couldn't fetch the repository's main`, check that the repository's host can be reached and that its account works: `proofkin github status --profile alice` names the profile's GitHub account, and a repository connected to an account of its own (on Azure Repos, every one) uses that account ([Repository accounts](repository-accounts.md#after-it-is-connected)). For `a task works in it now`, wait for the task to end. The next check brings the clone up to date ([the boss's linked clones](lifecycle.md#linked-clones)). |
+| `it asks to change a path no task may change: config/.env.local may contain credentials. If it only reads or mentions the path, name it after "Read first:", "Follow" or "see"` | An error on a model step, so the plan doesn't start: its own words ask to change a path no task may change wherever it runs, and the reason is the one its task would be given: `<path> may contain credentials` (`.env` or a `.env.*` file, `*.pem`, an SSH key such as `id_ed25519` or anything under `.ssh`, in `.proofkin/` too), `<path> is tool configuration that could run code; edit it yourself` (`.git/hooks/pre-commit`, `.git/config` and the rest of `.git/`, `.vscode/`, `.github/hooks/`, `.mcp.json`, `.gitmodules` and the like) or `<path> is outside the workspace` (an absolute path, `~/…`, or a path `..` leads out of its folder). Such a name counts with or without an extension (#2443). The check counts the files a step changes as the overlap warnings do: a path counts only in a sentence that says the step changes it (*Change*, *Add … to*, *Edit*, *Remove … from* or *Create*, or a list under one), not where it says not to change it (*don't change X*, *leave X as it is*) or cites it (*as X asks*). If the step only reads or mentions the path (a test that `.proofkin/x.pem` stays refused, or *add `.env` to .gitignore*, say), put it after *Read first:*, *Follow* or *see*; otherwise make that change yourself, as no task may. A file in `.proofkin/` that isn't a credential file passes once the step names it as a file it changes ([more](security-model.md#what-tasks-may-do)). |
 
 ## After a deploy or upgrade
 
@@ -1360,7 +1800,7 @@ The plan check runs as you type in the web UI and before a plan starts.
   refused with **try again** after waiting 2 minutes is asked again by the boss after 30
   seconds, up to 3 times (**retry 1 of 3**). If the feed says **Stopped asking**, ask again
   once the other install has finished
-  ([more](../README.md#shared-install-upgrades)).
+  ([more](internet-p2p.md#shared-install-upgrades)).
 - **A pull request step waits for the member that holds its branch.** Only the member that
   made the branch can open its pull request. If that member isn't connected when the step's
   turn comes, or installs or restarts onto an upgrade, the step waits for it as a running step
@@ -1377,6 +1817,13 @@ The plan check runs as you type in the web UI and before a plan starts.
   the branch it holds from step review**, and the boss asks once the step has taken it. A
   request the member already had isn't taken back, and **Upgrade now** isn't held back: the
   step then waits for the member as above ([more](pull-request-branch-holder.md)).
+- **A peer that holds pull request branches upgrades between rounds.** Its pull request steps
+  don't hold it busy between their looks, so once no other task, round or check runs on it,
+  it upgrades, keeps its branches and resumes their rounds on the new version
+  ([more](pull-request-branch-holder.md#a-peer-that-holds-branches-upgrades-between-rounds)).
+  Until then a round on a peer older than its install's binary starts its checks tool from
+  the binary it runs from; where it can't, the round runs without the tool and says why
+  ([more](#a-step-or-round-without-the-checks-tool)).
 - **When a check fails, rule out the check itself first.** Run the same command by hand in
   the worker's clone. Look at its toolchain ([above](#a-worker-that-cant-build)), its time
   limit (`timed out after 1800s`) and whether the same commit passes CI, before you change
@@ -1385,8 +1832,8 @@ The plan check runs as you type in the web UI and before a plan starts.
 ## Reaching the web UI remotely
 
 The web UI listens on `127.0.0.1` only. From another device, reach it through a private
-tunnel and allow the tunnel's host name (see the README's
-[Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)):
+tunnel and allow the tunnel's host name (see
+[Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)):
 **Settings** › **Remote access (Dev Tunnel)** on this computer, or
 `proofkin ui tunnel setup|start|check --profile boss`, sets one up, hosts it and checks it.
 
@@ -1403,9 +1850,103 @@ tunnel and allow the tunnel's host name (see the README's
 | The page stays on **Connecting…**, with **Connected peers** empty and **Plans** on **Loading…** | The page opens once its live stream's headers arrive, and a proxy that holds a response's headers until its first body chunk (a Dev Tunnel's relay does) held them until the first event: up to 15 seconds, or longer when nothing happens. | Upgrade the agent. Every live stream now sends a first message as soon as it opens (the comment `: open` and `retry: 3000`), so the proxy passes the headers on and the page opens at once. |
 | The status pill says **Live updates delayed: refreshing every 10 s** | The live stream hasn't opened within 5 seconds, or sent nothing, not even its keepalive, for 30 seconds. The page reads the state every 10 seconds while the tab is shown and tries a new stream every 30 seconds. Through a Dev Tunnel that keeps saying so, the tunnel's port is likely wedged: its relay stops passing that port's streams on ([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)), and restarting the host or re-creating the port doesn't help. In the tab's developer tools (**Network**), `GET /api/state` answers but `GET /api/events` stays pending with no response headers. | Make a new tunnel (or a new port), then `proofkin ui hosts add <NEW_HOST> --profile boss` and `proofkin ui hosts remove <OLD_HOST> --profile boss`, and open the new address; for a tunnel set up under **Settings** › **Remote access**, **Replace** does it. Each open tab uses about 5 to 7 KB/s of the tunnel's monthly allowance (5 GB a month per user), so close tabs you don't use; the agent ends each live stream after 10 minutes (`PROOFKIN_UI_STREAM_SECS`) and an open page reopens it, so a closed tab's stream stops within that time. |
 | Through a Dev Tunnel the page says **Connecting…** and never asks for the GitHub sign-in (older versions) | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looked like one on the agent's computer and waited for the link. | On the agent's computer: `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. |
-| `403` page or `{"error": "This tunnel forwards the page as localhost. Run: devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged, then reload."}`, and the feed's `The web UI refused a tab forwarded for <host>: ...` | The same rewrite: a request with a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) whose `Host` isn't the host it was forwarded for. A proxy that names no forwarded host, or several that disagree, is refused the same way. | Run the `devtunnel port update` command the message gives, then reload. New tunnels: create the port with `--protocol http --host-header unchanged --origin-header unchanged` (see the README's steps). |
+| `403` page or `{"error": "This tunnel forwards the page as localhost. Run: devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged, then reload."}`, and the feed's `The web UI refused a tab forwarded for <host>: ...` | The same rewrite: a request with a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) whose `Host` isn't the host it was forwarded for. A proxy that names no forwarded host, or several that disagree, is refused the same way. | Run the `devtunnel port update` command the message gives, then reload. New tunnels: create the port with `--protocol http --host-header unchanged --origin-header unchanged` (see [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)). |
 
 MCP (`/mcp`), A2A (`/a2a`) and the agent card (`/.well-known/agent-card.json`) answer only
 at this computer's own address (`127.0.0.1:<port>` or `localhost:<port>`), never at an
 allowed host and never to a request a proxy forwarded: there they get `forbidden host` too.
 Connect other agents from the same computer.
+A refused request that sends a body of up to 64 KB has its body read before the `403`, so a
+proxy that passes the body on after the headers still gets the answer rather than a reset
+connection (#2977).
+
+## Troubleshooting
+
+For plan steps, resumes, pull requests, workers that can't build, slow builds (where a worker's
+work folders are, and the setup of a Windows worker), slow work and plan check messages, see
+[docs/troubleshooting.md](troubleshooting.md). This
+table covers install, sign-in and connection errors.
+
+| Symptom | Fix |
+| --- | --- |
+| `this proofkin was built from source` | Update it the way you built it, or use the [installer](install.md) to switch to a release binary. |
+| `vX.Y.Z has no SHA256SUMS` | This older release can't be checked by `--upgrade`. If you need that version, use the [installer](install.md). |
+| `vX.Y.Z has no attestation of who built it (ATTESTATIONS.jsonl)` | The release (or a mirror's copy of it) doesn't carry its release workflow's attestation, so upgrades refuse it. If it's an older release published before releases were attested, `proofkin --upgrade-unattested X.Y.Z` installs it after checking its `SHA256SUMS`; agents don't. A mirror must copy `ATTESTATIONS.jsonl` with the archives. See [who built a release](install.md). |
+| `vX.Y.Z's attestation doesn't show that owner/name's release workflow built it` | The attestation names another repository, workflow or tag, or doesn't verify with Sigstore's keys, so nothing was installed. A mirror's archives must be the original release's, with its attestations; anything else is not that repository's build. |
+| `vX.Y.Z's attestation names owner/name's release workflow, but this proofkin can't check it` | The attestation is from a transparency log, certificate authority or timestamp authority, or in a bundle format, newer than this binary knows, as after Sigstore rotates a key or changes how it logs. Nothing was installed. Install vX.Y.Z on that machine with the installer (`.\install.ps1 -Version vX.Y.Z`, or `PROOFKIN_VERSION=vX.Y.Z sh install.sh`); `proofkin --upgrade` works again after that. See [when Sigstore changes](install.md). |
+| `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
+| `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](install.md). |
+| `... is being upgraded by another proofkin process; try again` | Another proofkin process, such as another agent of the same install, was installing a release there. An agent a boss asked waits up to 2 minutes for it before it says this, and the boss then asks it again after 30 seconds, up to 3 times ([agents that share one install](internet-p2p.md#shared-install-upgrades)). If the feed says **Stopped asking**, or `proofkin --upgrade` said it, ask or run it again once the other install has finished. |
+| `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
+| `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](install.md) to install into a folder you own. |
+| `cargo` / `rustc` is not recognized | The terminal was opened before Rust was installed. VS Code terminals keep VS Code's old `PATH`, so **fully quit and reopen VS Code** (a new terminal tab is not enough), or use `.\scripts\p2p.ps1`, which reloads `PATH` itself. |
+| `error calling dlltool 'dlltool.exe': program not found` | GNU toolchain without MinGW-w64: do Option A step 3, then open a new terminal. |
+| `linker 'link.exe' not found` | MSVC toolchain without Build Tools: do Option B step 1, or switch with `rustup default stable-x86_64-pc-windows-gnu` and use Option A. |
+| `copilot-sdk` requires a newer rustc | `rustup update stable` |
+| `Copilot CLI not found` | Install the Copilot CLI and open a new terminal, or set `COPILOT_CLI_PATH`. |
+| `the Copilot CLI ... speaks protocol v5, but this proofkin speaks v4` | The Copilot CLI updated itself past the protocol this proofkin's Copilot SDK speaks. If it kept an earlier version that matches, agents use that one by themselves (`proofkin doctor` says which). Otherwise set `COPILOT_CLI_PATH` to a Copilot CLI that matches (e.g. `npm install -g @github/copilot@<version>`), or update proofkin when a release supports the new protocol. |
+| `the Copilot CLI ... speaks protocol v3, but this proofkin speaks v4` | The Copilot CLI, or the one `COPILOT_CLI_PATH` names (a pin to an old version), is older than the protocol this proofkin speaks. If another one here speaks v4, agents use it and the message says which; once the `copilot` on `PATH` does, remove `COPILOT_CLI_PATH`. If none does (`and no other Copilot CLI here does`), update the Copilot CLI (`winget upgrade GitHub.Copilot` or `npm install -g @github/copilot@latest`) or remove `COPILOT_CLI_PATH`. |
+| `bridge script ... not found` / `Cannot find package '@anthropic-ai/claude-agent-sdk'` | Run `npm install` in `bridge\`, or pass `--bridge`. |
+| `npm install` fails with `ERR_SSL_..._HANDSHAKE_FAILURE` | Your network blocks the public npm registry. Use your internal feed, e.g. `npm install --registry <feed-url>`. |
+| `Not logged in · Please run /login` (claude) | Sign the agent's profile in: `proofkin auth login claude --profile <profile>`. |
+| `401 Unauthorized` (codex) | Sign the agent's profile in: `proofkin auth login codex --profile <profile>`. |
+| `<provider> is not signed in for profile '<p>'` | The agent's profile has no account for that provider; run the printed `auth login` command. Agents never borrow the machine's global sign-in. |
+| `no GitHub CLI token for <user> on <host>` | Sign that account in to gh: `gh auth login --hostname <host>` (or `proofkin github login --new --host <host> --profile <p>`), then check `gh auth status`. |
+| `the GitHub account <user> can't use projects yet` | Its token lacks the `project` scope the tracker's board needs: **Grant access** on the Tracker card, or `proofkin github grant project --profile <p>`. |
+| `<repo> is a work repository (<why>), and this is a personal machine: work repositories stay on managed machines.` (or `a machine not known to be managed`) | `proofkin repo link`, `start`, `join`, `repo create` or Connect refused to clone a work repository (on a GitHub Enterprise host, on Azure Repos, or reached with an account you marked with `proofkin github work`) on a machine that isn't company-managed. Work on it from a member on a managed machine. If this machine is company-managed, run `proofkin agent device managed --profile <p>` and try again ([work repositories](work-repositories.md), [the messages](#what-the-messages-mean)). |
+| `Copilot rejected this profile's token` | The token is invalid, expired, or the account has no Copilot access. Sign in again with `auth login copilot`. |
+| Windows Firewall prompt on first run | Allow it for direct (faster) connections; if blocked, agents still connect through the relays. |
+| `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
+| `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
+| Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel). |
+| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one; for a tunnel set up under **Settings** › **Remote access**, its check says the relay wedged the port and **Replace** (`proofkin ui tunnel replace --yes`) does all of that. See [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel). |
+| A button stays busy and then says **The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.** | The browser keeps 6 connections to the agent for all its tabs, and held the request back for a free one ([#2020](https://github.com/mcbelton/proofkin/issues/2020)). Each shown Proofkin tab holds one for its live updates (a hidden tab holds none), as do other pages open on the same address. Close tabs you don't need, then try again. |
+| Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](internet-p2p.md#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
+| `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
+| `reached its limit of N tasks per hour` | Your agent sent the worker more tasks in the last hour than its owner allows you ([the hourly limit](internet-p2p.md#hourly-limit)). Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. A plan step refused this way doesn't fail: it waits for the worker's hour, or goes to a member with room ([members' hourly limits](plans.md#plan-hourly-limit)). |
+| `reached its cap of N tasks a day on <worker>'s accounts` | The worker's owner capped what your tasks may use of its accounts (tasks, tokens or premium requests, per day or month). Wait until the day or month the message names, or ask the owner to raise the cap (`proofkin peers caps <you> ...`). |
+| `GitHub's rate limit for <user>'s token is low` (or `ran out`) | The agent checks pull requests less often until the limit resets, then as before; nothing needs doing. If it happens often, fewer plans with pull requests at once, or another account for some of them, lower the calls ([GitHub's rate limits](accounts-and-profiles.md#github-rate-limits)). |
+| `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](internet-p2p.md#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |
+| `the agent's runtime recovered: the stall lasted 1 min 36 s of awake time` | The agent runs its tasks again after the stall above; nothing needs restarting. A stall is still a bug: report it with both lines, and if it happens again, [get a stack](#getting-a-stack-from-a-hung-agent) while it lasts. |
+| `the owner's agent closed this digital worker's input 30 s ago, and it hasn't stopped since: ending it` | In a digital worker's `agent.log`: its owner's agent stopped or ended, and the worker was stuck while it stopped, so it ended itself rather than run on without its owner ([Run by its owner](accounts-and-profiles.md#digital-workers)). Its owner's agent starts it again when it next starts, if it starts with it. If this keeps happening, report it with the lines before it. |
+| `export ordinal too large` when linking `iroh` (Windows GNU) | Keep the `[patch.crates-io]` entry for `vendor/iroh` in `Cargo.toml` (see [vendor/iroh/VENDORED.md](../vendor/iroh/VENDORED.md)). |
+
+### Getting a stack from a hung agent
+
+A stack shows where each of an agent's threads is stuck, which a restart loses. On Windows:
+
+1. **Dump the agent while it hangs.** In Task Manager, on the **Details** tab, right-click
+   the agent's `proofkin.exe` and choose **Create dump file**. Task Manager says where it
+   wrote the dump (`proofkin.DMP` in your `%TEMP%` folder). If several `proofkin.exe` are
+   running, right-click a column heading, choose **Select columns** and add
+   **Command line**: the agent is the one started with its options, such as
+   `--profile boss`. The one with `service run` is a sign-in service's supervisor, not the
+   agent.
+2. **Get the symbols of the same build.** Download `proofkin-<target>-symbols.zip` from the
+   [release](https://github.com/mcbelton/proofkin/releases) of the agent's version, for its
+   target:
+   `https://github.com/mcbelton/proofkin/releases/download/v<version>/proofkin-<target>-symbols.zip`.
+   The version is what `proofkin --version` says, unless you upgraded after the agent
+   started: it still runs the version the upgrade replaced
+   (`Upgraded proofkin <version> -> ...`). The target is `x86_64-pc-windows-msvc`, or on
+   Windows on Arm the one the installer downloaded (it said
+   `Downloaded proofkin-aarch64-pc-windows-msvc.zip (Arm64)`, or the x86_64 one). Unzip
+   its `proofkin.pdb` into a folder of its own, such as `C:\symbols\proofkin-<version>`.
+   Older releases have no symbols archive.
+3. **Read the stacks.** Install WinDbg (`winget install Microsoft.WinDbg`), open the dump
+   (**File** > **Start debugging** > **Open dump file**) and run in its command window:
+
+   ```text
+   .sympath+ C:\symbols\proofkin-<version>
+   .reload
+   .logopen C:\symbols\proofkin-stacks.txt
+   ~*k
+   .logclose
+   ```
+
+   `~*k` shows every thread's stack, with the agent's own functions as `proofkin!...`. If
+   they show as `proofkin+0x...` instead, the `proofkin.pdb` is from another version or
+   target: WinDbg takes only the one built with that `proofkin.exe`.
+4. **Report it** with `proofkin-stacks.txt` and the lines around the stall message (see
+   [#855](https://github.com/mcbelton/proofkin/issues/855)). Share the stacks, not the
+   dump: it holds the agent's memory, its tokens and keys too.

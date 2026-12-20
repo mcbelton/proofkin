@@ -108,9 +108,12 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   // Held and ready: who held it and since when, and Release hold… in that notice (#1198), not
   // in Hold merge's place next to Pause step. It says the boss merges it once the hold is
   // released and CI is green, never that it merges it once it's green (#2424), and that the time
-  // it stays held doesn't count against the step's timeout (#2607).
+  // it stays held doesn't count against the step's timeout (#2607). Its chip says it needs
+  // whoever holds it to release the hold (#2620).
   const ready = card.taskNode(step({ paused: holdBy }), true);
-  assert.match(ready.textContent, /Waiting for the merge hold to be released/);
+  const [chip] = findAll(ready, (n) => n.className?.split(" ").includes("status"));
+  assert.equal(chip.attrs["data-status"], "needs_you");
+  assert.match(ready.textContent, /Needs you for the merge hold to be released/);
   assert.doesNotMatch(ready.textContent, /merges it once it's green/);
   const [line] = held(ready);
   assert.equal(line.textContent,

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-AS-OWNER-RETARGET-DURING-READ",
+      "area": "pull-requests",
+      "claim": "On GitHub, the boss reads a ready pull request's files only while GitHub reports the same head, base branch, base commit and count of base-branch changes before and after the pages (#3366). A retarget and back during the read leaves both ends of the diff as they were but moves that count: the boss reads the files again rather than trusting pages that may list another target's files, so a .proofkin/ change is still left to its owner.",
+      "tests": [
+        "pull_reviews::owner_merge_rereads_files_after_a_retarget_and_back_during_the_read"
+      ]
+    },
+    {
+      "id": "MERGE-AS-OWNER-APPROVAL-REVISION",
+      "area": "pull-requests",
+      "claim": "An owner approval of a .proofkin/ change counts as already given only when it is for the same diff hash at the same head, base branch and base commit (#3366). An approval of the same change at another revision replaces the kept one, so a confirmation of the current card is never discarded in favor of an older approval that no longer confirms it.",
+      "tests": [
+        "lib::plan::controls::an_owner_approval_of_the_same_change_at_another_base_replaces_the_earlier_one"
+      ]
+    }
+  ]
+}

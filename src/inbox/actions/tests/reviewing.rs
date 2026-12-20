@@ -100,7 +100,7 @@ impl WebUi {
 }
 
 /// Links Alice's folders widgets and app to widgets and app, as `proofkin repo link` does.
-fn link(alice: &Alice) {
+pub(super) fn link(alice: &Alice) {
     let linked = |name: &str, host: &str, slug: &str| Repo {
         name: name.into(),
         slug: slug.into(),
@@ -123,7 +123,6 @@ fn link(alice: &Alice) {
 /// member.
 fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
     let text = web.plans()[n - 1].clone();
-    let plan = Plan::parse(&text).unwrap();
     let reviews = pr_review::task::Reviews::load(&alice.profile).unwrap();
     let review = reviews.reviews.iter().find(|r| r.plan == 6 + n as u64);
     let key = review.map(|review| review.key.clone()).unwrap_or_default();
@@ -140,6 +139,14 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         pull: None,
         built_on: None,
     };
+    plan_ends(alice, web, n, state);
+}
+
+/// Ends the plan `n` (from 1) that `web` started, as its web UI keeps a plan run that ended,
+/// its first step in `state`.
+pub(super) fn plan_ends(alice: &Alice, web: &WebUi, n: usize, state: StepState) {
+    let text = web.plans()[n - 1].clone();
+    let plan = Plan::parse(&text).unwrap();
     let record = RunRecord {
         id: format!("run-{}", 6 + n),
         boss: "alice".into(),
@@ -1512,9 +1519,9 @@ async fn a_reviews_findings_go_on_their_lines_as_threads_with_a_reply_and_no_app
 /// Proofkin approves only the head a review reviewed, and reviews a moved head again: once the
 /// pull request moved after its review ended, its run starts a review of the new head instead
 /// of proposing anything; and once it moved after the approval of the head reviewed was
-/// drafted, Alice's sign-off approves nothing, saying why, and the handler runs on the request
-/// again: it reviews the new head, and only then asks her to approve that one, which her
-/// sign-off approves.
+/// drafted, Alice's sign-off is refused as changed (#2623), approving nothing, saying why, and
+/// the handler runs on the request again: it reviews the new head, and only then asks her to
+/// approve that one, which her sign-off approves.
 #[tokio::test]
 async fn a_moved_head_is_reviewed_again_before_it_is_approved() {
     let squad = Squad::new(None);
@@ -1546,19 +1553,23 @@ async fn a_moved_head_is_reviewed_again_before_it_is_approved() {
     let drafted = did(&run, 1).change.unwrap();
     assert_eq!(drafted.at["head"], json!(moved(12)));
 
-    // It moved again once its approval was drafted: the sign-off approves nothing.
+    // It moved again once its approval was drafted: the sign-off is refused as changed since
+    // its card showed that head (#2623), and approves nothing.
     squad.github(|kept| kept["pulls"] = at(&third));
-    let failed = squad.sign_off(&run, 1).await.unwrap().acted.unwrap();
-    assert_eq!(failed.status, Status::Failed);
     let why = format!(
-        "Not made: the pull request moved since its review: its head is {}, not {}, so nothing \
-         was approved; its handler runs on the request again",
+        "the pull request moved since its review: its head is {}, not {}, so nothing was \
+         approved; its handler runs on the request again",
         &third[..12],
         &moved(12)[..12]
     );
-    assert_eq!(failed.ended.unwrap().text, why);
-    assert!(squad.gh_writes().is_empty());
+    let error = squad.sign_off(&run, 1).await.unwrap_err();
+    let refused = error.downcast_ref::<Refusal>().cloned();
+    assert_eq!(refused, Some(Refusal::Changed(why.clone())));
     let kept = squad.alice().runs().get(&run.id).cloned().unwrap();
+    let failed = did(&kept, 1);
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(failed.ended.unwrap().text, format!("Not made: {why}"));
+    assert!(squad.gh_writes().is_empty());
     assert!(kept.again.is_some(), "{kept:?}");
 
     // Its handler runs on the request again: it reviews the new head, then asks for that one.

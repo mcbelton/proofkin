@@ -95,8 +95,10 @@ function fakeWindow(hash = "") {
 
 // ---------- the work: each status, kinds, peers, repositories, priorities ----------
 const going = (status) => status === "running" || status === "waiting";
+// A task that failed is, as the agent sends it, one Clear finished keeps (its clear_keeps).
 const task = (id, status, more = {}) => ({
-  id, status, provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: NOW - 2 * HOUR + id * MINUTE,
+  id, status, ...(status === "failed" ? { clear_keeps: true } : {}),
+  provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: NOW - 2 * HOUR + id * MINUTE,
   finished_ms: going(status) ? undefined : NOW - HOUR + id * MINUTE, ...more,
 });
 const step = (id, plan, name, status, more = {}) => task(id, status, { plan, step: name, ...more });
@@ -150,6 +152,12 @@ function helperCases() {
     [[s("done")], "ended"],
     [[s("cancelled"), s("skipped")], "ended"],
     [[s("done", { paused: { step: true } })], "ended"],
+    // A failed step of a run still going that is tried again with no one asking leaves Needs
+    // you; one whose resume is only offered stays (#2961).
+    [[s("failed", { retry: { kind: "automatic" } }), s("running")], "running"],
+    [[s("failed", { retry: { kind: "queued" } }), s("waiting")], "waiting"],
+    [[s("failed", { retry: { kind: "offer" } }), s("running")], "needs"],
+    [[s("failed", { retry: { kind: "automatic" } }), s("failed"), s("running")], "needs"],
   ];
   for (const [steps, group] of cases) assert.equal(G.taskGroupOf(steps), group, JSON.stringify(steps));
 

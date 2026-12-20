@@ -117,7 +117,7 @@ async function refused(input, says) {
 }
 
 async function run() {
-  await page.loadOps();
+  await page.loadOps({ refresh: true });
   assert.equal(lines().length, 0);
 
   // The sizes sit under Where to look, labelled above, with their hints below.

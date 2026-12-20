@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "CHECKS-NOT-AFFECTED-SEE-THE-SIGNED-CHANGE-2884",
+      "area": "checks",
+      "claim": "Whether a check is not affected is decided on the change the step signs: a renamed file counts as both its old and its new path, so a Rust file renamed to Markdown still runs the Rust checks, and a check deps that updates Cargo.lock on a docs-only change makes the clippy it skipped run after it, never signed as not affected (issue #2884).",
+      "tests": [
+        "lib::check_scope::a_rust_file_renamed_to_markdown_still_affects_the_rust_checks",
+        "agents::a_docs_only_step_whose_deps_updates_cargo_lock_runs_clippy_after_it"
+      ]
+    },
+    {
+      "id": "FORCED-CHECK-PROVES-A-CLAIM-IN-THE-EDITOR-2884",
+      "area": "ui",
+      "claim": "The plan editor lets a step with force= and no verify= prove a claim, as its forced checks are its checks; a step with neither still can't (issue #2884).",
+      "tests": [
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
+      "id": "PROOF-TELLS-CHECKS-LEFT-TO-CI-FROM-NOT-AFFECTED-2884",
+      "area": "checks",
+      "claim": "The Proof in a pull request's description of a step none of whose checks ran says that it left some to the pull request's CI and the change touches none of the others' files when both happened, and that the change touches none of their files only when no check was left to CI (issue #2884).",
+      "tests": [
+        "lib::github::proof::the_proof_tells_checks_left_to_ci_apart_from_those_not_affected"
+      ]
+    }
+  ]
+}

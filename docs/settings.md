@@ -1,0 +1,87 @@
+# Settings: where a value comes from, its history and remote access
+
+Issue [#2622](https://github.com/mcbelton/proofkin/issues/2622), a follow-up of
+[#2565](https://github.com/mcbelton/proofkin/issues/2565). One change in **Settings** can
+alter what acts in your name, so Settings says where each value comes from, keeps a history of
+who changed it and lets you take a change back. This page describes three parts:
+
+- [Inherited, Modified and Reset](#inherited-modified-and-reset)
+- [The change history](#the-change-history)
+- [Remote access devices](#remote-access-devices)
+
+They follow guidelines 5.3, 5.7 and 5.8 of the
+[Settings guidelines](ux-guidelines.md#settings).
+
+## Inherited, Modified and Reset
+
+Wherever a value can be overridden (a repository's Inbox policies, a peer's allowlist, a
+folder's checks), the setting says in words where its value comes from:
+
+| It says | When |
+|---|---|
+| **Default: ask** | Nothing was set: the built-in default applies. |
+| **Inherited from Where CI's checks run** | The value comes from a wider setting, here the profile's **Where CI's checks run** for a folder without its own, and nothing was set for this one. |
+| **Set for this repository** | You set it for this repository, peer, folder, handler or agent. It is **Modified** when it differs from what it would otherwise get; a value set to that same value is not. |
+
+- **Each setting has its own Reset.** **Reset** removes only that override and the setting
+  goes back to what it inherits or to its default. It doesn't touch any other setting. A Reset
+  that lowers what is allowed applies at once; one that raises it, such as a repository's
+  `practice` back to the handler's `ask`, asks first and names the effect.
+- **Settings search has a Modified filter.** **Modified only**, under the search, lists only the
+  settings with a modified value, across every section, so you can see everything you changed
+  in one place. It combines with the search words.
+
+Which value wins when two settings disagree is stated by each setting, as before: the most
+specific scope for a preference, the most restrictive for a safety limit
+([the Settings guidelines](ux-guidelines.md#settings)).
+
+## The change history
+
+Handler policies, stand-in settings and instructions (with each place's brief) and allowlists
+keep a history of their changes. Each entry reads like *Changed by you yesterday, 09:00 · web
+UI*: who changed it (you, a peer by its name, or Proofkin), when, and where from (web UI, CLI,
+peer or automatic).
+
+- **It keeps the last 20 changes per setting, with no time limit.** An older entry is dropped
+  when a twenty-first change is made, and no entry is dropped because it is old.
+- **Each entry keeps the value before the change**, so the history can show what it was.
+- **Restore previous value** is offered only while that value still applies: on the setting's
+  last change, while the setting still has the value that change set. Once the setting has
+  changed again, an older entry has no Restore and says why. A restore made anyway, from an
+  older page, is refused and changes nothing. A restore is a change of its own, so it can be
+  restored in turn.
+- **Some restores are never offered, and the entry says why:** the change that added or removed
+  an Inbox handler (remove or add it instead), a place's brief once the stand-in no longer
+  listens there, and a peer's earlier name once another peer on the allowlist has it.
+- **A restore that gives more, or removes a peer, asks first:** earlier handler policies that
+  let it do more (say `auto` where it now practices), another person's peer getting full access
+  again, and restoring a peer's addition, which removes it from the allowlist.
+
+What the history records and shows is listed in
+[Trust, privacy and compliance](trust.md#settings-history-and-remote-access).
+
+## Remote access devices
+
+**Settings** › **Remote access** › **Signed-in devices** lists each device signed in to this
+agent's web UI, on this computer or from another place (see
+[Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)).
+Each browser tab signs in on its own, so a browser with two tabs open shows two rows. Each row
+shows:
+
+- the device's name, in Proofkin's own words from its browser, such as *Edge on Windows*;
+- when it was first seen and when it was last seen;
+- how it signed in: with the agent's link, or with GitHub as an account at an allowed host;
+- **This device**, on the row of the tab you are using now.
+
+Two buttons end a session, each asking first as it can't be undone:
+
+- **Revoke**, on every other row, ends that device's session on the server at once: its next
+  request is refused, and its open page stops updating, as its live connection closes. It has
+  to sign in again to come back. The list then shows what the agent says is left.
+- **Revoke all others** revokes every device but this one, including this browser's other tabs.
+  This device stays signed in, so you don't lock yourself out. A tab opened with the agent's
+  link isn't one of the devices: it says so, and it stays signed in whatever you revoke.
+
+Revoke ends a session only; it doesn't remove the tunnel's host or the allowed GitHub
+accounts, which stay as they are
+([troubleshooting](troubleshooting.md#reaching-the-web-ui-remotely)).

@@ -223,8 +223,8 @@ async function loadMergeFreezeSetting() {
     $("#plan-merge-freeze-error").textContent = err.message;
   }
   renderMergeFreezeSetting();
-  // The pull request steps' cards say every merge is held.
-  renderTasks();
+  // The pull request steps' cards say every merge is held; paused, Tasks draws on Resume.
+  if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks();
 }
 
 /** Holds every merge, or releases them after asking: the boss then merges each ready one. */
@@ -453,7 +453,9 @@ function lessonsCommit(sha) {
  * it is doing now (its worker and round, what the worker last said, and since when), or a
  * warning with why the boss stopped and what to do; the head the boss verified, the rounds in
  * a row that left it as it was and when the next one starts; and, where its owner approves the
- * merge, that the repaired head still needs their approval. None without a repair. */
+ * merge, that the repaired head still needs their approval; and, after the boss restarted
+ * (#2848), that its worker keeps the round running, waiting for the boss to come back, or that
+ * the boss rejoined it. None without a repair. */
 function lessonsRepairNodes(p) {
   const r = p.pull_request.repair;
   if (!r) return [];
@@ -462,14 +464,25 @@ function lessonsRepairNodes(p) {
   const since = stamp(r.at_unix * 1000);
   const said = r.progress ? `: ${r.progress}` : "";
   const blocked = r.state === "blocked";
+  const active = r.state === "assigned" || r.state === "running";
+  // After the boss's restart (#2848): its worker keeps the round running until the boss
+  // rejoins it there.
+  const restart = !active ? ""
+    : r.away_unix ? ` · ${r.worker} keeps it running, waiting for the boss to come back (since ${stamp(r.away_unix * 1000)})`
+    : r.rejoined_unix ? ` · rejoined after the boss restarted, ${stamp(r.rejoined_unix * 1000)}`
+    : "";
+  // A last round that acted on nothing used up no round (#3188): its blocker says how many did,
+  // and its row names none.
+  const after = r.idle ? "" : ` after ${round.toLowerCase()}`;
+  const ended = r.idle ? `${r.worker}'s round` : `${round} by ${r.worker}`;
   const status = blocked
-    ? [el("strong", { text: "Warning: " }), `left to you after ${round.toLowerCase()} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
-    : [{
+    ? [el("strong", { text: "Warning: " }), `left to you${after} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
+    : [({
       assigned: `${round}: sent to ${r.worker}, since ${since}`,
       running: `${round}: ${r.worker} repairing it${said}`,
-      ended: `${round} by ${r.worker} ended${said} · the boss checks its head when it next looks`,
-      waiting: `${round} by ${r.worker} ended${said}`,
-    }[r.state] ?? `${round} by ${r.worker}: ${r.state}`];
+      ended: `${ended} ended${said} · the boss checks its head when it next looks`,
+      waiting: `${ended} ended${said}`,
+    }[r.state] ?? `${round} by ${r.worker}: ${r.state}`) + restart];
   const head = ["Verified head ", lessonsCommit(r.head)];
   if (r.tries) {
     const most = limits ? ` of ${limits.tries}` : "";
@@ -494,8 +507,8 @@ function lessonsRepairNodes(p) {
 }
 
 /** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
- * who merges it and why it waits, Approve merge… when the boss asks, and Hold or Release…
- * unless its owner merges it. */
+ * who merges it and why it waits, Address now… while it needs a repair and none runs, Approve
+ * merge… when the boss asks, and Hold or Release… unless its owner merges it. */
 function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
@@ -515,6 +528,12 @@ function lessonsPullRow(p) {
     el("p", { class: "muted small", text: why.join(" · ") }),
     ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
+      lessonsRepairWanted(p) ? el("button", {
+        type: "button", class: "btn small", "data-repair-lessons": p.name,
+        "aria-label": `Address now… lessons pull request ${name}`,
+        ...drawnBusy(acting),
+        onclick: (e) => openLessonsRepair(p, e.currentTarget),
+      }, "Address now…") : null,
       pull.asking || approving ? el("button", {
         type: "button", class: "btn small", "data-approve-lessons": p.name,
         "aria-label": approving ? `Approving the merge of ${name}` : `Approve merge of ${name}`,
@@ -533,9 +552,9 @@ function renderLessonsPulls() {
   const list = $("#lessons-pulls");
   if (!list) return;
   // The button that has focus keeps it when the list is drawn again.
-  const focused = document.activeElement?.closest?.("[data-approve-lessons], [data-hold-lessons]");
-  const mark = focused && list.contains(focused)
-    ? (focused.hasAttribute("data-approve-lessons") ? "data-approve-lessons" : "data-hold-lessons") : null;
+  const marks = ["data-approve-lessons", "data-hold-lessons", "data-repair-lessons"];
+  const focused = document.activeElement?.closest?.(marks.map((m) => `[${m}]`).join(", "));
+  const mark = focused && list.contains(focused) ? marks.find((m) => focused.hasAttribute(m)) : null;
   const key = mark ? focused.getAttribute(mark) : null;
   list.replaceChildren(...(lessonsPulls === undefined ? [el("li", { class: "muted small", text: "Loading…" })]
     : lessonsPulls.length ? lessonsPulls.map(lessonsPullRow)
@@ -616,6 +635,169 @@ function holdLessonsPull(p, held) {
     request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/hold`, { method: "PUT", body: JSON.stringify({ held }) }],
     done: held ? `Held lessons pull request ${name}: the boss doesn't merge it until you release it`
       : `Released lessons pull request ${name}`,
+  });
+}
+
+// Address now (#2854, #2889): the lessons pull request whose repair round the worker picker
+// starts, the row's button that opened it, the peer that isn't its owner's own that the
+// confirmation asks about, and how many times the picker opened: an answer to a picker since
+// closed or opened again leaves the dialogs alone.
+const lessonsRepair = { pull: null, opener: null, worker: null, opened: 0 };
+
+/** Whether its owner may ask for a repair round of lessons pull request `p` now: the boss
+ * found it needs a repair when it last looked, nothing holds it, no round is sent or running,
+ * and it hasn't had its most rounds yet, whatever state its last one is in. The agent refuses
+ * in its own words otherwise. */
+function lessonsRepairWanted(p) {
+  const pull = p.pull_request;
+  const r = pull.repair;
+  if (!pull.repair_needed || pull.held) return false;
+  if (r && (r.state === "assigned" || r.state === "running")) return false;
+  const rounds = lessonsRepairLimits?.rounds;
+  return !(r && rounds && r.round >= rounds);
+}
+
+/** Peer `w` in the worker picker, as a choice: one that may repair it, one that isn't its
+ * owner's own but misses nothing else (they confirm it for this round), or, disabled, one that
+ * misses something else, with what in the agent's words. */
+function lessonsRepairChoice(w, checked) {
+  const folder = w.folder ?? "a folder linked to it";
+  const said = w.confirm ? `shares ${folder} but isn't yours: you confirm it for this round first` : w.said;
+  return el("label", { class: "check" },
+    el("input", {
+      type: "radio", name: "lessons-repair-worker", value: w.name,
+      checked: checked || undefined, disabled: !(w.eligible || w.confirm),
+    }),
+    el("span", {}, el("strong", { text: peerShown(w.name) }), ` ${said}`));
+}
+
+/** Opens the worker picker of lessons pull request `p` from `opener`, its row's Address now…:
+ * the workers that may repair it first, the first of them picked, then each other connected
+ * peer with the condition it misses. */
+function openLessonsRepair(p, opener) {
+  const pull = p.pull_request;
+  Object.assign(lessonsRepair, { pull: p, opener, worker: null, opened: lessonsRepair.opened + 1 });
+  $("#lessons-repair-h").textContent = `Address lessons pull request #${pull.number} of ${p.repository} now`;
+  $("#lessons-repair-why").textContent = pull.waiting ? `It waits: ${pull.waiting}` : "Its checks failed or a review asked for changes.";
+  const workers = p.workers ?? [];
+  const first = workers.find((w) => w.eligible);
+  $("#lessons-repair-workers").replaceChildren(...(workers.length
+    ? workers.map((w) => lessonsRepairChoice(w, w === first))
+    : [el("p", { class: "muted small", text: "None of your peers that could repair it is connected." })]));
+  $("#lessons-repair-error").textContent = "";
+  $("#lessons-repair-dialog").showModal();
+  ($("#lessons-repair-workers").querySelector("input:checked") ?? $("#lessons-repair-submit")).focus();
+}
+
+/** Starts a repair round on the picked worker: a peer that isn't its owner's own asks them
+ * first. */
+async function submitLessonsRepair(e) {
+  e.preventDefault();
+  const p = lessonsRepair.pull;
+  const button = $("#lessons-repair-submit");
+  if (!p || buttonBusy(button)) return;
+  const picked = $("#lessons-repair-workers").querySelector("input:checked");
+  const worker = picked ? (p.workers ?? []).find((w) => w.name === picked.value) : null;
+  if (worker && !worker.eligible && worker.confirm) {
+    openLessonsRepairConfirm(worker);
+    return;
+  }
+  await startLessonsRepair(worker?.name ?? null, false, button);
+}
+
+/** Asks its owner to confirm peer `w`, which isn't theirs, for this round: what it does with
+ * it, or Mark yours… on its allowlist entry. */
+function openLessonsRepairConfirm(w) {
+  const p = lessonsRepair.pull;
+  const peer = peerShown(w.name);
+  lessonsRepair.worker = w;
+  $("#lessons-repair-confirm-h").textContent = `Let ${peer} repair #${p.pull_request.number} of ${p.repository} though it isn't yours?`;
+  $("#lessons-repair-confirm-body").textContent = `${peer} isn't yours. For this round only, it pushes to the lessons pull request's branch with its own GitHub account, under the lessons-only scope checks and the merge gate. It gets no other round by itself.`;
+  $("#lessons-repair-confirm-ok").textContent = `Run this round on ${peer}`;
+  $("#lessons-repair-confirm-dialog").showModal();
+  $("#lessons-repair-confirm-cancel").focus();
+}
+
+/** Starts a repair round of the picker's lessons pull request on `worker` (null: the first
+ * that may), `confirm` once its owner confirmed a peer that isn't theirs, `button` busy
+ * meanwhile. Started, the dialogs close and its row follows the round as an automatic one; a
+ * refusal shows in the picker in the agent's words, and one that asks to confirm the peer opens
+ * the confirmation. Once the picker it was sent from closed, or opened again, its row still
+ * follows the round, and a refusal shows as a toast. */
+async function startLessonsRepair(worker, confirm, button) {
+  const p = lessonsRepair.pull;
+  const pull = p.pull_request;
+  const opened = lessonsRepair.opened;
+  const stale = () => opened !== lessonsRepair.opened || !$("#lessons-repair-dialog").open;
+  $("#lessons-repair-error").textContent = "";
+  let answer;
+  try {
+    answer = await busyButton(button, "Starting…", () => api(`/api/lessons/pulls/${pull.number}/repair`, {
+      method: "POST",
+      body: JSON.stringify({ repository: p.name, ...(worker ? { worker } : {}), ...(confirm ? { confirm: true } : {}) }),
+    }));
+  } catch (err) {
+    if (stale()) {
+      toast(err.message, "error");
+      return;
+    }
+    if (err.status === 409 && err.body?.confirm === true && worker && !confirm) {
+      openLessonsRepairConfirm((p.workers ?? []).find((w) => w.name === worker) ?? { name: worker });
+      return;
+    }
+    if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
+    $("#lessons-repair-error").textContent = err.message;
+    $("#lessons-repair-submit").focus();
+    return;
+  }
+  if (answer === undefined) return;
+  const started = answer.started;
+  const current = !stale();
+  if (current) {
+    if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
+    $("#lessons-repair-dialog").close();
+  }
+  toast(started
+    ? `Repair round ${started.round} of lessons pull request #${pull.number} of ${p.repository} started on ${peerShown(started.worker)}`
+    : `A repair round of lessons pull request #${pull.number} of ${p.repository} started`);
+  await loadLessonsPulls();
+  // Its row follows the round now, without Address now….
+  if (current && !$("#lessons-pulls").contains(document.activeElement)) $("#lessons-pulls-h").focus();
+}
+
+/** Mark yours…: opens the allowlist entry of the peer the confirmation asks about, on its "This
+ * is one of my own machines or agents" box, instead of running the round; the boss never marks
+ * it by itself. */
+function markLessonsRepairPeerYours() {
+  const w = lessonsRepair.worker;
+  const entry = (state.trusted ?? []).find((t) => t.id === w?.id) ?? (state.trusted ?? []).find((t) => t.name === w?.name);
+  const opener = lessonsRepair.opener;
+  $("#lessons-repair-confirm-dialog").close();
+  $("#lessons-repair-dialog").close();
+  if (!entry) {
+    location.hash = "#settings/peers";
+    return;
+  }
+  openGrantDialog(entry, opener?.isConnected ? opener : $("#lessons-pulls-h"));
+  $("#add-own").focus();
+}
+
+function initLessonsRepair() {
+  $("#lessons-repair-form").addEventListener("submit", submitLessonsRepair);
+  $("#lessons-repair-cancel").addEventListener("click", () => $("#lessons-repair-dialog").close());
+  $("#lessons-repair-confirm-cancel").addEventListener("click", () => $("#lessons-repair-confirm-dialog").close());
+  $("#lessons-repair-confirm-ok").addEventListener("click", (e) => startLessonsRepair(lessonsRepair.worker?.name, true, e.currentTarget));
+  $("#lessons-repair-confirm-mark").addEventListener("click", markLessonsRepairPeerYours);
+  // Back to the picker's button, or to the row's Address now… (drawn again by then, found by
+  // its folder), else the list's heading.
+  $("#lessons-repair-confirm-dialog").addEventListener("close", () => {
+    if ($("#lessons-repair-dialog").open) $("#lessons-repair-submit").focus();
+  });
+  $("#lessons-repair-dialog").addEventListener("close", () => {
+    const name = lessonsRepair.pull?.name ?? "";
+    const back = lessonsRepair.opener?.isConnected ? lessonsRepair.opener
+      : document.querySelector(`[data-repair-lessons="${CSS.escape(name)}"]`) ?? $("#lessons-pulls-h");
+    back?.focus();
   });
 }
 
@@ -908,9 +1090,104 @@ const CHECKS_PLACES = [
     hint: "By the recorded times of the worker's check and the CI job; CI while either is unknown." },
 ];
 let checksMode;
+/** Where Where CI's checks run comes from, and each folder's own (#2622): `origin` and `folders`
+ * ({ folder, mode, origin }) as /api/plans/checks answers them; null from an agent that serves
+ * none. */
+let checksOrigins = null;
 let savingChecks = false;
 
+/** A place of CI's checks in words: "on the worker". */
+function checksPlaceWords(mode) {
+  return CHECKS_PLACES.find((p) => p.mode === mode)?.short ?? originValueWords(mode);
+}
+
+/** Keeps what /api/plans/checks answered: the mode, and where it and each folder's come from. */
+function checksApply(answer) {
+  checksMode = answer.mode;
+  if (answer.origin || Array.isArray(answer.folders)) {
+    checksOrigins = { origin: answer.origin ?? null, folders: answer.folders ?? [] };
+  }
+}
+
+/** Draws where Where CI's checks run comes from, with its Reset, and each folder's (#2622): its
+ * place, which a menu sets for that folder alone, where it comes from and its Reset. A busy
+ * button keeps its focus: they are drawn again once its save has ended. */
+function renderChecksOrigins() {
+  const own = $("#plan-checks-origin");
+  const list = $("#plan-checks-folder-list");
+  if (!own || !list || own.querySelector("[data-busy]") || list.querySelector("[data-busy]")) return;
+  const line = originLine(checksOrigins?.origin, {
+    name: "Where CI's checks run", say: checksPlaceWords, reset: (button) => resetChecksSetting(null, button),
+  });
+  own.replaceChildren(...(line ? [line] : []));
+  const folders = checksOrigins?.folders ?? [];
+  $("#plan-checks-folders").hidden = !folders.length;
+  list.replaceChildren(...folders.map(checksFolderItem));
+}
+
+/** Folder `f`'s row in Where CI's checks run: a menu of the places, its own checked, which sets
+ * that folder's alone, and where its place comes from, with its Reset. */
+function checksFolderItem(f) {
+  const label = `${f.folder}: ${checksPlaceWords(f.mode)}`;
+  const what = `Where steps in ${f.folder} run the checks its pull request CI also runs`;
+  const own = f.origin?.source === "set";
+  return el("li", { class: "checks-folder", "data-folder": f.folder },
+    menuButton({
+      id: `plan-checks-folder-${f.folder}`, label, ariaLabel: `${label}. ${what}`, title: what,
+      items: CHECKS_PLACES.map((p) => ({
+        text: p.text, hint: p.hint, checked: p.mode === f.mode,
+        onclick: () => (own && p.mode === f.mode ? undefined : changeFolderChecks(f.folder, p.mode)),
+      })),
+    }),
+    originLine(f.origin, {
+      name: `Where CI's checks run for ${f.folder}`, say: checksPlaceWords, reset: (button) => resetChecksSetting(f.folder, button),
+    }));
+}
+
+/** Sets `folder`'s own Where CI's checks run to `mode`, over the profile's: its button says
+ * "Saving…" meanwhile, keeping its focus, and a refusal shows under the card. */
+async function changeFolderChecks(folder, mode) {
+  const button = document.getElementById(`plan-checks-folder-${folder}`);
+  if (!button || buttonBusy(button)) return;
+  savingChecks = true;
+  $("#plan-checks-error").textContent = "";
+  button.setAttribute("aria-label", `Saving…. Where steps in ${folder} run the checks its pull request CI also runs`);
+  try {
+    await busyButton(button, "Saving…", async () => {
+      checksApply(await api("/api/plans/checks", { method: "PUT", body: JSON.stringify({ mode, folder }) }));
+    });
+  } catch (err) {
+    $("#plan-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    document.getElementById(`plan-checks-folder-${folder}`)?.focus();
+  }
+}
+
+/** Reset (#2622): takes away `folder`'s own Where CI's checks run, so that it inherits the
+ * profile's again; without a folder, gives the profile's its default. Applies at once: where the
+ * checks run gives no one more power. Focus goes to the menu of what was reset. */
+async function resetChecksSetting(folder, button) {
+  if (buttonBusy(button)) return;
+  savingChecks = true;
+  $("#plan-checks-error").textContent = "";
+  try {
+    await busyButton(button, "Resetting…", async () => {
+      checksApply(await api("/api/plans/checks/reset", { method: "POST", body: JSON.stringify(folder ? { folder } : {}) }));
+    });
+    toast(folder ? `Reset Where CI's checks run for ${folder}` : "Reset Where CI's checks run to its default");
+  } catch (err) {
+    $("#plan-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    (folder ? document.getElementById(`plan-checks-folder-${folder}`) : $("#plan-checks"))?.focus();
+  }
+}
+
 function renderChecksSetting() {
+  renderChecksOrigins();
   // A busy button (busyButton) keeps its focus: it is drawn again once its save has ended.
   if (buttonBusy($("#plan-checks"))) return;
   const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
@@ -929,8 +1206,8 @@ function renderChecksSetting() {
 
 async function loadChecksSetting() {
   try {
-    const { mode } = await api("/api/plans/checks");
-    if (!savingChecks) checksMode = mode;
+    const answer = await api("/api/plans/checks");
+    if (!savingChecks) checksApply(answer);
     $("#plan-checks-error").textContent = "";
   } catch (err) {
     $("#plan-checks-error").textContent = err.message;
@@ -947,7 +1224,7 @@ async function changeChecksSetting(mode) {
   button.setAttribute("aria-label", "Saving…. Where steps run the checks a folder's pull request CI also runs");
   try {
     await busyButton(button, "Saving…", async () => {
-      ({ mode: checksMode } = await api("/api/plans/checks", {
+      checksApply(await api("/api/plans/checks", {
         method: "PUT", body: JSON.stringify({ mode }),
       }));
     });

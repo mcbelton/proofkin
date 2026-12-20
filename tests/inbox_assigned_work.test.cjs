@@ -136,7 +136,7 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   // stands, its runs and looks, its next look and deadline (or when it ended, why and what
   // showed it), and Extend… and Stop while it follows.
   assert.deepEqual($("#inbox-assigned-follows").children.map((li) => li.dataset.follow), [following.id, done.id]);
-  assert.deepEqual(top(following.id), [`${following.what} until its pull request is merged`, "Following"]);
+  assert.deepEqual(top(following.id), [`${following.what} until its pull request is merged`, "Waiting", "Following"]);
   assert.equal(meta(following.id),
     `1 of 10 runs · 3 looks · looks next at ${following.next_ms} · last looked at ${following.looked_ms} · stops by at ${following.deadline_ms}`);
   assert.deepEqual(buttons(following.id), ["Extend…", "Stop"]);
@@ -326,7 +326,7 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   const stopped = { ...longer, status: "stopped", ended_ms: NOW + 3 * HOUR, why: "you stopped it" };
   release({ body: { follow: stopped } });
   await stopping;
-  assert.deepEqual(top(following.id), [`${following.what} until its pull request is merged`, "Stopped"]);
+  assert.deepEqual(top(following.id), [`${following.what} until its pull request is merged`, "Cancelled", "Stopped"]);
   assert.deepEqual(buttons(following.id), []);
   assert.equal(words($(`#inbox-assigned-f-${following.id}-error`)), "");
   assert.equal(document.activeElement, control(following.id, "what"));

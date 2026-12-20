@@ -1,5 +1,29 @@
 const fs = require("node:fs");
+const path = require("node:path");
 const args = process.argv.slice(2);
+// Files beside this script that log and steer it:
+//   calls.log  each call's arguments, a line each
+//   slow-gh    every call takes as many ms as the file says before it answers
+//   hosts.json what `gh auth status --json hosts` answers (no account without it)
+//   auth-status.json  the same, after the ms slow-auth-status says, as a slow CLI would take
+const file = (name) => path.join(__dirname, name);
+fs.appendFileSync(file("calls.log"), `${args.join(" ")}\n`);
+if (fs.existsSync(file("slow-gh"))) {
+  const ms = Number(fs.readFileSync(file("slow-gh"), "utf8"));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+if (args[0] === "auth" && args[1] === "status") {
+  if (fs.existsSync(file("auth-status.json"))) {
+    if (fs.existsSync(file("slow-auth-status"))) {
+      const ms = Number(fs.readFileSync(file("slow-auth-status"), "utf8"));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    }
+    console.log(fs.readFileSync(file("auth-status.json"), "utf8"));
+  } else {
+    console.log(fs.existsSync(file("hosts.json")) ? fs.readFileSync(file("hosts.json"), "utf8") : '{"hosts":{}}');
+  }
+  process.exit(0);
+}
 if (args[0] === "auth" && args[1] === "token") {
   console.log("fixture-account");
   process.exit(0);

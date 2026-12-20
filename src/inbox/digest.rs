@@ -164,7 +164,8 @@ pub struct Digest {
     pub since: u64,
     /// Whether `since` is the last digest's time, not a day before `at`.
     pub since_last: bool,
-    /// The requests that wait for the owner, asked last first, at most [`MAX_LISTED`].
+    /// The requests that wait for the owner, but those snoozed (#2621), asked last first, at
+    /// most [`MAX_LISTED`].
     pub waiting: Vec<Waiting>,
     /// How many wait in all.
     pub waiting_count: usize,
@@ -186,7 +187,7 @@ impl Digest {
         let mut waiting: Vec<Waiting> = Vec::new();
         let (mut arrived, mut fyi, mut untriaged) = (0, 0, 0);
         for request in &requests.requests {
-            if request.state == State::Ignored {
+            if request.put_away() {
                 continue;
             }
             let came = request.items.iter().any(|item| item.seen > since);
@@ -202,7 +203,7 @@ impl Digest {
             if request.state == State::New {
                 untriaged += 1;
             }
-            if request.state != State::Waiting {
+            if request.state != State::Waiting || request.snoozed_at(now).is_some() {
                 continue;
             }
             let place = request.places().into_iter().max_by_key(|place| place.at);

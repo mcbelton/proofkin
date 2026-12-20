@@ -352,7 +352,7 @@ impl TimeoutResumes {
         if self.resumed.contains_key(id) {
             return None;
         }
-        let more = cancelled.timeout.saturating_mul(2).min(MAX_TIMEOUT);
+        let more = cancelled.doubled();
         self.resumed
             .insert(id.to_owned(), (cancelled.timeout, more, cut));
         Some(more)
@@ -379,6 +379,12 @@ impl TimeoutResumes {
 }
 
 impl TimedOut {
+    /// Twice the timeout that cancelled it, at most the 7 days a `timeout=` may be: the timeout
+    /// it runs again with, by itself.
+    pub fn doubled(&self) -> u64 {
+        self.timeout.saturating_mul(2).min(MAX_TIMEOUT)
+    }
+
     /// What a failed step's `error` says of its timeout, if its timeout cancelled it.
     pub fn of_error(error: &str) -> Option<Self> {
         let said = error.lines().next()?.strip_prefix(TIMED_OUT)?;
@@ -1075,6 +1081,8 @@ mod tests {
                 url: url.into(),
                 number: 5,
                 head: "abc123".into(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
                 without_ci: None,
             }),
             waiting: Some(Waiting::Merge),

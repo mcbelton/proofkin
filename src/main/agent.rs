@@ -218,11 +218,16 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.task_ids = Some(profile.task_ids_path());
         // The steps its kept plan runs wait for at peers, which the web UI's runs go on with:
         // named to each peer as it connects, so the peer keeps them until the runs send them
-        // again, however long the restart takes (#1991).
+        // again, however long the restart takes (#1991). So are the lessons repair rounds its
+        // lessons pull requests wait for, until the boss rejoins them (#2848).
         if args.ui {
             config.kept_steps = proofkin::ui::kept_plan_steps(&profile.runs_in_progress_dir());
+            config.kept_repairs = proofkin::ui::kept_lessons_repairs(&profile);
         }
         config.pull_retries = Some(profile.clone());
+        // Its forward of each repository its pull request steps on peers need listens for them,
+        // and it sends them their events, so they start no forward of their own (#2803).
+        config.github_events = Some(proofkin::github_events::hub().clone());
         // An owner's agent publishes what their factory shares with peers (a worker owns none).
         if profile.config.owner.is_none() {
             config.publisher = Some(proofkin::factory::catalog::ProfilePublisher::new(
@@ -405,6 +410,11 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         );
         for (provider, account) in executor.accounts() {
             println!("  {provider}: {account} [profile '{}']", profile.name);
+        }
+        // Cargo can't start in its models' sandboxed shells where a toolchain home is a link
+        // the sandbox can't follow (#3343).
+        for home in proofkin::llm::policy::RustToolchain::unreachable_from_env() {
+            eprintln!("warning: {}", home.warning());
         }
         if args.serve {
             println!("folders shared with peers (each peer sees only those you granted it):");
@@ -651,7 +661,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             }
         },
     );
-    // The agent factory's releases waiting for sign-offs, and deployments for their canary.
+    // The agent factory's releases waiting for sign-offs, deployments for their canary, and
+    // watched agents for their failures.
     if profile.config.owner.is_none() {
         let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|name: &str| {
             println!("agent factory: {name} changed (proofkin factory show {name})")
@@ -661,6 +672,16 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             agent.clone(),
             changed.clone(),
         );
+        // Agents deleted from the web UI go for good once their Undo time ends, though it
+        // isn't shown this time.
+        tokio::spawn(proofkin::factory::lifecycle::purge_trash(
+            proofkin::factory::FactoryStore::of(&profile),
+        ));
+        // Failure observation reads records only: it needs no worker supervisor.
+        tokio::spawn(proofkin::factory::observe::drive(
+            profile.clone(),
+            changed.clone(),
+        ));
         if let Some(workers) = &workers {
             let host = Arc::new(proofkin::factory::deploy::Host {
                 owner: profile.clone(),
@@ -1102,15 +1123,15 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                             &squads_now,
                         ));
                     }
-                    problems.extend(
-                        proofkin::plan::conventions::Linked::of(&profile).departures(
-                            &plan,
-                            &peers,
-                            &squads_now,
-                            &skills,
-                            profile.config.plan_checks,
-                        ),
-                    );
+                    let conventions = proofkin::plan::conventions::Linked::of(&profile);
+                    problems.extend(conventions.check(
+                        &text,
+                        &peers,
+                        &squads_now,
+                        &skills,
+                        &|folder| profile.config.plan_checks_in(folder),
+                        None,
+                    ));
                     problems.extend(clones.problems());
                     for p in &problems {
                         println!(

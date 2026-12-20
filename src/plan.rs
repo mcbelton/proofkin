@@ -79,6 +79,7 @@ use crate::workiq::context::{ClientWork, GROUNDING_FALLBACK_NOTE, WorkContext};
 use crate::workiq::notice::Notifier;
 
 mod absences;
+pub mod agent_picks;
 mod away;
 mod checking;
 mod controls;
@@ -96,6 +97,7 @@ pub mod merge_queue;
 mod merges;
 mod network;
 mod os_runs;
+mod owner_merge;
 mod parsing;
 mod peer_approvals;
 mod peer_reviews;
@@ -103,8 +105,10 @@ mod placement;
 pub mod priority;
 mod prompts;
 mod pull_requests;
+pub mod releases;
 mod remakes;
 mod restarts;
+pub mod retry_now;
 mod review_fixes;
 mod rework;
 mod round_moves;
@@ -121,9 +125,9 @@ pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_folders, work_repo, work_repos};
 pub(crate) use controls::cancellation_text;
 pub use controls::{
-    HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunHolds, RunMoves,
-    RunPauses, StepMoved, StepStopped, control_reason, freeze_merges, move_refusal,
-    parse_move_target,
+    HoldTold, MoveAfter, MoveAsk, Moves, OwnerMergeApproval, Pause, Paused, RunCancellation,
+    RunHolds, RunMoves, RunPauses, StepMoved, StepStopped, control_reason, freeze_merges,
+    move_refusal, parse_move_target,
 };
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;
@@ -142,8 +146,10 @@ pub use priority::{
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
+pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
+pub use retry_now::{NotEligible, Retries, RunRetries};
 pub use review_fixes::FIX_ROUNDS;
 pub(crate) use review_fixes::{changes_nothing, findings, reports_only};
 pub(crate) use rework::applied_only;
@@ -329,6 +335,11 @@ pub struct Step {
     /// Owner-defined checks the peer's runtime runs after the model (`verify=a,b`).
     #[serde(default)]
     pub checks: Vec<String>,
+    /// Of its checks, those that run even on a change that touches none of the files they
+    /// check, which a worker otherwise signs as not affected without running them (`force=a,b`,
+    /// #2884): each is in [`Step::checks`] too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force: Vec<String>,
     /// Model attempts while checks fail or required work is missing (`attempts=N`).
     #[serde(default)]
     pub attempts: Option<u32>,
@@ -479,6 +490,12 @@ pub struct Step {
     /// runs one. It doesn't change where the step runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub os: Vec<String>,
+    /// Its task only reads (`access=read`): its member runs its model read-only in the
+    /// folder, whatever access you have there, with read tools only, no shell and no writes
+    /// (see [`crate::llm::LlmTask::read_only`]). Only members from
+    /// [`crate::llm::READ_ONLY_SINCE`] run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// A step pinned to a peer with no fallback squad of its own (#1943): while its peer is away
@@ -613,6 +630,12 @@ impl Step {
             && !self.is_workiq()
     }
 
+    /// The attempts its task makes: those its `attempts=` names, else a fan-in's default
+    /// (#2974). None: one.
+    pub(crate) fn task_attempts(&self) -> Option<u32> {
+        fan_in::attempts(self)
+    }
+
     /// Whether this is a `@workiq` step.
     pub fn is_workiq(&self) -> bool {
         self.target == Target::Workiq
@@ -705,6 +728,7 @@ impl Step {
             ("approve", self.approve),
             ("team", self.team.is_some()),
             ("claims=", !self.claims.is_empty()),
+            ("force=", !self.force.is_empty()),
             ("verify=", !self.checks.is_empty()),
             ("mcp=", !self.mcp.is_empty()),
             ("skill=", !self.skills.is_empty()),
@@ -1860,6 +1884,9 @@ pub struct RunContext {
     /// Where its owner, or a pinned step's fallback, moved steps that hadn't started (see
     /// [`Moves`]).
     pub moves: RunMoves,
+    /// The work its steps' timeouts cut short, and the failed steps its owner tried again now
+    /// (#2962, see [`retry_now`]).
+    pub retries: RunRetries,
     /// How long one minute of `move-after=` lasts (none: a minute); tests shorten it.
     #[doc(hidden)]
     pub fallback_minute: Option<Duration>,
@@ -1876,6 +1903,10 @@ pub struct RunContext {
     pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// The skills, with the factory, its pinned steps' releases are resolved with and checked
+    /// again with before each is sent (#3048), when it has no `owner_profile`: a team run's,
+    /// its leader's profile's, which prepared its plan.
+    pub skills: Option<crate::skills::Skills>,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,
@@ -2312,7 +2343,12 @@ mod tests {
         f.release(&second.id, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));
-        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let skills = Skills::new(dir.path().join("skills"))
+            .with_factory(f.store.clone())
+            .with_factory_owner({
+                let id = f.owner.public().to_string();
+                move || Ok(id.clone())
+            });
         assert!(
             skills
                 .agents()

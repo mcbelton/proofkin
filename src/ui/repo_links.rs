@@ -17,6 +17,9 @@ pub(super) async fn github_sign_in(
         "info",
         format!("Signed in to GitHub as {}@{}", login.0, login.1),
     );
+    // The Tracker card says whether the profile is signed in to GitHub.
+    s.tracker_state.changed();
+    s.start_changed();
     Ok(Json(json!({ "login": login.0 })))
 }
 
@@ -67,6 +70,7 @@ pub(super) async fn link_repo(
         ),
     );
     s.broadcast_peers();
+    s.start_changed();
     Ok(Json(json!({ "name": repo.name, "branch": repo.branch })))
 }
 
@@ -178,6 +182,7 @@ pub(super) async fn new_repo(
             let (granted, said) = new_repo_grant(&s, &me, &made.folder, &body.grant).await?;
             grant_folder(&s, &made.folder, &granted)?;
             s.broadcast_peers();
+            s.start_changed();
             let note: String = said.iter().map(|words| format!(" {words}.")).collect();
             (made, "this agent".to_owned(), note)
         }
@@ -346,6 +351,7 @@ pub(super) async fn unlink_repo(
         crate::github::unlink(&profile, &name, false).map_err(|e| bad_request(format!("{e:#}")))?;
     s.agent.set_shares(shares);
     s.system("info", format!("Unlinked {name} (the clone stays on disk)"));
+    s.start_changed();
     Ok(Json(json!({ "unlinked": name })))
 }
 
@@ -537,6 +543,7 @@ pub(super) async fn delete_task_branch(
         "info",
         format!("Deleted task branch {} of {}", q.branch, repo.slug),
     );
+    super::github::github_changed(&s).await;
     Ok(Json(json!({ "deleted": q.branch })))
 }
 

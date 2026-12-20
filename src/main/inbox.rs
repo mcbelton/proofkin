@@ -9,6 +9,7 @@ use proofkin::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State, WorkItems, digest, repos, view,
 };
 use proofkin::repo_account::RepoAccounts;
+use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
 pub(super) enum InboxCommand {
@@ -19,12 +20,13 @@ pub(super) enum InboxCommand {
 examples:
   proofkin inbox list --profile alice
   proofkin inbox list --state waiting --profile alice
+  proofkin inbox list --state done-elsewhere --profile alice
   proofkin inbox list --all --json --profile alice")]
     List {
         /// Only the requests in this state.
         #[arg(long, value_enum)]
         state: Option<StateArg>,
-        /// The ignored requests too.
+        /// The ignored requests, and those done elsewhere, too.
         #[arg(long)]
         all: bool,
         /// Print the requests, and how often triage was right per kind, as JSON.
@@ -53,7 +55,8 @@ examples:
         profile: ProfileArg,
     },
     /// Stop ignoring a request: it goes back to where its triage put it, or is triaged again
-    /// when it changed since.
+    /// when it changed since. Brings back a request done elsewhere the same way; it stays back
+    /// until something new happens to the pull request, issue or work item it is about.
     Unignore {
         id: String,
         #[command(flatten)]
@@ -705,6 +708,7 @@ pub(super) enum StateArg {
     Waiting,
     New,
     Triaged,
+    DoneElsewhere,
     Ignored,
 }
 
@@ -714,6 +718,7 @@ impl StateArg {
             Self::Waiting => State::Waiting,
             Self::New => State::New,
             Self::Triaged => State::Triaged,
+            Self::DoneElsewhere => State::DoneElsewhere,
             Self::Ignored => State::Ignored,
         }
     }
@@ -763,7 +768,7 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 .into_iter()
                 .filter(|r| match state {
                     Some(state) => r.state == state.state(),
-                    None => all || r.state != State::Ignored,
+                    None => all || !r.put_away(),
                 })
                 .collect();
             if json {
@@ -820,14 +825,24 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
         }
         InboxCommand::Unignore { id, profile } => {
             let profile = owners_profile(&profile.name)?;
+            let mut was = None;
             let requests = Requests::update(&profile, |requests| {
+                was = requests.get(id.trim()).map(|request| request.state);
                 requests.unignore(id.trim())?;
                 Ok(requests.clone())
             })?;
             let state = requests
                 .get(id.trim())
                 .map_or("gone", |request| view::state_name(request.state));
-            println!("request {} is no longer ignored: {state}", id.trim());
+            if was == Some(State::DoneElsewhere) {
+                println!(
+                    "request {} is back from done elsewhere: {state}; only a new change to what \
+                     it is about moves it again",
+                    id.trim()
+                );
+            } else {
+                println!("request {} is no longer ignored: {state}", id.trim());
+            }
         }
         InboxCommand::Retriage { id, profile } => {
             let profile = owners_profile(&profile.name)?;
@@ -1455,7 +1470,8 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
                 ..handler_change(settings, Cleared::default(), &made, &accounts)?
             };
             let handler = change.applied(made);
-            let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused)?;
+            let added = actions::handlers::add_by(&profile, handler, &builtins, &Origin::cli())
+                .map_err(refused)?;
             print_saved(&profile, "added", &added);
         }
         InboxActionCommand::Set {
@@ -1488,8 +1504,8 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
             if change == HandlerChange::default() {
                 bail!("give a setting to change (proofkin inbox action set --help lists them)");
             }
-            let set =
-                actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused)?;
+            let set = actions::handlers::set_by(&profile, &kind, change, &builtins, &Origin::cli())
+                .map_err(refused)?;
             print_saved(&profile, "changed", &set);
         }
         InboxActionCommand::Remove { kind, profile } => {
@@ -1497,7 +1513,9 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
             if Handlers::load(&profile)?.get(&kind).is_none() {
                 return Err(no_handler(&profile, &kind));
             }
-            let removed = actions::handlers::remove(&profile, &kind).map_err(refused)?;
+            let origin = Origin::cli();
+            let removed =
+                actions::handlers::remove_by(&profile, &kind, &origin).map_err(refused)?;
             println!(
                 "profile '{}': removed the handler '{}': its follows stop, and its runs stay in the Inbox until they expire",
                 profile.name, removed.kind
@@ -1512,7 +1530,11 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
 fn follow_refused(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<actions::Refusal>() {
         Some(actions::Refusal::Bad(field, why)) => anyhow!("--{field}: {why}"),
-        Some(actions::Refusal::Unknown(why) | actions::Refusal::Conflict(why)) => {
+        Some(
+            actions::Refusal::Unknown(why)
+            | actions::Refusal::Conflict(why)
+            | actions::Refusal::Changed(why),
+        ) => {
             anyhow!("{why} (proofkin inbox action follows list lists them)")
         }
         None => e,

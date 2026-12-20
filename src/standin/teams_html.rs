@@ -178,6 +178,96 @@ pub fn parts(html: &str) -> Vec<Node> {
     builder.finish().nodes
 }
 
+/// `text`, Markdown the owner wrote or a draft holds, as Teams HTML (#2825): converted with
+/// pulldown-cmark, each line break kept, a code block's lines included, then through the
+/// allowlist as [`parts`] puts it, a link kept only over http or https, and each `@` that
+/// could start a mention as a fullwidth `＠`. A script, an image, a `javascript:` link and the
+/// like go. None when nothing of a text with words in it is left: the caller posts it as
+/// plain text then.
+pub fn from_markdown(text: &str) -> Option<Vec<Node>> {
+    use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd};
+    let mut in_code = false;
+    let mut events = Vec::new();
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                in_code = true;
+                events.push(event);
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code = false;
+                events.push(event);
+            }
+            Event::Text(code) if in_code => {
+                for (at, line) in code.trim_end_matches('\n').split('\n').enumerate() {
+                    if at > 0 {
+                        events.push(Event::HardBreak);
+                    }
+                    events.push(Event::Text(CowStr::from(line.to_owned())));
+                }
+            }
+            Event::SoftBreak => events.push(Event::HardBreak),
+            event => events.push(event),
+        }
+    }
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, events.into_iter());
+    // pulldown-cmark ends each block's tag with a line break, which isn't text.
+    let nodes = parts(&html.replace(">\n", ">"));
+    let words = |nodes: &[Node]| !self::text(nodes).trim().is_empty();
+    (words(&nodes) || text.trim().is_empty()).then_some(nodes)
+}
+
+/// `text`, a template reply in plain text, as simple Teams HTML: each run of lines apart from
+/// the next by an empty line a paragraph, each line break in it a `<br>`, and the text
+/// escaped, its entities read first, as a plain reply escapes them (see
+/// [`super::text::plain_text`]).
+pub fn template_html(text: &str) -> String {
+    html(&template_nodes(text))
+}
+
+/// The nodes of [`template_html`].
+pub fn template_nodes(text: &str) -> Vec<Node> {
+    let text = text.replace("\r\n", "\n");
+    let mut nodes = Vec::new();
+    for paragraph in text.split("\n\n") {
+        let lines: Vec<&str> = paragraph
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let mut children = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            if at > 0 {
+                children.push(Node::element("br", Vec::new()));
+            }
+            children.push(Node::text(decode(line)));
+        }
+        nodes.push(Node::element("p", children));
+    }
+    nodes
+}
+
+/// `html`, a question's Teams HTML, as the owner's reading pane gets it (#2825): through the
+/// allowlist, a link kept only over http or https, a table's rows apart by line breaks and its
+/// cells by " | ", a mention as its text; scripts, styles, images, frames, event handlers and
+/// every other attribute gone. Its text stays as it was sent, hidden characters included, so
+/// the page reveals them. What the model reads of the question isn't this (see
+/// [`super::text::message_text`]).
+pub fn question_html(html_in: &str) -> String {
+    let none = HashSet::new();
+    let mut builder = Builder::new(&none);
+    builder.any_web_link = true;
+    builder.question = true;
+    for token in Tokens::new(html_in) {
+        builder.take(token);
+    }
+    html(&builder.finish().nodes)
+}
+
 /// `nodes` as HTML, as Teams gets it: text escaped, each tag as [`TAGS`] writes it.
 pub fn html(nodes: &[Node]) -> String {
     let mut out = String::new();
@@ -603,6 +693,14 @@ struct Builder<'a> {
     links: &'a HashSet<&'a str>,
     /// Whether any link over http or https is kept (for a reply already sanitized).
     any_web_link: bool,
+    /// Whether it reads a question for the owner to read (see [`question_html`]): its text
+    /// kept as sent, and a table's rows and cells apart.
+    question: bool,
+    /// In a question, the tables open, the rows begun so far in the innermost, and the cells
+    /// of the row begun.
+    tables: usize,
+    rows: usize,
+    cells: usize,
     root: Vec<Node>,
     open: Vec<Open>,
     /// The names of the dropped elements it is inside, innermost last.
@@ -615,6 +713,10 @@ impl<'a> Builder<'a> {
         Self {
             links,
             any_web_link: false,
+            question: false,
+            tables: 0,
+            rows: 0,
+            cells: 0,
             root: Vec::new(),
             open: Vec::new(),
             dropping: Vec::new(),
@@ -662,7 +764,9 @@ impl<'a> Builder<'a> {
         if !self.dropping.is_empty() || text.is_empty() {
             return;
         }
-        // Line breaks in HTML's text are spaces: only a <br> breaks a line.
+        // Line breaks in HTML's text are spaces: only a <br> breaks a line. In a question's
+        // <pre>, its line breaks and tabs stay.
+        let pre = self.question && self.open.iter().any(|open| open.tag == "pre");
         let chars: Vec<char> = text.chars().collect();
         let mut cleaned = String::with_capacity(text.len());
         let mut at = 0;
@@ -674,15 +778,18 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let c = chars[at];
-            cleaned.push(if c.is_control() || invisible(c) {
-                ' '
-            } else {
-                c
-            });
             at += 1;
+            if pre && c == '\r' {
+                continue;
+            }
+            let hidden = invisible(c) && !self.question;
+            let control = c.is_control() && !(pre && matches!(c, '\n' | '\t'));
+            cleaned.push(if control || hidden { ' ' } else { c });
         }
-        let cleaned = self.screen_links(&cleaned);
-        let cleaned = self.screen_mentions(&cleaned);
+        if !self.question {
+            cleaned = self.screen_links(&cleaned);
+            cleaned = self.screen_mentions(&cleaned);
+        }
         if !cleaned.is_empty() {
             self.here().push(Node::text(cleaned));
         }
@@ -771,10 +878,15 @@ impl<'a> Builder<'a> {
             self.note(Removed::Mention("<at>".to_owned()));
             return;
         }
+        if self.question && self.table_start(name) {
+            return;
+        }
         let tag = match name {
             "strong" => "b",
             "em" => "i",
             "tt" | "kbd" | "samp" | "var" => "code",
+            "table" if self.question => "p",
+            "pre" if self.question => "pre",
             name if BLOCKS.contains(&name) => "p",
             name => match TAGS.iter().find(|tag| **tag == name) {
                 Some(tag) => tag,
@@ -795,12 +907,12 @@ impl<'a> Builder<'a> {
                     None => {}
                 }
             }
-            "p" => {
+            "p" | "pre" => {
                 if self.open.last().is_some_and(|open| open.tag == "p") {
                     self.close_last();
                 }
                 if !void {
-                    self.open_element("p", None);
+                    self.open_element(tag, None);
                 }
             }
             tag if !void => self.open_element(tag, None),
@@ -838,10 +950,15 @@ impl<'a> Builder<'a> {
             }
             return;
         }
+        if self.question && self.table_end(name) {
+            return;
+        }
         let tag = match name {
             "strong" => "b",
             "em" => "i",
             "tt" | "kbd" | "samp" | "var" => "code",
+            "table" if self.question => "p",
+            "pre" if self.question => "pre",
             name if BLOCKS.contains(&name) => "p",
             name => match TAGS.iter().find(|tag| **tag == name) {
                 Some(tag) => tag,
@@ -852,6 +969,50 @@ impl<'a> Builder<'a> {
             while self.open.len() > at {
                 self.close_last();
             }
+        }
+    }
+
+    /// In a question, takes the start tag `name` of a table's part: a table is one paragraph,
+    /// each row after its first starts on a line of its own, and each cell after its row's
+    /// first starts with " | "; a paragraph in a table goes, keeping its text. Whether it took
+    /// it, so nothing else opens.
+    fn table_start(&mut self, name: &str) -> bool {
+        match name {
+            "table" => {
+                self.tables += 1;
+                self.rows = 0;
+                self.cells = 0;
+                self.tables > 1
+            }
+            "tr" => {
+                if self.rows > 0 {
+                    self.here().push(Node::element("br", Vec::new()));
+                }
+                self.rows += 1;
+                self.cells = 0;
+                true
+            }
+            "td" | "th" => {
+                if self.cells > 0 {
+                    self.here().push(Node::text(" | "));
+                }
+                self.cells += 1;
+                true
+            }
+            name => self.tables > 0 && (name == "p" || BLOCKS.contains(&name)),
+        }
+    }
+
+    /// In a question, takes the end tag `name` of a table's part, as [`Builder::table_start`]
+    /// takes its start: whether it took it, so nothing else closes.
+    fn table_end(&mut self, name: &str) -> bool {
+        match name {
+            "table" => {
+                self.tables = self.tables.saturating_sub(1);
+                self.tables > 0
+            }
+            "tr" | "td" | "th" => true,
+            name => self.tables > 0 && (name == "p" || BLOCKS.contains(&name)),
         }
     }
 
@@ -1076,5 +1237,77 @@ mod tests {
         assert_eq!(parts[0]["tag"], "p");
         assert_eq!(parts[0]["children"][0]["tag"], "b");
         assert_eq!(parts[5]["children"][0]["children"][0]["href"], SOURCE);
+    }
+
+    /// The owner's Markdown becomes the Teams HTML the sanitizer allows (#2825): a numbered
+    /// list, bold, italics, code, a code block's lines, a line break and a link over https
+    /// kept; a script, an image, an event handler and a `javascript:` link gone.
+    #[test]
+    fn markdown_becomes_sanitized_teams_html() {
+        let markdown = "Steps:\n\n1. **Open** the `release` page\n2. Read [the plan](https://\
+                        wiki.contoso.com/plan)\nthen ask *Dana*\n\n```\nfirst line\nsecond \
+                        line\n```\n\n<script>alert(1)</script>\n\nHi ![logo](https://tracker.\
+                        example/t.png)[bad](javascript:alert(1)) <span onclick=\"x()\">there\
+                        </span>";
+        let nodes = from_markdown(markdown).unwrap();
+        assert_eq!(
+            html(&nodes),
+            "<p>Steps:</p><ol><li><b>Open</b> the <code>release</code> page</li><li>Read <a \
+             href=\"https://wiki.contoso.com/plan\">the plan</a><br>then ask <i>Dana</i></li>\
+             </ol><p><code>first line<br>second line</code></p><p>Hi bad there</p>"
+        );
+        assert_eq!(from_markdown("<script>alert(1)</script>"), None);
+        assert_eq!(from_markdown("   "), Some(Vec::new()));
+    }
+
+    /// A template reply in plain text becomes simple Teams HTML: a paragraph for each run of
+    /// lines, its line breaks as `<br>`, its entities read and the text escaped again.
+    #[test]
+    fn a_template_reply_is_simple_html() {
+        assert_eq!(
+            template_html("Alice's stand-in (AI)\r\n\r\nShe is out.\nLine &amp; <two>\n\n\n"),
+            "<p>Alice's stand-in (AI)</p><p>She is out.<br>Line &amp; &lt;two&gt;</p>"
+        );
+    }
+
+    /// A question's Teams HTML, for the owner's reading pane, keeps its formatting and its text
+    /// as sent, hidden characters and web addresses included; a table's rows go on lines of
+    /// their own and its cells apart by " | "; scripts, styles, images, event handlers and a
+    /// mention's tag go.
+    #[test]
+    fn a_questions_html_keeps_its_formatting_inert() {
+        let question = "<p>Hi <at id=\"0\">Alice</at>, <strong>is</strong> it <a \
+                        href=\"https://wiki.contoso.com/x\" onclick=\"y()\">ready</a>?</p>\
+                        <img src=\"https://tracker.example/t.png\" onerror=\"z()\">\
+                        <script>alert(1)</script><style>p { color: red }</style>\
+                        <table><tr><th>Step</th><th>Owner</th></tr><tr><td><p>Build</p></td>\
+                        <td>Dana</td></tr></table><ul><li>one</li></ul>\
+                        <p>See www.example.com\u{200B}now <a href=\"javascript:alert(2)\">\
+                        here</a></p>";
+        assert_eq!(
+            question_html(question),
+            "<p>Hi Alice, <b>is</b> it <a href=\"https://wiki.contoso.com/x\">ready</a>?</p>\
+             <p>Step | Owner<br>Build | Dana</p><ul><li>one</li></ul><p>See \
+             www.example.com\u{200B}now here</p>"
+        );
+    }
+
+    /// A question's block code keeps its line breaks and indentation, sanitized again as it
+    /// is served; a reply's <pre> stays a paragraph, its lines joined.
+    #[test]
+    fn a_questions_block_code_keeps_its_lines_and_indentation() {
+        let question =
+            "<p>Why does this fail?</p><pre><code>fn main() {\r\n\tok();\n}</code></pre>";
+        let shown = question_html(question);
+        assert_eq!(
+            shown,
+            "<p>Why does this fail?</p><pre><code>fn main() {\n\tok();\n}</code></pre>"
+        );
+        assert_eq!(question_html(&shown), shown);
+        let reply = html(&parts("<pre>a\n\tb</pre>"));
+        assert!(
+            reply.starts_with("<p>a") && !reply.contains(['\n', '\t']),
+            "{reply}"
+        );
     }
 }

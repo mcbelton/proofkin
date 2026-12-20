@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-CONTEXT-MAIL-RECIPIENTS",
+      "area": "stand-in",
+      "claim": "Draft context, mail recipients (#2826): a mail reply's draft gets only the conversation's mails each of the reply's recipients was on (as their sender, or on their To or Cc line), and its line says how many it left out. It answers the newest of those from someone else than the owner, else the item's own mail, so it never quotes a mail one of its recipients wasn't on, by auto neither. Without recipients nothing is read. A chat action's mail reply moves to a newer mail only when each of its recipients was on it and whom it goes to stays the same.",
+      "tests": [
+        "lib::draft_context::a_reply_reads_only_the_mails_each_of_its_recipients_was_on_and_none_without_any",
+        "lib::inbox::actions::acting::a_mail_reply_by_auto_never_quotes_a_mail_its_recipient_was_not_on",
+        "lib::inbox::actions::acting::a_mail_reply_answers_a_newer_mail_that_copied_its_sender"
+      ]
+    }
+  ]
+}

@@ -1,8 +1,23 @@
 // ---------- health and knowledge ----------
 const INCIDENT_TEXT = { opened: "Incident opened", tsg: "TSG", assessed: "Debugging agent", learned: "Learned a TSG", escalated: "Needs a person", resolved: "Resolved" };
 
-async function loadOps() {
-  const ops = await api("/api/ops");
+/** Loads the health dashboard and knowledge. The agent answers from them as it last worked them
+ * out (#3180): with none yet, they are asked for again soon, and an `ops` event says when they
+ * change. After an action that changed them, `settle` waits for the agent to work them out
+ * again; `refresh` asks it to now. */
+async function loadOps({ settle = false, refresh = false } = {}) {
+  // How often, and how many times, the dashboard is asked for again while the agent works it out.
+  const settleMs = 300;
+  const settleTries = 50;
+  let ops = await api(refresh ? "/api/ops?refresh=1" : "/api/ops");
+  for (let tries = 0; (settle || refresh) && ops.state_refreshing && tries < settleTries; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, settleMs));
+    ops = await api("/api/ops");
+  }
+  if (ops.state_at_ms === null) {
+    setTimeout(() => loadOps().catch(() => {}), settleMs);
+    return;
+  }
   state.ops = ops;
   $("#incident-count").textContent = ops.open_incidents;
   $("#incident-count").classList.toggle("alert", ops.open_incidents > 0);
@@ -80,7 +95,7 @@ function renderMonitors() {
       el("span", { class: "dot", "aria-hidden": "true" }),
       el("span", { class: "name", text: m.name }),
       el("span", { class: "muted small", text: [what, numbers].filter(Boolean).join(" · ") }),
-      el("span", { class: `status ${cls}`, text: label }),
+      el("span", { class: `tag ${cls}`, text: label }),
       el("button", {
         type: "button", class: "icon-btn", title: `Remove monitor ${m.name}`, "aria-label": `Remove monitor ${m.name}`,
         onclick: () => removeMonitor(m.name),
@@ -163,7 +178,7 @@ async function removeMonitor(name) {
   if (!ok) return;
   try {
     await api(`/api/monitors/${encodeURIComponent(name)}`, { method: "DELETE" });
-    await loadOps();
+    await loadOps({ settle: true });
     // Its row (and the button that removed it) is gone: focus stays in the panel.
     $("#add-monitor-btn").focus();
     toast(`Monitor ${name} removed`);
@@ -179,7 +194,7 @@ function monitorFolder() {
 
 async function openMonitorDialog() {
   // Fresh: a check may have been added in a terminal since.
-  await loadOps().catch(() => {});
+  await loadOps({ refresh: true }).catch(() => {});
   $("#monitor-form").reset();
   $("#monitor-error").textContent = "";
   $("#monitor-name").removeAttribute("aria-invalid");
@@ -375,7 +390,7 @@ async function submitKbImport(e) {
     } else {
       toast(`Imported ${res.topic} from Microsoft 365: ${counts}${fallback || notes ? `.${fallback}` : ""}${notes ? ` ${notes}` : ""}`);
     }
-    await loadOps().catch((err) => toast(err.message, "error"));
+    await loadOps({ settle: true }).catch((err) => toast(err.message, "error"));
   } catch (err) {
     // The route words its error to follow a colon; here it is a sentence of its own.
     const message = asSentence(err.message);
@@ -886,7 +901,7 @@ async function deleteTopic(topic, res, button) {
     ? `Deleted topic ${topic}: the stand-in topic${one ? "" : "s"} ${andList.format(silenced)} only take${one ? "s" : ""} messages until you change ${one ? "it" : "them"}`
     : `Deleted topic ${topic}`);
   if (typeof loadStandin === "function") loadStandin().catch(() => {});
-  await loadOps().catch((err) => toast(err.message, "error"));
+  await loadOps({ settle: true }).catch((err) => toast(err.message, "error"));
   if (refocus) $("#kb-import-btn").focus();
 }
 

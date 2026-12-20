@@ -294,10 +294,18 @@ pub(super) async fn start_seen(
         run_id,
         agent,
         Some(store),
-        info,
+        &with_runs(profile, info),
     )
     .await
     .map(Some)
+}
+
+/// `info`, naming `profile`'s saved runs if it doesn't name any (see [`PlanInfo::runs`]).
+fn with_runs(profile: &Profile, info: &PlanInfo) -> PlanInfo {
+    PlanInfo {
+        runs: info.runs.clone().or_else(|| Some(profile.runs_dir())),
+        ..info.clone()
+    }
 }
 
 /// [`start`] with `api` and `config` and where to save waiting issues, if any, for a run
@@ -401,7 +409,7 @@ pub(super) async fn resume_seen(
         agent,
         Some(store),
         tracked,
-        info,
+        &with_runs(profile, info),
     )
     .await
     .map(Some)
@@ -499,6 +507,7 @@ pub(super) async fn take_up_seen(
     let place = guard::Place::of_config(&config);
     guard::at_start(profile, plan, &place, &info.repos, seen).await?;
     let api = config.api(profile).await?;
+    let info = &with_runs(profile, info);
     take_up_with(api, config, plan, run_id, agent, Some(store), tracked, info)
         .await
         .map(Some)
@@ -599,9 +608,19 @@ async fn taken_up(
     let (plan_issues, comments) =
         texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
     let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
+    // Where its issue was before it set it In progress, as kept: it is In progress now.
+    let before = match &tracked.status_before {
+        Some(name) => Some(name.clone()).filter(|name| !name.is_empty()),
+        None => run_issue
+            .status
+            .clone()
+            .filter(|name| !tracker.status_is(name, Status::InProgress)),
+    };
+    let (working, previous) = Working::hold(&tracker, run_issue, before);
     let mut run = Run {
         issue: StepIssue::from(run_issue),
-        previous: run_issue.status.clone(),
+        previous,
+        working,
         own_issue: made_by_a_run(run_issue),
         continues: tracked.continues,
         texts,
@@ -622,6 +641,7 @@ async fn taken_up(
         late: Late::default(),
         refs: IssueRefs::default(),
         kept: Kept::default(),
+        completed: Vec::new(),
     };
     run.seed_record().await;
     if let Some(late) = &tracked.late {
@@ -769,6 +789,64 @@ mod tests {
             }),
             ..PlanInfo::default()
         }
+    }
+
+    /// #2813: the status an issue had before its plan started (Backlog) is kept with the
+    /// run's saved state, so a plan that goes on after its agent restarted, finding the issue
+    /// In Progress, still puts it back to Backlog, with no agent, when it ends with the issue
+    /// open.
+    #[tokio::test]
+    async fn an_issue_in_backlog_before_its_plan_goes_back_to_backlog_when_it_ends_open() {
+        let fake = Fake::ready(&[FakeIssue {
+            number: 10,
+            open: true,
+            body: "Small findings, one sub-issue each.".into(),
+            status: Some("Backlog".into()),
+            item: Some("PVTI10".into()),
+            ..FakeIssue::default()
+        }]);
+        // A repository of its own: claims are per process, and tests run at once.
+        let repo = TrackerConfig {
+            repo: "acme/backlog".into(),
+            ..config()
+        };
+        let text = "track: #10\nnotes @worker Write the release notes";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), repo.clone(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.status(10).as_deref(), Some("In Progress"));
+        let tracked = tracking.tracked.clone();
+        assert_eq!(tracked.status_before.as_deref(), Some("Backlog"));
+
+        // The agent restarts, and the run goes on.
+        let Tracking { tx, task, .. } = tracking;
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(fake.working.runs(&repo.host, "acme/backlog", 10), 0);
+        let resumed = resume_with(
+            fake.clone(),
+            repo,
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &tracked,
+            &PlanInfo::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fake.status(10).as_deref(), Some("In Progress"));
+        assert_eq!(fake.agent(10).as_deref(), Some("boss"));
+        resumed.update("notes", &done("worker", None));
+        let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let ended = resumed.finish(&record).await;
+        assert!(ended.problems.is_empty(), "{:?}", ended.problems);
+        assert!(fake.open(10));
+        assert_eq!(fake.status(10).as_deref(), Some("Backlog"));
+        assert_eq!(fake.agent(10), None);
     }
 
     #[test]

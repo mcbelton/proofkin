@@ -482,10 +482,12 @@ async fn a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_t
         .iter()
         .map(|c| (c.tool.as_str(), c.purpose.as_str(), c.outcome.as_str()))
         .collect();
+    // The reply's draft read its chat first (#2826), which the fake answers with 404.
     assert_eq!(
         purposes,
         [
             ("ask", "chat-ask", "ok"),
+            ("fetch", "chat-action", "ok"),
             ("create_entity", "chat-action", "ok")
         ]
     );
@@ -501,14 +503,15 @@ async fn a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_t
     }
     let (_, usage) = owner.call("GET", "/api/workiq", Value::Null).await;
     assert_eq!(
-        usage["usage"]["today"], 2,
-        "the ask and the change: {usage}"
+        usage["usage"]["today"], 3,
+        "the ask, the chat's read and the change: {usage}"
     );
     owner.agent.shutdown().await;
 }
 
 /// An edit changes the draft and its digest: the Send of what the card showed before doesn't
-/// sign off what it is now, and sends nothing; a Send of the edited draft makes it.
+/// sign off what it is now, and sends nothing, nor does a Send naming no digest, both refused
+/// as changed (#2623); a Send of the edited draft makes it.
 #[tokio::test]
 async fn an_edited_draft_needs_a_new_sign_off() {
     let (home, bin, state) = (temp(), temp(), temp());
@@ -532,6 +535,13 @@ async fn an_edited_draft_needs_a_new_sign_off() {
     assert_eq!(status, 409, "{refused}");
     let why = refused["error"].as_str().unwrap();
     assert!(why.contains("changed since its card showed it"), "{why}");
+    assert_eq!(refused["reason"], "changed", "{refused}");
+    let (status, unnamed) = owner.act(&id, &card, "/make", json!({})).await;
+    assert_eq!(
+        (status, &unnamed["reason"]),
+        (409, &json!("changed")),
+        "{unnamed}"
+    );
     assert!(
         writes(state.path()).is_empty(),
         "the old sign-off sent nothing"
@@ -752,7 +762,8 @@ async fn a_replys_card_shows_the_mail_it_answers_as_work_iq_reads_it() {
     assert_eq!(
         reads,
         [json!(
-            "/me/messages/AAMkAnaMail?$select=subject,from,toRecipients,ccRecipients"
+            "/me/messages/AAMkAnaMail?$select=subject,from,toRecipients,ccRecipients,\
+             conversationId"
         )]
     );
     let calls = read(&profile.dir.join(FILE)).unwrap();

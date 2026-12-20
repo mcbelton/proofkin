@@ -58,7 +58,7 @@ The three names go together. Each is 3 to 63 letters, digits, `-`, `_` or `.`, s
 letter or a digit; anything else is refused and nothing changes. Waking a stopped Dev Box
 ([#886](https://github.com/mcbelton/proofkin/issues/886)) needs to know which one a member is:
 the boss's owner turns it on for each member with `proofkin peers devbox-wake NAME on`, and
-[the README](../README.md#waking-a-members-dev-box) says when the boss wakes it, how often, and
+[Internet P2P](internet-p2p.md#waking-a-members-dev-box) says when the boss wakes it, how often, and
 what the step's card says.
 
 ## What a member tells its bosses
@@ -70,7 +70,7 @@ The member's hello carries both, each with how the member knows it: `found` on t
   nothing.
 - Its Dev Box goes only to a boss that gets its machine's readings: your own bosses always,
   another person's only once the owner shares them (`proofkin peers machine-readings <name> on
-  --profile P`, [Another person's peers](../README.md#another-persons-peers)). Another person's
+  --profile P`, [Another person's peers](internet-p2p.md#another-persons-peers)). Another person's
   boss so learns whether the machine is managed, not which Dev Box it is.
 
 The boss keeps what each allowlisted peer last told in its allowlist, so it knows while the

@@ -435,16 +435,12 @@ function developStartedAs(messages, item) {
   return null;
 }
 
-/** How plan `plan` stands, from its steps in Tasks: running, failed, cancelled or done; gone
- * when Tasks no longer has it (cleared). */
+/** How plan `plan` stands, from its steps in Tasks: the worst of their statuses (the closed set,
+ * ui/app/12-status.js); gone when Tasks no longer has it (cleared). */
 function developPlanStatus(plan, tasks) {
   const steps = (tasks ?? []).filter((t) => t.plan === plan);
   if (!steps.length) return "gone";
-  const any = (...statuses) => steps.some((t) => statuses.includes(t.status));
-  if (any("running", "waiting")) return "running";
-  if (any("failed")) return "failed";
-  if (any("cancelled")) return "cancelled";
-  return "done";
+  return statusRollUp(steps.map(statusOfTask)).worst;
 }
 
 /** Why the owner can't send to the lead now, in plain words; "" when they can. `where`: where
@@ -827,6 +823,7 @@ function renderDevelop() {
   renderDevelopTurn();
   renderDevelopUsage();
   renderDevelopFeed();
+  if (typeof renderDevelopFactory === "function") renderDevelopFactory();
   if (typeof updateComposer === "function") updateComposer();
 }
 
@@ -1378,12 +1375,15 @@ function renderDevelopMade() {
   const plans = made.plans.map(({ plan }) => {
     const status = developPlanStatus(plan, state.tasks);
     const gone = status === "gone";
+    const steps = gone ? [] : state.tasks.filter((t) => t.plan === plan);
     return el("li", { class: "develop-chip" },
       gone ? el("span", { text: `Plan ${plan}` }) : el("button", {
         type: "button", class: "btn link", "aria-label": `Show plan ${plan} in Tasks`,
         onclick: () => developShowPlan(plan),
       }, `Plan ${plan}`),
-      el("span", { class: `status ${gone ? "skipped" : status}`, text: gone ? "cleared from Tasks" : STATUS_TEXT[status] ?? status }));
+      gone ? el("span", { class: "muted small", text: "cleared from Tasks" }) : statusNode(status),
+      // Its steps rolled up in words, shown, not only on hover: "1 running · 1 done".
+      gone ? null : el("span", { class: "muted small", text: statusRollUp(steps.map(statusOfTask))?.text ?? "" }));
   });
   $("#develop-made-list").replaceChildren(...issues, ...plans);
 }
@@ -1459,7 +1459,9 @@ function renderDevelopFeed() {
   }
   const nearEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
   const keys = developKeys(messages);
-  const wanted = new Set(keys);
+  // The Factory's suggestion for the session's work (ui/develop-factory.js, #3047), among them.
+  const factory = typeof developFactoryKey === "function" ? developFactoryKey(session) : null;
+  const wanted = new Set(factory ? [...keys, factory] : keys);
   for (const child of [...feed.children]) {
     const key = child.getAttribute("data-key");
     if (!key || !wanted.has(key)) {
@@ -1488,6 +1490,7 @@ function renderDevelopFeed() {
       added = true;
     }
   });
+  if (factory && developFactoryFeed(feed, session, keys)) added = true;
   if (added && nearEnd) feed.scrollTop = feed.scrollHeight;
 }
 
@@ -2552,7 +2555,7 @@ function developWaitingNode(w) {
   return el("li", { class: "task develop-waiting", id: head, tabindex: "-1" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", id: `${head}-h`, text: `${w.live_checks ? "Live checks: run" : "Runs"} once ${w.waits_for}` }),
-      el("span", { class: "status waiting", text: "Waiting" })),
+      statusNode("waiting")),
     el("p", { class: "task-meta" },
       `${w.summary} · kept by the lead session “${w.session_title || "Untitled"}” · `,
       el("time", { text: stamp(w.created_ms) })),
@@ -2702,4 +2705,5 @@ function initDevelop() {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
   }
   $("#plan-editor-page").addEventListener("close", developEditorClosed);
+  if (typeof initDevelopFactory === "function") initDevelopFactory();
 }

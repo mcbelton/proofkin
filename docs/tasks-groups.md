@@ -12,7 +12,7 @@ In this order:
 
 | Group | What is in it |
 |---|---|
-| **Needs you** | A failed step; or one still going that is paused (by you, or by its peer), has its merge held, waits for a sign-off or question for you, or whose plan's start waits on a failed wait or an overlap with other work. |
+| **Needs you** | A failed step, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished) or its run still goes on and an automatic resume or one you queued follows it (**Try again when the run stops**, #2961; a step that timed out after making progress can also **Try again now**, #2962, and runs again at once inside its run); or one still going that is paused (by you, or by its peer), has its merge held, waits for a sign-off or question for you, or whose plan's start waits on a failed wait or an overlap with other work. |
 | **Running** | Work a model or check is doing now. |
 | **Waiting** | Queued, or waiting for other plans, pull requests, GitHub, a free slot or folder. |
 | **Ended** | Done, cancelled or resumed. Work that ended before today (by your clock) is in **Ended before today** inside it. |
@@ -25,6 +25,50 @@ Each group's heading is a button that collapses or expands it, with its count: *
 or *Running 1 of 3* while the filters or the find hide some. A group they hide all of says
 so ("None shown: the filters or the find hide them."). What you collapse is kept per
 profile in the browser's storage; **Ended before today** starts collapsed.
+
+## The statuses on a card
+
+Each card, step and feed line shows its status as one chip from a closed set, worst first:
+**Failed**, **Timed out**, **Lost contact**, **Needs you**, **Cancelling…**, **Paused**,
+**Running**, **Waiting**, **Resumed**, **Cancelled**, **Skipped** and **Done**. Each has one
+word, one icon and one color, the same in Tasks, the feed, the Inbox and the plan's cards, and
+the icon and the word stay in forced colors. The table, with what each means, is in the
+[UX guidelines](ux-guidelines.md#components) (#2620).
+
+- **Paused** (it resumes) is apart from **Skipped** (it won't run).
+- **Timed out** (its `timeout=` stopped it) and **Lost contact** (its peer went away, and its
+  work may run still) are never shown as **Failed**.
+- **Cancelling…** shows until every peer running the work confirms the stop. A peer that went
+  away can't confirm, so it isn't waited for, and the run ends as **Cancelled** after 20 s
+  without an answer.
+- A plan's card rolls its steps up worst first, with counts in words: "1 failed · 2 need you ·
+  5 done".
+- What a waiting step waits for is beside its chip, in words (the chip **Waiting**, then "on
+  GitHub").
+
+## What needs you: the strip
+
+A strip above **Tasks** and the [Inbox](inbox.md) says "2 need you" (#2619). It pins each step
+or request that waits for you (a sign-off, a merge hold, a question) and says what it is, where,
+why and since when. An item stays in it until it is resolved, and can't be dismissed. The
+**Needs you** group below holds the same work with the rest of Tasks' cards.
+
+A screen reader hears what enters and leaves the strip, such as "Needs you now: Passkey
+review." Once the page has loaded, nothing is said until the tasks, approvals and Inbox have all
+been read, so what already waited isn't read out (#3142). One announcement names at most three
+items and counts the rest: "Needs you now: A; B; C; and 7 more." "No longer needs you" does the
+same. The status line sits outside the panes, so it is heard while the tasks pane is collapsed,
+and the collapsed pane's head shows the count, such as "2 need you"; that button expands the
+pane at the strip (#3142).
+
+## Live updates
+
+**Pause live updates** (`aria-pressed`) pauses the feed, Tasks and the run stats: while paused it
+reads "Paused · 3 updates waiting", and nothing moves. A live part (the feed, Tasks, the evidence
+runs) says "Live · updated just now", then the time. When the event stream drops, its cards
+stay and each part says "Last seen 12:04", under one "Reconnecting…" banner that clears itself.
+A tab that was hidden refetches when it comes back, and says "Live · updated just now". A part
+whose peer was lost says **Lost contact**, never **Failed**.
 
 ## Filters and sorts
 
@@ -54,16 +98,17 @@ them as they are.
 
 The find's matches apply on top of the filters. **Select failed** and **Clear finished** act
 on the cards shown: while some are hidden, the head says so ("Clears the 2 finished shown; 3
-more are hidden and stay", "1 failed hidden"), Select failed ticks only the failed cards shown
-and says how many more are hidden, and Clear finished clears only the done and cancelled
-cards shown, at once, with an **Undo** that says how many more are hidden and stay, for ten
+more are hidden and stay", "1 failed hidden"), Select failed ticks only the cards shown whose
+status is Failed (not those that timed out or lost contact) and says how many more are hidden,
+and Clear finished clears only the done and cancelled cards shown, keeping those that failed,
+timed out or lost contact, at once, with an **Undo** that says how many more are hidden and stay, for ten
 minutes. **Clear selected** clears what you ticked, the same way.
 
 ## Links to a card
 
 The links that go to a card in Tasks (a plan's chips and **Show its task** in the Plans view,
-a lead session's plans and steps, *Resumed in plan N*, *Continued in plan N* and *Builds on plan
-N's run*, a tracker item's plan, the task **Ask
+a lead session's plans and steps, *Resumed in plan N*, *Continued in plan N*, *Its work goes on
+in plan N* and *Builds on plan N's run*, a tracker item's plan, the task **Ask
 again** made) expand the groups that hold it, and keep them so, then scroll to it and give it
 the focus. A list put off while it was hidden (its pane collapsed, #2332) is drawn first, so the
 card is its latest. When the filters or the find hide it, a note over the list says so ("Task #3 is

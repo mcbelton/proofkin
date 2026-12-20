@@ -53,12 +53,21 @@ export async function focusNotObscured({ root = "body" } = {}) {
     .filter((el) => el && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth))
     .map((el) => [el, el.scrollTop, el.scrollLeft]);
 
-  /** The part of `el` the window and its clipping containers let show. */
+  /** Whether `s` (an element's computed style) makes it the containing block of an absolutely
+   * positioned box in it. */
+  const holdsAbsolute = (s) => s.position !== "static" || s.transform !== "none" || s.filter !== "none"
+    || s.perspective !== "none" || /\b(layout|paint|strict|content)\b/.test(s.contain);
+  /** The part of `el` the window and its clipping containers let show. A container clips only
+   * what is laid out in it: an absolutely positioned box, such as the Inbox's reading pane beside
+   * its scrolling list (#2893), skips the containers between it and its containing block. */
   const shown = (el) => {
     const r = el.getBoundingClientRect();
     const v = { left: Math.max(r.left, 0), top: Math.max(r.top, 0), right: Math.min(r.right, window.innerWidth), bottom: Math.min(r.bottom, window.innerHeight) };
+    let absolute = getComputedStyle(el).position === "absolute";
     for (let p = el.parentElement; p && p !== document.documentElement && p !== document.body; p = p.parentElement) {
       const s = getComputedStyle(p);
+      if (absolute && !holdsAbsolute(s)) continue;
+      absolute = s.position === "absolute";
       if (s.overflowX !== "visible" || s.overflowY !== "visible") {
         const b = p.getBoundingClientRect();
         const left = b.left + p.clientLeft;

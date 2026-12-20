@@ -179,6 +179,8 @@ pub enum RoundKind {
     Ci,
     /// Merging the base branch, which conflicted.
     Conflict,
+    /// Merging the base branch without a conflict, as the boss's merge queue asked (#2805).
+    Update,
     /// Addressing review comments.
     Review,
     /// A round from a newer version.
@@ -190,6 +192,7 @@ impl<'de> Deserialize<'de> for RoundKind {
         Ok(match String::deserialize(d)?.as_str() {
             "ci" => Self::Ci,
             "conflict" => Self::Conflict,
+            "update" => Self::Update,
             "review" => Self::Review,
             _ => Self::Other,
         })
@@ -222,6 +225,14 @@ impl PullRound {
     pub(crate) fn conflict(pushed: bool) -> Self {
         Self {
             kind: RoundKind::Conflict,
+            failing_checks: Vec::new(),
+            pushed,
+        }
+    }
+
+    pub(crate) fn update(pushed: bool) -> Self {
+        Self {
+            kind: RoundKind::Update,
             failing_checks: Vec::new(),
             pushed,
         }
@@ -680,6 +691,7 @@ fn facts(run: &RunRecord, plan: &Plan, trace: &Trace) -> (Value, Option<Vec<Stri
                 fact["pull_request"] = json!({
                     "ci_rounds": ci,
                     "conflict_rounds": count(RoundKind::Conflict),
+                    "update_rounds": count(RoundKind::Update),
                     "review_rounds": count(RoundKind::Review),
                 });
             }
@@ -1506,6 +1518,7 @@ mod tests {
             output: "RAW-CHECK-OUTPUT".into(),
             passed: false,
             fails_without_change: false,
+            timed_out_to_ci: false,
             exit_code: Some(1),
             millis: 987,
             cost: None,
@@ -1960,6 +1973,7 @@ mod tests {
             json!({
                 "ci_rounds": [{"failing_checks": ["lint"], "fixed": true}],
                 "conflict_rounds": 1,
+                "update_rounds": 0,
                 "review_rounds": 1,
             })
         );

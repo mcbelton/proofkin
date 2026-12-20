@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-FIX-WHAT-YOU-FIND-NAMES-FILES",
+      "area": "plans",
+      "claim": "A sentence of a step's text that starts \"Fix what you find in\" names each path it lists, separated by commas and \"and\", as a file the step changes, even after an item that is a clause and not a path (\"the pages in docs/ that link it\"), which adds nothing; but not the paths such a clause cites in a list of its own (\"docs/a.md, which is generated from src/b.rs and .proofkin/plan-conventions.md\" counts docs/a.md alone). So a step told to \"Fix what you find in docs/trust.md, README.md, the pages in docs/ that link it and .proofkin/plan-conventions.md.\" counts those three files (#2795), and a \"Read first:\" sentence after it still adds none.",
+      "tests": [
+        "lib::plan::waits::fix_what_you_find_in_names_each_path_it_lists_as_one_the_step_changes"
+      ]
+    }
+  ]
+}

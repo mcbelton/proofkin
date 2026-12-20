@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "SETTING-ORIGINS-2622",
+      "area": "settings",
+      "claim": "Issue #2622: each value the web UI can override says where it comes from: its default (shown as Default: and its value in words), set at its own level (Set for this repository, peer, folder, handler or agent) or inherited from a named setting above it (Inherited from Where CI's checks run), with the value its Reset gives it and whether it is modified, which a value set to what it would fall back to is not.",
+      "tests": [
+        "lib::overrides::a_value_says_whether_it_is_the_default_set_here_or_inherited_and_if_it_is_modified"
+      ]
+    },
+    {
+      "id": "HANDLER-POLICY-ORIGINS-RESET-2622",
+      "area": "inbox",
+      "claim": "Issue #2622: each Inbox handler's policy_origins says, for each action it takes, whether its policy for other repositories is its default or set for the handler, and whether each repository's own policy, set for that repository, is modified against that policy. Reset (POST /api/inbox/actions/{kind}/reset) removes a repository's own policy, named in any case, so it takes the policy for other repositories again, or gives that policy its default and keeps the repositories' own. Resetting a repository without its own policy, an action the handler doesn't take, or an unknown handler is refused, naming the field, and changes nothing.",
+      "tests": [
+        "lib::inbox::actions::a_handlers_policies_say_where_they_come_from_and_reset_takes_away_the_owners_own",
+        "inbox::the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_across_restarts"
+      ]
+    },
+    {
+      "id": "PEER-GRANT-ORIGINS-RESET-2622",
+      "area": "allowlist",
+      "claim": "Issue #2622: each allowlist entry's origins say whether its tasks an hour, access, folders, upgrade and control grants are the default for its kind of peer (the owner's own, another person's with least privilege, or read-only access for a peer that may not delegate) or set for that peer and modified. Reset (POST /api/trust/{id}/reset) gives one grant that default and leaves the others, the activity says so, and an unknown setting or peer is refused.",
+      "tests": [
+        "lib::overrides::an_allowlist_entry_says_which_grants_its_owner_set_and_reset_gives_their_defaults",
+        "lib::overrides::another_persons_peer_falls_back_to_least_privilege_and_one_not_delegating_to_read_only",
+        "ui::an_allowlist_entry_says_where_its_grants_come_from_and_reset_gives_one_its_default"
+      ]
+    },
+    {
+      "id": "FOLDER-CHECKS-ORIGIN-RESET-2622",
+      "area": "plans",
+      "claim": "Issue #2622: a folder can have its own Where CI's checks run (PUT /api/plans/checks with a folder), which its plan steps take over the profile's while other folders keep inheriting the profile's. GET /api/plans/checks lists each folder this agent or its peers share, but data, and each folder with its own setting, with the mode its steps take and whether that is set for it or inherited. Reset (POST /api/plans/checks/reset) removes a folder's own setting, so it inherits again, or, without a folder, puts Where CI's checks run back to its default, local. A bad folder name is refused.",
+      "tests": [
+        "lib::profile::a_folders_checks_setting_is_inherited_until_set_for_it_and_reset_removes_it",
+        "lib::ui::settings::the_checks_setting_lists_each_folder_with_its_mode_and_where_it_comes_from",
+        "ui::a_folder_can_have_its_own_checks_setting_and_reset_makes_it_inherit_again"
+      ]
+    },
+    {
+      "id": "SETTINGS-ORIGINS-UI-2622",
+      "area": "settings",
+      "claim": "Issue #2622: the Settings page says in words where each overridable value comes from: Where CI's checks run and each folder's (with a menu that sets that folder's own), each allowlist grant, and each Inbox handler's policy for other repositories and in each repository show Default: and the value, Set for this ... with what Reset gives it and a Modified badge when it differs, or Inherited from the setting named. Each set value has its own Reset, applied at once when it lowers what is allowed and asked first, naming the effect, when it raises it; focus stays on that value's line. A Modified only filter shows just the settings with a modified value, combines with the search, and says how many or that none is.",
+      "tests": [
+        "ui::settings_say_where_each_value_comes_from_reset_each_one_and_filter_the_modified"
+      ]
+    }
+  ]
+}

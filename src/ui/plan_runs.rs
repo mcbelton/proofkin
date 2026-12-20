@@ -228,6 +228,12 @@ pub(super) fn start_resumed(
                 format!("Could not clear the pending automatic resume of run {earlier}: {e}"),
             );
         }
+        if let Err(e) = crate::resume::queued::cancel(profile, &earlier) {
+            s.system(
+                "warn",
+                format!("Could not clear the queued resume of run {earlier}: {e:#}"),
+            );
+        }
     }
     carried.report(&s.agent, &s.info.profile, &resumed.earlier, &run);
     if let Some(pause) = &carried.paused.plan {
@@ -1012,6 +1018,7 @@ async fn run_plan_here(
         paused: pauses.now().pauses_only(),
         work: repos.one(),
         repos,
+        runs: Some(runs_dir.clone()),
     };
     let mut tracking_problem = None;
     // The privacy guard refused it as it started or resumed: none of its steps runs (#2197).
@@ -1093,6 +1100,13 @@ async fn run_plan_here(
     let mut ended_before: std::collections::HashSet<String> =
         progress.finished.keys().cloned().collect();
     let resume = progress.resume();
+    // Its failed steps tried again now, and the work its timeouts cut short (#2962).
+    let retries = crate::plan::RunRetries::new(progress.retries.clone());
+    shared
+        .run_retries
+        .lock()
+        .unwrap()
+        .insert(run_id.clone(), retries.clone());
     let work_log = match (&resuming, &earlier) {
         (Some(r), Some(earlier)) => {
             crate::plan::WorkLog::with(crate::resume::reused_workiq(&runs_dir, earlier, &r.reused))
@@ -1108,6 +1122,8 @@ async fn run_plan_here(
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
+    // A run that goes on after a restart shows again what happens next to its failed steps.
+    queued_resume::show_retries(&shared, &run_id);
     // The step issues its tracking makes after the run started (GitHub's limit held them
     // back) are kept for a restart as they are made, with those still to make (#1695): the
     // run that goes on takes them up, and makes the others.
@@ -1159,6 +1175,32 @@ async fn run_plan_here(
             }
             if let Some(shared) = weak.upgrade() {
                 show_moves(&shared, &steps, moved);
+            }
+        });
+    }
+    // Its retries are kept with the run, with the steps they make wait again, at once (#2962).
+    {
+        let (kept, dir) = (progress.clone(), dir.clone());
+        let (weak, watched) = (Arc::downgrade(&shared), run_id.clone());
+        retries.set_keep(move |now: &crate::plan::Retries, again: &[String]| {
+            {
+                let mut kept = kept.lock().unwrap();
+                kept.retried(now, again);
+                kept.save(&dir);
+            }
+            // What happens next to its failed steps changes as one is tried again: a resume
+            // queued for it no longer runs it once the run stops.
+            if !again.is_empty()
+                && let Some(shared) = weak.upgrade()
+            {
+                let profile = &shared.info.profile;
+                if let Err(e) = crate::resume::queued::without(profile, &watched, again) {
+                    shared.system(
+                        "warn",
+                        format!("Could not update the queued resume of run {watched}: {e:#}"),
+                    );
+                }
+                queued_resume::show_retries(&shared, &watched);
             }
         });
     }
@@ -1284,6 +1326,7 @@ async fn run_plan_here(
         cancellation,
         pauses: pauses.clone(),
         moves: moves.clone(),
+        retries: retries.clone(),
         fallback_minute: None,
         notices: crate::plan::notices(
             &shared.info.profile,
@@ -1306,6 +1349,7 @@ async fn run_plan_here(
         },
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
+        skills: None,
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
         images: crate::plan::StepImages::new(
@@ -1324,6 +1368,14 @@ async fn run_plan_here(
     // Steps sent since the run (re)started: one its owner stops waits again, and isn't
     // waited for after a restart.
     let mut sent_steps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let activity = ctx.ledger.activity();
+    // The steps it took up as they ended, after a restart or from the run it resumes, show
+    // their activity logs from the start: their ends aren't shown again (#2783).
+    for (step, id) in &step_ids {
+        if let Some(view) = activity.view(step) {
+            shared.update_task(*id, |t| t.card.activity = Some(view));
+        }
+    }
     let states = crate::plan::run_plan_reporting(
         &agent,
         &squads,
@@ -1334,6 +1386,16 @@ async fn run_plan_here(
             let id = step_ids[step];
             if state.finished() {
                 shared.running.lock().unwrap().remove(&id);
+            } else if review.is_none() && matches!(state, StepState::Waiting) {
+                // A step tried again now (#2962) is the plan's Cancel target again.
+                let mut running = shared.running.lock().unwrap();
+                if !running.contains_key(&id)
+                    && let Some(handle) = step_ids
+                        .values()
+                        .find_map(|other| running.get(other).cloned())
+                {
+                    running.insert(id, handle);
+                }
             }
             if matches!(state, StepState::Running { .. }) {
                 sent_steps.insert(step.to_owned());
@@ -1384,6 +1446,10 @@ async fn run_plan_here(
                     .flatten();
                 shared.update_task(id, |t| {
                     apply_state(&shared, t, state);
+                    // Its activity log, as kept beside the run's record (#2783).
+                    if let Some(view) = activity.view(step) {
+                        t.card.activity = Some(view);
+                    }
                     if let Some(to) = &moved {
                         t.target = moved_target(&t.target, to);
                         let who = moved_target(&t.card.who, to);
@@ -1417,6 +1483,9 @@ async fn run_plan_here(
                 let mut kept = progress.lock().unwrap();
                 kept.step(step, state);
                 kept.save(&dir);
+                drop(kept);
+                // What happens next to its failed steps changes as each step ends (#2961).
+                queued_resume::show_retries(&shared, &run_id);
                 if resuming.is_some() {
                     shared.runs_changed();
                 }
@@ -1435,6 +1504,8 @@ async fn run_plan_here(
     }
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
+    retries.set_keep(|_, _| {});
+    shared.run_retries.lock().unwrap().remove(&run_id);
     order.set_keep(|_| {});
     // Nor issues to keep for a restart: its record has them once it is saved, and its
     // tracking may end after the file kept for a restart is gone.
@@ -1449,7 +1520,11 @@ async fn run_plan_here(
     // When it ended, as the plan view shows it (#1399).
     let ended = now_ms();
     for id in step_ids.values() {
-        shared.update_task(*id, |t| t.plan_run.ended_ms = Some(ended));
+        shared.update_task(*id, |t| {
+            t.plan_run.ended_ms = Some(ended);
+            // Once it has stopped, its resume is made or offered as its record says.
+            t.retry = None;
+        });
     }
     let mut run = RunRecord::new(
         shared.agent.name(),
@@ -1540,7 +1615,10 @@ async fn run_plan_here(
     if !knowledge.is_empty() {
         shared.system("info", format!("Knowledge saved: {}", knowledge.join(", ")));
     }
+    // A resume its owner queued while it went on takes the place of the automatic one (#2961).
+    let queued = saved_run.is_ok() && queued_resume::run_ended(&shared, &run);
     if saved_run.is_ok()
+        && !queued
         && let Some(retries) = shared.auto_resumes.get()
     {
         retries.saved(&run);
@@ -2047,5 +2125,208 @@ mod tests {
         assert!(agent.release_kept_steps(&[7, 8]).is_empty());
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// The release of the owner's factory agent the plan tests below recommend.
+    const PIN: &str = "fin-analyst@1.0.0";
+
+    /// The boss's web UI with `fin-analyst` 1.0.0 released and proven in its owner's factory
+    /// (no MCP server, read-only access), and peer `analyst` connected, sharing its read-only
+    /// `data` folder, whose model records the tasks it runs.
+    async fn factory_boss() -> (
+        super::super::images::tests::Boss,
+        crate::factory::release::tests::Fixture,
+        super::super::images::tests::Peer,
+        Arc<super::super::images::tests::Recorder>,
+    ) {
+        use super::super::images::tests::{Recorder, boss, model};
+        let boss = boss().await;
+        let store = crate::factory::FactoryStore::of(&boss.server.shared.info.profile);
+        let mut factory = crate::factory::release::tests::Fixture::in_store(store);
+        // Its owner, the boss, signs the release and its evaluation: usable here (#3046).
+        factory.owner = boss.server.shared.info.profile.identity().unwrap();
+        let evaluated = factory.evaluated(
+            |v| {
+                v["approvers"] = json!([]);
+                v["capabilities"]["mcp"] = json!([]);
+                v["model"]["needs_mcp"] = json!(false);
+            },
+            false,
+        );
+        factory.release(&evaluated.id, None).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let analyst = boss
+            .peer("analyst", recorder.clone(), vec![model("gpt-6-sol", false)])
+            .await;
+        (boss, factory, analyst, recorder)
+    }
+
+    /// Plan step task `id`'s record in its evidence run, once the run has ended and is saved.
+    async fn recorded(
+        boss: &super::super::images::tests::Boss,
+        id: u64,
+    ) -> crate::runs::StepRecord {
+        let s = &boss.server.shared;
+        let runs = s.info.profile.runs_dir();
+        let saved = || {
+            let task = s.tasks.lock().unwrap().iter().find(|t| t.id == id).cloned();
+            let task = task.expect("the step's task");
+            let run = RunRecord::load(&runs, task.run.as_deref()?).ok()?;
+            run.steps
+                .into_iter()
+                .find(|r| Some(&r.step.id) == task.step.as_ref())
+        };
+        until("the step's run is saved", || saved().is_some()).await;
+        saved().unwrap()
+    }
+
+    /// Issue #3048, end to end: a proven factory release suits a plan step, `POST
+    /// /api/plans/agents` recommends it and `POST /api/plans/agents/accept` pins it as
+    /// `agent=fin-analyst@1.0.0`. The plan check previews that release, with its provenance;
+    /// the run (`POST /api/plans`) sends the step's task as it, with its instructions; and the
+    /// step's signed task evidence credits exactly that release: its name, version, manifest
+    /// and releaser.
+    #[tokio::test]
+    async fn an_accepted_factory_agent_is_pinned_previewed_run_and_credited_in_the_evidence() {
+        let (boss, factory, analyst, model) = factory_boss().await;
+        let text =
+            "a @analyst Extract the operating margin from the quarterly reports and flag risks";
+        let (status, picks) = boss
+            .post("/api/plans/agents", json!({ "text": text }))
+            .await;
+        assert_eq!(status, 200, "{picks}");
+        let pick = &picks["recommendations"][0];
+        assert_eq!(
+            (&pick["step"], &pick["pin"]),
+            (&json!("a"), &json!(PIN)),
+            "{picks}"
+        );
+        assert_eq!(
+            pick["why"][2], "Folder data gives what it needs: read-only access.",
+            "{picks}"
+        );
+        assert_eq!(pick["needs"]["access"], "read-only");
+
+        let accept = json!({ "text": text, "step": "a", "agent": PIN });
+        let (status, accepted) = boss.post("/api/plans/agents/accept", accept).await;
+        assert_eq!(status, 200, "{accepted}");
+        let pinned = accepted["text"].as_str().unwrap().to_owned();
+        let plan = Plan::parse(&pinned).unwrap();
+        assert_eq!(plan.steps[0].agent.as_deref(), Some(PIN), "{pinned}");
+        assert_eq!(
+            plan.steps[0].own_text(),
+            Plan::parse(text).unwrap().steps[0].own_text()
+        );
+        assert_eq!(accepted["recommendations"], json!([]), "{accepted}");
+        assert_eq!(accepted["kept"][0]["release"], "1.0.0", "{accepted}");
+
+        // The preview shows the release the store has, as the run will resolve it.
+        let stored = crate::factory::release::load(&factory.store, "fin-analyst", "1.0.0").unwrap();
+        let release = crate::plan::AgentRelease::of(&stored);
+        assert_eq!(release.signer, "alice");
+        let (status, checked) = boss
+            .post("/api/plans/check", json!({ "text": pinned }))
+            .await;
+        assert_eq!(status, 200, "{checked}");
+        assert_eq!(checked["ok"], true, "{checked}");
+        let previewed: Vec<&Value> = checked["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["code"] == "agent-release")
+            .collect();
+        let line = format!("it runs agent release {PIN} ({})", release.provenance());
+        assert_eq!(previewed.len(), 1, "{checked}");
+        assert_eq!(
+            (&previewed[0]["step"], &previewed[0]["message"]),
+            (&json!("a"), &json!(line))
+        );
+        assert_eq!(
+            checked["agents"]["kept"][0]["release"], "1.0.0",
+            "{checked}"
+        );
+
+        let (status, started) = boss.post("/api/plans", json!({ "text": pinned })).await;
+        assert_eq!(status, 200, "{started}");
+        let step = recorded(&boss, started["steps"]["a"].as_u64().unwrap()).await;
+        assert_eq!(step.step.agent.as_deref(), Some(PIN));
+        let StepState::Done {
+            evidence: Some(evidence),
+            verified,
+            ..
+        } = &step.state
+        else {
+            panic!("{:?}", step.state);
+        };
+        assert!(*verified, "signed by its member for its output");
+        assert_eq!(evidence.agent.as_deref(), Some(PIN));
+        let credited = evidence.release.as_ref().expect("the release it ran as");
+        assert_eq!(credited, &release);
+        assert_eq!(
+            (credited.name.as_str(), credited.version.as_str()),
+            ("fin-analyst", "1.0.0")
+        );
+        assert_eq!(credited.manifest_sha256, stored.manifest_sha256);
+        assert_eq!(credited.provenance(), release.provenance());
+
+        let ran = model.got.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].agent.as_deref(), Some(PIN));
+        assert_eq!(ran[0].release.as_ref(), Some(&release));
+        assert!(
+            ran[0].prompt.contains("You analyze financial reports"),
+            "with the release's instructions: {}",
+            ran[0].prompt
+        );
+        analyst.agent.shutdown().await;
+        boss.agent.shutdown().await;
+    }
+
+    /// Issue #3048: a step no proven factory agent suits is recommended none, and accepting one
+    /// for it is refused; the plan check previews no release, the step runs as no agent, and
+    /// its signed task evidence credits none.
+    #[tokio::test]
+    async fn a_step_no_factory_agent_suits_runs_as_no_agent_and_its_evidence_credits_none() {
+        let (boss, _factory, analyst, model) = factory_boss().await;
+        let text = "a @analyst Rename the build script";
+        let (status, picks) = boss
+            .post("/api/plans/agents", json!({ "text": text }))
+            .await;
+        assert_eq!(status, 200, "{picks}");
+        assert_eq!(picks, json!({ "recommendations": [], "kept": [] }));
+        let accept = json!({ "text": text, "step": "a", "agent": PIN });
+        let (status, refused) = boss.post("/api/plans/agents/accept", accept).await;
+        assert_eq!(status, 409, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("no proven agent suits it now"), "{error}");
+
+        let (status, checked) = boss.post("/api/plans/check", json!({ "text": text })).await;
+        assert_eq!(status, 200, "{checked}");
+        assert_eq!(checked["ok"], true, "{checked}");
+        let problems = checked["problems"].as_array().unwrap();
+        assert!(
+            problems.iter().all(|p| p["code"] != "agent-release"),
+            "{checked}"
+        );
+
+        let (status, started) = boss.post("/api/plans", json!({ "text": text })).await;
+        assert_eq!(status, 200, "{started}");
+        let step = recorded(&boss, started["steps"]["a"].as_u64().unwrap()).await;
+        assert_eq!(step.step.agent, None);
+        let StepState::Done {
+            evidence: Some(evidence),
+            verified,
+            ..
+        } = &step.state
+        else {
+            panic!("{:?}", step.state);
+        };
+        assert!(*verified, "signed by its member for its output");
+        assert_eq!((&evidence.agent, &evidence.release), (&None, &None));
+        let ran = model.got.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        assert_eq!((&ran[0].agent, &ran[0].release), (&None, &None));
+        analyst.agent.shutdown().await;
+        boss.agent.shutdown().await;
     }
 }

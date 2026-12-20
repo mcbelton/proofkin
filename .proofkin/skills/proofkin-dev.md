@@ -60,7 +60,10 @@ includes with `include_str!`. Integration tests are in `tests/*.rs`, unit tests 
 - Follow the code around your change. The web UI's API answers errors as JSON
   `{"error": ...}` through the existing helpers (bad_request, err400, ApiError). Profile
   files change under their lock (ShareStore::update, profile.update_shares).
-- Document what users see in `README.md`, and on the page of `docs/` it belongs to.
+- Document what users see on the `docs/` page of its area, and add a page for a new area.
+  `README.md` is the front page: change it only to add a new area's short entry and its link.
+  GitHub cuts a README past 500 KiB on the repository page, and its links into the cut part go
+  nowhere (#3205).
 - To split a large file, move code only, and prove it with
   [split-move](https://github.com/mcbelton/proofkin/blob/main/skills/split-move.md).
 
@@ -167,7 +170,7 @@ to do.
 - When Proofkin stops a gh extension command such as gh webhook forward (src/inbox/actions/follows/listen.rs), kill the whole process tree with a process group or Windows job object. kill_on_drop kills only gh, so the gh-webhook child keeps running and holds the repository's only forward. (evidence: #2539 review-1 3161de3ddf26)
 - When escaping untrusted text inside the external_content envelope (src/boundary.rs), also escape closing tags with no final '>', such as '</external_content' at a line's end. Test those partial forms too, not only the complete tag. (evidence: #2539 review-1 3161de3ddf26)
 - In src/plan_draft.rs, add any text to a drafted plan before the check-and-retry loop, or check the plan again afterward. Match lines the way the plan parser does, with trimmed lines and length limits, so a draft that passed can't fail because of text added later. (evidence: #2539 review-1 3161de3ddf26)
-- Don't add or edit a CHANGELOG.md: this repository keeps none. Describe user-visible changes in README.md and the matching docs/ page; release notes come from merged pull requests. (evidence: #2546 review-1 fa68ed858fb2)
+- Don't add or edit a CHANGELOG.md: this repository keeps none. Describe user-visible changes on the matching docs/ page (README.md only gets a new area's entry); release notes come from merged pull requests. (evidence: #2546 review-1 fa68ed858fb2)
 - When src/tracker gives tasks GitHub issue comments, also query isMinimized and minimizedReason and leave out comments a maintainer hid, such as spam, abuse or outdated ones. Otherwise hidden or outdated text still reaches every step that works on or names the issue. (evidence: #2546 review-1 fa68ed858fb2)
 - When a Worktree reports warnings such as cache_warnings(), read them in every caller, including the Worktree::for_pull_request rounds (CI-fix, conflict and review in src/agent/pull_rounds.rs, pull_requests.rs and src/pulls/ci.rs), not only plan tasks in src/agent/tasks.rs. (evidence: #2546 review-1 fa68ed858fb2)
 - When you change the gh calls Proofkin makes for pull request steps or batch merges, update the fake gh in tests/fixtures/pull_review_gh.cjs so it answers each new call. Then run the affected tests in tests/pull_reviews.rs by name: if the fake doesn't answer a call, they time out instead of failing. (evidence: #2579 ci-1 b58a8fb5a9f6)

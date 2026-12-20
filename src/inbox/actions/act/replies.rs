@@ -188,7 +188,9 @@ impl Action for ReplyMail {
     }
 
     /// `{"mail", "to"}`: the mail it answers, and its sender, whom alone it goes to; with the
-    /// label.
+    /// label. Drafted from the mail's conversation, it answers the conversation's latest mail
+    /// from someone else than the owner that its sender was on (see
+    /// [`crate::draft_context::Context::reply_to`]), still to the item's sender alone.
     async fn draft(&self, acting: &Acting<'_>, proposal: &Proposal) -> Result<Draft, String> {
         let item = item_of(acting, proposal, Source::Mail)?;
         let to = item.sender.id.trim();
@@ -196,8 +198,14 @@ impl Action for ReplyMail {
         if !mail_id_ok(&item.id) {
             return Err("Proofkin can't tell which mail it answers".to_owned());
         }
+        let answers = proposal
+            .context
+            .as_ref()
+            .and_then(|used| used.reply_to.as_deref())
+            .filter(|id| mail_id_ok(id))
+            .unwrap_or(&item.id);
         Ok(Draft {
-            at: json!({ "mail": item.id, "to": to, "label": label(acting.profile) }),
+            at: json!({ "mail": answers, "to": to, "label": label(acting.profile) }),
             title: None,
             text: proposal.text.trim().to_owned(),
         })
@@ -300,7 +308,7 @@ fn thread_of(change: &Change) -> Option<(&str, &str, &str)> {
 
 /// Whether the chat or channel `id` is a channel's: a channel's ends with `@thread.tacv2` (or
 /// `@thread.skype`, in older teams).
-fn is_channel(id: &str) -> bool {
+pub(in crate::inbox::actions) fn is_channel(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     id.ends_with("@thread.tacv2") || id.ends_with("@thread.skype")
 }

@@ -7,6 +7,7 @@ use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::chat::live_context;
+use super::event_relay::EventRelay;
 use super::{
     Agent, Delivered, Event, Inner, LeadCall, PeerGone, PendingTask, is_plan_step, pause,
     peer_control, peer_upgrade,
@@ -16,10 +17,11 @@ use crate::protocol::{Message, Origin, Progress, Rank};
 use crate::shares::ShareInfo;
 
 /// How a task sent to a peer counts as this agent's work while a restart waits (#1800): a
-/// plan step as a step on a peer; any other is part of work that counts already, such as a
-/// chat question or a check run.
+/// plan step, or a lessons repair round (#2848), as a step on a peer; any other is part of
+/// work that counts already, such as a chat question or a check run.
 fn step_on_peer(origin: Option<&Origin>) -> Option<peer_upgrade::WorkKind> {
-    is_plan_step(origin).then_some(peer_upgrade::WorkKind::StepOnPeer)
+    (is_plan_step(origin) || origin.is_some_and(|origin| origin.repair.is_some()))
+        .then_some(peer_upgrade::WorkKind::StepOnPeer)
 }
 /// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
 /// the result arrives (and withdraws a local approval request).
@@ -104,6 +106,43 @@ impl CancelOnDrop {
         })
     }
 
+    /// The relay of this pull request step's GitHub events to its peer (#2803), once its first
+    /// `progress` names its pull request: none for a task this agent runs itself, while it
+    /// doesn't relay events, or for a peer whose hello doesn't say it takes them
+    /// (`relays_events`): an older one starts its own forward, and GitHub lets a repository
+    /// have one.
+    fn event_relay(&self, progress: &Progress) -> Option<EventRelay> {
+        progress.pull.as_ref()?;
+        let hub = self.inner.github_events.as_ref()?;
+        if self.peer == self.inner.endpoint.id() {
+            return None;
+        }
+        let takes = (self.inner.peers.lock().unwrap().get(&self.peer))
+            .is_some_and(|peer| peer.relays_events);
+        if !takes {
+            return None;
+        }
+        let (branch, head) = {
+            let pending = self.inner.pending.lock().unwrap();
+            match pending
+                .get(&self.task_id)
+                .and_then(|task| task.request.as_ref())
+            {
+                Some(Message::TaskRequest { task, .. }) => match &task.pull_request {
+                    Some(ask) => (Some(ask.branch.clone()), Some(ask.commit.clone())),
+                    None => (None, None),
+                },
+                _ => (None, None),
+            }
+        };
+        EventRelay::start(hub, progress, branch.as_deref(), head.as_deref())
+    }
+
+    /// Sends the peer what `relay` has for its pull request step.
+    fn send_events(&self, relay: &mut EventRelay) -> bool {
+        self.send_to_peer(relay.message(self.task_id))
+    }
+
     /// Tells this agent's owner in the feed what the peer's pull request step says for it
     /// (#1367): its CI didn't start, or it pushed an empty commit to start it again.
     fn pull_notice(&self, progress: &Progress) {
@@ -158,14 +197,133 @@ impl Drop for CancelOnDrop {
         if kept && *self.inner.shutdown.borrow() {
             return;
         }
-        self.inner.pending.lock().unwrap().remove(&self.task_id);
-        if self.peer == self.inner.endpoint.id() {
-            self.inner.withdraw_approval(&self.peer, self.task_id);
-        } else if let Some(handle) = self.inner.peers.lock().unwrap().get(&self.peer) {
-            let _ = handle.tx.send(Message::TaskCancel {
-                task_id: self.task_id,
-            });
+        let remote = self.peer != self.inner.endpoint.id();
+        let mut pending = self.inner.pending.lock().unwrap();
+        let run = pending
+            .remove(&self.task_id)
+            .and_then(|task| match task.request {
+                Some(Message::TaskRequest {
+                    origin: Some(origin),
+                    ..
+                }) => origin.run,
+                _ => None,
+            })
+            .filter(|_| remote);
+        // A run's step says Cancelling… until its peer answers that it stopped (#2620). The
+        // stop is kept before the pending task goes, so an answer that comes meanwhile finds
+        // one or the other.
+        if let Some(run) = &run {
+            self.inner.stop_told(self.task_id, self.peer, run.clone());
         }
+        drop(pending);
+        if !remote {
+            self.inner.withdraw_approval(&self.peer, self.task_id);
+            return;
+        }
+        let told = self
+            .inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.peer)
+            .is_some_and(|handle| {
+                handle
+                    .tx
+                    .send(Message::TaskCancel {
+                        task_id: self.task_id,
+                    })
+                    .is_ok()
+            });
+        // A peer not told can't answer: its stop isn't waited for.
+        if !told && run.is_some() {
+            self.inner.stop_forgotten(self.task_id);
+        }
+    }
+}
+
+/// A run's step this agent told its peer to stop, which the peer hasn't answered yet (#2620).
+#[derive(Debug)]
+pub(super) struct Stopping {
+    peer: EndpointId,
+    run: String,
+    told: std::time::Instant,
+}
+
+/// How long a stop told to a peer is remembered while nobody waits for its answer.
+const STOP_KEPT: Duration = Duration::from_secs(600);
+
+impl Inner {
+    /// Task `task_id` of run `run` was told to stop at `peer`.
+    fn stop_told(&self, task_id: u64, peer: EndpointId, run: String) {
+        let mut stopping = self.stopping.lock().unwrap();
+        stopping.retain(|_, s| s.told.elapsed() < STOP_KEPT);
+        stopping.insert(
+            task_id,
+            Stopping {
+                peer,
+                run,
+                told: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// Task `task_id`'s stop could not be told to its peer: nobody waits for its answer.
+    fn stop_forgotten(&self, task_id: u64) {
+        if self.stopping.lock().unwrap().remove(&task_id).is_some() {
+            self.stops.send_replace(());
+        }
+    }
+
+    /// `peer` answered task `task_id` after it was told to stop: it has stopped.
+    pub(super) fn stop_answered(&self, peer: &EndpointId, task_id: u64) {
+        let mut stopping = self.stopping.lock().unwrap();
+        if stopping.get(&task_id).is_some_and(|s| &s.peer == peer) {
+            stopping.remove(&task_id);
+            drop(stopping);
+            self.stops.send_replace(());
+        }
+    }
+}
+
+impl Agent {
+    /// Waits, at most `wait`, until every peer this agent told to stop a step of run `run` has
+    /// answered that it stopped (#2620): until then the step says Cancelling…. A peer that is no
+    /// longer connected can't answer, so it isn't waited for. Then forgets the run's stops.
+    pub async fn stops_confirmed(&self, run: &str, wait: Duration) {
+        let mut wake = self.inner.stops.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let peers: Vec<EndpointId> = self
+                .inner
+                .stopping
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.run == run)
+                .map(|s| s.peer)
+                .collect();
+            let waits = {
+                let connected = self.inner.peers.lock().unwrap();
+                peers.iter().any(|peer| connected.contains_key(peer))
+            };
+            if !waits {
+                break;
+            }
+            // A peer that goes away doesn't wake this: look again now and then.
+            let look = tokio::time::Instant::now() + Duration::from_millis(500);
+            if tokio::time::timeout_at(look.min(deadline), wake.changed())
+                .await
+                .is_err()
+                && tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+        }
+        self.inner
+            .stopping
+            .lock()
+            .unwrap()
+            .retain(|_, s| s.run != run);
     }
 }
 
@@ -177,6 +335,9 @@ pub struct Delegation {
     pub(super) progress: mpsc::UnboundedReceiver<Progress>,
     pause: Option<watch::Receiver<bool>>,
     hand_over: Option<oneshot::Receiver<()>>,
+    /// Whether its caller keeps its attempts' activity logs (#2783), so it is given what its
+    /// peer sends only to carry one too.
+    logs: bool,
 }
 
 /// How often a paused pull request step tells its peer again that it is paused (or, once
@@ -210,6 +371,15 @@ impl Delegation {
         self
     }
 
+    /// A task whose caller keeps its attempts' activity logs (#2783): [`Delegation::finish`]
+    /// gives it too the progress its peer sends again only to carry one
+    /// ([`Progress::log_only`]), which it leaves out otherwise.
+    #[must_use]
+    pub fn keeping_logs(mut self) -> Self {
+        self.logs = true;
+        self
+    }
+
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
     pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
         let mut run = self.guard.pull_run();
@@ -240,13 +410,30 @@ impl Delegation {
         let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
         let mut hand_over = self.hand_over.take();
         let mut handing: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let logs = self.logs;
+        // Its pull request's GitHub events, which this agent's forward hears for its peer
+        // (#2803), and how often it tells the peer again whether that forward listens.
+        let mut relay: Option<EventRelay> = None;
+        let mut relay_again = tokio::time::interval(crate::protocol::PULL_EVENTS_EVERY);
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
                 Some(progress) = self.progress.recv() => {
                     watch = watch.or_else(|| keep(&progress));
+                    match &relay {
+                        Some(relay) => relay.saw(&progress),
+                        None => {
+                            relay = self.guard.event_relay(&progress);
+                            if let Some(relay) = &mut relay {
+                                self.guard.send_events(relay);
+                                relay_again.reset();
+                            }
+                        }
+                    }
                     self.guard.pull_notice(&progress);
-                    on_progress(progress);
+                    if logs || !progress.log_only {
+                        on_progress(progress);
+                    }
                 }
                 _ = retry.tick(), if watch.is_some() => {
                     if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
@@ -284,6 +471,16 @@ impl Delegation {
                         self.guard.send_pull_pause(paused);
                     }
                 }
+                () = EventRelay::woken(relay.as_ref()) => {
+                    if let Some(relay) = &mut relay {
+                        self.guard.send_events(relay);
+                    }
+                }
+                _ = relay_again.tick(), if relay.is_some() => {
+                    if let Some(relay) = &mut relay {
+                        self.guard.send_events(relay);
+                    }
+                }
                 stop = async { hand_over.as_mut().unwrap().await }, if hand_over.is_some() => {
                     hand_over = None;
                     if stop.is_err() {
@@ -313,7 +510,9 @@ impl Delegation {
         while let Ok(progress) = self.progress.try_recv() {
             watch = watch.or_else(|| keep(&progress));
             self.guard.pull_notice(&progress);
-            on_progress(progress);
+            if logs || !progress.log_only {
+                on_progress(progress);
+            }
         }
         self.guard.armed = false;
         reply_result(result)
@@ -554,6 +753,7 @@ impl Agent {
             progress,
             pause: None,
             hand_over: None,
+            logs: false,
         })
     }
 
@@ -598,8 +798,10 @@ impl Agent {
     ) -> Delegation {
         self.name_pull_retry_profile(&mut task);
         self.inner.reserve_task_id(task_id);
-        // Its run takes it up: it no longer needs naming to its peer (#1991).
+        // Its run takes it up: it no longer needs naming to its peer (#1991), nor a repair
+        // round the boss rejoins (#2848).
         self.inner.named_steps.lock().unwrap().remove(&task_id);
+        self.inner.named_repairs.lock().unwrap().remove(&task_id);
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
         let mut delegation = Delegation {
@@ -613,6 +815,7 @@ impl Agent {
             progress,
             pause: None,
             hand_over: None,
+            logs: false,
         };
         let work = match self.admit_work(step_on_peer(origin.as_ref())) {
             Ok(work) => work,
@@ -657,5 +860,29 @@ impl Agent {
         }
         delegation.guard.armed = true;
         delegation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2848: a lessons repair round the boss sends counts as a step on a peer while a restart
+    /// waits, as a plan step does; an ordinary task counts as the work it is part of.
+    #[test]
+    fn a_lessons_repair_round_counts_as_a_step_on_a_peer() {
+        let step = Origin {
+            step: Some("build".into()),
+            ..Origin::default()
+        };
+        let repair = Origin {
+            repair: Some(crate::protocol::RepairOrigin { pull: 31, round: 2 }),
+            ..Origin::default()
+        };
+        let step_on = Some(peer_upgrade::WorkKind::StepOnPeer);
+        assert_eq!(step_on_peer(Some(&step)), step_on);
+        assert_eq!(step_on_peer(Some(&repair)), step_on);
+        assert_eq!(step_on_peer(Some(&Origin::default())), None);
+        assert_eq!(step_on_peer(None), None);
     }
 }

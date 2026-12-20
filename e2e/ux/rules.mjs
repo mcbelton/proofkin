@@ -12,14 +12,37 @@
 // theirs is rule 15's.
 
 /** The rules of #2565 the screens check runs, by number. Rules 8 and 9 (the dialogs) run in the
- * `dialogs` project (tests/dialog-contract.spec.mjs). Rule 12 runs on the screen that shows the
- * request from outside, whose text is hostile (ux/untrusted.mjs). */
+ * `dialogs` project (tests/dialog-contract.spec.mjs). Rules 5 and 11 (the live data) run in the
+ * `live-data` project (tests/live-data.spec.mjs, ux/live-data.mjs). Rule 12 runs on the screen
+ * that shows the request from outside, whose text is hostile (ux/untrusted.mjs). Rule 13 runs on
+ * every screen's trust labels (ux/trust-labels.mjs), and rule 14 on every screen where the agent
+ * refuses an approval as changed (ux/stale-approvals.mjs). */
 export const RULES = {
   1: { title: "axe's WCAG 2.2 AA and best-practice rules", mode: "gate" },
   2: { title: "targets at least 24 × 24 px, or spaced apart (WCAG 2.5.8)", mode: "gate" },
   3: { title: "a focused control is never hidden whole (WCAG 2.4.11)", mode: "gate" },
+  5: {
+    title: "live updates pause (WCAG 2.2.2): paused, the feed, Tasks and the evidence runs stand still and say how many updates wait",
+    mode: "gate",
+  },
+  7: {
+    title: "statuses from one closed set: each chip its status's word and icon, one icon and one color per word, no icon shared",
+    mode: "gate",
+  },
+  11: {
+    title: "stale and disconnected states: each live part says how fresh it is, a lost stream shows Last seen and one Reconnecting… banner, never Failed",
+    mode: "gate",
+  },
   12: {
     title: "text from a request renders inert: nothing sent to another host, hidden characters marked, a CSP with img-src 'self' data:",
+    mode: "gate",
+  },
+  13: {
+    title: "AI, draft, practice and live labels: words and an icon, outside the drafted text, on each card that waits on you, and a practice draft never signed off",
+    mode: "gate",
+  },
+  14: {
+    title: "a stale approval is refused: the page says Changed since you looked — review again, and offers no Retry of it",
     mode: "gate",
   },
   15: { title: "every screen at 390 × 844 px", mode: "gate" },
@@ -63,8 +86,6 @@ known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8
   /^button\.btn\.link "(Pin|Rename|Archive|Delete|Restore)" in #(chat-conversations|chat-shelf-list|develop-sessions)$/, at(CONVERSATIONS));
 known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8 px tall text links", 1, "axe",
   /^button\[data-focus="[0-9a-f]+:(pin|rename|archive|delete|restore)"\]$/, at(CONVERSATIONS));
-known("Show archived conversations is a 22.8 px tall text link", 2, "target-size",
-  'button#chat-archived.btn.link "Show archived conversations', at(["Conversation", MEMORY[2]], PHONE));
 known("Change how long conversations are kept is a 15 px tall link", 2, "target-size",
   'a "Change how long conversations are kept" in #chat-list', at(["Conversation", "Next steps in Microsoft 365: editing a draft", ...MEMORY.slice(1)], PHONE));
 known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 2, "target-size",
@@ -91,6 +112,8 @@ const SETUP_RADIOS = [
   "Set up answering: Sources", "Set up answering: Sources, reopened", "Set up answering: Practice, then go live",
 ];
 const LEFT_AT_A_STEP = "Stand-in dialog: Where it listens, a set-up left at Sources";
+/** Where it listens with a long poll history (#2784), its radios Where it listens' own. */
+const LONG_POLLS = "Stand-in dialog: Where it listens, a long poll history";
 /** The Inbox handler dialog as the screens show it, and with a field it checks or the agent
  * refuses (e2e/ux/inbox-handler.mjs). */
 const INBOX_HANDLER = ["Inbox handler", "Inbox handler: a field it checks", "Inbox handler: the agent's refusal under its field"];
@@ -98,14 +121,14 @@ const INBOX_HANDLER = ["Inbox handler", "Inbox handler: a field it checks", "Inb
 const INBOX_SETTINGS = ["Inbox settings", "Inbox settings, an area path refused", "Inbox settings, a channel added to the stand-in"];
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 2, "target-size",
   /^input(\.standin-place-topic)?( in #|#inbox-repo-items-|#inbox-handler-follow$)/, {
-    ...at([...INBOX_SETTINGS, ...INBOX_HANDLER, "Add a handler, the assigned-work handler picked", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", "Stand-in dialog: Who and limits", "From an idea"]),
+    ...at([...INBOX_SETTINGS, ...INBOX_HANDLER, "Add a handler, the assigned-work handler picked", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", LONG_POLLS, "Stand-in dialog: Who and limits", "From an idea"]),
     "Settings: This agent": [1440, 1920],
     "New from an idea: the idea, filled": null,
     ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
   });
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 1, "axe",
   /^(input\[|#inbox-repo-items-|#inbox-p-[0-9a-f]+-\d+-grade-|\.standin-place\.standin-entry\[.*\[type="checkbox"\]$)/, {
-    ...at([...INBOX_SETTINGS, "Inbox handler", "Inbox handler: a field it checks", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens"]),
+    ...at([...INBOX_SETTINGS, "Inbox handler", "Inbox handler: a field it checks", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens", LONG_POLLS]),
     "Inbox: what the handlers did": [390, 1440, 1920],
     ...at(["Inbox handler: the agent's refusal under its field", "Stand-in dialog: Who and limits", "From an idea"], [1024, 1440, 1920]),
     ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
@@ -140,8 +163,8 @@ known("Documents on a phone: the review form spills past the dialog, the branch 
 known("Documents on a phone: the review form spills past the dialog, the branch field wraps and a path breaks", 15, "word-break",
   "p#docs-review-hint.muted.small ", at(["Documents: a README with a table"], PHONE));
 
-/** The rule `finding` is at `width` px: its own (rules 1 to 3 and 12), or 15 for a check from
- * before #2565 at the phone's width. */
+/** The rule `finding` is at `width` px: its own (rules 1 to 3, 5, 7 and 11 to 14), or 15 for a
+ * check from before #2565 at the phone's width. */
 export function ruleOf(finding, width) {
   if (finding.rule) return finding.rule;
   return width === PHONE_WIDTH ? 15 : null;
