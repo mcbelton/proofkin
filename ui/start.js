@@ -24,7 +24,8 @@ const START_REPO_BUTTONS = { github: "Link repository", folder: "Share folder", 
 const startPage = {
   data: null, key: "", open: false, timer: null, soon: null, reading: false, again: false,
   allowlist: null, win: null, quiet: false,
-  kind: "github", searchSeq: 0, searchTimer: null, firstLoaded: false,
+  kind: "github", searchSeq: 0, searchTimer: null, firstLoaded: false, firstTimer: null,
+  firstWaiting: false,
 };
 
 /** Whether the address opens the page. */
@@ -57,12 +58,15 @@ async function startLoad() {
   return data;
 }
 
-/** After an action that changed the steps: shows them once the agent has worked them out again. */
+/** After an action that changed the steps: shows them once the agent has worked them out again,
+ * while the page is live (a tab shown again reads them, and a `start` event says when they
+ * change). */
 async function startSettle() {
   for (let tries = 0; tries < START_SETTLE_TRIES; tries++) {
     const data = await startLoad();
-    if (!data?.state_refreshing) return;
+    if (!data?.state_refreshing || !startLive()) return;
     await new Promise((resolve) => setTimeout(resolve, START_SETTLE_MS));
+    if (!startLive()) return;
   }
 }
 
@@ -144,8 +148,20 @@ function startOnEvent(msg) {
 }
 
 /** Shown again, the page reads the steps at once (they may have changed while the tab was
- * hidden); hidden, it stops reading them. */
+ * hidden); hidden, it stops reading them. The first load's next try waits likewise. */
 function startVisibility() {
+  const win = startPage.win;
+  const hidden = win?.document?.visibilityState === "hidden";
+  if (hidden && startPage.firstTimer !== null) {
+    win?.clearTimeout?.(startPage.firstTimer);
+    startPage.firstTimer = null;
+    startPage.firstWaiting = true;
+  } else if (!hidden && startPage.firstWaiting) {
+    // It reads the steps, and polls them while the page is live.
+    startPage.firstWaiting = false;
+    startFirstLoad(win);
+    return;
+  }
   if (startLive()) startSoon();
   else startStop();
 }
@@ -1112,17 +1128,30 @@ function initStart(win) {
 }
 
 /** Loads the steps once the tab is signed in, and opens the page by itself for an agent with no
- * linked repository or shared folder when the address asks for nothing else. */
+ * linked repository or shared folder when the address asks for nothing else. Until the agent has
+ * worked the steps out it asks again, one try waiting at a time, and none while the tab is
+ * hidden: shown again, it asks at once (see startVisibility). */
 async function startFirstLoad(win) {
   if (startPage.firstLoaded) return;
   const answer = await startLoad();
   if (startPage.firstLoaded) return;
   if (!startPage.data) {
+    if (authLost || startPage.firstTimer !== null || startPage.firstWaiting) return;
+    if (win.document?.visibilityState === "hidden") {
+      startPage.firstWaiting = true;
+      return;
+    }
     // No steps worked out yet: asked again soon. A failed request waits longer.
-    if (!authLost) win.setTimeout(() => startFirstLoad(win), answer ? START_SETTLE_MS : START_RETRY_MS);
+    startPage.firstTimer = win.setTimeout(() => {
+      startPage.firstTimer = null;
+      startFirstLoad(win);
+    }, answer ? START_SETTLE_MS : START_RETRY_MS);
     return;
   }
   startPage.firstLoaded = true;
+  startPage.firstWaiting = false;
+  if (startPage.firstTimer !== null) win.clearTimeout?.(startPage.firstTimer);
+  startPage.firstTimer = null;
   if (startPage.data.show && !startPage.open && !win.location.hash) win.location.hash = "#start";
 }
 

@@ -20,6 +20,9 @@ pub(super) const STATE_REFRESHING: &str = "state_refreshing";
 const MAX_AGE_SETTING: &str = "TEST_STATE_MAX_AGE_MS";
 /// Makes every refresh wait this many ms before its work, as slow work would, for tests.
 const DELAY_SETTING: &str = "TEST_STATE_DELAY_MS";
+/// How long an action that changed the state waits for it to show the change (see
+/// [`Cached::refreshed`]): a refresh that hangs, such as on a CLI, doesn't hold the action.
+const REFRESHED_WAIT: Duration = Duration::from_secs(20);
 
 /// The query of an endpoint that answers from a kept state: `?refresh=1` works it out again
 /// now (see [`Cached::read`]).
@@ -34,9 +37,13 @@ pub(super) struct Cached<T> {
 }
 
 struct Inner<T> {
+    /// What the state is of, for the log.
+    name: &'static str,
     max_age: Duration,
     delay: Option<Duration>,
     work: Box<dyn Fn() -> T + Send + Sync>,
+    /// What went wrong, when a state is a failure: it doesn't replace a state that isn't.
+    failure: fn(&T) -> Option<String>,
     slot: Mutex<Slot<T>>,
     on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// How many refreshes have ended, counted under the slot's lock, for
@@ -76,6 +83,15 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
     /// A state that `work` works out, on a blocking thread, and that goes stale after `max_age`.
     /// It has no state until the first request asks for it.
     pub fn new(max_age: Duration, work: impl Fn() -> T + Send + Sync + 'static) -> Self {
+        Self::with_failure("state", max_age, |_| None, work)
+    }
+
+    fn with_failure(
+        name: &'static str,
+        max_age: Duration,
+        failure: fn(&T) -> Option<String>,
+        work: impl Fn() -> T + Send + Sync + 'static,
+    ) -> Self {
         let max_age = crate::profile::env_setting(MAX_AGE_SETTING)
             .and_then(|ms| ms.parse().ok())
             .map_or(max_age, Duration::from_millis);
@@ -84,9 +100,11 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
             .map(Duration::from_millis);
         Self {
             inner: Arc::new(Inner {
+                name,
                 max_age,
                 delay,
                 work: Box::new(work),
+                failure,
                 slot: Mutex::new(Slot {
                     value: None,
                     at_ms: None,
@@ -109,13 +127,20 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
     /// The last state, at once: a refresh starts when there is none yet or it has gone stale,
     /// unless one runs already.
     pub fn get(&self) -> Snapshot<T> {
+        self.fetch().0
+    }
+
+    /// [`Cached::get`], and whether this call started the refresh that runs: that one began
+    /// after anything the caller saw before it.
+    pub fn fetch(&self) -> (Snapshot<T>, bool) {
         let mut slot = self.inner.slot.lock().unwrap();
         let stale = slot.at.is_none_or(|at| at.elapsed() >= self.inner.max_age);
-        if stale && !slot.refreshing {
+        let started = stale && !slot.refreshing;
+        if started {
             slot.refreshing = true;
             start(self.inner.clone());
         }
-        snapshot(&slot)
+        (snapshot(&slot), started)
     }
 
     /// Something the state depends on changed: refreshes it now, or once the refresh that runs
@@ -133,8 +158,14 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
 
     /// Something the state depends on changed, as [`Cached::changed`] says, and an action
     /// waits for the state to show it: answers once a refresh that began after the change has
-    /// ended. It runs no work of its own, so refreshes stay one at a time.
+    /// ended, or with the state as it is after [`REFRESHED_WAIT`] (the refresh goes on, and
+    /// its change is told as any is). It runs no work of its own, so refreshes stay one at a
+    /// time.
     pub async fn refreshed(&self) -> Snapshot<T> {
+        self.refreshed_within(REFRESHED_WAIT).await
+    }
+
+    async fn refreshed_within(&self, wait: Duration) -> Snapshot<T> {
         let (target, mut ended) = {
             let mut slot = self.inner.slot.lock().unwrap();
             let ended = *self.inner.ended.borrow();
@@ -152,7 +183,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
             }
             (target, self.inner.ended.subscribe())
         };
-        let _ = ended.wait_for(|ended| *ended >= target).await;
+        let _ = tokio::time::timeout(wait, ended.wait_for(|ended| *ended >= target)).await;
         snapshot(&self.inner.slot.lock().unwrap())
     }
 
@@ -178,6 +209,29 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
         if changed {
             self.inner.notify();
         }
+    }
+}
+
+impl<V, E> Cached<Result<V, E>>
+where
+    Result<V, E>: Clone + PartialEq + Send + 'static,
+    E: std::fmt::Display,
+{
+    /// [`Cached::new`] for work that may fail (`name`: what the state is of, for the log). A
+    /// failed refresh doesn't replace the last state that didn't fail: the failure is logged,
+    /// and the state, kept as it was, is stale so the next request tries again. Before any
+    /// state, the failure is the state.
+    pub fn fallible(
+        name: &'static str,
+        max_age: Duration,
+        work: impl Fn() -> Result<V, E> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_failure(
+            name,
+            max_age,
+            |state| state.as_ref().err().map(ToString::to_string),
+            work,
+        )
     }
 }
 
@@ -224,7 +278,7 @@ pub(super) fn block_on<F: std::future::Future>(work: F) -> F::Output {
 }
 
 /// Works the state out, again while changes came during the work, and keeps each result unless
-/// [`Cached::set`] kept a newer one meanwhile.
+/// [`Cached::set`] kept a newer one meanwhile, or it failed where the last state didn't.
 fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
     loop {
         let began = Instant::now();
@@ -237,10 +291,24 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
         if let Ok(value) = worked
             && slot.at.is_none_or(|at| at <= began)
         {
-            changed = slot.value.as_ref() != Some(&value);
-            slot.value = Some(value);
-            slot.at = Some(Instant::now());
-            slot.at_ms = Some(super::now_ms());
+            let failed = (inner.failure)(&value);
+            let kept = slot
+                .value
+                .as_ref()
+                .is_some_and(|last| (inner.failure)(last).is_none());
+            if let (Some(error), true) = (&failed, kept) {
+                eprintln!(
+                    "refreshing the {}: {error} (it answers from its last state)",
+                    inner.name
+                );
+                // Stale, so the next request tries again.
+                slot.at = None;
+            } else {
+                changed = slot.value.as_ref() != Some(&value);
+                slot.value = Some(value);
+                slot.at = Some(Instant::now());
+                slot.at_ms = Some(super::now_ms());
+            }
         }
         let again = std::mem::take(&mut slot.again);
         slot.refreshing = again;
@@ -403,5 +471,48 @@ mod tests {
         until(&*cached, |_| runs.load(Ordering::SeqCst) == 3);
         tx.send(3).unwrap();
         assert_eq!(action.await.unwrap().value, Some(3));
+    }
+
+    /// An action doesn't wait for ever on a refresh that hangs: it answers with the state as it
+    /// is, and the refresh goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_action_answers_with_the_state_as_it_is_when_its_refresh_hangs() {
+        let (runs, tx, work) = gated();
+        let cached = Cached::new(Duration::from_secs(3600), work);
+        cached.get();
+        tx.send(1).unwrap();
+        until(&cached, |s| !s.refreshing);
+        let waited = cached.refreshed_within(Duration::from_millis(50)).await;
+        assert_eq!((waited.value, waited.refreshing), (Some(1), true));
+        until(&cached, |_| runs.load(Ordering::SeqCst) == 2);
+        tx.send(2).unwrap();
+        assert_eq!(until(&cached, |s| !s.refreshing).value, Some(2));
+    }
+
+    /// A failed refresh keeps the last state that didn't fail, stale so the next request tries
+    /// again; a failure before any state is the state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_refresh_keeps_the_last_good_state_and_the_next_request_tries_again() {
+        let (runs, tx, work) = gated();
+        let cached = Cached::fallible("test", Duration::from_secs(3600), move || match work() {
+            0 => Err("gh failed".to_owned()),
+            n => Ok(n),
+        });
+        cached.get();
+        tx.send(0).unwrap();
+        let first = until(&cached, |s| !s.refreshing);
+        assert_eq!(first.value, Some(Err("gh failed".to_owned())));
+        cached.changed();
+        tx.send(1).unwrap();
+        let good = until(&cached, |s| !s.refreshing);
+        assert_eq!(good.value, Some(Ok(1)));
+        cached.changed();
+        tx.send(0).unwrap();
+        let kept = until(&cached, |s| !s.refreshing);
+        assert_eq!((kept.value, kept.at_ms), (Some(Ok(1)), good.at_ms));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(cached.get().refreshing, "the next request tries again");
+        tx.send(2).unwrap();
+        assert_eq!(until(&cached, |s| !s.refreshing).value, Some(Ok(2)));
     }
 }

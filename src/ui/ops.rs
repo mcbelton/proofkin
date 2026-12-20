@@ -9,9 +9,11 @@ const OPS_MAX_AGE: Duration = Duration::from_secs(15);
 /// once it is stale while pages ask for it, and when an `ops` event says it changed (see
 /// [`Shared::send`]).
 pub(super) fn kept(me: Weak<Shared>) -> Cached<Result<Value, String>> {
-    Cached::new(OPS_MAX_AGE, move || match me.upgrade() {
-        Some(s) => ops_json(&s),
-        None => Err("the web UI stopped".to_owned()),
+    Cached::fallible("health dashboard", OPS_MAX_AGE, move || {
+        match me.upgrade() {
+            Some(s) => ops_json(&s),
+            None => Err("the web UI stopped".to_owned()),
+        }
     })
 }
 
@@ -27,19 +29,37 @@ pub(super) fn wire(s: &AppState) {
 
 /// The health dashboard, from its state as last worked out (see [`kept`]), with when that was
 /// (`state_at_ms`, null while there is none yet) and whether a refresh runs
-/// (`state_refreshing`). `?refresh=1` works it out again now.
+/// (`state_refreshing`). `?refresh=1` works it out again now. While there is no state yet it
+/// answers every field, empty (see [`no_state_yet`]).
 pub(super) async fn ops_state(
     State(s): State<AppState>,
     Query(query): Query<Refresh>,
 ) -> Result<Json<Value>, ApiError> {
     let kept = s.ops.read(&query);
     let mut answer = match &kept.value {
-        None => json!({}),
+        None => no_state_yet(),
         Some(Ok(ops)) => ops.clone(),
         Some(Err(e)) => return Err(internal(e)),
     };
     kept.stamp(&mut answer);
     Ok(Json(answer))
+}
+
+/// The health dashboard before its state is first worked out: each field [`ops_json`] answers,
+/// empty.
+fn no_state_yet() -> Value {
+    json!({
+        "open_incidents": 0,
+        "monitors": [],
+        "checks": [],
+        "incidents": [],
+        "tasks": crate::ops::task_stats(&[]),
+        "people": [],
+        "runs": run_counts(&[], 0),
+        "knowledge": [],
+        "unusual_delegation": [],
+        "fix_main": [],
+    })
 }
 
 /// The health dashboard: monitors against their SLOs (last 24 hours), incident

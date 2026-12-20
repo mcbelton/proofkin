@@ -48,7 +48,10 @@ The runs come from an index the web UI keeps of them (#3180), not from reading e
 `run.json` on each request. The index reads them once when the web UI starts. After that, a
 run Proofkin saves (new, or saved again because its state changed) updates the index, and a
 run folder that appears or is removed, such as by another `proofkin` process, is found when
-the runs folder changes. A `limit` copies only that many runs from the index.
+the runs folder changes. A `run.json` saved again by another process (its modified time or
+size changed) is read again in the background, at most every 10 seconds while the runs are
+asked for, so it shows within about 10 seconds. A `limit` copies only that many runs from the
+index.
 
 ```powershell
 $h = @{ Authorization = "Bearer $token" }

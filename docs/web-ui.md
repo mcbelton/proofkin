@@ -1179,18 +1179,28 @@ Each answer keeps every field it had, and adds two:
 
 - `state_at_ms`: when the state was worked out, in milliseconds since the epoch. It is `null`
   before the first refresh has ended: the answer then says there is no state yet, and doesn't
-  wait for one.
+  wait for one. It still has every field, empty: `GET /api/ops` has no monitors, incidents,
+  checks, people, knowledge or runs (counts of 0), and `GET /api/start` doesn't show, with no
+  steps or accounts, empty facts and the scopes it needs.
 - `state_refreshing`: `true` while a refresh runs.
 
 The refresh runs in the background, on a blocking thread, never on the server's async workers,
 and only one at a time per endpoint. It starts when the state has gone stale while a page asks
 for it, and on a change the agent knows of: it runs again after the one that is running
 if the change came during it. A state that an action worked out, such as Set up or Start on
-the Remote access card, replaces an older refresh's. An action that changes the tracker or
-GitHub state, such as linking a tracker or deleting a task branch, waits for a refresh that
-began after its change instead of running one beside it. When a refresh changes the state, open
-pages get an event and load it again, so a page shows what was last known first and the new
-state when it comes.
+the Remote access card, replaces an older refresh's. A refresh of `GET /api/ops`,
+`GET /api/start` or `GET /api/tracker` that fails doesn't replace the last state that didn't:
+the agent logs the failure, answers from that state with its time, and the next request tries
+again. An action that changes the tracker or GitHub state, such as linking a tracker or
+deleting a task branch, waits for a refresh that began after its change instead of running one
+beside it, for up to 20 seconds: a refresh that takes longer, such as a hung `gh`, doesn't hold
+the action, which answers with the state as it is, and the event shows the refresh's state
+when it ends. When a refresh changes the state, open pages get an event and load it again, so a
+page shows what was last known first and the new state when it comes. While the page is shown,
+it also asks for the GitHub, Tracker and Remote access cards every minute, and again each time
+its live stream opens (a hidden tab's closed stream misses their events), so a change no event
+tells of, such as a sign-in with `gh` outside Proofkin, shows. `proofkin ui tunnel status` asks
+the CLI at once (`?refresh=1`) and waits, up to a minute, for that answer.
 
 Only the **Get started** page asks `GET /api/start`. It asks when a peer joins, a sign-in
 completes or a folder is linked, and otherwise at most every 30 seconds while the page is

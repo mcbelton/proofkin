@@ -280,13 +280,19 @@ async function signOutWorkiq() {
 // ---------- tracker ----------
 let tracker = null;
 /// A `tracker` event: what the agent found on the trackers changed (#3180), so the card loads
-/// again.
+/// again once it was ever asked for, even while that first answer is on its way.
 function onTrackerEvent() {
-  if (tracker) loadTracker().catch(() => {});
+  if (loadTracker.asks) loadTracker().catch(() => {});
 }
 
+/// Loads the Tracker card: `loadTracker.asks` counts its asks, and an answer older than the one
+/// it shows (`loadTracker.shown`) is dropped.
 async function loadTracker() {
-  tracker = await api("/api/tracker");
+  const ask = loadTracker.asks = (loadTracker.asks || 0) + 1;
+  const answer = await api("/api/tracker");
+  if (ask < (loadTracker.shown || 0)) return;
+  loadTracker.shown = ask;
+  tracker = answer;
   // Messages link #N to the tracker's issues.
   redrawChats();
   trackRepoLookups.clear();

@@ -31,7 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
-use super::cached::{Cached, STATE_AT_MS, Snapshot};
+use super::cached::{Cached, STATE_AT_MS, STATE_REFRESHING, Snapshot};
 use super::sessions::GithubSession;
 use super::{ApiError, AppState, Shared, hosts, internal, now_ms};
 use crate::profile::{Profile, UiTunnel};
@@ -1211,14 +1211,22 @@ struct StatusQuery {
 /// `GET /api/tunnel`: whether the devtunnel CLI is ready, what the profile still needs, and
 /// the tunnel: hosted or not, and its last check. It answers at once from what the CLI said
 /// last, and refreshes that in the background (at once with `?refresh=1`); a `tunnel` event
-/// says when it changed.
-async fn status(State(s): State<AppState>, Query(q): Query<StatusQuery>) -> Json<Value> {
-    let readiness = if q.refresh.is_some() {
-        s.tunnel.ready.changed()
-    } else {
-        s.tunnel.ready.get()
-    };
-    Json(status_json(&s, readiness))
+/// says when it changed. It reads the profile's files, so it runs on a blocking thread.
+async fn status(
+    State(s): State<AppState>,
+    Query(q): Query<StatusQuery>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let readiness = if q.refresh.is_some() {
+            s.tunnel.ready.changed()
+        } else {
+            s.tunnel.ready.get()
+        };
+        status_json(&s, readiness)
+    })
+    .await
+    .map(Json)
+    .map_err(internal)
 }
 
 /// The status an action answers with, from what the CLI said last.
@@ -1498,7 +1506,8 @@ pub async fn tunnel_command(profile: &Profile, action: TunnelAction, yes: bool) 
             .bearer_auth(token)
     };
     let (method, path) = match action {
-        TunnelAction::Status => (reqwest::Method::GET, "/api/tunnel"),
+        // Asks the devtunnel CLI again now: the status says what it says now.
+        TunnelAction::Status => (reqwest::Method::GET, "/api/tunnel?refresh=1"),
         TunnelAction::Setup => (reqwest::Method::POST, "/api/tunnel/setup"),
         TunnelAction::Start => (reqwest::Method::POST, "/api/tunnel/start"),
         TunnelAction::Stop => (reqwest::Method::POST, "/api/tunnel/stop"),
@@ -1550,12 +1559,21 @@ pub async fn tunnel_command(profile: &Profile, action: TunnelAction, yes: bool) 
                 .unwrap_or("the web UI refused the remote access action")
         );
     }
-    // The agent hasn't asked the devtunnel CLI yet: ask again once it has.
+    // The agent hasn't asked the devtunnel CLI yet, or the status's own ask still runs: ask
+    // again once it has. An agent whose answer has no freshness fields answered from the CLI.
+    let first_at = answer.get(STATE_AT_MS).cloned();
+    let waits = |answer: &Value| match answer.get(STATE_AT_MS) {
+        None => false,
+        Some(at) => {
+            at.is_null()
+                || (action == TunnelAction::Status
+                    && answer[STATE_REFRESHING] == json!(true)
+                    && Some(at) == first_at.as_ref())
+        }
+    };
+    let replaced = answer.get("replaced").cloned();
     let deadline = Instant::now() + CLI_WAIT;
-    while action == TunnelAction::Status
-        && answer[STATE_AT_MS].is_null()
-        && Instant::now() < deadline
-    {
+    while waits(&answer) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let reply = call(reqwest::Method::GET, "/api/tunnel")
             .send()
@@ -1565,6 +1583,9 @@ pub async fn tunnel_command(profile: &Profile, action: TunnelAction, yes: bool) 
             .map_err(reqwest::Error::without_url)?;
         answer = serde_json::from_slice(&reply.bytes().await?)
             .context("reading the web UI's remote access answer")?;
+    }
+    if let Some(replaced) = replaced {
+        answer["replaced"] = replaced;
     }
     let mut text = String::new();
     if let Some(replaced) = answer["replaced"].as_object() {

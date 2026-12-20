@@ -6,7 +6,9 @@
 //   linked, a peer joining the allowlist), once for events that come together, and otherwise
 //   every 30 s, not every 5 s; the new steps show as before;
 // - it reads nothing while the tab is hidden, reads them at once when it is shown again, and
-//   stops once the page closes.
+//   stops once the page closes;
+// - until the agent has worked the steps out, the page load asks again, one try at a time and
+//   none while the tab is hidden.
 //
 //   node tests/start_refresh.test.cjs
 "use strict";
@@ -36,8 +38,10 @@ mount(index, "a", 'class="btn small" id="start-open"');
 mount(index, "section", 'class="start-page" id="start"');
 vm.runInContext(fs.readFileSync(path.join(ui, "start.js"), "utf8"), sandbox, { filename: "start.js" });
 
-// The agent's steps: all done but the last, until `left` says otherwise.
+// The agent's steps: all done but the last, until `left` says otherwise; none worked out yet
+// while `pending`.
 let left = 1;
+let pending = false;
 const asked = [];
 const ids = ["provider", "github", "repository", "machines", "build"];
 Object.assign(sandbox, {
@@ -45,6 +49,7 @@ Object.assign(sandbox, {
     asked.push(url);
     assert.equal(url, "/api/start");
     return {
+      ...(pending ? { state_at_ms: null, state_refreshing: true } : {}),
       show: false,
       facts: {
         profile: "boss", providers: ["copilot"], github: { user: "alice", host: "github.com", scopes: ["repo", "workflow"] },
@@ -120,9 +125,25 @@ async function visibility(state) {
 }
 
 async function main() {
+  // The agent hasn't worked the steps out yet: the page load asks again soon, one try waiting at
+  // a time, and none while the tab is hidden; shown again, it asks at once.
+  const SETTLE = vm.runInContext("START_SETTLE_MS", sandbox);
+  pending = true;
   S.initStart(win);
   await settle();
-  assert.deepEqual(asked, ["/api/start"], "the page load reads the steps once");
+  assert.deepEqual(asked, ["/api/start"]);
+  assert.deepEqual(waits(), [SETTLE], "it asks again soon");
+  await visibility("hidden");
+  assert.deepEqual(waits(), [], "a hidden tab doesn't ask again");
+  await visibility("visible");
+  assert.equal(asked.length, 2, "shown again, it asks at once");
+  assert.deepEqual(waits(), [SETTLE]);
+  pending = false;
+  await run(SETTLE);
+  assert.equal(asked.length, 3);
+  // From here, the reads count from the one that loaded the steps.
+  asked.splice(0, 2);
+  assert.deepEqual(asked, ["/api/start"], "the page load reads the steps until it has them");
   assert.deepEqual(waits(), [], "off the Start page, nothing reads them later");
 
   // Views change: none reads the steps, each #settings/... view included.

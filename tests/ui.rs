@@ -39497,9 +39497,24 @@ async fn get_started_answers_within_100_ms_from_its_last_steps_while_a_slow_gh_r
         .await;
     let warm = call_ui(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
     assert_eq!(warm.status, 200, "{}", warm.body);
+    let none = call_ui(port, Some(&token), "GET", "/api/start", Value::Null)
+        .await
+        .json();
     let first = settled_state(port, &token, "/api/start").await;
     assert_eq!(start_logins(&first), ["alice"], "{first:#}");
     assert_eq!(first["show"], true, "no folder yet: {first:#}");
+    if none["state_at_ms"].is_null() {
+        let keys = |answer: &Value| {
+            answer
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&none), keys(&first), "no steps yet keeps every field");
+        assert_eq!(keys(&none["facts"]), keys(&first["facts"]));
+    }
     let at = first["state_at_ms"].as_u64().unwrap();
 
     std::fs::write(home.join("slow-auth-status"), "2000").unwrap();
@@ -39592,6 +39607,15 @@ async fn the_health_dashboard_answers_within_100_ms_from_its_last_state_while_a_
     assert_eq!(none["state_refreshing"], true);
     let first = settled_state(port, &token, "/api/ops").await;
     assert_eq!(topics(&first), ["alpha", "beta"], "{first:#}");
+    let keys = |answer: &Value| {
+        answer
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&none), keys(&first), "no state yet keeps every field");
     let at = first["state_at_ms"].as_u64().unwrap();
 
     let deleted = call_ui(port, Some(&token), "DELETE", "/api/kb/beta", Value::Null).await;

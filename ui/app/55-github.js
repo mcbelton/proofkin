@@ -1,13 +1,20 @@
 // ---------- GitHub ----------
 let github = null;
 /// A `github` event: what the agent found of the GitHub CLI's accounts or the task branches
-/// changed (#3180), so the card loads again.
+/// changed (#3180), so the card loads again once it was ever asked for, even while that first
+/// answer is on its way.
 function onGithubEvent() {
-  if (github) loadGithub().catch(() => {});
+  if (loadGithub.asks) loadGithub().catch(() => {});
 }
 
+/// Loads the GitHub card: `loadGithub.asks` counts its asks, and an answer older than the one
+/// it shows (`loadGithub.shown`) is dropped.
 async function loadGithub() {
-  github = await api("/api/github");
+  const ask = loadGithub.asks = (loadGithub.asks || 0) + 1;
+  const answer = await api("/api/github");
+  if (ask < (loadGithub.shown || 0)) return;
+  loadGithub.shown = ask;
+  github = answer;
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
   // The profile's account is the default for new repositories: Repository accounts says so.

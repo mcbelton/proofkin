@@ -35,7 +35,7 @@ pub(super) struct Steps {
 /// them, and when the checklist changes (a peer joins, a sign-in, a linked repository or
 /// shared folder, see the callers of `start.changed()`).
 pub(super) fn kept(profile: Profile) -> Cached<Result<Steps, String>> {
-    Cached::new(STEPS_MAX_AGE, move || {
+    Cached::fallible("Get started steps", STEPS_MAX_AGE, move || {
         let profile = profile.reload().map_err(|e| e.to_string())?;
         steps(&profile, crate::github::gh_accounts())
     })
@@ -67,7 +67,8 @@ fn steps(profile: &Profile, accounts: Vec<GhAccount>) -> Result<Steps, String> {
 
 /// Get started's steps (see [`steps`]) as last worked out (see [`kept`]), with when that was
 /// (`state_at_ms`, null while there is none yet) and whether a refresh runs
-/// (`state_refreshing`). `?refresh=1` works them out again now.
+/// (`state_refreshing`). `?refresh=1` works them out again now. While there are none yet it
+/// answers every field, empty: it doesn't show, with no steps or accounts.
 pub(super) async fn state(
     State(s): State<AppState>,
     Query(query): Query<Refresh>,
@@ -77,7 +78,13 @@ pub(super) async fn state(
 
 fn answer(kept: super::cached::Snapshot<Result<Steps, String>>) -> Result<Json<Value>, ApiError> {
     let mut answer = match &kept.value {
-        None => json!({}),
+        None => json!({
+            "show": false,
+            "steps": [],
+            "facts": crate::start::Facts::default(),
+            "accounts": [],
+            "scopes": crate::start::SCOPES,
+        }),
         Some(Ok(steps)) => steps.answer.clone(),
         Some(Err(e)) => return Err(internal(e)),
     };

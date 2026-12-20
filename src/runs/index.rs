@@ -5,13 +5,15 @@
 //! [`RunRecord::save`] updates every index open on its runs folder when a run is saved, first
 //! or again (when its state changes). A run folder made or removed some other way, such as by
 //! another process, is found when the folder's modified time changes: only the new folders'
-//! records are read then.
+//! records are read then. A record saved again some other way is found in the background, at
+//! most [`SWEEP_EVERY`] after it was: its modified time or size changed, so it is read again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{RunRecord, RunSummary, newest_first};
 
@@ -21,6 +23,10 @@ static OPEN: Mutex<Vec<Weak<RunIndex>>> = Mutex::new(Vec::new());
 /// How coarse a file system's modified times may be: a folder changed again within this time
 /// of its last change may keep the same modified time, so it is listed again until then.
 const COARSE: Duration = Duration::from_secs(2);
+
+/// How often, while runs are asked for, the index looks in the background for records saved
+/// again some other way, such as by another process.
+const SWEEP_EVERY: Duration = Duration::from_secs(10);
 
 /// The saved runs of a runs folder, newest first (see [`RunIndex::runs`]).
 pub struct RunIndex {
@@ -32,14 +38,15 @@ pub struct RunIndex {
     reading: Mutex<()>,
     /// How many run records it read.
     reads: AtomicU64,
+    /// [`SWEEP_EVERY`], in ms.
+    sweep_every_ms: AtomicU64,
 }
 
 #[derive(Default)]
 struct State {
     built: bool,
-    /// Each run's summary by its folder's name, and the change that last saved it (0: read
-    /// from the folder).
-    runs: BTreeMap<String, (RunSummary, u64)>,
+    /// Each run by its folder's name.
+    runs: BTreeMap<String, Entry>,
     /// Runs saved before the index was built: they replace what the build read.
     early: BTreeMap<String, RunSummary>,
     /// Folders whose record couldn't be read (being written, or not a run): tried again.
@@ -49,7 +56,26 @@ struct State {
     listed: Option<Listed>,
     /// The runs newest first, until one changes.
     sorted: Option<Arc<Vec<RunSummary>>>,
+    /// When the last look for records saved again some other way began.
+    swept: Option<Instant>,
+    /// Whether that look runs now.
+    sweeping: bool,
 }
+
+/// A run as the index keeps it.
+struct Entry {
+    run: RunSummary,
+    /// The change that last saved it (0: read from the folder).
+    saved: u64,
+    /// Its record as the index last knew it.
+    stamp: Option<Stamp>,
+}
+
+/// A run record's modified time and size: when either changes, it was saved again.
+type Stamp = (Option<SystemTime>, u64);
+
+/// A run's summary as read from its record, and the record's stamp before the read.
+type Read = (RunSummary, Option<Stamp>);
 
 /// When the runs folder was last listed, and its modified time then.
 #[derive(Clone, Copy)]
@@ -95,6 +121,7 @@ impl RunIndex {
             state: Mutex::default(),
             reading: Mutex::new(()),
             reads: AtomicU64::new(0),
+            sweep_every_ms: AtomicU64::new(SWEEP_EVERY.as_millis() as u64),
         });
         open.push(Arc::downgrade(&index));
         index
@@ -102,17 +129,19 @@ impl RunIndex {
 
     /// The saved runs, newest first, as [`RunRecord::list`] has them. It blocks: the first
     /// time it reads every run (see [`Self::build`]), and later the records of folders that
-    /// appeared since.
-    pub fn runs(&self) -> Arc<Vec<RunSummary>> {
+    /// appeared since. It starts the background look for records saved again some other way
+    /// when one is due (see [`SWEEP_EVERY`]).
+    pub fn runs(self: &Arc<Self>) -> Arc<Vec<RunSummary>> {
         self.build();
         self.follow_folder();
+        self.sweep_when_due();
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
         state
             .sorted
             .get_or_insert_with(|| {
                 let mut runs: Vec<RunSummary> =
-                    state.runs.values().map(|(run, _)| run.clone()).collect();
+                    state.runs.values().map(|entry| entry.run.clone()).collect();
                 newest_first(&mut runs);
                 Arc::new(runs)
             })
@@ -130,8 +159,8 @@ impl RunIndex {
         let mut unreadable = BTreeSet::new();
         for name in folders(&self.dir) {
             match self.read(&name) {
-                Some(run) => {
-                    runs.insert(name, (run, 0));
+                Some((run, stamp)) => {
+                    runs.insert(name, Entry::read(run, stamp));
                 }
                 None => {
                     unreadable.insert(name);
@@ -141,12 +170,14 @@ impl RunIndex {
         let mut state = self.state.lock().unwrap();
         for (name, run) in std::mem::take(&mut state.early) {
             unreadable.remove(&name);
-            runs.insert(name, (run, 0));
+            let stamp = self.stamp(&name);
+            runs.insert(name, Entry::read(run, stamp));
         }
         state.runs = runs;
         state.unreadable = unreadable;
         state.listed = Some(listed);
         state.sorted = None;
+        state.swept = Some(Instant::now());
         state.built = true;
     }
 
@@ -177,7 +208,7 @@ impl RunIndex {
         if folders.is_none() && new.is_empty() {
             return;
         }
-        let read: Vec<(String, Option<RunSummary>)> = new
+        let read: Vec<(String, Option<Read>)> = new
             .into_iter()
             .map(|name| {
                 let run = self.read(&name);
@@ -185,11 +216,14 @@ impl RunIndex {
             })
             .collect();
         let mut state = self.state.lock().unwrap();
+        let mut changed = false;
         if let Some(folders) = &folders {
             // A run saved after the folder was listed stays.
+            let before = state.runs.len();
             state
                 .runs
-                .retain(|name, (_, saved)| folders.contains(name) || *saved > since);
+                .retain(|name, entry| folders.contains(name) || entry.saved > since);
+            changed |= state.runs.len() != before;
             state.unreadable.retain(|name| folders.contains(name));
             state.listed = Some(now);
         }
@@ -198,20 +232,86 @@ impl RunIndex {
                 continue;
             }
             match run {
-                Some(run) => {
+                Some((run, stamp)) => {
                     state.unreadable.remove(&name);
-                    state.runs.insert(name, (run, 0));
+                    state.runs.insert(name, Entry::read(run, stamp));
+                    changed = true;
                 }
                 None => {
                     state.unreadable.insert(name);
                 }
             }
         }
-        state.sorted = None;
+        // A folder whose record still can't be read changes no run.
+        if changed {
+            state.sorted = None;
+        }
+    }
+
+    /// Starts the background look for records saved again some other way (see [`Self::sweep`])
+    /// when the last one began [`SWEEP_EVERY`] ago or more and has ended.
+    fn sweep_when_due(self: &Arc<Self>) {
+        let every = Duration::from_millis(self.sweep_every_ms.load(Ordering::Relaxed));
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.sweeping || state.swept.is_some_and(|at| at.elapsed() < every) {
+                return;
+            }
+            state.sweeping = true;
+            state.swept = Some(Instant::now());
+        }
+        let index = self.clone();
+        std::thread::spawn(move || {
+            let _ = catch_unwind(AssertUnwindSafe(|| index.sweep()));
+            index.state.lock().unwrap().sweeping = false;
+        });
+    }
+
+    /// Reads again each record whose modified time or size changed since the index last knew
+    /// it: saved again some other way, such as by another process. A run saved or read again
+    /// meanwhile keeps that.
+    fn sweep(&self) {
+        let known: Vec<(String, Option<Stamp>)> = {
+            let state = self.state.lock().unwrap();
+            state
+                .runs
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.stamp))
+                .collect()
+        };
+        let mut read = Vec::new();
+        for (name, was) in known {
+            let now = self.stamp(&name);
+            if now.is_none() || now == was {
+                continue;
+            }
+            // Being written, or no longer a run: the next look tries again.
+            if let Some((run, stamp)) = self.read(&name) {
+                read.push((name, was, run, stamp));
+            }
+        }
+        if read.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut changed = false;
+        for (name, was, run, stamp) in read {
+            if let Some(entry) = state.runs.get_mut(&name)
+                && entry.stamp == was
+            {
+                changed |= entry.run != run;
+                entry.run = run;
+                entry.stamp = stamp;
+            }
+        }
+        if changed {
+            state.sorted = None;
+        }
     }
 
     /// Run `name` was saved as `run`.
     fn put(&self, name: &str, run: RunSummary) {
+        let stamp = self.stamp(name);
         let mut state = self.state.lock().unwrap();
         if !state.built {
             state.early.insert(name.to_owned(), run);
@@ -220,15 +320,25 @@ impl RunIndex {
         state.changes += 1;
         let saved = state.changes;
         state.unreadable.remove(name);
-        state.runs.insert(name.to_owned(), (run, saved));
+        state
+            .runs
+            .insert(name.to_owned(), Entry { run, saved, stamp });
         state.sorted = None;
     }
 
-    fn read(&self, name: &str) -> Option<RunSummary> {
+    /// Run `name`'s summary, and its record's stamp from before it was read: a save while it
+    /// is read changes the stamp, so it is read again.
+    fn read(&self, name: &str) -> Option<Read> {
+        let stamp = self.stamp(name);
         self.reads.fetch_add(1, Ordering::Relaxed);
         RunRecord::load(&self.dir, name)
             .ok()
-            .map(|run| run.summary())
+            .map(|run| (run.summary(), stamp))
+    }
+
+    fn stamp(&self, name: &str) -> Option<Stamp> {
+        let meta = std::fs::metadata(self.dir.join(name).join("run.json")).ok()?;
+        Some((meta.modified().ok(), meta.len()))
     }
 
     /// Whether it indexes `dir`, which is `canonical` (once asked for).
@@ -247,6 +357,17 @@ impl RunIndex {
             .get_or_insert_with(|| std::fs::canonicalize(dir).ok())
             .as_ref()
             == Some(its)
+    }
+}
+
+impl Entry {
+    /// A run read from the folder.
+    fn read(run: RunSummary, stamp: Option<Stamp>) -> Self {
+        Self {
+            run,
+            saved: 0,
+            stamp,
+        }
     }
 }
 
@@ -446,5 +567,55 @@ mod tests {
         let runs = index.runs();
         assert_eq!(ids(&runs), ["run-1"]);
         assert_eq!(runs[0].steps_done, 1);
+    }
+
+    /// #3180: a record another process saved again (no new folder: the runs folder's modified
+    /// time doesn't change) shows as saved, from the background look for changed records; the
+    /// records that didn't change aren't read again.
+    #[test]
+    fn the_runs_index_rereads_a_record_another_process_saved_again() {
+        let dir = tempfile::tempdir().unwrap();
+        record("run-1", 1, None, false).save(dir.path()).unwrap();
+        record("run-2", 2, None, false).save(dir.path()).unwrap();
+        let index = RunIndex::open(dir.path());
+        assert_eq!(index.runs()[0].steps_done, 0);
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        record("run-2", 2, None, true)
+            .save(elsewhere.path())
+            .unwrap();
+        // Whole at once, as a save that writes and renames.
+        let written = dir.path().join("run-2/run.json.new");
+        std::fs::copy(elsewhere.path().join("run-2/run.json"), &written).unwrap();
+        std::fs::rename(&written, dir.path().join("run-2/run.json")).unwrap();
+        index.sweep_every_ms.store(0, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while index.runs()[0].steps_done == 0 {
+            assert!(Instant::now() < deadline, "the rewrite never showed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*index.runs(), RunRecord::list(dir.path()).unwrap());
+        assert_eq!(
+            index.reads.load(Ordering::Relaxed),
+            3,
+            "only the record saved again was read again"
+        );
+    }
+
+    /// #3180: a folder whose record can't be read yet, such as a run still being written, is
+    /// tried again on each request without sorting the runs again: no run changed.
+    #[test]
+    fn an_unreadable_folder_tried_again_keeps_the_sorted_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        record("run-1", 1, None, false).save(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("run-2")).unwrap();
+        let index = RunIndex::open(dir.path());
+        let first = index.runs();
+        assert_eq!(ids(&first), ["run-1"]);
+        assert!(index.state.lock().unwrap().unreadable.contains("run-2"));
+        let reads = index.reads.load(Ordering::Relaxed);
+        let again = index.runs();
+        assert!(index.reads.load(Ordering::Relaxed) > reads, "tried again");
+        assert!(Arc::ptr_eq(&first, &again), "not sorted again");
     }
 }

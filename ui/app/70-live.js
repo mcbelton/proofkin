@@ -335,6 +335,9 @@ function connectEvents() {
     catchUpPrivateChat(true);
     loadState().catch((err) => toast(err.message, "error"));
     loadSkills().catch(() => {});
+    // GitHub and Tracker load on their events, which a closed stream (a hidden tab) misses.
+    onGithubEvent();
+    onTrackerEvent();
   };
   source.onmessage = (e) => {
     watchStream(source, STREAM_SILENCE);
@@ -811,6 +814,7 @@ function init() {
   $("#pr-form").addEventListener("submit", submitPr);
   $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
   // Monitors run in the background: refresh the health panel now and then.
+  let slowCards = 0;
   opsRefresh = setInterval(() => {
     if (!token || document.hidden) return;
     loadOps().catch(() => {});
@@ -820,6 +824,14 @@ function init() {
     // The Inbox (#2192) gathers and triages requests in the background: a live update, which
     // moves no row under the pointer or the focus (#2893).
     if (typeof loadInbox === "function") loadInbox({ live: true });
+    // GitHub, Tracker and Remote access answer from what the agent last found (#3180), which
+    // it looks for again once a request finds it stale: every minute, ask, so a change no event
+    // tells of (a sign-in with the CLI, a new issue) shows.
+    if (++slowCards % 3 === 0 && !authLost) {
+      onGithubEvent();
+      onTrackerEvent();
+      if (typeof loadTunnel === "function") loadTunnel();
+    }
   }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());

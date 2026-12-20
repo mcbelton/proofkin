@@ -909,6 +909,9 @@ struct Shared {
     board_adds: crate::tracker::BoardAdds,
     /// What `GET /api/github` found with the GitHub CLI and git last (#3180, see [`github`]).
     github_state: cached::Cached<github::GithubFound>,
+    /// The linked repositories' clones `GET /api/github` hasn't seen branches for yet, whose
+    /// refresh it asked for already (#3180, see [`github`]).
+    github_asked: Mutex<BTreeSet<PathBuf>>,
     /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
     tracker_state: cached::Cached<github::TrackerFound>,
 }
@@ -2003,6 +2006,7 @@ async fn start_inner(
         kept_clones: crate::github::clones::Notices::default(),
         board_adds: crate::tracker::BoardAdds::default(),
         github_state: github_kept,
+        github_asked: Mutex::default(),
         tracker_state: tracker_kept,
     });
     let history = shared.agent.upgrade_activity();

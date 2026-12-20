@@ -74,7 +74,9 @@ fn tracker_found(profile: &Profile) -> TrackerFound {
 /// `GET /api/tracker`'s kept state for `profile`.
 pub(super) fn tracker_cache(profile: &Profile) -> Cached<TrackerFound> {
     let profile = profile.clone();
-    Cached::new(TRACKER_MAX_AGE, move || tracker_found(&profile))
+    Cached::fallible("Tracker state", TRACKER_MAX_AGE, move || {
+        tracker_found(&profile)
+    })
 }
 
 /// Tells the open pages to load the GitHub or the Tracker card again when what its slow work
@@ -107,8 +109,16 @@ async fn tracker_changed(s: &Shared) {
 /// GitHub: the profile's account, the GitHub CLI accounts it could use, and the
 /// linked repositories with the branches agents' tasks made. It answers at once: the accounts
 /// and branches are what the last refresh found (none before the first), which runs in the
-/// background once they are stale, or when a repository was linked since (#3180).
+/// background once they are stale, or when a repository was linked since (#3180). It reads the
+/// profile's files, so it runs on a blocking thread.
 pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || github_answer(&s))
+        .await
+        .map_err(internal)?
+        .map(Json)
+}
+
+fn github_answer(s: &Shared) -> Result<Value, ApiError> {
     use crate::github::RepoStore;
     let profile = s.info.profile.reload().map_err(internal)?;
     let account = match &profile.config.github {
@@ -121,10 +131,24 @@ pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value
     let linked = RepoStore::load(&profile.repos_path())
         .map_err(internal)?
         .repos;
-    let mut found = s.github_state.get();
-    let unseen = |found: &GithubFound| linked.iter().any(|r| !found.branches.contains_key(&r.path));
-    if !found.refreshing && found.value.as_ref().is_some_and(unseen) {
-        found = s.github_state.changed();
+    let (mut found, started) = s.github_state.fetch();
+    if let Some(value) = &found.value {
+        let mut asked = s.github_asked.lock().unwrap();
+        let unseen: Vec<&PathBuf> = linked
+            .iter()
+            .map(|repo| &repo.path)
+            .filter(|path| !value.branches.contains_key(*path))
+            .collect();
+        asked.retain(|path| unseen.contains(&path));
+        let new = unseen.iter().any(|path| !asked.contains(*path));
+        asked.extend(unseen.into_iter().cloned());
+        drop(asked);
+        // A repository linked since the state was worked out: a refresh this request started
+        // began after it, but one that runs already may not have, so one follows it. Asked
+        // once per repository, until a refresh sees it.
+        if new && !started {
+            found = s.github_state.changed();
+        }
     }
     let mut repos = Vec::new();
     let shares = profile.shares().ok();
@@ -163,7 +187,7 @@ pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value
         "flow": s.gh.current(),
     });
     found.stamp(&mut answer);
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 pub(super) async fn github_copilot_review(
