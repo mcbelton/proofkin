@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "HOOKS-CHECK-NESTED-SCRIPTS-FROM-BASE",
+      "area": "checks",
+      "claim": "The scripts the hooks check takes from the base branch include one a hook command runs after setting variables (`CI=1 sh scripts/lint.sh`) and those a shell script it runs runs in turn (`sh scripts/outer.sh` running `scripts/inner.sh`), so the step's copy of such a script is not what runs.",
+      "tests": [
+        "lib::hook_setup::scripts_run_after_variables_or_by_a_shell_script_are_found",
+        "lib::hooks_check::a_script_a_hook_runs_through_another_shell_script_is_the_base_branchs"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-LEFTHOOK-YAML-ONLY",
+      "area": "checks",
+      "claim": "A lefthook setup whose config the hooks check can't read for the scripts its hooks run (a TOML or JSON config, or an `extends` with a glob or of a file that isn't YAML) fails the check without running a hook, naming what it can't read.",
+      "tests": [
+        "lib::hook_setup::lefthook_configs_the_check_cannot_read_are_named",
+        "lib::hooks_check::a_lefthook_setup_whose_scripts_the_check_cannot_find_runs_no_hook"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-ADDED-FILES",
+      "area": "checks",
+      "claim": "A file a hook adds to the hooks check's copy, staged or not, fails the check as a rewritten file unless git ignores it, and every file a hook adds is removed before the next hook runs.",
+      "tests": [
+        "lib::hooks_check::files_a_hook_adds_fail_the_check_unless_ignored_and_are_gone_before_the_next_hook"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-TIME-LIMIT-COVERS-PREPARATION",
+      "area": "checks",
+      "claim": "Finding and preparing the hooks count against the hooks check's time limit: a check out of time stops there, reported as a check that timed out, and runs no hook.",
+      "tests": [
+        "lib::hooks_check::the_time_limit_covers_finding_and_preparing_the_hooks"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-BASE-MODES",
+      "area": "checks",
+      "claim": "A file the hooks check takes from the base commit keeps the mode it has there: executable only when the base commit has it executable.",
+      "tests": [
+        "lib::hooks_check::scripts_restored_from_the_base_commit_keep_its_mode"
+      ]
+    }
+  ]
+}
