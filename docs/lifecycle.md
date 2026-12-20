@@ -1359,7 +1359,12 @@ When a run is tracked:
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
-  with their repository and settled by the same checks.
+  with their repository and settled by the same checks. The card opens at once with what the
+  trackers said when last read (for up to 30 seconds), and reads them again in the
+  background: it shows **Reading the trackers…** until the first read ends, and loads again
+  by itself when what it reads changes. Linking, unlinking, **Check now** and a settled run
+  read them again at once. `GET /api/tracker` says when they were last read (`state_at_ms`)
+  and whether a read runs now (`state_refreshing`) (#3180).
   **Check now** (`tracker sync`) closes what can be closed at once and says what is still
   open; `tracker status` prints the same list. The first `tracker sync` (or **Check now**)
   after upgrading to the release that fixes #2813 also cleans up once what earlier releases

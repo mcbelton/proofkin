@@ -46,6 +46,7 @@ use crate::workiq::notice::Notifier;
 
 mod attach;
 mod bundle;
+mod cached;
 mod caching;
 mod capacity;
 mod chat;
@@ -874,6 +875,9 @@ struct Shared {
     /// The run links and pending automatic resumes `GET /api/state` and `GET /api/runs`
     /// answer, kept until runs or the automatic resumes' tickets change (see [`RunLists`]).
     run_lists: RunLists,
+    /// The saved runs `GET /api/runs` lists, kept as they change (see
+    /// [`crate::runs::index::RunIndex`]).
+    runs_index: Arc<crate::runs::index::RunIndex>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -890,6 +894,11 @@ struct Shared {
     chat_recall: chat_recall::Sessions,
     /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
     tunnel: tunnel::Tunnel,
+    /// The health dashboard's state `GET /api/ops` answers, kept and worked out in the
+    /// background (#3180, see [`ops::kept`]).
+    ops: cached::Cached<Result<Value, String>>,
+    /// Get started's steps `GET /api/start` answers, kept likewise (see [`start::kept`]).
+    start: cached::Cached<Result<start::Steps, String>>,
     /// The flows from an idea (#1047, see [`ideas`]).
     ideas: crate::idea::Ideas,
     /// The boss's capacity reviews and its latest proposal for each peer (#1114, see
@@ -900,6 +909,13 @@ struct Shared {
     kept_clones: crate::github::clones::Notices,
     /// Add existing issues running on the tracker's board, or the last one (#2814).
     board_adds: crate::tracker::BoardAdds,
+    /// What `GET /api/github` found with the GitHub CLI and git last (#3180, see [`github`]).
+    github_state: cached::Cached<github::GithubFound>,
+    /// The linked repositories' clones `GET /api/github` hasn't seen branches for yet, whose
+    /// refresh it asked for already (#3180, see [`github`]).
+    github_asked: Mutex<BTreeSet<PathBuf>>,
+    /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
+    tracker_state: cached::Cached<github::TrackerFound>,
 }
 
 #[derive(Clone)]
@@ -1115,7 +1131,25 @@ fn restarting(error: &anyhow::Error) -> ApiError {
 }
 
 impl Shared {
-    fn send(&self, mut msg: Value) {
+    /// Sends `msg` to the open pages. An `ops` event also means the health dashboard's state
+    /// changed, and `invites`, `workers`, `limits` and `tools` events that Get started's may
+    /// have (a peer joined, a sign-in, a folder shared): they are worked out again (#3180), and
+    /// the pages hear once more if that changes them.
+    fn send(&self, msg: Value) {
+        match msg["type"].as_str() {
+            Some("ops") => {
+                self.ops.changed();
+            }
+            Some("invites" | "workers" | "limits" | "tools") => {
+                self.start.changed();
+            }
+            _ => {}
+        }
+        self.publish(msg);
+    }
+
+    /// Sends `msg` to the open pages, and nothing else.
+    fn publish(&self, mut msg: Value) {
         // Sequence assignment and publication must happen in the same order.
         let mut seq = self.event_seq.lock().unwrap();
         *seq += 1;
@@ -1592,6 +1626,12 @@ impl Shared {
         self.send(json!({ "type": "me", "me": self.me_json() }));
     }
 
+    /// Get started's steps may have changed (a GitHub sign-in, or a folder linked, shared or
+    /// unlinked): the Start page, while it is shown, reads them again (GET /api/start).
+    fn start_changed(&self) {
+        self.start.changed();
+    }
+
     /// The owner's name changed (#1890): its peers read the new one from now on, and pages
     /// show it.
     fn owner_name_changed(&self) {
@@ -1812,6 +1852,8 @@ impl Shared {
         let origin = crate::settings_history::Origin::web_ui();
         let (changed, _) = self.info.profile.update_trust_from(&origin, change)?;
         apply(&self.agent, &changed);
+        // Get started's machines step lists the allowlist's workers.
+        self.start.changed();
         Ok(changed)
     }
 
@@ -1911,7 +1953,16 @@ async fn start_inner(
         |_| info.profile.config.peer_names.clone(),
         |p| p.config.peer_names,
     ));
-    let shared = Arc::new(Shared {
+    let github_kept = github::github_cache(&info.profile);
+    let tracker_kept = github::tracker_cache(&info.profile);
+    let runs_index = crate::runs::index::RunIndex::open(&info.profile.runs_dir());
+    {
+        // Read once, off the server's workers, so the first page doesn't wait for it.
+        let index = runs_index.clone();
+        tokio::task::spawn_blocking(move || index.build());
+    }
+    let start_steps = start::kept(info.profile.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         agent,
         trust_edits: Mutex::new(()),
         listed_peers: Mutex::default(),
@@ -1954,6 +2005,7 @@ async fn start_inner(
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
         run_lists: RunLists::default(),
+        runs_index,
         ui_hosts: Mutex::new(ui_hosts),
         auth,
         github_sign_ins: github_sign_in::SignIns::default(),
@@ -1961,10 +2013,15 @@ async fn start_inner(
         develop: develop::Leads::default(),
         chat_recall: chat_recall::Sessions::default(),
         tunnel: tunnel::Tunnel::new(),
+        ops: ops::kept(me.clone()),
+        start: start_steps,
         ideas,
         capacity: reviews,
         kept_clones: crate::github::clones::Notices::default(),
         board_adds: crate::tracker::BoardAdds::default(),
+        github_state: github_kept,
+        github_asked: Mutex::default(),
+        tracker_state: tracker_kept,
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -3527,6 +3584,10 @@ async fn start_inner(
         Ok(None) => {}
         Err(e) => shared.system("warn", format!("Could not check the MCP offers: {e:#}")),
     }
+    tunnel::wire(&shared);
+    github::wire(&shared);
+    ops::wire(&shared);
+    start::wire(&shared);
     tunnel::resume(&shared);
     if shared.listens_wide {
         shared.system(

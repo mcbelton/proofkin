@@ -98,6 +98,13 @@ const healthy = {
   assert.equal($("#tunnel-error").getAttribute("role"), "alert");
   assert.match($("#tunnel-error").className, /\bform-error\b/);
 
+  // Before the agent heard from the devtunnel CLI: it says it checks, and offers nothing yet.
+  answer = () => ({ body: { ...base, ready: "checking", login: null, state_at_ms: null, state_refreshing: true } });
+  await T.loadTunnel();
+  assert.deepEqual(requests.splice(0), ["GET /api/tunnel"]);
+  assert.equal(said(), "Checking the devtunnel CLI…");
+  assert.deepEqual(buttons(), []);
+
   // Not installed: how to install it and sign in, nothing to set up yet.
   answer = () => ({ body: { ...base, ready: "not-installed", login: null } });
   await T.loadTunnel();
@@ -110,11 +117,11 @@ const healthy = {
   assert.equal(T.tunnelSummary(), "devtunnel not installed");
   await fire(box.querySelector(".tunnel-command button"), "click");
   assert.deepEqual(copied.splice(0), [{ text: "winget install Microsoft.devtunnel", what: "Command" }]);
-  // Check again asks the agent once more.
+  // Check again asks the agent to ask the CLI once more.
   answer = () => ({ body: { ...base, ready: "signed-out", login: null, why: "Not logged in." } });
   await fire(box.querySelector('button[data-tunnel-action="recheck"]'), "click");
   await tick();
-  assert.deepEqual(requests.splice(0), ["GET /api/tunnel"]);
+  assert.deepEqual(requests.splice(0), ["GET /api/tunnel?refresh=1"]);
 
   // Not signed in: the sign-in command, what devtunnel said, and still nothing to set up.
   assert.match(said(), /The devtunnel CLI isn't signed in/);

@@ -27,6 +27,7 @@ use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::plan::{ClaimDef, Plan, Step, StepState};
 use crate::pulls::MergedPullRequest;
 
+pub mod index;
 pub mod search;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1495,6 +1496,7 @@ impl RunRecord {
         std::fs::write(dir.join("run.json"), serde_json::to_vec_pretty(self)?)?;
         let report = dir.join("report.md");
         std::fs::write(&report, self.render_markdown())?;
+        index::saved(runs_dir, self);
         Ok(report)
     }
 
@@ -1518,18 +1520,7 @@ impl RunRecord {
                 runs.push(run.summary());
             }
         }
-        runs.sort_by(|a, b| b.id.cmp(&a.id));
-        let resumed: Vec<(String, String)> = runs
-            .iter()
-            .filter_map(|r| Some((r.resumes.clone()?, r.id.clone())))
-            .collect();
-        for run in &mut runs {
-            run.resumed_by = resumed
-                .iter()
-                .filter(|(earlier, _)| earlier == &run.id)
-                .map(|(_, by)| by.clone())
-                .collect();
-        }
+        newest_first(&mut runs);
         Ok(runs)
     }
 
@@ -1609,6 +1600,23 @@ impl RunRecord {
                 let dir = runs_dir.join(&run.id);
                 run.reverified(Some(&dir)).0
             })
+    }
+}
+
+/// Sorts saved runs' summaries newest first and names in each the runs that resume it, as
+/// [`RunRecord::list`] has them.
+fn newest_first(runs: &mut [RunSummary]) {
+    runs.sort_by(|a, b| b.id.cmp(&a.id));
+    let resumed: Vec<(String, String)> = runs
+        .iter()
+        .filter_map(|r| Some((r.resumes.clone()?, r.id.clone())))
+        .collect();
+    for run in runs {
+        run.resumed_by = resumed
+            .iter()
+            .filter(|(earlier, _)| earlier == &run.id)
+            .map(|(_, by)| by.clone())
+            .collect();
     }
 }
 
