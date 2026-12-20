@@ -335,6 +335,11 @@ pub struct Step {
     /// Owner-defined checks the peer's runtime runs after the model (`verify=a,b`).
     #[serde(default)]
     pub checks: Vec<String>,
+    /// Of its checks, those that run even on a change that touches none of the files they
+    /// check, which a worker otherwise signs as not affected without running them (`force=a,b`,
+    /// #2884): each is in [`Step::checks`] too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force: Vec<String>,
     /// Model attempts while checks fail or required work is missing (`attempts=N`).
     #[serde(default)]
     pub attempts: Option<u32>,
@@ -723,6 +728,7 @@ impl Step {
             ("approve", self.approve),
             ("team", self.team.is_some()),
             ("claims=", !self.claims.is_empty()),
+            ("force=", !self.force.is_empty()),
             ("verify=", !self.checks.is_empty()),
             ("mcp=", !self.mcp.is_empty()),
             ("skill=", !self.skills.is_empty()),

@@ -119,7 +119,9 @@ fn evidence_summary(plan: &Plan, id: &str, states: &BTreeMap<String, StepState>)
             .filter(|c| !c.passed)
             .map(|c| c.name.as_str())
             .collect();
-        let checks = if evidence.checks.is_empty() {
+        let checks = if evidence.checks.is_empty() && !evidence.not_affected.is_empty() {
+            "no checks: its change touches none of their files".to_owned()
+        } else if evidence.checks.is_empty() {
             "no checks".to_owned()
         } else if failed.is_empty() {
             format!("{} checks passed", evidence.checks.len())

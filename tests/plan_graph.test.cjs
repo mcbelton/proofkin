@@ -29,7 +29,9 @@
 //   plan's is as tall as its row; its canvas is told how tall the drawing is;
 // - `tick`: as the clock moves on, a running step's time changes on its card in place (#2332),
 //   every element of the drawing kept, and only the view that shows (the graph or the table) is
-//   drawn, the other as it shows.
+//   drawn, the other as it shows;
+// - `unaffected`: a check signed as not affected by its step's change shows as such, with why,
+//   on a line of its own, and a forced check as passed or failed (#2884).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -868,6 +870,62 @@ function statusCases() {
   box.remove();
 }
 
+/// Issue #2884: a check a step's worker signed as not affected by its change, unrun, shows on
+/// its card as "clippy: not affected (Markdown only)", on a line of its own in its own style,
+/// never among the checks that passed or failed; a forced check, one force= adds that verify=
+/// doesn't list too, shows as passed or failed like any other.
+function unaffectedCases() {
+  const md = "Markdown only";
+  const tasks = [
+    task(51, "docs", "done", {
+      shape: { checks: ["clippy", "changed"] }, finished_ms: ago(1),
+      card: {
+        kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(2),
+        not_affected: [{ name: "clippy", why: md }, { name: "changed", why: md }],
+      },
+    }),
+    task(52, "forced", "done", {
+      shape: { checks: ["changed", "clippy"] }, finished_ms: ago(1),
+      card: {
+        kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(6),
+        checks: [{ name: "clippy", passed: true, millis: 4000 }],
+        not_affected: [{ name: "changed", why: md }],
+      },
+    }),
+    task(53, "rust", "failed", {
+      shape: { checks: ["fmt", "clippy"] }, finished_ms: ago(1),
+      card: {
+        kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(6), failure: "check clippy failed",
+        checks: [{ name: "fmt", passed: true, millis: 1000 }, { name: "clippy", passed: false, millis: 5000 }],
+      },
+    }),
+  ];
+  const { box, laid, card, said } = liveBox(tasks);
+  assert.deepEqual(tasks.map((t) => [said(t.step, "checks"), said(t.step, "unaffected")]), [
+    // None ran: the checks it asked for aren't listed as if still to run.
+    ["", "clippy: not affected (Markdown only), changed: not affected (Markdown only)"],
+    ["Checks: clippy passed (4.0 s)", "changed: not affected (Markdown only)"],
+    ["Checks: fmt passed (1.0 s), clippy failed (5.0 s)", ""],
+  ]);
+  const line = card("forced").querySelector('text[data-role="unaffected"]');
+  assert.equal(line.getAttribute("class"), "pg-line pg-unaffected");
+  assert.equal(card("forced").querySelector('text[data-role="checks"]').getAttribute("class"), "pg-line pg-checks");
+  // Its accessible name says the same.
+  assert.equal(card("docs").getAttribute("aria-label"),
+    "docs, do docs, Model step · @bob:app, Done on w1 in 1 min, clippy: not affected (Markdown only), changed: not affected (Markdown only). Show its task");
+  assert.ok(card("forced").getAttribute("aria-label")
+    .includes("Checks: clippy passed (4.0 s), changed: not affected (Markdown only)"), card("forced").getAttribute("aria-label"));
+  namedAsShown(box, "unaffected");
+  fits(box, laid, "unaffected");
+  box.remove();
+  // A plan's text lists the checks force= adds beside verify='s, each once.
+  const graph = G.fromText("docs @w1:app verify=fmt,clippy force=clippy,changed Write the docs");
+  assert.deepEqual(plain(graph.nodes[0].checks), ["fmt", "clippy", "changed"]);
+  // The CSS sets it apart from the checks that passed or failed.
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  assert.match(css, /\.pg-svg \.pg-unaffected \{ font-style: italic; \}/);
+}
+
 function waitsCases() {
   // The plan's wait: lines hold each step that hasn't started: the issues it waits for, and
   // whether each is open, and the plans; one that waits for you says so.
@@ -1356,7 +1414,7 @@ const sections = {
   text: textCases, large: largeCases, live: liveCases, keys: keyCases, labels: labelCases,
   wrap: wrapCases, implied: impliedCases, whole: wholeCases, status: statusCases, waits: waitsCases,
   pulls: pullsCases, resumed: resumedCases, details: detailsCases, fit: fitCases,
-  tick: tickCases,
+  tick: tickCases, unaffected: unaffectedCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);

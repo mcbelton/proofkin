@@ -335,7 +335,7 @@ const planSuggest = (() => {
   const meanings = () => planText.GRAMMAR.meanings ?? { headers: {}, options: {}, kinds: {}, words: {} };
   // A step that only reads (access=read) takes none of these, and a step with one of them
   // doesn't take access=: the plan check refuses them together.
-  const NOT_WITH_ACCESS = ["verify", "attempts", "apply", "base", "mcp"];
+  const NOT_WITH_ACCESS = ["verify", "force", "attempts", "apply", "base", "mcp"];
   const clashes = (k, has) => (k === "access" ? NOT_WITH_ACCESS.some((o) => has.has(o)) : NOT_WITH_ACCESS.includes(k) && has.has("access"));
 
   /// The option keys the step being typed (`typing`, typingAt's key) in plan `text` takes,

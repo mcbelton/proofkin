@@ -1,7 +1,8 @@
 # Plan conventions
 
 A repository can say how plans for it are written: the squad its steps run on, where their
-checks run, the checks each step runs, whether a plan waits for overlapping work, how many
+checks run, the checks each step runs, the checks that run even when a change doesn't touch
+their files, whether a plan waits for overlapping work, how many
 steps a change gets, the labels its pull requests get, and the model and reasoning effort
 each kind of work runs on. These are its **plan
 conventions**. They live with its code in `.proofkin/plan-conventions.md`, beside its
@@ -28,6 +29,7 @@ The file is Markdown with front matter, like a skill:
 squad: devboxes
 checks: ci
 verify: fmt, clippy
+force: clippy
 wait: overlapping
 shared: README.md, docs/**
 steps: 3-5
@@ -44,6 +46,7 @@ models: docs claude-sonnet-5.5 high, design max
 | `squad: name` | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
 | `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](pull-request-steps.md)). With `ci` and a `verify:` that names neither `test` nor `claims`, the whole suite is left to CI: drafts give no model step `verify=test` or `verify=claims` ([The whole suite in CI](#the-whole-suite-in-ci)) | A `checks:` line |
 | `verify: a, b` | The checks each model step in the folder runs. `hooks` runs the repository's own pre-commit and commit-msg hooks from the base branch ([the `hooks` check](evidence-driven-development.md#the-hooks-check)) | `verify=a,b` on each model step |
+| `force: a, b` | A comma list of checks, as in `verify:` (`force: clippy, fmt`; a name that isn't a check's is refused). The steps in the folder run them even when a step's change touches none of their files, where its worker would otherwise sign them as not affected without running them, such as `clippy` on a Markdown-only change ([checks a change doesn't affect](evidence-driven-development.md#checks-not-affected)). A forced check is signed passed or failed, never not affected. As a step's `force=` adds its checks to its `verify=`, `force:` adds its checks to `verify:`, so each model step runs them | `verify=` with them on each model step, as `verify:` gives; the boss forces them on each step it sends that runs them, after the step's own `force=` |
 | `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
