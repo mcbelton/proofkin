@@ -265,13 +265,68 @@ section is the source.
   commit-msg hooks only as a check, without credentials and within the checks' time limit. It
   takes the hook config and the scripts it calls from the base branch, never the copies the
   step changed, and fails when such a script is missing there. The hooks run on a scratch
-  copy in the worker's OS sandbox (Bubblewrap on Linux, Seatbelt on macOS), with no network
-  and writing only in the check's scratch folder, so they read the worker's pre-commit cache
-  without writing to it; a worker with no sandbox, such as Windows, runs none and fails the
-  check. A hook tool or environment the worker lacks is reported as "missing on this worker",
-  apart from the hooks' own failures
+  copy in the worker's OS sandbox (Bubblewrap on Linux, Seatbelt on macOS), which denies them
+  the network and writes outside the check's scratch folder, so they read the worker's
+  pre-commit cache without writing to it; a worker with no sandbox, such as Windows, runs none
+  and fails the check. A hook tool or environment the worker lacks is reported as "missing on
+  this worker", apart from the hooks' own failures. What a hook can reach differs by sandbox
   ([the `hooks` check](evidence-driven-development.md#the-hooks-check),
-  [#2523](https://github.com/mcbelton/proofkin/issues/2523)).
+  [#2523](https://github.com/mcbelton/proofkin/issues/2523),
+  [#3362](https://github.com/mcbelton/proofkin/issues/3362)):
+  - **Bubblewrap (Linux).** A hook has a network of its own with only loopback, its own
+    process IDs and IPC, a new session (so it can't type into the worker's terminal), a
+    minimal `/dev` and its own `/proc`, and reads the rest of the files the worker can read.
+    A read-only bind doesn't stop a connect to a Unix socket, so the sandbox hides the folders
+    that hold sockets which would let a hook out, each behind an empty, read-only tmpfs:
+    - `/run`, and `/var/run` where it is a real folder: the system's D-Bus, systemd, Docker,
+      containerd, Podman and libvirt, WSL's interop with Windows, container secrets, and
+      every user's runtime folder;
+    - `$XDG_RUNTIME_DIR` wherever it is: the session's D-Bus and systemd, Wayland, audio,
+      SSH and GPG agents, editors' servers, and rootless Docker and Podman;
+    - `/tmp/.X11-unix` (X11) and `/mnt/wslg` (WSLg);
+    - tmux's folder (`/tmp/tmux-$UID`, or in `$TMUX_TMPDIR`), screen's (`/tmp/screens` or
+      `$SCREENDIR`), Zellij's (`/tmp/zellij-$UID`) and Emacs's (`/tmp/emacs$UID`), whose
+      servers run what they are sent;
+    - rootless Podman's `/tmp/podman-run-$UID` and `/tmp/storage-run-$UID`, which it uses
+      when the worker has no `XDG_RUNTIME_DIR`;
+    - the folders of the sockets `$SSH_AUTH_SOCK`, `$DOCKER_HOST` and `$CONTAINER_HOST` name,
+      both where they are named and, through any link, where they really are;
+    - `~/.ssh` (SSH's shared connections), `~/.gnupg` and `$GNUPGHOME` (gpg-agent), and
+      Docker Desktop's (`~/.docker/desktop`, `~/.docker/run`), Colima's (`~/.colima`),
+      Lima's (`~/.lima`) and Rancher Desktop's (`~/.rd`) folders;
+    - Docker Desktop's folders in WSL (`/mnt/wsl/docker-desktop`,
+      `/mnt/wsl/docker-desktop-bind-mounts`);
+    - the Nix and Guix daemons' socket folders (`/nix/var/nix/daemon-socket`,
+      `/var/guix/daemon-socket`), whose daemons build with the network;
+    - LXD's (`/var/lib/lxd`, `/var/snap/lxd/common/lxd`) and Incus's (`/var/lib/incus`).
+
+    A folder is hidden only if it exists when the hooks start, under its real path, and never
+    `/`, `/tmp` or the home folder, which the hooks read. Of `/run` the sandbox keeps the
+    links directly in it, so NixOS's and Guix's `/run/current-system` still works. In a
+    folder it hides, it shows again, read-only, the drives mounted in `/run/media` and the
+    home folder (such as a home folder in `/run`), where the folders above stay hidden. The
+    hook's own `XDG_RUNTIME_DIR` is a private folder in the scratch folder.
+    Abstract sockets belong to the network namespace, so none outside it is reachable. A hook
+    **can still connect to** a Unix socket in any other folder, and some of those would let it
+    out, such as a session bus `dbus-launch` started at a path in `/tmp`, an SSH shared
+    connection or agent whose socket is directly in `/tmp` or the home folder, an editor's or
+    IDE's server socket under `/tmp` (Neovim's or VS Code's when the worker has no
+    `XDG_RUNTIME_DIR`), a database server's socket in `/tmp` (PostgreSQL's or MySQL's, which
+    a hook reaches as the worker's user), and a container engine's socket in a folder not
+    listed. It can also open AF_VSOCK sockets, which the network namespace doesn't cover: in a
+    virtual machine, such as WSL 2, they reach the host. Reading a network file system, or a
+    folder mounted on demand (autofs, such as `/net`), contacts its server; user and group
+    lookups through SSSD (`/var/lib/sss`) reach the directory server. Hooks that need a
+    hidden service, such as pre-commit's `docker` hooks, a display or the Nix daemon, fail, as
+    do hooks that need a file in a hidden folder.
+  - **Seatbelt (macOS).** `(deny network*)` denies the network and Unix-socket connects
+    alike. Writes are limited to the scratch folder and a few devices (`/dev/null`,
+    `/dev/zero`, `/dev/dtracehelper`, the terminals `/dev/tty*` and `/dev/fd`). The profile
+    allows everything else, Mach services among them, so a hook **can still ask** launchd
+    (`launchctl submit`), LaunchServices (`open`, with a URL or an app) or another app
+    through Apple Events to start a program outside the sandbox, which has the network. The
+    hooks also stay in the worker's session, so where the worker runs in a terminal, a hook
+    **can still type** commands into it (TIOCSTI). Proofkin doesn't stop either yet.
 
 ## Unrelated text
 
