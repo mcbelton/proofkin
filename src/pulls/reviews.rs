@@ -109,6 +109,11 @@ pub(crate) struct ReviewThread {
     pub(crate) copilot: bool,
     #[serde(skip)]
     latest_from_worker: bool,
+    /// The lowercase logins whose comments marked as Proofkin's own count as its replies
+    /// (#3363, see [`new_since_resolved`]): those of its authors that can write to the
+    /// repository. None on a host other than GitHub: anyone's.
+    #[serde(skip)]
+    mark_writers: Option<HashSet<String>>,
 }
 
 impl ReviewThread {
@@ -155,7 +160,11 @@ impl ReviewThread {
     /// The comment that opened this thread again after a reply resolved it (#3363), if one
     /// did and no reply answered it since (see [`new_since_resolved`]).
     pub(crate) fn reopened(&self) -> Option<Reopened> {
-        let new = new_since_resolved(&self.comments)?;
+        let new = new_since_resolved(&self.comments, |login| {
+            self.mark_writers
+                .as_ref()
+                .is_none_or(|writers| writers.contains(&login.to_ascii_lowercase()))
+        })?;
         Some(Reopened {
             id: self.id.clone(),
             location: self.location(),
@@ -260,9 +269,21 @@ pub(crate) fn resolving_body(body: &str) -> String {
 /// (#3363): a reply marked as Proofkin's own carries [`RESOLVED_MARKER`], and a comment follows
 /// their last marked reply, without the reply marker by definition. That last reply needn't be
 /// the resolving one: a thread a round once resolved stays out of the rounds' sight whenever it
-/// is resolved again. Comments are told apart by the marker, never by who wrote them.
-fn new_since_resolved(comments: &[ReviewComment]) -> Option<&ReviewComment> {
-    let marked = |comment: &&ReviewComment| comment.body.trim_end().ends_with(REPLY_MARKER);
+/// is resolved again. Comments are told apart by the marker, as Proofkin posts as the owner,
+/// but a marked comment counts only when `writes` says its author can write to the repository:
+/// every account a step posts with can, and one without write access can't pass its comment
+/// off as a round's reply.
+fn new_since_resolved(
+    comments: &[ReviewComment],
+    writes: impl Fn(&str) -> bool,
+) -> Option<&ReviewComment> {
+    let marked = |comment: &&ReviewComment| {
+        comment.body.trim_end().ends_with(REPLY_MARKER)
+            && comment
+                .author
+                .as_ref()
+                .is_some_and(|author| writes(&author.login))
+    };
     let at = comments.iter().rposition(|comment| marked(&comment))?;
     if !comments[..=at]
         .iter()
@@ -299,14 +320,56 @@ impl Author {
         if self.copilot() {
             return Ok(true);
         }
-        let login = self.login.to_ascii_lowercase();
-        if let Some(ok) = checked.get(&login) {
-            return Ok(*ok);
-        }
-        let ok = creds.collaborator_can_write(slug, &login).await?;
-        checked.insert(login, ok);
-        Ok(ok)
+        can_write(slug, creds, &self.login, checked).await
     }
+}
+
+/// Whether GitHub account `login` can write to repository `slug`, as `checked` remembers it or
+/// else as GitHub says.
+async fn can_write(
+    slug: &str,
+    creds: &GithubCredentials,
+    login: &str,
+    checked: &mut HashMap<String, bool>,
+) -> Result<bool> {
+    let login = login.to_ascii_lowercase();
+    if let Some(ok) = checked.get(&login) {
+        return Ok(*ok);
+    }
+    let ok = creds.collaborator_can_write(slug, &login).await?;
+    checked.insert(login, ok);
+    Ok(ok)
+}
+
+/// The authors of `comments`' replies marked as Proofkin's own who can write to repository
+/// `slug` (#3363), as lowercase logins: only their marks count (see [`new_since_resolved`]).
+/// None needs reading when no reply resolved the thread.
+async fn mark_writers(
+    slug: &str,
+    creds: &GithubCredentials,
+    comments: &[ReviewComment],
+    checked: &mut HashMap<String, bool>,
+) -> Result<HashSet<String>> {
+    let mut writers = HashSet::new();
+    if !comments
+        .iter()
+        .any(|comment| comment.body.contains(RESOLVED_MARKER))
+    {
+        return Ok(writers);
+    }
+    for comment in comments
+        .iter()
+        .filter(|comment| comment.body.trim_end().ends_with(REPLY_MARKER))
+    {
+        let Some(author) = &comment.author else {
+            continue;
+        };
+        let login = author.login.to_ascii_lowercase();
+        if !writers.contains(&login) && can_write(slug, creds, &login, checked).await? {
+            writers.insert(login);
+        }
+    }
+    Ok(writers)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -514,12 +577,19 @@ async fn all_comments(
     Ok(comments)
 }
 
-/// The review threads of pull request `id` someone commented on after a reply resolved them
-/// (#3363), as the boss reads them with `creds` right before it merges: those still resolved,
-/// which it opens again, and those open again whose new comment no reply answered yet.
-pub(crate) async fn reopened_threads(creds: &GithubCredentials, id: &str) -> Result<Vec<Reopened>> {
+/// The review threads of pull request `id` of repository `slug` someone commented on after a
+/// reply resolved them (#3363), as the boss reads them with `creds` right before it merges:
+/// those still resolved, which it opens again, and those open again whose new comment no reply
+/// answered yet. A marked reply counts only when its author can write to the repository; when
+/// that can't be read, nor can the threads.
+pub(crate) async fn reopened_threads(
+    creds: &GithubCredentials,
+    slug: &str,
+    id: &str,
+) -> Result<Vec<Reopened>> {
     let api = GhApi::new(creds.clone());
     let mut found = Vec::new();
+    let mut checked = HashMap::new();
     let mut cursor = None;
     loop {
         let threads: Page<ThreadNode> = page(
@@ -532,7 +602,10 @@ pub(crate) async fn reopened_threads(creds: &GithubCredentials, id: &str) -> Res
         .await?;
         for thread in threads.nodes {
             let comments = all_comments(&api, &thread.id, thread.comments).await?;
-            let Some(new) = new_since_resolved(&comments) else {
+            let writers = mark_writers(slug, creds, &comments, &mut checked).await?;
+            let Some(new) = new_since_resolved(&comments, |login| {
+                writers.contains(&login.to_ascii_lowercase())
+            }) else {
                 continue;
             };
             let location = match thread.line {
@@ -625,6 +698,7 @@ pub(crate) async fn read(
                 && author.counts(slug, creds, &mut checked).await?
             {
                 let replied = last.body.trim_end().ends_with(REPLY_MARKER);
+                let writers = mark_writers(slug, creds, &comments, &mut checked).await?;
                 let thread = ReviewThread {
                     id: thread.id,
                     path: thread.path,
@@ -632,6 +706,7 @@ pub(crate) async fn read(
                     is_outdated: thread.is_outdated,
                     copilot,
                     latest_from_worker: author.login.eq_ignore_ascii_case(&creds.user),
+                    mark_writers: Some(writers),
                     comments,
                 };
                 if replied {
@@ -779,6 +854,7 @@ impl ReviewThreads {
                 is_outdated: false,
                 copilot: false,
                 latest_from_worker,
+                mark_writers: None,
                 comments,
             };
             if replied {
@@ -1416,6 +1492,7 @@ mod tests {
             comments: Vec::new(),
             copilot: true,
             latest_from_worker: false,
+            mark_writers: None,
         }
     }
 
@@ -1525,7 +1602,9 @@ mod tests {
     }
 
     /// Issue #3363: a comment after a round's resolving reply opens its thread again, whoever
-    /// wrote it, even this agent's own account; only Proofkin's marked replies don't.
+    /// wrote it, even this agent's own account; only Proofkin's marked replies don't, and only
+    /// from an account that can write to the repository: a marked comment from one that can't
+    /// is new too.
     #[test]
     fn a_comment_after_a_resolving_reply_is_new_by_its_marker_not_its_author() {
         let resolving = reply_body(&resolving_body("Not changed: the README already says so."));
@@ -1535,6 +1614,7 @@ mod tests {
                 .iter()
                 .map(|(login, body)| comment(Some(login), body))
                 .collect(),
+            mark_writers: Some(["owner", "worker"].map(str::to_owned).into()),
             ..thread("t")
         };
 
@@ -1570,6 +1650,21 @@ mod tests {
             ("owner", "Still no."),
         ]);
         assert!(challenged.reopened().is_some());
+        // An account that can't write marks its comment after the owner's challenge: the
+        // challenge still opens the thread again.
+        let spoofed = with(&[
+            ("owner", "x"),
+            ("Worker", &resolving),
+            ("owner", "Why?"),
+            ("stranger", &reply_body("Never mind.")),
+        ]);
+        assert_eq!(spoofed.reopened().unwrap().latest, "C_stranger");
+        // On a host other than GitHub, anyone's marked reply counts.
+        let elsewhere = ReviewThread {
+            mark_writers: None,
+            ..spoofed
+        };
+        assert_eq!(elsewhere.reopened(), None);
 
         for quiet in [
             // Nothing came after the resolving reply, whoever's account wrote it.

@@ -3388,7 +3388,7 @@ impl MergeFor<'_> {
     /// resolved by a person, and doesn't. Threads it can't read, or one it can't open again,
     /// hold the merge too, until its next pass.
     async fn review_threads(&self, id: &str) -> Option<ThreadsHold> {
-        let found = match self.creds.reopened_threads(id).await {
+        let found = match self.creds.reopened_threads(self.slug, id).await {
             Ok(found) => found,
             Err(error) => {
                 let why = crate::redact::redact(&format!("{error:#}")).0;
@@ -4006,7 +4006,10 @@ impl BatchLead {
             }
             // A comment on a review thread a round resolved, or review threads the boss can't
             // read (#3363): the member goes alone, and its own merge reads them again first.
-            match self.unless_stopped(creds.reopened_threads(id)).await? {
+            match self
+                .unless_stopped(creds.reopened_threads(slug, id))
+                .await?
+            {
                 Ok(found) if found.is_empty() => {}
                 Ok(_) | Err(_) => {
                     eprintln!(

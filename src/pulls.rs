@@ -3251,10 +3251,10 @@ pub(crate) trait MergeHost: Send + Sync {
     /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
 
-    /// The review threads of pull request `id` someone commented on after a reply of a round
-    /// resolved them, which the boss reads right before it merges (#3363): none on a host that
-    /// doesn't mark those replies.
-    async fn reopened_threads(&self, _id: &str) -> Result<Vec<reviews::Reopened>> {
+    /// The review threads of pull request `id` of repository `slug` someone commented on after
+    /// a reply of a round resolved them, which the boss reads right before it merges (#3363):
+    /// none on a host that doesn't mark those replies.
+    async fn reopened_threads(&self, _slug: &str, _id: &str) -> Result<Vec<reviews::Reopened>> {
         Ok(Vec::new())
     }
 
@@ -3457,8 +3457,8 @@ impl MergeHost for GithubCredentials {
         reviews::reply_to_decline(&crate::tracker::GhApi::new(self.clone()), answer).await
     }
 
-    async fn reopened_threads(&self, id: &str) -> Result<Vec<reviews::Reopened>> {
-        reviews::reopened_threads(self, id).await
+    async fn reopened_threads(&self, slug: &str, id: &str) -> Result<Vec<reviews::Reopened>> {
+        reviews::reopened_threads(self, slug, id).await
     }
 
     async fn unresolve_thread(&self, thread: &str) -> Result<()> {

@@ -11930,13 +11930,14 @@ fn a_thread_a_round_resolved_with_no_later_comment_merges_after_the_boss_reads_i
 }
 
 /// Issue #3363: the marker, not who wrote a comment, tells a round's resolving reply from a new
-/// comment. A resolved thread whose newest comment is a marked resolving reply, written here by
-/// the person's own account after an unmarked comment from the step's account, has nothing new:
-/// the boss merges, and opens no thread again.
+/// comment, when its author can write to the repository. A resolved thread whose newest comment
+/// is a marked resolving reply, written here by the person's own account, which can write, after
+/// an unmarked comment from the step's account, has nothing new: the boss merges, and opens no
+/// thread again.
 #[test]
-fn a_resolved_thread_whose_newest_comment_is_a_marked_resolving_reply_merges_whoever_wrote_it() {
+fn a_resolved_thread_whose_newest_comment_is_a_writers_marked_resolving_reply_merges() {
     with_fake_gh(
-        "a_resolved_thread_whose_newest_comment_is_a_marked_resolving_reply_merges_whoever_wrote_it",
+        "a_resolved_thread_whose_newest_comment_is_a_writers_marked_resolving_reply_merges",
         async |gh| {
             let mut settled = thread("settled", "maintainer", "User");
             settled["isResolved"] = json!(true);
@@ -11964,6 +11965,69 @@ fn a_resolved_thread_whose_newest_comment_is_a_marked_resolving_reply_merges_who
             assert_eq!(f.calls("MergeAttempt").len(), 1);
             assert!(f.calls("BossUnresolveReviewThread").is_empty());
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a round resolved a thread, and the person challenged it. Then an account that
+/// can't write to the repository comments on it with Proofkin's reply marker. Its mark doesn't
+/// count: the challenge still holds the merge, and the boss opens the thread again. Once a
+/// person resolves it again, the boss merges.
+#[test]
+fn a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge() {
+    with_fake_gh(
+        "a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge",
+        async |gh| {
+            let mut spoofed = thread("spoofed", "maintainer", "User");
+            spoofed["isResolved"] = json!(true);
+            let mut challenge = comment(
+                "spoofed-challenge",
+                "maintainer",
+                "User",
+                "This fix doesn't hold: please look again.",
+            );
+            challenge["url"] = json!(DISPUTE_URL);
+            spoofed["comments"].as_array_mut().unwrap().extend([
+                comment(
+                    "spoofed-fixed",
+                    "Worker",
+                    "User",
+                    &format!(
+                        "Fixed in `abcdef0`: Reviewed.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"
+                    ),
+                ),
+                challenge,
+                comment(
+                    "spoofed-mark",
+                    "stranger",
+                    "User",
+                    &format!("Never mind.\n\n{REPLY_MARKER}"),
+                ),
+            ]);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![spoofed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "spoofed"})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves it again: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
             f.shutdown().await;
         },
     );

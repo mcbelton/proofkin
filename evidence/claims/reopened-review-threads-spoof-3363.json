@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-REOPENED-REVIEW-THREADS-SPOOF",
+      "area": "pull-requests",
+      "claim": "Proofkin's reply marker counts only on a comment whose author can write to the repository: after a person challenges a review thread a round resolved, a comment carrying the marker from an account that can't write doesn't answer the challenge, so the boss still holds the merge and opens the thread again (#3363).",
+      "tests": [
+        "pull_reviews::a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge"
+      ]
+    }
+  ]
+}

@@ -625,7 +625,9 @@ ship after ok pr @alice:shop
   round's, or the boss's when it upholds a decline) carries a second hidden marker,
   `<!-- proofkin-review-resolved -->`. Any later comment on that thread without Proofkin's
   reply marker is new, whoever wrote it, even the step's own account: comments are told
-  apart by the marker, never by their author. Just before it merges, the boss reads the pull
+  apart by the marker, as Proofkin posts as the owner. The marker counts only on a comment
+  whose author can write to the repository, as every account a step posts with can; a
+  marked comment from an account that can't is new too. Just before it merges, the boss reads the pull
   request's review threads. If one has such a comment, the boss doesn't merge: it opens the
   thread again (unresolves it), the card says *the boss held the merge: a comment came on
   &lt;link&gt; after a round resolved it…*, and the step's next review round takes the
@@ -669,7 +671,9 @@ ship after ok pr @alice:shop
   - **A round's own replies never hold a merge.** Each is marked
     `<!-- proofkin-review-reply -->`. The boss tells them from other comments by that
     marker, not by the author: a reply the boss posts as the owner counts only when it
-    isn't a round's. A thread whose newest comment is a round's own reply holds nothing.
+    isn't a round's. The marker counts only from an account that can write to the
+    repository, so someone without write access can't pass a comment off as a round's
+    reply. A thread whose newest comment is a round's own reply holds nothing.
   - **If the boss can't read the review threads before merging**, it holds the merge and
     says so on the card. It tries again on its next pass.
 - **Address review comments** (#1388). When the step's handling of its review threads doesn't
