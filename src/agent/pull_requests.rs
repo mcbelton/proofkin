@@ -360,10 +360,16 @@ async fn kept_review(
                 (format!("Not changed: {reply}{why}"), thread.copilot)
             }
         };
+        // The model's words: through the outbound filter (#2711), read as they are posted.
+        let body = crate::redact::redact(&crate::outbound::filtered(&body)).0;
         replies.push(KeptReply {
             thread: (*thread).clone(),
-            // The model's words: through the outbound filter (#2711), read as they are posted.
-            body: crate::redact::redact(&crate::outbound::filtered(&body)).0,
+            // A reply that resolves its thread says so (#3363): a comment after it is new.
+            body: if resolve {
+                reviews::resolving_body(&body)
+            } else {
+                body
+            },
             resolve,
             replied: false,
             resolved: false,
@@ -2889,8 +2895,21 @@ impl Inner {
         };
         if let Some(reason) = blocked {
             let locations: Vec<_> = pending.iter().map(|thread| thread.location()).collect();
+            // A thread someone commented on after a round resolved it (#3363), by its link.
+            let reopened: Vec<_> = pending
+                .iter()
+                .filter_map(|thread| thread.reopened())
+                .map(|thread| thread.named())
+                .collect();
+            let reopened = match reopened.as_slice() {
+                [] => String::new(),
+                named => format!(
+                    "; a comment came on {} after a round resolved it",
+                    named.join(", ")
+                ),
+            };
             let note = format!(
-                "a person to address {} ({reason})",
+                "a person to address {} ({reason}{reopened})",
                 conflicts_named(&locations)
             );
             waiting.push((crate::redact::redact(&note).0, Waiting::Person));

@@ -616,10 +616,26 @@ ship after ok pr @alice:shop
   request's branch. It gets two attempts and reruns the original work's `verify=` checks.
   If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
   only if the remote head is unchanged. The step replies with the short commit SHA and resolves
-  fixed threads. It replies to declined threads too, but only resolves Copilot's; people can
-  answer a reply to bring their thread back for another round. If all threads are declined,
-  nothing is pushed. A summary names the model and checks and says that any new commit came
+  fixed threads. It replies to declined threads too. A round resolves each thread it answers,
+  declined ones included; a reply on a declined thread brings it back for another round
+  ([challenging a declined thread](#challenging-a-declined-thread)). If all threads are
+  declined, nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
+- **A comment after a resolved thread** (#3363). A reply that resolves its thread (the
+  round's, or the boss's when it upholds a decline) carries a second hidden marker,
+  `<!-- proofkin-review-resolved -->`. Any later comment on that thread without Proofkin's
+  reply marker is new, whoever wrote it, even the step's own account: comments are told
+  apart by the marker, never by their author. Just before it merges, the boss reads the pull
+  request's review threads. If one has such a comment, the boss doesn't merge: it opens the
+  thread again (unresolves it), the card says *the boss held the merge: a comment came on
+  &lt;link&gt; after a round resolved it…*, and the step's next review round takes the
+  thread. If the boss can't read the threads, it doesn't merge either: the card says *the
+  boss couldn't read the review threads, so it didn't merge*, and the boss reads them again
+  on its next pass. When the step's maintenance rounds are used up, its card waits for a
+  person and names each such thread by its comment's link (or the thread's ID when GitHub
+  gives no link). A thread a person resolves again after the boss opened it isn't held
+  again for the same comment while the boss keeps running; after a restart, the boss holds it
+  once more. Azure Repos pull requests don't get this check.
 - **Each comment is judged first** (#1388). The round's model takes each comment in turn and
   reads it against the code and the tests: is it right, would the change break something that
   works, is it already done on the branch? It fixes only what holds and runs the checks and the
@@ -639,6 +655,23 @@ ship after ok pr @alice:shop
   clone lacks it. Its thread stays open for a person or the boss's delegated judgment.
   Threads shown already fixed don't count as declined, so the step's `proofkin` status is
   success without a new commit.
+- <a id="challenging-a-declined-thread"></a>**Challenging a declined thread**
+  (#3363). GitHub doesn't reopen a resolved thread when someone replies on it, so a round
+  that declined a comment and resolved its thread would leave the reply unseen. The owner
+  or a reviewer who disagrees with a decline only needs to reply on the thread: that is
+  enough, and nobody has to reopen it by hand.
+  - **A new comment on a thread a round resolved**, from the owner or a reviewer and
+    later than the round's reply, makes the boss reopen the thread and hold the merge. The
+    next round handles the comment like any open thread. If the pull request has used all
+    its rounds, its card says it needs a person and names the thread.
+  - **Before it merges**, the boss checks every thread a round resolved for a comment newer
+    than the round's reply. A merge never goes ahead past one.
+  - **A round's own replies never hold a merge.** Each is marked
+    `<!-- proofkin-review-reply -->`. The boss tells them from other comments by that
+    marker, not by the author: a reply the boss posts as the owner counts only when it
+    isn't a round's. A thread whose newest comment is a round's own reply holds nothing.
+  - **If the boss can't read the review threads before merging**, it holds the merge and
+    says so on the card. It tries again on its next pass.
 - **Address review comments** (#1388). When the step's handling of its review threads doesn't
   go on by itself (it waits for a person, for example for threads a round declined; its rounds
   are used up or stopped; or the boss's judgment of a decline failed), its card offers

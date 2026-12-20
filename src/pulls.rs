@@ -3251,6 +3251,18 @@ pub(crate) trait MergeHost: Send + Sync {
     /// resolves it; to redo, it replies as a reviewer would, and the thread stays open.
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()>;
 
+    /// The review threads of pull request `id` someone commented on after a reply of a round
+    /// resolved them, which the boss reads right before it merges (#3363): none on a host that
+    /// doesn't mark those replies.
+    async fn reopened_threads(&self, _id: &str) -> Result<Vec<reviews::Reopened>> {
+        Ok(Vec::new())
+    }
+
+    /// Opens review thread `thread` again, which [`Self::reopened_threads`] found resolved.
+    async fn unresolve_thread(&self, _thread: &str) -> Result<()> {
+        bail!("{} review threads can't be opened again", self.host_name())
+    }
+
     /// Sets Proofkin's own `proofkin` status on commit `head` of repository `slug` to success,
     /// saying `description`.
     async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()>;
@@ -3443,6 +3455,14 @@ impl MergeHost for GithubCredentials {
 
     async fn answer_decline(&self, answer: &DeclineAnswer) -> Result<()> {
         reviews::reply_to_decline(&crate::tracker::GhApi::new(self.clone()), answer).await
+    }
+
+    async fn reopened_threads(&self, id: &str) -> Result<Vec<reviews::Reopened>> {
+        reviews::reopened_threads(self, id).await
+    }
+
+    async fn unresolve_thread(&self, thread: &str) -> Result<()> {
+        reviews::unresolve(&crate::tracker::GhApi::new(self.clone()), thread).await
     }
 
     async fn clear_decline_status(&self, slug: &str, head: &str, description: &str) -> Result<()> {

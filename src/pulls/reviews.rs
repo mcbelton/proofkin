@@ -19,6 +19,10 @@ pub(crate) const MAX_ROUNDS: usize = 3;
 const MAX_CI_ROUNDS: usize = 2;
 const MARKER: &str = "<!-- proofkin-review-round: ";
 const REPLY_MARKER: &str = "<!-- proofkin-review-reply -->";
+/// What a reply that resolves its review thread carries besides [`REPLY_MARKER`] (#3363): the
+/// record that it resolved the thread. Any later comment on the thread without the reply marker
+/// is new, and the boss opens the thread again before it merges.
+const RESOLVED_MARKER: &str = "<!-- proofkin-review-resolved -->";
 pub(crate) const DECLINED_THREADS: &str = "declined review threads from people are still open";
 pub(crate) const DECLINED_STATUS: &str =
     "review comments need a person: declined review threads from people are still open";
@@ -148,6 +152,19 @@ impl ReviewThread {
             })
     }
 
+    /// The comment that opened this thread again after a reply resolved it (#3363), if one
+    /// did and no reply answered it since (see [`new_since_resolved`]).
+    pub(crate) fn reopened(&self) -> Option<Reopened> {
+        let new = new_since_resolved(&self.comments)?;
+        Some(Reopened {
+            id: self.id.clone(),
+            location: self.location(),
+            url: new.url.clone(),
+            latest: self.latest().to_owned(),
+            resolved: false,
+        })
+    }
+
     pub(crate) fn worker_decline(&self) -> Option<DeclinedReview> {
         let last = self.decline()?;
         self.latest_from_worker.then(|| DeclinedReview {
@@ -208,6 +225,49 @@ pub(crate) enum Since {
     Replied,
     /// Someone commented on it, or its comments aren't those the round read.
     Changed,
+}
+
+/// A review thread someone commented on after a reply resolved it (#3363).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reopened {
+    pub(crate) id: String,
+    pub(crate) location: String,
+    /// The link of its first comment after that reply, when the host gave it.
+    pub(crate) url: Option<String>,
+    /// Its latest comment's ID.
+    pub(crate) latest: String,
+    /// Whether it is resolved still: the boss opens it again.
+    pub(crate) resolved: bool,
+}
+
+impl Reopened {
+    /// The thread as a card names it: by the link of its new comment, else by its ID.
+    pub(crate) fn named(&self) -> String {
+        match &self.url {
+            Some(url) => format!("{url} (`{}`)", self.location),
+            None => format!("review thread `{}` (`{}`)", self.id, self.location),
+        }
+    }
+}
+
+/// A round's reply `body` that resolves its thread, marked so (see [`RESOLVED_MARKER`]). The
+/// marker comes after the outbound filter, which takes out HTML comments.
+pub(crate) fn resolving_body(body: &str) -> String {
+    format!("{body}\n\n{RESOLVED_MARKER}")
+}
+
+/// The first comment of `comments` that came after the reply that resolved their thread
+/// (#3363): their last reply marked as Proofkin's own carries [`RESOLVED_MARKER`], and a comment
+/// follows it, without the reply marker by definition. Comments are told apart by the marker,
+/// never by who wrote them.
+fn new_since_resolved(comments: &[ReviewComment]) -> Option<&ReviewComment> {
+    let at = comments
+        .iter()
+        .rposition(|comment| comment.body.trim_end().ends_with(REPLY_MARKER))?;
+    if !comments[at].body.contains(RESOLVED_MARKER) {
+        return None;
+    }
+    comments.get(at + 1)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -344,6 +404,21 @@ const THREADS: &str = "query ReviewThreads($id: ID!, $after: String) {
     } }
 }";
 
+/// [`THREADS`], as the boss reads them right before it merges (#3363).
+const REOPENED_THREADS: &str = "query ReopenedReviewThreads($id: ID!, $after: String) {
+    node(id: $id) { ... on PullRequest {
+        reviewThreads(first: 50, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes { id isResolved isOutdated path line
+                comments(first: 20) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id author { login __typename } body diffHunk originalCommit { oid } url }
+                }
+            }
+        }
+    } }
+}";
+
 const THREAD_COMMENTS: &str = "query ReviewThreadComments($id: ID!, $after: String) {
     node(id: $id) { ... on PullRequestReviewThread {
         comments(first: 100, after: $after) {
@@ -418,6 +493,63 @@ pub(crate) async fn has_open_thread(
     }
 }
 
+/// Every comment of review thread `thread`: its `first` page and those after it.
+async fn all_comments(
+    api: &GhApi,
+    thread: &str,
+    first: Page<ReviewComment>,
+) -> Result<Vec<ReviewComment>> {
+    let mut comments = first.nodes;
+    let mut after = first.page_info.next(None)?;
+    while let Some(previous) = after.as_deref() {
+        let more: Page<ReviewComment> =
+            page(api, thread, Some(previous), THREAD_COMMENTS, "comments").await?;
+        comments.extend(more.nodes);
+        after = more.page_info.next(Some(previous))?;
+    }
+    Ok(comments)
+}
+
+/// The review threads of pull request `id` someone commented on after a reply resolved them
+/// (#3363), as the boss reads them with `creds` right before it merges: those still resolved,
+/// which it opens again, and those open again whose new comment no reply answered yet.
+pub(crate) async fn reopened_threads(creds: &GithubCredentials, id: &str) -> Result<Vec<Reopened>> {
+    let api = GhApi::new(creds.clone());
+    let mut found = Vec::new();
+    let mut cursor = None;
+    loop {
+        let threads: Page<ThreadNode> = page(
+            &api,
+            id,
+            cursor.as_deref(),
+            REOPENED_THREADS,
+            "reviewThreads",
+        )
+        .await?;
+        for thread in threads.nodes {
+            let comments = all_comments(&api, &thread.id, thread.comments).await?;
+            let Some(new) = new_since_resolved(&comments) else {
+                continue;
+            };
+            let location = match thread.line {
+                Some(line) => format!("{}:{line}", thread.path),
+                None => thread.path.clone(),
+            };
+            found.push(Reopened {
+                url: new.url.clone(),
+                latest: comments.last().map(|c| c.id.clone()).unwrap_or_default(),
+                id: thread.id,
+                location,
+                resolved: thread.is_resolved,
+            });
+        }
+        cursor = threads.page_info.next(cursor.as_deref())?;
+        if cursor.is_none() {
+            return Ok(found);
+        }
+    }
+}
+
 pub(crate) async fn read(
     slug: &str,
     creds: &GithubCredentials,
@@ -472,20 +604,7 @@ pub(crate) async fn read(
             reviews.unresolved += 1;
             let copilot = first.copilot();
             let person = first.kind == "User";
-            let mut comments = thread.comments.nodes;
-            let mut after = thread.comments.page_info.next(None)?;
-            while let Some(previous) = after.as_deref() {
-                let more: Page<ReviewComment> = page(
-                    &api,
-                    &thread.id,
-                    Some(previous),
-                    THREAD_COMMENTS,
-                    "comments",
-                )
-                .await?;
-                comments.extend(more.nodes);
-                after = more.page_info.next(Some(previous))?;
-            }
+            let comments = all_comments(&api, &thread.id, thread.comments).await?;
             // A person's thread the step declined waits for its author to resolve it.
             let declined = comments.len() >= 2
                 && person
@@ -701,7 +820,7 @@ pub(crate) async fn reply_to_decline(api: &GhApi, answer: &DeclineAnswer) -> Res
     let body = decline_reply(answer);
     match answer.decision {
         DeclineDecision::Uphold => {
-            reply(api, thread, &body).await?;
+            reply(api, thread, &resolving_body(&body)).await?;
             resolve(api, thread).await
         }
         DeclineDecision::Redo => post_reply(api, thread, &body).await,
@@ -726,6 +845,18 @@ pub(super) async fn resolve(api: &GhApi, thread: &str) -> Result<()> {
     ).await?)?;
     if data["resolveReviewThread"]["thread"]["isResolved"].as_bool() != Some(true) {
         bail!("GitHub didn't confirm that it resolved the review thread");
+    }
+    Ok(())
+}
+
+/// Opens review thread `thread` again: a comment came on it after a reply resolved it (#3363).
+pub(crate) async fn unresolve(api: &GhApi, thread: &str) -> Result<()> {
+    let data = confirmed(api.graphql(
+        "mutation UnresolveReviewThread($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }",
+        json!({ "id": thread }),
+    ).await?)?;
+    if data["unresolveReviewThread"]["thread"]["isResolved"].as_bool() != Some(false) {
+        bail!("GitHub didn't confirm that it opened the review thread again");
     }
     Ok(())
 }
@@ -1387,6 +1518,62 @@ mod tests {
         let reply = format!("Fixed in `abc1234`: Done.\n\n{REPLY_MARKER}");
         replied.comments.push(comment(Some("worker"), &reply));
         assert!(replied.written_by_trusted(&trusted));
+    }
+
+    /// Issue #3363: a comment after a round's resolving reply opens its thread again, whoever
+    /// wrote it, even this agent's own account; only Proofkin's marked replies don't.
+    #[test]
+    fn a_comment_after_a_resolving_reply_is_new_by_its_marker_not_its_author() {
+        let resolving = reply_body(&resolving_body("Not changed: the README already says so."));
+        let plain = reply_body("Fixed in `abc1234`: Done.");
+        let with = |comments: &[(&str, &str)]| ReviewThread {
+            comments: comments
+                .iter()
+                .map(|(login, body)| comment(Some(login), body))
+                .collect(),
+            ..thread("t")
+        };
+
+        // The worker's own account, writing without the marker, opens the thread again.
+        let mut disputed = with(&[
+            ("owner", "Please change this."),
+            ("Worker", &resolving),
+            ("Worker", "I disagree: please do change it."),
+        ]);
+        disputed.comments[2].url = Some("https://github.com/acme/app/pull/7#r3".to_owned());
+        let reopened = disputed.reopened().expect("a comment came after");
+        assert_eq!(
+            reopened.url.as_deref(),
+            Some("https://github.com/acme/app/pull/7#r3")
+        );
+        assert_eq!(reopened.latest, "C_Worker");
+        assert_eq!(
+            reopened.named(),
+            "https://github.com/acme/app/pull/7#r3 (`docs/a.md:2`)"
+        );
+        let no_link = with(&[("owner", "x"), ("Worker", &resolving), ("owner", "No.")]);
+        assert_eq!(
+            no_link.reopened().unwrap().named(),
+            "review thread `t` (`docs/a.md:2`)"
+        );
+
+        for quiet in [
+            // Nothing came after the resolving reply, whoever's account wrote it.
+            with(&[("owner", "Please change this."), ("owner", &resolving)]),
+            // A later marked reply answered the comment.
+            with(&[
+                ("owner", "x"),
+                ("Worker", &resolving),
+                ("owner", "Why?"),
+                ("Worker", &resolving),
+            ]),
+            // The last marked reply didn't resolve the thread: a round still has it.
+            with(&[("owner", "x"), ("Worker", &plain), ("owner", "No.")]),
+            // No marked reply at all.
+            with(&[("owner", "x"), ("someone", "y")]),
+        ] {
+            assert_eq!(quiet.reopened(), None, "{:?}", quiet.comments);
+        }
     }
 
     /// Issue #1588: a later try of a review round tells what became of each of its threads

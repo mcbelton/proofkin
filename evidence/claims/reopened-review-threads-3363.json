@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PR-REOPENED-REVIEW-THREADS",
+      "area": "pull-requests",
+      "claim": "A reply that resolves a review thread carries a resolved marker, and any later comment on that thread without Proofkin's reply marker counts as new, told apart by the marker and never by its author (#3363). Just before merging, the boss reads the pull request's review threads: on such a comment it doesn't merge, opens the thread again and holds the merge, and the step's next review round takes the thread; a thread whose newest comment is a marked resolving reply, or with no comment after one, merges. When the boss can't read the threads it doesn't merge, its card says so, and it reads them again on its next pass. Once the step's rounds are used up, its card waits for a person and names the thread by its comment's link.",
+      "tests": [
+        "lib::pulls::reviews::a_comment_after_a_resolving_reply_is_new_by_its_marker_not_its_author",
+        "pull_reviews::a_comment_after_a_rounds_resolving_reply_holds_the_merge_and_the_next_round_takes_it",
+        "pull_reviews::a_thread_a_round_resolved_with_no_later_comment_merges_after_the_boss_reads_it",
+        "pull_reviews::a_resolved_thread_whose_newest_comment_is_a_marked_resolving_reply_merges_whoever_wrote_it",
+        "pull_reviews::once_the_rounds_are_used_up_a_reopened_thread_waits_for_a_person_named_by_its_link",
+        "pull_reviews::when_the_boss_cant_read_the_review_threads_it_doesnt_merge_and_reads_them_again"
+      ]
+    }
+  ]
+}
