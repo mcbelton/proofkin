@@ -19,7 +19,7 @@ const { loadApp, statement } = require("./app-loader.cjs");
 const { Node, document } = require("./fake-page.cjs");
 
 const root = path.join(__dirname, "..");
-const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("const dayWords"));
+const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console });
 for (const file of ["plan-text.js", "plan-layout.js", "plan-timeline.js", "plan-summary.js", "plan-graph.js"]) {
   vm.runInContext(fs.readFileSync(path.join(root, "ui", file), "utf8"), sandbox, { filename: file });
 }

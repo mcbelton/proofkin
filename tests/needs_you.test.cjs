@@ -43,7 +43,7 @@ const index = read("index.html");
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
 mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
 
-const sandbox = Object.assign(loadApp({}, statement("const state"), statement("const dayWords")), {
+const sandbox = Object.assign(loadApp({}, statement("const state")), {
   document, Node, HTMLElement: Element, console,
 });
 vm.runInContext(read("layout.js"), sandbox, { filename: "layout.js" });

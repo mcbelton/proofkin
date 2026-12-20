@@ -72,7 +72,7 @@ const SCRIPTS = [
   "plans-graph.js", "plans-view.js", "menu.js",
 ];
 // The view says when a plan started or ended with app.js's stamp().
-const sandbox = loadApp({ document, Node, console }, statement("const dayWords"));
+const sandbox = loadApp({ document, Node, console });
 for (const file of SCRIPTS) vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 const P = vm.runInContext("plansGraph", sandbox);
 const V = vm.runInContext("plansView", sandbox);

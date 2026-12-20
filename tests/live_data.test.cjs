@@ -43,8 +43,7 @@ const agent = {
 };
 let source = null;
 const noop = () => {};
-// stamp() says "Yesterday, …" for a time before midnight, with dayWords.
-const sandbox = Object.assign(loadApp({ document, Node }, statement("const dayWords")), {
+const sandbox = Object.assign(loadApp({ document, Node }), {
   $, authLost: false, token: "tab-session",
   state: { ignored: [] },
   chat: { thread: { turns: [] }, drafts: new Map(), active: "all" },
