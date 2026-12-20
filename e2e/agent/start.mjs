@@ -126,11 +126,13 @@ function waitForLine(child, pattern, ms) {
 /**
  * Starts the test agent, and seeds its content unless `seeded` is false. `squads` are squads it
  * has besides the built-in #any, saved in its squads file before it starts: each a name and its
- * members' allowlist names, a member no stand-in peer has offline. Returns { link, origin,
+ * members' allowlist names, a member no stand-in peer has offline. `prepare`, if given, is called
+ * with the profile's folder once start.mjs has written its files there, just before the agent
+ * starts, to add or change files of its own (e2e/perf/fixture.mjs). Returns { link, origin,
  * token, home, log, stop, runs }: `link` opens the page signed in (its token is in the fragment),
  * and `runs` are the ids of the earlier runs whose ledgers it has (seed.mjs, runLedgers).
  */
-export async function startAgent({ quiet = true, seeded = true, squads = [] } = {}) {
+export async function startAgent({ quiet = true, seeded = true, squads = [], prepare = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proofkin-ux-"));
   const home = path.join(dir, "home");
   const profileDir = path.join(home, "profiles", "boss");
@@ -183,6 +185,14 @@ export async function startAgent({ quiet = true, seeded = true, squads = [] } = 
   for (const [id, text] of ledgers.files) {
     fs.mkdirSync(path.join(profileDir, "runs", id), { recursive: true });
     fs.writeFileSync(path.join(profileDir, "runs", id, "metrics.json"), text);
+  }
+  if (prepare) {
+    try {
+      await prepare(profileDir);
+    } catch (err) {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      throw err;
+    }
   }
 
   const out = [];

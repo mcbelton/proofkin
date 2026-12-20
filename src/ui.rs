@@ -84,6 +84,8 @@ mod ops;
 mod page_load;
 mod peer_names;
 mod peers;
+#[cfg(any(test, feature = "test-peers"))]
+mod perf_hooks;
 mod plan_agents;
 mod plan_controls;
 mod plan_images;
@@ -1072,6 +1074,18 @@ fn bad_request(msg: impl ToString) -> ApiError {
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": msg.to_string() })),
     )
+}
+
+/// The routes the web UI's performance fixture adds live content through (see
+/// [`perf_hooks`]); none in a build without them.
+#[cfg(any(test, feature = "test-peers"))]
+fn perf_routes() -> Router<AppState> {
+    perf_hooks::routes()
+}
+
+#[cfg(not(any(test, feature = "test-peers")))]
+fn perf_routes() -> Router<AppState> {
+    Router::new()
 }
 
 /// Admits new work of `kind` its owner asks for on the page (see
@@ -3169,6 +3183,8 @@ async fn start_inner(
         )
         // Remote access: for this computer alone, never through an allowed host.
         .merge(tunnel::routes(&shared))
+        // The performance fixture's hooks, in test builds only (#3185).
+        .merge(perf_routes())
         // The devices signed in, from any of them: one away from this computer can sign out
         // a lost one.
         .route("/api/devices", get(sessions::devices))

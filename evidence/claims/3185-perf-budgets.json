@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PERF-BUDGETS",
+      "area": "web ui",
+      "claim": "The web UI performance check (e2e/perf/perf.spec.mjs) holds what it measures against e2e/perf/budgets.json: a budget is missed only when its measure passes its limit plus its margin, or when it wasn't measured, and each missed one says by how much and names what is behind it. The report (e2e/perf/report.mjs) is written as JSON and Markdown, and its command exits 1 only when a budget whose mode is fail is missed; a missed warn budget is reported only. A page that reads the whole task list again every 20 s with nothing new misses the idle data budget, which names GET /api/tasks and its data a minute, ids in a path counting as :id; a long task in a trace is named by the page's functions that ran it, from the trace's CPU profile, with its script and layout time; and a missed long task budget names the longest task of each kind before a second of one kind, so many long redraw frames don't hide the task that caused them (#3185).",
+      "tests": [
+        "ui::the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them"
+      ]
+    }
+  ]
+}
