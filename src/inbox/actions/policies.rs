@@ -336,7 +336,7 @@ async fn act_on(
         let standing = (policy == Policy::Ask
             && asks.is_none()
             && !super::live::practicing_now(profile, &handler.kind)?)
-        .then(|| standing::take(profile, handler, proposal, &change, now))
+        .then(|| standing::find(profile, handler, proposal, &change, now))
         .transpose()
         .unwrap_or_else(|e| {
             eprintln!("warning: could not read the Inbox's standing approvals: {e:#}");
@@ -347,7 +347,7 @@ async fn act_on(
             if let Some(why) = action.asks_instead(acting, &change).await {
                 return waits(Status::Asking, Policy::Ask, &why);
             }
-            let by = Some(&standing);
+            let by = Some((&standing, proposal));
             if let Some(why) = reserve(acting, tools, handler, at, action, &change, by)? {
                 return waits(Status::Asking, Policy::Ask, &why);
             }
@@ -457,9 +457,11 @@ pub fn away(profile: &Profile, now: i64) -> bool {
 }
 
 /// Keeps the change `change` of the proposal at `at` in `run` as being made before it is made,
-/// on its own or, `by` a standing approval, as signed off by it, taking the Work IQ calls
-/// making it takes from `handler`'s daily budget: None once it is kept so, or else why it asks
-/// instead (the budget is spent, or Proofkin acted on it meanwhile).
+/// on its own or, `by` a standing approval for its proposal, as signed off by it, taking the
+/// Work IQ calls making it takes from `handler`'s daily budget: None once it is kept so, or
+/// else why it asks instead (the budget is spent, Proofkin acted on it meanwhile, or the
+/// standing approval no longer stands for it now, checked again under its lock while the change
+/// is kept, see [`standing::use_with`]).
 fn reserve(
     acting: &Acting<'_>,
     tools: &Tools<'_>,
@@ -467,52 +469,66 @@ fn reserve(
     at: usize,
     action: &dyn Action,
     change: &Change,
-    by: Option<&StandingApproval>,
+    by: Option<(&StandingApproval, &Proposal)>,
 ) -> Result<Option<String>> {
     let today = tools.clock.now().date_naive().to_string();
     let now = seconds(tools.clock);
     let audit = acting.client.and_then(Client::audit);
     let calls = action.workiq_calls(change);
     let per_day = handler.budget.workiq_calls_per_day;
-    Runs::update(acting.profile, |runs| {
-        let Some(proposal) = proposal_at(runs, &acting.run.id, at) else {
-            return Ok(Some("its run is gone".to_owned()));
-        };
-        if proposal.acted.is_some() {
-            return Ok(Some("Proofkin acted on it already".to_owned()));
-        }
-        if let Err(why) = take_workiq(runs, &handler.kind, per_day, calls, &today, audit) {
-            return Ok(Some(format!(
-                "{why}, until midnight, so it can't act on its own: it asks you"
-            )));
-        }
-        let Some(proposal) = proposal_at(runs, &acting.run.id, at) else {
-            return Ok(Some("its run is gone".to_owned()));
-        };
-        proposal.acted = Some(match by {
-            None => Acted {
-                change: Some(change.clone()),
-                ..Acted::new(Status::Making, Policy::Auto, "", now)
-            },
-            Some(standing) => {
-                let why = format!(
-                    "signed off by your standing approval to always allow {}, until {}",
-                    standing.describe(),
-                    day_of(standing.expires)
-                );
-                Acted {
-                    change: Some(change.clone()),
-                    signed_off: Some(SignedOff {
-                        digest: change.digest(),
-                        at: now,
-                        standing: Some(standing.id.clone()),
-                    }),
-                    ..Acted::new(Status::Making, Policy::Ask, &why, now)
-                }
+    let keep = || {
+        Runs::update(acting.profile, |runs| {
+            let Some(proposal) = proposal_at(runs, &acting.run.id, at) else {
+                return Ok(Some("its run is gone".to_owned()));
+            };
+            if proposal.acted.is_some() {
+                return Ok(Some("Proofkin acted on it already".to_owned()));
             }
-        });
-        Ok(None)
-    })
+            if let Err(why) = take_workiq(runs, &handler.kind, per_day, calls, &today, audit) {
+                return Ok(Some(format!(
+                    "{why}, until midnight, so it can't act on its own: it asks you"
+                )));
+            }
+            let Some(proposal) = proposal_at(runs, &acting.run.id, at) else {
+                return Ok(Some("its run is gone".to_owned()));
+            };
+            proposal.acted = Some(match by {
+                None => Acted {
+                    change: Some(change.clone()),
+                    ..Acted::new(Status::Making, Policy::Auto, "", now)
+                },
+                Some((standing, _)) => {
+                    let why = format!(
+                        "signed off by your standing approval to always allow {}, until {}",
+                        standing.describe(),
+                        day_of(standing.expires)
+                    );
+                    Acted {
+                        change: Some(change.clone()),
+                        signed_off: Some(SignedOff {
+                            digest: change.digest(),
+                            at: now,
+                            standing: Some(standing.id.clone()),
+                        }),
+                        ..Acted::new(Status::Making, Policy::Ask, &why, now)
+                    }
+                }
+            });
+            Ok(None)
+        })
+    };
+    match by {
+        None => keep(),
+        Some((standing, proposal)) => standing::use_with(
+            acting.profile,
+            &handler.kind,
+            proposal,
+            change,
+            &standing.id,
+            now,
+            keep,
+        ),
+    }
 }
 
 /// The day of `secs`, seconds since the Unix epoch, in UTC: "2027-01-18".
@@ -863,12 +879,13 @@ fn signable<'a>(
 /// made, so that a second sign-off can't make it again, and the Work IQ calls making it takes
 /// are taken from its handler's daily budget then. Refused with a [`Refusal`], changing
 /// nothing, unless it waits for their sign-off with that digest (else [`Refusal::Changed`]),
-/// of an action Proofkin takes, its handler doesn't practice now (a practice draft is never
-/// sent, see [`super::live`]), and its handler's budget has the calls left today. Returns the
+/// of an action Proofkin takes, its handler is there and doesn't practice now (a practice draft
+/// is never sent, see [`super::live`]), and its handler's budget has the calls left today. Returns the
 /// proposal as it ended. A change whose pull request moved since it was drafted, so that it
 /// isn't of the head its card showed (#2623, see [`Action::moved`]), is refused as changed too,
-/// [`Refusal::Changed`] saying why: nothing of it is made, and it ends as making it would have
-/// (its handler running on the request again where its action says so).
+/// [`Refusal::Changed`] saying why, whether its host says so before it is made or as making it
+/// finds it: nothing of it is made, and it ends as making it would have (its handler running
+/// on the request again where its action says so).
 pub async fn sign_off(
     profile: &Profile,
     client: Option<&Client>,
@@ -914,9 +931,10 @@ pub async fn sign_off(
     let (signed, change) = Runs::update(profile, |runs| {
         let (found, at) = numbered(runs, run, n)?;
         signable(&mut found.proposals[at], digest)?;
-        // A change that waits while its handler practices is a practice draft: never sent.
-        if super::live::practicing_now(profile, &kind)? {
-            return Err(Refusal::Conflict(super::live::PRACTICING.to_owned()).into());
+        // A change that waits while its handler practices, or after it was removed, is a
+        // practice draft: never sent.
+        if let Some(why) = super::live::unsent_now(profile, &kind)? {
+            return Err(Refusal::Conflict(why.to_owned()).into());
         }
         if let Err(why) = take_workiq(runs, &kind, per_day, calls, &today, audit) {
             let why = format!(
@@ -962,7 +980,22 @@ pub async fn sign_off(
         return Err(Refusal::Changed(why).into());
     }
     let made = action.make(&acting, &change, false).await;
+    // Making it may find its pull request moved after the check above, or where that check
+    // couldn't read it: asked again, its host says whether it did, and it is refused as
+    // changed then too, so that nothing more comes of the sign-off.
+    let changed = match &made {
+        Made::Again(why) | Made::Failed(why) => {
+            action.moved(&acting, &change).await.map(|_| match &made {
+                Made::Again(_) => format!("{why}; its handler runs on the request again"),
+                _ => why.clone(),
+            })
+        }
+        _ => None,
+    };
     finish(profile, tools, &signed, n - 1, &change, Policy::Ask, made)?;
+    if let Some(why) = changed {
+        return Err(Refusal::Changed(why).into());
+    }
     let mut runs = Runs::load(profile)?;
     let (found, at) = numbered(&mut runs, run, n)?;
     Ok(found.proposals[at].clone())

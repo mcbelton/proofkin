@@ -800,8 +800,10 @@ server alone decides whether a card offers one, and it never offers or grants on
 - **a merge to the default branch:** an approval lets its pull request merge, and a plan may
   ship one, so `approve` and `plan` always wait for you;
 - **a new audience:** a reply (Teams or mail), a change that acts in another repository than
-  its own, goes to people by name, or mentions someone (`@name`, or Azure DevOps' `@<id>`, in
-  its title, its text or the texts it posts on a pull request's lines);
+  its own, goes to people by name, files or comments on an Azure Boards work item (its
+  project's, whose readers may be more than the repository's), or mentions someone (`@name`,
+  even right after punctuation, or Azure DevOps' `@<id>`, in its title, its text or the texts
+  it posts on a pull request's lines);
 - **wider access:** a change in no repository, a handler that is off or removed, an action not
   at `ask` there (a standing approval never stands in for `practice`, `off`, or an `auto` that
   asks you instead), a handler with the untrusted and private legs of
@@ -2104,8 +2106,9 @@ Under them, **What your handlers did** with it:
   asks first, naming where its real posts go (and asks again if that changed since you were
   shown it):
   - a **practice draft**: **Grade…** grades it good, with small edits to its text, or wrong
-    with a note. A change that would wait for your sign-off while its handler practices says
-    so, and its button stays off until you take the handler live;
+    with a note. A change that would wait for your sign-off while its handler practices, or
+    after its handler was removed, says so, and its button stays off until you take the
+    handler live (bringing it back first);
   - a change that **waits for your sign-off**: **Edit…** changes its text (and an issue's or a
     work item's title) in its place, **Decline** drops it, and its button (**Post the reply**,
     **Send the reply**, **Post the comment**, **Post the review**, **Approve**, **Start the

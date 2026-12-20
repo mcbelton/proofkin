@@ -1706,16 +1706,22 @@ impl Action {
 
     /// What its button's sign-off is bound to, as its card shows it (#2623, see
     /// [`crate::approval_bound`]): its exact words, where it goes (its Microsoft Graph path, the
-    /// chat, mail or event it acts on) and who gets it (its recipients or attendees). The digest
-    /// sent back is [`Action::digest`], over its whole change, so a change to any of them
-    /// refuses the sign-off.
+    /// chat, mail or event it acts on) and who gets it (its recipients or attendees; for a mail
+    /// reply without recipients of its own, those of the mail it answers, see
+    /// [`reply_recipients`]). The digest sent back is [`Action::digest`], over its whole change,
+    /// so a change to any of them refuses the sign-off.
     pub fn bound(&self) -> Value {
         let text = self
             .kind
             .text_at()
             .map(|at| self.text_of(at))
             .unwrap_or_default();
-        crate::approval_bound::send(&text, &self.change.path, &self.recipients(), &self.digest())
+        let audience = if matches!(self.kind, Kind::MailReply | Kind::MailReplyAll) {
+            reply_recipients(self)
+        } else {
+            self.recipients()
+        };
+        crate::approval_bound::send(&text, &self.change.path, &audience, &self.digest())
     }
 
     /// Whether `shown`, the digest its card showed, signs it off as it is now: refused when it
@@ -3020,6 +3026,8 @@ mod tests {
         // Ben, whom the reply goes to, wasn't on Dana's mail: the reply would quote it to him.
         let mut reply = actions[2].clone();
         assert_eq!(reply_recipients(&reply), ["ben@contoso.example"]);
+        // Its sign-off is bound to them too, though it names none of its own (#2623).
+        assert_eq!(reply.bound()["audience"], json!(["ben@contoso.example"]));
         assert!(!answer_latest(&mut reply, &latest, "ADA@contoso.example"));
         assert_eq!(reply, actions[2]);
         // Copied, he was; but a reply without recipients of its own would go to Dana instead.

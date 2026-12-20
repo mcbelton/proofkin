@@ -1914,8 +1914,9 @@ async fn a_handler_in_practice_drafts_every_change_whatever_its_policy_until_it_
 /// #2623: a practice draft is never sent, whatever the client asks. A reply that waits for
 /// Alice's sign-off while its handler is live turns into a practice draft once she takes the
 /// handler back to practice: signing it off then is refused, saying why, and nothing is posted
-/// or recorded as done. A practice draft of the handler's next run can't be signed off either.
-/// Taken live again, the reply that waited is posted once she signs it off.
+/// or recorded as done. A practice draft of the handler's next run can't be signed off either,
+/// nor can the reply once the handler is removed. Taken live again, the reply that waited is
+/// posted once she signs it off.
 #[tokio::test]
 async fn a_practice_draft_sends_nothing_even_when_it_is_signed_off() {
     let acts = Acts::new();
@@ -1957,6 +1958,16 @@ async fn a_practice_draft_sends_nothing_even_when_it_is_signed_off() {
         "{error:#}"
     );
     assert!(acts.posts().is_empty());
+
+    // Removed while it practices, its waiting reply is still a practice draft: never sent.
+    let at = 1_000_000;
+    handlers::remove_at(&alice.profile, "question", at).unwrap();
+    assert!(live::practices(&waiting, None));
+    let error = acts.sign_off(&run, 1).await.unwrap_err();
+    let refused = error.downcast_ref::<Refusal>().cloned();
+    assert_eq!(refused, Some(Refusal::Conflict(live::REMOVED.into())));
+    assert!(acts.posts().is_empty());
+    handlers::restore(&alice.profile, "question", &[], at + 1).unwrap();
 
     handlers::set(&alice.profile, "question", mode(Mode::Live), &[]).unwrap();
     let signed = acts.sign_off(&run, 1).await.unwrap().acted.unwrap();

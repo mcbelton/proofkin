@@ -655,7 +655,8 @@ async fn off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_ag
 /// card's `bound` names that head. Once its pull request moved since, as its host says now,
 /// the sign-off of the digest the owner was shown is refused as changed, saying why: nothing
 /// is made, and it ends as making it would have, its handler running on the request again for
-/// the new head. A digest that isn't the change's is refused as changed too, while the change
+/// the new head. It is refused so too when making it finds its pull request moved after its
+/// host was asked. A digest that isn't the change's is refused as changed too, while the change
 /// of a pull request that didn't move is made once signed off.
 #[tokio::test]
 async fn a_moved_head_refuses_the_sign_off_as_changed_and_makes_nothing() {
@@ -683,6 +684,7 @@ async fn a_moved_head_refuses_the_sign_off_as_changed_and_makes_nothing() {
     };
     let shown_head = "1".repeat(40);
     let (moving, still) = (change(14, &shown_head), change(15, &"3".repeat(40)));
+    let racing = change(16, &shown_head);
     let bound = moving.bound();
     assert_eq!(
         (&bound["kind"], &bound["head"], &bound["digest"]),
@@ -711,7 +713,7 @@ async fn a_moved_head_refuses_the_sign_off_as_changed_and_makes_nothing() {
         triaged: NOW,
         at: NOW,
         outcome: Outcome::Proposed,
-        proposals: vec![waiting(&moving), waiting(&still)],
+        proposals: vec![waiting(&moving), waiting(&still), waiting(&racing)],
         dropped: Vec::new(),
         left_out: Vec::new(),
         summary: String::new(),
@@ -753,7 +755,17 @@ async fn a_moved_head_refuses_the_sign_off_as_changed_and_makes_nothing() {
     assert_eq!(other, Refusal::Changed(CHANGED.into()));
     let signed = sign(2, still.digest()).await.unwrap().acted.unwrap();
     assert_eq!(signed.status, Status::Done);
-    assert_eq!(review.made(), [(still, false)]);
+    assert_eq!(review.made(), [(still.clone(), false)]);
+
+    // Its pull request moved after its host was asked, as making it finds: refused as changed
+    // too, and it ends as making it came to.
+    let mover = Arc::clone(&review);
+    review.meanwhile(move || mover.moves(Made::Again(why.into())));
+    review.ends(Made::Again(why.into()));
+    let raced = refusal(sign(3, racing.digest()).await);
+    assert_eq!(raced, Refusal::Changed(refused.clone()));
+    let ended = acted(&alice.runs().get(&id).cloned().unwrap(), 3);
+    assert_eq!(ended.ended.unwrap().text, format!("Not made: {refused}"));
 }
 
 /// Approving stays the owner's: given no policy, it asks, even while the owner is away and the

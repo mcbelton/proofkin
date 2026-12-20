@@ -67,7 +67,8 @@ async fn a_standing_approval_makes_its_action_in_its_repository_until_revoked_or
         (&offered["offer"], &offered["repo"], &offered["label"]),
         (&json!(true), &json!(WIDGETS), &json!(label))
     );
-    standing::grantable(&alice.profile, &first.id, 1).unwrap();
+    let shown = acted(&first, 1).change.as_ref().unwrap().digest();
+    standing::grantable(&alice.profile, &first.id, 1, &shown).unwrap();
     let unsigned = refusal(standing::grant(&alice.profile, &first.id, 1, NOW));
     assert!(matches!(unsigned, Refusal::Conflict(_)), "{unsigned:?}");
     assert!(standing::list(&alice.profile, NOW).unwrap().is_empty());
@@ -113,6 +114,7 @@ async fn a_standing_approval_makes_its_action_in_its_repository_until_revoked_or
     // Another action, or another repository, isn't what it stands for.
     let handler = handlers_now().get("review").unwrap().clone();
     let reviewed = made.change.unwrap();
+    let reviewed_again = reviewed.clone();
     let comment = Change {
         action: ActionKind::Comment,
         ..reviewed.clone()
@@ -122,13 +124,41 @@ async fn a_standing_approval_makes_its_action_in_its_repository_until_revoked_or
         ..reviewed
     };
     for other in [&comment, &gadgets] {
-        let taken = standing::take(&alice.profile, &handler, &second.proposals[0], other, NOW);
+        let taken = standing::find(&alice.profile, &handler, &second.proposals[0], other, NOW);
         assert_eq!(taken.unwrap(), None, "{other:?}");
     }
+
+    // Found before a change is kept as made by it, it is checked again then, under its lock:
+    // a use whose change wasn't kept isn't counted, and once it is revoked meanwhile, the change
+    // asks instead and nothing is kept.
+    let next = &second.proposals[0];
+    let found = standing::find(&alice.profile, &handler, next, &reviewed_again, NOW).unwrap();
+    assert_eq!(
+        found.as_ref().map(|f| f.id.as_str()),
+        Some(granted.id.as_str())
+    );
+    let budget = || Ok(Some("the budget is spent".to_owned()));
+    let use_it = |reserve: &dyn Fn() -> anyhow::Result<Option<String>>| {
+        standing::use_with(
+            &alice.profile,
+            "review",
+            next,
+            &reviewed_again,
+            &granted.id,
+            NOW,
+            reserve,
+        )
+        .unwrap()
+    };
+    assert_eq!(use_it(&budget).as_deref(), Some("the budget is spent"));
+    let listed = standing::list(&alice.profile, NOW).unwrap();
+    assert_eq!(listed[0].used, 1, "a use that kept nothing isn't counted");
 
     // Revoked, the very next review waits for the owner.
     let revoked = standing::revoke(&alice.profile, &granted.id, NOW).unwrap();
     assert_eq!(revoked.id, granted.id);
+    let unkept = use_it(&|| panic!("a revoked standing approval keeps nothing"));
+    assert!(unkept.is_some_and(|why| why.contains("revoked")));
     let gone = refusal(standing::revoke(&alice.profile, &granted.id, NOW));
     assert!(matches!(gone, Refusal::Unknown(_)), "{gone:?}");
     let pr14 = format!("And {}?", widgets_pr(14));
@@ -157,8 +187,9 @@ async fn a_standing_approval_makes_its_action_in_its_repository_until_revoked_or
 
 /// The server alone decides what may have a standing approval: never a change that could
 /// merge into the default branch (an approval or a plan), never one that reaches a new
-/// audience (a reply, a change that acts in another repository, goes to people by name or
-/// mentions someone), and never one that widens access (no repository or a pattern, a handler
+/// audience (a reply, a change that acts in another repository, goes to people by name, is on
+/// an Azure Boards work item or mentions someone, even right after punctuation), and never one
+/// that widens access (no repository or a pattern, a handler
 /// that is off, removed, practices, not at `ask`, or has the Rule of Two's untrusted and
 /// private legs, or a proposal its built-in says waits). Such a card offers none, saying why,
 /// and granting one is refused even after the owner signed the change off.
@@ -176,7 +207,7 @@ fn standing_approvals_are_never_offered_or_granted_for_a_merge_a_new_audience_or
         repo: Some(WIDGETS.into()),
         at: json!({ "repo": WIDGETS, "pull": 12 }),
         title: None,
-        text: "It needs a test; mail ada@contoso.com or see `@types/node`.".into(),
+        text: "It needs a test; mail ada@contoso.com or see types/node.".into(),
     };
     let proposal = |change: &Change, at: Value| Proposal {
         action: change.action,
@@ -197,6 +228,16 @@ fn standing_approvals_are_never_offered_or_granted_for_a_merge_a_new_audience_or
         standing::never(handler, &proposal(change, at), change).map(|(never, _)| never)
     };
     assert_eq!(never(Some(&handler), &review, Value::Null), None);
+    let in_repo = |repo: &str| Change {
+        repo: Some(repo.into()),
+        at: json!({ "repo": repo, "pull": 12 }),
+        ..review.clone()
+    };
+    let azure = in_repo("dev.azure.com/contoso/Équipe Web/widgets");
+    assert_eq!(never(Some(&handler), &azure, Value::Null), None);
+    let azure_pattern = in_repo("dev.azure.com/contoso/Équipe Web/*");
+    let found = never(Some(&handler), &azure_pattern, Value::Null);
+    assert_eq!(found, Some(Never::WiderAccess));
     let with = |edit: &dyn Fn(&mut Change)| {
         let mut change = review.clone();
         edit(&mut change);
@@ -219,8 +260,24 @@ fn standing_approvals_are_never_offered_or_granted_for_a_merge_a_new_audience_or
     let azure_mention = with(&|c| c.text = "cc @<6A1E8D1A-0B3C-4D5E-8F90-123456789ABC>".into());
     let in_title = with(&|c| c.title = Some("For @contoso-labs/reviewers".into()));
     let in_thread = with(&|c| c.at["threads"] = json!([{ "path": "a.rs", "text": "@ada?" }]));
+    let after_punctuation = ["Done.@ada", "see /@ada", "cc `@ada`", "x-@ada"]
+        .map(|text| with(&|c| c.text = text.into()));
+    let mut work_item = with(&|c| {
+        c.at = json!({ "repo": WIDGETS, "file": "work-item", "label": "proofkin" });
+    });
+    work_item.action = ActionKind::File;
+    let on_work_item = with(&|c| c.at = json!({ "repo": WIDGETS, "work_item": 7 }));
     let no_repo = with(&|c| c.repo = None);
     let pattern = with(&|c| c.repo = Some("github.com/contoso-labs/*".into()));
+    for (n, change) in after_punctuation.into_iter().enumerate() {
+        let case = [
+            "after a period",
+            "after a slash",
+            "in a code span",
+            "after a hyphen",
+        ][n];
+        cases.push((case, change, audience));
+    }
     cases.extend([
         ("another repository", other_repo, audience),
         ("people by name", by_name, audience),
@@ -228,6 +285,12 @@ fn standing_approvals_are_never_offered_or_granted_for_a_merge_a_new_audience_or
         ("an Azure DevOps mention", azure_mention, audience),
         ("a mention in its title", in_title, audience),
         ("a mention in a thread", in_thread, audience),
+        ("an Azure Boards work item filed", work_item, audience),
+        (
+            "a comment on an Azure Boards work item",
+            on_work_item,
+            audience,
+        ),
         ("no repository", no_repo, wider),
         ("a pattern", pattern, wider),
     ]);
@@ -311,7 +374,19 @@ fn standing_approvals_are_never_offered_or_granted_for_a_merge_a_new_audience_or
         again: None,
     };
     let id = Runs::update(&alice.profile, |runs| Ok(runs.record(run))).unwrap();
-    let not_offered = refusal(standing::grantable(&alice.profile, &id, 1));
+    let not_offered = refusal(standing::grantable(
+        &alice.profile,
+        &id,
+        1,
+        &approve.digest(),
+    ));
+    let stale = refusal(standing::grantable(
+        &alice.profile,
+        &id,
+        1,
+        &review.digest(),
+    ));
+    assert_eq!(stale, Refusal::Changed(CHANGED.into()));
     let not_granted = refusal(standing::grant(&alice.profile, &id, 2, NOW));
     for refused in [not_offered, not_granted] {
         assert!(

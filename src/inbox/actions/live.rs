@@ -20,6 +20,10 @@ use crate::repo_account::{RepoAccount, RepoAccounts};
 pub const PRACTICING: &str = "its handler practices now, so nothing of it is sent: take the \
                               handler live to sign it off";
 
+/// Why a sign-off of a change whose handler was removed is refused.
+pub const REMOVED: &str = "its handler was removed, so nothing of it is sent: bring the handler \
+                           back, live, to sign it off";
+
 /// What a live handler's real posts go out with: the owner's Microsoft 365 account, for Teams
 /// replies and mail, and each connected repository's account.
 #[derive(Debug, Clone)]
@@ -45,20 +49,26 @@ impl Live {
     /// Where `handler`'s real posts go once it is live, and as whom, in words: each place
     /// with the actions that post there for real (at `ask` or `auto`), such as "Teams (reply),
     /// as Ada Lovelace (ada@contoso.com); github.com/contoso/widgets (review, approve), as
-    /// octo". A repository action posts only in a connected repository, so those are listed.
+    /// octo". A repository action posts only in a connected repository, so those are listed. A
+    /// reply posts as the owner wherever it is at `ask` or `auto`: for the rest, or for a request
+    /// about a repository its own policy names.
     pub fn destination(&self, handler: &Handler) -> String {
+        let real = |policy: Policy| matches!(policy, Policy::Ask | Policy::Auto);
         let posts = |action: ActionKind, repo: Option<&str>| {
             handler
                 .actions
                 .get(&action)
-                .is_some_and(|policy| matches!(policy.in_repo(repo), Policy::Ask | Policy::Auto))
+                .is_some_and(|policy| real(policy.in_repo(repo)))
         };
         let mut places = Vec::new();
         for (action, place) in [
             (ActionKind::Reply, "Teams"),
             (ActionKind::ReplyMail, "mail"),
         ] {
-            if posts(action, None) {
+            let replies = handler.actions.get(&action).is_some_and(|policy| {
+                real(policy.policy) || policy.repos.values().any(|policy| real(*policy))
+            });
+            if replies {
                 places.push(format!("{place} ({action}), as {}", self.m365));
             }
         }
@@ -128,11 +138,11 @@ fn account_name(account: &RepoAccount, repo: &str) -> String {
 
 /// Whether the draft `acted` is practice, its handler being `handler` now (none once it was
 /// removed): it waits for the owner's grade, or for their sign-off while its handler
-/// practices. Nothing of a practice draft is sent.
+/// practices or after it was removed. Nothing of a practice draft is sent.
 pub fn practices(acted: &Acted, handler: Option<&Handler>) -> bool {
     match acted.status {
         Status::Practice => true,
-        Status::Asking => handler.is_some_and(|handler| handler.mode == Mode::Practice),
+        Status::Asking => handler.is_none_or(|handler| handler.mode == Mode::Practice),
         _ => false,
     }
 }
@@ -143,6 +153,18 @@ pub fn practicing_now(profile: &Profile, kind: &str) -> Result<bool> {
     Ok(handlers
         .get(kind)
         .is_some_and(|handler| handler.mode == Mode::Practice))
+}
+
+/// Why nothing of a change of `profile`'s handler of the kind `kind` may be sent now, if so:
+/// that handler practices ([`PRACTICING`]), or was removed ([`REMOVED`]), so that removing a
+/// practicing handler never turns its drafts live.
+pub fn unsent_now(profile: &Profile, kind: &str) -> Result<Option<&'static str>> {
+    let handlers = Handlers::load(profile)?;
+    Ok(match handlers.get(kind) {
+        None => Some(REMOVED),
+        Some(handler) if handler.mode == Mode::Practice => Some(PRACTICING),
+        Some(_) => None,
+    })
 }
 
 /// A change that takes a handler live without the owner's confirmation of where its real
@@ -297,5 +319,18 @@ mod tests {
         );
         assert_eq!(check_confirmed(&going, &going, &live, None), Ok(()));
         assert_eq!(check_confirmed(&going, &practicing, &live, None), Ok(()));
+
+        // A reply in practice for the rest, but at auto for requests about one repository,
+        // still posts as Alice there: its destination says so.
+        let mut replying = reviewing(Mode::Live, Policy::Off);
+        let reply = replying.actions.get_mut(&ActionKind::Reply).unwrap();
+        reply.policy = Policy::Practice;
+        reply
+            .repos
+            .insert("github.com/contoso-labs/gadgets".into(), Policy::Auto);
+        assert_eq!(
+            live.destination(&replying),
+            format!("Teams (reply), as {ADA}")
+        );
     }
 }

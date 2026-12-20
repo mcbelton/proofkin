@@ -870,10 +870,10 @@ pub(super) async fn decline_proposal(
 /// making it would have.
 ///
 /// With `"always": true`, her sign-off also grants the standing approval its card offered (see
-/// [`actions::standing`]): its handler's action in its repository, for 30 days. One the server
-/// doesn't let it have (a merge to the default branch, a new audience or wider access) is
-/// refused first (409), changing nothing. The answer's `standing` is the standing approval
-/// granted.
+/// [`actions::standing`]): its handler's action in its repository, for 30 days. A digest that
+/// isn't the change's is refused as changed first, as without it; then one the server doesn't
+/// let it have (a merge to the default branch, a new audience or wider access) is refused
+/// (409), changing nothing. The answer's `standing` is the standing approval granted.
 pub(super) async fn sign_off(
     State(s): State<AppState>,
     Path((run, n)): Path<(String, String)>,
@@ -896,7 +896,7 @@ pub(super) async fn sign_off(
         return Err((status, Json(error)));
     };
     if always {
-        actions::standing::grantable(&profile, &run, n).map_err(refusal)?;
+        actions::standing::grantable(&profile, &run, n, &digest).map_err(refusal)?;
     }
     let connect = crate::standin::away::connect(&profile);
     let client = connect().ok();

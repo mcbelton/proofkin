@@ -11,8 +11,9 @@
 //! - **It never stands for a merge to the default branch:** an approval lets its pull request
 //!   merge, and a plan may ship one.
 //! - **It never stands for a new audience:** a reply speaks to the people of a chat or a mail;
-//!   a change that acts in another repository than its own, goes to people by name or
-//!   mentions someone reaches people its repository's readers aren't.
+//!   a change that acts in another repository than its own, goes to people by name, files or
+//!   comments on an Azure Boards work item (its project's) or mentions someone reaches people
+//!   its repository's readers aren't.
 //! - **It never stands for wider access:** it holds one repository, never none or a pattern,
 //!   and stands in only for a sign-off at `ask` of a live handler, never for a practice draft
 //!   or a handler that practices, an action that is
@@ -22,9 +23,10 @@
 //!
 //! A card offers one only where none of these holds (see [`offer`]); granting one checks them
 //! again (see [`grant`]), and so does each use, with the action, the repository and the expiry
-//! (see [`take`]). Nothing is cached: each use reads the file under its lock, so a standing
-//! approval revoked (see [`revoke`]) is refused on its very next use. Settings lists them (see
-//! [`list`]), each with **Revoke**.
+//! (see [`find`]), and once more, with the handler as it is then and the clock, under the
+//! file's lock while the change is kept as made by it (see [`use_with`]). Nothing is cached, so
+//! a standing approval revoked (see [`revoke`]) is refused on its very next use. Settings lists
+//! them (see [`list`]), each with **Revoke**.
 
 use std::path::PathBuf;
 
@@ -34,7 +36,7 @@ use serde_json::{Value, json};
 
 use super::act::Change;
 use super::handlers::{ActionKind, Handler, Handlers, Mode, Policy};
-use super::policies::{ASKS, Refusal, numbered};
+use super::policies::{ASKS, CHANGED, Refusal, numbered};
 use super::rule_of_two::RuleOfTwo;
 use super::runs::{Proposal, Runs, Status};
 use crate::profile::Profile;
@@ -249,7 +251,16 @@ pub fn never(
 }
 
 /// Whether `repo` names one repository, `host/owner/name` or deeper: not empty, and no pattern.
+/// One on Azure Repos (`dev.azure.com/<org>/<project>/<repo>`) goes by the names Azure DevOps
+/// allows, which may have spaces and letters outside ASCII (see
+/// [`AzureRepo::of_linked`](crate::repo_account::AzureRepo::of_linked)).
 fn one_repository(repo: &str) -> bool {
+    use crate::repo_account::{AzureRepo, RepoHost};
+    if let Some((host, slug)) = repo.split_once('/')
+        && RepoHost::of_host(host) == RepoHost::AzureRepos
+    {
+        return AzureRepo::of_linked(host, slug).is_ok();
+    }
     let parts: Vec<&str> = repo.split('/').collect();
     parts.len() >= 3
         && parts.iter().all(|part| {
@@ -263,8 +274,8 @@ fn one_repository(repo: &str) -> bool {
 }
 
 /// Why `change`, in `repo`, reaches people its repository's readers aren't, if it does: it
-/// acts in another repository, goes to people by name, or mentions someone, who would be
-/// notified.
+/// acts in another repository, goes to people by name, is on an Azure Boards work item (its
+/// project's), or mentions someone, who would be notified.
 fn new_audience(repo: &str, change: &Change) -> Option<String> {
     if let Some(other) = change.at_str("repo")
         && !other.trim().eq_ignore_ascii_case(repo)
@@ -279,6 +290,17 @@ fn new_audience(repo: &str, change: &Change) -> Option<String> {
                 "it goes to people by name ({key}): a new audience each time"
             ));
         }
+    }
+    if change.at_str("file") == Some("work-item")
+        || change
+            .at
+            .get("work_item")
+            .is_some_and(|value| !value.is_null())
+    {
+        return Some(format!(
+            "an Azure Boards work item is its project's, whose readers may be more than \
+             {repo}'s: a new audience"
+        ));
     }
     let mut texts = vec![change.text.as_str()];
     texts.extend(change.title.as_deref());
@@ -299,11 +321,13 @@ fn new_audience(repo: &str, change: &Change) -> Option<String> {
 
 /// The first name `text` mentions as `@name` (GitHub's and Azure DevOps' mentions), if any: an
 /// `@` not inside a word, such as an email address, followed by a name, or by `<` and an ID or
-/// a name, as Azure DevOps keeps a mention in Markdown (`@<6a1e8d1a-…>`).
+/// a name, as Azure DevOps keeps a mention in Markdown (`@<6a1e8d1a-…>`). An `@` right after
+/// punctuation (`done.@ada`, `/@ada`, `` `@ada` ``) is taken as a mention, as a host may
+/// notify it.
 fn mention(text: &str) -> Option<String> {
     let mut before: Option<char> = None;
     for (at, c) in text.char_indices() {
-        let inside_word = before.is_some_and(|b| b.is_alphanumeric() || "_.-/`".contains(b));
+        let inside_word = before.is_some_and(|b| b.is_alphanumeric() || b == '_');
         before = Some(c);
         if c != '@' || inside_word {
             continue;
@@ -350,9 +374,10 @@ pub fn offer(handler: Option<&Handler>, proposal: &Proposal) -> Value {
 }
 
 /// Refuses, changing nothing, unless the change of proposal `n` (from 1) of `profile`'s run
-/// `run` waits for the owner's sign-off and may have a standing approval granted with it (see
-/// [`never`]): a [`Refusal`], saying why not.
-pub fn grantable(profile: &Profile, run: &str, n: usize) -> Result<()> {
+/// `run` waits for the owner's sign-off, is the one whose SHA-256 is `digest`, as they were
+/// shown it (else [`Refusal::Changed`], as its sign-off would be), and may have a standing
+/// approval granted with it (see [`never`]): a [`Refusal`], saying why not.
+pub fn grantable(profile: &Profile, run: &str, n: usize, digest: &str) -> Result<()> {
     let mut runs = Runs::load(profile)?;
     let (found, at) = numbered(&mut runs, run, n)?;
     let handler = found.handler.clone();
@@ -365,6 +390,9 @@ pub fn grantable(profile: &Profile, run: &str, n: usize) -> Result<()> {
         let why = "it doesn't wait for your sign-off, so nothing can be always allowed with it";
         return Err(Refusal::Conflict(why.to_owned()).into());
     };
+    if change.digest() != digest.trim() {
+        return Err(Refusal::Changed(CHANGED.to_owned()).into());
+    }
     let handlers = Handlers::load(profile)?;
     match never(handlers.get(&handler), proposal, change) {
         Some((_, why)) => Err(Refusal::Conflict(no_standing(&why)).into()),
@@ -423,11 +451,11 @@ pub fn grant(profile: &Profile, run: &str, n: usize, now: u64) -> Result<Standin
     })
 }
 
-/// The standing approval that makes `change`, of `proposal` by `handler`, at `now`, without
-/// the owner's sign-off, if one does: checked again now, from the file as it is, its
-/// handler, action, repository and expiry, and that `change` may have one at all (see
-/// [`never`]). Its use is counted.
-pub fn take(
+/// The standing approval that would make `change`, of `proposal` by `handler`, at `now`,
+/// without the owner's sign-off, if one would: read from the file as it is, with its handler,
+/// action, repository and expiry, and that `change` may have one at all (see [`never`]). Its
+/// use isn't counted: [`use_with`] checks it all again when the change is kept as made by it.
+pub fn find(
     profile: &Profile,
     handler: &Handler,
     proposal: &Proposal,
@@ -440,16 +468,49 @@ pub fn take(
     let Some(repo) = change.repo.as_deref().map(str::trim) else {
         return Ok(None);
     };
+    let kept = StandingApprovals::load(profile)?;
+    Ok(kept
+        .approvals
+        .into_iter()
+        .find(|approval| approval.live(now) && approval.of(&handler.kind, change.action, repo)))
+}
+
+/// Uses the standing approval `id` for `change`, of `proposal` by the handler of the kind
+/// `kind`, at `now`: under the standing approvals' lock, so that a revocation waits for it or
+/// wins, it checks again that the approval still stands for that handler's action in that
+/// repository, and that the handler as it is now may have one (see [`never`]), then runs
+/// `reserve`, which keeps the change as being made by it: None once it did, or else why the
+/// change asks instead. The use is counted only once `reserve` kept it. Why it asks instead
+/// when the approval no longer stands.
+pub fn use_with(
+    profile: &Profile,
+    kind: &str,
+    proposal: &Proposal,
+    change: &Change,
+    id: &str,
+    now: u64,
+    reserve: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let Some(repo) = change.repo.as_deref().map(str::trim) else {
+        return Ok(Some(no_standing("it acts in no repository")));
+    };
     StandingApprovals::update(profile, now, |kept| {
-        let found = kept
-            .approvals
-            .iter_mut()
-            .find(|approval| approval.live(now) && approval.of(&handler.kind, change.action, repo));
-        Ok(found.map(|approval| {
+        let handlers = Handlers::load(profile)?;
+        if let Some((_, why)) = never(handlers.get(kind), proposal, change) {
+            return Ok(Some(no_standing(&why)));
+        }
+        let Some(approval) = kept.approvals.iter_mut().find(|approval| {
+            approval.id == id && approval.live(now) && approval.of(kind, change.action, repo)
+        }) else {
+            let why = "your standing approval was revoked, or ended, meanwhile: it asks you";
+            return Ok(Some(why.to_owned()));
+        };
+        let asks = reserve()?;
+        if asks.is_none() {
             approval.used = approval.used.saturating_add(1);
             approval.last_used = Some(now);
-            approval.clone()
-        }))
+        }
+        Ok(asks)
     })
 }
 
