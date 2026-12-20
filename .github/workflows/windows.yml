@@ -423,8 +423,10 @@ jobs:
   # A failure on main (a push, the nightly run or a run by hand on main), never on a pull
   # request: opens the issue, or comments on it if it is open. A job GitHub cancelled at its
   # time limit is reported too, and a person's cancellation is not, as in ci.yml (#3120).
+  # test-windows fails when a part was cancelled or skipped, so CANCELLED_ONLY reads the jobs
+  # it needs: no part and not fmt-clippy failed, and one was cancelled or skipped.
   report-failure:
-    needs: test-windows
+    needs: [fmt-clippy, test-windows-part, test-windows]
     if: >-
       always() && (failure() || contains(needs.*.result, 'cancelled'))
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
@@ -456,7 +458,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CANCELLED_ONLY: >-
-            ${{ !contains(needs.*.result, 'failure') && contains(needs.*.result, 'cancelled') }}
+            ${{ needs.fmt-clippy.result != 'failure' && needs.test-windows-part.result != 'failure'
+            && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) }}
         run: |
           if ! cancelled=$(python3 scripts/ci_cancelled.py); then
             if [[ "$CANCELLED_ONLY" == true ]]; then

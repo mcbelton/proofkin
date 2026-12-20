@@ -135,9 +135,13 @@ const RECOVERED: &str = "**Recovered**: ";
 /// How the comment that closes an issue whose only failure was GitHub's starts (#3120).
 const GITHUBS: &str = "**GitHub's failure**: ";
 /// How report-failure says GitHub cancelled a job after it ran past its time limit (#3120), on a
-/// line that a line saying whether GitHub kept its log ([`KEPT_LOG`]) follows.
+/// line that a line saying whether GitHub kept its log ([`KEPT_LOG`]) follows. The line names
+/// the run's attempt the job was cancelled in after [`IN_ATTEMPT`], and the issue says
+/// [`ONLY_CANCELLED`] when no other job failed.
 const PAST_TIME_LIMIT: &str = "cancelled after running past its time limit";
 const KEPT_LOG: &str = "GitHub kept its log:";
+const IN_ATTEMPT: &str = " in attempt ";
+const ONLY_CANCELLED: &str = "No other job failed.";
 /// The most failing tests and merged pull requests a plan's goal names, and the most characters
 /// of failing tests, which keeps the goal within [`crate::plan_draft::MAX_GOAL`].
 const MAX_TESTS: usize = 20;
@@ -228,6 +232,17 @@ pub struct Cancelled {
     pub job: String,
     /// Whether GitHub kept its log.
     pub log: bool,
+    /// The run's attempt GitHub cancelled it in, as its line names it: none when it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+}
+
+impl Cancelled {
+    /// Whether its line counts for `attempt` of the run: the attempt it names, or any when it
+    /// names none.
+    fn of_attempt(&self, attempt: u32) -> bool {
+        self.attempt.is_none_or(|named| named == attempt)
+    }
 }
 
 /// What a plan for a broken main names (all checked as they come from GitHub: test ids, commit
@@ -300,11 +315,16 @@ pub struct Taken {
     pub rerun: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<Break>,
-    /// The jobs its text says GitHub cancelled after they ran past its time limit (#3120): its
-    /// run's cancelled attempt counts as failed, and with no failing test named, a re-run that
-    /// passes makes it GitHub's failure, not a flaky one.
+    /// The jobs its text says GitHub cancelled after they ran past its time limit (#3120): the
+    /// attempt of its run each names, cancelled, counts as failed, and with no failing test
+    /// named and [`Taken::only_cancelled`], a re-run that passes makes it GitHub's failure, not
+    /// a flaky one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancelled: Vec<Cancelled>,
+    /// Its text says no other job failed ([`ONLY_CANCELLED`]): report-failure found no job it
+    /// needs failed besides those GitHub cancelled (#3120).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_cancelled: bool,
     /// The issue whose plan takes this failure into account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<u64>,
@@ -340,11 +360,14 @@ pub struct Taken {
 
 impl Taken {
     /// Whether its run failed only for GitHub's reasons, as its text says (#3120): it names jobs
-    /// GitHub cancelled after they ran past its time limit, and no failing test. One that names
-    /// failing tests too is triaged as a test failure, flaky if its re-run passes, as a CI-fix
-    /// round re-runs GitHub's failures only when no other check failed (#1267).
+    /// GitHub cancelled after they ran past its time limit, says no other job failed, and names
+    /// no failing test. One whose other jobs failed too, as an image build or a UX check that
+    /// lists no test, is triaged as a failure, flaky if its re-run passes, as a CI-fix round
+    /// re-runs GitHub's failures only when no other check failed (#1267).
     fn githubs_only(&self) -> bool {
-        !self.cancelled.is_empty() && self.facts.as_ref().is_none_or(|f| f.tests.is_empty())
+        !self.cancelled.is_empty()
+            && self.only_cancelled
+            && self.facts.as_ref().is_none_or(|f| f.tests.is_empty())
     }
 }
 
@@ -508,7 +531,7 @@ fn failing_tests(body: &str) -> Vec<String> {
 /// The jobs an issue's text says GitHub cancelled after they ran past its time limit (#3120):
 /// each line that says [`PAST_TIME_LIMIT`] and that a line saying whether GitHub kept its log
 /// follows (`GitHub kept its log: yes` or `no`). The job is the last plain name in backticks
-/// before those words, if any.
+/// before those words, if any, and its attempt the number after [`IN_ATTEMPT`] following them.
 fn cancelled_jobs(body: &str) -> Vec<Cancelled> {
     let lines: Vec<&str> = body.lines().map(str::trim).collect();
     let mut cancelled = Vec::new();
@@ -542,9 +565,24 @@ fn cancelled_jobs(body: &str) -> Vec<Cancelled> {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        cancelled.push(Cancelled { job, log });
+        let attempt = line[said + PAST_TIME_LIMIT.len()..]
+            .strip_prefix(IN_ATTEMPT)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .and_then(|digits| digits.parse().ok())
+            .filter(|attempt| *attempt > 0);
+        cancelled.push(Cancelled { job, log, attempt });
     }
     cancelled
+}
+
+/// Whether an issue's text says no other job failed than those GitHub cancelled past its time
+/// limit: a line [`ONLY_CANCELLED`] alone (#3120).
+fn only_cancelled(body: &str) -> bool {
+    body.lines().any(|line| line.trim() == ONLY_CANCELLED)
 }
 
 /// The jobs GitHub cancelled after they ran past its time limit, in words: "`test` (GitHub kept
@@ -921,6 +959,7 @@ impl Intake<'_> {
                 ..Break::default()
             }),
             cancelled: cancelled_jobs(&issue.body),
+            only_cancelled: only_cancelled(&issue.body),
             joined: None,
             plan: None,
             problem: None,
@@ -958,7 +997,7 @@ impl Intake<'_> {
             return Ok(None);
         };
         Ok(self
-            .failed_attempt(repo, &run, !cancelled_jobs(body).is_empty())
+            .failed_attempt(repo, &run, &cancelled_jobs(body))
             .await?
             .map(|_| run.id))
     }
@@ -1061,10 +1100,7 @@ impl Intake<'_> {
         // says.
         let failed = match taken.rerun {
             Some(attempt) => Some(attempt),
-            None => {
-                let cancelled = !taken.cancelled.is_empty();
-                self.failed_attempt(repo, &run, cancelled).await?
-            }
+            None => self.failed_attempt(repo, &run, &taken.cancelled).await?,
         };
         // What main says now, once read (see [`Intake::main_now`]).
         let mut now: Option<MainNow> = None;
@@ -1139,21 +1175,30 @@ impl Intake<'_> {
     }
 
     /// The attempt `run` of `repo`, as GitHub gives it at its latest attempt, failed on: its
-    /// first attempt that ended failing, none while none did. With `cancelled`, its issue says
-    /// GitHub cancelled a job after it ran past its time limit (#3120), and an attempt GitHub
-    /// cancelled ended failing too: main's runs don't cancel each other.
-    async fn failed_attempt(&self, repo: &str, run: &Run, cancelled: bool) -> Result<Option<u32>> {
+    /// first attempt that ended failing, none while none did. An attempt that ended cancelled
+    /// ended failing too when its issue says GitHub cancelled a job of that attempt after it ran
+    /// past its time limit (`cancelled`, #3120): main's runs don't cancel each other, but a
+    /// person may have cancelled another attempt.
+    async fn failed_attempt(
+        &self,
+        repo: &str,
+        run: &Run,
+        cancelled: &[Cancelled],
+    ) -> Result<Option<u32>> {
+        let timed_out = |attempt: u32| cancelled.iter().any(|c| c.of_attempt(attempt));
         for attempt in 1..run.attempt {
             if self
                 .gh
                 .attempt(repo, run.id, attempt)
                 .await?
-                .ended_failing(cancelled)
+                .ended_failing(timed_out(attempt))
             {
                 return Ok(Some(attempt));
             }
         }
-        Ok(run.ended_failing(cancelled).then_some(run.attempt))
+        Ok(run
+            .ended_failing(timed_out(run.attempt))
+            .then_some(run.attempt))
     }
 
     /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue `number`,
@@ -1839,28 +1884,39 @@ mod tests {
     use super::*;
 
     /// Issue #3120: a job counts as cancelled past GitHub's time limit only on a line saying so
-    /// that a line saying whether GitHub kept its log follows. An issue without those words, or
-    /// without that line, names none, and is triaged as before.
+    /// that a line saying whether GitHub kept its log follows, of the attempt the line names, if
+    /// any. An issue without those words, or without that line, names none, and is triaged as
+    /// before. Only the line "No other job failed." says no other job failed.
     #[test]
     fn only_a_time_limit_line_followed_by_whether_github_kept_its_log_names_a_cancelled_job() {
         let body = "CI failed: [ci run](https://github.com/acme/app/actions/runs/100).\n\n\
                     The `test` job was cancelled after running past its time limit.\n\
                     GitHub kept its log: no\n\n\
                     Job `windows / test-windows (part 3)` was cancelled after running past its \
-                    time limit.\n\nGitHub kept its log: yes\n";
+                    time limit in attempt 2.\n\nGitHub kept its log: yes\n";
         assert_eq!(
             cancelled_jobs(body),
             [
                 Cancelled {
                     job: "test".into(),
                     log: false,
+                    attempt: None,
                 },
                 Cancelled {
                     job: "windows / test-windows (part 3)".into(),
                     log: true,
+                    attempt: Some(2),
                 },
             ]
         );
+        let named = &cancelled_jobs(body)[1];
+        assert!(named.of_attempt(2) && !named.of_attempt(1));
+        assert!(cancelled_jobs(body)[0].of_attempt(1));
+        assert!(!only_cancelled(body));
+        assert!(only_cancelled(&format!("{body}\n No other job failed. \n")));
+        assert!(!only_cancelled(&format!(
+            "{body}\nNo other job failed, but one did.\n"
+        )));
         assert_eq!(
             cancelled_words(&cancelled_jobs(body)),
             "`test` (GitHub kept no log), `windows / test-windows (part 3)` (GitHub kept its log)"
@@ -1884,8 +1940,9 @@ mod tests {
     }
 
     /// Issue #3120: the words report-failure writes, through scripts/ci_cancelled.py, are the
-    /// ones Fix main first reads: the same phrase, then the line saying whether GitHub kept the
-    /// job's log, so an issue the script fills names the job it cancelled.
+    /// ones Fix main first reads: the same phrase and the attempt, then the line saying whether
+    /// GitHub kept the job's log, and the line saying no other job failed, so an issue the
+    /// script fills names the job it cancelled, its attempt, and whether it was all.
     #[test]
     fn the_cancelled_jobs_script_writes_the_words_fix_main_first_reads() {
         let script = include_str!("../scripts/ci_cancelled.py");
@@ -1893,13 +1950,21 @@ mod tests {
             script.contains(&format!("\nPHRASE = \"{PAST_TIME_LIMIT}\"\n")),
             "{script}"
         );
-        let line = "f\"Job `{job.get('name')}` was {PHRASE}.\\nGitHub kept its log: {kept}\"";
-        assert!(line.contains(KEPT_LOG));
-        assert!(script.contains(line), "{script}");
+        assert!(
+            script.contains(&format!("\nONLY = \"{ONLY_CANCELLED}\"\n")),
+            "{script}"
+        );
+        let line = format!(
+            "f\"Job `{{job.get('name')}}` was {{PHRASE}}{IN_ATTEMPT}{{attempt}}.\\n\"\n                \
+             f\"{KEPT_LOG} {{kept}}\""
+        );
+        assert!(script.contains(&line), "{line}\n{script}");
         assert!(script.contains("kept = \"yes\" if log_kept(repo, job) else \"no\""));
+        assert!(script.contains("print(\"\\n\\n\".join(found + [ONLY] if only else found))"));
         let written = format!(
-            "Job `test` was {PAST_TIME_LIMIT}.\nGitHub kept its log: no\n\n\
-             Job `test-windows (part 2)` was {PAST_TIME_LIMIT}.\nGitHub kept its log: yes"
+            "Job `test` was {PAST_TIME_LIMIT} in attempt 1.\nGitHub kept its log: no\n\n\
+             Job `test-windows (part 2)` was {PAST_TIME_LIMIT} in attempt 12.\n\
+             GitHub kept its log: yes\n\n{ONLY_CANCELLED}"
         );
         assert_eq!(
             cancelled_jobs(&written),
@@ -1907,13 +1972,16 @@ mod tests {
                 Cancelled {
                     job: "test".into(),
                     log: false,
+                    attempt: Some(1),
                 },
                 Cancelled {
                     job: "test-windows (part 2)".into(),
                     log: true,
+                    attempt: Some(12),
                 },
             ]
         );
+        assert!(only_cancelled(&written));
     }
 
     /// Issue #2435: of GitHub's failures of a re-run, as the GitHub CLI reports them, only an

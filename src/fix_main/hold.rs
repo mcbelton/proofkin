@@ -207,6 +207,7 @@ mod tests {
             rerun: None,
             facts: None,
             cancelled: Vec::new(),
+            only_cancelled: false,
             joined: None,
             plan: plan.map(|(plan, run)| PlanRef {
                 plan,

@@ -1662,9 +1662,10 @@ the plan that fixes it, and holds other merges until main passes. The details:
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
     order between tests); it never raises a timeout or adds a retry.
   - **GitHub's failure** (#3120): an issue that says a job was *cancelled after running past
-    its time limit*, followed by the line `GitHub kept its log: yes` or `no`, and lists no
-    failing tests, is GitHub's failure, not the tests'. The boss re-runs that run's failed jobs
-    once, though the run ended cancelled. If that passes (or a newer run passed), it closes the
+    its time limit* in an attempt of the run, followed by the line `GitHub kept its log: yes`
+    or `no`, says `No other job failed.` and lists no failing tests, is GitHub's failure, not
+    the tests'. The boss re-runs that run's failed jobs once, though the attempt ended
+    cancelled. If that passes (or a newer run passed), it closes the
     issue with no `flaky` label and drafts no plan; if it fails again, the issue is **real**.
     An issue that also lists failing tests is triaged as before.
   - **Real** (the re-run failed again, and no newer run has passed): it comments so, and drafts

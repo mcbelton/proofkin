@@ -859,11 +859,15 @@ The
 `ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
 Both issues, and the UX check's, open labeled `P0`. On `main`, each also reports a job GitHub
 cancelled after it ran past its time limit (a lost runner): the issue gets a line `` Job `test`
-was cancelled after running past its time limit. `` and then `GitHub kept its log: yes` or `no`.
+was cancelled after running past its time limit in attempt 1. `` and then `GitHub kept its log:
+yes` or `no`, and `No other job failed.` when none did.
 `scripts/ci_cancelled.py` tells these jobs apart by the annotation GitHub adds to them
 ("exceeded the maximum execution time"). A job a person cancelled is not reported. [Fix main
-first](fix-main-first.md#a-job-github-cancelled) re-runs such a job once: if it passes, the issue
-closes with no `flaky` label and no plan, and a plan is drafted only if the re-run fails too (#3120).
+first](fix-main-first.md#a-job-github-cancelled) re-runs such a job once: if no other job
+failed and it passes, the issue closes with no `flaky` label and no plan, and a plan is drafted
+only if the re-run fails too (#3120). If the script can't read the run's jobs, their
+annotations or, after 3 tries, whether GitHub kept a log, the issue names no such job, and
+when no other job failed `report-failure` fails rather than guess.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:

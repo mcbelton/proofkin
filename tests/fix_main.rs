@@ -2687,20 +2687,31 @@ fn a_newer_run_that_failed_or_still_runs_keeps_main_failing_and_the_last_pass_ne
     );
 }
 
-/// Issue #7 as report-failure opens it about run 100 when GitHub cancelled its `test` job after
-/// it ran past its time limit and kept no log (#3120), with the failing tests of its other jobs
-/// when `tests`. Run 100 ended cancelled, or failed with those tests.
-fn time_limit_issue(gh: &Path, tests: bool, rerun: Value) {
-    let failing = if tests {
-        "\n\nFailing tests:\n\n- `agents::a_peer_reconnects`\n"
-    } else {
-        ""
-    };
-    // As ci.yml's report-failure words it: "did not finish" when no job it needs failed.
-    let opening = if tests {
-        "CI failed"
-    } else {
-        "CI did not finish"
+/// What failed in run 100 besides its `test` job, which GitHub cancelled past its time limit.
+#[derive(Clone, Copy, PartialEq)]
+enum Besides {
+    /// Nothing: report-failure says no other job failed.
+    Nothing,
+    /// Tests of its other jobs, which the issue lists.
+    Tests,
+    /// The `image` job, which lists no test.
+    Image,
+}
+
+/// Issue #7 as report-failure opens it about run 100 when GitHub cancelled its `test` job in
+/// attempt `attempt` after it ran past its time limit and kept no log (#3120), with what failed
+/// `besides`. Run 100's latest attempt is `attempt`: it ended cancelled, or failed with what
+/// else failed; its earlier attempts, a person cancelled.
+fn time_limit_issue(gh: &Path, besides: Besides, attempt: u32, rerun: Value) {
+    let (opening, image, tail) = match besides {
+        // As ci.yml's report-failure words it: "did not finish" when no job it needs failed.
+        Besides::Nothing => ("CI did not finish", "success", "\nNo other job failed.\n"),
+        Besides::Tests => (
+            "CI failed",
+            "success",
+            "\n\nFailing tests:\n\n- `agents::a_peer_reconnects`\n",
+        ),
+        Besides::Image => ("CI failed", "failure", ""),
     };
     let issue = json!({
         "number": 7, "title": "CI is failing on main", "author": "github-actions[bot]",
@@ -2708,13 +2719,24 @@ fn time_limit_issue(gh: &Path, tests: bool, rerun: Value) {
         "body": format!(
             "{opening}: [ci run](https://github.com/acme/app/actions/runs/100) on commit \
              [badbadb](https://github.com/acme/app/commit/{BAD}). Its jobs: `test` cancelled, \
-             `image` success.\n\nJob `test` was cancelled after running past its time \
-             limit.\nGitHub kept its log: no\n{failing}"
+             `image` {image}.\n\nJob `test` was cancelled after running past its time \
+             limit in attempt {attempt}.\nGitHub kept its log: no\n{tail}"
         ),
     });
     seed(gh, json!([issue]), rerun);
     change_state(gh, |state| {
-        run_100(state)["conclusion"] = json!(if tests { "failure" } else { "cancelled" });
+        let run = run_100(state);
+        run["conclusion"] = json!(if besides == Besides::Nothing {
+            "cancelled"
+        } else {
+            "failure"
+        });
+        run["attempts"] = (1..attempt)
+            .map(|earlier| {
+                json!({ "run_attempt": earlier, "status": "completed", "conclusion": "cancelled" })
+            })
+            .collect();
+        run["run_attempt"] = json!(attempt);
     });
 }
 
@@ -2729,7 +2751,7 @@ fn a_job_cancelled_past_its_time_limit_is_rerun_once_and_its_pass_closes_the_iss
         async |gh| {
             let home = tempfile::tempdir().unwrap();
             let profile = boss(home.path());
-            time_limit_issue(gh, false, json!({ "conclusion": "success" }));
+            time_limit_issue(gh, Besides::Nothing, 1, json!({ "conclusion": "success" }));
 
             let fake = FakeBoss::default();
             let looked = fix_main::look(&profile, &fake).await.unwrap();
@@ -2803,7 +2825,7 @@ fn a_job_cancelled_past_its_time_limit_whose_rerun_fails_again_gets_an_urgent_pl
         async |gh| {
             let home = tempfile::tempdir().unwrap();
             let profile = boss(home.path());
-            time_limit_issue(gh, false, json!({ "conclusion": "failure" }));
+            time_limit_issue(gh, Besides::Nothing, 1, json!({ "conclusion": "failure" }));
 
             let fake = FakeBoss::default();
             fix_main::look(&profile, &fake).await.unwrap();
@@ -2848,7 +2870,7 @@ fn an_issue_with_failing_tests_besides_a_job_cancelled_past_its_time_limit_is_fl
         async |gh| {
             let home = tempfile::tempdir().unwrap();
             let profile = boss(home.path());
-            time_limit_issue(gh, true, json!({ "conclusion": "success" }));
+            time_limit_issue(gh, Besides::Tests, 1, json!({ "conclusion": "success" }));
 
             let fake = FakeBoss::default();
             fix_main::look(&profile, &fake).await.unwrap();
@@ -2873,6 +2895,81 @@ fn an_issue_with_failing_tests_besides_a_job_cancelled_past_its_time_limit_is_fl
             assert_eq!(
                 kept.repos["acme/app"].issues[&7].verdict,
                 Some(Verdict::Flaky)
+            );
+        },
+    );
+}
+
+/// Issue #3120: an issue that names a job GitHub cancelled past its time limit, and no failing
+/// test, but doesn't say no other job failed, as when the image build failed too, is no
+/// GitHub's failure: its re-run passing makes it flaky, labeled so, with a plan, as before.
+#[test]
+fn an_issue_whose_other_job_failed_besides_a_job_cancelled_past_its_time_limit_is_flaky() {
+    with_fake_gh(
+        "an_issue_whose_other_job_failed_besides_a_job_cancelled_past_its_time_limit_is_flaky",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            time_limit_issue(gh, Besides::Image, 1, json!({ "conclusion": "success" }));
+
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            let took = comments(gh, 7);
+            assert!(
+                took[0].contains("to tell a flaky test from a real break"),
+                "{}",
+                took[0]
+            );
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 1);
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(PASSED), "{said:?}");
+            assert_eq!(labels(gh, 7), ["flaky"]);
+            assert_eq!(fake.drafts().len(), 1, "{:?}", fake.drafts());
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Flaky)
+            );
+        },
+    );
+}
+
+/// Issue #3120: a person cancelled attempt 1 of run 100, and GitHub cancelled attempt 2's
+/// `test` job past its time limit, as the issue says. Only attempt 2 counts as failed: the boss
+/// re-runs it once, rather than take attempt 2 for the re-run of a failed attempt 1, and the
+/// pass closes the issue as GitHub's failure.
+#[test]
+fn only_the_attempt_the_issue_names_counts_as_cancelled_past_its_time_limit() {
+    with_fake_gh(
+        "only_the_attempt_the_issue_names_counts_as_cancelled_past_its_time_limit",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            time_limit_issue(gh, Besides::Nothing, 2, json!({ "conclusion": "success" }));
+
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(reruns(gh), 1);
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let said = comments(gh, 7);
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert!(
+                said[1].starts_with(
+                    "**GitHub's failure**: the re-run of the failed jobs of \
+                     [run 100](https://github.com/acme/app/actions/runs/100) passed (attempt 3)"
+                ),
+                "{}",
+                said[1]
+            );
+            assert_eq!(issue_state(gh, 7), "closed");
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::GithubFailure)
             );
         },
     );
