@@ -1081,6 +1081,8 @@ mod tests {
                 url: url.into(),
                 number: 5,
                 head: "abc123".into(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
                 without_ci: None,
             }),
             waiting: Some(Waiting::Merge),

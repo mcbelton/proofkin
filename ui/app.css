@@ -3933,6 +3933,10 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .owner-merge-approved .badge { margin-right: 6px; }
 .owner-merge-files { margin: 4px 0 0; padding-left: 20px; font-size: 12.5px; overflow-wrap: anywhere; }
 .owner-merge .form-error { margin: 6px 0 0; }
+#owner-merge-details { overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+#owner-merge-details p { margin: 0; }
+#owner-merge-then { padding-top: 10px; }
+#owner-merge-dialog .dialog-actions { flex-wrap: wrap; }
 @media (forced-colors: active) {
   .merge-switch::before { forced-color-adjust: none; background: Canvas radial-gradient(circle at 10px 50%, CanvasText 6px, transparent 7px); border-color: CanvasText; }
   .merge-switch[aria-checked="true"]::before { background: Highlight radial-gradient(circle at 23px 50%, HighlightText 6px, transparent 7px); border-color: Highlight; }

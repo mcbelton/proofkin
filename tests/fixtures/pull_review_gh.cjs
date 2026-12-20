@@ -247,6 +247,9 @@ const realMerge = (pinned, number) => {
 };
 const mainHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"],
   { encoding: "utf8" }).trim();
+const target = state.baseRefName ?? "main";
+const targetHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", target],
+  { encoding: "utf8" }).trim();
 // With `state.mainMovesAfterBatchMerge` (a pull request's number), someone merges a commit into
 // main by hand right after that pull request's merge, before the boss reads main again: between
 // two members of a batch (#3115).
@@ -512,10 +515,11 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
     console.log(JSON.stringify({ merge_base_commit: { sha: base } }));
     process.exit(0);
   }
-  const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]main[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
+  const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/](?:main|release)[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
   assert.ok(match, args.join(" "));
+  assert.ok(match[0].includes(`/compare/${target}...`));
   const behind = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
-    `${match[1]}..main`], { encoding: "utf8" }).trim());
+    `${match[1]}..${target}`], { encoding: "utf8" }).trim());
   // With `state.mainMovesAfterCheck`, someone else merges into main right after the boss's first
   // compare that finds the head up to date, before the boss merges it (#3042).
   const moves = state.mainMovesAfterCheck && behind === 0
@@ -541,8 +545,10 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
 // those its branch changes since main, then those `state.pullFiles` gives (with a renamed one's
 // `previous_filename`). GitHub fails the first `state.pullFilesFailures` reads with a server
 // error, which passes (#2300).
-const filesEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/pulls/7/files?"));
+const filesEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]pulls[/]\d+[/]files[?]/.test(arg));
 if (filesEndpoint) {
+  const number = Number(filesEndpoint.split("/")[4]);
+  const oid = headOf(number);
   assert.ok(boss, "only the boss reads the files a pull request changes");
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
@@ -556,9 +562,15 @@ if (filesEndpoint) {
     process.exit(1);
   }
   const changed = execFileSync("git", ["--git-dir", state.origin, "diff", "--name-only",
-    `main...${head()}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
-  const files = [...changed.map((filename) => ({ filename })), ...(state.pullFiles ?? [])];
-  record({ op: "BossPullRequestFiles", variables: { head: head(), page } });
+    `${other(number) ? "main" : target}...${oid}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
+  // With `state.retargetDuringFilesRead`, someone retargets the pull request and back during the
+  // boss's first read of its files: that read lists the other target's, without `state.pullFiles`.
+  const retargeted = !other(number) && state.retargetDuringFilesRead
+    && !prior.some((c) => c.op === "RetargetedAndBack");
+  if (retargeted) record({ op: "RetargetedAndBack", variables: { head: oid } });
+  const files = [...changed.map((filename) => ({ filename })),
+    ...(other(number) || retargeted ? [] : state.pullFiles ?? [])];
+  record({ op: "BossPullRequestFiles", variables: { head: oid, page } });
   console.log(JSON.stringify(files.slice((page - 1) * 100, page * 100)));
   process.exit(0);
 }
@@ -817,7 +829,7 @@ if (repoEndpoint) {
 // answers its rulesets, and `state.protection` as its classic branch protection (none: the
 // branch isn't protected).
 const rulesEndpoint = args.find((arg) =>
-  arg === "repos/acme/app/rules/branches/main" || arg === "repos/acme/app/branches/main/protection");
+  arg === `repos/acme/app/rules/branches/${target}` || arg === `repos/acme/app/branches/${target}/protection`);
 if (rulesEndpoint) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   if (rulesEndpoint.startsWith("repos/acme/app/rules/")) {
@@ -927,12 +939,16 @@ switch (op) {
     break;
   case "PullRequestState": {
     assert.ok(query.includes("state mergeable"));
+    assert.ok(query.includes("baseRef { target { oid } }"));
+    assert.ok(query.includes("timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }"));
     if (other(variables.number)) {
       const n = variables.number;
       const oid = headOf(n);
+      const base = mainHead();
       data({ repository: { pullRequest: { id: `PR_${n}`, state: otherMerged(n) ? "MERGED" : "OPEN",
         mergedBy: otherMerged(n) ? user("boss") : null, mergeable: "MERGEABLE",
-        mergeStateStatus: "CLEAN", isDraft: false, baseRefName: "main",
+        mergeStateStatus: "CLEAN", isDraft: false, baseRefName: "main", baseRefOid: base,
+        baseRef: { target: { oid: base } }, baseRefChanges: { totalCount: 0 },
         commits: { nodes: [{ commit: { oid,
           statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ name: "ci" }] } } } }] },
         headRefName: state.pulls[String(n)].branch, headRefOid: oid, isCrossRepository: false } } });
@@ -978,12 +994,17 @@ switch (op) {
     const unknown = boss && prior.filter((c) => c.op === "MergeableUnknown").length
       < (state.mergeableUnknown ?? 0);
     if (unknown) record({ op: "MergeableUnknown", variables: { head: oid } });
+    const base = targetHead();
     data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
       mergedBy: pullState(prior) === "MERGED" ? user("boss") : null,
       mergeable: unknown ? "UNKNOWN" : conflict ? "CONFLICTING" : "MERGEABLE",
       mergeStateStatus: unknown ? "UNKNOWN" : isDraft ? "DRAFT" : conflict ? "DIRTY"
         : behindMain && mergeState === "CLEAN" ? "BEHIND" : mergeState,
-      isDraft, baseRefName: "main", baseRefOid: state.conflict?.base ?? updateConflict?.variables.base,
+      isDraft, baseRefName: target,
+      baseRef: !boss && state.workerMissingBase ? null : { target: { oid: base } },
+      // Two base changes for each retarget and back.
+      baseRefChanges: { totalCount: 2 * prior.filter((c) => c.op === "RetargetedAndBack").length },
+      baseRefOid: state.conflict?.base ?? updateConflict?.variables.base ?? state.baseRefOid ?? base,
       commits: { nodes: [{ commit: { oid,
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,
@@ -1150,13 +1171,20 @@ switch (op) {
   // or of another ready pull request a batch merges with it (#1174).
   case "PlanPullMerge":
     assert.ok(boss);
+    assert.ok(query.includes("baseRef { target { oid } }"));
+    // The target moves after the checks, while the PR's baseRefOid still names the old tip.
+    if (state.mainMovesBeforeMerge && !prior.some((c) => c.op === "MainMovedByHand")) {
+      moveMainByHand();
+    }
     if (other(variables.number)) {
       data({ repository: { pullRequest: { title: `Pull request #${variables.number}`,
-        baseRefName: "main", commits: { nodes: [{ commit: { message: "Other work" } }] } } } });
+        baseRefName: "main", baseRef: { target: { oid: mainHead() } },
+        commits: { nodes: [{ commit: { message: "Other work" } }] } } } });
       break;
     }
     assert.equal(variables.number, 7);
-    data({ repository: { pullRequest: { title: state.title ?? "Plan step", baseRefName: "main",
+    data({ repository: { pullRequest: { title: state.title ?? "Plan step", baseRefName: target,
+      baseRef: { target: { oid: targetHead() } },
       commits: { nodes: (state.commitMessages ?? ["Signed work"]).map((message) =>
         ({ commit: { message } })) } } } });
     break;

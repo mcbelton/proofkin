@@ -1,5 +1,5 @@
 // A pull request step whose merge the boss leaves to its owner because it changes .proofkin/
-// (#3040): its card shows the files and their diff, as text only, and offers Merge as owner…,
+// (#3040, #3366): its card names the head and base, shows the files and diff as text, and offers Merge as owner…,
 // which asks in its own dialog naming the files, then POSTs the files and the diff's hash to
 // the step's merge-as-owner route; a refusal shows on the card in the agent's words. Approved,
 // the card says it waits its turn in the merge queue; an approval dropped for a new diff shows
@@ -52,7 +52,8 @@ sandbox.guardDialog($("#owner-merge-dialog"));
 const url = "https://github.com/acme/app/pull/7";
 const diff = "--- a/.proofkin/x.md\n+++ b/.proofkin/x.md\n@@ -1 +1 @@\n-Old rule\n+New rule\n";
 const ownerMerge = (more = {}) => ({
-  files: [".proofkin/x.md"], diff, diff_hash: "h1", head: "abc1234def", approved: false, ...more,
+  files: [".proofkin/x.md"], diff, diff_hash: "h1", head: "abc1234def",
+  base: "main", base_commit: "123456789a", approved: false, ...more,
 });
 function show(om) {
   sandbox.state.tasks = [{
@@ -61,7 +62,7 @@ function show(om) {
     progress: {
       phase: "pull_request", waiting: "merge", merge_left: true,
       text: `pull request #7: ready to merge (${url})`,
-      ready_pull_request: { head: "abc1234def" }, pull: { number: 7, url },
+      ready_pull_request: { head: om.head, base: om.base, base_commit: om.base_commit }, pull: { number: 7, url },
       owner_merge: om,
     },
   }];
@@ -83,10 +84,15 @@ async function ask(choose) {
 (async () => {
   // Waiting for its owner: the files and their diff, and Merge as owner….
   show(ownerMerge());
-  assert.match(words(card()), /Left to you: its pull request at abc1234 changes \.proofkin\/, which the boss never merges on its own/);
+  assert.match(words(card()), /Left to you: the boss never merges a \.proofkin\/ change on its own/);
+  assert.match(words(card()), /Approval is for this change at head abc1234 on base branch main \(1234567\)/);
+  assert.doesNotMatch(words(card()), /dropped your approval/);
   assert.deepEqual(card().querySelectorAll(".owner-merge-files li").map(words), [".proofkin/x.md"]);
   const pre = card().querySelector("pre.owner-merge-diff");
   assert.equal(pre.textContent, diff, "the diff as written");
+  assert.equal(pre.getAttribute("tabindex"), "0");
+  assert.equal(pre.getAttribute("role"), "region");
+  assert.match(pre.getAttribute("aria-label"), /diff of step ship/);
   const merge = button("Merge as owner…");
   assert.ok(merge, "it offers Merge as owner…");
   assert.equal(merge.getAttribute("aria-label"), "Merge as owner… step ship");
@@ -103,13 +109,15 @@ async function ask(choose) {
   assert.ok(dialog().open, "Merge as owner… asks first");
   assert.equal(words($("#owner-merge-h")), "Merge #7 as its owner?");
   assert.deepEqual($("#owner-merge-files").querySelectorAll("li").map(words), [".proofkin/x.md"]);
-  assert.match(words(dialog()), /Confirming approves this \.proofkin\/ change/);
+  assert.match(words(dialog()), /Confirming approves this \.proofkin\/ change at head abc1234 on base branch main \(1234567\)/);
+  assert.equal($("#owner-merge-details").getAttribute("tabindex"), "0");
   assert.match(words(dialog()), /The pull request then merges through the merge queue like any other\./);
   assert.equal(words($("#owner-merge-ok")), "Merge #7 as owner");
   assert.equal(document.activeElement, $("#owner-merge-cancel"), "it starts on Cancel: it leads to a merge");
   await fire($("#owner-merge-cancel"), "click");
   await clicked;
   assert.ok(!dialog().open);
+  assert.equal(document.activeElement, merge, "Cancel returns focus to the approval button");
   await ask(() => fire(dialog(), "keydown", { key: "Escape" }));
   assert.ok(!dialog().open, "Escape closes it");
   assert.deepEqual(requests, [], "a cancelled confirmation sends nothing");
@@ -150,31 +158,57 @@ async function ask(choose) {
   // Approved: it waits its turn in the merge queue, with nothing to merge and no diff.
   show(ownerMerge({ approved: true }));
   assert.equal(words(card().querySelector(".owner-merge-approved")),
-    "Approved You approved its .proofkin/ change (.proofkin/x.md). The pull request waits its turn in the merge queue like any other.");
+    "Approved Your approval covers this .proofkin/ change at head abc1234 on base branch main (1234567) in .proofkin/x.md. The pull request waits its turn in the merge queue like any other.");
   assert.equal(button("Merge as owner…"), undefined);
   assert.equal(card().querySelector("pre.owner-merge-diff"), null);
   assert.equal(sandbox.needsYouTaskWhy(sandbox.state.tasks[0]).why, "The boss left its merge to you",
     "the step's other wait stays as it was");
   assert.notEqual(sandbox.taskGroupOf(sandbox.state.tasks), "needs");
 
-  // The approval dropped for a new diff: the card shows it and asks again, without the refusal
-  // of the change before it.
+  // An identical diff on a different base stays approved and names the new base.
+  const release = { base: "release/v2", base_commit: "def5678abc" };
+  show(ownerMerge({ ...release, approved: true }));
+  assert.match(words(card().querySelector(".owner-merge-approved")), /head abc1234 on base branch release\/v2 \(def5678\)/);
+  assert.doesNotMatch(words(card()), /dropped your approval/);
+  assert.equal(button("Merge as owner…"), undefined);
+
+  // A base commit moved and the boss dropped the approval. Even on a fresh page the card
+  // explains why, shows the new diff and asks for approval of that diff.
   const newer = "+++ b/.proofkin/x.md\n+Newer rule\n";
-  show(ownerMerge({ diff: newer, diff_hash: "h2" }));
+  show(ownerMerge({ ...release, base_commit: "7654321def", diff: newer, diff_hash: "h2",
+    approval_dropped_on_base_change: true }));
+  assert.match(words(card()), /The base changed\..*dropped your approval.*approve it again/);
+  assert.match(words(card()), /head abc1234 on base branch release\/v2 \(7654321\)/);
+  assert.equal(sandbox.taskGroupOf(sandbox.state.tasks), "needs");
   assert.equal(card().querySelector("pre.owner-merge-diff").textContent, newer);
   assert.equal(card().querySelector(".owner-merge .form-error"), null);
   answer = () => ({ body: {} });
-  await ask(() => fire($("#owner-merge-ok"), "click"));
+  await ask(() => {
+    assert.match(words(dialog()), /head abc1234 on base branch release\/v2 \(7654321\)/);
+    assert.equal(document.activeElement, $("#owner-merge-cancel"));
+    return fire($("#owner-merge-ok"), "click");
+  });
   assert.deepEqual(JSON.parse(requests.at(-1).body), { files: [".proofkin/x.md"], diff_hash: "h2" });
+  assert.equal(document.activeElement, button("Merge as owner…"), "returns focus after the card redraws");
 
-  // HTML in the diff or a file's name shows as written and makes no element.
+  // A head-only update or an older card without a base doesn't blame a retarget.
+  show(ownerMerge({ head: "7654321def", diff: newer, diff_hash: "h3" }));
+  assert.doesNotMatch(words(card()), /The base changed/);
+  show(ownerMerge({ base: undefined, base_commit: undefined }));
+  assert.match(words(card()), /Waiting for the boss to check/);
+  assert.equal(button("Merge as owner…"), undefined, "an old card can't confirm an unknown base");
+  assert.doesNotMatch(words(card()), /base branch|undefined/);
+
+  // HTML in the branch, diff or a file's name shows as written and makes no element.
   const html = '<img src="x" onerror="alert(1)"><script>alert(2)</script>';
-  show(ownerMerge({ files: ['.proofkin/<b onclick="x()">y</b>.md'], diff: html }));
+  show(ownerMerge({ base: "release/<b>v2</b>", files: ['.proofkin/<b onclick="x()">y</b>.md'], diff: html }));
+  assert.ok(words(card()).includes("release/<b>v2</b>"));
   const shown = card().querySelector("pre.owner-merge-diff");
   assert.equal(shown.textContent, html);
   assert.equal(shown.children.length, 0, "the diff is one text node");
   assert.deepEqual(card().querySelectorAll(".owner-merge-files li").map(words), ['.proofkin/<b onclick="x()">y</b>.md']);
   await ask(() => {
+    assert.ok(words(dialog()).includes("release/<b>v2</b>"));
     assert.deepEqual($("#owner-merge-files").querySelectorAll("li").map(words), ['.proofkin/<b onclick="x()">y</b>.md']);
     return fire($("#owner-merge-cancel"), "click");
   });

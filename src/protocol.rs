@@ -2015,6 +2015,11 @@ pub struct Progress {
 pub struct OwnerMerge {
     /// The ready head the boss read it at.
     pub head: String,
+    /// The target branch and commit the boss read the change against (#3366).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     /// The paths in `.proofkin/` it changes, a renamed file's old path too.
     pub files: Vec<String>,
     /// What changed in them, as the repository's host gives it, cut to a size a card shows.
@@ -2024,6 +2029,9 @@ pub struct OwnerMerge {
     /// Its owner approved this change: the boss merges it in its turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approved: bool,
+    /// The boss dropped an earlier approval after the base branch or commit changed (#3366).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_dropped_on_base_change: bool,
     /// Who approved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -2165,6 +2173,11 @@ pub struct ReadyPullRequest {
     pub url: String,
     pub number: u64,
     pub head: String,
+    /// Older agents didn't report the target; the boss must read it before clearing a merge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     /// In a repository without a CI workflow whose folder lets the boss merge without CI
     /// (#1153): the record the worker signed of the folder's pull request checks it ran on
     /// `head` merged with its base, which passed. The boss merges on it instead of CI.
@@ -2860,11 +2873,18 @@ mod tests {
             url: ["https:", "", "github.com", "acme", "app", "pull", "7"].join("/"),
             number: 7,
             head: "c".repeat(40),
+            base: "main".into(),
+            base_commit: "b".repeat(40),
             without_ci: None,
         });
         let round_trip: Progress =
             serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();
         assert_eq!(round_trip, progress);
+        let old: ReadyPullRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://github.com/acme/app/pull/7", "number": 7, "head": "c".repeat(40)
+        }))
+        .unwrap();
+        assert!(old.base.is_empty() && old.base_commit.is_empty());
     }
 
     /// A pull request step's CI state (#1399) is optional on the wire: an older peer's

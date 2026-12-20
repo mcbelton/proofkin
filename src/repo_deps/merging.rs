@@ -287,6 +287,8 @@ impl Merges for Github<'_> {
             url: pull.url.clone(),
             number: pull.number,
             head: head.to_owned(),
+            base: repo.branch.clone(),
+            base_commit: creds.plan_pull_base(&repo.slug, pull.number).await?.commit,
             without_ci: None,
         };
         let start = creds.merge_plan_pull(&repo.slug, id, &ready).await?;

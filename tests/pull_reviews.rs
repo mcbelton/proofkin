@@ -6277,6 +6277,8 @@ fn approve_shown(pauses: &RunPauses, left: &Progress) -> OwnerMerge {
         by: "you".into(),
         at: 1,
         head: change.head.clone(),
+        base: change.base.clone(),
+        base_commit: change.base_commit.clone(),
         files: change.files.clone(),
         diff_hash: change.diff_hash.clone(),
     };
@@ -6545,6 +6547,228 @@ fn owner_merge_asks_again_when_protected_diff_changes() {
     );
 }
 
+async fn left_after_base_change(run: &MergePlan) -> Progress {
+    let again = || {
+        run.updates
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| {
+                p.merge_left
+                    && p.owner_merge
+                        .as_ref()
+                        .is_some_and(|o| o.approval_dropped_on_base_change)
+            })
+            .cloned()
+    };
+    wait_for("a new owner decision after the base changed", || {
+        again().is_some() || run.task.is_finished()
+    })
+    .await;
+    let left = again().expect("the changed diff needs its owner");
+    assert_eq!(left.waiting, Some(Waiting::Person));
+    left
+}
+
+/// Even without the strict queue, a base move at the last host read invalidates a patchless
+/// approval. GitHub's baseRefOid still names the original commit throughout.
+#[test]
+fn owner_merge_rechecks_the_live_base_commit_just_before_merging() {
+    with_fake_gh(
+        "owner_merge_rechecks_the_live_base_commit_just_before_merging",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["baseRefOid"] = json!(f.reviewer.initial);
+            f.state["mainMovesBeforeMerge"] = json!(true);
+            f.state["pullFiles"] =
+                json!([{ "filename": ".proofkin/plan-conventions.md", "patch": "" }]);
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            let pauses = RunPauses::default();
+            let run = f.owner_queue_plan(&profile, pauses.clone());
+            let first = approve_shown(&pauses, &left_for(&run, PROOFKIN_LEFT).await);
+            let again = left_after_base_change(&run).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(pauses.owner_merge("ship").is_none());
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            let change = approve_shown(&pauses, &again);
+            assert_eq!(change.head, first.head);
+            assert_eq!(change.base, first.base);
+            assert_ne!(change.base_commit, first.base_commit);
+            assert_eq!(change.base_commit, f.calls("MainMovedByHand")[0]["to"]);
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3366: the head stays put, but the owner never approved the diff against release.
+#[test]
+fn owner_merge_asks_again_after_retarget_with_different_diff() {
+    with_fake_gh(
+        "owner_merge_asks_again_after_retarget_with_different_diff",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            bare_git(&f.reviewer.origin, &["branch", "release", "main"]);
+            let main = f.advance_main("new.txt", "only on main");
+            f.change_proofkin(OWNER_PATCH, "blob-1");
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            queue_other(&profile, 5, "first");
+            let first = approve_shown(&pauses, &left);
+            assert_eq!(first.base, "main");
+            assert!(!first.approval_dropped_on_base_change);
+            assert_eq!(first.base_commit, main);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.state["baseRefName"] = json!("release");
+            f.change_proofkin("@@ -1 +1 @@\n-merge=never\n+merge=owner", "blob-1");
+            unqueue_others(&profile, &["first"]);
+            let left = left_after_base_change(&run).await;
+            let change = left.owner_merge.as_ref().unwrap();
+            assert!(!change.approved);
+            assert_eq!(change.base, "release");
+            assert_eq!(change.head, first.head);
+            assert_ne!(change.base_commit, first.base_commit);
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(pauses.owner_merge("ship").is_none());
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(queued(&profile).is_empty());
+            approve_shown(&pauses, &left);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3366: even a branch-only retarget or a commit-only move requires another read.
+/// The protected patch is identical at every read, so the original approval stands.
+#[test]
+fn owner_merge_keeps_approval_after_retarget_with_same_diff() {
+    with_fake_gh(
+        "owner_merge_keeps_approval_after_retarget_with_same_diff",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let initial = f.reviewer.initial.clone();
+            f.advance_main("new.txt", "only on main");
+            bare_git(&f.reviewer.origin, &["branch", "release", "main"]);
+            f.change_proofkin(OWNER_PATCH, "blob-1");
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            queue_other(&profile, 5, "first");
+            let first = approve_shown(&pauses, &left);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            let approved = |branch: &str, commit: &str| {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.owner_merge.as_ref().is_some_and(|o| {
+                        o.approved
+                            && !o.approval_dropped_on_base_change
+                            && o.head == first.head
+                            && o.base == branch
+                            && o.base_commit == commit
+                            && o.diff_hash == first.diff_hash
+                    })
+                })
+            };
+            f.state["baseRefName"] = json!("release");
+            f.save();
+            wait_for("approval rechecked on release", || {
+                approved("release", &first.base_commit)
+            })
+            .await;
+            bare_git(
+                &f.reviewer.origin,
+                &["update-ref", "refs/heads/release", &initial],
+            );
+            wait_for("approval rechecked after release moved", || {
+                approved("release", &initial)
+            })
+            .await;
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 3);
+            assert_eq!(pauses.owner_merge("ship").unwrap().base, "main");
+            assert!(owner_merge_events(&profile).is_empty());
+            unqueue_others(&profile, &["first"]);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A boss watching without the peer must also notice a retarget. With no patch it cannot
+/// prove the change stayed the same, even when the host lists the same path.
+#[test]
+fn owner_merge_rechecks_an_unattended_retarget_without_a_patch() {
+    with_fake_gh(
+        "owner_merge_rechecks_an_unattended_retarget_without_a_patch",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            bare_git(&f.reviewer.origin, &["branch", "release", "main"]);
+            f.advance_main("new.txt", "only on main");
+            f.state["pullFiles"] = json!([{ "filename": ".proofkin/plan-conventions.md" }]);
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let pauses = RunPauses::default();
+            let ctx = RunContext {
+                pauses: pauses.clone(),
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let run = f.unattended_plan_in(&[ship], ctx);
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            let first = approve_shown(&pauses, &left);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.state["baseRefName"] = json!("release");
+            f.save();
+            unqueue_others(&profile, &["first"]);
+            let again = left_after_base_change(&run).await;
+            assert!(pauses.owner_merge("ship").is_none());
+            assert!(f.calls("MergeAttempt").is_empty());
+            let change = approve_shown(&pauses, &again);
+            assert_eq!(change.head, first.head);
+            assert_eq!(change.base, "release");
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3366: a retarget and back while the boss reads the files leaves both ends of the diff
+/// as they were, but the pages it read may list the other target's files. GitHub's count of base
+/// changes moved, so the boss reads them again and leaves the `.proofkin/` change to its owner.
+#[test]
+fn owner_merge_rereads_files_after_a_retarget_and_back_during_the_read() {
+    with_fake_gh(
+        "owner_merge_rereads_files_after_a_retarget_and_back_during_the_read",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["retargetDuringFilesRead"] = json!(true);
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(true, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            assert_eq!(f.calls("RetargetedAndBack").len(), 1);
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 2, "read again");
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "not before its owner");
+            assert!(queued(&profile).is_empty());
+            approve_shown(&pauses, &left);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #3040: an approval of another `.proofkin/` change than the one the ready head makes
 /// never lets the boss merge it: the boss drops it and records that, the card shows the change
 /// unapproved and needing its owner, and the pull request doesn't join the merge queue.
@@ -6553,13 +6777,13 @@ fn owner_merge_never_merges_unapproved() {
     with_fake_gh("owner_merge_never_merges_unapproved", async |gh| {
         let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
         let pauses = RunPauses::default();
-        let stale = OwnerMergeApproval {
-            by: "you".into(),
-            at: 1,
-            head: f.signed.clone(),
-            files: vec![".proofkin/plan-conventions.md".into()],
-            diff_hash: "not-this-change".into(),
-        };
+        // A saved approval from before #3366 has no target, even for this head.
+        f.state["workerMissingBase"] = json!(true);
+        let stale = serde_json::from_value(json!({
+            "by": "you", "at": 1, "head": f.signed,
+            "files": [".proofkin/plan-conventions.md"], "diff_hash": "not-this-change",
+        }))
+        .unwrap();
         assert!(pauses.approve_owner_merge("ship", stale));
         let (profile, run) = f.proofkin_plan(true, pauses.clone());
         let left = left_for(&run, PROOFKIN_LEFT).await;
@@ -6568,6 +6792,10 @@ fn owner_merge_never_merges_unapproved() {
             .as_deref()
             .expect("the card shows the change");
         assert!(!change.approved && change.by.is_none(), "{change:?}");
+        assert!(!change.approval_dropped_on_base_change);
+        assert_eq!(change.base, "main");
+        assert_eq!(change.base_commit, f.reviewer.initial);
+        assert_eq!(f.calls("BossPullRequestFiles").len(), 1);
         // The unapproved change alone needs its owner.
         let mut unapproved = left.clone();
         unapproved.merge_left = false;
@@ -6603,6 +6831,8 @@ fn earlier_owner_approval() -> OwnerMergeApproval {
         by: "you".into(),
         at: 1,
         head: "earlier".into(),
+        base: String::new(),
+        base_commit: String::new(),
         files: vec![".proofkin/plan-conventions.md".into()],
         diff_hash: "an-earlier-change".into(),
     }

@@ -1671,6 +1671,8 @@ pub(in crate::ui) mod tests {
                 url: pull().url,
                 number: 12,
                 head: "0123456789abcdef".to_owned(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
                 without_ci: None,
             }),
             ..Default::default()

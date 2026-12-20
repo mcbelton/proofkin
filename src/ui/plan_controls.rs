@@ -384,6 +384,11 @@ fn merge_as_owner(
             "the boss hasn't left a .proofkin/ change of step {step} to you"
         )));
     };
+    if change.head.is_empty() || change.base.is_empty() || change.base_commit.is_empty() {
+        return Err(conflict(format!(
+            "wait for the boss to check the head and base of step {step} again"
+        )));
+    }
     let mut files = ask.files.clone();
     files.sort();
     files.dedup();
@@ -400,6 +405,8 @@ fn merge_as_owner(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
         head: change.head.clone(),
+        base: change.base.clone(),
+        base_commit: change.base_commit.clone(),
         files: change.files.clone(),
         diff_hash: change.diff_hash.clone(),
     };
@@ -420,6 +427,8 @@ fn merge_as_owner(
             step: step.to_owned(),
             pull: pull.as_ref().map(|pull| pull.url.clone()),
             head: approval.head,
+            base: approval.base,
+            base_commit: approval.base_commit,
             files: approval.files,
             diff_hash: approval.diff_hash,
         },
@@ -2349,6 +2358,8 @@ mod tests {
                 url: url.to_owned(),
                 number: 1115,
                 head: shown.clone(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
                 without_ci: None,
             });
         }
@@ -2458,10 +2469,13 @@ mod tests {
             owner_merge: left.then(|| {
                 Box::new(crate::protocol::OwnerMerge {
                     head: "abc123".to_owned(),
+                    base: "main".into(),
+                    base_commit: "b".repeat(40),
                     files: OWNER_FILES.map(str::to_owned).to_vec(),
                     diff: ".proofkin/plan-conventions.md (modified)\n+merge=owner\n".to_owned(),
                     diff_hash: "hash-1".to_owned(),
                     approved: false,
+                    approval_dropped_on_base_change: false,
                     by: None,
                 })
             }),
@@ -2521,6 +2535,17 @@ mod tests {
 
         let (_root, profile, agent, server, pauses) = owner_merge_setup(true).await;
         let s = server.shared.clone();
+        // Progress saved before #3366 can't be confirmed until the boss re-reads the diff.
+        let set_base = |base: &str| {
+            let mut tasks = s.tasks.lock().unwrap();
+            let card = tasks.iter_mut().find(|t| t.id == 77).unwrap();
+            let progress = card.progress.as_mut().unwrap();
+            progress.owner_merge.as_mut().unwrap().base = base.to_owned();
+        };
+        set_base("");
+        let stale = merge_as_owner(&s, 5, "ship", &owner, &owner_ask(&OWNER_FILES, "hash-1"));
+        assert_eq!(stale.unwrap_err().0, StatusCode::CONFLICT);
+        set_base("main");
         for ask in [
             owner_ask(&OWNER_FILES, "hash-2"),
             owner_ask(&OWNER_FILES[..1], "hash-1"),
@@ -2551,6 +2576,8 @@ mod tests {
         let approval = pauses.owner_merge("ship").expect("kept with the run");
         assert_eq!(approval.by, "you");
         assert_eq!(approval.head, "abc123");
+        assert_eq!(approval.base, "main");
+        assert_eq!(approval.base_commit, "b".repeat(40));
         assert_eq!(approval.files, OWNER_FILES);
         assert_eq!(approval.diff_hash, "hash-1");
         let records = owner_merge_records(&profile);
@@ -2567,6 +2594,8 @@ mod tests {
             Some("https://github.com/acme/app/pull/1115")
         );
         assert_eq!(records[0].diff_hash, "hash-1");
+        assert_eq!(records[0].base, approval.base);
+        assert_eq!(records[0].base_commit, approval.base_commit);
 
         let again = merge_as_owner(&s, 5, "ship", &owner, &owner_ask(&OWNER_FILES, "hash-1"));
         let said = again.expect("the same change again is no refusal");
@@ -2613,6 +2642,8 @@ mod tests {
                 url: url.to_owned(),
                 number: 1115,
                 head: now.clone(),
+                base: "main".into(),
+                base_commit: "b".repeat(40),
                 without_ci: None,
             });
         }

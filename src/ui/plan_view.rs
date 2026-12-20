@@ -1360,6 +1360,8 @@ mod tests {
                     url: pull.url.clone(),
                     number: 12,
                     head: "c".repeat(40),
+                    base: "main".into(),
+                    base_commit: "b".repeat(40),
                     without_ci: None,
                 }),
                 ..Progress::new(Phase::PullRequest, "ready to merge")

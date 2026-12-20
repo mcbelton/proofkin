@@ -1158,14 +1158,16 @@ if (command.startsWith("account show")) {
   inRepository();
   const filter = flag("filter") || "";
   if (!filter.startsWith("heads/")) fail("unexpected ref filter");
-  const listed = originGit(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"])
+  const refs = state.origin ? originGit(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"])
     .split("\n")
     .filter(Boolean)
     .map((line) => {
       const [name, objectId] = line.split(" ");
       return { name, objectId };
-    })
-    .filter((ref) => ref.name.startsWith(`refs/${filter}`));
+    }) : state.prs.map((pr) => ({
+      name: pr.targetRefName, objectId: state.targetTip ?? pr.lastMergeTargetCommit.commitId,
+    }));
+  const listed = refs.filter((ref) => ref.name.startsWith(`refs/${filter}`));
   console.log(JSON.stringify(listed));
 } else if (command === "repos pr create") {
   inRepository();
