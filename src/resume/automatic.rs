@@ -122,26 +122,49 @@ pub fn waiting_if_on(profile: &Profile, links: &[RunLinks]) -> Vec<PendingResume
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut waiting: Vec<PendingResume> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if !pending(profile, &id) || links.iter().any(|l| l.resumes.as_ref() == Some(&id)) {
-                return None;
-            }
-            let run = RunRecord::load(&dir, &id).ok().filter(|run| run.id == id)?;
-            let (automatic, reason) = decide_by_plan(&run).ok().flatten()?;
-            Some(PendingResume {
-                due_unix: run
-                    .finished_unix
-                    .saturating_add(automatic.delay().as_secs()),
-                try_number: automatic.try_number,
-                tries: AUTO_DELAYS.len(),
-                reason,
-                run: id,
-            })
-        })
-        .collect();
+    let waiting = entries.flatten().filter_map(|entry| {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !pending(profile, &id) || links.iter().any(|l| l.resumes.as_ref() == Some(&id)) {
+            return None;
+        }
+        let run = RunRecord::load(&dir, &id).ok().filter(|run| run.id == id)?;
+        pending_of(&run)
+    });
+    soonest_first(waiting.collect())
+}
+
+/// The automatic resume the boss makes of saved run `run` while it has a pending ticket, with
+/// automatic resumes on (see [`waiting_if_on`]): what the runs index keeps of it (#3364).
+pub fn pending_of(run: &RunRecord) -> Option<PendingResume> {
+    let (automatic, reason) = decide_by_plan(run).ok().flatten()?;
+    Some(PendingResume {
+        due_unix: run
+            .finished_unix
+            .saturating_add(automatic.delay().as_secs()),
+        try_number: automatic.try_number,
+        tries: AUTO_DELAYS.len(),
+        reason,
+        run: run.id.clone(),
+    })
+}
+
+/// [`waiting_if_on`] among `resumes`, those the saved runs would have (see [`pending_of`]):
+/// no run record is read (#3364).
+pub fn waiting_among<'a>(
+    profile: &Profile,
+    resumes: impl IntoIterator<Item = &'a PendingResume>,
+    links: &[RunLinks],
+) -> Vec<PendingResume> {
+    let waiting = resumes.into_iter().filter(|resume| {
+        pending(profile, &resume.run)
+            && !links
+                .iter()
+                .any(|l| l.resumes.as_deref() == Some(resume.run.as_str()))
+    });
+    soonest_first(waiting.cloned().collect())
+}
+
+fn soonest_first(mut waiting: Vec<PendingResume>) -> Vec<PendingResume> {
     waiting.sort_by(|a, b| (a.due_unix, &a.run).cmp(&(b.due_unix, &b.run)));
     waiting
 }

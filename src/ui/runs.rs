@@ -175,8 +175,11 @@ fn listed_runs(
 }
 
 /// Each run, saved or still going, that resumes another or is resumed (see
-/// [`crate::runs::RunLinks`]).
-pub(super) fn run_links(profile: &Profile) -> Vec<crate::runs::RunLinks> {
+/// [`crate::runs::RunLinks`]), the saved runs being `saved`, as the runs index keeps them.
+pub(super) fn run_links(
+    profile: &Profile,
+    saved: Vec<crate::runs::RunResume>,
+) -> Vec<crate::runs::RunLinks> {
     // If a checkpoint disappears during the read, its saved run follows.
     let going: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
         .into_iter()
@@ -199,7 +202,6 @@ pub(super) fn run_links(profile: &Profile) -> Vec<crate::runs::RunLinks> {
             })
         })
         .collect();
-    let saved = RunRecord::saved_resumes(&profile.runs_dir());
     crate::runs::RunLinks::of(saved.into_iter().chain(going))
 }
 

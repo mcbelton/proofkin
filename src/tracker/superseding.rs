@@ -67,6 +67,70 @@ impl DoneBy {
     }
 }
 
+/// What superseding needs of a saved run (#3364), worked out from its record once: the runs
+/// index keeps it beside the run's summary (see [`crate::runs::index`]), so the runs later
+/// plans superseded are found again from memory as runs change (see [`superseded_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFacts {
+    id: String,
+    plan: Option<u64>,
+    resumes: Option<String>,
+    finished_unix: u64,
+    tracked: Option<TrackedFacts>,
+}
+
+/// What superseding needs of a tracked run: its tracking, its steps without an issue of their
+/// own, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedFacts {
+    run: TrackedRun,
+    unnamed_steps: Vec<String>,
+    ended: Ended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ended {
+    /// It didn't succeed (see [`succeeded`]): the issues of its work (see [`work_of`]).
+    Failed(Work),
+    /// It succeeded: the plan that did its work, if it did as [`DoneBy::of`] takes it.
+    Succeeded(Option<DoneBy>),
+}
+
+impl RunFacts {
+    /// What superseding needs of `run`.
+    pub fn of(run: &RunRecord) -> Self {
+        let tracked = run.tracked.as_ref().map(|tracked| TrackedFacts {
+            run: tracked.clone(),
+            unnamed_steps: run
+                .steps
+                .iter()
+                .filter(|s| s.step.issue.is_none())
+                .map(|s| s.step.id.clone())
+                .collect(),
+            ended: if succeeded(run) {
+                Ended::Succeeded(DoneBy::of(run))
+            } else {
+                Ended::Failed(work_of(run, tracked))
+            },
+        });
+        Self {
+            id: run.id.clone(),
+            plan: run.plan,
+            resumes: run.resumes.clone(),
+            finished_unix: run.finished_unix,
+            tracked,
+        }
+    }
+
+    /// The plan it did, if it was tracked and did its work (see [`DoneBy::of`]).
+    fn done_by(&self) -> Option<&DoneBy> {
+        match &self.tracked.as_ref()?.ended {
+            Ended::Succeeded(by) => by.as_ref(),
+            Ended::Failed(_) => None,
+        }
+    }
+}
+
 /// An ended run that a later plan superseded, whole or in part: its ID, its plan's ID, the
 /// repository of the tracker it was tracked in, its issue, the issues of the steps to close, and
 /// the IDs of those steps, by which the step issues its saved state lost are found among its
@@ -318,7 +382,8 @@ pub fn superseded_runs(runs_dir: &Path, by: &DoneBy) -> Vec<Superseded> {
         }
     }
     let saved = load_runs(runs_dir, read.into_iter().map(str::to_owned));
-    superseded_among(&Saved::new(&saved), by)
+    let facts: Vec<RunFacts> = saved.iter().map(RunFacts::of).collect();
+    superseded_among(&Saved::new(&facts), by)
 }
 
 /// What [`superseded_among`] needs of the saved runs, worked out once for a pass over them all,
@@ -326,19 +391,20 @@ pub fn superseded_runs(runs_dir: &Path, by: &DoneBy) -> Vec<Superseded> {
 pub(super) struct Saved<'a> {
     /// The run each resumes, by ID.
     resumes: HashMap<&'a str, &'a str>,
-    /// The runs that didn't pass, each with its work.
-    failed: Vec<(&'a RunRecord, Work)>,
+    /// The tracked runs that didn't pass, each with its tracking and its work.
+    failed: Vec<(&'a RunFacts, &'a TrackedFacts, &'a Work)>,
     /// Those of [`Saved::failed`] by each issue of their work.
     failed_on: BTreeMap<Place, Vec<usize>>,
     /// The runs that did their work (see [`DoneBy::of`]) and finished issues (see
     /// [`completed`]), each with the runs it resumes, one after another.
-    doers: Vec<(&'a RunRecord, BTreeSet<String>)>,
+    doers: Vec<(&'a RunFacts, BTreeSet<String>)>,
     /// Those of [`Saved::doers`] by each issue they finished.
     doers_on: BTreeMap<Place, Vec<usize>>,
 }
 
 impl<'a> Saved<'a> {
-    pub(super) fn new(saved: &'a [RunRecord]) -> Self {
+    pub(super) fn new(saved: impl IntoIterator<Item = &'a RunFacts>) -> Self {
+        let saved: Vec<&'a RunFacts> = saved.into_iter().collect();
         let resumes = saved
             .iter()
             .filter_map(|r| Some((r.id.as_str(), r.resumes.as_deref()?)))
@@ -354,26 +420,23 @@ impl<'a> Saved<'a> {
             let Some(tracked) = run.tracked.as_ref() else {
                 continue;
             };
-            if !succeeded(run) {
-                let work = work_of(run, tracked);
-                for at in work.all.iter().filter_map(place) {
-                    this.failed_on
-                        .entry(at)
-                        .or_default()
-                        .push(this.failed.len());
+            let by = match &tracked.ended {
+                Ended::Failed(work) => {
+                    for at in work.all.iter().filter_map(place) {
+                        this.failed_on
+                            .entry(at)
+                            .or_default()
+                            .push(this.failed.len());
+                    }
+                    this.failed.push((run, tracked, work));
+                    continue;
                 }
-                this.failed.push((run, work));
-                continue;
-            }
-            // Only a plan that did its work, as [`DoneBy::of`] takes it, finished issues.
-            if run::merged_pulls(run).is_none() {
-                continue;
-            }
-            // As [`completed`] says, with its run's work read once.
-            let done: BTreeSet<Place> = match &tracked.completed {
-                Some(done) => done.iter().filter_map(place).collect(),
-                None => work_of(run, tracked).all.iter().filter_map(place).collect(),
+                // Only a plan that did its work, as [`DoneBy::of`] takes it, finished issues.
+                Ended::Succeeded(None) => continue,
+                Ended::Succeeded(Some(by)) => by,
             };
+            // As [`completed`] says.
+            let done: BTreeSet<Place> = by.done.iter().filter_map(place).collect();
             if done.is_empty() {
                 continue;
             }
@@ -414,7 +477,7 @@ pub(super) fn superseded_among(saved: &Saved, by: &DoneBy) -> Vec<Superseded> {
         return Vec::new();
     }
     let chain = saved.chain(&by.run, by.resumes.as_deref());
-    let by_then = |run: &RunRecord| by.finished.is_none_or(|ended| run.finished_unix <= ended);
+    let by_then = |run: &RunFacts| by.finished.is_none_or(|ended| run.finished_unix <= ended);
     let on_now: BTreeSet<usize> = now
         .iter()
         .filter_map(|at| saved.failed_on.get(at))
@@ -422,13 +485,11 @@ pub(super) fn superseded_among(saved: &Saved, by: &DoneBy) -> Vec<Superseded> {
         .copied()
         .collect();
     let mut superseded = Vec::new();
-    for (run, work) in on_now.into_iter().map(|i| &saved.failed[i]) {
+    for &(run, facts, work) in on_now.into_iter().map(|i| &saved.failed[i]) {
         if chain.contains(&run.id) || !by_then(run) {
             continue;
         }
-        let Some(tracked) = run.tracked.as_ref() else {
-            continue;
-        };
+        let tracked = &facts.run;
         // Another plan that finished the issue by then, after the run ended, without resuming it.
         let done_since = |at: &Place| {
             saved.doers_on.get(at).is_some_and(|doers| {
@@ -448,11 +509,7 @@ pub(super) fn superseded_among(saved: &Saved, by: &DoneBy) -> Vec<Superseded> {
         let (done, left): (Vec<IssueRef>, Vec<IssueRef>) =
             work.all.iter().cloned().partition(is_done);
         let step_ids: Vec<String> = if work.unnamed.iter().all(is_done) {
-            run.steps
-                .iter()
-                .filter(|s| s.step.issue.is_none())
-                .map(|s| s.step.id.clone())
-                .collect()
+            facts.unnamed_steps.clone()
         } else {
             Vec::new()
         };
@@ -499,9 +556,22 @@ pub struct SupersededBy {
 /// only those that plan finished are its; the others other plans finished. The runs are read
 /// once.
 pub fn superseded_by(runs_dir: &Path) -> BTreeMap<String, SupersededBy> {
-    let mut saved = tracked_runs(runs_dir, |t| !t.in_boards());
+    let saved = tracked_runs(runs_dir, |t| !t.in_boards());
+    let facts: Vec<RunFacts> = saved.iter().map(RunFacts::of).collect();
+    superseded_in(&facts)
+}
+
+/// [`superseded_by`] among the saved runs `runs`, from what superseding needs of each (#3364):
+/// no record is read.
+pub fn superseded_in<'a>(
+    runs: impl IntoIterator<Item = &'a RunFacts>,
+) -> BTreeMap<String, SupersededBy> {
+    let mut saved: Vec<&RunFacts> = runs
+        .into_iter()
+        .filter(|run| run.tracked.as_ref().is_some_and(|t| !t.run.in_boards()))
+        .collect();
     saved.sort_by(|a, b| a.finished_unix.cmp(&b.finished_unix).then(a.id.cmp(&b.id)));
-    let facts = Saved::new(&saved);
+    let facts = Saved::new(saved.iter().copied());
     // The finished issues `done` that `by` finished, and those other plans did.
     let split = |by: &DoneBy, done: Vec<IssueRef>| -> (Vec<IssueRef>, Vec<IssueRef>) {
         let its: BTreeSet<Place> = by.done.iter().filter_map(place).collect();
@@ -510,15 +580,15 @@ pub fn superseded_by(runs_dir: &Path) -> BTreeMap<String, SupersededBy> {
     };
     let mut found: BTreeMap<String, SupersededBy> = BTreeMap::new();
     for run in &saved {
-        let Some(by) = DoneBy::of(run) else {
+        let Some(by) = run.done_by() else {
             continue;
         };
-        for earlier in superseded_among(&facts, &by) {
+        for earlier in superseded_among(&facts, by) {
             let whole = earlier.whole();
             let (done, left) = (earlier.done, earlier.left);
             match found.entry(earlier.run) {
                 Entry::Vacant(entry) => {
-                    let (issues, others) = split(&by, done);
+                    let (issues, others) = split(by, done);
                     let by = by.clone();
                     entry.insert(SupersededBy {
                         by,

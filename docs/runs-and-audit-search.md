@@ -53,6 +53,15 @@ size changed) is read again in the background, at most every 10 seconds while th
 asked for, so it shows within about 10 seconds. A `limit` copies only that many runs from the
 index.
 
+The run links, pending automatic resumes and superseded runs that `GET /api/runs` and
+`GET /api/state` answer (`run_links`, `auto_resumes`, `run_superseded`) come from the same
+index (#3364): beside each run's summary it keeps the run it resumes, its automatic try, the
+automatic resume the boss would make of it, and what the tracker needs to tell whether a later
+plan superseded it. After a run is saved, the lists are worked out again from the index
+without reading any other run's `run.json`. A run folder another process adds or removes, or
+a record it saves again, changes the lists as soon as the index finds it (see above), without
+waiting for a run saved here.
+
 ```powershell
 $h = @{ Authorization = "Bearer $token" }
 $page = Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d" -Headers $h

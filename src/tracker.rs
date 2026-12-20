@@ -197,8 +197,8 @@ pub use suggest::{
     ready_items,
 };
 pub use superseding::{
-    ClosedSteps, DoneBy, Superseded, SupersededBy, close_superseded, keep_finished,
-    settle_superseded, superseded_by, superseded_runs,
+    ClosedSteps, DoneBy, RunFacts, Superseded, SupersededBy, close_superseded, keep_finished,
+    settle_superseded, superseded_by, superseded_in, superseded_runs,
 };
 pub use texts::IssueTexts;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
