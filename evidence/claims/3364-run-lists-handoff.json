@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "RUN-LISTS-INDEX-HANDOFF",
+      "area": "web ui",
+      "claim": "When the run lists are worked out from the runs index (#3364), the checkpoints of the runs still going are read before the runs index, so a resuming run that ends between the two reads, its record saved and its checkpoint removed, keeps its resume links in that answer: they match a full read.",
+      "tests": [
+        "lib::ui::a_resuming_run_that_ends_while_the_run_lists_are_read_keeps_its_links"
+      ]
+    }
+  ]
+}

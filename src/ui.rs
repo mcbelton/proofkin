@@ -186,7 +186,7 @@ pub use running_ui::{
     running_link,
 };
 use runs::{
-    answer_approval, approval_changes, approvals_json, audit, get_run, list_runs,
+    answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
     open_run_pull_request, run_details, run_file, run_links, runs_stats,
 };
 use schedules::{
@@ -1009,6 +1009,9 @@ struct RunLists {
     kept: Mutex<KeptRunLists>,
     /// How many times the lists were worked out.
     reads: AtomicU64,
+    /// Run once between the read of the checkpoints and that of the runs index.
+    #[cfg(test)]
+    between_reads: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -1065,6 +1068,8 @@ impl RunLists {
             index,
             kept: Mutex::default(),
             reads: AtomicU64::new(0),
+            #[cfg(test)]
+            between_reads: Mutex::default(),
         }
     }
 
@@ -1082,6 +1087,12 @@ impl RunLists {
             kept.changes
         };
         self.reads.fetch_add(1, Ordering::Relaxed);
+        // The checkpoints first: a run that ends after is in the runs index read next.
+        let going = going_resumes(profile);
+        #[cfg(test)]
+        if let Some(between) = self.between_reads.lock().unwrap().take() {
+            between();
+        }
         let (version, runs) = self.index.kept();
         // As the scans read them: a record whose ID is its folder's name.
         let named = || {
@@ -1089,7 +1100,7 @@ impl RunLists {
                 .filter(|(name, run)| *name == run.summary.id)
                 .map(|(_, run)| run)
         };
-        let links = run_links(profile, named().map(|run| run.resume()).collect());
+        let links = run_links(going, named().map(|run| run.resume()).collect());
         let auto_resumes = crate::resume::automatic::waiting_among(
             profile,
             named().filter_map(|run| run.auto_resume.as_ref()),
@@ -4215,7 +4226,8 @@ mod tests {
         Vec<Value>,
     ) {
         let dir = profile.runs_dir();
-        let links = run_links(profile, RunRecord::saved_resumes(&dir));
+        let going = going_resumes(profile);
+        let links = run_links(going, RunRecord::saved_resumes(&dir));
         let auto_resumes = crate::resume::automatic::waiting_if_on(profile, &links);
         let superseded = superseded_list(crate::tracker::superseded_by(&dir));
         (links, auto_resumes, superseded)
@@ -4344,6 +4356,43 @@ mod tests {
         lists.changed();
         assert_eq!(derived(&lists, &profile), expected);
         assert_eq!(index.records_read(), reads, "no record was read");
+    }
+
+    /// #3364: a resuming run that ends while the run lists are worked out keeps its links: its
+    /// checkpoint, read first, goes and its record comes before the runs index is read.
+    #[test]
+    fn a_resuming_run_that_ends_while_the_run_lists_are_read_keeps_its_links() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let going = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "r6".into(),
+            plan: 10,
+            resumes: Some(crate::resume::Resuming {
+                run: "r4".into(),
+                ..Default::default()
+            }),
+            ..PlanProgress::default()
+        }
+        .save(&going);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
+        let handoff_runs = runs.clone();
+        *lists.between_reads.lock().unwrap() = Some(Box::new(move || {
+            let mut saved = record("r6", "work @worker Do it", vec![], 10);
+            saved.resumes = Some("r4".into());
+            saved.save(&handoff_runs).unwrap();
+            std::fs::remove_file(PlanProgress::path(&going, 10)).unwrap();
+        }));
+        let (links, _, _) = derived(&lists, &profile);
+        let r6 = links.iter().find(|l| l.id == "r6");
+        assert_eq!(
+            r6.and_then(|l| l.resumes.as_deref()),
+            Some("r4"),
+            "{links:?}"
+        );
+        assert_eq!(links, full_read(&profile).0);
     }
 
     /// A running run's checkpoint keeps each running step's peer and what it last said it

@@ -175,13 +175,19 @@ fn listed_runs(
 }
 
 /// Each run, saved or still going, that resumes another or is resumed (see
-/// [`crate::runs::RunLinks`]), the saved runs being `saved`, as the runs index keeps them.
+/// [`crate::runs::RunLinks`]): `going` as [`going_resumes`] read them, then `saved`, as the
+/// runs index keeps them, read after, so a run that ends between the two reads is in `saved`.
 pub(super) fn run_links(
-    profile: &Profile,
+    going: Vec<crate::runs::RunResume>,
     saved: Vec<crate::runs::RunResume>,
 ) -> Vec<crate::runs::RunLinks> {
-    // If a checkpoint disappears during the read, its saved run follows.
-    let going: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
+    crate::runs::RunLinks::of(saved.into_iter().chain(going))
+}
+
+/// What each run still going resumes, from its checkpoint. Read them before the saved runs:
+/// if a checkpoint disappears during the read, its saved run follows.
+pub(super) fn going_resumes(profile: &Profile) -> Vec<crate::runs::RunResume> {
+    std::fs::read_dir(profile.runs_in_progress_dir())
         .into_iter()
         .flatten()
         .flatten()
@@ -201,8 +207,7 @@ pub(super) fn run_links(
                 resumes: resumes.map(|resuming| resuming.run),
             })
         })
-        .collect();
-    crate::runs::RunLinks::of(saved.into_iter().chain(going))
+        .collect()
 }
 
 /// One run: its summary, the Markdown report and a fresh signature check.
