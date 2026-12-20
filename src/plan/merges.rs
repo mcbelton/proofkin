@@ -163,7 +163,8 @@ enum ThreadsHold {
     /// A comment came on a thread after a round resolved it: the boss opened it again, and the
     /// step's next round takes it.
     Reopened(String),
-    /// The boss couldn't read them: it reads them again on its next pass.
+    /// The boss couldn't read them, or couldn't open again a thread it should: it reads them
+    /// again on its next pass.
     Unread(String),
 }
 
@@ -173,11 +174,24 @@ impl ThreadsHold {
             ThreadsHold::Reopened(note) | ThreadsHold::Unread(note) => note,
         }
     }
+
+    /// How long its ready head waits before the boss reads its review threads again.
+    fn reread(&self) -> Duration {
+        match self {
+            ThreadsHold::Reopened(_) => THREADS_REOPENED_REREAD,
+            ThreadsHold::Unread(_) => THREADS_REREAD,
+        }
+    }
 }
 
-/// How long a ready head whose review threads the boss couldn't read waits before the boss
-/// reads them again (#3363).
+/// How long a ready head whose review threads the boss couldn't read, or couldn't open again,
+/// waits before the boss reads them again (#3363).
 const THREADS_REREAD: Duration = Duration::from_secs(30);
+
+/// How long a ready head held for a review thread the boss opened again waits, while the
+/// step's next round doesn't take it, before the boss reads its threads again: a person may
+/// have resolved the thread meanwhile (#3363).
+const THREADS_REOPENED_REREAD: Duration = Duration::from_secs(120);
 
 /// The review threads the boss opened again right before a merge, each by its ID and latest
 /// comment's (#3363): one found resolved again with no new comment was resolved by a person,
@@ -819,14 +833,10 @@ impl Merges {
             || self.rereads_threads()
     }
 
-    /// Whether the boss couldn't read the review threads of a ready head right before its
-    /// merge (#3363): it reads them again on its next pass.
+    /// Whether the boss held a ready head's merge for its review threads (#3363): it reads
+    /// them again in a while.
     fn rereads_threads(&self) -> bool {
-        self.pulls.values().any(|pull| {
-            pull.threads
-                .as_ref()
-                .is_some_and(|held| matches!(held.hold, ThreadsHold::Unread(_)))
-        })
+        self.pulls.values().any(|pull| pull.threads.is_some())
     }
 
     /// Whether a ready pull request of this plan is in GitHub's merge queue, or its card still
@@ -1165,22 +1175,15 @@ impl Merges {
             }
             // Right before its merge, a comment came on a review thread a round resolved: it
             // leaves its merge queue while the step's next round takes it. Or the boss couldn't
-            // read its review threads: it reads them again a little later (#3363).
+            // read its review threads: it reads them again a little later (#3363). Either way,
+            // it reads them again in a while: a person may have resolved the thread meanwhile.
             if let Some(held) = pull.threads.as_ref().filter(|held| held.head == ready.head) {
-                match held.hold {
-                    ThreadsHold::Reopened(_) => {
-                        if pull.queued.take().is_some() {
-                            self.queue.leave(&[step.id.as_str()]);
-                            changed.push(step.id.clone());
-                        }
-                        continue;
-                    }
-                    ThreadsHold::Unread(_)
-                        if held.at.elapsed() < merge_retry_wait(THREADS_REREAD) =>
-                    {
-                        continue;
-                    }
-                    ThreadsHold::Unread(_) => {}
+                if matches!(held.hold, ThreadsHold::Reopened(_)) && pull.queued.take().is_some() {
+                    self.queue.leave(&[step.id.as_str()]);
+                    changed.push(step.id.clone());
+                }
+                if held.at.elapsed() < merge_retry_wait(held.hold.reread()) {
+                    continue;
                 }
             }
             let profile = profile.reload();
@@ -3136,6 +3139,10 @@ impl MergeFor<'_> {
             if let Some(hold) = self.review_threads(&id).await {
                 return Ok(MergeDone::Threads(hold));
             }
+            // Its turn may have passed while the boss read them.
+            if !self.has_turn(off_queue) {
+                return Ok(MergeDone::NotTurn);
+            }
             self.confirm()?;
             tries += 1;
             let error = match self.creds.merge(self.slug, &id, self.ready).await {
@@ -3378,7 +3385,8 @@ impl MergeFor<'_> {
     /// comment after the reply of a round that resolved it holds the merge, and the boss opens
     /// it again for the step's next round; so does one the boss opened again that no round
     /// answered yet. One the boss opened that is resolved again with no new comment was
-    /// resolved by a person, and doesn't. Threads it can't read hold the merge too.
+    /// resolved by a person, and doesn't. Threads it can't read, or one it can't open again,
+    /// hold the merge too, until its next pass.
     async fn review_threads(&self, id: &str) -> Option<ThreadsHold> {
         let found = match self.creds.reopened_threads(id).await {
             Ok(found) => found,
@@ -3391,7 +3399,7 @@ impl MergeFor<'_> {
                 )));
             }
         };
-        let mut named = Vec::new();
+        let (mut named, mut failed) = (Vec::new(), Vec::new());
         for thread in found {
             let key = format!("{}:{}", thread.id, thread.latest);
             if thread.resolved {
@@ -3400,8 +3408,8 @@ impl MergeFor<'_> {
                 }
                 if let Err(error) = self.creds.unresolve_thread(&thread.id).await {
                     let why = crate::redact::redact(&format!("{error:#}")).0;
-                    named.push(format!(
-                        "{} (the boss couldn't open it again: {})",
+                    failed.push(format!(
+                        "{} ({})",
                         thread.named(),
                         super::cut_text(&crate::runs::one_line(&why), 200)
                     ));
@@ -3411,14 +3419,30 @@ impl MergeFor<'_> {
             }
             named.push(thread.named());
         }
-        if named.is_empty() {
+        let mut note = match named.as_slice() {
+            [] => String::new(),
+            _ => format!(
+                "the boss held the merge: a comment came on {} after a round resolved it, so the \
+                 boss opened it again for the step's next round",
+                named.join(", ")
+            ),
+        };
+        // Still resolved, the thread is out of the step's rounds' sight: the boss tries to open
+        // it again on its next pass.
+        if !failed.is_empty() {
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str(&format!(
+                "the boss didn't merge: a comment came on {} after a round resolved it, but the \
+                 boss couldn't open it again; it tries again on its next pass",
+                failed.join(", ")
+            ));
+            return Some(ThreadsHold::Unread(crate::redact::redact(&note).0));
+        }
+        if note.is_empty() {
             return None;
         }
-        let note = format!(
-            "the boss held the merge: a comment came on {} after a round resolved it, so the \
-             boss opened it again for the step's next round",
-            named.join(", ")
-        );
         Some(ThreadsHold::Reopened(crate::redact::redact(&note).0))
     }
 
@@ -3982,7 +4006,7 @@ impl BatchLead {
             }
             // A comment on a review thread a round resolved, or review threads the boss can't
             // read (#3363): the member goes alone, and its own merge reads them again first.
-            match creds.reopened_threads(id).await {
+            match self.unless_stopped(creds.reopened_threads(id)).await? {
                 Ok(found) if found.is_empty() => {}
                 Ok(_) | Err(_) => {
                     eprintln!(
@@ -3992,6 +4016,10 @@ impl BatchLead {
                     );
                     return Ok(MemberMerge::Refused);
                 }
+            }
+            // The batch may have been stopped, or merges turned off, while it read them.
+            if !self.may_merge(creds) {
+                return Ok(MemberMerge::Refused);
             }
             tries += 1;
             let error = match creds.merge(slug, id, &ready).await {

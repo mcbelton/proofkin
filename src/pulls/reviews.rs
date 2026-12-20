@@ -257,14 +257,18 @@ pub(crate) fn resolving_body(body: &str) -> String {
 }
 
 /// The first comment of `comments` that came after the reply that resolved their thread
-/// (#3363): their last reply marked as Proofkin's own carries [`RESOLVED_MARKER`], and a comment
-/// follows it, without the reply marker by definition. Comments are told apart by the marker,
-/// never by who wrote them.
+/// (#3363): a reply marked as Proofkin's own carries [`RESOLVED_MARKER`], and a comment follows
+/// their last marked reply, without the reply marker by definition. That last reply needn't be
+/// the resolving one: a thread a round once resolved stays out of the rounds' sight whenever it
+/// is resolved again. Comments are told apart by the marker, never by who wrote them.
 fn new_since_resolved(comments: &[ReviewComment]) -> Option<&ReviewComment> {
-    let at = comments
+    let marked = |comment: &&ReviewComment| comment.body.trim_end().ends_with(REPLY_MARKER);
+    let at = comments.iter().rposition(|comment| marked(&comment))?;
+    if !comments[..=at]
         .iter()
-        .rposition(|comment| comment.body.trim_end().ends_with(REPLY_MARKER))?;
-    if !comments[at].body.contains(RESOLVED_MARKER) {
+        .filter(marked)
+        .any(|comment| comment.body.contains(RESOLVED_MARKER))
+    {
         return None;
     }
     comments.get(at + 1)
@@ -1556,6 +1560,16 @@ mod tests {
             no_link.reopened().unwrap().named(),
             "review thread `t` (`docs/a.md:2`)"
         );
+        // A round once resolved it: a comment after a later marked reply that didn't resolve
+        // it opens it again too.
+        let challenged = with(&[
+            ("owner", "x"),
+            ("Worker", &resolving),
+            ("owner", "Why?"),
+            ("Worker", &plain),
+            ("owner", "Still no."),
+        ]);
+        assert!(challenged.reopened().is_some());
 
         for quiet in [
             // Nothing came after the resolving reply, whoever's account wrote it.

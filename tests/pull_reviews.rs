@@ -12068,6 +12068,63 @@ fn when_the_boss_cant_read_the_review_threads_it_doesnt_merge_and_reads_them_aga
     );
 }
 
+/// Issue #3363: the boss can't open again a resolved thread a person commented on after a
+/// round's resolving reply. It doesn't merge, its card doesn't say it opened the thread, and on
+/// its next pass it opens it again, for the step's next round.
+#[test]
+fn when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again() {
+    with_fake_gh(
+        "when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again",
+        async |gh| {
+            let mut disputed = thread("reopened", "maintainer", "User");
+            disputed["bossComment"] = dispute("reopened");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["bossFails"] = json!({"UnresolveReviewThread": 1});
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss didn't merge: a comment came on {DISPUTE_URL} (`README.md:1`) ("
+            ))
+            .await;
+            assert!(run.updates.lock().unwrap().iter().any(|p| {
+                p.text.contains(
+                    "but the boss couldn't open it again; it tries again on its next pass",
+                ) && !p.text.contains("so the boss opened it again")
+            }));
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            let calls = all_calls(&f);
+            let failed = first_call(&calls, "BossGithubFailed");
+            assert_eq!(calls[failed]["variables"]["op"], "UnresolveReviewThread");
+            assert!(failed < first_call(&calls, "BossUnresolveReviewThread"));
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "reopened"})]
+            );
+            wait_for("the next round's reply", || {
+                f.calls("ReplyToReviewThread").len() == 2 || run.task.is_finished()
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves the thread: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// The boss's web UI, serving `profile`, for a test to call its API.
 struct UiApi {
     _server: ui::UiServer,
