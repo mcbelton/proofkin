@@ -163,28 +163,54 @@ struct ThreadsHeld {
 }
 
 /// Why the boss didn't merge a ready head for its review threads (#3363), as its card says it.
-enum ThreadsHold {
-    /// A comment came on a thread after a round resolved it: the boss opened it again, and the
-    /// step's next round takes it.
-    Reopened(String),
-    /// The boss couldn't read them, or couldn't open again a thread it should: it reads them
-    /// again on its next pass.
-    Unread(String),
+struct ThreadsHold {
+    pull: String,
+    /// Threads the next round can take, even if the boss couldn't reopen another one.
+    opened: BTreeSet<String>,
+    reopen_failed: bool,
+    note: String,
+    read_error: Option<String>,
 }
 
 impl ThreadsHold {
     fn note(&self) -> &String {
-        match self {
-            ThreadsHold::Reopened(note) | ThreadsHold::Unread(note) => note,
-        }
+        self.read_error.as_ref().unwrap_or(&self.note)
+    }
+
+    fn read_failed(&mut self, error: anyhow::Error) {
+        let why = crate::redact::redact(&format!("{error:#}")).0;
+        self.read_error = Some(format!(
+            "the boss couldn't read the review threads, so it didn't merge: {}; it reads \
+             them again on its next pass",
+            super::cut_text(&crate::runs::one_line(&why), 300)
+        ));
     }
 
     /// How long its ready head waits before the boss reads its review threads again.
     fn reread(&self) -> Duration {
-        match self {
-            ThreadsHold::Reopened(_) => THREADS_REOPENED_REREAD,
-            ThreadsHold::Unread(_) => THREADS_REREAD,
+        if self.read_error.is_some() || self.reopen_failed {
+            THREADS_REREAD
+        } else {
+            THREADS_REOPENED_REREAD
         }
+    }
+
+    async fn still_open(&self, agent: &Agent, profile: &Profile, sent: &SentStep) -> Result<bool> {
+        let SentWork::Task { task, .. } = &sent.work else {
+            bail!("the step didn't send a pull request task");
+        };
+        let (host, slug) = repository(agent, sent, task)?;
+        let profile = profile.reload()?;
+        let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
+        let github = creds
+            .github()
+            .context("the pull request is no longer on GitHub")?;
+        // After a partial failure, let the normal checks reach the disputed threads again
+        // unless an open writer thread would turn the hold into a rejection (#3436).
+        reviews::has_open_thread_matching(github, &slug, &self.pull, self.reopen_failed, |id| {
+            self.opened.contains(id)
+        })
+        .await
     }
 }
 
@@ -652,11 +678,11 @@ enum AttemptKind {
     /// Just before its merge, the ready head (this one) was found held while its repository's
     /// main is failing (#1879): not a merge attempt, the plan holds it.
     Held(String),
-    /// Just before its merge, the ready head (this one) was held for its review threads
-    /// (#3363): not a merge attempt.
+    /// A hold for review threads, or `None` once normal merge checks can resume (#3363, #3436).
+    /// Neither is a merge attempt.
     Threads {
         head: String,
-        hold: ThreadsHold,
+        hold: Option<ThreadsHold>,
     },
     /// Just before its merge, the ready head (this one) no longer had its turn in its merge
     /// queue (#3042): not a merge attempt, it waits for its turn again.
@@ -676,7 +702,13 @@ fn merge_attempt(result: Result<MergeOutcome>, head: String) -> (AttemptKind, St
         Ok(MergeOutcome::Merged) => (AttemptKind::Merge(head), String::new()),
         Ok(MergeOutcome::Closed) => (AttemptKind::Merge(head), CLOSED_UNMERGED.to_owned()),
         Ok(MergeOutcome::Held) => (AttemptKind::Held(head), String::new()),
-        Ok(MergeOutcome::Threads(hold)) => (AttemptKind::Threads { head, hold }, String::new()),
+        Ok(MergeOutcome::Threads(hold)) => (
+            AttemptKind::Threads {
+                head,
+                hold: Some(hold),
+            },
+            String::new(),
+        ),
         Ok(MergeOutcome::NotTurn) => (AttemptKind::NotTurn(head), String::new()),
         Ok(MergeOutcome::Behind { base }) => (AttemptKind::Behind { head, base }, String::new()),
         Ok(MergeOutcome::Reran { check }) => (AttemptKind::Reran { head, check }, String::new()),
@@ -1240,11 +1272,40 @@ impl Merges {
             // read its review threads: it reads them again a little later (#3363). Either way,
             // it reads them again in a while: a person may have resolved the thread meanwhile.
             if let Some(held) = pull.threads.as_ref().filter(|held| held.head == ready.head) {
-                if matches!(held.hold, ThreadsHold::Reopened(_)) && pull.queued.take().is_some() {
+                if !held.hold.opened.is_empty() && pull.queued.take().is_some() {
                     self.queue.leave(&[step.id.as_str()]);
                     changed.push(step.id.clone());
                 }
                 if held.at.elapsed() < merge_retry_wait(held.hold.reread()) {
+                    continue;
+                }
+                // The worker may still report the old ready head. Don't put it back through
+                // the ordinary writer-thread check: that leaves the head to its owner (#3436).
+                if !held.hold.opened.is_empty() {
+                    let ThreadsHeld { head, mut hold, .. } = pull.threads.take().unwrap();
+                    pull.checking = true;
+                    let (agent, profile) = (agent.clone(), profile.clone());
+                    let (step, sent) = (step.id.clone(), pull.sent.clone());
+                    self.jobs.spawn(async move {
+                        let hold = match hold.still_open(&agent, &profile, &sent).await {
+                            Ok(true) => {
+                                hold.read_error = None;
+                                Some(hold)
+                            }
+                            Ok(false) => None,
+                            Err(error) => {
+                                hold.read_failed(error);
+                                Some(hold)
+                            }
+                        };
+                        Attempt {
+                            step,
+                            task: sent.task_id,
+                            kind: AttemptKind::Threads { head, hold },
+                            note: String::new(),
+                            section: None,
+                        }
+                    });
                     continue;
                 }
             }
@@ -1927,7 +1988,7 @@ impl Merges {
                 keep(ctx, &step, &pull.sent);
                 let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
                 if applies {
-                    pull.threads = Some(ThreadsHeld {
+                    pull.threads = hold.map(|hold| ThreadsHeld {
                         head,
                         hold,
                         at: Instant::now(),
@@ -3522,15 +3583,18 @@ impl MergeFor<'_> {
     /// resolved by a person, and doesn't. Threads it can't read, or one it can't open again,
     /// hold the merge too, until its next pass.
     async fn review_threads(&self, id: &str) -> Option<ThreadsHold> {
+        let mut hold = ThreadsHold {
+            pull: id.to_owned(),
+            opened: BTreeSet::new(),
+            reopen_failed: false,
+            note: String::new(),
+            read_error: None,
+        };
         let found = match self.creds.reopened_threads(self.slug, id).await {
             Ok(found) => found,
             Err(error) => {
-                let why = crate::redact::redact(&format!("{error:#}")).0;
-                return Some(ThreadsHold::Unread(format!(
-                    "the boss couldn't read the review threads, so it didn't merge: {}; it reads \
-                     them again on its next pass",
-                    super::cut_text(&crate::runs::one_line(&why), 300)
-                )));
+                hold.read_failed(error);
+                return Some(hold);
             }
         };
         let (mut named, mut failed) = (Vec::new(), Vec::new());
@@ -3552,6 +3616,7 @@ impl MergeFor<'_> {
                 OPENED_AGAIN.lock().unwrap().insert(key);
             }
             named.push(thread.named());
+            hold.opened.insert(thread.id);
         }
         let mut note = match named.as_slice() {
             [] => String::new(),
@@ -3564,6 +3629,7 @@ impl MergeFor<'_> {
         // Still resolved, the thread is out of the step's rounds' sight: the boss tries to open
         // it again on its next pass.
         if !failed.is_empty() {
+            hold.reopen_failed = true;
             if !note.is_empty() {
                 note.push_str("; ");
             }
@@ -3572,12 +3638,12 @@ impl MergeFor<'_> {
                  boss couldn't open it again; it tries again on its next pass",
                 failed.join(", ")
             ));
-            return Some(ThreadsHold::Unread(crate::redact::redact(&note).0));
         }
         if note.is_empty() {
             return None;
         }
-        Some(ThreadsHold::Reopened(crate::redact::redact(&note).0))
+        hold.note = crate::redact::redact(&note).0;
+        Some(hold)
     }
 
     /// Whether the boss may still merge for the owner: automatic merges are on, with the
