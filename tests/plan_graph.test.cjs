@@ -43,7 +43,7 @@ const { Element, Node, document, fire } = require("./fake-page.cjs");
 const ui = path.join(__dirname, "..", "ui");
 // A running plan's graph has the summary strip (ui/plan-summary.js) over it, built with
 // app.js's el() and saying when it started with stamp().
-const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("const dayWords"));
+const sandbox = loadApp({ document, Node, setTimeout, clearTimeout, console });
 for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-graph.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }

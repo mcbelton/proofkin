@@ -7,7 +7,9 @@
 // - every part's functions run in strict mode, as the page's one script does, and a stack names
 //   the part's file and the function's line in it;
 // - src/ui.rs serves /app.js as exactly the files in ui/app/, in their names' order, the order
-//   the loader reads them in.
+//   the loader reads them in;
+// - a bare sandbox's stamp() names the day before and after today with app.js's own dayWords
+//   (#3358), and a test may still declare its own dayWords, in its code or after the loader.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -97,9 +99,33 @@ const eol = String.fromCharCode(10);
     assert.ok(line >= first && line < first + source.split(eol).length, `${frame.name}'s stack names its line in ${part.name}: ${line}`);
   }
 
+  // Every sandbox has app.js's own dayWords, so stamp() names the day before or after today at
+  // any hour (#3358), and a test may still declare its own dayWords, in its code or later.
+  const noon = (offset) => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12).getTime();
+  };
+  const word = (n) => {
+    const w = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" }).format(n, "day");
+    return `${w.charAt(0).toLocaleUpperCase()}${w.slice(1)}, `;
+  };
+  const plain = loadApp({});
+  const stamp = vm.runInContext("stamp", plain);
+  assert.ok(stamp(noon(-1)).startsWith(word(-1)), `a bare sandbox's stamp() names yesterday: ${stamp(noon(-1))}`);
+  assert.ok(stamp(noon(1)).startsWith(word(1)), `a bare sandbox's stamp() names tomorrow: ${stamp(noon(1))}`);
+  const fake = "const dayWords = { format: (n) => `day ${n}` };";
+  const declared = loadApp({}, fake);
+  assert.equal(vm.runInContext("stamp", declared)(noon(-1)).split(",")[0], "Day -1", "the test's own const dayWords is the one stamp() uses");
+  const later = loadApp({});
+  vm.runInContext(fake, later);
+  assert.equal(vm.runInContext("stamp", later)(noon(1)).split(",")[0], "Day 1", "a later top-level const dayWords replaces app.js's");
+  const given = loadApp({ dayWords: { format: () => "given" } });
+  assert.equal(vm.runInContext("stamp", given)(noon(-1)).split(",")[0], "Given", "a sandbox's own dayWords is kept");
+
   console.log(`ok: a section of app.js runs with ${outside.length} helpers it calls from outside it, `
     + "and fakes defined after the loader replace the page's own; "
-    + `the ${parts.length} parts' functions are strict and their stacks name their files' lines`);
+    + `the ${parts.length} parts' functions are strict and their stacks name their files' lines; `
+    + "stamp() names yesterday and tomorrow in a bare sandbox, and a test may declare its own dayWords");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

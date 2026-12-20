@@ -67,7 +67,7 @@ const sandbox = {
 };
 loadApp(sandbox, ...["let draftTree", "const trackerKept", "let trackerBoard", "const trackerTreeOpen",
   "const trackerTrees", "let trackerDoneOpen", "let trackerLoad", "let trackerPoll", "const TRACKER_CLOSED_KEY",
-  "const TRACKER_TREE_OPEN", "const TRACKER_POLL_MS", "const relative", "const dayWords"].map(statement));
+  "const TRACKER_TREE_OPEN", "const TRACKER_POLL_MS", "const relative"].map(statement));
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
