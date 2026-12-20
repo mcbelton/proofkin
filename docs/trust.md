@@ -351,7 +351,10 @@ section is the source.
   account is kept ([step options](evidence-driven-development.md)). A
   review round acts only on comments from the accounts it names; a thread with anyone else's
   comment goes to no model and is listed for a person
-  ([security model](security-model.md)). Not in the docs: whether comments a
+  ([security model](security-model.md)). A round resolves each thread it answers, but a
+  later reply from the owner or a reviewer on a declined thread reopens it and holds the
+  merge, and a round's own replies, marked `<!-- proofkin-review-reply -->`, never do
+  ([pull request steps](pull-request-steps.md#challenging-a-declined-thread)). Not in the docs: whether comments a
   maintainer hid on GitHub (minimized as spam, abuse, outdated or off-topic) reach a step.
 
 ## Responsible AI

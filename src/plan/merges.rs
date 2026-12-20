@@ -146,7 +146,58 @@ struct Pull {
     github_queue: GithubQueue,
     /// What its card last showed of it.
     github_shown: Option<(String, u64)>,
+    /// Its ready head's review threads as the boss read them right before it merged (#3363):
+    /// a comment came on one after a round resolved it, or the boss couldn't read them.
+    threads: Option<ThreadsHeld>,
 }
+
+/// A ready head the boss didn't merge for its review threads (see [`Pull::threads`]).
+struct ThreadsHeld {
+    head: String,
+    hold: ThreadsHold,
+    at: Instant,
+}
+
+/// Why the boss didn't merge a ready head for its review threads (#3363), as its card says it.
+enum ThreadsHold {
+    /// A comment came on a thread after a round resolved it: the boss opened it again, and the
+    /// step's next round takes it.
+    Reopened(String),
+    /// The boss couldn't read them, or couldn't open again a thread it should: it reads them
+    /// again on its next pass.
+    Unread(String),
+}
+
+impl ThreadsHold {
+    fn note(&self) -> &String {
+        match self {
+            ThreadsHold::Reopened(note) | ThreadsHold::Unread(note) => note,
+        }
+    }
+
+    /// How long its ready head waits before the boss reads its review threads again.
+    fn reread(&self) -> Duration {
+        match self {
+            ThreadsHold::Reopened(_) => THREADS_REOPENED_REREAD,
+            ThreadsHold::Unread(_) => THREADS_REREAD,
+        }
+    }
+}
+
+/// How long a ready head whose review threads the boss couldn't read, or couldn't open again,
+/// waits before the boss reads them again (#3363).
+const THREADS_REREAD: Duration = Duration::from_secs(30);
+
+/// How long a ready head held for a review thread the boss opened again waits, while the
+/// step's next round doesn't take it, before the boss reads its threads again: a person may
+/// have resolved the thread meanwhile (#3363).
+const THREADS_REOPENED_REREAD: Duration = Duration::from_secs(120);
+
+/// The review threads the boss opened again right before a merge, each by its ID and latest
+/// comment's (#3363): one found resolved again with no new comment was resolved by a person,
+/// and doesn't hold the merge again.
+static OPENED_AGAIN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// A pull request's place in GitHub's merge queue, as its merge sees it (see
 /// [`Pull::github_queue`]).
@@ -592,6 +643,12 @@ enum AttemptKind {
     /// Just before its merge, the ready head (this one) was found held while its repository's
     /// main is failing (#1879): not a merge attempt, the plan holds it.
     Held(String),
+    /// Just before its merge, the ready head (this one) was held for its review threads
+    /// (#3363): not a merge attempt.
+    Threads {
+        head: String,
+        hold: ThreadsHold,
+    },
     /// Just before its merge, the ready head (this one) no longer had its turn in its merge
     /// queue (#3042): not a merge attempt, it waits for its turn again.
     NotTurn(String),
@@ -600,8 +657,9 @@ enum AttemptKind {
 /// What [`try_merge`] did: it merged, found the head behind its base, re-ran the job of
 /// check `check`, stuck in progress (#1623), stopped waiting for the checks the step's
 /// labels start (#1646), found it held while main is failing (#1879), or found its turn in
-/// its merge queue gone (#3042). `Merged` too when its pull request was merged meanwhile, and
-/// `Closed` when it was closed without a merge (#2805).
+/// its merge queue gone (#3042), or held it for its review threads (#3363). `Merged` too when
+/// its pull request was merged meanwhile, and `Closed` when it was closed without a merge
+/// (#2805).
 enum MergeOutcome {
     Merged,
     Behind { base: String },
@@ -609,6 +667,7 @@ enum MergeOutcome {
     LabeledMissing { note: String },
     Held,
     NotTurn,
+    Threads(ThreadsHold),
     Closed,
 }
 
@@ -659,6 +718,7 @@ impl Merges {
                     main_failing: None,
                     github_queue: GithubQueue::default(),
                     github_shown: None,
+                    threads: None,
                 },
             );
         }
@@ -770,6 +830,13 @@ impl Merges {
             || self.queued()
             || self.recording()
             || self.in_github_queue()
+            || self.rereads_threads()
+    }
+
+    /// Whether the boss held a ready head's merge for its review threads (#3363): it reads
+    /// them again in a while.
+    fn rereads_threads(&self) -> bool {
+        self.pulls.values().any(|pull| pull.threads.is_some())
     }
 
     /// Whether a ready pull request of this plan is in GitHub's merge queue, or its card still
@@ -848,6 +915,11 @@ impl Merges {
         let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
+        // No longer ready: the step's round takes the review thread the boss opened again
+        // (#3363), and the boss reads its threads again once it is ready.
+        if ready(progress).is_none() {
+            pull.threads = None;
+        }
         if pull.queued.is_none() {
             return;
         }
@@ -1101,6 +1173,19 @@ impl Merges {
             if pull.conflicted.as_ref() == Some(&ready.head) {
                 continue;
             }
+            // Right before its merge, a comment came on a review thread a round resolved: it
+            // leaves its merge queue while the step's next round takes it. Or the boss couldn't
+            // read its review threads: it reads them again a little later (#3363). Either way,
+            // it reads them again in a while: a person may have resolved the thread meanwhile.
+            if let Some(held) = pull.threads.as_ref().filter(|held| held.head == ready.head) {
+                if matches!(held.hold, ThreadsHold::Reopened(_)) && pull.queued.take().is_some() {
+                    self.queue.leave(&[step.id.as_str()]);
+                    changed.push(step.id.clone());
+                }
+                if held.at.elapsed() < merge_retry_wait(held.hold.reread()) {
+                    continue;
+                }
+            }
             let profile = profile.reload();
             let owner = profile
                 .as_ref()
@@ -1344,6 +1429,8 @@ impl Merges {
                 section: None,
             };
             pull.checking = true;
+            // The boss reads its review threads again as it merges (#3363).
+            pull.threads = None;
             let sent = pull.sent.clone();
             let github_queue = pull.github_queue.clone();
             // It took its turn in its merge queue: it merges only while it still has it.
@@ -1382,6 +1469,13 @@ impl Merges {
                         (AttemptKind::Merge(ready.head), CLOSED_UNMERGED.to_owned())
                     }
                     Ok(MergeOutcome::Held) => (AttemptKind::Held(ready.head), String::new()),
+                    Ok(MergeOutcome::Threads(hold)) => (
+                        AttemptKind::Threads {
+                            head: ready.head,
+                            hold,
+                        },
+                        String::new(),
+                    ),
                     Ok(MergeOutcome::NotTurn) => (AttemptKind::NotTurn(ready.head), String::new()),
                     Ok(MergeOutcome::Behind { base }) => (
                         AttemptKind::Behind {
@@ -1548,9 +1642,21 @@ impl Merges {
             .as_ref()
             .filter(|(head, _)| ready(progress).is_some_and(|ready| ready.head == *head))
             .map(|(_, note)| note);
-        for note in [review_note, rerun_note, labeled_note, merge_note.as_ref()]
-            .into_iter()
-            .flatten()
+        // It didn't merge for the ready head's review threads (#3363).
+        let threads_note = pull
+            .threads
+            .as_ref()
+            .filter(|held| ready(progress).is_some_and(|ready| ready.head == held.head))
+            .map(|held| held.hold.note());
+        for note in [
+            review_note,
+            rerun_note,
+            labeled_note,
+            threads_note,
+            merge_note.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if !note.is_empty() && !progress.text.contains(note.as_str()) {
                 progress.text.push_str("; ");
@@ -1745,6 +1851,21 @@ impl Merges {
                 pull.sent.merge_attempts.remove(&head);
                 keep(ctx, &step, &pull.sent);
                 false
+            }
+            AttemptKind::Threads { head, hold } => {
+                // Not a merge attempt: held for its review threads (#3363), while it is still
+                // ready at this head. Once it isn't, the step's round took the thread already.
+                pull.sent.merge_attempts.remove(&head);
+                keep(ctx, &step, &pull.sent);
+                let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                if applies {
+                    pull.threads = Some(ThreadsHeld {
+                        head,
+                        hold,
+                        at: Instant::now(),
+                    });
+                }
+                applies
             }
             AttemptKind::NotTurn(head) => {
                 // Not a merge attempt: it waits for its turn again, and joins at the end if it
@@ -2665,6 +2786,7 @@ async fn merge_ready(
         MergeDone::Behind { base } => Ok(MergeOutcome::Behind { base }),
         MergeDone::Held => Ok(MergeOutcome::Held),
         MergeDone::NotTurn => Ok(MergeOutcome::NotTurn),
+        MergeDone::Threads(hold) => Ok(MergeOutcome::Threads(hold)),
         MergeDone::ByBoss | MergeDone::ByOther => Ok(MergeOutcome::Merged),
     }
 }
@@ -2904,6 +3026,9 @@ enum MergeDone {
     Held,
     /// It no longer has its turn in its merge queue (#3042): it waits for it again.
     NotTurn,
+    /// Right before it, the boss found a comment on a review thread a round resolved, or
+    /// couldn't read the review threads (#3363): it didn't merge.
+    Threads(ThreadsHold),
 }
 
 /// Where a pull request took its turn alone in its repository's merge queue: the queues' file
@@ -3010,6 +3135,13 @@ impl MergeFor<'_> {
             }
             if self.held()? {
                 return Ok(MergeDone::Held);
+            }
+            if let Some(hold) = self.review_threads(&id).await {
+                return Ok(MergeDone::Threads(hold));
+            }
+            // Its turn may have passed while the boss read them.
+            if !self.has_turn(off_queue) {
+                return Ok(MergeDone::NotTurn);
             }
             self.confirm()?;
             tries += 1;
@@ -3247,6 +3379,71 @@ impl MergeFor<'_> {
         let current = self.profile.reload()?;
         let issue = crate::fix_main::hold::holding(&current, self.slug, &self.task.issues);
         Ok(issue.is_some() && issue != self.released)
+    }
+
+    /// Reads the review threads of pull request `id` right before its merge (#3363): one with a
+    /// comment after the reply of a round that resolved it holds the merge, and the boss opens
+    /// it again for the step's next round; so does one the boss opened again that no round
+    /// answered yet. One the boss opened that is resolved again with no new comment was
+    /// resolved by a person, and doesn't. Threads it can't read, or one it can't open again,
+    /// hold the merge too, until its next pass.
+    async fn review_threads(&self, id: &str) -> Option<ThreadsHold> {
+        let found = match self.creds.reopened_threads(self.slug, id).await {
+            Ok(found) => found,
+            Err(error) => {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                return Some(ThreadsHold::Unread(format!(
+                    "the boss couldn't read the review threads, so it didn't merge: {}; it reads \
+                     them again on its next pass",
+                    super::cut_text(&crate::runs::one_line(&why), 300)
+                )));
+            }
+        };
+        let (mut named, mut failed) = (Vec::new(), Vec::new());
+        for thread in found {
+            let key = format!("{}:{}", thread.id, thread.latest);
+            if thread.resolved {
+                if OPENED_AGAIN.lock().unwrap().contains(&key) {
+                    continue;
+                }
+                if let Err(error) = self.creds.unresolve_thread(&thread.id).await {
+                    let why = crate::redact::redact(&format!("{error:#}")).0;
+                    failed.push(format!(
+                        "{} ({})",
+                        thread.named(),
+                        super::cut_text(&crate::runs::one_line(&why), 200)
+                    ));
+                    continue;
+                }
+                OPENED_AGAIN.lock().unwrap().insert(key);
+            }
+            named.push(thread.named());
+        }
+        let mut note = match named.as_slice() {
+            [] => String::new(),
+            _ => format!(
+                "the boss held the merge: a comment came on {} after a round resolved it, so the \
+                 boss opened it again for the step's next round",
+                named.join(", ")
+            ),
+        };
+        // Still resolved, the thread is out of the step's rounds' sight: the boss tries to open
+        // it again on its next pass.
+        if !failed.is_empty() {
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str(&format!(
+                "the boss didn't merge: a comment came on {} after a round resolved it, but the \
+                 boss couldn't open it again; it tries again on its next pass",
+                failed.join(", ")
+            ));
+            return Some(ThreadsHold::Unread(crate::redact::redact(&note).0));
+        }
+        if note.is_empty() {
+            return None;
+        }
+        Some(ThreadsHold::Reopened(crate::redact::redact(&note).0))
     }
 
     /// Whether the boss may still merge for the owner: automatic merges are on, with the
@@ -3806,6 +4003,26 @@ impl BatchLead {
                     }
                 }
                 return Ok(MemberMerge::BaseMoved(now));
+            }
+            // A comment on a review thread a round resolved, or review threads the boss can't
+            // read (#3363): the member goes alone, and its own merge reads them again first.
+            match self
+                .unless_stopped(creds.reopened_threads(slug, id))
+                .await?
+            {
+                Ok(found) if found.is_empty() => {}
+                Ok(_) | Err(_) => {
+                    eprintln!(
+                        "the boss didn't merge #{} of {slug} with its batch: its review threads \
+                         need a look first",
+                        member.number
+                    );
+                    return Ok(MemberMerge::Refused);
+                }
+            }
+            // The batch may have been stopped, or merges turned off, while it read them.
+            if !self.may_merge(creds) {
+                return Ok(MemberMerge::Refused);
             }
             tries += 1;
             let error = match creds.merge(slug, id, &ready).await {
@@ -4554,6 +4771,14 @@ pub(super) async fn watch_without_peer(
                             keep(ctx, &step.id, &sent);
                             keep_place = strict;
                         }
+                        // Not a merge attempt: held for its review threads (#3363); the next
+                        // look reads them again.
+                        Ok(MergeDone::Threads(hold)) => {
+                            sent.merge_attempts.remove(&ready.head);
+                            keep(ctx, &step.id, &sent);
+                            keep_place = strict;
+                            waiting(hold.note().clone(), Waiting::Merge, None, false, None, None);
+                        }
                         // Not a merge attempt: the boss merges the base in, and it keeps its
                         // place while CI runs on the merge (#3115).
                         Ok(MergeDone::Behind { base }) => {
@@ -5133,6 +5358,7 @@ mod tests {
                 github_queue: GithubQueue::default(),
                 github_shown: None,
                 owner_merge: None,
+                threads: None,
             };
             merges.pulls.insert((*step).to_owned(), pull);
         }
