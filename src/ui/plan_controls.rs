@@ -305,6 +305,10 @@ pub(super) struct MergeAsOwner {
     diff_hash: String,
 }
 
+/// The most a Merge as owner request may send: room for the 3,000 files a host lists of a pull
+/// request (see [`crate::pulls::MergeHost::changed_files`]), at over 1 KiB a path.
+const MERGE_AS_OWNER_BODY: usize = 4 * 1024 * 1024;
+
 /// Merge as owner (#3040): its owner approves the `.proofkin/` change of a pull request step
 /// whose merge the boss left to them, as their card showed it, and the boss merges it through
 /// its merge queue.
@@ -316,9 +320,10 @@ pub(super) async fn merge_as_owner_route(
     let local = super::is_local_request(&s, &req);
     let caller = req.extensions().get::<super::sessions::Caller>().cloned();
     let login = super::sessions::github_login_of(&s, caller).await?;
-    let own = s.info.profile.github_com_user();
+    // The profile's account now: its owner may have connected another since the start.
+    let own = s.info.profile.reload().map_err(internal)?.github_com_user();
     let asker = owner_asker(local, login.as_deref(), own.as_deref());
-    let body = axum::body::to_bytes(req.into_body(), 64 * 1024)
+    let body = axum::body::to_bytes(req.into_body(), MERGE_AS_OWNER_BODY)
         .await
         .map_err(|_| bad_request("the request's body is too large"))?;
     let ask: MergeAsOwner = serde_json::from_slice(&body)

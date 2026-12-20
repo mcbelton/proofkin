@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-AS-OWNER-DROPPED-WITH-CHANGE",
+      "area": "pull-requests",
+      "claim": "When the host shows that a pull request step's ready head no longer changes .proofkin/ (issue #3040), the boss drops the approval its owner gave an earlier .proofkin/ change of that step and records the drop in the audit log, so a later head that makes that change again asks them again; it then merges the pull request as any other, attended or watched by the boss without its peer.",
+      "tests": [
+        "pull_reviews::owner_merge_drops_approval_when_proofkin_change_goes",
+        "pull_reviews::owner_merge_drops_approval_when_proofkin_change_goes_unattended"
+      ]
+    }
+  ]
+}

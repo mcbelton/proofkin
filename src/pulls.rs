@@ -3072,14 +3072,12 @@ pub(crate) enum BatchCi {
 
 /// A file a ready pull request changes, as its repository's host lists it (see
 /// [`MergeHost::changed_files`]): its path, a renamed file's old path, and where the host
-/// gives them, how it changed (`added`, `modified`, `removed`, `renamed`…), its new content's
-/// blob ID and its patch.
+/// gives them, how it changed (`added`, `modified`, `removed`, `renamed`…) and its patch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ChangedFile {
     pub(crate) filename: String,
     pub(crate) previous_filename: Option<String>,
     pub(crate) status: Option<String>,
-    pub(crate) sha: Option<String>,
     pub(crate) patch: Option<String>,
 }
 

@@ -425,7 +425,10 @@ async function mergeAsOwner(t) {
     if (result?.message) toast(result.message);
   } catch (err) {
     if (err.status) requestKey(request, true);
-    ownerMerges.errors.set(key, { hash: om.diff_hash, text: err.message });
+    // Kept for the change the card shows now, which may be newer than the one sent: the
+    // refusal (that it differs, say) shows at least once, and goes with the next change.
+    const shown = state.tasks.find((s) => s.id === t.id)?.progress?.owner_merge?.diff_hash;
+    ownerMerges.errors.set(key, { hash: shown ?? om.diff_hash, text: err.message });
   } finally {
     ownerMerges.going.delete(key);
     renderTasks();

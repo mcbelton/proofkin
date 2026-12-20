@@ -6441,6 +6441,76 @@ fn owner_merge_never_merges_unapproved() {
         f.shutdown().await;
     });
 }
+
+/// An approval its owner gave an earlier `.proofkin/` change of step ship, which the ready head
+/// no longer makes (#3040).
+fn earlier_owner_approval() -> OwnerMergeApproval {
+    OwnerMergeApproval {
+        by: "you".into(),
+        at: 1,
+        head: "earlier".into(),
+        files: vec![".proofkin/plan-conventions.md".into()],
+        diff_hash: "an-earlier-change".into(),
+    }
+}
+
+/// Issue #3040: the ready head no longer changes `.proofkin/`. The boss drops the approval its
+/// owner gave a change there before and records that, so a later head that makes that change
+/// again asks them again, and merges the pull request as any other.
+#[test]
+fn owner_merge_drops_approval_when_proofkin_change_goes() {
+    with_fake_gh(
+        "owner_merge_drops_approval_when_proofkin_change_goes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.approve_owner_merge("ship", earlier_owner_approval()));
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3040: the same, for a pull request the boss watches without its peer.
+#[test]
+fn owner_merge_drops_approval_when_proofkin_change_goes_unattended() {
+    with_fake_gh(
+        "owner_merge_drops_approval_when_proofkin_change_goes_unattended",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.approve_owner_merge("ship", earlier_owner_approval()));
+            let ctx = RunContext {
+                pauses: pauses.clone(),
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let run = f.unattended_plan_in(&[ship], ctx);
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
+            );
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            f.shutdown().await;
+        },
+    );
+}
 fn cancelled_note(head: &str) -> String {
     format!(
         "CI on `{}` cancelled: the pull request conflicts with main",

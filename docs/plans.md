@@ -1345,9 +1345,10 @@ you approve it. **Merge as owner…** asks first, naming the files, then approve
 the note goes, and the pull request joins its merge queue and merges in its turn, after the
 checks every other pull request gets. Each time the pull request's branch updates (a new head,
 or main merged in), the boss reads its `.proofkin/` change again. While it is the same change,
-your approval stands and the merge goes on without asking you again. When it differs, the boss
-drops your approval, records that, leaves the merge to you again, and the card shows the new
-change. A file the host shows no patch or blob ID for counts as changed at each new head.
+your approval stands and the merge goes on without asking you again. When it differs, or the
+branch no longer changes `.proofkin/` at all, the boss drops your approval and records that;
+a change there then waits for you again, and the card shows it. A file the host shows no patch
+for (a binary file, or one whose diff is too large) counts as changed at each new head.
 
 - Only you approve it: from this computer, or signed in at an allowed host with the profile's
   own GitHub account. A request signed in with another GitHub account, with the link alone at

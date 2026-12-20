@@ -882,7 +882,6 @@ impl GithubCredentials {
                     filename: path.to_owned(),
                     previous_filename: text("previous_filename"),
                     status: text("status"),
-                    sha: text("sha"),
                     patch: text("patch"),
                 });
             }

@@ -17,9 +17,10 @@ pub(super) fn in_proofkin(path: &str) -> bool {
 }
 
 /// What the ready head `head` changes in `.proofkin/`, of the files `changed` its host lists:
-/// none when it changes nothing there. A file moved into or out of `.proofkin/` counts. When
-/// the host gives neither a patch nor a blob ID for such a file, the hash covers `head` too,
-/// so that any new head asks its owner again.
+/// none when it changes nothing there. A file moved into or out of `.proofkin/` counts. The
+/// hash covers each file's path, old path, status and patch, so the same change at another head
+/// or on a later base keeps it. When the host gives no patch for such a file, the hash covers
+/// `head` too, so that any new head asks its owner again.
 pub(super) fn protected_change(head: &str, changed: &[ChangedFile]) -> Option<OwnerMerge> {
     let mut protected: Vec<&ChangedFile> = changed
         .iter()
@@ -42,9 +43,8 @@ pub(super) fn protected_change(head: &str, changed: &[ChangedFile]) -> Option<Ow
         .collect();
     files.sort();
     files.dedup();
-    let unseen = protected
-        .iter()
-        .any(|file| file.patch.is_none() && file.sha.is_none());
+    // Without a patch, the boss can't tell that file's change from another.
+    let unseen = protected.iter().any(|file| file.patch.is_none());
     let hashed = serde_json::json!({
         "files": protected
             .iter()
@@ -52,7 +52,6 @@ pub(super) fn protected_change(head: &str, changed: &[ChangedFile]) -> Option<Ow
                 file.filename,
                 file.previous_filename,
                 file.status,
-                file.sha,
                 file.patch,
             ]))
             .collect::<Vec<_>>(),
@@ -117,7 +116,6 @@ mod tests {
         ChangedFile {
             filename: name.to_owned(),
             status: Some("modified".to_owned()),
-            sha: patch.map(|p| crate::evidence::sha256_hex(p.as_bytes())),
             patch: patch.map(str::to_owned),
             ..ChangedFile::default()
         }

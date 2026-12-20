@@ -133,6 +133,20 @@ async function ask(choose) {
   assert.equal(words(error), "the .proofkin/ change changed since you saw it");
   assert.ok(button("Merge as owner…"), "it can be asked again");
 
+  // A newer diff reached the card before the refusal came back: the refusal still shows, until
+  // the diff changes again.
+  answer = () => {
+    show(ownerMerge({ diff_hash: "h1b" }));
+    return { status: 409, body: { error: "the .proofkin/ change of step ship differs from the one you looked at" } };
+  };
+  await ask(() => fire($("#owner-merge-ok"), "click"));
+  assert.equal(JSON.parse(requests.at(-1).body).diff_hash, "h1", "it sent the change it asked about");
+  assert.equal(words(card().querySelector(".owner-merge .form-error")),
+    "the .proofkin/ change of step ship differs from the one you looked at");
+  show(ownerMerge({ diff_hash: "h1c" }));
+  assert.equal(card().querySelector(".owner-merge .form-error"), null, "it goes with the next change");
+  show(ownerMerge());
+
   // Approved: it waits its turn in the merge queue, with nothing to merge and no diff.
   show(ownerMerge({ approved: true }));
   assert.equal(words(card().querySelector(".owner-merge-approved")),
