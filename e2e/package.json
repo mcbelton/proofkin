@@ -5,6 +5,8 @@
   "scripts": {
     "test": "playwright test",
     "self-test": "playwright test --project self-test",
+    "perf": "playwright test -c perf --project perf",
+    "perf:regressions": "playwright test -c perf --project regressions",
     "agent": "node agent/start.mjs"
   },
   "engines": {

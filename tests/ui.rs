@@ -23909,6 +23909,34 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
     );
 }
 
+/// The web UI performance check's budgets and report (e2e/perf/report.mjs and measure.mjs,
+/// tests/perf_budgets.test.cjs, #3185): a budget is missed only past its limit plus its margin,
+/// or when it wasn't measured; the report's command exits 1 only when a budget whose mode is fail
+/// is missed, and with --annotate warns of each missed warn budget, naming it and by how much; a
+/// page that reads the whole task list again every 20 s with nothing new misses the
+/// idle data budget, which names the endpoint and its data a minute; a long task is named by
+/// the page's functions that ran it, by the whole heaviest path of them, with its script and
+/// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
+/// their mode says; and a missed long task budget names each kind of long task before a second
+/// of one kind.
+#[test]
+fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/perf_budgets.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the performance check's budget tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
+    );
+}
+
 /// Runs one section of tests/start_steps.test.cjs in node: Get started's steps 3 and 4 as the
 /// page draws them with the peers it knows (#1395).
 fn start_steps_cases(section: &str) {

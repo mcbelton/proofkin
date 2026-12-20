@@ -3,3 +3,4 @@ test-results/
 ux-report/
 playwright-report/
 agent/.gh-state.json*
+perf-report/

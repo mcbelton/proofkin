@@ -1,0 +1,98 @@
+{
+  "about": "The web UI performance check's budgets (#3185, the budgets of #3186). A budget is missed only when its measure passes its limit plus its margin. A missed budget whose mode is fail fails the check; one whose mode is warn is reported only. Bytes are bytes (1 KB = 1,000 bytes) and times milliseconds. The budgets start at what the redesign's phases deliver and get tighter as each lands.",
+  "budgets": [
+    {
+      "id": "cold-requests",
+      "title": "Cold load: API requests",
+      "measure": "cold.requests",
+      "limit": 15,
+      "unit": "requests",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "endpoints", "from": "cold.endpoints", "by": "requests" }]
+    },
+    {
+      "id": "cold-api-bytes",
+      "title": "Cold load: API data",
+      "measure": "cold.api_bytes",
+      "limit": 300000,
+      "unit": "bytes",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "endpoints", "from": "cold.endpoints", "by": "bytes" }]
+    },
+    {
+      "id": "cold-interactive",
+      "title": "Cold load: time to first interaction",
+      "measure": "cold.interactive_ms",
+      "limit": 1500,
+      "unit": "ms",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [
+        { "kind": "long_tasks", "from": "cold.long_tasks" },
+        { "kind": "endpoints", "from": "cold.endpoints", "by": "ms" }
+      ]
+    },
+    {
+      "id": "cold-longest-task",
+      "title": "Cold load: longest task",
+      "measure": "cold.longest_task_ms",
+      "limit": 200,
+      "unit": "ms",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "long_tasks", "from": "cold.long_tasks", "over_limit": true }]
+    },
+    {
+      "id": "live-idle-bytes",
+      "title": "Live, nothing new: API data a minute",
+      "measure": "live.idle.bytes_per_minute",
+      "limit": 50000,
+      "unit": "bytes/min",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "endpoints", "from": "live.idle.endpoints", "by": "bytes_per_minute" }]
+    },
+    {
+      "id": "live-longest-task",
+      "title": "Live updates: longest task",
+      "measure": "live.longest_task_ms",
+      "limit": 50,
+      "unit": "ms",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "long_tasks", "from": "live.long_tasks", "over_limit": true }]
+    },
+    {
+      "id": "elements",
+      "title": "Elements on the page",
+      "measure": "elements.max",
+      "limit": 5000,
+      "unit": "elements",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "elements", "from": "elements" }]
+    },
+    {
+      "id": "static-compressed",
+      "title": "Static files compressed",
+      "measure": "static.uncompressed",
+      "limit": 0,
+      "unit": "files",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "files", "from": "static.files", "missing": "compressed" }]
+    },
+    {
+      "id": "static-cached",
+      "title": "Static files cached",
+      "measure": "static.uncached",
+      "limit": 0,
+      "unit": "files",
+      "margin_percent": 10,
+      "mode": "warn",
+      "behind": [{ "kind": "files", "from": "static.files", "missing": "cached" }]
+    }
+  ]
+}
