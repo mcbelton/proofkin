@@ -50,7 +50,10 @@ pub(crate) use pull_requests::{
     ReviewPull, UnattendedPull, UnattendedSeen, pull_head_author,
 };
 use pull_requests::{full_commit_id, safe_branch};
-pub(crate) use transient::{Repeat, Transient, retry_transient, secondary_rate_limit};
+pub(crate) use transient::{
+    Repeat, Transient, UNREADABLE, retry_transient, secondary_rate_limit, unparsable_json,
+    unreadable,
+};
 
 #[derive(Clone)]
 pub struct GithubCredentials {
