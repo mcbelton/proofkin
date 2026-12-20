@@ -1,0 +1,869 @@
+//! The stand-in's log, its queue and its digest, kept in step by their changes (#3181): each is
+//! a collection (see [`super::versioned`]), `standin-log`, `standin-queue` and
+//! `standin-digest`, with a version, `?since=<version>` answers of what changed, the version's
+//! `ETag` and a `collection` event on `/api/events` when one changes.
+//!
+//! The log is a file every process of the profile writes (the agent's stand-in, `proofkin
+//! standin` commands, the web UI), and what each entry shows depends on the time too (whether
+//! it still waits, whether the log keeps it). So no writer records its changes: each answer, and
+//! the watcher while a page is open, reads the collection and compares each item with what the
+//! last read saw, and records the items added, changed and removed since. An answer is the
+//! items of that read, at the version that recorded them.
+//!
+//! # The answers
+//!
+//! - `GET /api/standin/log`: items are the log's entries, newest first, by their `id`. With no
+//!   `since`, the whole log as before, `{"log": [...], "since": null, "retention", "queue_days"}`,
+//!   with the collection's `collection`, `version` and `full: true` beside it. With
+//!   `?since=<version>`, the collection's answer (`added`, `changed`, `removed`, or `items` when
+//!   `full`) with `retention` and `queue_days`; a change to either, such as a new retention
+//!   period, gets the whole log. `?since=<time>` (a number and a unit, like `2d`) still asks for
+//!   the questions of that time, answered whole, without a version.
+//! - `GET /api/standin/queue`: items are the messages waiting for the owner, oldest first, by
+//!   their `id`, and the reactions the stand-in suggested that wait, oldest first, by
+//!   `reaction:<id>`, so one question can be both. With no `since`, `{"queue": [...],
+//!   "reactions": [...]}` as before, with `collection`, `version` and `full: true`. With
+//!   `?since=<version>`, the collection's answer for the queue (`added`, `changed`, `removed`
+//!   of the queue's entries by ID, or `items` when `full`), and `reactions`: when `full`, the
+//!   whole list; else `{"added", "changed", "removed"}` of the reactions, `removed` by their
+//!   question's ID. The event names a reaction's item `reaction:<id>`.
+//! - `GET /api/standin/digest`: one item, `digest`, the digest as before (`period`, `digest`,
+//!   `last`, `daily`, `notices`, `shown`). With no `since`, its fields as before with
+//!   `collection`, `version` and `full: true`. With `?since=<version>`, the collection's answer
+//!   with the digest in `added`, `changed` or `items`. While the owner is away the digest runs
+//!   to now: its end (`digest.to`, and `shown`, which says it) moving on is no change, so two
+//!   answers of one version can differ in it; anything else is. `?since=<time>` still asks for
+//!   the digest of that time, answered whole, without a version.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use axum::http::HeaderMap;
+use axum::response::Response;
+use serde_json::{Value, json};
+
+use super::standin::{digest_of, entry_of, queue_of, refused, suggested_of};
+use super::versioned::{Change, Collection, Reading};
+use super::{ApiError, AppState, Shared, internal};
+use crate::profile::Profile;
+use crate::standin::StandIn;
+use crate::standin::log;
+
+pub(super) const LOG: &str = "standin-log";
+pub(super) const QUEUE: &str = "standin-queue";
+pub(super) const DIGEST: &str = "standin-digest";
+/// The prefix of a suggested reaction's item ID in the queue's collection.
+const REACTION: &str = "reaction:";
+/// The digest's one item ID.
+const DIGEST_ID: &str = "digest";
+/// How often the watcher looks whether the stand-in's files changed, while a page is open.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// How often the watcher reads the collections again though no file changed: what an entry
+/// shows changes with the time too.
+const READ_EVERY: Duration = Duration::from_secs(60);
+
+/// The stand-in's three collections.
+pub(super) struct Versions {
+    log: Tracked,
+    queue: Tracked,
+    digest: Tracked,
+}
+
+impl Default for Versions {
+    fn default() -> Self {
+        Self {
+            log: Tracked::new(LOG),
+            queue: Tracked::new(QUEUE),
+            digest: Tracked::new(DIGEST),
+        }
+    }
+}
+
+/// A collection and what its last read saw.
+struct Tracked {
+    collection: Collection,
+    seen: Mutex<Option<Seen>>,
+}
+
+/// Each item's key by ID, and the key of the answer's other fields.
+struct Seen {
+    items: HashMap<String, u64>,
+    extras: u64,
+}
+
+/// A collection's items as read now, in its order, each with its ID and the key that tells
+/// whether it changed; and the answer's other fields.
+pub(super) struct Snapshot {
+    items: Vec<(String, Value)>,
+    keys: Vec<u64>,
+    extras: Value,
+}
+
+impl Snapshot {
+    fn new(items: Vec<(String, Value)>, extras: Value) -> Self {
+        let keys = items.iter().map(|(_, item)| key(item)).collect();
+        Self {
+            items,
+            keys,
+            extras,
+        }
+    }
+}
+
+fn key(value: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Tracked {
+    fn new(name: &'static str) -> Self {
+        Self {
+            collection: Collection::new(name),
+            seen: Mutex::new(None),
+        }
+    }
+
+    /// Reads the collection with `read`, records what changed since the last read, and gives
+    /// what a request for the changes since `since` answers, the items read, and the event to
+    /// send, if anything changed. The read, the record and the answer's version go together.
+    fn read(
+        &self,
+        since: Option<u64>,
+        read: impl FnOnce() -> Result<Snapshot, ApiError>,
+    ) -> Result<(Reading, Snapshot, Option<Value>), ApiError> {
+        let mut seen = self.seen.lock().unwrap();
+        let now = read()?;
+        let event = self.note(&mut seen, &now);
+        Ok((self.collection.reading(since), now, event))
+    }
+
+    /// Records how `now` differs from what the last read saw; the event to send, if it does.
+    /// The first read has nothing to compare with: no answer was made before it.
+    fn note(&self, seen: &mut Option<Seen>, now: &Snapshot) -> Option<Value> {
+        let items: HashMap<String, u64> = now
+            .items
+            .iter()
+            .map(|(id, _)| id.clone())
+            .zip(now.keys.iter().copied())
+            .collect();
+        let before = seen.replace(Seen {
+            items,
+            extras: key(&now.extras),
+        })?;
+        let after = seen.as_ref()?;
+        if before.extras != after.extras {
+            return Some(self.collection.replaced());
+        }
+        let mut changes: Vec<(String, Change)> = Vec::new();
+        let mut listed = HashSet::new();
+        for ((id, _), key) in now.items.iter().zip(&now.keys) {
+            if !listed.insert(id) {
+                continue;
+            }
+            match before.items.get(id) {
+                None => changes.push((id.clone(), Change::Added)),
+                Some(old) if old != key => changes.push((id.clone(), Change::Changed)),
+                Some(_) => {}
+            }
+        }
+        let mut removed: Vec<&String> = before
+            .items
+            .keys()
+            .filter(|id| !after.items.contains_key(*id))
+            .collect();
+        removed.sort();
+        changes.extend(removed.into_iter().map(|id| (id.clone(), Change::Removed)));
+        self.collection.record(changes)
+    }
+}
+
+/// What a stand-in endpoint's `since` asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    /// The collection's changes since a version, or the whole of it (`None`).
+    Version(Option<u64>),
+    /// The questions of the last this many seconds, as before.
+    Within(u64),
+}
+
+/// What `since` asks for: nothing, a collection's version (a whole number), or a time (a
+/// number and a unit, like `2d`), refused naming the field `since`.
+pub(super) fn asked(since: Option<&String>) -> Result<Asked, ApiError> {
+    let text = since.map_or("", |text| text.trim());
+    if text.is_empty() {
+        return Ok(Asked::Version(None));
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().map(|v| Asked::Version(Some(v))).map_err(|_| {
+            refused(
+                "since",
+                "since is a collection's version, a whole number, or a time like 2d",
+            )
+        });
+    }
+    log::parse_since(text)
+        .map(Asked::Within)
+        .map_err(|e| refused("since", e))
+}
+
+/// The answer of a collection's endpoint: reads it, sends the event of what changed since the
+/// last read, and answers `304` when `headers` name the version, else `shape`'s body.
+fn answer(
+    s: &Shared,
+    tracked: &Tracked,
+    since: Option<u64>,
+    headers: &HeaderMap,
+    read: impl FnOnce() -> Result<Snapshot, ApiError>,
+    shape: impl FnOnce(&Reading, Snapshot) -> Value,
+) -> Result<Response, ApiError> {
+    let (reading, now, event) = tracked.read(since, read)?;
+    if let Some(event) = event {
+        s.send(event);
+    }
+    if let Some(res) = reading.not_modified(headers) {
+        return Ok(res);
+    }
+    let body = shape(&reading, now);
+    Ok(reading.respond(body))
+}
+
+/// Moves `body`'s field `from` to `to`.
+fn rename(body: &mut Value, from: &str, to: &str) {
+    if let Some(fields) = body.as_object_mut()
+        && let Some(value) = fields.remove(from)
+    {
+        fields.insert(to.to_owned(), value);
+    }
+}
+
+/// Adds `extra`'s fields to `body`.
+fn merge(body: &mut Value, extra: Value) {
+    if let (Some(fields), Value::Object(extra)) = (body.as_object_mut(), extra) {
+        fields.extend(extra);
+    }
+}
+
+/// `GET /api/standin/log` for the changes since `since`, or the whole log (see the module's
+/// doc).
+pub(super) fn log(
+    s: &Shared,
+    profile: &Profile,
+    since: Option<u64>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let read = || log_now(profile);
+    answer(
+        s,
+        &s.standin_versions.log,
+        since,
+        headers,
+        read,
+        |reading, now| {
+            let mut body = reading.body(now.items);
+            if since.is_none() {
+                rename(&mut body, "items", "log");
+            }
+            merge(&mut body, now.extras);
+            body
+        },
+    )
+}
+
+/// `GET /api/standin/queue` for the changes since `since`, or the whole queue (see the
+/// module's doc).
+pub(super) fn queue(
+    s: &Shared,
+    profile: &Profile,
+    since: Option<u64>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let read = || queue_now(profile);
+    answer(
+        s,
+        &s.standin_versions.queue,
+        since,
+        headers,
+        read,
+        |reading, now| {
+            let (reactions, waiting): (Vec<_>, Vec<_>) = now
+                .items
+                .into_iter()
+                .partition(|(id, _)| id.starts_with(REACTION));
+            let mut body = reading.body(waiting);
+            let mut suggested = reading.body(reactions);
+            if reading.full() {
+                rename(
+                    &mut body,
+                    "items",
+                    if since.is_none() { "queue" } else { "items" },
+                );
+                body["reactions"] = suggested["items"].take();
+                return body;
+            }
+            // Each list's answer names the other's items as gone: each keeps its own.
+            let removed = |list: &Value, reaction: bool| -> Vec<String> {
+                list.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter_map(|id| match id.strip_prefix(REACTION) {
+                        Some(question) => reaction.then(|| question.to_owned()),
+                        None => (!reaction).then(|| id.to_owned()),
+                    })
+                    .collect()
+            };
+            body["removed"] = json!(removed(&body["removed"], false));
+            body["reactions"] = json!({
+                "added": suggested["added"].take(),
+                "changed": suggested["changed"].take(),
+                "removed": removed(&suggested["removed"], true),
+            });
+            body
+        },
+    )
+}
+
+/// `GET /api/standin/digest` for its change since `since`, or the whole digest (see the
+/// module's doc).
+pub(super) fn digest(
+    s: &Shared,
+    profile: &Profile,
+    since: Option<u64>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let read = || digest_now(profile);
+    answer(
+        s,
+        &s.standin_versions.digest,
+        since,
+        headers,
+        read,
+        |reading, now| {
+            let mut body = reading.body(now.items);
+            if since.is_none()
+                && let Some(Value::Array(mut items)) =
+                    body.as_object_mut().and_then(|b| b.remove("items"))
+                && let Some(digest) = items.pop()
+            {
+                merge(&mut body, digest);
+            }
+            body
+        },
+    )
+}
+
+/// The log's entries now, newest first, with its retention period and how long a taken
+/// message waits.
+fn log_now(profile: &Profile) -> Result<Snapshot, ApiError> {
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let now = crate::runs::unix_now();
+    let mut entries = log::entries(profile, now, standin.retention_secs(), None)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    entries.reverse();
+    let items = entries
+        .iter()
+        .map(|entry| (entry.id.clone(), entry_of(entry, now)))
+        .collect();
+    let extras = json!({
+        "retention": {
+            "days": standin.retention(),
+            "shown": standin.describe_retention(),
+        },
+        "queue_days": log::QUEUE_DAYS,
+    });
+    Ok(Snapshot::new(items, extras))
+}
+
+/// The messages waiting for the owner now, then the suggested reactions that wait.
+fn queue_now(profile: &Profile) -> Result<Snapshot, ApiError> {
+    let now = crate::runs::unix_now();
+    let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
+    let mut items: Vec<(String, Value)> = queue_of(profile, now)?
+        .into_iter()
+        .map(|entry| (id(&entry), entry))
+        .collect();
+    items.extend(
+        suggested_of(profile, now)?
+            .into_iter()
+            .map(|entry| (format!("{REACTION}{}", id(&entry)), entry)),
+    );
+    Ok(Snapshot::new(items, Value::Null))
+}
+
+/// The digest now. Its end moving on while the owner is away is no change: its key leaves it
+/// out, and `shown`, which says it.
+fn digest_now(profile: &Profile) -> Result<Snapshot, ApiError> {
+    let digest = digest_of(profile, None)?;
+    let mut same = digest.clone();
+    if let Some(fields) = same.as_object_mut() {
+        fields.remove("shown");
+    }
+    if same["period"] == "away"
+        && let Some(fields) = same.get_mut("digest").and_then(Value::as_object_mut)
+    {
+        fields.remove("to");
+    }
+    Ok(Snapshot {
+        keys: vec![key(&same)],
+        items: vec![(DIGEST_ID.to_owned(), digest)],
+        extras: Value::Null,
+    })
+}
+
+/// Reads a collection as it is now.
+type Read = fn(&Profile) -> Result<Snapshot, ApiError>;
+
+/// Reads the three collections again, sending the events of what changed. Says what failed.
+fn refresh(s: &Shared) -> Result<(), String> {
+    let profile = s.profile_now();
+    let versions = &s.standin_versions;
+    let reads: [(&Tracked, Read); 3] = [
+        (&versions.log, log_now),
+        (&versions.queue, queue_now),
+        (&versions.digest, digest_now),
+    ];
+    let mut failed = Vec::new();
+    for (tracked, read) in reads {
+        match tracked.read(None, || read(&profile)) {
+            Ok((_, _, Some(event))) => s.send(event),
+            Ok(_) => {}
+            Err((_, error)) => failed.push(format!(
+                "{}: {}",
+                tracked.collection.name(),
+                error["error"].as_str().unwrap_or_default()
+            )),
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+/// The files the collections are read from: the log, the stand-in's configuration, and the
+/// digest's, polls' and away state's.
+fn files(profile: &Profile) -> Vec<PathBuf> {
+    use crate::standin::{away, digest, polls};
+    vec![
+        profile.standin_log_path(),
+        profile.standin_path(),
+        digest::path(profile),
+        polls::path(profile),
+        away::path(profile),
+    ]
+}
+
+type Stamp = Option<(u64, Option<SystemTime>)>;
+
+fn stamps(files: &[PathBuf]) -> Vec<Stamp> {
+    files
+        .iter()
+        .map(|path| {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((meta.len(), meta.modified().ok()))
+        })
+        .collect()
+}
+
+/// While a page follows `/api/events`, reads the collections again when one of their files
+/// changes, and every [`READ_EVERY`] for what the time changes, so the pages hear of each
+/// change within [`LOOK_EVERY`], whichever process made it. A failed read is reported once,
+/// until it changes or reads pass again.
+pub(super) fn watch(s: &AppState) {
+    let shared = Arc::downgrade(s);
+    let agent = s.agent.clone();
+    let files = files(&s.info.profile);
+    tokio::spawn(async move {
+        let mut look = tokio::time::interval(LOOK_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seen: Option<Vec<Stamp>> = None;
+        let mut read_at: Option<Instant> = None;
+        let mut failing: Option<String> = None;
+        loop {
+            tokio::select! {
+                () = agent.wait_stopped() => return,
+                _ = look.tick() => {}
+            }
+            let Some(s) = shared.upgrade() else { return };
+            if s.tx.receiver_count() == 0 {
+                continue;
+            }
+            let now = stamps(&files);
+            let stale = read_at.is_none_or(|at| at.elapsed() >= READ_EVERY);
+            if !stale && seen.as_ref() == Some(&now) {
+                continue;
+            }
+            seen = Some(now);
+            read_at = Some(Instant::now());
+            let failed = match tokio::task::spawn_blocking(move || refresh(&s)).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = &failed
+                && failing.as_ref() != Some(error)
+            {
+                eprintln!("warning: could not read the stand-in's log for the open pages: {error}");
+            }
+            failing = failed;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{UiInfo, UiServer, start};
+    use super::*;
+    use crate::agent::{Agent, AgentConfig, Network};
+    use crate::llm::Access;
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderValue, StatusCode, header};
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        server: UiServer,
+        profile: Profile,
+    }
+
+    async fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent,
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        Fixture {
+            _root: root,
+            server,
+            profile,
+        }
+    }
+
+    /// Logs a taken message from `who`, asked a minute ago, as the agent's stand-in would;
+    /// its ID.
+    fn taken(profile: &Profile, who: &str) -> String {
+        let at = crate::runs::unix_now() - 60;
+        let entry = json!({
+            "id": "", "at": at,
+            "asker": { "id": format!("{who}@example.com"), "name": who },
+            "where": "19:design@thread.v2",
+            "question": format!("{who} asks: can the login page ship this week? {}", "x".repeat(1500)),
+            "decision": "take-message", "rule": 7, "reason": "no topic covers it",
+            "reply": "Alice is away: I took a message.",
+        });
+        log::record_entry(profile, serde_json::from_value(entry).unwrap())
+            .unwrap()
+            .id
+    }
+
+    fn query(since: &str) -> Query<HashMap<String, String>> {
+        Query(HashMap::from([("since".to_owned(), since.to_owned())]))
+    }
+
+    fn if_none_match(etag: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(etag).unwrap());
+        headers
+    }
+
+    /// A response's status, `ETag`, body size and body.
+    async fn read(res: Result<Response, ApiError>) -> (StatusCode, String, usize, Value) {
+        let res = res.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+        let status = res.status();
+        let etag = res
+            .headers()
+            .get(header::ETAG)
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, etag, bytes.len(), body)
+    }
+
+    async fn get_log(
+        s: &AppState,
+        since: &str,
+        headers: HeaderMap,
+    ) -> (StatusCode, String, usize, Value) {
+        read(super::super::standin::log_list(State(s.clone()), query(since), headers).await).await
+    }
+
+    async fn get_queue(
+        s: &AppState,
+        since: &str,
+        headers: HeaderMap,
+    ) -> (StatusCode, String, usize, Value) {
+        let since = serde_json::from_value(json!({ "since": since })).unwrap();
+        read(super::super::standin::queue_list(State(s.clone()), Query(since), headers).await).await
+    }
+
+    async fn get_digest(
+        s: &AppState,
+        since: &str,
+        headers: HeaderMap,
+    ) -> (StatusCode, String, usize, Value) {
+        read(super::super::standin::digest_view(State(s.clone()), query(since), headers).await)
+            .await
+    }
+
+    /// The `collection` events sent since, by collection: each one's changes.
+    fn collection_events(rx: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
+        let mut events = Vec::new();
+        while let Ok(text) = rx.try_recv() {
+            let event: Value = serde_json::from_str(&text).unwrap();
+            if event["type"] == "collection" {
+                events.push(event);
+            }
+        }
+        // The watcher may be the one to tell of a change: its order is no answer's.
+        events.sort_by(|a, b| a["collection"].as_str().cmp(&b["collection"].as_str()));
+        events
+    }
+
+    fn ids(list: &Value) -> Vec<&str> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().or_else(|| v["id"].as_str()).unwrap())
+            .collect()
+    }
+
+    /// Issue #3181: a new stand-in message moves one entry's data, not the whole log: one
+    /// event for each collection it changes (the log and the queue, not the digest, with the
+    /// owner not away) naming it as added, and `?since=` the page's version answers only that
+    /// entry. Marking it done changes it in the log and removes it from the queue, as
+    /// `?since=` then says; the answers without `since` stay as they were, whole.
+    #[tokio::test]
+    async fn one_new_standin_message_moves_one_entry_and_one_event_per_collection_it_changes() {
+        let f = fixture().await;
+        let s = f.server.shared.clone();
+        for i in 0..40 {
+            taken(&f.profile, &format!("asker{i}"));
+        }
+        let (status, _, whole_size, whole) = get_log(&s, "", HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(whole["log"].as_array().unwrap().len(), 40);
+        assert_eq!(
+            (&whole["collection"], &whole["full"]),
+            (&json!(LOG), &json!(true))
+        );
+        assert_eq!(whole["since"], Value::Null);
+        assert_eq!(whole["queue_days"], log::QUEUE_DAYS);
+        let log_at = whole["version"].as_u64().unwrap();
+        let (_, _, _, queue) = get_queue(&s, "", HeaderMap::new()).await;
+        assert_eq!(queue["queue"].as_array().unwrap().len(), 40);
+        assert_eq!(queue["reactions"], json!([]));
+        let queue_at = queue["version"].as_u64().unwrap();
+        let (_, _, _, digest) = get_digest(&s, "", HeaderMap::new()).await;
+        assert_eq!(digest["period"], Value::Null, "{digest}");
+        let digest_at = digest["version"].as_u64().unwrap();
+
+        let mut rx = s.tx.subscribe();
+        let new = taken(&f.profile, "megan");
+        refresh(&s).unwrap();
+        let events = collection_events(&mut rx);
+        let changes: Vec<(&str, &Value)> = events
+            .iter()
+            .map(|e| (e["collection"].as_str().unwrap(), &e["changes"]))
+            .collect();
+        let added = json!([{ "id": new, "kind": "added" }]);
+        assert_eq!(changes, [(LOG, &added), (QUEUE, &added)], "{events:?}");
+        assert_eq!(events[0]["version"], json!(log_at + 1));
+
+        let (status, _, size, since) = get_log(&s, &log_at.to_string(), HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&since["full"], &since["since"]),
+            (&json!(false), &json!(log_at))
+        );
+        assert_eq!(ids(&since["added"]), [new.as_str()]);
+        assert_eq!(
+            (&since["changed"], &since["removed"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(since["retention"]["days"], 30);
+        assert!(since.get("log").is_none());
+        assert!(
+            size * 20 < whole_size,
+            "one entry's data ({size} bytes), not the whole log's ({whole_size})"
+        );
+        let (_, _, _, queue) = get_queue(&s, &queue_at.to_string(), HeaderMap::new()).await;
+        assert_eq!(ids(&queue["added"]), [new.as_str()]);
+        let none = json!({ "added": [], "changed": [], "removed": [] });
+        assert_eq!(queue["reactions"], none);
+        let (_, _, _, digest) = get_digest(&s, &digest_at.to_string(), HeaderMap::new()).await;
+        assert_eq!(
+            (&digest["added"], &digest["changed"], &digest["removed"]),
+            (&json!([]), &json!([]), &json!([]))
+        );
+        assert!(
+            collection_events(&mut rx).is_empty(),
+            "nothing more changed"
+        );
+
+        let log_at = since["version"].as_u64().unwrap();
+        let queue_at = queue["version"].as_u64().unwrap();
+        log::mark_done(&f.profile, &new, crate::runs::unix_now()).unwrap();
+        let (_, _, _, queue) = get_queue(&s, &queue_at.to_string(), HeaderMap::new()).await;
+        assert_eq!(
+            (&queue["added"], &queue["changed"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(queue["removed"], json!([new]));
+        let (_, _, _, since) = get_log(&s, &log_at.to_string(), HeaderMap::new()).await;
+        assert_eq!(ids(&since["changed"]), [new.as_str()]);
+        assert_eq!(since["changed"][0]["waits"], false);
+        let events = collection_events(&mut rx);
+        let kinds: Vec<(&str, &Value)> = events
+            .iter()
+            .map(|e| (e["collection"].as_str().unwrap(), &e["changes"]))
+            .collect();
+        let gone = json!([{ "id": new, "kind": "removed" }]);
+        let changed = json!([{ "id": new, "kind": "changed" }]);
+        assert_eq!(
+            kinds,
+            [(LOG, &changed), (QUEUE, &gone)],
+            "the answers told the pages"
+        );
+
+        let (_, _, _, whole) = get_log(&s, "", HeaderMap::new()).await;
+        assert_eq!(whole["log"].as_array().unwrap().len(), 41);
+        let (_, _, _, recent) = get_log(&s, "1d", HeaderMap::new()).await;
+        assert_eq!(
+            recent["since"], 86_400,
+            "a time still asks for that time's questions"
+        );
+        assert_eq!(recent.get("version"), None);
+    }
+
+    /// Issue #3181: each of the log, the queue and the digest answers with its version's
+    /// `ETag`, and `If-None-Match` naming it gets `304` with no body, with or without
+    /// `since`, until that collection changes: a new message changes the log and the queue,
+    /// and turning the daily digest on changes the digest only.
+    #[tokio::test]
+    async fn if_none_match_with_the_version_answers_304_until_the_log_queue_or_digest_changes() {
+        let f = fixture().await;
+        let s = f.server.shared.clone();
+        taken(&f.profile, "adele");
+        let (_, log_tag, _, log_body) = get_log(&s, "", HeaderMap::new()).await;
+        let (_, queue_tag, _, _) = get_queue(&s, "", HeaderMap::new()).await;
+        let (_, digest_tag, _, digest) = get_digest(&s, "", HeaderMap::new()).await;
+        let digest_at = digest["version"].as_u64().unwrap();
+        let version = log_body["version"].as_u64().unwrap();
+        assert_eq!(log_tag, format!("W/\"standin-log-{version}\""));
+        assert!(queue_tag.starts_with("W/\"standin-queue-"), "{queue_tag}");
+        assert!(
+            digest_tag.starts_with("W/\"standin-digest-"),
+            "{digest_tag}"
+        );
+
+        let (status, tag, size, _) = get_log(&s, "", if_none_match(&log_tag)).await;
+        assert_eq!(
+            (status, tag.as_str(), size),
+            (StatusCode::NOT_MODIFIED, log_tag.as_str(), 0)
+        );
+        let since = version.to_string();
+        assert_eq!(
+            get_log(&s, &since, if_none_match(&log_tag)).await.0,
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            get_queue(&s, "", if_none_match(&queue_tag)).await.0,
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            get_digest(&s, "", if_none_match(&digest_tag)).await.0,
+            StatusCode::NOT_MODIFIED
+        );
+
+        taken(&f.profile, "bob");
+        let (status, log_tag, _, _) = get_log(&s, "", if_none_match(&log_tag)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            get_queue(&s, "", if_none_match(&queue_tag)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_digest(&s, "", if_none_match(&digest_tag)).await.0,
+            StatusCode::NOT_MODIFIED
+        );
+
+        let daily = json!({ "digest_daily": true });
+        let _ = super::super::standin::change(State(s.clone()), axum::Json(daily))
+            .await
+            .unwrap();
+        let (status, _, _, digest) = get_digest(&s, "", if_none_match(&digest_tag)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(digest["daily"], true);
+        assert_eq!(
+            get_log(&s, "", if_none_match(&log_tag)).await.0,
+            StatusCode::NOT_MODIFIED
+        );
+        let (_, _, _, since) = get_digest(&s, &digest_at.to_string(), HeaderMap::new()).await;
+        assert_eq!(since["changed"][0]["daily"], true, "{since}");
+        assert_eq!(since["changed"][0]["period"], Value::Null, "{since}");
+
+        let too_big = query("99999999999999999999999");
+        let refused = super::super::standin::log_list(State(s.clone()), too_big, HeaderMap::new());
+        let Err((status, bad)) = refused.await else {
+            panic!("a version past u64 is refused");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad.0["field"], "since");
+    }
+
+    /// Issue #3181: while a page follows `/api/events`, a change another process makes to the
+    /// stand-in's log, as `proofkin standin` commands and the agent's stand-in write it, is
+    /// told to the page within moments, with no request from it.
+    #[tokio::test]
+    async fn the_open_pages_hear_of_a_change_another_process_made_to_the_log() {
+        let f = fixture().await;
+        let s = f.server.shared.clone();
+        taken(&f.profile, "adele");
+        // What the page read when it opened.
+        refresh(&s).unwrap();
+        let mut rx = s.tx.subscribe();
+        let new = taken(&f.profile, "bob");
+        let heard = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let text = match rx.recv().await {
+                    Ok(text) => text,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("{e}"),
+                };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["collection"] == LOG {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("the page hears of it");
+        assert_eq!(heard["changes"], json!([{ "id": new, "kind": "added" }]));
+    }
+}

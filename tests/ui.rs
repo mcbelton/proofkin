@@ -40632,7 +40632,12 @@ fn inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throu
 /// /api/inbox/assigned-work once; a repository's Inbox settings in Settings › GitHub opens its
 /// dialog, whose Add a channel adds a row and whose Save sends PUT /api/inbox/repos once; Cancel
 /// sends nothing; until inbox.js wires them the dialogs' Saves are disabled; no form leaves the
-/// page, and the page shows no error (tests/inbox-page.test.cjs, run in node).
+/// page, and the page shows no error. No timer reads the Inbox or the stand-in's log, queue or
+/// digest, and the slow panels' timer runs every 5 minutes; the Inbox is read again on its
+/// collection events (#3181), once each, with ?since= the version the page has and
+/// If-None-Match, its delta merged (a request added, changed in place, removed); an event the
+/// page is up to date with reads nothing, and a reconnect reads it once with since, whose 304
+/// draws nothing again (tests/inbox-page.test.cjs, run in node).
 #[test]
 fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox-page.test.cjs");
@@ -40640,6 +40645,56 @@ fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3181: the stand-in's queue, digest and log update on their collection events, not on
+/// a timer. Through app.js's own api(), the first read is whole; an event reads only the
+/// collection it names, the versioned queue and log with ?since= the version the page has and
+/// every one with If-None-Match, and merges the delta by id in the list's order (the log newest
+/// first, the queue oldest first), keeping the endpoint's own fields and merging the queue's
+/// reactions, which come as a delta of their own; the parts an event doesn't name aren't read
+/// or drawn again; the digest, which is no list, is never sent since. An event the page is up
+/// to date with, or of a collection it doesn't keep, reads nothing, and events during a read
+/// make one more read, not one each. Every 5 minutes the health panel and the machine invites
+/// are read only while their card shows, GitHub, Tracker and Remote access are asked, the parts
+/// no collection event follows are read with If-None-Match, and a hidden tab reads nothing
+/// (tests/live_collections.test.cjs, run in node).
+#[test]
+fn the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_collections.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI's live collection tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3181: the page's network use at today's volume (116 Inbox requests, 42 messages in
+/// the stand-in's log, 17 waiting in its queue, a 14 KB digest), the whole page loaded on a
+/// virtual clock with each request's and each event's bytes counted. Shown and idle for 60 s,
+/// with the agent's keepalives, it reads none of the Inbox, the stand-in's log, queue or digest,
+/// and under 50 KB in all. One new stand-in question is an event for the log and one for the
+/// queue, and one read of each with ?since= and If-None-Match, holding that entry alone; the
+/// card shows it under Waiting for you, and the queue's reactions stay a list. One new Inbox
+/// request is one read of what changed, its runs and follows 304s. Back after 5 minutes with
+/// the tab hidden (which reads no collection), the stream's open reads each collection once:
+/// the changed ones with since, a 304 where nothing changed, and a snoozed request removed
+/// meanwhile is gone (tests/live_volume.test.cjs, run in node).
+#[test]
+fn an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_volume.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI's network volume tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

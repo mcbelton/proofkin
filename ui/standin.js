@@ -3338,12 +3338,16 @@ const STANDIN_LOG_PAGE = 20;
 // The buttons of a question in the queue, which keep focus when the queue shows again.
 const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-draft-send", ".standin-draft-edit", ".standin-draft-discard", ".standin-grade"];
 
-/// Reads the queue, the digest and the log, and shows them where they changed. Messages keeps
-/// the message picked, and a button in it or a row of its list that had focus keeps it.
-async function loadStandinLog() {
-  const read = async (path, error, what) => {
+/// Reads the queue, the digest and the log, or only the `parts` of them named ("queue",
+/// "digest", "log"), and shows them where they changed. Messages keeps the message picked, and a
+/// button in it or a row of its list that had focus keeps it. Each updates on its collection
+/// event (#3181), which reads only that one: a read asks for what changed since the copy kept,
+/// and a 304 is nothing changed, so nothing is drawn again.
+async function loadStandinLog(parts = ["queue", "digest", "log"]) {
+  const read = async (part, path, error, what, kept) => {
+    if (!parts.includes(part)) return null;
     try {
-      const answer = await api(path);
+      const answer = await readKept(path, { ...kept, reread: standinReread(part) });
       $(error).textContent = "";
       return answer;
     } catch (err) {
@@ -3352,9 +3356,14 @@ async function loadStandinLog() {
     }
   };
   const [queue, digest, log] = await Promise.all([
-    read("/api/standin/queue", "#standin-messages-error", "queue"),
-    read("/api/standin/digest", "#standin-digest-error", "digest"),
-    read("/api/standin/log", "#standin-log-error", "log"),
+    // Waiting for you lists the oldest first; the log the newest first. The reactions that wait
+    // come with the queue, merged by their question's ID.
+    read("queue", "/api/standin/queue", "#standin-messages-error", "queue", {
+      list: "queue", order: (a, b) => (a.at_ms ?? 0) - (b.at_ms ?? 0), lists: ["reactions"],
+    }),
+    // The digest is no list: a read of it asks only whether it changed (If-None-Match).
+    read("digest", "/api/standin/digest", "#standin-digest-error", "digest", {}),
+    read("log", "/api/standin/log", "#standin-log-error", "log", { list: "log", order: (a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0) }),
   ]);
   // A queue read again replaces what an action on it refused.
   if (queue) $("#standin-queue-error").textContent = "";
@@ -3376,6 +3385,14 @@ async function loadStandinLog() {
     standinState.digest = digest;
     renderStandinDigest();
   }
+}
+
+/// What reads the stand-in's `part` ("queue", "digest" or "log") again on its collection event
+/// (#3181): the same function each time, so events that come during a read make one more read.
+function standinReread(part) {
+  standinReread.each ??= new Map();
+  if (!standinReread.each.has(part)) standinReread.each.set(part, () => loadStandinLog([part]));
+  return standinReread.each.get(part);
 }
 
 /// Who asked `entry`: their name, and their ID when it says more.

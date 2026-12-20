@@ -469,6 +469,23 @@ function refreshWhileDelayed() {
   api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
 }
 
+/** Every 5 minutes while the tab shows (#3181), what no event tells of: the health panel's
+ * monitors and the machine invites' expiries, each only while its card shows (their `ops` and
+ * `invites` events read them at once); GitHub, Tracker and Remote access, which answer from what
+ * the agent last found (#3180) and look again once a request finds it stale, so a change made
+ * elsewhere (a sign-in with the CLI, a new issue) shows; and the kept collections whose answer
+ * named no collection, which no collection event follows. The Inbox and the stand-in's log,
+ * queue and digest update on their collection events (onCollectionEvent). */
+function refreshSlowPanels() {
+  if (!token || authLost || document.hidden) return;
+  if (sectionShows($("#health"))) loadOps().catch(() => {});
+  if (sectionShows($("#machine-invites"))) loadInvites();
+  onGithubEvent();
+  onTrackerEvent();
+  if (typeof loadTunnel === "function") loadTunnel();
+  rereadUnversioned();
+}
+
 function applyEvent(msg) {
   if (msg.type === "feed") {
     // The owner's own message shows at once, after what the feed held back.
@@ -539,6 +556,8 @@ function applyEvent(msg) {
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "github") onGithubEvent();
   else if (msg.type === "tracker") onTrackerEvent();
+  // A collection the page keeps a copy of changed (#3181): it reads what changed since.
+  else if (msg.type === "collection") onCollectionEvent(msg);
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
@@ -813,26 +832,8 @@ function init() {
   }
   $("#pr-form").addEventListener("submit", submitPr);
   $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
-  // Monitors run in the background: refresh the health panel now and then.
-  let slowCards = 0;
-  opsRefresh = setInterval(() => {
-    if (!token || document.hidden) return;
-    loadOps().catch(() => {});
-    loadInvites(); // Expiries and invites changed through the CLI.
-    // The stand-in decides on questions from Teams and peers while you are away.
-    if (typeof loadStandinLog === "function") loadStandinLog();
-    // The Inbox (#2192) gathers and triages requests in the background: a live update, which
-    // moves no row under the pointer or the focus (#2893).
-    if (typeof loadInbox === "function") loadInbox({ live: true });
-    // GitHub, Tracker and Remote access answer from what the agent last found (#3180), which
-    // it looks for again once a request finds it stale: every minute, ask, so a change no event
-    // tells of (a sign-in with the CLI, a new issue) shows.
-    if (++slowCards % 3 === 0 && !authLost) {
-      onGithubEvent();
-      onTrackerEvent();
-      if (typeof loadTunnel === "function") loadTunnel();
-    }
-  }, 20000);
+  // Slow panels read again now and then (#3181): the rest updates on the agent's events.
+  opsRefresh = setInterval(refreshSlowPanels, 5 * 60 * 1000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
   $("#graph-dialog").addEventListener("close", closedGraphDialog);

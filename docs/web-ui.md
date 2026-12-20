@@ -124,7 +124,9 @@ failed. The banner goes once the page has the agent's state again.
   live stream open, `GET /api/events`, which carries the private chat's messages too. When the
   tab is hidden it closes the stream and holds no connection. Shown again, it opens the stream
   and catches up: it reads again the state, the skills, the private chat's messages and the
-  open conversation, so it shows what changed while it was hidden. A tab opened in the
+  open conversation, so it shows what changed while it was hidden. For the Inbox and the
+  stand-in's log, queue and digest, it asks only for what changed since the versions it has
+  ([Changes drive the updates](#changes-drive-the-updates-not-a-timer)). A tab opened in the
   background opens its stream once it's shown, and a stream that reconnects after an error
   catches up the same way.
 - **A change with no answer in about 15 s**, such as a save, is cancelled, so the browser never
@@ -1197,10 +1199,13 @@ beside it, for up to 20 seconds: a refresh that takes longer, such as a hung `gh
 the action, which answers with the state as it is, and the event shows the refresh's state
 when it ends. When a refresh changes the state, open pages get an event and load it again, so a
 page shows what was last known first and the new state when it comes. While the page is shown,
-it also asks for the GitHub, Tracker and Remote access cards every minute, and again each time
-its live stream opens (a hidden tab's closed stream misses their events), so a change no event
-tells of, such as a sign-in with `gh` outside Proofkin, shows. `proofkin ui tunnel status` asks
-the CLI at once (`?refresh=1`) and waits, up to a minute, for that answer.
+it also asks for the GitHub, Tracker and Remote access cards every 5 minutes, and again each
+time its live stream opens (a hidden tab's closed stream misses their events), so a change no
+event tells of, such as a sign-in with `gh` outside Proofkin, shows. The health panel
+(`GET /api/ops`) and the machine invites load on their own events, and every 5 minutes only
+while their card shows ([#3181](https://github.com/mcbelton/proofkin/issues/3181)).
+`proofkin ui tunnel status` asks the CLI at once (`?refresh=1`) and waits, up to a minute, for
+that answer.
 
 Only the **Get started** page asks `GET /api/start`. It asks when a peer joins, a sign-in
 completes or a folder is linked, and otherwise at most every 30 seconds while the page is
@@ -2494,7 +2499,7 @@ starts. For `forbidden host` and the other refusals at a remote host, see
 
 Through a Dev Tunnel, remote access or a phone, what the page downloads is most of the
 wait ([#3183](https://github.com/mcbelton/proofkin/issues/3183)). The web UI keeps it small
-in four ways, with no setting to turn on:
+in five ways, with no setting to turn on:
 
 - **Compression.** Every text response, the API's JSON and the static files alike, is sent
   with brotli or gzip when the browser's `Accept-Encoding` allows it, and the response says
@@ -2512,7 +2517,9 @@ in four ways, with no setting to turn on:
 - **`ETag` and `304` on the API's lists.** A list response, such as the state or a list of
   tasks, carries an `ETag`. A request that sends it back in `If-None-Match` while nothing
   has changed gets `304 Not Modified` with no body, so a page that reads a list again
-  downloads only the headers.
+  downloads only the headers. The Inbox and the stand-in's log, queue and digest go
+  further: they answer `?since=<version>` with only what changed
+  ([below](#changes-drive-the-updates-not-a-timer)).
 - **Scripts bundled and minified.** The page's script is many files in `ui/` and `ui/app/`
   (52 static files, about 3.6 MB, before this). The release workflow
   (`.github/workflows/release.yml`) bundles and minifies them with
@@ -2529,6 +2536,51 @@ To check it, open the browser's developer tools on the tab (**Network**): the st
 show `br` or `gzip` under **Content-Encoding** and, on a repeat visit, come from the cache
 (`(memory cache)` or `(disk cache)`); the list requests show `304` while nothing changes.
 The live stream (`/api/events`) is never cached: it carries each event as it happens.
+
+### Changes drive the updates, not a timer
+
+([#3181](https://github.com/mcbelton/proofkin/issues/3181).) The page used to read the
+whole Inbox and the stand-in log, queue and digest again every 20 seconds, whether anything
+had changed or not: about 27 requests and 1 MB a minute on a shown page with nothing new.
+Now the live stream says what changed, and the page reads only that.
+
+- **Each collection has a version.** The Inbox (`GET /api/inbox`) and the stand-in's log
+  (`GET /api/standin/log`), queue (`GET /api/standin/queue`) and digest
+  (`GET /api/standin/digest`) each carry a version that goes up when the collection
+  changes. The answer says its version, and the `ETag` is made from it.
+- **`?since=<version>` answers only what changed.** `GET` with `?since=` and the version the
+  page has answers the items **added**, **changed** and **removed** since then, and the
+  collection's new version, not the whole collection. Without `since`, it answers the whole
+  collection, as before.
+- **`304 Not Modified` when nothing changed.** A request that sends the `ETag` it was given
+  in `If-None-Match` while the collection is the same gets `304 Not Modified` with no body.
+- **An event says what changed.** When one of these collections changes, `/api/events`
+  sends an event that names the collection, its new version and the items that changed
+  (each item's ID and kind). A new stand-in question is one event for each collection it
+  changes (the log, and the queue when it waits for you), and the page reads only those
+  collections, with the changes since its version, and shows the question on its card: it
+  moves about one item's data, not the whole collection. A read that finds nothing changed
+  (a `304`) draws nothing again. What the Inbox's handlers did (their runs and follows, read
+  with the Inbox) moves the Inbox's version too, with no request listed, so a proposal that
+  waits for your sign-off shows at once.
+- **No 20-second re-read.** The page doesn't read these collections on a timer. An idle
+  shown page, with nothing changing, makes no request for the Inbox or the stand-in log,
+  queue or digest, and reads under 50 KB a minute of API data in all.
+- **Rarely changing panels** (health, invites and ops) are read again on their own event, or
+  when nothing says they changed, at most every 5 minutes, and only while their card is shown.
+  A hidden tab, or a card that isn't shown, reads none of them.
+- **A reconnect asks only for what changed.** When the stream opens again, such as after a
+  tab was hidden, an error or 5 minutes away, the page sends each collection's version it has
+  with `?since=` (or its `ETag`) and reads one answer per collection: the changes since, or
+  `304 Not Modified` where nothing changed. It doesn't read everything again. A version the
+  agent no longer knows, such as after an agent restart, gets the whole collection once. An
+  event that comes while the page's first read of a collection runs is not lost: once that
+  read ends, the page reads the changes since its answer.
+
+To check it, open the browser's developer tools on a shown tab (**Network**) and leave it
+alone for a minute: there are no requests for `/api/inbox` or `/api/standin/…`. Then
+reconnect: each collection shows one request with `?since=`, and `304` where nothing
+changed.
 
 ## Host on a VPS (container image)
 

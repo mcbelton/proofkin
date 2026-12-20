@@ -384,7 +384,14 @@ async function loadInbox({ live = false, retry = false } = {}) {
       renderInbox();
     }, INBOX_LOADING_AFTER_MS);
   }
-  const [inbox, runs, follows] = await Promise.allSettled(["/api/inbox", "/api/inbox/runs", "/api/inbox/follows"].map((path) => api(path)));
+  const [inbox, runs, follows] = await Promise.allSettled([
+    // The requests update on their collection events (#3181): each read asks for what changed
+    // since the copy kept, and a 304 is nothing changed. The copy keeps the snoozed requests
+    // among the others, as a delta lists them.
+    readKept("/api/inbox", { list: "requests", whole: inboxWithSnoozed, reread: inboxReread }),
+    readKept("/api/inbox/runs", { list: "runs", reread: inboxReread }),
+    readKept("/api/inbox/follows", { list: "follows", reread: inboxReread }),
+  ]);
   if (timer !== null) clearTimeout(timer);
   if (seq !== inboxState.seq) return;
   const loading = inboxState.loading;
@@ -421,6 +428,12 @@ async function loadInbox({ live = false, retry = false } = {}) {
   }
   renderInbox();
   if (inboxState.showPending) inboxShowFromHash();
+}
+
+/** Reads the Inbox again on a collection event (#3181): a live update, which moves no row under
+ * the pointer or the focus (#2893). */
+function inboxReread() {
+  return loadInbox({ live: true });
 }
 
 /** Draws from GET /api/inbox's `answer` from now on (#2893). The list keeps drawing the requests
