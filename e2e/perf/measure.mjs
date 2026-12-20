@@ -407,7 +407,7 @@ function nameTask(samples, task, origin) {
   }
   const total = inTask.length;
   const path = [];
-  for (let node = root; path.length < 4; ) {
+  for (let node = root; ; ) {
     const heaviest = [...node.children.values()].sort((a, b) => b.count - a.count)[0];
     if (!heaviest || heaviest.count < total / 2) break;
     path.push(heaviest.frame.functionName);
@@ -429,10 +429,14 @@ function nameTask(samples, task, origin) {
  * `origin` and tasks before it are left out; else from the thread's first slice. Returns
  * { tasks, longest_task_ms, long_tasks, redraw }: each long task (over LONG_TASK_MS) with its
  * start and length, its name and functions (nameTask), and its time on script, style, layout,
- * paint and other work; `redraw` the thread's time on each of those four and their total.
+ * paint and other work; `redraw` the thread's time on each of those four and their total. A
+ * trace without the renderer's main thread, or without a task on it, measured nothing: its
+ * `longest_task_ms` and `redraw` times are null, so a budget on them is missed as not measured.
  */
 export function analyzeTrace(events, { origin = null, zero = "start" } = {}) {
-  const empty = { tasks: 0, longest_task_ms: 0, long_tasks: [], redraw: { script: 0, style: 0, layout: 0, paint: 0, total: 0 } };
+  const unavailable = {
+    tasks: 0, longest_task_ms: null, long_tasks: [], redraw: { script: null, style: null, layout: null, paint: null, total: null },
+  };
   const names = new Map();
   for (const e of events) if (e.ph === "M" && e.name === "thread_name") names.set(`${e.pid}:${e.tid}`, e.args?.name);
   const slices = threadSlices(events);
@@ -446,7 +450,7 @@ export function analyzeTrace(events, { origin = null, zero = "start" } = {}) {
       main = key;
     }
   }
-  if (!main) return empty;
+  if (!main) return unavailable;
   const [pid, tid] = main.split(":").map(Number);
   let mainSlices = slices.get(main) ?? [];
   let start = mainSlices[0]?.ts ?? 0;
@@ -459,6 +463,7 @@ export function analyzeTrace(events, { origin = null, zero = "start" } = {}) {
     }
   }
   const tasks = topTasks(mainSlices);
+  if (!tasks.length) return unavailable;
   const { totals, byTask } = selfTimes(mainSlices, tasks);
   const samples = cpuSamples(events, pid, tid);
   const long = [];
@@ -513,19 +518,24 @@ export function windowResult({ net, from, to, trace, sent = null }) {
       .sort((a, b) => b.bytes_per_minute - a.bytes_per_minute),
     longest_task_ms: trace.longest_task_ms,
     long_tasks: trace.long_tasks,
-    redraw: { ...trace.redraw, per_minute: Object.fromEntries(Object.entries(trace.redraw).map(([k, v]) => [k, round1(v / minutes)])) },
+    redraw: {
+      ...trace.redraw,
+      per_minute: Object.fromEntries(Object.entries(trace.redraw).map(([k, v]) => [k, v === null ? null : round1(v / minutes)])),
+    },
   };
 }
 
 /** The live updates' results: the stream's window and the idle one, with the longest task and
  * the long tasks of both, each saying which window it came in. Either window may be null, when
- * only the other was measured. */
+ * only the other was measured; a window whose trace measured nothing leaves the longest task
+ * null, not measured. */
 export function liveResult(stream, idle) {
   const windows = [["stream", stream], ["idle", idle]].filter(([, w]) => w);
+  const longest = windows.map(([, w]) => w.longest_task_ms);
   return {
     stream,
     idle,
-    longest_task_ms: Math.max(0, ...windows.map(([, w]) => w.longest_task_ms)),
+    longest_task_ms: longest.every((ms) => typeof ms === "number" && Number.isFinite(ms)) ? Math.max(0, ...longest) : null,
     long_tasks: windows.flatMap(([name, w]) => w.long_tasks.map((t) => ({ window: name, ...t })))
       .sort((a, b) => b.duration_ms - a.duration_ms),
   };

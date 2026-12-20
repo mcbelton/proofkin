@@ -23915,8 +23915,10 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
 /// is missed, and with --annotate warns of each missed warn budget, naming it and by how much; a
 /// page that reads the whole task list again every 20 s with nothing new misses the
 /// idle data budget, which names the endpoint and its data a minute; a long task is named by
-/// the page's functions that ran it, with its script and layout time; and a missed long task
-/// budget names each kind of long task before a second of one kind.
+/// the page's functions that ran it, by the whole heaviest path of them, with its script and
+/// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
+/// their mode says; and a missed long task budget names each kind of long task before a second
+/// of one kind.
 #[test]
 fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
     let cases =
@@ -23930,8 +23932,8 @@ fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_t
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
-        stdout.lines().any(|line| line.trim() == "# pass 6"),
-        "all six cases must run and pass: {stdout}"
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
     );
 }
 

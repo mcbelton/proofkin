@@ -361,5 +361,23 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].messages.len(), 2000);
         assert!(sessions[0].messages.iter().any(|m| !m.tools.is_empty()));
+
+        // The session the UX check's seed starts after the fixture is written (an hour on, here)
+        // stays behind it: the page opens the latest changed session, the fixture's.
+        let develop = crate::develop::Sessions::of(&profile);
+        let seeded = crate::develop::NewSession {
+            title: "Passkey sign-in for the login page".to_owned(),
+            folder: "app".to_owned(),
+            peer: Some("builder-one".to_owned()),
+            project: None,
+            provider: crate::llm::Provider::Copilot,
+            model: None,
+            effort: None,
+            mode: crate::develop::Mode::default(),
+        };
+        develop.create(seeded, now * 1000 + 3_600_000).unwrap();
+        let ids: Vec<_> = develop.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], "5e5510a1d0c0ffee");
     }
 }

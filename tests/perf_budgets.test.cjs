@@ -4,8 +4,10 @@
 // --annotate prints a GitHub Actions warning for each missed warn budget, naming it and by how
 // much; a page that reads a whole collection again every 20 s with nothing new misses the idle
 // data budget, which names the endpoint and its data a minute; a long task in a trace is named by
-// the page's functions that ran it, from the trace's CPU profile, with its script and layout time;
-// and a missed long task budget names each kind of long task before a second of one kind.
+// the page's functions that ran it, the whole heaviest path of them, from the trace's CPU profile,
+// with its script and layout time; a trace that measured no task leaves the long task budgets
+// unmeasured, missed as their mode says; and a missed long task budget names each kind of long
+// task before a second of one kind.
 //
 //   node --test tests/perf_budgets.test.cjs
 const test = require("node:test");
@@ -232,4 +234,51 @@ test("a missed long task budget names each kind of long task before a second of 
   assert.equal(verdict.missed, true);
   assert.deepEqual(verdict.behind.map((line) => line.split(" ms at ")[0]), ["200", "199", "198", "197", "90"]);
   assert.match(verdict.behind[4], /^90 ms at 9 s \(stream\): source\.onmessage › receiveEvent › applyEvent › renderTasks$/);
+});
+
+test("a long task is named by the whole heaviest path of the page's functions, however deep", async () => {
+  const { analyzeTrace } = await load("measure.mjs");
+  const thread = { pid: 7, tid: 9 };
+  const stack = ["source.onmessage", "receiveEvent", "applyEvent", "window.upsertTask", "renderTasks"];
+  const nodes = [{ id: 1, callFrame: { functionName: "(root)", url: "" } },
+    ...stack.map((name, i) => ({ id: i + 2, parent: i + 1, callFrame: { functionName: name, url: `${ORIGIN}/app.js`, lineNumber: i } }))];
+  const trace = analyzeTrace([
+    { ...thread, ph: "M", name: "thread_name", args: { name: "CrRendererMain" } },
+    { ...thread, ph: "X", name: "RunTask", ts: 0, dur: 90_000 },
+    { ...thread, ph: "P", name: "Profile", id: "0x1", ts: 0, args: { data: { startTime: 0 } } },
+    {
+      ...thread, ph: "P", name: "ProfileChunk", id: "0x1", ts: 0,
+      args: { data: { cpuProfile: { nodes, samples: [6, 6, 6, 5] }, timeDeltas: [10000, 10000, 10000, 10000] } },
+    },
+  ], { origin: ORIGIN });
+  assert.equal(trace.long_tasks[0].name, stack.join(" › "));
+});
+
+test("a trace that measured no task leaves its long task budgets unmeasured, missed as its mode says", async () => {
+  const { NetworkLog, analyzeTrace, windowResult, liveResult } = await load("measure.mjs");
+  const { judge, failing } = await load("report.mjs");
+  const thread = { pid: 7, tid: 9 };
+  const noRenderer = analyzeTrace([{ ...thread, ph: "X", name: "RunTask", ts: 0, dur: 80_000 }]);
+  const noTasks = analyzeTrace([
+    { ...thread, ph: "M", name: "thread_name", args: { name: "CrRendererMain" } },
+    { ...thread, ph: "X", name: "Layout", ts: 0, dur: 80_000 },
+  ]);
+  for (const trace of [noRenderer, noTasks]) {
+    assert.equal(trace.longest_task_ms, null);
+    assert.deepEqual(trace.redraw, { script: null, style: null, layout: null, paint: null, total: null });
+  }
+
+  const net = new NetworkLog(ORIGIN, () => 0);
+  const stream = windowResult({ net, from: 0, to: 60000, trace: noTasks });
+  assert.equal(stream.redraw.per_minute.total, null);
+  const idle = windowResult({ net, from: 0, to: 60000, trace: EMPTY_TRACE });
+  const results = { cold: { longest_task_ms: noRenderer.longest_task_ms }, live: liveResult(stream, idle) };
+  assert.equal(results.live.longest_task_ms, null, "one window measured nothing");
+  const ids = ["cold-longest-task", "live-longest-task"];
+  const fail = judge(results, (await budgets(ids)).filter((b) => ids.includes(b.id)));
+  assert.deepEqual(failing(fail).map((v) => v.id), ids);
+  assert.match(fail[0].error, /cold\.longest_task_ms was not measured/);
+  const warn = judge(results, (await budgets()).filter((b) => ids.includes(b.id)));
+  assert.deepEqual(warn.map((v) => v.missed), [true, true]);
+  assert.deepEqual(failing(warn), []);
 });

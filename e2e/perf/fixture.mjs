@@ -37,6 +37,11 @@ const FIRST_PLAN = 100;
 /** The id of the Lead session the fixture writes. */
 export const LEAD_SESSION = "5e5510a1d0c0ffee";
 
+/** How far ahead of the fixture's time its Lead session was last changed: the boss lists the
+ * latest changed session first and the page opens that one, so the session seed.mjs starts
+ * (and its lead's answer) after the fixture is written stays behind it. */
+const LEAD_AHEAD_MS = 24 * 3600 * 1000;
+
 const PEERS = ["builder-one", "builder-two", "review-bot-3"];
 const FOLDERS = { "builder-one": "app", "builder-two": "web", "review-bot-3": "app" };
 const PEOPLE = [
@@ -285,7 +290,8 @@ function inboxRequests(r, now) {
 
 /** A Lead session of 2,000 messages, the owner and the lead in turn: the lead's answers are
  * sometimes long, and some call its tools. The live session keeps 200 (MAX_MESSAGES in
- * src/develop.rs); this one is ten times that, as an older or imported one can be. */
+ * src/develop.rs); this one is ten times that, as an older or imported one can be. It is the
+ * latest changed session (LEAD_AHEAD_MS), so the page opens it as it loads. */
 function leadSession(r, nowMs) {
   const messages = [];
   const start = nowMs - COUNTS.lead_messages * 90000;
@@ -302,7 +308,7 @@ function leadSession(r, nowMs) {
   }
   return {
     id: LEAD_SESSION, title: "Ship passkey sign-in and the 2.4 release", folder: "app", provider: "copilot",
-    created_ms: start, updated_ms: start + COUNTS.lead_messages * 90000, mode: "ask_first", messages, named_by: "owner",
+    created_ms: start, updated_ms: nowMs + LEAD_AHEAD_MS, mode: "ask_first", messages, named_by: "owner",
   };
 }
 
@@ -367,7 +373,8 @@ export async function call(agent, method, route, body) {
 
 /**
  * Starts the UX check's test agent (start.mjs) on the fixture: its files written before it
- * starts, its usual content seeded, then the feed's lines added. Returns the agent as
+ * starts, its usual content seeded, then the feed's lines added. Throws unless the fixture's
+ * Lead session, all its messages, is the one the page opens as it loads. Returns the agent as
  * startAgent does, with `fixture`, how many of each it has, and `lead`, the Lead session's id.
  */
 export async function startPerfAgent({ quiet = true } = {}) {
@@ -376,6 +383,14 @@ export async function startPerfAgent({ quiet = true } = {}) {
   try {
     const { added } = await call(agent, "POST", "/api/test/feed", { items: feedLines() });
     if (added !== COUNTS.feed) throw new Error(`the feed took ${added} lines, not ${COUNTS.feed}`);
+    const { sessions } = await call(agent, "GET", "/api/develop/sessions");
+    if (sessions[0]?.id !== LEAD_SESSION) {
+      throw new Error(`the page would open Lead session ${sessions[0]?.id ?? "(none)"}, not the fixture's ${LEAD_SESSION}`);
+    }
+    const lead = await call(agent, "GET", `/api/develop/sessions/${LEAD_SESSION}`);
+    if (lead.messages?.length !== COUNTS.lead_messages) {
+      throw new Error(`the fixture's Lead session has ${lead.messages?.length ?? 0} messages, not ${COUNTS.lead_messages}`);
+    }
   } catch (err) {
     await agent.stop();
     throw err;

@@ -128,6 +128,10 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
     const settled = await net.waitForQuiet({ since: from, quiet: 1000, cap: 30000 });
     await sleep(Math.max(0, readyAt + INTERACTIVE_QUIET - net.now()));
     const coldTrace = analyzeTrace(await stopTrace(cdp, warnings, "the cold load"), { origin: agent.origin, zero: "navigation" });
+    await expect.poll(
+      () => page.evaluate(() => ({ id: developState.open?.id ?? null, messages: developState.open?.messages?.length ?? 0 })),
+      { message: "the cold load must open the fixture's Lead session, all its messages", timeout: 10000 },
+    ).toEqual({ id: agent.lead, messages: agent.fixture.lead_messages });
     const timing = await page.evaluate(() => {
       const nav = performance.getEntriesByType("navigation")[0];
       const fcp = performance.getEntriesByName("first-contentful-paint")[0];
@@ -137,7 +141,10 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
     const cold = {
       requests: coldUse.requests,
       api_bytes: coldUse.bytes,
-      interactive_ms: interactiveAt({ ready, dcl: timing.dcl, longTasks: coldTrace.long_tasks, quiet: INTERACTIVE_QUIET }),
+      // Without the trace's long tasks, when interaction could start is unknown.
+      interactive_ms: coldTrace.longest_task_ms === null
+        ? null
+        : interactiveAt({ ready, dcl: timing.dcl, longTasks: coldTrace.long_tasks, quiet: INTERACTIVE_QUIET }),
       ready_ms: Math.round(ready),
       fcp_ms: timing.fcp === null ? null : Math.round(timing.fcp),
       dcl_ms: Math.round(timing.dcl),
