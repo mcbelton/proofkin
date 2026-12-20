@@ -111,25 +111,30 @@ pub struct Page {
 
 /// Of `runs`, newest first as [`super::RunRecord::list`] has them, the newest `limit` that
 /// `filter` keeps and are older than the run `before` (a page's [`Page::next`]; none: the
-/// newest). No `limit`: every one.
-pub fn page(
-    runs: Vec<RunSummary>,
+/// newest). No `limit`: every one. Only the runs on the page are copied.
+pub fn page<'a>(
+    runs: impl IntoIterator<Item = &'a RunSummary>,
     filter: &Filter,
     before: Option<&str>,
     limit: Option<usize>,
 ) -> Page {
-    let kept: Vec<RunSummary> = runs.into_iter().filter(|r| filter.matches(r)).collect();
-    let total = kept.len();
-    let mut older: Vec<RunSummary> = kept
-        .into_iter()
-        .filter(|run| before.is_none_or(|before| run.id.as_str() < before))
-        .collect();
-    let next = match limit {
-        Some(limit) if older.len() > limit => {
-            older.truncate(limit);
-            older.last().map(|run| run.id.clone())
+    let (mut total, mut more) = (0, false);
+    let mut older = Vec::new();
+    for run in runs.into_iter().filter(|r| filter.matches(r)) {
+        total += 1;
+        if before.is_some_and(|before| run.id.as_str() >= before) {
+            continue;
         }
-        _ => None,
+        if limit.is_some_and(|limit| older.len() >= limit) {
+            more = true;
+        } else {
+            older.push(run.clone());
+        }
+    }
+    let next = if more {
+        older.last().map(|run| run.id.clone())
+    } else {
+        None
     };
     Page {
         runs: older,
@@ -208,7 +213,7 @@ mod tests {
     #[test]
     fn the_runs_search_keeps_runs_by_words_verdict_plan_and_time() {
         let found = |filter: &Filter| {
-            let page = page(runs(), filter, None, None);
+            let page = page(&runs(), filter, None, None);
             let ids: Vec<String> = ids(&page).into_iter().map(Into::into).collect();
             (ids, page.total)
         };
@@ -262,7 +267,7 @@ mod tests {
         let pages = |filter: &Filter, limit: usize| {
             let (mut seen, mut before, mut count) = (Vec::new(), None::<String>, 0);
             loop {
-                let page = page(runs(), filter, before.as_deref(), Some(limit));
+                let page = page(&runs(), filter, before.as_deref(), Some(limit));
                 assert!(page.runs.len() <= limit);
                 count += 1;
                 seen.extend(ids(&page).into_iter().map(str::to_owned));
@@ -282,12 +287,12 @@ mod tests {
         let fixes = filter("fix", "", "", "", "");
         let fixed: Vec<String> = ["j", "h", "e", "c", "a"].map(str::to_owned).to_vec();
         assert_eq!(pages(&fixes, 2), (fixed, 3, 5));
-        let first = page(runs(), &Filter::default(), None, Some(4));
+        let first = page(&runs(), &Filter::default(), None, Some(4));
         assert_eq!(
             (ids(&first), first.next.as_deref()),
             (vec!["j", "i", "h", "g"], Some("700-g"))
         );
-        let gone = page(runs(), &Filter::default(), Some("000"), Some(4));
+        let gone = page(&runs(), &Filter::default(), Some("000"), Some(4));
         assert!(gone.runs.is_empty() && gone.next.is_none() && gone.total == 10);
     }
 }

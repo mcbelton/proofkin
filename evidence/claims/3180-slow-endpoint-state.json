@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "UI-SLOW-ENDPOINT-STATE-KEPT-3180",
+      "area": "ui",
+      "claim": "A slow web UI endpoint keeps its state (src/ui/cached.rs, issue #3180): a request answers at once from the last state worked out, with state_at_ms (when it was worked out, null while there is none yet) and state_refreshing (whether a refresh runs), and never waits for the slow work. The work runs on a blocking thread, one refresh at a time per endpoint: when the state has gone stale while pages ask for it, and on a change the server knows of (another follows a refresh that a change came during). A state set by an action that worked it out stays over an older refresh's, a refresh that panics ends, and a refresh that changes the state notifies the open pages. GET /api/tunnel uses it for what devtunnel user show says: it answers within 100 ms from the last answer, says ready: checking until the CLI first answered, refreshes in the background once a minute old (at once with ?refresh=1, the card's Check again), and sends a tunnel event when the answer changes, so the Remote access card shows Checking the devtunnel CLI… and then loads again; proofkin ui tunnel status waits for the first answer. While that refresh runs a devtunnel CLI that takes 2 s, 50 requests to /api/inbox sent at once each answer within 100 ms.",
+      "tests": [
+        "lib::ui::cached::a_request_answers_at_once_while_one_refresh_at_a_time_works_the_state_out",
+        "lib::ui::cached::a_stale_state_answers_until_its_refresh_ends_and_a_change_refreshes_it_again",
+        "lib::ui::cached::a_state_set_during_a_refresh_outlives_that_refresh_and_a_failed_one_ends",
+        "lib::ui::cached::an_action_waits_for_a_refresh_after_its_change_without_running_one_beside_it",
+        "ui::fifty_requests_answer_within_100_ms_while_the_tunnel_refresh_runs_a_slow_cli",
+        "ui::the_tunnel_status_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background",
+        "ui::the_remote_access_card_shows_each_state_and_offers_replace_for_a_wedged_tunnel"
+      ]
+    },
+    {
+      "id": "UI-SLOW-ENDPOINT-STATE-GITHUB-TRACKER-3180",
+      "area": "ui",
+      "claim": "GET /api/tracker and GET /api/github keep their slow state with src/ui/cached.rs (issue #3180). /api/tracker answers within 100 ms from what the trackers said when last read (signed in, the linked trackers' details and the runs waiting in each repository), with board_add worked out live, state_at_ms and state_refreshing, and with linked false and no runs while there is no state yet. /api/github answers within 100 ms with the profile's account, its repositories and their settings worked out live, and the GitHub CLI's accounts and each repository's task branches from the last read, with no accounts and no branches while there is none yet. Each refreshes in the background, one refresh at a time, once 30 s old and when the server knows of a change (a GitHub sign-in or grant, a settled run), and sends a github or tracker event when the state changes, so the GitHub and Tracker cards show Reading the task branches… or Reading the trackers… and then load again. Linking, unlinking and syncing a tracker, and deleting a task branch, wait before they answer for a refresh that began after their change, and run none beside it. While a refresh runs a GitHub CLI that takes 2 s a call, each request answers within 100 ms, a stale request answers the last state with its time, and the refresh then replaces it with what changed (a run opened since, a scope granted, the task branch of a repository linked since).",
+      "tests": [
+        "ui::the_tracker_state_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background",
+        "ui::the_github_state_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background",
+        "ui::the_tracker_card_lists_and_checks_runs_without_a_linked_tracker",
+        "ui::the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_link"
+      ]
+    }
+  ]
+}

@@ -8,6 +8,10 @@
 //! attempt's activity log, then the current one's).
 //! Nothing reaches the network, and an agent without the variable runs none.
 //!
+//! The web UI's performance fixture (`e2e/perf/`, issue #3185) streams task progress through
+//! them: [`push_progress`] has every stand-in connected to an agent report it on each task it
+//! is running for that agent, as the real progress path does.
+//!
 //! Anyone can derive a stand-in's secret key from its name (`TestPeer::key`), so only tests
 //! and a build with the `test-peers` cargo feature (off by default) have this module, and the
 //! stand-ins go only on a throwaway test profile: [`TestPeers::allow`] refuses a profile whose
@@ -25,8 +29,9 @@
 //! ] }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -36,8 +41,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::broadcast;
 
-use crate::protocol::{ALPN, Message, write_message};
+use crate::protocol::{ALPN, Message, Progress, write_message};
 use crate::{Agent, Profile, TrustedPeer};
 
 /// The variable that names the file of stand-in peers.
@@ -46,6 +52,35 @@ pub const ENV: &str = "PROOFKIN_TEST_PEERS";
 /// How often a stand-in sends its `messages` again, and dials the agent again if it isn't
 /// connected.
 const AGAIN: Duration = Duration::from_secs(15);
+
+/// The progress pushed to the stand-ins connected to each agent, by the agent's id (see
+/// [`push_progress`]).
+static PUSHES: LazyLock<Mutex<HashMap<EndpointId, broadcast::Sender<Progress>>>> =
+    LazyLock::new(Default::default);
+
+/// How many pushes a stand-in may fall behind before it skips the oldest.
+const PUSHES_BEHIND: usize = 256;
+
+fn pushes(agent: EndpointId) -> broadcast::Sender<Progress> {
+    PUSHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(agent)
+        .or_insert_with(|| broadcast::channel(PUSHES_BEHIND).0)
+        .clone()
+}
+
+/// Has every stand-in connected to agent `agent` report `progress` on each task it is running
+/// for it, as a `task_progress` message: the agent takes it as it takes any peer's progress.
+/// Returns how many stand-in connections it went to: 0 when none is connected to `agent`.
+pub fn push_progress(agent: EndpointId, progress: Progress) -> usize {
+    let sender = PUSHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&agent)
+        .cloned();
+    sender.map_or(0, |sender| sender.send(progress).unwrap_or(0))
+}
 
 /// The stand-in peers a file lists.
 #[derive(Debug, Clone, Deserialize)]
@@ -151,6 +186,7 @@ impl TestPeers {
     /// Connects the online stand-ins to `agent`, each from an endpoint of its own on
     /// loopback, and keeps them connected while the agent runs.
     pub async fn connect(&self, agent: &Agent) -> Result<()> {
+        let pushed = pushes(agent.id());
         for peer in self.peers.iter().filter(|p| p.online) {
             let endpoint = Endpoint::builder(presets::Minimal)
                 .secret_key(peer.key())
@@ -161,13 +197,15 @@ impl TestPeers {
                 .with_context(|| format!("binding test peer {}", peer.name))?;
             let accepting = endpoint.clone();
             let answering = peer.clone();
+            let pushed = pushed.clone();
             tokio::spawn(async move {
                 while let Some(incoming) = accepting.accept().await {
                     let peer = answering.clone();
                     let addr = accepting.addr();
+                    let pushes = pushed.subscribe();
                     tokio::spawn(async move {
                         if let Ok(conn) = incoming.await
-                            && let Err(e) = peer.serve(conn, addr).await
+                            && let Err(e) = peer.serve(conn, addr, pushes).await
                         {
                             eprintln!("test peer {}: {e:#}", peer.name);
                         }
@@ -264,8 +302,14 @@ impl TestPeer {
     }
 
     /// Talks with the agent on `conn` until it closes: hello, its messages (again every so
-    /// often), and an answer to each task.
-    async fn serve(&self, conn: Connection, addr: iroh::EndpointAddr) -> Result<()> {
+    /// often), an answer to each task, and the progress pushed to it (see [`push_progress`]) on
+    /// each task it is running.
+    async fn serve(
+        &self,
+        conn: Connection,
+        addr: iroh::EndpointAddr,
+        mut pushes: broadcast::Receiver<Progress>,
+    ) -> Result<()> {
         let (mut writer, reader) = conn.accept_bi().await?;
         let mut lines = BufReader::new(reader).lines();
         let Some(first) = lines.next_line().await? else {
@@ -277,6 +321,7 @@ impl TestPeer {
         write_message(&mut writer, &self.hello(addr)?).await?;
         let messages = self.messages()?;
         let mut again = tokio::time::interval(AGAIN);
+        let mut running = BTreeSet::new();
         loop {
             tokio::select! {
                 _ = again.tick() => {
@@ -287,7 +332,17 @@ impl TestPeer {
                 line = lines.next_line() => {
                     let Some(line) = line? else { return Ok(()) };
                     for answer in self.reply(&line)? {
+                        track(&mut running, &answer);
                         write_message(&mut writer, &answer).await?;
+                    }
+                }
+                pushed = pushes.recv() => {
+                    // Fallen behind: the next push is newer anyway.
+                    let Ok(progress) = pushed else { continue };
+                    for &task_id in &running {
+                        let progress = progress.clone();
+                        write_message(&mut writer, &Message::TaskProgress { task_id, progress })
+                            .await?;
                     }
                 }
             }
@@ -321,6 +376,20 @@ impl TestPeer {
             }],
             _ => Vec::new(),
         })
+    }
+}
+
+/// Keeps `running` the tasks a stand-in's answers leave running: progress starts or keeps one,
+/// and its result, a cancelled one's too, ends it.
+fn track(running: &mut BTreeSet<u64>, answer: &Message) {
+    match answer {
+        Message::TaskProgress { task_id, .. } => {
+            running.insert(*task_id);
+        }
+        Message::TaskResult { task_id, .. } => {
+            running.remove(task_id);
+        }
+        _ => {}
     }
 }
 
@@ -406,6 +475,43 @@ mod tests {
         assert_eq!(resources.memory_total, Some(32 << 30));
         assert_eq!(resources.cpu_percent, Some(37));
         assert!(!agent.peers().iter().any(|p| p.name == "old-laptop"));
+    }
+
+    /// Issue #3185: progress pushed for an agent reaches it from each stand-in connected to it,
+    /// on each task the stand-in is running for it, through the real progress path, after the
+    /// stand-in's own "Working on it"; a push for an agent no stand-in serves goes nowhere.
+    #[tokio::test]
+    async fn pushed_progress_reaches_the_agent_on_each_task_its_stand_ins_are_running() {
+        use crate::protocol::Phase;
+        let peers = TestPeers::parse(PEERS).unwrap();
+        let (agent, _events) = boss(&peers).await;
+        peers.connect(&agent).await.unwrap();
+        let builder = peers.peers[0].id();
+        until("builder-one connects", || {
+            agent.peers().iter().any(|p| p.id == builder)
+        })
+        .await;
+        let task = crate::llm::LlmTask::new(Provider::Copilot, "Build the login form");
+        let delegation = agent.send_task(builder, task, None).unwrap();
+        let (sent, mut texts) = tokio::sync::mpsc::unbounded_channel();
+        let running = tokio::spawn(delegation.finish(move |p| {
+            let _ = sent.send(p.text);
+        }));
+        async fn seen(texts: &mut tokio::sync::mpsc::UnboundedReceiver<String>, want: &str) {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while texts.recv().await.expect("the task still running") != want {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no progress {want:?} within a minute"));
+        }
+        seen(&mut texts, "Working on it").await;
+
+        let pushed = Progress::new(Phase::Running, "Editing src/login.rs (3 of 7)");
+        assert!(push_progress(agent.id(), pushed) >= 1);
+        seen(&mut texts, "Editing src/login.rs (3 of 7)").await;
+        let nobody = SecretKey::generate().public();
+        assert_eq!(push_progress(nobody, Progress::default()), 0);
+        running.abort();
     }
 
     /// Anyone can derive the stand-ins' keys, so a profile whose allowlist has a real peer

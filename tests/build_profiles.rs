@@ -1768,6 +1768,132 @@ fn the_ux_check_builds_its_test_agent_with_the_bundle_a_release_serves() {
     assert_eq!(pins(shard), [pinned[0].clone()], "{shard}");
 }
 
+/// Issue #3185: the web UI's performance check is ux.yml's perf job. It runs on the pull
+/// requests the UX check's paths take, on pushes to main, nightly and by hand, and never on a
+/// batch branch, while the UX check's jobs keep running on every event. It needs no job and no
+/// job needs it, and continue-on-error keeps its failure out of the workflow's result. It builds
+/// the test agent on the release's bundle and runs the perf spec alone, which adds its report to
+/// the job's summary; the spec's own failure fails nothing, and the next step judges what it
+/// saved, so the job fails only on a missed fail budget. Then it turns the missed budgets into
+/// annotations and uploads results.json and summary.md. Nightly and by hand only, it runs the
+/// check's own tests on two regressions, whose failure only warns.
+#[test]
+fn the_perf_check_runs_on_ui_pull_requests_main_and_nightly_and_never_blocks_the_ux_check() {
+    let ux = workflow("ux.yml");
+    let perf = job(&ux, "perf");
+
+    let condition = job_block(perf, "if").join(" ");
+    let text = |value: &str| Value::Text(value.to_string());
+    for (what, name, git_ref, runs) in [
+        ("a pull request", "pull_request", "refs/pull/5/merge", true),
+        ("a push to main", "push", "refs/heads/main", true),
+        ("the nightly run", "schedule", "refs/heads/main", true),
+        (
+            "a run by hand",
+            "workflow_dispatch",
+            "refs/heads/topic",
+            true,
+        ),
+        (
+            "a push to a batch branch",
+            "push",
+            "refs/heads/proofkin/queue/7",
+            false,
+        ),
+    ] {
+        let context = HashMap::from([
+            ("github.event_name", text(name)),
+            ("github.ref", text(git_ref)),
+        ]);
+        assert_eq!(holds(&condition, &context, false), runs, "perf on {what}");
+    }
+    assert!(!job(&ux, "ux-shard").contains("\n    if:"));
+    assert!(job(&ux, "ux").contains("\n    if: always()\n"));
+
+    // Apart from the UX check: it waits for no job, no job waits for it, and its failure
+    // doesn't fail the workflow a release waits for.
+    assert!(!perf.contains("\n    needs:"), "{perf}");
+    assert!(
+        ux.lines()
+            .filter(|line| line.trim_start().starts_with("needs:"))
+            .all(|line| !line.contains("perf")),
+        "{ux}"
+    );
+    assert!(perf.contains("\n    continue-on-error: true\n"), "{perf}");
+    assert_eq!(job_block(perf, "permissions"), ["contents: read"], "{perf}");
+
+    // The release's bundle, the test agent and the spec, in that order.
+    assert_eq!(
+        job_block(perf, "env"),
+        ["PROOFKIN_UI_BUNDLE: target/ui-bundle"]
+    );
+    let at = |step: &str| {
+        perf.find(step)
+            .unwrap_or_else(|| panic!("{step:?} in {perf}"))
+    };
+    let bundle = at("        run: node scripts/bundle-ui.mjs \"$PROOFKIN_UI_BUNDLE\"\n");
+    let build = at("        run: cargo build --locked --features test-peers\n");
+    // The check alone, whose own failure only the next step's judging turns into the job's.
+    let spec = at(
+        "- name: Run the performance check\n        continue-on-error: true\n        \
+         working-directory: e2e\n        run: npx playwright test -c perf --project perf\n",
+    );
+    let annotate = at("- name: Annotate the missed budgets\n        if: ${{ !cancelled() }}\n");
+    let upload = at("- name: Upload the performance report\n        if: always()\n");
+    let regressions = at("- name: Test the check on two regressions\n");
+    assert!(
+        bundle < build
+            && build < spec
+            && spec < annotate
+            && annotate < upload
+            && upload < regressions,
+        "{perf}"
+    );
+    assert!(
+        perf[annotate..upload]
+            .contains("node perf/report.mjs perf-report/results.json --annotate\n"),
+        "{perf}"
+    );
+    assert!(
+        perf[upload..regressions].contains(
+            "          name: perf-report\n          path: |\n            \
+             e2e/perf-report/results.json\n            e2e/perf-report/summary.md\n"
+        ),
+        "{perf}"
+    );
+    // The check's own tests: nightly and by hand only, and a failure there only warns.
+    let tests = &perf[regressions..];
+    let (_, condition) = tests
+        .split_once("        if: >-\n")
+        .unwrap_or_else(|| panic!("the regressions step's if in {tests}"));
+    let when = condition
+        .lines()
+        .take_while(|line| line.starts_with("          "))
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (name, runs) in [
+        ("pull_request", false),
+        ("push", false),
+        ("schedule", true),
+        ("workflow_dispatch", true),
+    ] {
+        let context = HashMap::from([("github.event_name", text(name))]);
+        assert_eq!(holds(&when, &context, false), runs, "regressions on {name}");
+        assert!(!holds(&when, &context, true), "regressions once cancelled");
+    }
+    assert!(
+        tests.contains("if npx playwright test -c perf --project regressions; then\n"),
+        "{tests}"
+    );
+    assert!(!tests.contains("exit 1"), "{tests}");
+    let spec_file = repo_file("e2e/perf/perf.spec.mjs");
+    assert!(
+        spec_file.contains("verdicts, { summary: true });"),
+        "the spec adds its report to the job's summary"
+    );
+}
+
 /// What a report-failure job runs right before it opens its issue (#1877): the `P0` label,
 /// made if the repository lacks it.
 const P0_LABEL: &str = "gh label create P0 --repo \"$GITHUB_REPOSITORY\" --color B60205 \

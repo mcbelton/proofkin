@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-API-INDEX",
+      "area": "web ui",
+      "claim": "GET /api/runs answers from an index of the profile's saved runs (#3180), each run's summary as the endpoint returns it, not a read of every run record. The index reads every record once, in a blocking thread the web UI starts with, and is updated when a run is saved, first or again with another state, and when a run's folder appears or is removed. With a limit it copies only that many records from the index, in the order the scan gave; without one it returns the same records, fields and order the scan did. The handler makes its answer off the server's async workers. With 1,000 kept runs, GET /api/runs?limit=20 answers within 100 ms.",
+      "tests": [
+        "lib::runs::index::the_runs_index_answers_the_records_the_scan_did_with_and_without_a_limit",
+        "lib::runs::index::the_runs_index_follows_a_runs_creation_state_change_and_removal",
+        "lib::runs::index::a_run_saved_before_the_runs_index_is_built_shows_as_saved",
+        "ui::the_runs_list_answers_20_of_1000_kept_runs_within_100_ms"
+      ]
+    }
+  ]
+}
