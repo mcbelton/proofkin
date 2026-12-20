@@ -1261,7 +1261,7 @@ function rereadKept(reread) {
             // Tried again below while a copy it reads is behind.
           }
         } while (run.again && behind());
-        if (tries >= retries || authLost || !behind()) break;
+        if (tries >= retries || !behind() || authLost) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs * 2 ** tries, retryMaxMs)));
       }
     } finally {
