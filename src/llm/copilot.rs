@@ -227,7 +227,9 @@ impl SandboxSupport {
 /// (where the backend enforces it) can't read the home folder's credential stores or
 /// Cargo's credential files. Of the Rust toolchain they may read what the CLI grants
 /// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files, the
-/// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself. On
+/// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself: each
+/// in its home as named and, where the home is a link (a junction to a Dev Drive, #3343), in
+/// the folder it leads to, whose path Windows' sandbox checks. On
 /// Windows they may also read and run, not write, the folders in Visual Studio and Windows Kits
 /// of the MSVC linker and C compiler, and those the MSVC environment of a developer prompt that
 /// the Copilot CLI starts with names (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`),
@@ -294,7 +296,9 @@ fn sandbox_policy(
 /// whose shell runs in the sandbox, the model may also read, not write, the sources of its
 /// project's dependencies that the sandbox lets the shell read
 /// ([`RustToolchain::dependency_sources`], under the same denials): with its read and search
-/// tools, and in the paths its commands name.
+/// tools, and in the paths its commands name. And its commands may name the programs of the
+/// toolchain the sandbox lets the shell run by their full paths
+/// ([`RustToolchain::program_folders`]: `rustfmt.exe` in a toolchain's `bin`, say).
 fn task_workspace(
     dir: &Path,
     access: Access,
@@ -305,8 +309,11 @@ fn task_workspace(
     if access < Access::Full {
         return Ok(workspace);
     }
-    let sources = rust.dependency_sources(&denied_paths(secrets, rust));
-    Ok(workspace.with_readable(&sources))
+    let denied = denied_paths(secrets, rust);
+    let sources = rust.dependency_sources(&denied);
+    Ok(workspace
+        .with_readable(&sources)
+        .with_programs(&rust.program_folders(&denied)))
 }
 
 /// The temp folder that the shell commands of a task in `workspace` at `access` get
@@ -2419,6 +2426,121 @@ mod tests {
             let access = Access::WorkspaceWrite;
             let ws = task_workspace(dir.path(), access, vec![ssh.clone()], &rust).unwrap();
             assert!(refusal(access, &ws, Some(&Read), &read(&path)).is_some());
+        }
+    }
+
+    /// #3343: on a Windows worker whose `~\.cargo` and `~\.rustup` are junctions into a Dev
+    /// Drive, with `CARGO_HOME` and `RUSTUP_HOME` unset, the sandbox reads the toolchain by the
+    /// junctions' targets too, which it checks access on, and never Cargo's home; Cargo's
+    /// credentials are denied by both paths. A shell command may run a toolchain's program by
+    /// its full path, by either path, but not name the homes.
+    #[cfg(windows)]
+    #[test]
+    fn toolchain_homes_that_are_junctions_are_read_by_their_targets_and_their_programs_run() {
+        let (home, drive, dir) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (cargo_target, rustup_target) =
+            (drive.path().join("cargo"), drive.path().join("rustup"));
+        let toolchain_bin = Path::new(r"toolchains\stable-x86_64-pc-windows-msvc\bin");
+        for folder in [cargo_target.join("bin"), rustup_target.join(toolchain_bin)] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for file in [
+            cargo_target.join(r"bin\cargo.exe"),
+            cargo_target.join("config.toml"),
+            cargo_target.join("credentials.toml"),
+            rustup_target.join(toolchain_bin).join("rustfmt.exe"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        let (cargo, rustup) = (home.path().join(".cargo"), home.path().join(".rustup"));
+        crate::work_drive::copy::junction(&cargo_target, &cargo).unwrap();
+        crate::work_drive::copy::junction(&rustup_target, &rustup).unwrap();
+        let real = |path: &Path| {
+            let real = std::fs::canonicalize(path).unwrap();
+            PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"))
+        };
+        let (real_cargo, real_rustup) = (real(&cargo_target), real(&rustup_target));
+        let ssh = home.path().join(".ssh");
+
+        let rust = RustToolchain::locate(None, None, Some(home.path()));
+        for deny_secrets in [true, false] {
+            let config = sandbox_policy(
+                deny_secrets,
+                vec![ssh.clone()],
+                &rust,
+                &BuildTools::default(),
+            );
+            let config = serde_json::to_value(config).unwrap();
+            assert_eq!(
+                policy_paths(&config, "readonlyPaths"),
+                [
+                    cargo.join("config.toml"),
+                    real_cargo.join("config.toml"),
+                    rustup.clone(),
+                    real_rustup.clone(),
+                ],
+                "Cargo's config and Rustup's home by both paths, never Cargo's home"
+            );
+            let denied = policy_paths(&config, "deniedPaths");
+            match deny_secrets {
+                true => assert_eq!(
+                    denied,
+                    [
+                        ssh.clone(),
+                        cargo.join("credentials.toml"),
+                        real_cargo.join("credentials.toml"),
+                    ]
+                ),
+                false => assert!(denied.is_empty()),
+            }
+        }
+
+        let ws = task_workspace(dir.path(), Access::Full, vec![ssh.clone()], &rust).unwrap();
+        let shell = |path: &Path, args: &str| {
+            let path = path.to_string_lossy().into_owned();
+            json!({
+                "kind": "shell",
+                "fullCommandText": format!("{path} {args}"),
+                "possiblePaths": [&path],
+                "possibleUrls": [],
+            })
+        };
+        for rustfmt in
+            [&rustup, &real_rustup].map(|root| root.join(toolchain_bin).join("rustfmt.exe"))
+        {
+            let run = shell(&rustfmt, r"--edition 2024 --check src\lib.rs");
+            assert_eq!(
+                refusal(Access::Full, &ws, Some(&Shell), &run),
+                None,
+                "{run}"
+            );
+        }
+        for cargo_exe in [&cargo, &real_cargo].map(|root| root.join(r"bin\cargo.exe")) {
+            let run = shell(&cargo_exe, "--version");
+            assert_eq!(
+                refusal(Access::Full, &ws, Some(&Shell), &run),
+                None,
+                "{run}"
+            );
+        }
+        for path in [
+            cargo.clone(),
+            real_cargo.clone(),
+            rustup.clone(),
+            real_rustup.clone(),
+            cargo.join("credentials.toml"),
+            real_cargo.join("credentials.toml"),
+            rustup.join(toolchain_bin),
+        ] {
+            let run = shell(Path::new("dir"), &path.to_string_lossy());
+            assert!(
+                refusal(Access::Full, &ws, Some(&Shell), &run).is_some(),
+                "{run} should be refused"
+            );
         }
     }
 
