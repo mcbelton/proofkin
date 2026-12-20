@@ -709,7 +709,8 @@ fn arg_of(path: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Sandbox {
     /// Linux: Bubblewrap, the `bwrap` at this path: a network and process IDs of their own, and
-    /// the filesystem read-only but for the scratch folder.
+    /// the filesystem read-only but for the scratch folder, with the folders that hold sockets
+    /// that would let a hook out hidden, empty and read-only (see [`hidden_folders`]).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Bubblewrap(PathBuf),
     /// macOS: Seatbelt, through the `sandbox-exec` at this path, with [`SEATBELT_PROFILE`].
@@ -742,8 +743,15 @@ impl Sandbox {
         let text = |p: &Path| p.to_string_lossy().into_owned();
         let mut wrapped = match self {
             Sandbox::Bubblewrap(bwrap) => {
-                let scratch =
-                    text(&std::path::absolute(scratch).unwrap_or_else(|_| scratch.to_owned()));
+                let absolute = std::path::absolute(scratch).unwrap_or_else(|_| scratch.to_owned());
+                // A folder in the scratch folder needs no hiding: the scratch folder's bind
+                // would show it again.
+                let real = std::fs::canonicalize(scratch).unwrap_or_else(|_| absolute.clone());
+                let hidden: Vec<PathBuf> = hidden_folders()
+                    .into_iter()
+                    .filter(|folder| !folder.starts_with(&real))
+                    .collect();
+                let scratch = text(&absolute);
                 let work = text(&std::path::absolute(work).unwrap_or_else(|_| work.to_owned()));
                 let mut words = vec![text(bwrap)];
                 words.extend(
@@ -760,15 +768,28 @@ impl Sandbox {
                         "/dev",
                         "--proc",
                         "/proc",
-                        "--bind",
-                        &scratch,
-                        &scratch,
-                        "--chdir",
-                        &work,
-                        "--",
                     ]
                     .map(str::to_owned),
                 );
+                // Hidden before the scratch folder's bind, so it stays writable in a hidden
+                // folder, and made read-only after it, as the rest is. Outer folders come
+                // first, so a folder in /run/media is hidden again once /run/media is shown.
+                for folder in &hidden {
+                    words.extend(["--tmpfs".to_owned(), text(folder)]);
+                    if folder == Path::new("/run") {
+                        for (target, link) in run_links() {
+                            words.extend(["--symlink".to_owned(), target, link]);
+                        }
+                        if let Some(media) = run_media() {
+                            words.extend(["--ro-bind".to_owned(), text(media), text(media)]);
+                        }
+                    }
+                }
+                words.extend(["--bind", &scratch, &scratch].map(str::to_owned));
+                for folder in &hidden {
+                    words.extend(["--remount-ro".to_owned(), text(folder)]);
+                }
+                words.extend(["--chdir", &work, "--"].map(str::to_owned));
                 words
             }
             Sandbox::Seatbelt(exec) => {
@@ -788,6 +809,170 @@ impl Sandbox {
         wrapped.extend(argv.iter().cloned());
         wrapped
     }
+}
+
+/// The folders Bubblewrap hides from the hooks, each behind an empty tmpfs it then makes
+/// read-only (#3362): a read-only bind doesn't stop a connect to a Unix socket, and some
+/// sockets would let a hook out of the sandbox. They are the folders that hold those sockets:
+/// - /run, and /var/run where it is a folder of its own: the system's D-Bus, systemd, Docker,
+///   containerd, Podman and libvirt, WSL's interop with Windows, the secrets containers mount
+///   there, and every user's runtime folder;
+/// - `$XDG_RUNTIME_DIR`, wherever it is: the session's D-Bus and systemd, Wayland, audio, SSH
+///   and GPG agents, editors' servers, and rootless Docker and Podman;
+/// - /tmp/.X11-unix (X11) and /mnt/wslg (WSLg's X11, Wayland and audio);
+/// - the terminal multiplexers' and editors' folders in /tmp: tmux's (or in `$TMUX_TMPDIR`),
+///   screen's (or `$SCREENDIR`), Zellij's and Emacs's, whose servers run what they are sent;
+/// - rootless Podman's folders in /tmp, which it uses when the worker has no runtime folder;
+/// - the folders of the sockets `$SSH_AUTH_SOCK`, `$DOCKER_HOST` and `$CONTAINER_HOST` name;
+/// - in the home folder, ~/.ssh (SSH's shared connections), ~/.gnupg and `$GNUPGHOME`
+///   (gpg-agent), and Docker Desktop's, Colima's, Lima's and Rancher Desktop's folders;
+/// - LXD's and Incus's folders.
+///
+/// Each is hidden where it is a folder, under its real path (see [`to_hide`]). Of /run, the
+/// sandbox keeps the links directly in it (see [`run_links`]) and, read-only, the drives
+/// mounted in /run/media (see [`run_media`]), where the folders above stay hidden.
+fn hidden_folders() -> Vec<PathBuf> {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut candidates: Vec<PathBuf> = [
+        "/run",
+        "/var/run",
+        "/tmp/.X11-unix",
+        "/mnt/wslg",
+        "/tmp/screens",
+        "/var/lib/lxd",
+        "/var/snap/lxd/common/lxd",
+        "/var/lib/incus",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    let named = ["XDG_RUNTIME_DIR", "SCREENDIR", "GNUPGHOME"];
+    candidates.extend(named.into_iter().filter_map(var));
+    if let Some(uid) = user_id() {
+        let tmux = format!("tmux-{uid}");
+        candidates.extend(var("TMUX_TMPDIR").map(|folder| folder.join(&tmux)));
+        let names = [
+            tmux,
+            format!("zellij-{uid}"),
+            format!("emacs{uid}"),
+            format!("podman-run-{uid}"),
+            format!("storage-run-{uid}"),
+        ];
+        candidates.extend(names.map(|name| Path::new("/tmp").join(name)));
+    }
+    let mut sockets: Vec<PathBuf> = var("SSH_AUTH_SOCK").into_iter().collect();
+    for name in ["DOCKER_HOST", "CONTAINER_HOST"] {
+        let url = std::env::var(name).unwrap_or_default();
+        sockets.extend(url.strip_prefix("unix://").map(PathBuf::from));
+    }
+    candidates.extend(
+        sockets
+            .iter()
+            .filter_map(|socket| socket.parent().map(Path::to_owned)),
+    );
+    let home = var("HOME");
+    if let Some(home) = &home {
+        let folders = [
+            ".ssh",
+            ".gnupg",
+            ".docker/desktop",
+            ".docker/run",
+            ".colima",
+            ".lima",
+            ".rd",
+        ];
+        candidates.extend(folders.map(|folder| home.join(folder)));
+    }
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    // A relative path from the environment would be found from the agent's own folder.
+    let candidates = candidates.into_iter().filter(|folder| folder.is_absolute());
+    to_hide(candidates, home.as_deref(), run_media(), |folder| {
+        std::fs::canonicalize(folder)
+            .ok()
+            .filter(|real| real.is_dir())
+    })
+}
+
+/// Which of folders `candidates` to hide, each under the real path `real` finds for it, if it
+/// is a folder, outer folders first. Never /, /tmp, nor a folder that holds the home folder
+/// `home`, whose files (the worker's pre-commit cache among them) the hooks read; and each
+/// folder once, none of them in another, which would cover it and fail its remount. The
+/// sandbox shows folder `shown` (/run/media) again in the folder that holds it (/run), so a
+/// folder in `shown` isn't hidden with that one: it is hidden on its own, after it.
+fn to_hide(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    home: Option<&Path>,
+    shown: Option<&Path>,
+    real: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    // Whether hiding folder `outer` hides `inner`.
+    let hides = |outer: &Path, inner: &Path| {
+        inner.starts_with(outer)
+            && !shown.is_some_and(|shown| {
+                shown != outer && shown.starts_with(outer) && inner.starts_with(shown)
+            })
+    };
+    let mut hidden: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        let Some(folder) = real(&candidate) else {
+            continue;
+        };
+        let kept = folder.parent().is_none()
+            || folder == Path::new("/tmp")
+            || home.is_some_and(|home| hides(&folder, home));
+        if kept || hidden.iter().any(|h| hides(h, &folder)) {
+            continue;
+        }
+        hidden.retain(|h| !hides(&folder, h));
+        hidden.push(folder);
+    }
+    hidden.sort_by_key(|folder| folder.components().count());
+    hidden
+}
+
+/// /run/media, where drives are mounted, if it is a folder: the sandbox shows it again,
+/// read-only, in the /run it hides. Drives hold no service's sockets, and may hold the step's
+/// folder.
+fn run_media() -> Option<&'static Path> {
+    let media = Path::new("/run/media");
+    std::fs::symlink_metadata(media)
+        .is_ok_and(|meta| meta.is_dir())
+        .then_some(media)
+}
+
+/// The worker's user ID, which tmux, Zellij, Emacs and Podman name their folders in /tmp after.
+#[cfg(unix)]
+fn user_id() -> Option<u32> {
+    // SAFETY: getuid takes nothing, returns a number and can't fail.
+    Some(unsafe { libc::getuid() })
+}
+
+/// Elsewhere there are no such folders to hide.
+#[cfg(not(unix))]
+fn user_id() -> Option<u32> {
+    None
+}
+
+/// The links directly in /run, as (target, link), which the sandbox makes again in its empty
+/// /run: NixOS and Guix keep the system's programs behind /run/current-system. A link shows no
+/// more than the sandbox shows at its target.
+fn run_links() -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir("/run") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| {
+            let target = std::fs::read_link(entry.path()).ok()?;
+            let link = Path::new("/run").join(entry.file_name());
+            Some((target.to_str()?.to_owned(), link.to_str()?.to_owned()))
+        })
+        .collect()
 }
 
 /// The OS sandbox this worker runs the hooks in, with no network and writing nowhere but the
@@ -1498,13 +1683,20 @@ async fn prepare(
             return Ok(Prepared::Done(false, lines.join("\n")));
         }
     };
-    // Their temp and cache folders are the scratch folder's: the sandbox lets them write
-    // nowhere else.
+    // Their temp, cache and runtime folders are the scratch folder's: the sandbox lets them
+    // write nowhere else, and hides the worker's runtime folder (see `hidden_folders`).
     let temp = scratch.join("tmp");
     let cache = scratch.join("cache");
-    for folder in [&temp, &cache] {
+    let runtime = scratch.join("run");
+    for folder in [&temp, &cache, &runtime] {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", runtime.display()))?;
     }
     let temp = temp.to_string_lossy().into_owned();
     let mut scratch_env: Vec<(String, String)> = ["TMPDIR", "TMP", "TEMP"]
@@ -1514,6 +1706,10 @@ async fn prepare(
     scratch_env.push((
         "XDG_CACHE_HOME".to_owned(),
         cache.to_string_lossy().into_owned(),
+    ));
+    scratch_env.push((
+        "XDG_RUNTIME_DIR".to_owned(),
+        runtime.to_string_lossy().into_owned(),
     ));
     // lefthook reads its config, and hooks run the repository's scripts, from the repository
     // they run in: the copy gets the base commit's, and none the base commit hasn't.
@@ -2667,6 +2863,235 @@ mod tests {
             "a filter the hook set ran outside the sandbox"
         );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// Issue #3362: Bubblewrap hides each folder that holds sockets once, under its real path,
+    /// none of them in another, whose mount would cover it, and never /, /tmp or a folder that
+    /// holds the home folder, which the hooks read.
+    #[test]
+    fn bubblewrap_hides_socket_folders_once_each_by_real_path_never_root_tmp_or_home() {
+        let real = |folder: &Path| {
+            let real = match folder.to_str().unwrap() {
+                "/var/run" => "/run",
+                "/tmp/.X11-unix" => "/mnt/wslg/.X11-unix",
+                "/missing" => return None,
+                other => other,
+            };
+            Some(PathBuf::from(real))
+        };
+        let candidates = [
+            "/run",
+            "/var/run",
+            "/tmp/.X11-unix",
+            "/run/user/1000",
+            "/home/u/.gnupg",
+            "/mnt/wslg",
+            "/home/u/.gnupg",
+            "/home/u",
+            "/home",
+            "/tmp",
+            "/",
+            "/missing",
+        ]
+        .map(PathBuf::from);
+
+        let hidden = to_hide(candidates, Some(Path::new("/home/u")), None, real);
+        assert_eq!(
+            hidden,
+            ["/run", "/mnt/wslg", "/home/u/.gnupg"].map(PathBuf::from)
+        );
+    }
+
+    /// Issue #3362: Bubblewrap shows /run/media again in the /run it hides, so a folder that
+    /// holds sockets there, such as ~/.gnupg in a home folder on a drive, is hidden on its own,
+    /// after /run. /run is hidden though it holds that home folder; /run/media isn't.
+    #[test]
+    fn bubblewrap_hides_socket_folders_in_run_media_which_it_shows_again() {
+        let home = Path::new("/run/media/u/drive/home");
+        let media = Some(Path::new("/run/media"));
+        let same = |folder: &Path| Some(folder.to_owned());
+        let candidates = [
+            "/run/media/u/drive/home/.gnupg",
+            "/run",
+            "/run/user/1000",
+            "/run/media/u/drive/home/.gnupg/private",
+            "/run/media/u/drive/home",
+        ]
+        .map(PathBuf::from);
+
+        let hidden = to_hide(candidates, Some(home), media, same);
+        assert_eq!(
+            hidden,
+            ["/run", "/run/media/u/drive/home/.gnupg"].map(PathBuf::from)
+        );
+        let hidden = to_hide([PathBuf::from("/run/media")], Some(home), media, same);
+        assert!(hidden.is_empty(), "{hidden:?}");
+    }
+
+    /// Issue #3362: under Bubblewrap a hook can't connect to a Unix socket in a folder the
+    /// sandbox hides, though the worker connects to each: the sockets it listens on in
+    /// `$XDG_RUNTIME_DIR`, /run/lock, /tmp/.X11-unix, tmux's folder, ~/.gnupg and
+    /// ~/.docker/desktop, of those there, and the system's D-Bus, journal and Docker sockets
+    /// the worker reaches. The hidden folders are read-only; the scratch folder, in one of them
+    /// where the worker can run a program there, stays writable, with the hook's own
+    /// `XDG_RUNTIME_DIR` in it. Skips where Bubblewrap can't start a sandbox at all, or Python
+    /// isn't there to connect, and fails where it starts one but not the check's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_hook_in_bubblewrap_cant_connect_to_sockets_in_the_folders_it_hides() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let sandbox = match isolation() {
+            Ok(sandbox) => sandbox,
+            Err(why) => {
+                let plain = std::process::Command::new("bwrap")
+                    .args([
+                        "--die-with-parent",
+                        "--new-session",
+                        "--unshare-net",
+                        "--unshare-pid",
+                        "--unshare-ipc",
+                        "--ro-bind",
+                        "/",
+                        "/",
+                        "--dev",
+                        "/dev",
+                        "--proc",
+                        "/proc",
+                        "true",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                assert!(
+                    !plain.is_ok_and(|status| status.success()),
+                    "Bubblewrap starts a sandbox here, but not the check's: {why}"
+                );
+                eprintln!("skipped: {why}");
+                return;
+            }
+        };
+        let python = std::process::Command::new("python3")
+            .args(["-c", "pass"])
+            .status();
+        if !python.is_ok_and(|status| status.success()) {
+            eprintln!("skipped: python3, which the hook connects with, isn't there");
+            return;
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|folder| !folder.is_empty())
+            .map(PathBuf::from);
+        let mut folders: Vec<PathBuf> = runtime.iter().cloned().collect();
+        folders.extend(user_id().map(|uid| PathBuf::from(format!("/run/user/{uid}"))));
+        folders.dedup();
+        folders.extend(["/run/lock", "/tmp/.X11-unix"].map(PathBuf::from));
+        folders.extend(user_id().map(|uid| PathBuf::from(format!("/tmp/tmux-{uid}"))));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            folders.extend([home.join(".gnupg"), home.join(".docker/desktop")]);
+        }
+        let mut sockets = Vec::new();
+        for folder in &folders {
+            let listening = tempfile::Builder::new()
+                .prefix("proofkin-hooks-test-")
+                .suffix(".sock")
+                .make_in(folder, |path| UnixListener::bind(path));
+            match listening {
+                Ok(socket) => sockets.push(socket),
+                Err(error) => eprintln!("not covered: {}: {error}", folder.display()),
+            }
+        }
+        let mut paths: Vec<String> = sockets.iter().map(|s| arg_of(s.path())).collect();
+        for path in &paths {
+            UnixStream::connect(path)
+                .unwrap_or_else(|error| panic!("control: connecting to {path} failed: {error}"));
+        }
+        for system in [
+            "/run/dbus/system_bus_socket",
+            "/run/systemd/journal/stdout",
+            "/run/docker.sock",
+        ] {
+            match UnixStream::connect(system) {
+                Ok(_) => paths.push(system.to_owned()),
+                Err(error) => eprintln!("not covered: {system}: {error}"),
+            }
+        }
+        if paths.is_empty() {
+            eprintln!("skipped: the worker connects to no socket in a folder the sandbox hides");
+            return;
+        }
+        // The scratch folder in a hidden folder, where the worker can run the copy's hooks.
+        let in_hidden = runtime
+            .into_iter()
+            .chain([PathBuf::from("/tmp/.X11-unix")])
+            .find_map(|folder| {
+                let root = tempfile::tempdir_in(folder).ok()?;
+                let probe = root.path().join("probe.sh");
+                write(root.path(), "probe.sh", "#!/bin/sh\n");
+                let runs = std::process::Command::new(&probe)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                std::fs::remove_file(&probe).unwrap();
+                runs.then_some(root)
+            });
+        let root = in_hidden.unwrap_or_else(|| {
+            eprintln!("not covered: a scratch folder in a hidden folder");
+            tempfile::tempdir().unwrap()
+        });
+
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let quoted: Vec<String> = paths.iter().map(|path| format!("'{path}'")).collect();
+        let hook = format!(
+            "#!/bin/sh\n\
+             echo \"runtime=$XDG_RUNTIME_DIR\"\n\
+             if echo x > \"$XDG_RUNTIME_DIR/written\"; then echo runtime=writable; fi\n\
+             if (echo x > /run/hooks-test) 2> /dev/null; then echo hidden=written; \
+             else echo hidden=read-only; fi\n\
+             python3 -c 'import socket, sys; [print((\"reached \" if \
+             socket.socket(socket.AF_UNIX).connect_ex(p) == 0 else \"unreachable \") + p) \
+             for p in sys.argv[1:]]' {}\n\
+             exit 1\n",
+            quoted.join(" ")
+        );
+        let base = repo_at(
+            dir,
+            &[("a.txt", "a\n"), (".githooks/pre-commit", &hook)],
+            Some(".githooks"),
+        );
+        write(dir, "a.txt", "b\n");
+
+        let result = run_hooks_in(
+            Ok(sandbox),
+            dir,
+            &base,
+            root.path(),
+            None,
+            Duration::from_secs(120),
+            &[],
+        )
+        .await;
+        let output = &result.output;
+        assert!(!result.passed, "{output}");
+        let runtime_line = format!("runtime={}", arg_of(root.path()));
+        for said in [
+            runtime_line.as_str(),
+            "runtime=writable",
+            "hidden=read-only",
+        ] {
+            assert!(output.contains(said), "{said:?} not in {output}");
+        }
+        for path in &paths {
+            let unreachable = format!("unreachable {path}");
+            assert!(
+                output.contains(&unreachable),
+                "{unreachable:?} not in {output}"
+            );
+        }
+        assert!(
+            !output.contains("reached /"),
+            "a hook reached a socket: {output}"
+        );
     }
 
     /// Issue #2523: scripts only in a clone's `.git/hooks` aren't the repository's hook setup,

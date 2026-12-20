@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "HOOKS-SANDBOX-HIDES-SOCKETS",
+      "area": "checks",
+      "claim": "On Linux, the hooks check's Bubblewrap sandbox hides each folder that holds sockets which would let a hook out behind an empty, read-only tmpfs: /run (and /var/run where it is a folder of its own), $XDG_RUNTIME_DIR wherever it is, /tmp/.X11-unix and /mnt/wslg, tmux's, screen's, Zellij's and Emacs's folders, rootless Podman's /tmp/podman-run-$UID and /tmp/storage-run-$UID, the folders of the sockets $SSH_AUTH_SOCK, $DOCKER_HOST and $CONTAINER_HOST name, ~/.ssh, ~/.gnupg (or $GNUPGHOME), Docker Desktop's, Colima's, Lima's and Rancher Desktop's folders in the home folder, and LXD's and Incus's, so a hook can't connect to the system's or the session's D-Bus, systemd, Docker or Podman, X11 or Wayland, a terminal multiplexer, or the SSH or GPG agent to leave the sandbox, though a read-only bind wouldn't stop it. Each folder is hidden once, by its real path, outer folders first, and never /, /tmp or a folder that holds the home folder; /run keeps its links (NixOS's /run/current-system) and, read-only, /run/media, in which such a folder, such as ~/.gnupg in a home folder on a drive, is hidden again on its own, and /run is hidden though it holds that home folder. A hook can't connect to a Unix socket listening in $XDG_RUNTIME_DIR, /run/user/$UID, /run/lock, /tmp/.X11-unix, /tmp/tmux-$UID, ~/.gnupg or ~/.docker/desktop where the test can listen there, nor to the system's D-Bus, journal or Docker socket where they answer, though the worker connects to each; it can't write in hidden /run; and its own XDG_RUNTIME_DIR, a folder in the scratch folder, stays writable even when the scratch folder lies inside a hidden folder. The test fails where Bubblewrap starts a plain sandbox but not the check's, and skips where Bubblewrap can't start or python3 is missing; sockets in other folders, AF_VSOCK, folders made after the hooks start, and macOS's Mach services and terminal stay reachable, as docs/trust.md says (issue #3362).",
+      "tests": [
+        "lib::hooks_check::bubblewrap_hides_socket_folders_once_each_by_real_path_never_root_tmp_or_home",
+        "lib::hooks_check::bubblewrap_hides_socket_folders_in_run_media_which_it_shows_again",
+        {"test": "lib::hooks_check::a_hook_in_bubblewrap_cant_connect_to_sockets_in_the_folders_it_hides", "os": "unix"}
+      ]
+    }
+  ]
+}

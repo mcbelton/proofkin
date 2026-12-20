@@ -125,13 +125,25 @@ jobs:
             exit 1
           fi
           for try in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev bubblewrap; then
               exit 0
             fi
             if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
           done
           show_sources
           exit 1
+      # The hooks check runs hooks under Bubblewrap, which needs unprivileged user namespaces:
+      # Ubuntu 24.04 restricts them through AppArmor (#3362). Bubblewrap must then start a
+      # sandbox, so the hooks check's sandbox tests run here rather than skip.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if ! bwrap --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc true; then
+            echo "::error::Bubblewrap can't start a sandbox, so the hooks check's sandbox tests would skip"
+            exit 1
+          fi
       # When memory and half the swap run out, earlyoom ends the biggest build or test process
       # (rustc, the linker, a test binary), so the run fails with a log rather than the machine
       # stopping (#3190). It leaves the runner's own processes alone by name, and the runner
