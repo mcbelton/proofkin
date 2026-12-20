@@ -5,6 +5,7 @@
 //   hosts.log     "ID PID" for each `devtunnel host` started
 // and that steer it:
 //   signed-out    `user show` says it isn't signed in
+//   slow-user-show  `user show` takes as many ms as the file says before it answers
 //   crash-ID      the host process of tunnel ID exits with code 3 (once: the file goes)
 //   stop-all      every host process exits
 "use strict";
@@ -44,6 +45,10 @@ const hostOf = (id, port) => {
 const [verb, ...rest] = args;
 const state = load();
 if (verb === "user" && rest[0] === "show") {
+  if (fs.existsSync(file("slow-user-show"))) {
+    const ms = Number(fs.readFileSync(file("slow-user-show"), "utf8"));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  }
   if (fs.existsSync(file("signed-out"))) {
     say(1, "Not logged in.");
     process.exit(1);

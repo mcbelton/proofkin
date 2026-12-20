@@ -50,8 +50,18 @@ your OK. Step 3 counts only this agent's own folders, so it stays open after tha
 
 Nothing is signed in, linked or chosen until you click. Leave the page whenever you like:
 **Get started** at the top brings it back until its steps are done. Its API is
-`GET /api/start` (the steps), `PUT /api/start/machine` (`{"here": true}`),
+`GET /api/start` (the steps, from their last state, with `state_at_ms` and
+`state_refreshing`: see [Slow endpoints](#slow-endpoints-answer-from-their-last-state)),
+`PUT /api/start/machine` (`{"here": true}`),
 `GET /api/start/repos?q=` and `POST /api/start/folder` (`{"name", "path", "checks"}`).
+The page opens at once with the steps as last worked out (for up to 5 seconds), and they are
+worked out again in the background, with the GitHub CLI's accounts (`gh auth status`). The page
+reads its steps only while it is shown and its tab is visible: as it opens, at once when a
+sign-in, a linked or shared folder or a peer joining changes them (the live `start` event), and
+every 30 s otherwise. Moving between other views doesn't read them, so **Get started** at the top
+reflects the steps as of the page's load or your last visit. `GET /api/start` says when the steps
+were worked out (`state_at_ms`, null until the first time) and whether a refresh runs now
+(`state_refreshing`); `?refresh=1` starts one at once (#3180).
 
 **Set up more**, Get started's second part, is a checklist of what the agent can do besides
 building: **Work IQ and Microsoft 365**, the **Stand-in**, **Digital workers**, **MCP
@@ -253,7 +263,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Open pull request…**. The card offers only **Delete branch** once nothing would be
   lost, **Review changes** and **Delete branch** once its pull request or its issues are
   closed, and **Open PR** only while there is work to merge (see
-  [task branches](lifecycle.md#when-a-task-branch-is-done-with)).
+  [task branches](lifecycle.md#when-a-task-branch-is-done-with)). The card opens at once with
+  the GitHub CLI's accounts and the task branches as they were last read (for up to 30
+  seconds), and reads them again in the background: it shows **Reading the task branches…**
+  until the first read ends, and loads again by itself when what it reads changes. A sign-in,
+  a grant and **Delete branch** read them again at once. `GET /api/github` says when they were
+  last read (`state_at_ms`) and whether a read runs now (`state_refreshing`) (#3180).
 - **Work IQ**: the [Work IQ](work-iq.md) account this agent uses for Microsoft 365 work
   context and how it connects ("ada@contoso.com through the Work IQ CLI"), and today's calls
   against its [budgets](commands.md#work-iq-audit-file-and-budgets) ("Today: 3 of 200 Work IQ calls (at
@@ -649,6 +664,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   last run. Each toolbar shows once its section holds more than five items, and the find
   bar's qualifiers match these sections' cards too (`is:incident`, `is:tsg`, `is:plugin`):
   see [Sorting and filtering the Tasks pane's sections](tasks-section-filters.md).
+  **Health** and **Knowledge** open at once from the health dashboard's state as last worked
+  out (for up to 15 seconds): `GET /api/ops` reads the monitors, incidents, runs, audit log and
+  knowledge base in the background, when that state is stale and a page asks, and as soon as
+  something in it changes (a monitor, a topic, its sharing). It says when that was
+  (`state_at_ms`, null until the first time) and whether a refresh runs now
+  (`state_refreshing`); `?refresh=1` starts one at once, and the pages load again by
+  themselves when the state changes (#3180).
 - **Plan** mode: write a [plan](plans.md#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for the plan editor, a page of its own
   with four views of the same plan:
@@ -1138,6 +1160,51 @@ which names the new version, loads the new scripts at once. The page and every A
 JSON carry an `ETag`. When nothing changed since the browser's copy, the agent answers
 `304 Not Modified` without sending the body again. API answers are kept only by the browser,
 never by a proxy, and are always checked again before use.
+
+## Slow endpoints answer from their last state
+
+A few API endpoints need slow work: a CLI such as `devtunnel`, a network check or a scan of
+files. These answer from the state the agent last worked out, at once, so they and the
+requests beside them never wait for the slow work (#3180):
+
+| Endpoint | What it answers from |
+| --- | --- |
+| `GET /api/tunnel` | What `devtunnel user show` said last; `?refresh=1` asks the CLI at once. Until the CLI first answers, `ready` is `"checking"` |
+| `GET /api/tracker` | The tracker's state, as last worked out |
+| `GET /api/ops` | The operations view, as last worked out |
+| `GET /api/github` | The GitHub state, as last worked out |
+| `GET /api/start` | Get started's steps, as last worked out |
+
+Each answer keeps every field it had, and adds two:
+
+- `state_at_ms`: when the state was worked out, in milliseconds since the epoch. It is `null`
+  before the first refresh has ended: the answer then says there is no state yet, and doesn't
+  wait for one. It still has every field, empty: `GET /api/ops` has no monitors, incidents,
+  checks, people, knowledge or runs (counts of 0), and `GET /api/start` doesn't show, with no
+  steps or accounts, empty facts and the scopes it needs.
+- `state_refreshing`: `true` while a refresh runs.
+
+The refresh runs in the background, on a blocking thread, never on the server's async workers,
+and only one at a time per endpoint. It starts when the state has gone stale while a page asks
+for it, and on a change the agent knows of: it runs again after the one that is running
+if the change came during it. A state that an action worked out, such as Set up or Start on
+the Remote access card, replaces an older refresh's. A refresh of `GET /api/ops`,
+`GET /api/start` or `GET /api/tracker` that fails doesn't replace the last state that didn't:
+the agent logs the failure, answers from that state with its time, and the next request tries
+again. An action that changes the tracker or GitHub state, such as linking a tracker or
+deleting a task branch, waits for a refresh that began after its change instead of running one
+beside it, for up to 20 seconds: a refresh that takes longer, such as a hung `gh`, doesn't hold
+the action, which answers with the state as it is, and the event shows the refresh's state
+when it ends. When a refresh changes the state, open pages get an event and load it again, so a
+page shows what was last known first and the new state when it comes. While the page is shown,
+it also asks for the GitHub, Tracker and Remote access cards every minute, and again each time
+its live stream opens (a hidden tab's closed stream misses their events), so a change no event
+tells of, such as a sign-in with `gh` outside Proofkin, shows. `proofkin ui tunnel status` asks
+the CLI at once (`?refresh=1`) and waits, up to a minute, for that answer.
+
+Only the **Get started** page asks `GET /api/start`. It asks when a peer joins, a sign-in
+completes or a folder is linked, and otherwise at most every 30 seconds while the page is
+shown. Changing views (each `#settings/...` page, for example) doesn't ask for it.
 
 ## Settings history
 
@@ -2055,6 +2122,147 @@ Tests: `test_peers_connect_with_their_shares_and_machine_readings_and_offline_on
 `the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_whole`
 (tests/ux_fake_gh.test.cjs) for the fake GitHub CLI's state lock and writes.
 
+### The performance fixture
+
+The web UI's performance check (#3186) measures the page on a boss with far more than the UX
+check's content. Its fixture and live stream are in [e2e/perf/](../e2e/perf) (#3185). The
+fixture ([e2e/perf/fixture.mjs](../e2e/perf/fixture.mjs)) starts the UX check's test agent
+(`startAgent`'s `prepare` writes its files before the agent starts, and the agent gets its
+usual content too, including the running plan whose view opens). It adds about ten times a
+busy live boss's data, made from a fixed seed, so every run has the same data and only its
+times follow the clock:
+
+| What | How many | Notes |
+| --- | --- | --- |
+| Finished tasks | 500 | most of them plan steps; outputs from a few lines up to 30,000 characters |
+| Inbox requests | 1,000 | all triaged, so triage leaves them alone; waiting, read or ignored; some gather several items |
+| Stand-in log entries | 500 | 200 are messages waiting in the queue |
+| Saved plan runs | 2,000 | over 60 days; none has signed evidence, so each shows as not passed |
+| Feed lines | 1,500 | added once the agent runs; the agent keeps the newest 500, as any boss does |
+| Lead messages | 2,000 | one session; ten times the 200 a live session keeps, as an older session can have |
+
+The stream ([e2e/perf/stream.mjs](../e2e/perf/stream.mjs)) then sends what a busy boss sends
+the open page for 60 seconds, at a steady rate: a progress line each second on each step a
+stand-in peer is running, a message the stand-in took every 5 seconds, and an Inbox item every
+5 seconds. Its idle mode sends nothing for as long. Both reach the page by the boss's own paths
+and events, through routes for tests only under `/api/test/` (`src/ui/perf_hooks.rs`): a build
+with the `test-peers` feature serves them only while `PROOFKIN_TEST_PEERS` is set, and, like
+the API's other routes, only to the owner's session.
+
+```sh
+cargo build --locked --features test-peers
+node e2e/perf/fixture.mjs                 # the agent on the fixture, with its link, until Ctrl+C
+node e2e/perf/stream.mjs --seconds 60     # the agent on the fixture, streamed to for a minute
+node e2e/perf/stream.mjs --idle           # the same, sending nothing
+```
+
+Tests: `the_perf_fixture_writes_a_profile_the_boss_reads_whole` and
+`the_perf_hooks_add_feed_lines_queue_items_and_inbox_items_through_the_real_paths`
+(src/ui/perf_hooks.rs), and
+`pushed_progress_reaches_the_agent_on_each_task_its_stand_ins_are_running`
+(src/test_peers.rs).
+
+### The performance check
+
+The check ([e2e/perf/perf.spec.mjs](../e2e/perf/perf.spec.mjs), #3185) opens the page on the
+fixture in a headless Chromium at 1440 × 900. The page reports that it is shown
+(`document.visibilityState` is `"visible"`), and Chromium doesn't slow its timers, so live
+updates run as they do in a tab someone is looking at. Through the DevTools protocol
+([e2e/perf/measure.mjs](../e2e/perf/measure.mjs)) it measures:
+
+- **Cold load**: the page opened from its link with nothing cached. It counts the API requests
+  and their bytes on the wire, by endpoint, until the API has been quiet for a second. The time
+  to first interaction runs from navigation to when the page shows who you are and its
+  DOMContentLoaded has run, then past any long task that follows within 5 seconds. It also
+  records the longest task.
+- **Live updates**: 60 seconds with nothing new, then 60 seconds of the stream. For each it
+  records API bytes and requests a minute, by endpoint (ids in a path count as `:id`, and an
+  open event stream counts the bytes it sent in the window), long tasks, and redraw time a
+  minute (script, style, layout and paint).
+- **Opening screens**: Settings, the stand-in card, the Inbox and the running plan's view, each
+  opened from the main page once it is quiet. It records requests, bytes, and the time until
+  the screen shows and its requests end.
+- **Elements**: how many are on the page after each of the above. For the largest count, it
+  names the largest parts that have an id.
+- **Static files**: whether each of the page's own files came compressed and may be cached
+  (fresh with `max-age` or `immutable`, or with an `ETag` or `Last-Modified` to check it again).
+
+A long task is a main-thread task over 50 ms. The check names it by the page's functions that
+ran it, from the trace's CPU profile, such as `onEvent › renderTasks › el`, and splits its time
+into script, style, layout, paint and other.
+
+[e2e/perf/budgets.json](../e2e/perf/budgets.json) holds the budgets: cold-load requests, API
+data, time to first interaction and longest task; API data a minute with nothing new; longest
+task during live updates; elements on the page; and uncompressed or uncached static files.
+Each budget has a limit, a margin (10%) and a mode. A budget is missed only when its value
+passes the limit plus the margin, or when the value wasn't measured. A missed budget says by
+how much it was missed and what is behind it: the endpoints, long tasks, parts of the page or
+files. Only a missed budget whose mode is `fail` fails the check. A missed `warn` budget is
+only reported. Every budget starts as `warn`, and each becomes `fail` as the redesign of #3186
+meets it.
+
+The report goes to `e2e/perf-report/` (or `$PERF_REPORT_DIR`) as `results.json`, with the
+measurements and each budget's verdict, and `summary.md`. In GitHub Actions the Markdown is
+also added to the job's summary. `report.mjs` judges saved results again, for example after a
+budget changes; with `--annotate` it also prints a GitHub Actions warning for each missed `warn`
+budget (an error for a `fail` one), naming it and by how much it was missed:
+
+```sh
+cargo build --locked --features test-peers
+cd e2e && npm ci && npx playwright install chromium
+npm run perf                              # the check (its project perf): a few minutes
+npm run perf:regressions                  # the check's own tests (its project regressions)
+node perf/report.mjs perf-report/results.json --budgets perf/budgets.json
+```
+
+The check has its own Playwright configuration
+([e2e/perf/playwright.config.mjs](../e2e/perf/playwright.config.mjs)), so the UX check's runs
+don't start it. It runs alone, with no retries, because a retry would hide a slow first run.
+
+In CI it is the `perf` job of the UX workflow
+([.github/workflows/ux.yml](../.github/workflows/ux.yml)). It runs on the pull requests the UX
+check's paths take (the web UI and the server's API), on pushes to main, nightly and by hand,
+but not on the merge queue's batch branches. It builds the test agent on the bundle a release
+serves, runs the check (its project `perf`), and adds its report to the job's summary. Each
+missed budget shows as an annotation on the run, and the report's `results.json` and
+`summary.md` are uploaded as the `perf-report` artifact, even when a step fails. The job never
+blocks a merge. The check's own failure fails nothing: the job judges what the check saved, and
+fails only on a missed `fail` budget. A missed `warn` budget, or a check that saved nothing,
+leaves the job passing with a warning. A failed job is still a failed check on the commit, and
+the boss's pull request steps and a release read every check there. `continue-on-error` keeps
+any failure of the job out of the workflow's result. It is not a required check, and it runs
+apart from the UX check's jobs, so it neither waits for them nor holds them up. Nightly and by
+hand, the job also runs the check's own tests (its project `regressions`, below). A failure
+there only warns, in the annotations and the job's summary.
+
+Test: `the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them`
+(tests/ui.rs, which runs tests/perf_budgets.test.cjs). It covers judging with the margin, the
+report's exit code and annotations, an idle page that reads the whole task list again every 20
+seconds, a long task named from a trace, and the longest task of each kind named before a second
+of one kind, so many long redraw frames don't hide the task that caused them. The CI job:
+`the_perf_check_runs_on_ui_pull_requests_main_and_nightly_and_never_blocks_the_ux_check`
+(tests/build_profiles.rs).
+
+The check's own tests run in a real browser on the fixture
+([e2e/perf/regressions.spec.mjs](../e2e/perf/regressions.spec.mjs), run with
+`npm run perf:regressions`). Each test adds one regression to the page with an init script,
+leaving `ui/` unchanged:
+
+- **The whole Inbox read again every 20 seconds** with nothing new. The live idle data budget is
+  missed, and the report names `GET /api/inbox` with its bytes a minute.
+- **`renderTasks` rebuilding every row of Tasks on each task event** of the live stream. The live
+  long task budget is missed, and the report names the long tasks and `renderTasks` behind them.
+
+Each test sets its budget's mode to `fail`, only inside the test, and checks that the check
+fails: only that budget fails, and `report.mjs` exits 1 naming the regression. Then it sets the
+mode to `warn` and checks that the same regression is reported but the check passes (exit 0).
+
+Each budget has a mode in `budgets.json`, `warn` or `fail`. The budgets start at what the first
+phase of the performance redesign delivers, in mode `warn`. As each phase lands, the change that
+lands it tightens the budgets it improved to its new numbers and turns their mode to `fail`. A
+budget the redesign hasn't reached yet stays a `warn`, so the job shows how far off it is without
+blocking anyone.
+
 ## Reach the web UI through a Dev Tunnel
 
 To open the web UI from another device over the internet, forward its port with a
@@ -2092,7 +2300,11 @@ proofkin ui tunnel start --profile boss      # hosts it and checks it; prints it
 - **Ready?** The card (and `proofkin ui tunnel status`) says whether the devtunnel CLI is
   installed and signed in (`devtunnel user show`), with the command that fixes it, and what
   the profile still needs first: a GitHub app (`proofkin ui github-app`) or an account that
-  may sign in (`proofkin ui github-users add`).
+  may sign in (`proofkin ui github-users add`). The card opens at once with what the CLI said
+  last (for up to a minute), and asks it again in the background: it shows **Checking the
+  devtunnel CLI…** until the CLI first answers, and loads again by itself when the answer
+  changes. **Check again** asks the CLI at once. `GET /api/tunnel` says when the CLI last
+  answered (`state_at_ms`) and whether it is being asked now (`state_refreshing`) (#3180).
 - **Set up** runs `devtunnel create` (never with `--allow-anonymous`: the tunnel is private)
   and `devtunnel port create <id> -p <port> --protocol http --host-header unchanged
   --origin-header unchanged` for the web UI's port, then allows the tunnel's host with the

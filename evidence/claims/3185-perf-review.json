@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PERF-TRACE-UNMEASURED",
+      "area": "web ui",
+      "claim": "A trace of the page with no renderer main thread, or none of its tasks, measured nothing (e2e/perf/measure.mjs): its longest task and redraw times are null, not 0, and stay null through a live window and the live result, so the cold and live long task budgets are missed as not measured, failing the check in mode fail and only reported in mode warn. A long task is named by the whole heaviest path of the page's functions that ran it, however deep, such as source.onmessage › receiveEvent › applyEvent › window.upsertTask › renderTasks (#3185).",
+      "tests": [
+        "ui::the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them"
+      ]
+    },
+    {
+      "id": "PERF-FIXTURE-LEAD-OPENS",
+      "area": "web ui",
+      "claim": "The performance fixture's 2,000-message Lead session is the latest changed one (e2e/perf/fixture.mjs), so a session the UX check's seed starts after the fixture is written lists behind it and the page opens the fixture's session as it loads; startPerfAgent refuses to go on unless the boss lists it first with all its messages, and the cold load checks the page opened it (#3185).",
+      "tests": [
+        "lib::ui::perf_hooks::the_perf_fixture_writes_a_profile_the_boss_reads_whole"
+      ]
+    }
+  ]
+}
