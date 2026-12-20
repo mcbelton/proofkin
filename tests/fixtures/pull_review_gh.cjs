@@ -424,7 +424,13 @@ if (filesEndpoint) {
   }
   const changed = execFileSync("git", ["--git-dir", state.origin, "diff", "--name-only",
     `${other(number) ? "main" : target}...${oid}`], { encoding: "utf8" }).split(String.fromCharCode(10)).filter(Boolean);
-  const files = [...changed.map((filename) => ({ filename })), ...(other(number) ? [] : state.pullFiles ?? [])];
+  // With `state.retargetDuringFilesRead`, someone retargets the pull request and back during the
+  // boss's first read of its files: that read lists the other target's, without `state.pullFiles`.
+  const retargeted = !other(number) && state.retargetDuringFilesRead
+    && !prior.some((c) => c.op === "RetargetedAndBack");
+  if (retargeted) record({ op: "RetargetedAndBack", variables: { head: oid } });
+  const files = [...changed.map((filename) => ({ filename })),
+    ...(other(number) || retargeted ? [] : state.pullFiles ?? [])];
   record({ op: "BossPullRequestFiles", variables: { head: oid, page } });
   console.log(JSON.stringify(files.slice((page - 1) * 100, page * 100)));
   process.exit(0);
@@ -769,6 +775,7 @@ switch (op) {
   case "PullRequestState": {
     assert.ok(query.includes("state mergeable"));
     assert.ok(query.includes("baseRef { target { oid } }"));
+    assert.ok(query.includes("timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }"));
     if (other(variables.number)) {
       const n = variables.number;
       const oid = headOf(n);
@@ -776,7 +783,7 @@ switch (op) {
       data({ repository: { pullRequest: { id: `PR_${n}`, state: otherMerged(n) ? "MERGED" : "OPEN",
         mergedBy: otherMerged(n) ? user("boss") : null, mergeable: "MERGEABLE",
         mergeStateStatus: "CLEAN", isDraft: false, baseRefName: "main", baseRefOid: base,
-        baseRef: { target: { oid: base } },
+        baseRef: { target: { oid: base } }, baseRefChanges: { totalCount: 0 },
         commits: { nodes: [{ commit: { oid,
           statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ name: "ci" }] } } } }] },
         headRefName: state.pulls[String(n)].branch, headRefOid: oid, isCrossRepository: false } } });
@@ -830,6 +837,8 @@ switch (op) {
         : behindMain && mergeState === "CLEAN" ? "BEHIND" : mergeState,
       isDraft, baseRefName: target,
       baseRef: !boss && state.workerMissingBase ? null : { target: { oid: base } },
+      // Two base changes for each retarget and back.
+      baseRefChanges: { totalCount: 2 * prior.filter((c) => c.op === "RetargetedAndBack").length },
       baseRefOid: state.conflict?.base ?? updateConflict?.variables.base ?? state.baseRefOid ?? base,
       commits: { nodes: [{ commit: { oid,
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },

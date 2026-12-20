@@ -1358,7 +1358,8 @@ for (a binary file, or one whose diff is too large) counts as changed at each ne
   `POST /api/plans/{id}/steps/{step}/merge-as-owner` with the files and `diff_hash` its card
   shows: `409` when the boss hasn't left such a change to you, when a saved card still needs
   its base checked, or when the diff differs from the one sent (look at it again).
-  Approving the same change again changes nothing.
+  Approving the same change again, at the same head and base, changes nothing; approving it
+  at a later base replaces the earlier approval.
 - The approval is kept with the run (with who, when, the head, base branch and commit, files and
   hash), so a restart of the boss keeps it, and the audit log records it (kind
   `owner_merge`) and any drop. A run resumed from this one asks again.

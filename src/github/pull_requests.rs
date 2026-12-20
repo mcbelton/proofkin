@@ -137,6 +137,7 @@ impl GithubCredentials {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
                         id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
                         baseRef { target { oid } }
+                        baseRefChanges: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }
                         author { login }
                         mergedBy { login }
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
@@ -874,7 +875,7 @@ impl GithubCredentials {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
         }
-        self.plan_pull_at_head(slug, ready).await?;
+        let retargets = self.plan_pull_at_head(slug, ready).await?.1;
         let api = GhApi::new(self.clone());
         let mut changed = Vec::new();
         for page in 1..=30 {
@@ -899,15 +900,26 @@ impl GithubCredentials {
                 });
             }
             if files.len() < 100 {
-                self.plan_pull_at_head(slug, ready).await?;
+                let (base, after) = self.plan_pull_at_head(slug, ready).await?;
+                if after != retargets {
+                    // Retargeted and back while the pages were read: they may list another
+                    // target's files, though both ends of the diff look the same again.
+                    return Err(crate::pulls::BaseChanged(base).into());
+                }
                 return Ok(changed);
             }
         }
         bail!("GitHub lists only the first 3,000 files a pull request changes")
     }
 
-    /// Pin both ends of the diff before and after reading the pages of files.
-    async fn plan_pull_at_head(&self, slug: &str, ready: &ReadyPullRequest) -> Result<()> {
+    /// Pin both ends of the diff before and after reading the pages of files, with how many
+    /// times the pull request's base was changed: a retarget and back leaves both ends as they
+    /// were, but not that count.
+    async fn plan_pull_at_head(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<(PullBase, u64)> {
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
         let pr = &data["repository"]["pullRequest"];
         if pr["state"].as_str() != Some("OPEN") {
@@ -916,7 +928,12 @@ impl GithubCredentials {
         if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
             bail!("the pull request's head changed on GitHub");
         }
-        pull_base(pr)?.require(ready)
+        let base = pull_base(pr)?;
+        base.require(ready)?;
+        let retargets = pr["baseRefChanges"]["totalCount"]
+            .as_u64()
+            .context("GitHub didn't count the changes of the pull request's base branch")?;
+        Ok((base, retargets))
     }
 
     /// Merges the base branch into the branch of the pull request `ready` names through

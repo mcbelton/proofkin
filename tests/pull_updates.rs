@@ -764,6 +764,7 @@ fn pull_reply(state: &str, mergeable: &str, base: &str, head: &str) -> Value {
                 "id": "PR_7", "state": state, "mergeable": mergeable, "baseRefName": "main",
                 "baseRefOid": base, "headRefName": BRANCH, "headRefOid": head,
                 "baseRef": {"target": {"oid": base}},
+                "baseRefChanges": {"totalCount": 0},
                 "isCrossRepository": false
             }
         },

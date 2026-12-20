@@ -533,13 +533,17 @@ impl RunPauses {
     }
 
     /// Notes its owner's approval of step `id`'s `.proofkin/` change (#3040, Merge as owner);
-    /// false if they approved that change already.
+    /// false if they approved that change already, at the same head and base. An approval of
+    /// the same change at another revision replaces the earlier one, which no longer confirms
+    /// the card.
     pub fn approve_owner_merge(&self, id: &str, approval: OwnerMergeApproval) -> bool {
         self.change(|p| {
-            let same = p
-                .owner_merges
-                .get(id)
-                .is_some_and(|kept| kept.diff_hash == approval.diff_hash);
+            let same = p.owner_merges.get(id).is_some_and(|kept| {
+                kept.diff_hash == approval.diff_hash
+                    && kept.head == approval.head
+                    && kept.base == approval.base
+                    && kept.base_commit == approval.base_commit
+            });
             if !same {
                 p.owner_merges.insert(id.to_owned(), approval);
             }
@@ -1401,6 +1405,26 @@ mod tests {
         assert_eq!(restarted.merge_hold("ship").unwrap().by, "you");
         assert!(!restarted.hold_planned("ship", "you (merge=hold)"));
         assert!(last.pauses_only().is_unset());
+    }
+
+    /// Issue #3366: an approval of the same `.proofkin/` change at a later base replaces an
+    /// earlier one that no longer confirms the card; the very same approval again doesn't.
+    #[test]
+    fn an_owner_approval_of_the_same_change_at_another_base_replaces_the_earlier_one() {
+        let pauses = RunPauses::default();
+        let approval = |base_commit: &str| OwnerMergeApproval {
+            by: "you".into(),
+            at: 1,
+            head: "h".repeat(40),
+            base: "main".into(),
+            base_commit: base_commit.into(),
+            files: vec![".proofkin/plan-conventions.md".into()],
+            diff_hash: "same".into(),
+        };
+        assert!(pauses.approve_owner_merge("ship", approval("1")));
+        assert!(!pauses.approve_owner_merge("ship", approval("1")));
+        assert!(pauses.approve_owner_merge("ship", approval("2")));
+        assert_eq!(pauses.owner_merge("ship").unwrap().base_commit, "2");
     }
 
     /// Issue #2454: a run whose record kept no holds has the merge holds its audit log says

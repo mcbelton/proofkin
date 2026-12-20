@@ -6592,6 +6592,32 @@ fn owner_merge_rechecks_an_unattended_retarget_without_a_patch() {
     );
 }
 
+/// Issue #3366: a retarget and back while the boss reads the files leaves both ends of the diff
+/// as they were, but the pages it read may list the other target's files. GitHub's count of base
+/// changes moved, so the boss reads them again and leaves the `.proofkin/` change to its owner.
+#[test]
+fn owner_merge_rereads_files_after_a_retarget_and_back_during_the_read() {
+    with_fake_gh(
+        "owner_merge_rereads_files_after_a_retarget_and_back_during_the_read",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["retargetDuringFilesRead"] = json!(true);
+            let pauses = RunPauses::default();
+            let (profile, run) = f.proofkin_plan(true, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            assert_eq!(f.calls("RetargetedAndBack").len(), 1);
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 2, "read again");
+            f.wait_polls(2).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "not before its owner");
+            assert!(queued(&profile).is_empty());
+            approve_shown(&pauses, &left);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #3040: an approval of another `.proofkin/` change than the one the ready head makes
 /// never lets the boss merge it: the boss drops it and records that, the card shows the change
 /// unapproved and needing its owner, and the pull request doesn't join the merge queue.

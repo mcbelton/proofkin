@@ -175,7 +175,9 @@ section is the source.
   base branch and its commit, the files and the hash of their diff, and the boss never merges
   such a change without a matching approval. The boss reads the protected diff again when the
   head, the base branch or the base commit changes, for example when the pull request is
-  retargeted. It keeps the approval only when the protected diff is the one approved;
+  retargeted. On GitHub it also reads the files again when the pull request was retargeted
+  while it read them, even back to the same base. It keeps the approval only when the
+  protected diff is the one approved;
   otherwise it drops the approval and asks again if the pull request still changes
   `.proofkin/`. A file with no patch to compare needs fresh approval at each new head or
   base. A confirmation for a different diff or a card missing the base is refused.
