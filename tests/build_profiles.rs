@@ -798,12 +798,14 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
         report.contains("          pattern: evidence-report-windows\n"),
         "{report}"
     );
-    for name in ["report-failure", "close-failure-issue"] {
-        assert!(
-            job(&windows, name).contains("\n    needs: test-windows\n"),
-            "{name}"
-        );
-    }
+    assert!(
+        report.contains("\n    needs: [fmt-clippy, test-windows-part, test-windows]\n"),
+        "{report}"
+    );
+    assert!(
+        job(&windows, "close-failure-issue").contains("\n    needs: test-windows\n"),
+        "close-failure-issue"
+    );
 }
 
 /// A value of a GitHub Actions expression.
@@ -915,13 +917,14 @@ fn expression_tokens(expression: &str) -> Vec<Token> {
 }
 
 /// Evaluates the GitHub Actions expressions the Windows workflow's job conditions use: !, ==,
-/// !=, &&, ||, parentheses, '' strings, context names, always(), cancelled(), startsWith and
-/// contains.
+/// !=, &&, ||, parentheses, '' strings, context names, always(), cancelled(), failure(),
+/// startsWith and contains.
 struct Expression<'a> {
     tokens: Vec<Token>,
     at: usize,
     context: &'a HashMap<&'a str, Value>,
     cancelled: bool,
+    failed: bool,
 }
 
 impl Expression<'_> {
@@ -1014,6 +1017,7 @@ impl Expression<'_> {
         match (name, args) {
             ("always", []) => Value::Bool(true),
             ("cancelled", []) => Value::Bool(self.cancelled),
+            ("failure", []) => Value::Bool(self.failed),
             ("startsWith", [text, start]) => Value::Bool(lower(text).starts_with(&lower(start))),
             ("contains", [Value::List(items), item]) => {
                 Value::Bool(items.iter().any(|each| each.equals(item)))
@@ -1027,6 +1031,16 @@ impl Expression<'_> {
 /// Whether the expression `expression` (in `${{ }}` or not) is true in `context`, with
 /// cancelled() `cancelled`.
 fn holds(expression: &str, context: &HashMap<&str, Value>, cancelled: bool) -> bool {
+    holds_after(expression, context, cancelled, false)
+}
+
+/// [`holds`], with failure() `failed`.
+fn holds_after(
+    expression: &str,
+    context: &HashMap<&str, Value>,
+    cancelled: bool,
+    failed: bool,
+) -> bool {
     let expression = expression.trim();
     let expression = expression
         .strip_prefix("${{")
@@ -1037,6 +1051,7 @@ fn holds(expression: &str, context: &HashMap<&str, Value>, cancelled: bool) -> b
         at: 0,
         context,
         cancelled,
+        failed,
     };
     let value = parsed.or();
     assert_eq!(parsed.at, parsed.tokens.len(), "all of {expression}");
@@ -1253,7 +1268,7 @@ fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() 
             let read = &each[at + "needs.".len()..];
             let read = &read[..read.find('.').unwrap_or(read.len())];
             assert!(
-                needs.contains(&read),
+                needs.contains(&read) || (read == "*" && !needs.is_empty()),
                 "{name} reads needs.{read} without needing it"
             );
         }
@@ -1419,18 +1434,20 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
     let windows_report = job(&windows, "report-failure");
 
     // After the UX check failed, on main or the nightly run: a pull request's run has its
-    // merge ref (refs/pull/<n>/merge), so it never opens the issue. windows.yml's condition.
-    assert!(report.contains("\n    needs: ux\n"), "{report}");
-    let condition = "\n    if: failure() && (github.ref == 'refs/heads/main' \
-                     || github.event_name == 'schedule')\n";
-    assert!(report.contains(condition), "{report}");
-    assert!(windows_report.contains(condition), "{windows_report}");
+    // merge ref (refs/pull/<n>/merge), so it never opens the issue. windows.yml's condition,
+    // which a job cancelled at its time limit meets too (#3120).
+    assert!(report.contains("\n    needs: [ux-shard, ux]\n"), "{report}");
+    assert_eq!(job_block(report, "if"), REPORT_CONDITION, "{report}");
+    assert_eq!(
+        job_block(windows_report, "if"),
+        REPORT_CONDITION,
+        "{windows_report}"
+    );
     assert_eq!(
         job_block(report, "permissions"),
-        ["issues: write"],
+        REPORT_PERMISSIONS,
         "{report}"
     );
-    assert!(!report.contains("actions/checkout"), "{report}");
 
     // The issue's body links the failed run and its commit.
     for url in [
@@ -1640,9 +1657,8 @@ fn the_ux_check_needs_every_shard_and_fails_on_any_result_but_success() {
         "{check}"
     );
 
-    for name in ["report-failure", "close-failure-issue"] {
-        assert!(job(&ux, name).contains("\n    needs: ux\n"), "{name}");
-    }
+    assert!(job(&ux, "report-failure").contains("\n    needs: [ux-shard, ux]\n"));
+    assert!(job(&ux, "close-failure-issue").contains("\n    needs: ux\n"));
 }
 
 /// Issue #2883: ux runs on every event the one job did: pushes to main and to batch branches
@@ -1884,6 +1900,441 @@ const P0_LABEL: &str = "gh label create P0 --repo \"$GITHUB_REPOSITORY\" --color
                         --description 'Priority 0: fix it first: main failing, a release or the \
                         boss blocked' 2>/dev/null || true";
 
+/// Every report-failure job's condition: on main or the nightly run, after a job it needs
+/// failed, or ended cancelled (#3120). always(), as GitHub may not count the run as cancelled
+/// when it cancels a job at its time limit.
+const REPORT_CONDITION: [&str; 2] = [
+    "always() && (failure() || contains(needs.*.result, 'cancelled'))",
+    "&& (github.ref == 'refs/heads/main' || github.event_name == 'schedule')",
+];
+
+/// What every report-failure job asks for: actions: read and checks: read for
+/// scripts/ci_cancelled.py, which reads the run's jobs, annotations and logs, contents: read
+/// to check the script out, and issues: write.
+const REPORT_PERMISSIONS: [&str; 4] = [
+    "actions: read",
+    "checks: read",
+    "contents: read",
+    "issues: write",
+];
+
+/// How every report-failure job's script starts (#3120): with the jobs GitHub cancelled at
+/// their time limit, and a stop, before it touches an issue, when no job failed and none was
+/// cancelled so: a person cancelled the run. When it can't tell, it fails rather than guess.
+const REPORT_START: [&str; 12] = [
+    "if ! cancelled=$(python3 scripts/ci_cancelled.py); then",
+    "if [[ \"$CANCELLED_ONLY\" == true ]]; then",
+    "echo \"::error::Could not tell whether GitHub or a person cancelled a job of this run.\"",
+    "exit 1",
+    "fi",
+    "echo \"::warning::Could not read this run's cancelled jobs: the issue names none.\"",
+    "cancelled=''",
+    "fi",
+    "if [[ \"$CANCELLED_ONLY\" == true && -z \"$cancelled\" ]]; then",
+    "echo \"No job failed or ran past its time limit: a person cancelled it. Nothing to report.\"",
+    "exit 0",
+    "fi",
+];
+
+/// Issue #3120: on main (a push, the nightly run or a run by hand), each report-failure job of
+/// ci.yml, windows.yml and ux.yml runs when a job it needs failed or ended cancelled, whether
+/// or not the run counts as cancelled, and never for a pull request, a batch branch or another
+/// branch. Its CANCELLED_ONLY is true when no job it needs failed and one was cancelled. In
+/// windows.yml and ux.yml, whose test-windows and ux fail when a part or shard was cancelled
+/// or skipped, it reads the jobs under them: none failed, and one was cancelled or skipped. It
+/// checks out scripts/ci_cancelled.py alone, without credentials, runs every step whatever the
+/// run ended with, and its script stops before any issue when only a person cancelled; else
+/// the issue's body names the jobs cancelled at their time limit.
+#[test]
+fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_cancelled() {
+    let text = |value: &str| Value::Text(value.to_string());
+    let events = [
+        ("push", "refs/heads/main", true),
+        ("schedule", "refs/heads/main", true),
+        ("workflow_dispatch", "refs/heads/main", true),
+        ("pull_request", "refs/pull/5/merge", false),
+        ("push", "refs/heads/proofkin/queue/1", false),
+        ("workflow_dispatch", "refs/heads/topic", false),
+    ];
+    let results = ["success", "failure", "cancelled", "skipped"];
+    // Each workflow's jobs report-failure needs, and the ones a failure of which is its own,
+    // when the others (test-windows, ux) fail for them; none for ci.yml.
+    let files: [(&str, &[&str], &[&str]); 3] = [
+        ("ci.yml", &["test", "image"], &[]),
+        (
+            "windows.yml",
+            &["fmt-clippy", "test-windows-part", "test-windows"],
+            &["fmt-clippy", "test-windows-part"],
+        ),
+        ("ux.yml", &["ux-shard", "ux"], &["ux-shard"]),
+    ];
+    for (file, needs, under) in files {
+        let workflow = workflow(file);
+        let report = job(&workflow, "report-failure");
+        assert!(
+            report.contains(&format!("\n    needs: [{}]\n", needs.join(", "))),
+            "{file}: {report}"
+        );
+        assert_eq!(job_block(report, "if"), REPORT_CONDITION, "{file}");
+        let condition = job_block(report, "if").join(" ");
+        let cancelled_only = report
+            .split_once("\n          CANCELLED_ONLY: >-\n")
+            .map(|(_, rest)| {
+                rest.lines()
+                    .take_while(|line| line.starts_with("            "))
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_else(|| panic!("{file}: a CANCELLED_ONLY in {report}"));
+        let mut ends: Vec<Vec<&str>> = vec![vec![]];
+        for _ in needs {
+            ends = ends
+                .into_iter()
+                .flat_map(|end| {
+                    results.iter().map(move |result| {
+                        let mut end = end.clone();
+                        end.push(*result);
+                        end
+                    })
+                })
+                .collect();
+        }
+        let keys: Vec<String> = needs
+            .iter()
+            .map(|need| format!("needs.{need}.result"))
+            .collect();
+        for (event, git_ref, on_main) in events {
+            for end in &ends {
+                let mut context = HashMap::from([
+                    ("github.event_name", text(event)),
+                    ("github.ref", text(git_ref)),
+                    (
+                        "needs.*.result",
+                        Value::List(end.iter().map(|result| text(result)).collect()),
+                    ),
+                ]);
+                for (key, result) in keys.iter().zip(end) {
+                    context.insert(key.as_str(), text(result));
+                }
+                let failed = end.contains(&"failure");
+                let cancelled = end.contains(&"cancelled");
+                for run_cancelled in [false, true] {
+                    assert_eq!(
+                        holds_after(&condition, &context, run_cancelled, failed),
+                        on_main && (failed || cancelled),
+                        "{file} report-failure on {event} {git_ref} after {end:?}, \
+                         the run cancelled {run_cancelled}"
+                    );
+                }
+                let expected = if under.is_empty() {
+                    !failed && cancelled
+                } else {
+                    let own_failed = needs
+                        .iter()
+                        .zip(end)
+                        .any(|(need, result)| under.contains(need) && *result == "failure");
+                    !own_failed && (cancelled || end.contains(&"skipped"))
+                };
+                assert_eq!(
+                    holds(&cancelled_only, &context, false),
+                    expected,
+                    "{file} CANCELLED_ONLY after {end:?}"
+                );
+            }
+        }
+
+        assert_eq!(
+            job_block(report, "permissions"),
+            REPORT_PERMISSIONS,
+            "{file}"
+        );
+        assert_eq!(
+            report.matches("uses: actions/checkout@").count(),
+            1,
+            "{file}: {report}"
+        );
+        assert!(
+            report.contains(
+                "          sparse-checkout: scripts/ci_cancelled.py\n          \
+                 sparse-checkout-cone-mode: false\n          persist-credentials: false\n"
+            ),
+            "{file}: {report}"
+        );
+        assert_eq!(
+            report.matches("\n        if: always()\n").count(),
+            report.matches("\n      - ").count(),
+            "{file}: every step runs: {report}"
+        );
+
+        let (_, script) = report
+            .split_once("\n        run: |\n")
+            .unwrap_or_else(|| panic!("{file}: a script in {report}"));
+        let lines: Vec<&str> = script.lines().map(str::trim).collect();
+        assert_eq!(lines[..REPORT_START.len()], REPORT_START, "{file}");
+        assert!(
+            lines[REPORT_START.len()].starts_with("title='"),
+            "{file}: {script}"
+        );
+        let lookup = lines
+            .iter()
+            .position(|line| line.starts_with("issue=$(gh issue list"))
+            .unwrap_or_else(|| panic!("{file}: an issue lookup in {script}"));
+        assert!(
+            lines[REPORT_START.len()..lookup]
+                .iter()
+                .any(|line| line.contains("\"$cancelled\"")),
+            "{file}: the issue names the cancelled jobs: {script}"
+        );
+    }
+}
+
+/// The Python scripts run on: `python3` as CI runs them, else `python`.
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|name| {
+        std::process::Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
+/// A stand-in for gh, run through PROOFKIN_GH: it logs its arguments to gh-calls.log and answers
+/// from the JSON file FAKE_GH_STATE names. `jobs` are the jobs of attempt 2 of run 7 of o/r,
+/// two a page (null: GitHub fails), `annotations` each check run's, 100 a page, and `logs`
+/// whether each job's log is kept; a missing log answers as GitHub did in #3120, BlobNotFound,
+/// and "error" with a server error.
+const FAKE_GH: &str = r#"import json, os, sys
+state_path = os.environ["FAKE_GH_STATE"]
+here = os.path.dirname(state_path)
+args = sys.argv[1:]
+with open(os.path.join(here, "gh-calls.log"), "a") as log:
+    print(" ".join(args), file=log)
+with open(state_path) as saved:
+    state = json.load(saved)
+path = next(arg for arg in args if arg.startswith("repos/o/r/"))
+parts = path.split("/")[3:]
+page = next((int(arg[5:]) for arg in args if arg.startswith("page=")), 1)
+if args[0] != "api":
+    sys.exit(2)
+if parts == ["actions", "runs", "7", "attempts", "2", "jobs"]:
+    if state["jobs"] is None:
+        print("gh: Server Error (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    jobs = state["jobs"][2 * (page - 1):2 * page]
+    print(json.dumps({"total_count": len(state["jobs"]), "jobs": jobs}))
+elif len(parts) == 3 and parts[0] == "check-runs" and parts[2] == "annotations":
+    annotations = state["annotations"].get(parts[1], [])
+    print(json.dumps(annotations[100 * (page - 1):100 * page]))
+elif len(parts) == 4 and parts[:2] == ["actions", "jobs"] and parts[3] == "logs":
+    kept = state["logs"].get(parts[2])
+    if kept == "error":
+        print("gh: Server Error (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    elif kept:
+        print("2026-12-18T20:00:00.0000000Z Running the tests")
+    else:
+        print('gh: <?xml version="1.0" encoding="utf-8"?><Error><Code>BlobNotFound</Code>'
+              '<Message>The specified blob does not exist.</Message></Error> (HTTP 404)',
+              file=sys.stderr)
+        sys.exit(1)
+else:
+    print("unexpected: " + " ".join(args), file=sys.stderr)
+    sys.exit(2)
+"#;
+
+/// Runs scripts/ci_cancelled.py for attempt 2 of run 7 of o/r with the [`FAKE_GH`] answering
+/// from `state`, and CANCELLED_ONLY `only`: its output, with LF line endings, and the gh calls
+/// it made. None (and a note) when there is no Python.
+fn cancelled_jobs(
+    state: serde_json::Value,
+    only: bool,
+) -> Option<(std::process::Output, String, Vec<String>)> {
+    let Some(python) = python() else {
+        eprintln!("skipping: no python3 or python on PATH to run scripts/ci_cancelled.py");
+        return None;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fake_gh.py"), FAKE_GH).unwrap();
+    let state_path = dir.path().join("state.json");
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    let launcher = if cfg!(windows) {
+        let launcher = dir.path().join("gh.cmd");
+        let body = format!("@{python} \"%~dp0fake_gh.py\" %*\r\n");
+        std::fs::write(&launcher, body).unwrap();
+        launcher
+    } else {
+        let launcher = dir.path().join("gh");
+        let body = format!("#!/bin/sh\nexec {python} \"$(dirname \"$0\")/fake_gh.py\" \"$@\"\n");
+        std::fs::write(&launcher, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        launcher
+    };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci_cancelled.py");
+    let out = std::process::Command::new(python)
+        .arg(script)
+        .current_dir(dir.path())
+        .env("PROOFKIN_GH", launcher)
+        .env("FAKE_GH_STATE", &state_path)
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("GITHUB_RUN_ID", "7")
+        .env("GITHUB_RUN_ATTEMPT", "2")
+        .env("CANCELLED_ONLY", only.to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let calls = std::fs::read_to_string(dir.path().join("gh-calls.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    Some((out, stdout, calls))
+}
+
+/// A job of the fake run: its id, name, conclusion and check run.
+fn run_job(id: u64, name: &str, conclusion: Option<&str>, check_run: u64) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+        "conclusion": conclusion,
+        "check_run_url": format!("https://api.github.com/repos/o/r/check-runs/{check_run}"),
+    })
+}
+
+/// Issue #3120: scripts/ci_cancelled.py names each job of the run that GitHub cancelled at its
+/// time limit, told by its check run's annotation "exceeded the maximum execution time" (in
+/// any case) on any page of them, with the phrase Fix main first reads, the run's attempt, and
+/// whether GitHub kept its log: "no" when the logs endpoint answers BlobNotFound. With
+/// CANCELLED_ONLY true it ends with "No other job failed.". It reads every page of the run
+/// attempt's jobs, and leaves out failed jobs, jobs still running and jobs a person cancelled,
+/// whose logs it never reads. A run a person cancelled gives nothing; one whose jobs it can't
+/// read fails it, and so does a log it can't read for another reason than GitHub having none,
+/// after 3 tries.
+#[test]
+fn the_cancelled_jobs_script_names_jobs_past_their_time_limit_and_whether_their_log_was_kept() {
+    let person = serde_json::json!([{ "message": "The run was canceled by @someone." }]);
+    // The time limit's annotation on the second page of part 2's.
+    let mut part_2: Vec<serde_json::Value> = (0..100)
+        .map(|_| serde_json::json!({ "message": "Node.js 20 actions are deprecated." }))
+        .collect();
+    part_2.push(serde_json::json!({
+        "message": "The job running on runner GitHub Actions 7 has EXCEEDED the maximum \
+                    execution time of 90 minutes."
+    }));
+    let state = serde_json::json!({
+        "jobs": [
+            run_job(11, "test", Some("cancelled"), 11),
+            run_job(12, "image", Some("cancelled"), 12),
+            run_job(13, "latency", Some("failure"), 13),
+            run_job(14, "test-windows (part 2)", Some("cancelled"), 114),
+            run_job(15, "report-failure", None, 15),
+        ],
+        "annotations": {
+            "11": [{ "message": "The job has exceeded the maximum execution time of 45m0s" }],
+            "12": person.clone(),
+            "114": part_2,
+        },
+        "logs": { "11": false, "14": true },
+    });
+    let Some((out, stdout, calls)) = cancelled_jobs(state.clone(), false) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let found = "Job `test` was cancelled after running past its time limit in attempt 2.\n\
+                 GitHub kept its log: no\n\
+                 \n\
+                 Job `test-windows (part 2)` was cancelled after running past its time limit \
+                 in attempt 2.\n\
+                 GitHub kept its log: yes\n";
+    assert_eq!(stdout, found);
+    let pages: Vec<&String> = calls
+        .iter()
+        .filter(|call| call.contains("/jobs "))
+        .collect();
+    assert_eq!(pages.len(), 3, "{calls:?}");
+    let read = |part: &str| -> Vec<String> {
+        calls
+            .iter()
+            .filter_map(|call| call.split(' ').find(|arg| arg.ends_with(part)))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        read("/annotations"),
+        [
+            "repos/o/r/check-runs/11/annotations",
+            "repos/o/r/check-runs/12/annotations",
+            "repos/o/r/check-runs/114/annotations",
+            "repos/o/r/check-runs/114/annotations",
+        ]
+    );
+    assert_eq!(
+        read("/logs"),
+        [
+            "repos/o/r/actions/jobs/11/logs",
+            "repos/o/r/actions/jobs/14/logs",
+        ]
+    );
+
+    // No job the report needs failed: it says so last.
+    let (out, stdout, _) = cancelled_jobs(state.clone(), true).unwrap();
+    assert!(out.status.success());
+    assert_eq!(stdout, format!("{found}\nNo other job failed.\n"));
+
+    // A log GitHub doesn't answer for, as with a server error: tried 3 times, then it fails.
+    let mut failing = state;
+    failing["logs"]["14"] = serde_json::json!("error");
+    let (out, stdout, calls) = cancelled_jobs(failing, false).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout, "");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the log of job test-windows (part 2)"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("actions/jobs/14/logs"))
+            .count(),
+        3,
+        "{calls:?}"
+    );
+
+    // A run a person cancelled: nothing to report, and no log read.
+    let state = serde_json::json!({
+        "jobs": [
+            run_job(21, "test", Some("cancelled"), 21),
+            run_job(22, "image", Some("cancelled"), 22),
+        ],
+        "annotations": { "21": person.clone(), "22": person },
+        "logs": {},
+    });
+    let (out, stdout, calls) = cancelled_jobs(state, true).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout, "");
+    assert!(
+        !calls.iter().any(|call| call.contains("/logs")),
+        "{calls:?}"
+    );
+
+    // GitHub doesn't answer: it can't tell, and fails.
+    let state = serde_json::json!({ "jobs": null, "annotations": {}, "logs": {} });
+    let (out, stdout, _) = cancelled_jobs(state, false).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout, "");
+}
+
 /// Issue #1877: a failure of ci's tests or image on main (never on a pull request) opens the
 /// issue "CI is failing on main", labeled P0. The issue links the failed run and its commit,
 /// says how each job ended, and lists the failing tests from the evidence report; while it is
@@ -1899,16 +2350,17 @@ fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_clo
     // After the tests or the image failed on main, with windows.yml's condition: a pull
     // request's run has its merge ref (refs/pull/<n>/merge), so it never opens the issue.
     assert!(report.contains("\n    needs: [test, image]\n"), "{report}");
-    let condition = "\n    if: failure() && (github.ref == 'refs/heads/main' \
-                     || github.event_name == 'schedule')\n";
-    assert!(report.contains(condition), "{report}");
-    assert!(windows_report.contains(condition), "{windows_report}");
+    assert_eq!(job_block(report, "if"), REPORT_CONDITION, "{report}");
+    assert_eq!(
+        job_block(windows_report, "if"),
+        REPORT_CONDITION,
+        "{windows_report}"
+    );
     assert_eq!(
         job_block(report, "permissions"),
-        ["issues: write"],
+        REPORT_PERMISSIONS,
         "{report}"
     );
-    assert!(!report.contains("actions/checkout"), "{report}");
 
     // The failing tests come from the test job's evidence report when there is one; the step
     // that writes the issue runs without it too.
@@ -1923,10 +2375,7 @@ fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_clo
         ),
         "{report}"
     );
-    assert!(
-        report.contains("        if: ${{ !cancelled() }}\n"),
-        "{report}"
-    );
+    assert!(report.contains("        if: always()\n"), "{report}");
     assert!(
         report.contains(".failed_tests[]? | \"- `\\(.id)`\"' ci-evidence/report.json"),
         "{report}"
