@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "SEC-TOOLCHAIN-PROGRAM-PATHS-3343",
+      "area": "security",
+      "claim": "A model's shell command may run a program of a toolchain's bin by a full path quoted as one word where the path has spaces (& 'C:\\Rust Tools\\rustup\\toolchains\\stable\\bin\\rustfmt.exe', issue #3343), not by the same path unquoted, nor with the quoted path joined to another word; a quoted path with spaces that names no such program stays refused. The program allowed is the one the shell runs for the path as written: on Unix a path such as bin/link/../rustfmt, whose link leads elsewhere, is refused, since the shell follows the link before the .. and runs a program outside the bin.",
+      "tests": [
+        {"test": "lib::llm::policy::a_command_may_name_a_program_by_a_quoted_path_with_spaces"},
+        {"test": "lib::llm::policy::of_a_toolchains_bin_a_command_may_name_only_its_programs"}
+      ]
+    },
+    {
+      "id": "SEC-TOOLCHAIN-HOMES-BEHIND-A-LINK-3343",
+      "area": "security",
+      "claim": "Where a folder on the way to the toolchain homes (CARGO_HOME and RUSTUP_HOME) is a link, not the homes themselves, such as C:\\toolchains as a junction to a Dev Drive (issue #3343), the sandbox grants what it grants in each home by the folder the link leads to too, Cargo's credential files are denied by both paths, a model's shell command may run the toolchain's programs by either path, and proofkin doctor gives no warning; where that link leads nowhere, doctor warns of the home as missing, naming where it would be. A home that isn't there behind a link that leads somewhere gets no warning.",
+      "tests": [
+        {"test": "lib::llm::policy::toolchain_homes_behind_a_link_are_granted_by_their_targets_too"}
+      ]
+    }
+  ]
+}

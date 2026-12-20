@@ -1646,6 +1646,11 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         denied.extend(RustToolchain::from_env().cargo_credentials());
         println!("{}", model_linking_line(&BuildTools::from_env(), &denied).1);
     }
+    // Whether Cargo can start in a model's sandboxed shell where a toolchain home is a link,
+    // such as a junction into a Dev Drive (#3343). Only Rust steps need it.
+    for home in crate::llm::policy::RustToolchain::unreachable_from_env() {
+        report(false, "toolchain home", home.warning());
+    }
     // The built-in MCP servers: Azure Data Explorer's npx, the Azure sign-in, and the installs
     // of the Dev Box server (#886).
     let node = on_path("node").and_then(|node| tool_version(&node, "--version"));

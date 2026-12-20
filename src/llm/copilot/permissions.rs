@@ -368,7 +368,7 @@ pub(crate) fn refusal(
                     ]
                     .concat()
                     .iter()
-                    .find_map(|p| workspace.check_read(p))
+                    .find_map(|p| workspace.check_shell_path(p))
                 })
         }
         Some(Write) => Some(format!("{access} access does not allow editing files")),
