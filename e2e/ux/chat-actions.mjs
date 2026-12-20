@@ -165,7 +165,7 @@ async function serveNextSteps(page) {
       ...kept.actions[at], digest: digest(20), edited: true, copy: text, fields: { ...kept.actions[at].fields, text },
       change: { ...kept.actions[at].change, body: { comment: text } },
     };
-    return route.fulfill({ status: 409, json: { error: CHANGED } });
+    return route.fulfill({ status: 409, json: { error: CHANGED, reason: "changed" } });
   });
 }
 

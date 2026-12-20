@@ -112,7 +112,7 @@ const draft = {
 const reply = {
   action: "reply", target: "the Teams thread of item 1", policy: "auto", text: "I'll review it today.",
   acted: {
-    status: "asking", policy: "ask", at: 9, digest: "d2",
+    status: "asking", policy: "ask", at: 9, digest: "d2", posts_as: "Ada Lovelace (ada@acme.test)",
     why: "you aren't away, and this handler acts on its own only while you are: it asks you",
     change: change("reply", "the Teams thread of item 1", null, { chat: "19:design@thread.v2", message: "1700000000001", label }, "I'll review it today."),
   },
@@ -140,6 +140,7 @@ const issue = {
   action: "file", target: `the repository ${APP}`, repo: APP, policy: "ask", title: "Passkey sign-in fails on Safari", text: "Steps to reproduce: sign in on Safari 17.",
   acted: {
     status: "asking", policy: "ask", at: 9, digest: "d5",
+    bound: { kind: "send", text: "Steps to reproduce: sign in on Safari 17.", destination: `the repository ${APP} (repo ${APP})`, audience: [], digest: "d5" },
     change: change("file", `the repository ${APP}`, APP, { repo: APP, label }, "Steps to reproduce: sign in on Safari 17.", "Passkey sign-in fails on Safari"),
   },
 };
@@ -227,7 +228,8 @@ const kept = (changed, n) => {
   ]);
   assert.equal(words(ran.querySelector(".inbox-run-notes summary")), "What it dropped or left out (1)");
   assert.deepEqual(ran.querySelectorAll(".inbox-run-notes li").map(words), ["Dropped: a merge: the handler may not take it"]);
-  // A practice draft: what it would post, as plain text, its exact change folded with its
+  // A practice draft: that it only practices, is a draft and carries the AI label, each a label
+  // of its own (#2623), what it would post, as plain text, its exact change folded with its
   // SHA-256, and Grade….
   let drafted = card("0c1d2e3f-1");
   assert.equal(words(drafted.querySelector(".inbox-proposal-title")), "Comment");
@@ -236,16 +238,21 @@ const kept = (changed, n) => {
   assert.deepEqual(lines(drafted), [
     `Issue ${APP}#3 · in ${APP}`,
     "Policy practice.",
+    "PRACTICE – nothing is sent",
+    `Draft – nothing sent · to issue ${APP}#3`,
+    "AI draft: it posts with the label Ada Lovelace's stand-in (AI)",
     "A practice draft: nothing was made. Your grade tells how this handler would do.",
   ]);
+  assert.deepEqual(drafted.querySelectorAll(".trust-label").map((l) => [l.getAttribute("data-trust"), l.children[0].localName]),
+    [["practice", "svg"], ["draft", "svg"], ["ai", "svg"]], "each label has words and an icon");
   assert.equal(drafted.querySelector("pre.inbox-proposal-text").textContent, "The release notes need the new date.");
   assert.equal(drafted.querySelector("pre.inbox-proposal-text").getAttribute("tabindex"), "0", "a long text scrolls from the keyboard");
   assert.equal(words(drafted.querySelector(".inbox-proposal-exact summary")), "Exact change");
   const exact = drafted.querySelector(".inbox-proposal-exact pre").textContent;
   assert.match(exact, /^comment on issue github\.com\/acme\/app#3, in github\.com\/acme\/app\nrepo: github\.com\/acme\/app\nissue: 3\nlabel: Ada Lovelace's stand-in \(AI\)\n\nThe release notes need the new date\.\n\nSHA-256 of the change: d1$/);
   assert.deepEqual(buttons(drafted), ["Grade…"]);
-  // A change that waits for the owner's sign-off, auto having asked: Edit…, Decline, and the
-  // button that signs it off, named for what it does.
+  // A change that waits for the owner's sign-off, auto having asked: live, posting as the account
+  // named (#2623); Edit…, Decline, and the button that signs it off, named for what it does.
   let signing = card("0c1d2e3f-2");
   assert.equal(words(signing.querySelector(".inbox-proposal-title")), "Reply in Teams");
   assert.equal(chip(signing), "Needs you · Waits for your sign-off");
@@ -253,6 +260,9 @@ const kept = (changed, n) => {
   assert.deepEqual(lines(signing), [
     "The Teams thread of item 1",
     "Policy ask, not its own auto: you aren't away, and this handler acts on its own only while you are: it asks you",
+    "LIVE – posts as Ada Lovelace (ada@acme.test)",
+    "Draft – nothing sent · to the Teams thread of item 1",
+    "AI draft: it posts with the label Ada Lovelace's stand-in (AI)",
     "Nothing is made until you sign it off: then exactly this change is made, once.",
   ]);
   assert.deepEqual(buttons(signing), ["Edit…", "Decline", "Post the reply"]);
@@ -261,14 +271,32 @@ const kept = (changed, n) => {
   // A change made that its host lets be undone; one it doesn't, saying why, its link no link.
   assert.equal(chip(card("0c1d2e3f-3")), "Done");
   assert.equal(words(card("0c1d2e3f-3").querySelector(".inbox-proposal-said")), "Done. Open");
+  assert.equal(words(card("0c1d2e3f-3").querySelector('[data-trust="ai"]')), "Posted by Ada Lovelace's stand-in (AI) for you, at 10000");
   assert.equal(card("0c1d2e3f-3").querySelector(".inbox-proposal-said a").getAttribute("href"), "https://github.com/acme/app/pull/12#pullrequestreview-7");
   assert.deepEqual(buttons(card("0c1d2e3f-3")), ["Undo"]);
-  assert.deepEqual(lines(card("0c1d2e3f-4")).slice(2), ["Done.", "It can't be undone: GitHub keeps a review once it is posted."]);
+  assert.deepEqual(lines(card("0c1d2e3f-4")).slice(3), ["Done.", "It can't be undone: GitHub keeps a review once it is posted."]);
   assert.equal(card("0c1d2e3f-4").querySelector("a"), null);
   assert.deepEqual(buttons(card("0c1d2e3f-4")), []);
-  // An issue to file: its title too.
+  // An issue to file: its title too, and what its sign-off approves exactly (#2623), which its
+  // button names too.
   assert.equal(words(card("0c1d2e3f-5").querySelector(".inbox-proposal-change-title")), "Title: Passkey sign-in fails on Safari");
+  assert.equal(words($("#inbox-p-0c1d2e3f-5-bound")), `Approves exactly this text, to the repository ${APP} (repo ${APP}): any change needs a new look`);
+  assert.equal(control("0c1d2e3f-5-sign").getAttribute("aria-describedby"), "inbox-p-0c1d2e3f-5-h inbox-p-0c1d2e3f-5-bound");
   assert.deepEqual(buttons(card("0c1d2e3f-5")), ["Edit…", "Decline", "File it"]);
+  // One bound to a pull request's head names it; one whose handler practices now is never
+  // signed off, and says why.
+  const asNode = vm.runInContext("inboxProposalNode", sandbox);
+  const headBound = {
+    ...approval, policy: "ask",
+    acted: { ...approval.acted, status: "asking", policy: "ask", ended: null, undo: null, bound: { kind: "head", head: "4f2a9c1", digest: "d3" } },
+  };
+  assert.equal(words(asNode(run, headBound, 9).querySelector('[data-trust="bound"]')), "Approves exactly head 4f2a9c1: a newer push needs a new look");
+  const practicing = asNode(run, { ...headBound, acted: { ...headBound.acted, practice: true } }, 9);
+  assert.equal(words(practicing.querySelector('[data-trust="practice"]')), "PRACTICE – nothing is sent");
+  assert.equal(practicing.querySelector('[data-trust="live"]'), null);
+  assert.equal(practicing.querySelector('[data-trust="bound"]'), null);
+  assert.equal(words(practicing.querySelector(".inbox-proposal-said")), "Its handler practices now, so nothing of it is sent: take the handler live to sign it off.");
+  assert.equal(practicing.querySelector(".inbox-sign-off").disabled, true);
 
   // A refresh that changes nothing draws nothing.
   const before = card("0c1d2e3f-1");
@@ -370,19 +398,27 @@ const kept = (changed, n) => {
   assert.equal(editForm(), null);
   assert.equal(card("0c1d2e3f-2").querySelector("pre.inbox-proposal-text").textContent, "I'll review it this afternoon.");
   assert.equal(document.activeElement, control("0c1d2e3f-2-edit"));
-  // A sign-off the agent refuses, its change having changed in another tab, says why on the
-  // card, which shows the change as it is now: nothing was made.
+  // A sign-off the agent refuses, its change having changed in another tab, says so (#2623) on
+  // the card, which shows the change as it is now: nothing was made.
   const elsewhere = actedAs(rewritten, 2, { ...rewritten.proposals[1].acted, digest: "d2c", change: { ...reply.acted.change, text: "I'll review it tomorrow." } });
   agent.runs = [elsewhere];
   const changed = "this isn't the change that waits for your sign-off: it changed since you were shown it, so check it, then sign it off again";
-  answer = (call) => (call.startsWith("POST") ? { status: 409, body: { error: changed } } : listing(call));
+  answer = (call) => (call.startsWith("POST") ? { status: 409, body: { error: changed, reason: "changed" } } : listing(call));
   control("0c1d2e3f-2-sign").focus();
   await fire(control("0c1d2e3f-2-sign"), "click");
   assert.deepEqual(requests.splice(0), ['POST /api/inbox/runs/0c1d2e3f/proposals/2/sign-off {"digest":"d2b"}', "GET /api/inbox/runs"]);
-  assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), changed);
+  assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), `Changed since you looked — review again: ${changed}`);
   assert.equal(control("0c1d2e3f-2-retry"), null, "no Retry of a sign-off whose change changed");
   assert.equal(card("0c1d2e3f-2").querySelector("pre.inbox-proposal-text").textContent, "I'll review it tomorrow.");
   assert.equal(document.activeElement, control("0c1d2e3f-2-sign"));
+  // One the agent refuses as changed though the card's digest is still the change's, what it
+  // is bound to having moved (#2623), offers no Retry either: the owner looks again first.
+  const moved = "the pull request changed since this approval was drafted: its head is 9f8e7d6c5b4a, not 4f2a9c1d3e5b, so nothing was approved";
+  answer = (call) => (call.startsWith("POST") ? { status: 409, body: { error: moved, reason: "changed" } } : listing(call));
+  await fire(control("0c1d2e3f-2-sign"), "click");
+  assert.deepEqual(requests.splice(0), ['POST /api/inbox/runs/0c1d2e3f/proposals/2/sign-off {"digest":"d2c"}', "GET /api/inbox/runs"]);
+  assert.equal(words($("#inbox-p-0c1d2e3f-2-error")), `Changed since you looked — review again: ${moved}`);
+  assert.equal(control("0c1d2e3f-2-retry"), null, "no Retry of a sign-off refused as changed");
   // Signed off as shown: the button says so while the change is made, once; then the card says
   // how it ended, where focus goes, and its Undo.
   const posting = actedAs(elsewhere, 2, {

@@ -1092,6 +1092,16 @@ fn bad_request(msg: impl ToString) -> ApiError {
     )
 }
 
+/// An approval refused because what it approves changed since its card showed it, or because
+/// it names no digest (#2623): 409, with the `reason` the page tells apart from a failure (see
+/// [`crate::approval_bound`]).
+fn changed_since(error: impl std::fmt::Display) -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        Json(crate::approval_bound::refusal(&error.to_string())),
+    )
+}
+
 /// The routes the web UI's performance fixture adds live content through (see
 /// [`perf_hooks`]); none in a build without them.
 #[cfg(any(test, feature = "test-peers"))]
@@ -3076,6 +3086,11 @@ async fn start_inner(
         .route(
             "/api/inbox/runs/{run}/proposals/{n}/undo",
             post(inbox::undo),
+        )
+        .route("/api/inbox/standing-approvals", get(inbox::list_standing))
+        .route(
+            "/api/inbox/standing-approvals/{id}",
+            delete(inbox::revoke_standing),
         )
         .route("/api/inbox/follows", get(inbox::list_follows))
         .route("/api/inbox/follows/{id}/stop", post(inbox::stop_follow))

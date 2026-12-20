@@ -257,6 +257,11 @@ pub struct Paused {
     /// (#1132), until the boss takes the request up.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub merge_retries: BTreeSet<String>,
+    /// The head each of those asks was for, as its card showed it (#2623): the boss tries the
+    /// merge again only while the pull request's ready head is still that one. Asks kept by an
+    /// older release name none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge_retry_heads: BTreeMap<String, String>,
     /// Pull request steps whose owner released them from the merge hold of a failing main with
     /// Merge anyway (#1879), and the issue that held them: the boss merges them while that issue
     /// is open; a new break holds them again.
@@ -314,6 +319,7 @@ impl Paused {
             && self.planned_holds.is_empty()
             && self.merge_told.is_empty()
             && self.merge_retries.is_empty()
+            && self.merge_retry_heads.is_empty()
             && self.merged_anyway.is_empty()
             && self.owner_merges.is_empty()
             && self.met.is_empty()
@@ -486,12 +492,29 @@ impl RunPauses {
         self.change(|p| p.merge_retries.insert(id.to_owned()))
     }
 
-    /// Takes up the request to try step `id`'s merge again: whether there was one.
-    pub(crate) fn take_merge_retry(&self, id: &str) -> bool {
+    /// Asks the boss to try again the merge of step `id` it left to its owner, of head `head`
+    /// alone, as its card showed it (#2623): a later head isn't merged on this ask. False if
+    /// that was asked already, for that head.
+    pub fn retry_merge_of(&self, id: &str, head: &str) -> bool {
+        self.change(|p| {
+            let head_changed =
+                p.merge_retry_heads.insert(id.to_owned(), head.to_owned()) != Some(head.to_owned());
+            p.merge_retries.insert(id.to_owned()) || head_changed
+        })
+    }
+
+    /// Takes up the request to try step `id`'s merge again: none if there was none, else the
+    /// head it was asked for, if it named one.
+    pub(crate) fn take_merge_retry(&self, id: &str) -> Option<Option<String>> {
         if !self.tx.borrow().merge_retries.contains(id) {
-            return false;
+            return None;
         }
-        self.change(|p| p.merge_retries.remove(id))
+        let mut head = None;
+        let taken = self.change(|p| {
+            head = p.merge_retry_heads.remove(id);
+            p.merge_retries.remove(id)
+        });
+        taken.then_some(head)
     }
 
     /// Releases step `id`'s pull request from the merge hold of failing main's issue `issue`

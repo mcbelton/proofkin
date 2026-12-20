@@ -1,13 +1,15 @@
 //! The policies at work (see [`crate::inbox::actions::policies`]) against fake actions, with
 //! the fake model, Work IQ (Teams), gh and az of the engine's tests: each policy, approving at
 //! `ask` by default, a repository the owner didn't opt in, each setting that forbids automatic
-//! approvals, and the away rule.
+//! approvals, and the away rule. #2623's standing approvals are in [`standing`].
 
 use super::*;
 use crate::audit::InboxActRecord;
 use crate::inbox::actions::policies::{self as by_policy, CHANGED, NOT_AWAY};
 use crate::standin::away::{self as replies, Replies};
 use crate::standin::practice::Grade;
+
+mod standing;
 
 /// What a fake action does while it makes a change, before it says how that ended.
 type Meanwhile = Box<dyn FnOnce() + Send>;
@@ -24,6 +26,7 @@ struct Fake {
     made: Mutex<Vec<(Change, bool)>>,
     meanwhile: Mutex<Option<Meanwhile>>,
     ends: Mutex<Option<Made>>,
+    moves: Mutex<Option<Made>>,
 }
 
 impl Fake {
@@ -40,6 +43,7 @@ impl Fake {
             made: Mutex::default(),
             meanwhile: Mutex::default(),
             ends: Mutex::default(),
+            moves: Mutex::default(),
         })
     }
 
@@ -51,6 +55,12 @@ impl Fake {
     /// Says its next change ended as `made`.
     fn ends(&self, made: Made) {
         *self.ends.lock().unwrap() = Some(made);
+    }
+
+    /// Says, as a host would, that what the next change it is asked about acts on moved since
+    /// it was drafted, making it come to `made` (see [`Action::moved`]).
+    fn moves(&self, made: Made) {
+        *self.moves.lock().unwrap() = Some(made);
     }
 
     /// The texts of the proposals it drafted.
@@ -85,6 +95,10 @@ impl Action for Fake {
             title: proposal.title.clone(),
             text: proposal.text.clone(),
         })
+    }
+
+    async fn moved(&self, _acting: &Acting<'_>, _change: &Change) -> Option<Made> {
+        self.moves.lock().unwrap().take()
     }
 
     async fn make(&self, _acting: &Acting<'_>, change: &Change, automatic: bool) -> Made {
@@ -376,7 +390,7 @@ async fn practice_drafts_for_a_grade_ask_waits_for_a_sign_off_and_auto_makes_the
     };
     let digest = drafted.digest();
     let unknown = refusal(sign(run.id.clone(), 2, "0123".into()).await);
-    assert_eq!(unknown, Refusal::Conflict(CHANGED.into()));
+    assert_eq!(unknown, Refusal::Changed(CHANGED.into()));
     let text = Edit {
         title: None,
         text: Some("It needs a test of the cache.".into()),
@@ -390,7 +404,7 @@ async fn practice_drafts_for_a_grade_ask_waits_for_a_sign_off_and_auto_makes_the
     assert_eq!(edited, expected);
     assert_ne!(edited.digest(), digest);
     let stale = refusal(sign(run.id.clone(), 2, digest.clone()).await);
-    assert_eq!(stale, Refusal::Conflict(CHANGED.into()));
+    assert_eq!(stale, Refusal::Changed(CHANGED.into()));
     let titled = Edit {
         title: Some("Tests".into()),
         text: None,
@@ -599,6 +613,7 @@ async fn off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_ag
     let signed = SignedOff {
         digest: change.digest(),
         at: NOW,
+        standing: None,
     };
     let making = record(vec![Proposal {
         acted: Some(Acted {
@@ -634,6 +649,123 @@ async fn off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_ag
     let again = by_policy::settle(&alice.profile, &alice.audit, NOW + 120).unwrap();
     assert_eq!(again, 0);
     assert!(review.made().is_empty());
+}
+
+/// A sign-off of a review or an approval is bound to the head its card showed (#2623): its
+/// card's `bound` names that head. Once its pull request moved since, as its host says now,
+/// the sign-off of the digest the owner was shown is refused as changed, saying why: nothing
+/// is made, and it ends as making it would have, its handler running on the request again for
+/// the new head. It is refused so too when making it finds its pull request moved after its
+/// host was asked. A digest that isn't the change's is refused as changed too, while the change
+/// of a pull request that didn't move is made once signed off.
+#[tokio::test]
+async fn a_moved_head_refuses_the_sign_off_as_changed_and_makes_nothing() {
+    let alice = Alice::new(600);
+    alice.connect(WIDGETS, octo());
+    let handler = reviewing(
+        Policy::Practice,
+        Policy::Ask,
+        auto_in(&[]),
+        AutoWhen::Always,
+    );
+    handlers::add(&alice.profile, handler, &[]).unwrap();
+    let review = Fake::new(ActionKind::Review);
+    let actions = actions_of(&[&review]);
+    let env = Vars::default().reader();
+    let tools = alice.tools(&[], &actions, &env);
+    let pull = |n: u64| format!("pull request {WIDGETS}#{n}");
+    let change = |n: u64, head: &str| Change {
+        action: ActionKind::Review,
+        target: pull(n),
+        repo: Some(WIDGETS.into()),
+        at: json!({ "repo": WIDGETS, "pull": n, "head": head }),
+        title: None,
+        text: "It needs a test.".into(),
+    };
+    let shown_head = "1".repeat(40);
+    let (moving, still) = (change(14, &shown_head), change(15, &"3".repeat(40)));
+    let racing = change(16, &shown_head);
+    let bound = moving.bound();
+    assert_eq!(
+        (&bound["kind"], &bound["head"], &bound["digest"]),
+        (&json!("head"), &json!(shown_head), &json!(moving.digest()))
+    );
+    let waiting = |change: &Change| Proposal {
+        action: ActionKind::Review,
+        target: change.target.clone(),
+        on: None,
+        repo: Some(WIDGETS.into()),
+        policy: Policy::Ask,
+        title: None,
+        text: change.text.clone(),
+        at: Value::Null,
+        acted: Some(Acted {
+            change: Some(change.clone()),
+            ..Acted::new(Status::Asking, Policy::Ask, "", NOW)
+        }),
+        context: None,
+    };
+    let run = Run {
+        id: String::new(),
+        handler: "review".into(),
+        request: "3f9a1c07".into(),
+        revision: 0,
+        triaged: NOW,
+        at: NOW,
+        outcome: Outcome::Proposed,
+        proposals: vec![waiting(&moving), waiting(&still), waiting(&racing)],
+        dropped: Vec::new(),
+        left_out: Vec::new(),
+        summary: String::new(),
+        why: "Ada asks for a review".into(),
+        model: Some("copilot".into()),
+        model_calls: 1,
+        workiq_calls: 0,
+        follow: None,
+        again: None,
+    };
+    let id = Runs::update(&alice.profile, |runs| Ok(runs.record(run))).unwrap();
+    let client = Some(&alice.client);
+    let sign = |n: usize, digest: String| {
+        let (profile, tools, id) = (&alice.profile, &tools, id.clone());
+        async move { by_policy::sign_off(profile, client, tools, &id, n, &digest).await }
+    };
+
+    // Its pull request moved since its card showed its head: refused as changed.
+    let why = "the pull request moved since its review: its head is 222222222222, not \
+               111111111111, so its review wasn't posted";
+    review.moves(Made::Again(why.into()));
+    let stale = refusal(sign(1, moving.digest()).await);
+    let refused = format!("{why}; its handler runs on the request again");
+    assert_eq!(stale, Refusal::Changed(refused.clone()));
+    assert!(review.made().is_empty(), "nothing was made");
+    let kept = alice.runs().get(&id).cloned().unwrap();
+    let ended = acted(&kept, 1);
+    assert_eq!(ended.status, Status::Failed);
+    assert_eq!(ended.ended.unwrap().text, format!("Not made: {refused}"));
+    assert!(
+        kept.again.is_some(),
+        "its handler runs on the request again"
+    );
+    let again = refusal(sign(1, moving.digest()).await);
+    assert!(matches!(again, Refusal::Conflict(_)), "{again:?}");
+
+    // A digest that isn't the change's is refused as changed; the one shown is made, once.
+    let other = refusal(sign(2, moving.digest()).await);
+    assert_eq!(other, Refusal::Changed(CHANGED.into()));
+    let signed = sign(2, still.digest()).await.unwrap().acted.unwrap();
+    assert_eq!(signed.status, Status::Done);
+    assert_eq!(review.made(), [(still.clone(), false)]);
+
+    // Its pull request moved after its host was asked, as making it finds: refused as changed
+    // too, and it ends as making it came to.
+    let mover = Arc::clone(&review);
+    review.meanwhile(move || mover.moves(Made::Again(why.into())));
+    review.ends(Made::Again(why.into()));
+    let raced = refusal(sign(3, racing.digest()).await);
+    assert_eq!(raced, Refusal::Changed(refused.clone()));
+    let ended = acted(&alice.runs().get(&id).cloned().unwrap(), 3);
+    assert_eq!(ended.ended.unwrap().text, format!("Not made: {refused}"));
 }
 
 /// Approving stays the owner's: given no policy, it asks, even while the owner is away and the

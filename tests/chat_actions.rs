@@ -510,7 +510,8 @@ async fn a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_t
 }
 
 /// An edit changes the draft and its digest: the Send of what the card showed before doesn't
-/// sign off what it is now, and sends nothing; a Send of the edited draft makes it.
+/// sign off what it is now, and sends nothing, nor does a Send naming no digest, both refused
+/// as changed (#2623); a Send of the edited draft makes it.
 #[tokio::test]
 async fn an_edited_draft_needs_a_new_sign_off() {
     let (home, bin, state) = (temp(), temp(), temp());
@@ -534,6 +535,13 @@ async fn an_edited_draft_needs_a_new_sign_off() {
     assert_eq!(status, 409, "{refused}");
     let why = refused["error"].as_str().unwrap();
     assert!(why.contains("changed since its card showed it"), "{why}");
+    assert_eq!(refused["reason"], "changed", "{refused}");
+    let (status, unnamed) = owner.act(&id, &card, "/make", json!({})).await;
+    assert_eq!(
+        (status, &unnamed["reason"]),
+        (409, &json!("changed")),
+        "{unnamed}"
+    );
     assert!(
         writes(state.path()).is_empty(),
         "the old sign-off sent nothing"

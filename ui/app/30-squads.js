@@ -777,7 +777,10 @@ async function retryStep(t, choice) {
       await loadRuns().catch((err) => toast(err.message, "error"));
     } else if (result.message) toast(result.message);
   } catch (err) {
-    stepRetryErrors.set(errorKey, err.message);
+    // A head that moved on since the card showed it (#2623): said so, and the next try, of the
+    // head the card shows by then, is a request of its own.
+    if (merge && err.body?.reason === "changed") requestKey(`merge:${key}`, true);
+    stepRetryErrors.set(errorKey, approvalRefusal(err));
   } finally {
     stepRetryRequests.delete(key);
     stepRetryRequests.delete(`fix:${key}`);

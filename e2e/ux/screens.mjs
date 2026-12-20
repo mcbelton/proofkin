@@ -3,7 +3,8 @@
 // run in the page on its root). A screen may name its own window `sizes` (else the check's), and
 // with `axe: "all"` fails on every issue axe finds, not only the serious ones. A screen's `watch`
 // runs before it opens, given the page and the test agent, and returns `failures()`, findings
-// of its own once it is open (rule 12, ux/untrusted.mjs). With
+// of its own once it is open (rule 12, ux/untrusted.mjs). A screen with `stale` refuses an
+// approval as changed on purpose, and fails if none was (rule 14, ux/stale-approvals.mjs). With
 // `agent: "squads"`, it opens on a test agent of its own whose squads file has New from an idea's
 // long squad (fixtures.mjs). `plans` are the test agent's plan ids (seed.mjs): the running
 // plan and the one-row plan; `conversations` its chat conversations' ids: the Ask an agent one,
@@ -25,6 +26,7 @@ import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
 import { LONG_PLAN, PLAN_EDITOR_SIZES, PLAN_EDITOR_VIEWS, openPlanEditor, planEditorFooter } from "./plan-editor.mjs";
 import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
 import { openLongInbox } from "./inbox-long.mjs";
+import { openStaleSignOff, openStandingList } from "./inbox-standing.mjs";
 import { watchUntrusted } from "./untrusted.mjs";
 import { UNTRUSTED } from "../agent/seed.mjs";
 
@@ -176,6 +178,8 @@ export const SCREENS = [
   {
     name: "Next steps in Microsoft 365",
     root: "#main",
+    // Rule 14: its Send of a draft edited elsewhere is refused as changed.
+    stale: true,
     open: async (page) => {
       // Under an Ask an agent conversation's answers, the next steps in Microsoft 365 they point
       // to (#1745, e2e/ux/chat-actions.mjs): a card in each state, one with a recipient that
@@ -198,6 +202,7 @@ export const SCREENS = [
       // and its card asks for a new sign-off of the draft as it is now.
       await page.locator(`#chat-action-${NEXT_STEPS.resign}-make`).click();
       await expect(card("resign")).toHaveAttribute("data-state", "changed");
+      await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-error`)).toContainText("Changed since you looked — review again");
       await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-error`)).toContainText("changed since its card showed it");
       await expect(page.locator(`#chat-action-${NEXT_STEPS.resign}-make`)).toBeEnabled();
     },
@@ -779,6 +784,27 @@ export const SCREENS = [
       await row.locator('[data-inbox-focus="7b8c9d0e-2-edit"]').click();
       await expect(row.locator("#inbox-p-7b8c9d0e-2-edit-text")).toBeVisible();
       await row.locator(".inbox-handled").scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox: a sign-off refused as changed",
+    root: "#inbox-panel",
+    // Rule 14: the agent refuses the sign-off as changed since its card showed it.
+    stale: true,
+    open: async (page, { plans }) => {
+      // The first request's run, its sign-off offering "Approve and always allow …" (#2623,
+      // e2e/ux/inbox-standing.mjs), ticked and signed off: refused, its card shows the change as
+      // it is now, unticked, and says "Changed since you looked — review again".
+      await openStaleSignOff(page, () => openTasks(page, plans));
+    },
+  },
+  {
+    name: "Settings: Inbox, standing approvals",
+    root: "#settings",
+    open: async (page) => {
+      // Settings › Inbox › Standing approvals (#2623): two, each with its action, repository,
+      // end and Revoke.
+      await openStandingList(page, () => openSettings(page, "inbox"));
     },
   },
   {

@@ -8,7 +8,8 @@ use std::path::Path;
 
 use proofkin::inbox::actions::{
     ActionKind, ActionPolicy, AutoWhen, Budget, Follow, FollowStatus, Followed, Follows, Handler,
-    Handlers, Mode, Policy, Run, Runs, Until, Where, assigned_work, builtin,
+    Handlers, Mode, Policy, Run, Runs, SignedOff, Status, Until, Where, assigned_work, builtin,
+    standing,
 };
 use proofkin::inbox::triage::status::TriageStatus;
 use proofkin::inbox::{
@@ -2430,7 +2431,8 @@ async fn the_rule_of_two_api_previews_a_handlers_legs_and_each_handler_carries_t
 /// once live, its follow) and its own settings' defaults, with the places a handler may take
 /// requests in. The owner adds the handler from its built-in with where it takes requests and
 /// some of its settings; each setting a change gives changes only itself, and null puts one
-/// back at its default. Taken live, approving on its own in widgets, with its follow changed,
+/// back at its default. Taken live, with where its real posts go confirmed, approving on its own
+/// in widgets, with its follow changed,
 /// it answers the notice that her organization may require a human reviewer. A wrong mode,
 /// place or setting is refused, naming its field, and changes nothing. All of it is kept across
 /// a restart of the agent and goes by its policies as kept. Its follow of a pull request lists
@@ -2518,6 +2520,11 @@ async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api
         },
         "follow": { "until": "pull-request-merged", "every_mins": 30, "for_hours": 48, "max_runs": 3 },
     });
+    // Going live posts for real: it is confirmed with where its real posts go, as shown.
+    let unconfirmed = call(port, owner, "PUT", path, live.clone()).await;
+    assert_eq!(unconfirmed.status, 400, "{}", unconfirmed.body);
+    let mut live = live;
+    live["destination"] = unconfirmed.body["destination"].clone();
     let set = call(port, owner, "PUT", path, live).await;
     assert_eq!(set.status, 200, "{}", set.body);
     let notice = set.body["notice"].as_str().unwrap_or_default();
@@ -2620,6 +2627,87 @@ async fn the_pr_review_handlers_settings_and_follows_are_changed_through_the_api
     let kept = Follows::load(&profile).unwrap().follows[0].clone();
     assert_eq!(kept.status, FollowStatus::Stopped);
     assert!(!kept.due(now + 3 * HOUR, false), "it looks no more");
+    agent.shutdown().await;
+}
+
+/// Going live posts for real (#2623): the handlers API lists where each handler's real posts
+/// would go, and as whom, and takes a practicing handler live only with that destination
+/// confirmed as it is now. Without it the change is refused (400, naming `destination`), and
+/// with one the owner was shown before its actions changed it is refused too (409); each
+/// refusal answers the current destination and changes nothing. With the current one it goes
+/// live. Changes that keep it practicing, or that it makes once live, need none.
+#[tokio::test]
+async fn going_live_through_the_api_is_refused_unless_the_current_destination_is_confirmed() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let path = "/api/inbox/actions/pr-review";
+    let add = json!({ "kind": "pr-review", "builtin": "pr-review" });
+    let added = call(port, owner, "POST", "/api/inbox/actions", add).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body["handler"]["mode"], "practice");
+    let destination = || async move {
+        let listed = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        listed.body["handlers"][0]["destination"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let shown = destination().await;
+    assert!(shown.contains("Teams (reply), as "), "{shown}");
+    assert!(
+        shown.contains(&format!("{WIDGETS} (review, approve), as alice")),
+        "{shown}"
+    );
+
+    let file = std::fs::read(Handlers::path(&profile)).unwrap();
+    let missing = call(port, owner, "PUT", path, json!({ "mode": "live" })).await;
+    assert_eq!(missing.status, 400, "{}", missing.body);
+    assert_eq!(missing.body["field"], "destination", "{}", missing.body);
+    assert_eq!(missing.body["destination"], shown.as_str());
+    let error = missing.body["error"].as_str().unwrap();
+    assert!(error.contains("confirm where its real posts go"), "{error}");
+    let blank = json!({ "mode": "live", "destination": "  " });
+    let blank = call(port, owner, "PUT", path, blank).await;
+    assert_eq!(blank.status, 400, "{}", blank.body);
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), file);
+
+    // While it practices, the owner turns its review off: what they were shown is stale.
+    let practicing = json!({ "actions": { "reply": "auto", "review": "off", "approve": "ask" } });
+    let changed = call(port, owner, "PUT", path, practicing).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(changed.body["handler"]["mode"], "practice");
+    let current = destination().await;
+    assert_ne!(current, shown);
+    assert!(
+        current.contains(&format!("{WIDGETS} (approve), as alice")),
+        "{current}"
+    );
+    let file = std::fs::read(Handlers::path(&profile)).unwrap();
+    let stale = json!({ "mode": "live", "destination": shown });
+    let stale = call(port, owner, "PUT", path, stale).await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(stale.body["field"], "destination", "{}", stale.body);
+    assert_eq!(stale.body["destination"], current.as_str());
+    let error = stale.body["error"].as_str().unwrap();
+    assert!(error.contains("changed since you were shown it"), "{error}");
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), file);
+
+    let confirmed = json!({ "mode": "live", "destination": current });
+    let live = call(port, owner, "PUT", path, confirmed).await;
+    assert_eq!(live.status, 200, "{}", live.body);
+    assert_eq!(live.body["handler"]["mode"], "live");
+    let handlers = Handlers::load(&profile).unwrap();
+    assert_eq!(handlers.get("pr-review").unwrap().mode, Mode::Live);
+    let live_change = json!({ "settings": { "max_reviews_per_day": 2 } });
+    let changed = call(port, owner, "PUT", path, live_change).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let back = call(port, owner, "PUT", path, json!({ "mode": "practice" })).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(back.body["handler"]["mode"], "practice");
     agent.shutdown().await;
 }
 
@@ -2840,8 +2928,9 @@ fn proposed(request: &str, now: u64) -> Run {
 /// as is a grade of a change waiting for her sign-off (409), and none changes anything. She
 /// edits the text of a change waiting for her sign-off, whose SHA-256 changes with it, so that
 /// signing it off as she was shown it before is refused (409) and changes nothing, as is a
-/// sign-off naming no SHA-256 (400) or an edit of a title a reply doesn't have. Signed off as
-/// she was shown it, the change is tried once (here not posted, with no Work IQ sign-in) and
+/// sign-off naming no SHA-256 (400), both saying it changed (`"reason": "changed"`, #2623), or
+/// an edit of a title a reply doesn't have. Signed off as
+/// she was shown it, while its handler is there and live, the change is tried once (here not posted, with no Work IQ sign-in) and
 /// never again. She declines another, which then can't be signed off or declined again; a run
 /// or a proposal that isn't there is refused (404).
 #[tokio::test]
@@ -2857,6 +2946,12 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
     .unwrap();
     let (agent, port, token) = web_ui(home.path(), &profile).await;
     let owner = Some(token.as_str());
+    // Her review handler is there, live: a removed one's changes are never sent.
+    let actions = json!({ "comment": "ask", "reply": "ask", "review": "ask" });
+    let review = json!({ "kind": "review", "about": REVIEW_ABOUT, "actions": actions });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body["handler"]["mode"], "live", "{}", added.body);
     let proposal =
         |n: &str, answer: &str| format!("/api/inbox/runs/0c1d2e3f/proposals/{n}/{answer}");
     let kept = || std::fs::read(Runs::path(&profile)).unwrap();
@@ -2946,10 +3041,15 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
     assert_eq!(stale.status, 409, "{}", stale.body);
     let error = stale.body["error"].as_str().unwrap_or_default();
     assert!(error.contains("changed since you were shown it"), "{error}");
+    assert_eq!(stale.body["reason"], "changed", "{}", stale.body);
     let unnamed = call(port, owner, "POST", &proposal("2", "sign-off"), json!({})).await;
     assert_eq!(
-        (unnamed.status, &unnamed.body["field"]),
-        (400, &json!("digest"))
+        (
+            unnamed.status,
+            &unnamed.body["field"],
+            &unnamed.body["reason"]
+        ),
+        (400, &json!("digest"), &json!("changed"))
     );
     assert_eq!(kept(), before);
 
@@ -2993,6 +3093,106 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
         (unnumbered.status, &unnumbered.body["field"]),
         (400, &json!("n"))
     );
+    agent.shutdown().await;
+}
+
+/// #2623's standing approvals through the web UI's API: a card waiting for a sign-off says
+/// whether one may be granted with it, a review in widgets offering "Approve and always allow
+/// review in github.com/contoso-labs/widgets for 30 days" and a reply none (a new audience). A
+/// sign-off with `always` of the reply is refused (409) before anything is signed off. A
+/// standing approval granted lists with its scope and end, 30 days after it was granted;
+/// revoked, it lists no more, and revoking it again is 404. Only the owner's session reaches
+/// them.
+#[tokio::test]
+async fn standing_approvals_are_offered_listed_and_revoked_through_the_inbox_api() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let now = proofkin::runs::unix_now();
+    Runs::update(&profile, |runs| {
+        runs.runs.push(proposed(&seeded.waiting, now));
+        Ok(())
+    })
+    .unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let review = json!({ "kind": "review", "about": REVIEW_ABOUT, "actions": { "review": "ask" } });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let route = "/api/inbox/standing-approvals";
+    for (method, path) in [
+        ("GET", route.to_owned()),
+        ("DELETE", format!("{route}/0a1b2c3d")),
+    ] {
+        let denied = call(port, None, method, &path, Value::Null).await;
+        assert_eq!(denied.status, 401, "{method} {path}: {}", denied.body);
+    }
+
+    // The cards say whether a standing approval may be granted with their sign-off.
+    let listed = call(port, owner, "GET", "/api/inbox/runs", Value::Null).await;
+    let proposals = &listed.body["runs"][0]["proposals"];
+    let reply = &proposals[1]["acted"]["standing"];
+    assert_eq!(
+        (&reply["offer"], &reply["never"]),
+        (&json!(false), &json!("new-audience"))
+    );
+    let offered = &proposals[2]["acted"]["standing"];
+    let label = format!("Approve and always allow review in {WIDGETS} for 30 days");
+    assert_eq!(
+        (&offered["offer"], &offered["label"]),
+        (&json!(true), &json!(label))
+    );
+    assert_eq!(proposals[0]["acted"]["standing"], Value::Null);
+
+    // `always` on a reply is refused before anything is signed off.
+    let kept = || std::fs::read(Runs::path(&profile)).unwrap();
+    let before = kept();
+    let digest = proposals[1]["acted"]["digest"].clone();
+    let sign = |always: Value| json!({ "digest": digest, "always": always });
+    let path = "/api/inbox/runs/0c1d2e3f/proposals/2/sign-off";
+    let wrong = call(port, owner, "POST", path, sign(json!("yes"))).await;
+    assert_eq!(
+        (wrong.status, &wrong.body["field"]),
+        (400, &json!("always"))
+    );
+    let refused = call(port, owner, "POST", path, sign(json!(true))).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let error = refused.body["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("no standing approval"), "{error}");
+    assert_eq!(kept(), before);
+
+    // Granted with the review's sign-off, it lists with its scope and end, until revoked.
+    Runs::update(&profile, |runs| {
+        let acted = runs.runs[0].proposals[2].acted.as_mut().unwrap();
+        acted.status = Status::Failed;
+        let digest = acted.change.as_ref().unwrap().digest();
+        acted.signed_off = Some(SignedOff {
+            digest,
+            at: now,
+            standing: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let granted = standing::grant(&profile, "0c1d2e3f", 3, now).unwrap();
+    let answer = call(port, owner, "GET", route, Value::Null).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let listed = &answer.body["standing"];
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{}", answer.body);
+    assert_eq!(
+        (&listed[0]["id"], &listed[0]["action"], &listed[0]["repo"]),
+        (&json!(granted.id), &json!("review"), &json!(WIDGETS))
+    );
+    let lasts =
+        listed[0]["expires_ms"].as_u64().unwrap() - listed[0]["granted_ms"].as_u64().unwrap();
+    assert_eq!(lasts, 30 * 24 * HOUR * 1000);
+    let one = format!("{route}/{}", granted.id);
+    let revoked = call(port, owner, "DELETE", &one, Value::Null).await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert_eq!(revoked.body["revoked"]["id"], json!(granted.id));
+    assert_eq!(revoked.body["standing"], json!([]));
+    let again = call(port, owner, "DELETE", &one, Value::Null).await;
+    assert_eq!(again.status, 404, "{}", again.body);
     agent.shutdown().await;
 }
 

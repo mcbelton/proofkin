@@ -314,6 +314,7 @@ answer("GET /api/inbox/actions", {
 });
 // The assigned-work handler's settings (#2193): as they come, following nothing.
 answer("GET /api/inbox/assigned-work", { settings: { work_repositories_only: false, me: {}, members: {} }, error: null, follows: [] });
+answer("GET /api/inbox/standing-approvals", { standing: [], days: 30 });
 // The settings history (#2622): no change kept yet.
 answer("GET /api/settings/history", { keep: 20, settings: [] });
 const workers = { can_own: true, profile: "boss", owner: null, workers: [], signed_in: [{ provider: "copilot", account: "ada" }], folders: [] };

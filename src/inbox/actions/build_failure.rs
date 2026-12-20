@@ -466,14 +466,36 @@ async fn still(acting: &Acting<'_>, change: &Change, planner: &dyn Planner) -> R
         Err(Not::Unread(why) | Not::Declined(why)) => return Err(failed(why)),
     };
     let now = taken.pull["head"]["sha"].as_str().unwrap_or_default();
-    if !now.eq_ignore_ascii_case(head) {
-        return Err(Made::Again(format!(
-            "{repo}#{number} moved since its plan was drafted: its head is {now}, not {head}"
-        )));
+    if let Some(moved) = plan_moved(repo, number, now, head) {
+        return Err(moved);
     }
     owner_merges(&change.text).map_err(failed)?;
     let works = planner.works_in(&change.text).await.map_err(failed)?;
     works_only_in(&works, repo).map_err(failed)
+}
+
+/// What starting the plan `change` drafted (see [`draft`]) comes to once its pull request
+/// moved since it was drafted, as its host says now (see [`plan_moved`]): none while its head
+/// is the one it was drafted for, or when its host can't say.
+pub(in crate::inbox::actions) async fn moved(acting: &Acting<'_>, change: &Change) -> Option<Made> {
+    let (repo, head) = (change.at_str("repo")?, change.at_str("head")?);
+    let number = change.at.get("pull").and_then(Value::as_u64)?;
+    let (profile, gh, az, store) = (acting.profile, acting.gh, acting.az, acting.store);
+    let repository = Repository::reached(profile, gh, az, store, repo)
+        .await
+        .ok()?;
+    plan_moved(repo, number, &repository.head(number).await.ok()?, head)
+}
+
+/// What starting a plan drafted for pull request `number` of `repo` at the head `drafted`
+/// comes to once its head is `head`: nothing while it is that one; else it doesn't start, and
+/// its handler runs on the request again.
+fn plan_moved(repo: &str, number: u64, head: &str, drafted: &str) -> Option<Made> {
+    (!head.eq_ignore_ascii_case(drafted)).then(|| {
+        Made::Again(format!(
+            "{repo}#{number} moved since its plan was drafted: its head is {head}, not {drafted}"
+        ))
+    })
 }
 
 /// Nothing, once each pull request step of the plan `text` leaves its merge to the owner

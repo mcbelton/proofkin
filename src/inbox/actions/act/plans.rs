@@ -281,6 +281,15 @@ impl Action for Plan {
         })
     }
 
+    /// A plan drafted to fix a pull request's failed checks, once that pull request moved since
+    /// (see [`build_failure::moved`]).
+    async fn moved(&self, acting: &Acting<'_>, change: &Change) -> Option<Made> {
+        if !build_failure::drafted(change) {
+            return None;
+        }
+        build_failure::moved(acting, change).await
+    }
+
     /// Starts the plan once the repository it is for is still private, as its account reads
     /// it, and the plan works there alone, as the members that may run its steps report its
     /// folders now (see [`works_only_in`]): an edit can't take it elsewhere. One the

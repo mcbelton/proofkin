@@ -13,6 +13,7 @@ import { planEditorFooter } from "../ux/plan-editor.mjs";
 import { standinLayout } from "../ux/standin.mjs";
 import { boardItemsFlow } from "../ux/board-items.mjs";
 import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
+import { CHANGED_WORDS, staleShown, watchStale } from "../ux/stale-approvals.mjs";
 import { PARTS, PAUSE_NAME, liveView, pauseFindings, staleFindings, waitingCount } from "../ux/live-data.mjs";
 import { PageErrors } from "../ux/page-errors.mjs";
 
@@ -487,6 +488,15 @@ test.describe("rules: what fails, what is known and what only reports", () => {
     ];
     expect(classify(findings, live).failing).toEqual(findings);
   });
+
+  test("rules 13 and 14 gate: their findings fail the check", () => {
+    const inbox = { screen: "Inbox: a sign-off refused as changed", width: 1024, theme: "dark" };
+    const findings = [
+      { ...inbox, check: "trust-signable", rule: 13, element: 'button.btn.small "Approve"', measurement: "is a practice card's sign-off" },
+      { ...inbox, check: "stale-retry", rule: 14, element: 'button.btn.small "Retry"', measurement: "still offers Retry" },
+    ];
+    expect(classify(findings, inbox).failing).toEqual(findings);
+  });
 });
 
 test.describe("untrusted rendering (rule 12)", () => {
@@ -533,6 +543,112 @@ test.describe("untrusted rendering (rule 12)", () => {
   test("leaves alone a CSP whose img-src is 'self' data:", () => {
     expect(cspFailures(["default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'"])).toEqual([]);
     expect(cspFailures(["frame-ancestors 'none'", "img-src data: 'SELF'"])).toEqual([]);
+  });
+});
+
+test.describe("trust labels (rule 13)", () => {
+  const ICON = '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>';
+  /** A trust label as trustLabel() in ui/app/10-core.js draws it, of `kind` saying `words`, its
+   * icon left out with `bare`. */
+  const label = (kind, words, bare = false) => `<p class="trust-label trust-${kind}" data-trust="${kind}">${bare ? "" : ICON}<span>${words}</span></p>`;
+  const PRACTICE = label("practice", "PRACTICE – nothing is sent");
+  const LIVE = label("live", "LIVE – posts as alice");
+  const DRAFT = label("draft", "Draft – nothing sent · to pull request acme/app#12");
+  /** An Inbox card at `state` with `labels`, its text, and a sign-off, `disabled` or not. */
+  const card = (state, labels, disabled = false) => `<ul><li class="inbox-proposal" data-proposal="7b8c9d0e-1" data-state="${state}">
+    <p>Review</p>${labels}<div class="inbox-proposal-change"><pre>The passkey flow reads well.</pre></div>
+    <button type="button" class="btn small primary inbox-sign-off"${disabled ? " disabled" : ""}>Post the review</button></li></ul>`;
+  const trust = (failures) => failures.filter((f) => f.check.startsWith("trust-"));
+
+  test("catches a label without its icon, or of an unknown kind, and one inside the drafted text", async ({ page }) => {
+    const failures = trust(await found(page, `<ul><li class="inbox-proposal" data-state="done">
+      ${label("ai", "Posted by Alice (AI) for you", true)}${label("robot", "Robot")}
+      <div class="inbox-proposal-change">${LIVE}<pre>Done.</pre></div></li></ul>`));
+    expect(failures).toEqual([
+      expect.objectContaining({ check: "trust-look", rule: 13, element: expect.stringContaining('[data-trust="ai"]'), measurement: expect.stringContaining("draws no icon") }),
+      expect.objectContaining({ check: "trust-look", rule: 13, element: expect.stringContaining('[data-trust="robot"]'), measurement: expect.stringContaining('is of kind "robot"') }),
+      expect.objectContaining({ check: "trust-inside", rule: 13, element: expect.stringContaining('[data-trust="live"]'), measurement: expect.stringContaining("is inside the drafted text") }),
+    ]);
+  });
+
+  test("catches a card that waits on you without its labels, a practice card's sign-off, and labels in other words", async ({ page }) => {
+    const unlabelled = trust(await found(page, card("asking", "")));
+    expect(unlabelled.map((f) => [f.check, f.measurement])).toEqual([
+      ["trust-missing", "waits on you (asking) with no PRACTICE or LIVE label"],
+      ["trust-missing", "waits on you (asking) with no draft label"],
+    ]);
+    const signable = trust(await found(page, card("practice", PRACTICE + DRAFT)));
+    expect(signable).toEqual([expect.objectContaining({
+      check: "trust-signable", rule: 13, element: expect.stringContaining('button.btn.small "Post the review"'),
+    })]);
+    const both = trust(await found(page, card("asking", PRACTICE + LIVE + DRAFT, true)));
+    expect(both.map((f) => f.check)).toEqual(["trust-both"]);
+    const worded = trust(await found(page, card("asking", label("practice", "Practice") + label("live", "Posts as alice") + label("draft", "Draft"), true)));
+    expect(worded.map((f) => [f.check, f.measurement])).toEqual([
+      ["trust-words", 'says "Practice", not "PRACTICE – nothing is sent"'],
+      ["trust-words", 'says "Posts as alice", which doesn\'t start "LIVE – "'],
+      ["trust-words", 'says "Draft", not that nothing is sent'],
+      ["trust-both", "has 1 PRACTICE and 1 LIVE labels, not one of them"],
+    ]);
+    const chat = trust(await found(page, '<ul><li class="chat-action" data-chat-action="a1" data-state="draft"><h4>Send a mail</h4></li></ul>'));
+    expect(chat).toEqual([expect.objectContaining({ check: "trust-missing", element: expect.stringContaining('[data-chat-action="a1"]'), measurement: "is a draft with no draft label" })]);
+  });
+
+  test("leaves alone cards with their labels, a practice one with no sign-off to press", async ({ page }) => {
+    expect(trust(await found(page, card("practice", PRACTICE + DRAFT, true)))).toEqual([]);
+    expect(trust(await found(page, card("asking", LIVE + DRAFT + label("ai", "AI draft: it posts with the label Alice (AI)"))))).toEqual([]);
+    expect(trust(await found(page, `<ul><li class="chat-action" data-chat-action="a1" data-state="draft">
+      ${label("draft", "AI draft – nothing sent · for ben@contoso.example")}</li></ul>`))).toEqual([]);
+  });
+});
+
+test.describe("stale approvals (rule 14)", () => {
+  const APP = "http://ux.test";
+  /** A page whose card has `alert` as its alert and `buttons` as its buttons. */
+  const cardPage = (alert, buttons = "") => `<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><main>
+    <ul><li class="inbox-proposal" data-proposal="7b8c9d0e-2"><p>Post the comment</p>
+    <p class="form-error" id="said" role="alert">${alert}</p>${buttons}</li></ul></main></body></html>`;
+  const refused = ["/api/inbox/runs/7b8c9d0e/proposals/2/sign-off"];
+
+  test("catches a refusal as changed the page doesn't say is changed, and a card that offers its Retry", async ({ page }) => {
+    await page.setContent(cardPage("it changed since you were shown it"));
+    expect(await page.evaluate(staleShown, { refused, words: CHANGED_WORDS })).toEqual([{
+      check: "stale-unsaid", rule: 14, element: "the screen",
+      measurement: `the agent refused ${refused[0]} as changed, and no alert on the screen says "${CHANGED_WORDS}"`,
+    }]);
+    await page.setContent(cardPage(`${CHANGED_WORDS}: it changed since you were shown it`,
+      '<button type="button" class="btn small" data-inbox-focus="7b8c9d0e-2-retry">Retry</button>'));
+    expect(await page.evaluate(staleShown, { refused, words: CHANGED_WORDS })).toEqual([expect.objectContaining({
+      check: "stale-retry", rule: 14, element: "button.btn.small",
+    })]);
+  });
+
+  test("leaves alone a card that says it changed and asks for a new look", async ({ page }) => {
+    await page.setContent(cardPage(`${CHANGED_WORDS}: it changed since you were shown it`,
+      '<button type="button" class="btn small primary">Post the comment</button>'));
+    expect(await page.evaluate(staleShown, { refused, words: CHANGED_WORDS })).toEqual([]);
+    expect(await page.evaluate(staleShown, { refused: [], words: CHANGED_WORDS })).toEqual([]);
+  });
+
+  test("watches what the agent refuses as changed, and a screen that should refuse one and didn't", async ({ page }) => {
+    await page.route(`${APP}/**`, (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === refused[0]) return route.fulfill({ status: 409, json: { error: "it changed since you were shown it", reason: "changed" } });
+      if (pathname === "/api/busy") return route.fulfill({ status: 409, json: { error: "it is being made" } });
+      return route.fulfill({ contentType: "text/html", body: cardPage("") });
+    });
+    await page.goto(`${APP}/`);
+    const post = (path) => Promise.all([page.waitForResponse(`${APP}${path}`), page.evaluate((p) => fetch(p, { method: "POST" }).then((r) => r.status), path)]);
+    const unseen = watchStale(page, { expected: true });
+    await post("/api/busy");
+    expect(await unseen.failures()).toEqual([expect.objectContaining({ check: "stale-unseen", rule: 14 })]);
+    const unsaid = watchStale(page);
+    await post(refused[0]);
+    expect(await unsaid.failures()).toEqual([expect.objectContaining({ check: "stale-unsaid", rule: 14, measurement: expect.stringContaining(refused[0]) })]);
+    const said = watchStale(page, { expected: true });
+    await post(refused[0]);
+    await page.evaluate((words) => { document.querySelector("#said").textContent = `${words}: it changed since you were shown it`; }, CHANGED_WORDS);
+    expect(await said.failures()).toEqual([]);
   });
 });
 

@@ -1897,6 +1897,18 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   `ui/app/12-status.js`) doesn't have, words other than its state's word, or an icon other
   than its state's; one word is drawn in two colors or with two icons on one screen; or two
   words draw one icon (`e2e/ux/status-vocabulary.mjs`; rule 7);
+- a trust label (`.trust-label`, `trustLabel()` in `ui/app/10-core.js`) has no words or no
+  icon, is of a kind the page doesn't draw, or sits inside the drafted text (its `pre` or the
+  change it shows); an Inbox card that waits on the owner (a practice draft or a sign-off) has
+  no PRACTICE or LIVE label, both, or no draft label; a next step's draft has no draft label;
+  a practice label doesn't say "PRACTICE – nothing is sent", a live one doesn't start
+  "LIVE – ", a draft one doesn't say nothing is sent; or a practice card's sign-off can be
+  pressed (`e2e/ux/trust-labels.mjs`; rule 13);
+- the agent refuses an approval as changed since its card showed it (409 with
+  `"reason": "changed"`, on any screen) and no alert says "Changed since you looked — review
+  again", or that card still offers **Retry** of it; a screen with `stale` that refuses one on
+  purpose (Next steps in Microsoft 365, and the Inbox's sign-off refused as changed) fails too
+  when nothing was refused (`e2e/ux/stale-approvals.mjs`; rule 14);
 - the **Pause live updates** control (`aria-pressed`) is missing; pressed, it doesn't say
   "Paused · N updates waiting", the feed, Tasks or the evidence runs still change (a message,
   a task, a running time, or the runs read again) while the event stream brings news, or
@@ -1912,7 +1924,9 @@ best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, th
 live updates rule 5 ([#2619](https://github.com/mcbelton/proofkin/issues/2619)), the status
 chips rule 7 ([#2620](https://github.com/mcbelton/proofkin/issues/2620)), stale and
 disconnected states rule 11 (#2619), the request from
-outside rule 12 ([#2624](https://github.com/mcbelton/proofkin/issues/2624)), and a finding of
+outside rule 12 ([#2624](https://github.com/mcbelton/proofkin/issues/2624)), the trust labels
+rule 13 and a stale approval rule 14 ([#2623](https://github.com/mcbelton/proofkin/issues/2623)),
+and a finding of
 the checks above at 390 px rule 15. Each finding is one of three kinds, and the test's output
 says which: a gating rule's finding fails the test; a **known finding**, one a gating rule
 raises on today's UI that no small fix clears, is listed by name in `KNOWN` in that file and
