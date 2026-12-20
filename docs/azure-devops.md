@@ -272,8 +272,11 @@ merges, it reads the files the ready head changes: those Azure DevOps' commit di
 head since its common commit with the base it last merged it with, a renamed file's old path
 too, 100 at a time, up to 3,000. When one is in `.proofkin/`, or Azure DevOps doesn't list them
 all, it leaves the pull request to you (*the boss left the merge to you: it changes .proofkin/,
-a change the boss never merges on its own (…)*). Complete it in Azure DevOps, or use **Try the
-merge again** on the step's card to have the boss merge it anyway.
+a change the boss never merges on its own (…)*). Complete it in Azure DevOps, or approve the
+change with **Merge as owner…** on the step's card to have the boss merge it
+([#3040](plans.md#what-the-boss-does-by-itself)). The card names the files but shows no diff,
+as the boss reads none from Azure DevOps, so each new head asks you again. **Try the merge
+again** reads the files again, and still leaves a `.proofkin/` change to you.
 
 ## Reviewers and tags
 

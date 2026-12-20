@@ -968,7 +968,7 @@ function init() {
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
-    "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog",
+    "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
     "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));
   initDevelop();
   initPlanEditorPage();

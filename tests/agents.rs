@@ -16850,6 +16850,7 @@ async fn a_paused_agent_drains_tasks_answers_replays_and_keeps_its_pause_after_r
             | AuditRecord::ChatToolAction(_)
             | AuditRecord::PeerName(_)
             | AuditRecord::FixMain(_)
+            | AuditRecord::OwnerMerge(_)
             | AuditRecord::InboxCall(_)
             | AuditRecord::ChatMemory(_)
             | AuditRecord::InboxRun(_)

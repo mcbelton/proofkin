@@ -174,7 +174,9 @@ impl Status {
             Some(Waiting::Signoff) => !sent,
             _ => false,
         };
-        if owner || progress.merge_left || progress.merge_owner || progress.retry {
+        // A `.proofkin/` change its owner hasn't approved yet waits for them (#3040).
+        let unapproved = progress.owner_merge.as_ref().is_some_and(|o| !o.approved);
+        if owner || progress.merge_left || progress.merge_owner || progress.retry || unapproved {
             return Some(Status::NeedsYou);
         }
         match progress.phase {

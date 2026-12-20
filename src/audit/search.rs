@@ -36,6 +36,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("plan_priority", Kind::PlanPriority),
     ("peer_name", Kind::PeerName),
     ("fix_main", Kind::FixMain),
+    ("owner_merge", Kind::OwnerMerge),
     ("inbox_call", Kind::InboxCall),
     ("inbox_run", Kind::InboxRun),
     ("inbox_act", Kind::InboxAct),
@@ -62,6 +63,7 @@ pub enum Kind {
     PlanPriority,
     PeerName,
     FixMain,
+    OwnerMerge,
     InboxCall,
     InboxRun,
     InboxAct,
@@ -136,6 +138,7 @@ impl AuditRecord {
             Self::ChatToolAction(r) => r.ts_ms,
             Self::PeerName(r) => r.ts_ms,
             Self::FixMain(r) => r.ts_ms,
+            Self::OwnerMerge(r) => r.ts_ms,
             Self::InboxCall(r) => r.ts_ms,
             Self::ChatMemory(r) => r.ts_ms,
             Self::InboxRun(r) => r.ts_ms,
@@ -163,6 +166,7 @@ impl AuditRecord {
             Self::ChatToolAction(_) => Kind::ChatToolAction,
             Self::PeerName(_) => Kind::PeerName,
             Self::FixMain(_) => Kind::FixMain,
+            Self::OwnerMerge(_) => Kind::OwnerMerge,
             Self::InboxCall(_) => Kind::InboxCall,
             Self::ChatMemory(_) => Kind::ChatMemory,
             Self::InboxRun(_) => Kind::InboxRun,
@@ -206,6 +210,10 @@ impl AuditRecord {
             Self::InboxAct(r) if r.status == Status::Undone => By::You,
             Self::InboxAct(r) if r.policy == Policy::Auto => By::Boss,
             Self::InboxAct(_) => By::You,
+            Self::OwnerMerge(r) => match r.owner_merge {
+                super::OwnerMergeEvent::Approved => By::You,
+                super::OwnerMergeEvent::Dropped => By::Boss,
+            },
         }
     }
 
@@ -275,6 +283,7 @@ impl AuditRecord {
             Self::ChatToolAction(r) => r.describe(),
             Self::PeerName(r) => r.describe(),
             Self::FixMain(r) => r.describe(),
+            Self::OwnerMerge(r) => r.describe(),
             Self::InboxCall(r) => r.describe(),
             Self::ChatMemory(r) => r.describe(),
             Self::InboxRun(r) => r.describe(),

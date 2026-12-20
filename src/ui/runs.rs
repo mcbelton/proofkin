@@ -719,6 +719,9 @@ pub(super) async fn audit(
                     Some(("peer_name_text", name.describe()))
                 }
                 crate::audit::AuditRecord::FixMain(fix) => Some(("fix_main_text", fix.describe())),
+                crate::audit::AuditRecord::OwnerMerge(owner) => {
+                    Some(("owner_merge_text", owner.describe()))
+                }
                 crate::audit::AuditRecord::InboxCall(call) => {
                     Some(("inbox_call_text", call.describe()))
                 }

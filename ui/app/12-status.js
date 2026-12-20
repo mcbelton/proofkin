@@ -67,7 +67,7 @@ function statusOfTask(t) {
   const going = t.status === "running" || t.status === "waiting";
   if (going && t.approval_wait?.kind === "answer" && t.approval_wait.owner) return "needs_you";
   if (going && progress.waiting === "merge" && t.paused?.merge) return "needs_you";
-  if (t.status === "running" && (progress.waiting === "person" || progress.merge_left || progress.merge_owner || progress.retry)) return "needs_you";
+  if (t.status === "running" && (progress.waiting === "person" || progress.merge_left || progress.merge_owner || progress.retry || (progress.owner_merge && !progress.owner_merge.approved))) return "needs_you";
   if (going && progress.phase === "reconnecting") return "lost_contact";
   if (going && progress.phase === "peer_paused") return "paused";
   if (t.status === "waiting" && (t.paused?.plan || t.paused?.step)) return "paused";

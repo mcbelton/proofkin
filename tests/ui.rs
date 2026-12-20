@@ -9950,6 +9950,27 @@ fn a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #3040: a pull request step whose `.proofkin/` change the boss left to its owner shows
+/// the files and the diff on its card as plain text, counts under Needs you, and offers Merge as
+/// owner…, which names the files and asks first: Cancel and Escape send nothing, and OK posts
+/// the files and the diff's hash. A refusal shows on the card in the server's words until the
+/// diff changes; once approved, the card says the pull request waits its turn in the merge
+/// queue (tests/owner-merge.test.cjs, run in node).
+#[test]
+fn a_proofkin_change_left_to_its_owner_shows_its_diff_and_merges_as_owner_after_asking() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/owner-merge.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the merge as owner card tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #2540: a plan card's step buttons say "step" once in their accessible names ("Hold
 /// step review", "Pause step ship", "Stop step fix", "Resume step docs"), and Hold merge stays
 /// "Hold merge step ship" (tests/step_button_names.test.cjs, run in node).

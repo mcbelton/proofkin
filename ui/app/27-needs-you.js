@@ -26,6 +26,9 @@ function needsYouTaskWhy(t) {
     return { rank: 0, why: `Its merge is held${by ? ` by ${by}` : ""}: release the hold to merge it`, since_ms: t.paused.merge.at_ms ?? since };
   }
   if (t.status !== "running") return null;
+  if (p.owner_merge && !p.owner_merge.approved) {
+    return { rank: 0, why: "Its .proofkin/ change waits for you: Merge as owner…", since_ms: since };
+  }
   if (p.merge_left) return { rank: 0, why: "The boss left its merge to you", since_ms: since };
   if (p.merge_owner) return { rank: 0, why: "Its pull request is ready for you to merge", since_ms: since };
   if (p.retry) return { rank: 1, why: "A maintenance round of its pull request didn't succeed: it needs you", since_ms: since };

@@ -13,19 +13,19 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use data_encoding::BASE64URL_NOPAD;
-use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent};
+use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent, OwnerMergeEvent};
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::fix_main;
 use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::plan::{
-    Journal, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState, merge_queue,
-    run_plan_with,
+    Journal, OwnerMergeApproval, Plan, RunContext, RunPauses, SentStep, SquadStore, StepState,
+    merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
-    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, Phase, Progress, RepairOrigin,
-    Waiting,
+    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, OwnerMerge, Phase, Progress,
+    RepairOrigin, Waiting,
 };
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
@@ -5921,8 +5921,9 @@ async fn left_for(run: &MergePlan, note: &str) -> Progress {
 /// the file and the Plan tab started it (#1814 did so only for the runs of the session keeping
 /// watch): a person merges it, as they merge the boss's lessons pull requests. The boss reads the
 /// files the ready head changes on GitHub before the pull request joins its merge queue, and
-/// leaves the merge to its owner, the step's card saying why and waiting for a person. Its owner
-/// may still have the boss merge it (Try the merge again).
+/// leaves the merge to its owner, the step's card saying why and waiting for a person. Try the
+/// merge again has it read them again and leave it all the same: only its owner's approval of
+/// that change (Merge as owner, #3040) has the boss merge it.
 #[test]
 fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automatic_merges_on() {
     with_fake_gh(
@@ -5933,8 +5934,8 @@ fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automati
             let (profile, run) = f.proofkin_plan(true, pauses.clone());
             let left = left_for(&run, PROOFKIN_LEFT).await;
             // Its card names the head its owner may have the boss merge (#2623).
-            let head = left.ready_pull_request.map(|ready| ready.head);
-            assert_eq!(head.as_deref(), Some(f.signed.as_str()));
+            let ready = left.ready_pull_request.as_ref().unwrap();
+            assert_eq!(ready.head, f.signed);
             f.wait_polls(3).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
@@ -5949,13 +5950,25 @@ fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automati
                 f.calls("BossPullRequestFiles"),
                 [json!({"head": f.signed, "page": 1})]
             );
-            // Its owner has the boss merge it all the same.
+            // Try the merge again: the boss reads its files again, and still leaves it.
             assert!(pauses.retry_merge("ship"));
+            wait_for("its files read again", || {
+                f.calls("BossPullRequestFiles").len() == 2
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "Try the merge again didn't merge it"
+            );
+            assert!(!run.task.is_finished());
+            // Its owner approves the change: the boss merges it.
+            approve_shown(&pauses, &left);
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
-            assert_eq!(f.calls("BossPullRequestFiles").len(), 1, "read once");
+            assert_eq!(f.calls("BossPullRequestFiles").len(), 2, "read twice");
             merged_once(&f, &profile);
             f.shutdown().await;
         },
@@ -6015,7 +6028,8 @@ fn a_read_of_the_files_a_pull_request_changes_that_github_fails_for_a_moment_is_
 /// Issues #1814 and #2300: a resumed run whose pull request's peer is gone doesn't have it
 /// merged by the boss watching it either when it moves a file out of `.proofkin/`: the boss
 /// reads the files its head changes, a renamed one's old path too, and leaves the merge to its
-/// owner, who may still have the boss merge it.
+/// owner. Try the merge again has it read them again and leave it all the same; its owner's
+/// approval of that change (Merge as owner, #3040) has the boss merge it.
 #[test]
 fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_owner() {
     with_fake_gh(
@@ -6033,13 +6047,26 @@ fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_
             };
             let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
             let run = f.unattended_plan_in(&[ship], ctx);
-            left_for(&run, PROOFKIN_LEFT).await;
+            let left = left_for(&run, PROOFKIN_LEFT).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
                 "the boss didn't merge it"
             );
             assert!(!run.task.is_finished());
             assert!(pauses.retry_merge("ship"));
+            wait_for("its files read again", || {
+                f.calls("BossPullRequestFiles").len() == 2
+            })
+            .await;
+            let looks = || f.calls("BossPullRequestState").len();
+            let before = looks();
+            wait_for("the boss to look again", || looks() >= before + 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "Try the merge again didn't merge it"
+            );
+            assert!(!run.task.is_finished());
+            approve_shown(&pauses, &left);
             let ship = run.finish().await;
             let StepState::Done { output, .. } = &ship else {
                 panic!("{ship:?}");
@@ -6054,7 +6081,439 @@ fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_
     );
 }
 
-/// The note a pull request step gives when it cancelled CI on `head` because it conflicts.
+/// The patch to `.proofkin/plan-conventions.md` the owner approves in the tests of #3040.
+const OWNER_PATCH: &str = "@@ -1 +1 @@\n-merge=auto\n+merge=owner";
+
+impl Fixture {
+    /// Has pull request #7 change `.proofkin/plan-conventions.md` by `patch`, its blob ID now
+    /// `sha`, besides the signed work, as GitHub lists the files it changes at any head.
+    fn change_proofkin(&mut self, patch: &str, sha: &str) {
+        self.state["pullFiles"] = json!([{
+            "filename": ".proofkin/plan-conventions.md",
+            "status": "modified",
+            "sha": sha,
+            "patch": patch,
+        }]);
+        self.save();
+    }
+
+    /// [`Fixture::queue_plan`] with `ci=off`: its agent merges main in when the merge queue
+    /// asks; with its run's pauses `pauses`.
+    fn owner_queue_plan(&self, profile: &Profile, pauses: RunPauses) -> MergePlan {
+        let ship = "ship after impl pr @worker:app comments=off ci=off";
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            merge_checks: self.merge_checks,
+            pauses,
+            ..RunContext::default()
+        };
+        self.run_merge_plan(&["track: off", "impl @worker:app Signed work", ship], ctx)
+    }
+}
+
+/// Its owner approves, with Merge as owner (#3040), the `.proofkin/` change step ship's card
+/// `left` shows: what it approved.
+fn approve_shown(pauses: &RunPauses, left: &Progress) -> OwnerMerge {
+    let change = left
+        .owner_merge
+        .as_deref()
+        .cloned()
+        .expect("the card shows the .proofkin/ change");
+    assert!(!change.approved, "{change:?}");
+    assert_eq!(change.files, [".proofkin/plan-conventions.md"]);
+    let approval = OwnerMergeApproval {
+        by: "you".into(),
+        at: 1,
+        head: change.head.clone(),
+        files: change.files.clone(),
+        diff_hash: change.diff_hash.clone(),
+    };
+    assert!(pauses.approve_owner_merge("ship", approval));
+    change
+}
+
+/// What became of owner approvals of `.proofkin/` changes, as `profile`'s audit log says.
+fn owner_merge_events(profile: &Profile) -> Vec<OwnerMergeEvent> {
+    AuditLog::read_records(&profile.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            AuditRecord::OwnerMerge(record) => Some(record.owner_merge),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #3040: a pull request whose `.proofkin/` change its owner approved with Merge as owner
+/// doesn't jump the merge queue: it joins it then, behind #5 that became ready while it waited
+/// for its owner, and merges in its turn, once.
+#[test]
+fn owner_merge_approval_merges_in_queue_turn() {
+    with_fake_gh("owner_merge_approval_merges_in_queue_turn", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let (profile, run) = f.proofkin_plan(false, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        assert!(queued(&profile).is_empty());
+        queue_other(&profile, 5, "first");
+        approve_shown(&pauses, &left);
+        run.queue_says("2nd in the merge queue for acme/app, after #5")
+            .await;
+        f.wait_polls(3).await;
+        assert!(f.calls("MergeAttempt").is_empty(), "#5 merges first");
+        unqueue_others(&profile, &["first"]);
+        run.queue_says("1st in the merge queue for acme/app").await;
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        assert_eq!(f.calls("BossPullRequestFiles").len(), 1, "read once");
+        assert!(queued(&profile).is_empty());
+        merged_once(&f, &profile);
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: once its owner approved its `.proofkin/` change, the pull request goes through
+/// the merge queue's checks as any other: under the strict queue the boss checks it contains
+/// main before it merges. Its card shows the change approved and by whom, and no longer needs
+/// its owner; the approval is kept with the run.
+#[test]
+fn owner_merge_goes_through_queue() {
+    with_fake_gh("owner_merge_goes_through_queue", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let (profile, run) = f.proofkin_plan(false, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        assert_eq!(
+            proofkin::status::Status::of_progress(&left, true),
+            Some(proofkin::status::Status::NeedsYou)
+        );
+        assert!(f.calls("BossCompare").is_empty(), "not checked before");
+        let change = approve_shown(&pauses, &left);
+        assert_eq!(change.head, f.signed);
+        run.queue_says("1st in the merge queue for acme/app").await;
+        let approved = run
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|p| p.owner_merge.as_ref().is_some_and(|o| o.approved))
+            .cloned()
+            .expect("the card shows the change approved");
+        assert_eq!(
+            approved.owner_merge.as_ref().unwrap().by.as_deref(),
+            Some("you")
+        );
+        assert!(!approved.merge_left, "{}", approved.text);
+        assert!(!approved.text.contains(PROOFKIN_LEFT), "{}", approved.text);
+        assert_ne!(
+            proofkin::status::Status::of_progress(&approved, true),
+            Some(proofkin::status::Status::NeedsYou)
+        );
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        assert_eq!(
+            f.calls("BossCompare"),
+            [
+                json!({"head": f.signed, "behind": 0}),
+                json!({"head": f.signed, "behind": 0})
+            ]
+        );
+        assert_eq!(
+            pauses.owner_merge("ship").unwrap().diff_hash,
+            change.diff_hash
+        );
+        assert!(owner_merge_events(&profile).is_empty(), "none dropped");
+        merged_once(&f, &profile);
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: a resumed run whose pull request's peer is gone, watched by the boss on its
+/// own, leaves its `.proofkin/` change to its owner with the change on its card; once its owner
+/// approves it, the boss merges it and the step ends, without reading its files again.
+#[test]
+fn owner_merge_completes_step() {
+    with_fake_gh("owner_merge_completes_step", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let ctx = RunContext {
+            pauses: pauses.clone(),
+            ..RunContext::default()
+        };
+        let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+        let run = f.unattended_plan_in(&[ship], ctx);
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        assert!(f.calls("MergeAttempt").is_empty(), "not before its owner");
+        let change = approve_shown(&pauses, &left);
+        assert_eq!(change.head, f.signed);
+        assert!(change.diff.contains("+merge=owner"), "{}", change.diff);
+        let ship = run.finish().await;
+        let StepState::Done { output, .. } = &ship else {
+            panic!("{ship:?}");
+        };
+        assert!(
+            output.contains("merged by the boss: worker was gone"),
+            "{output}"
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+        assert_eq!(f.calls("BossPullRequestFiles").len(), 1, "read once");
+        assert_eq!(pauses.owner_merge("ship").unwrap().head, f.signed);
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: its owner approved the `.proofkin/` change, then the merge queue had main
+/// merged into the pull request. The boss reads the files the new head changes: the same change
+/// in `.proofkin/`, so the approval stands, and it merges the new head without asking again.
+#[test]
+fn owner_merge_keeps_approval_after_main_update() {
+    with_fake_gh("owner_merge_keeps_approval_after_main_update", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        f.state["checkHead"] = json!(f.signed);
+        f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+        f.state["ci"] = json!("IN_PROGRESS");
+        f.merge_checks = ChecksWait {
+            every: Duration::from_millis(50),
+            up_to: TEST_WAIT,
+        };
+        f.advance_main("from-main.txt", "New work on main");
+        f.change_proofkin(OWNER_PATCH, "blob-1");
+        let pauses = RunPauses::default();
+        let profile = f.queue_profile(PlanMergeQueue::Strict);
+        let run = f.owner_queue_plan(&profile, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        let change = approve_shown(&pauses, &left);
+        wait_for("the merge of main", || f.head() != f.signed).await;
+        let head = f.head();
+        // The cards drawn since: the first one, before the approval, asked for it.
+        let since = run.updates.lock().unwrap().len();
+        f.state["ci"] = json!("SUCCESS");
+        f.save();
+        let updates = run.updates.clone();
+        assert!(
+            matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+        );
+        assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+        let read = f.calls("BossPullRequestFiles");
+        assert!(
+            read.contains(&json!({"head": head, "page": 1})),
+            "the new head's files were read: {read:?}"
+        );
+        let asked_again = updates.lock().unwrap().iter().enumerate().any(|(i, p)| {
+            (i >= since && p.text.contains(PROOFKIN_LEFT))
+                || p.owner_merge
+                    .as_ref()
+                    .is_some_and(|o| o.head == head && !o.approved)
+        });
+        assert!(!asked_again, "its owner wasn't asked again");
+        assert_eq!(
+            pauses.owner_merge("ship").unwrap().diff_hash,
+            change.diff_hash
+        );
+        assert!(owner_merge_events(&profile).is_empty(), "none dropped");
+        f.shutdown().await;
+    });
+}
+
+/// Issue #3040: its owner approved the `.proofkin/` change, then the pull request's branch
+/// updated and its `.proofkin/` change differs. The boss drops the approval, records that in the
+/// audit log, leaves the merge to its owner again with the new change on the card, and doesn't
+/// merge it; once its owner approves the new change, it merges that head.
+#[test]
+fn owner_merge_asks_again_when_protected_diff_changes() {
+    with_fake_gh(
+        "owner_merge_asks_again_when_protected_diff_changes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            f.advance_main("from-main.txt", "New work on main");
+            f.change_proofkin(OWNER_PATCH, "blob-1");
+            let pauses = RunPauses::default();
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.owner_queue_plan(&profile, pauses.clone());
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            let first = approve_shown(&pauses, &left);
+            wait_for("the merge of main", || f.head() != f.signed).await;
+            let head = f.head();
+            f.change_proofkin("@@ -1 +1 @@\n-merge=auto\n+merge=never", "blob-2");
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let left_again = || {
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rfind(|p| {
+                        p.text.contains(PROOFKIN_LEFT)
+                            && p.owner_merge
+                                .as_ref()
+                                .is_some_and(|o| o.head == head && !o.approved)
+                    })
+                    .cloned()
+            };
+            wait_for("the new change left to its owner", || {
+                left_again().is_some() || run.task.is_finished()
+            })
+            .await;
+            let again = left_again().expect("left to its owner again");
+            assert!(again.merge_left);
+            assert_eq!(again.waiting, Some(Waiting::Person));
+            let change = again.owner_merge.as_deref().unwrap();
+            assert_ne!(change.diff_hash, first.diff_hash);
+            assert!(change.diff.contains("+merge=never"), "{}", change.diff);
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            f.wait_polls(3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "not merged");
+            assert!(!queued(&profile).contains(&7), "it left the merge queue");
+            assert!(!run.task.is_finished());
+            approve_shown(&pauses, &again);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3040: an approval of another `.proofkin/` change than the one the ready head makes
+/// never lets the boss merge it: the boss drops it and records that, the card shows the change
+/// unapproved and needing its owner, and the pull request doesn't join the merge queue.
+#[test]
+fn owner_merge_never_merges_unapproved() {
+    with_fake_gh("owner_merge_never_merges_unapproved", async |gh| {
+        let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+        let pauses = RunPauses::default();
+        let stale = OwnerMergeApproval {
+            by: "you".into(),
+            at: 1,
+            head: f.signed.clone(),
+            files: vec![".proofkin/plan-conventions.md".into()],
+            diff_hash: "not-this-change".into(),
+        };
+        assert!(pauses.approve_owner_merge("ship", stale));
+        let (profile, run) = f.proofkin_plan(true, pauses.clone());
+        let left = left_for(&run, PROOFKIN_LEFT).await;
+        let change = left
+            .owner_merge
+            .as_deref()
+            .expect("the card shows the change");
+        assert!(!change.approved && change.by.is_none(), "{change:?}");
+        // The unapproved change alone needs its owner.
+        let mut unapproved = left.clone();
+        unapproved.merge_left = false;
+        unapproved.waiting = None;
+        assert_eq!(
+            proofkin::status::Status::of_progress(&unapproved, true),
+            Some(proofkin::status::Status::NeedsYou)
+        );
+        assert!(
+            pauses.owner_merge("ship").is_none(),
+            "the approval was dropped"
+        );
+        assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+        f.wait_polls(3).await;
+        assert!(
+            f.calls("MergeAttempt").is_empty(),
+            "the boss didn't merge it"
+        );
+        assert!(
+            queued(&profile).is_empty(),
+            "nor did it join the merge queue"
+        );
+        assert!(!run.task.is_finished());
+        run.task.abort();
+        f.shutdown().await;
+    });
+}
+
+/// An approval its owner gave an earlier `.proofkin/` change of step ship, which the ready head
+/// no longer makes (#3040).
+fn earlier_owner_approval() -> OwnerMergeApproval {
+    OwnerMergeApproval {
+        by: "you".into(),
+        at: 1,
+        head: "earlier".into(),
+        files: vec![".proofkin/plan-conventions.md".into()],
+        diff_hash: "an-earlier-change".into(),
+    }
+}
+
+/// Issue #3040: the ready head no longer changes `.proofkin/`. The boss drops the approval its
+/// owner gave a change there before and records that, so a later head that makes that change
+/// again asks them again, and merges the pull request as any other.
+#[test]
+fn owner_merge_drops_approval_when_proofkin_change_goes() {
+    with_fake_gh(
+        "owner_merge_drops_approval_when_proofkin_change_goes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.approve_owner_merge("ship", earlier_owner_approval()));
+            let (profile, run) = f.proofkin_plan(false, pauses.clone());
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            assert_eq!(owner_merge_events(&profile), [OwnerMergeEvent::Dropped]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3040: the same, for a pull request the boss watches without its peer.
+#[test]
+fn owner_merge_drops_approval_when_proofkin_change_goes_unattended() {
+    with_fake_gh(
+        "owner_merge_drops_approval_when_proofkin_change_goes_unattended",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let pauses = RunPauses::default();
+            assert!(pauses.approve_owner_merge("ship", earlier_owner_approval()));
+            let ctx = RunContext {
+                pauses: pauses.clone(),
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let run = f.unattended_plan_in(&[ship], ctx);
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
+            );
+            assert!(
+                pauses.owner_merge("ship").is_none(),
+                "the approval was dropped"
+            );
+            f.shutdown().await;
+        },
+    );
+}
 fn cancelled_note(head: &str) -> String {
     format!(
         "CI on `{}` cancelled: the pull request conflicts with main",

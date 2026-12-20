@@ -314,6 +314,128 @@ function mergeMethodNode(method) {
   return el("p", { class: "task-progress merge-method" }, `Merge method: ${method}`);
 }
 
+/** Merge as owner… (#3040), by `plan:step`: the approvals under way, whose button stays busy
+ * and says so while the cards are drawn again, and the last refusal of each ({ hash, text }), in
+ * the agent's words, shown while the card shows the diff it refused until the next try. */
+const ownerMerges = { going: new Set(), errors: new Map() };
+
+/** The `.proofkin/` files a merge left to its owner changes (`progress.owner_merge.files`). */
+function ownerMergeFiles(om) {
+  return Array.isArray(om?.files) ? om.files.map(String) : [];
+}
+
+/** What pull request step `t`'s card shows of the `.proofkin/` change the boss leaves to its
+ * owner (#3040), from `progress.owner_merge` ({ files, diff, diff_hash, head, approved }): while
+ * it waits, its files and their diff, as text only (a model or a peer wrote them), with Merge
+ * as owner… while its plan runs and a refusal in the agent's words; once approved, that the
+ * pull request waits its turn in the merge queue. None for another step. */
+function ownerMergeNode(t, planGoing) {
+  const om = t.progress?.owner_merge;
+  if (!om || !t.pull_request || t.plan == null || t.for_peer || t.status !== "running") return null;
+  const files = ownerMergeFiles(om);
+  if (om.approved) {
+    return el("p", { class: "task-progress owner-merge-approved" },
+      el("span", { class: "badge", text: "Approved" }),
+      " You approved its .proofkin/ change (",
+      ...files.flatMap((f, i) => [i ? ", " : "", el("span", { class: "mono", text: f })]),
+      "). The pull request waits its turn in the merge queue like any other.");
+  }
+  const key = `${t.plan}:${t.step}`;
+  const going = ownerMerges.going.has(key);
+  const error = ownerMerges.errors.get(key);
+  const refused = error?.hash === om.diff_hash ? error.text : null;
+  const head = typeof om.head === "string" && om.head ? ` at ${om.head.slice(0, 7)}` : "";
+  const said = going ? "Approving…" : "Merge as owner…";
+  return el("div", { class: "owner-merge" },
+    el("p", { class: "task-progress" },
+      `Left to you: its pull request${head} changes .proofkin/, which the boss never merges on its own. Read the change, then merge it as its owner.`),
+    el("ul", { class: "owner-merge-files", "aria-label": `The .proofkin/ files step ${t.step} changes` },
+      ...files.map((f) => el("li", { class: "mono", text: f }))),
+    el("pre", {
+      class: "check-live owner-merge-diff", tabindex: "0", "aria-label": `The diff of step ${t.step}'s .proofkin/ change`,
+      text: String(om.diff ?? ""),
+    }),
+    planGoing ? el("div", { class: "task-actions" }, el("button", {
+      type: "button", class: "btn small", "data-owner-merge": key,
+      title: "Asks first: approves this .proofkin/ change, and the pull request then merges through the merge queue",
+      "aria-label": `${said} step ${t.step}`,
+      ...drawnBusy(going),
+      onclick: () => mergeAsOwner(t),
+    }, said)) : null,
+    refused ? el("p", { class: "form-error", role: "alert", text: refused }) : null);
+}
+
+/** Asks the owner to approve step `t`'s `.proofkin/` change `om` (#3040), in the Merge as owner
+ * dialog, which names its files: resolves true once confirmed. It starts on Cancel, as for any
+ * action that leads to a merge. */
+function ownerMergeAsk(t, om) {
+  const dialog = $("#owner-merge-dialog");
+  const ok = $("#owner-merge-ok");
+  const no = $("#owner-merge-cancel");
+  const name = mergeHoldName(t);
+  $("#owner-merge-h").textContent = `Merge ${name} as its owner?`;
+  $("#owner-merge-files").replaceChildren(...ownerMergeFiles(om).map((f) => el("li", { class: "mono", text: f })));
+  ok.textContent = `Merge ${name} as owner`;
+  return new Promise((resolve) => {
+    let yes = false;
+    const confirm = () => {
+      yes = true;
+      dialog.close();
+    };
+    const cancel = () => dialog.close();
+    ok.addEventListener("click", confirm);
+    no.addEventListener("click", cancel);
+    dialog.addEventListener("close", () => {
+      ok.removeEventListener("click", confirm);
+      no.removeEventListener("click", cancel);
+      resolve(yes);
+    }, { once: true });
+    dialog.showModal();
+    no.focus();
+  });
+}
+
+/** Merge as owner… (#3040): once confirmed, approves step `t`'s `.proofkin/` change as its card
+ * showed it (its files and the hash of its diff), and the boss then merges the pull request
+ * through its merge queue. A refusal, such as a change that changed since, shows on the card. */
+async function mergeAsOwner(t) {
+  const om = t.progress?.owner_merge;
+  const key = `${t.plan}:${t.step}`;
+  if (!om || ownerMerges.going.has(key)) return;
+  const button = () => document.querySelector(`[data-owner-merge="${CSS.escape(key)}"]`);
+  const back = () => (button() ?? document.querySelector(`[data-task="${t.id}"]`))?.focus();
+  if (!(await ownerMergeAsk(t, om))) {
+    back();
+    return;
+  }
+  if (ownerMerges.going.has(key)) return;
+  ownerMerges.going.add(key);
+  ownerMerges.errors.delete(key);
+  renderTasks();
+  button()?.focus();
+  // The same key for each try of this change until the agent answers: a retry after a lost
+  // answer can't approve it twice.
+  const request = `merge-as-owner:${key}:${om.diff_hash}`;
+  try {
+    const result = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/merge-as-owner`, {
+      method: "POST", headers: { "Idempotency-Key": requestKey(request) },
+      body: JSON.stringify({ files: om.files, diff_hash: om.diff_hash }),
+    });
+    requestKey(request, true);
+    if (result?.message) toast(result.message);
+  } catch (err) {
+    if (err.status) requestKey(request, true);
+    // Kept for the change the card shows now, which may be newer than the one sent: the
+    // refusal (that it differs, say) shows at least once, and goes with the next change.
+    const shown = state.tasks.find((s) => s.id === t.id)?.progress?.owner_merge?.diff_hash;
+    ownerMerges.errors.set(key, { hash: shown ?? om.diff_hash, text: err.message });
+  } finally {
+    ownerMerges.going.delete(key);
+    renderTasks();
+    back();
+  }
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -1330,6 +1452,9 @@ function taskNode(t, planGoing = false) {
         text: `waiting since ${stamp(t.progress.merge_queue_since_ms)}` }));
     }
   }
+  // The .proofkin/ change of a merge the boss left to its owner, who may approve it (#3040).
+  const ownerMerge = t.status === "running" ? ownerMergeNode(t, planGoing) : null;
+  if (ownerMerge) node.append(ownerMerge);
   // What its pull request still needs approved, and by whom (#1126).
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {
     node.append(approvalsNode(t.progress.approvals));
