@@ -12263,6 +12263,111 @@ fn a_comment_after_a_rounds_resolving_reply_holds_the_merge_and_the_next_round_t
     );
 }
 
+fn disputed_thread(id: &str, login: &str, kind: &str) -> Value {
+    let mut disputed = thread(id, login, kind);
+    disputed["isResolved"] = json!(true);
+    disputed["comments"].as_array_mut().unwrap().push(comment(
+        &format!("{id}-fixed"),
+        "Worker",
+        "User",
+        &format!("Fixed.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+    ));
+    disputed["bossComment"] = dispute(id);
+    disputed
+}
+
+/// Issue #3436: the boss checks the same ready head again before the worker sees the thread
+/// it reopened. A decline and a person's resolution don't change the head.
+#[test]
+fn a_reopened_thread_rechecked_before_the_next_round_still_merges_on_the_same_head() {
+    with_fake_gh(
+        "a_reopened_thread_rechecked_before_the_next_round_still_merges_on_the_same_head",
+        async |gh| {
+            let disputed = disputed_thread("human", "maintainer", "User");
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["bossThreads"] = json!([disputed]);
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("the boss held the merge: a comment came on").await;
+            wait_for("the boss to reread the open thread", || {
+                let calls = all_calls(&f);
+                calls[first_call(&calls, "BossUnresolveReviewThread") + 1..]
+                    .iter()
+                    .any(|c| {
+                        c["op"] == "BossReviewThreads" || c["op"] == "BossReopenedReviewThreads"
+                    })
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+
+            // Only now does the worker see the reopened thread.
+            f.state["threads"] = json!([disputed]);
+            f.state.as_object_mut().unwrap().remove("bossThreads");
+            f.save();
+            run.says("waiting for 1 unresolved review thread").await;
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            wait_for("the boss's merge decision", || {
+                !f.calls("MergeAttempt").is_empty()
+                    || run
+                        .updates
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.text.contains("the boss left the merge to you"))
+            })
+            .await;
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A disputed Copilot thread doesn't trip the writer check. While it's open, the boss must
+/// still be able to reopen another dispute that GitHub refused on its first pass.
+#[test]
+fn a_reopened_copilot_thread_does_not_hide_a_dispute_the_boss_could_not_reopen() {
+    with_fake_gh(
+        "a_reopened_copilot_thread_does_not_hide_a_dispute_the_boss_could_not_reopen",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["bossThreads"] = json!([
+                disputed_thread("human", "maintainer", "User"),
+                disputed_thread("copilot", "copilot-pull-request-reviewer", "Bot"),
+            ]);
+            f.state["bossFails"] = json!({"UnresolveReviewThread": 1});
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("the boss couldn't open it again").await;
+            wait_for("the boss to reopen both disputes", || {
+                f.calls("BossUnresolveReviewThread").len() == 2 || run.task.is_finished()
+            })
+            .await;
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "copilot"}), json!({"id": "human"})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            for disputed in f.state["bossThreads"].as_array_mut().unwrap() {
+                disputed["resolvedAgain"] = json!(true);
+            }
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #3363: a round fixes a person's comment and resolves its thread, and no one comments
 /// on it after. The boss reads the review threads right before its merge, finds nothing new,
 /// and merges without opening any thread again.

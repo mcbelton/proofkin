@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PR-REOPENED-THREAD-HOLD-3436",
+      "area": "pull-requests",
+      "claim": "When the boss checks a thread it reopened before the worker sees it, the merge stays on hold. After the next round declines the comment and a person resolves the thread, the boss can still merge the same head automatically (#3436).",
+      "tests": [
+        "pull_reviews::a_reopened_thread_rechecked_before_the_next_round_still_merges_on_the_same_head"
+      ]
+    },
+    {
+      "id": "PR-PARTIAL-THREAD-REOPEN-3436",
+      "area": "pull-requests",
+      "claim": "An open Copilot dispute does not stop the boss from reopening a second dispute GitHub previously refused. Neither dispute is merged past (#3436).",
+      "tests": [
+        "pull_reviews::a_reopened_copilot_thread_does_not_hide_a_dispute_the_boss_could_not_reopen"
+      ]
+    }
+  ]
+}

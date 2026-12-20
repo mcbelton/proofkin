@@ -532,6 +532,16 @@ pub(crate) async fn has_open_thread(
     id: &str,
     writer_only: bool,
 ) -> Result<bool> {
+    has_open_thread_matching(creds, slug, id, writer_only, |_| true).await
+}
+
+pub(crate) async fn has_open_thread_matching(
+    creds: &GithubCredentials,
+    slug: &str,
+    id: &str,
+    writer_only: bool,
+    matches: impl Fn(&str) -> bool,
+) -> Result<bool> {
     let api = GhApi::new(creds.clone());
     let mut cursor = None;
     let mut checked = HashSet::new();
@@ -539,6 +549,9 @@ pub(crate) async fn has_open_thread(
         let threads: Page<ThreadNode> =
             page(&api, id, cursor.as_deref(), THREADS, "reviewThreads").await?;
         for thread in threads.nodes.into_iter().filter(|t| !t.is_resolved) {
+            if !matches(&thread.id) {
+                continue;
+            }
             if !writer_only {
                 return Ok(true);
             }
