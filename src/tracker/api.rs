@@ -239,6 +239,14 @@ fn graphql_reply(body: &[u8], stderr: &[u8], retry_after: Option<Duration>) -> R
         if secondary_rate_limit(stderr) {
             return Err(limited(stderr.trim_start_matches("gh: ")).into());
         }
+        // An answer that isn't JSON (an empty one too), or the CLI failing to read JSON itself,
+        // may read whole the next time (#3351).
+        if crate::github::unparsable_json(stderr) {
+            return Err(crate::github::unreadable(stderr));
+        }
+        if stderr.is_empty() {
+            return Err(crate::github::unreadable(&String::from_utf8_lossy(body)));
+        }
         bail!(
             "the GitHub CLI failed: {}",
             crate::github_policy::in_words(stderr)
@@ -589,5 +597,14 @@ mod tests {
         let error = error.unwrap_err();
         assert_eq!(format!("{error:#}"), "the GitHub CLI failed: gh: HTTP 502");
         assert!(error.downcast_ref::<RateLimited>().is_none());
+        // A half-written answer, or an empty one, is one gh's answer couldn't read, which
+        // passes (#3351).
+        for body in [&b"{\"data\":{\"repository\":"[..], b"", b" \n"] {
+            let error = graphql_reply(body, b"", None).unwrap_err();
+            let words = format!("{error:#}");
+            assert!(words.starts_with(crate::github::UNREADABLE), "{words}");
+            let unreadable = Some(crate::github::Transient::Unreadable);
+            assert_eq!(crate::github::Transient::of(&words), unreadable);
+        }
     }
 }
