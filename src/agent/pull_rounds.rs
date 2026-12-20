@@ -174,9 +174,12 @@ pub(super) struct CheckBaseline<'a> {
     /// ([`ci_runs_tests`]): check changed leaves a selection too large for this worker to that
     /// CI (see [`crate::changed_tests::choose`]).
     pub(super) pull_request_ci: bool,
-    /// Its requester leaves a check changed that times out to that CI too
-    /// ([`crate::llm::LlmTask::timeouts_to_ci`]), with `pull_request_ci`: the check then
-    /// doesn't block the step (see [`crate::evidence::CheckResult::leave_timeout_to_ci`]).
+    /// The step's or round's pull request's CI runs the folder's tests ([`ci_runs_tests`]).
+    pub(super) tests_in_ci: bool,
+    /// A check changed that times out is left to that CI too, with `tests_in_ci`: a step's
+    /// requester asks for it ([`crate::llm::LlmTask::timeouts_to_ci`]), and a review round
+    /// does it (#3365). The check then doesn't block the step or round (see
+    /// [`crate::evidence::CheckResult::leave_timeout_to_ci`]).
     pub(super) timeouts_to_ci: bool,
     pub(super) comparisons: &'a mut CheckComparisons,
     /// In a CI fix's round: the checks of the tests CI's log names, and why they plainly fail
@@ -768,10 +771,7 @@ const CLAIMS_FIX_LEAVES: &str =
 /// leave it to the pull request's CI (#2246). Another check that timed out is tried again.
 fn note_timeouts(timed_out: &mut Vec<String>, results: &[CheckResult], share: &Share) {
     for result in results {
-        let timed_out_here = format!("check {} timed out after ", result.name);
-        let stopped = result
-            .stop_reason()
-            .is_some_and(|why| why.starts_with(&timed_out_here));
+        let stopped = timeout_reason(result).is_some();
         let suite = share
             .checks
             .get(&result.name)
@@ -780,6 +780,15 @@ fn note_timeouts(timed_out: &mut Vec<String>, results: &[CheckResult], share: &S
             timed_out.push(result.name.clone());
         }
     }
+}
+
+/// Why `result` stopped, if it is a check that timed out on this machine: "check test timed
+/// out after 1800s".
+fn timeout_reason(result: &CheckResult) -> Option<String> {
+    let timed_out = format!("check {} timed out after ", result.name);
+    result
+        .stop_reason()
+        .filter(|why| why.starts_with(&timed_out))
 }
 
 /// This machine's recorded time for check `name` running `command` (see
@@ -2813,6 +2822,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     start: Some((base, Path::new(""))),
                     defer_to_ci: true,
                     pull_request_ci,
+                    tests_in_ci: pull_request_ci,
                     timeouts_to_ci: false,
                     comparisons: &mut retry.check_comparisons,
                     caused: None,
@@ -4038,6 +4048,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     }));
                 }
                 let mut tree = wt.resolution_tree().await?;
+                // Whether the machine was loaded as the checks started (#3365).
+                let loaded = here.as_ref().and_then(|_| self.machine_busy());
                 let mut results = Vec::new();
                 if let Some(deps) = &deps {
                     // The lockfile update is part of the tree to verify. Other checks
@@ -4082,8 +4094,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 ));
                 // Check changed leaves a selection too large for this worker to the pull
                 // request's CI only where that CI runs the folder's tests.
-                let pull_request_ci =
-                    update.is_some() && ci_runs_tests(share, &wt.path, &signed.left_to_ci);
+                let tests_in_ci = ci_runs_tests(share, &wt.path, &signed.left_to_ci);
+                let pull_request_ci = update.is_some() && tests_in_ci;
+                // A review round leaves a check changed that times out to that CI, as a step
+                // does (#2790, #3365): its push starts that CI, which decides. A CI fix doesn't:
+                // it is judged by the tests CI named, and pushing it with them unrun here would
+                // only send CI back what it failed; its next try leaves a folder check that
+                // timed out to CI instead (#2246).
+                let timeouts_to_ci = matches!(work, PullTask::Reviews(_)) && tests_in_ci;
                 // The tests CI's log names run first: while they fail, the folder's check
                 // named like the failed CI check, which runs them too, doesn't run.
                 let failing_first = usize::from(
@@ -4099,7 +4117,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     start,
                     defer_to_ci,
                     pull_request_ci,
-                    timeouts_to_ci: false,
+                    tests_in_ci,
+                    timeouts_to_ci,
                     comparisons: &mut retry.check_comparisons,
                     caused: caused.clone(),
                     limit_from_history: is_ci,
@@ -4138,7 +4157,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         start,
                         defer_to_ci,
                         pull_request_ci,
-                        timeouts_to_ci: false,
+                        tests_in_ci,
+                        timeouts_to_ci,
                         comparisons: &mut retry.check_comparisons,
                         caused: caused.clone(),
                         limit_from_history: is_ci,
@@ -4173,6 +4193,29 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     // Its next try leaves a check of the folder that timed out to CI (#2246).
                     if is_ci {
                         note_timeouts(&mut retry.timed_out, &results, share);
+                    }
+                    // A check that timed out while the machine was loaded may only have been
+                    // slowed by it (#3365): the round keeps what its model changed and its answer,
+                    // and waits for the machine without spending a try; its next try runs the
+                    // checks on that work again, without the model.
+                    let timed_out = results
+                        .iter()
+                        .filter(|r| r.blocks(defer_to_ci))
+                        .find_map(timeout_reason);
+                    if let (Some(here), Some(why)) = (here.as_deref(), timed_out)
+                        && let Some(load) = self.machine_busy().or_else(|| loaded.clone())
+                    {
+                        let next = if left_count(wt, true).await == Some(0) {
+                            "the next try starts over"
+                        } else {
+                            here.keep_round(&why);
+                            "the next try checks the same work again, without running the model"
+                        };
+                        retry.loaded = Some(load.clone());
+                        return Err(MachineStop(format!(
+                            "{why} while the machine was loaded ({load}); {next}"
+                        ))
+                        .into());
                     }
                     return Err(MachineStop(why).into());
                 }
@@ -4265,6 +4308,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 for (check, tests) in &waived {
                     details += &format!(" {}", passed_in_ci_warning(check, tests));
+                }
+                // A check changed this review round left to the pull request's CI after it
+                // timed out here (#3365): the round's report and its replies say so.
+                let mut answers = answers;
+                if let Some(note) = timed_out_note(&results) {
+                    details += &format!(" {note}");
+                    for answer in answers.iter_mut().filter(|a| a.answer == Decision::Fixed) {
+                        answer.reply = format!("{} {note}", answer.reply.trim_end());
+                    }
                 }
                 let ci_reason = match work {
                     PullTask::Ci(..) | PullTask::Fix(..) => FailedCheck::fix_reason(&ran.output),
@@ -4378,6 +4430,23 @@ fn kept_for_next_try(here: Option<&PullAsks>, why: &str, files: Option<usize>) -
         }
         (None, _) => format!("{why}; the next try starts over"),
     }
+}
+
+/// What a round says of its checks that timed out on this worker and were left to the pull
+/// request's CI (#3365, see [`CheckResult::timed_out_for_ci`]): "`changed` timed out on this
+/// worker; CI decides." None if none was.
+fn timed_out_note(results: &[CheckResult]) -> Option<String> {
+    let names: Vec<String> = results
+        .iter()
+        .filter(|r| r.timed_out_for_ci())
+        .map(|r| r.name.clone())
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "{} timed out on this worker; CI decides.",
+            conflicts_named(&names)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -4885,6 +4954,7 @@ mod tests {
             start: Some(("0123abc", Path::new(""))),
             defer_to_ci: false,
             pull_request_ci: false,
+            tests_in_ci: false,
             timeouts_to_ci: false,
             comparisons: &mut comparisons,
             caused: Some((
@@ -5888,6 +5958,154 @@ mod tests {
         }
     }
 
+    /// A model that does what review thread `PRRT_1` asks, adding "handed" to `a.txt`, adds a
+    /// crate whose one unit test runs `body`, and answers that it fixed the thread.
+    struct TestAdder {
+        body: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for TestAdder {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            let dir = &ctx.workspace;
+            let manifest = "[package]\nname = \"round_timeout\"\nversion = \"0.1.0\"\n\
+                            edition = \"2021\"\n\n[workspace]\n";
+            std::fs::write(dir.join("Cargo.toml"), manifest)?;
+            std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n")?;
+            std::fs::create_dir_all(dir.join("src"))?;
+            let lib = format!(
+                "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn added() {{\n        {}\n    }}\n}}\n",
+                self.body
+            );
+            std::fs::write(dir.join("src/lib.rs"), lib)?;
+            std::fs::write(dir.join("a.txt"), "one\nhanded\n")?;
+            Ok(Ran::new(REVISED, Some("claude-opus".to_owned())))
+        }
+    }
+
+    /// A review round on thread `PRRT_1` of a new pull request worktree of `repo` at `head`,
+    /// whose model is a [`TestAdder`] of `body` and whose only check is `changed`, in folder
+    /// `share` with checks that time out after `timeout`.
+    async fn changed_round(
+        repo: &Path,
+        root: &Path,
+        head: &str,
+        body: &'static str,
+        share: &Share,
+        timeout: Duration,
+    ) -> Result<VerifiedPullTask> {
+        let mut config = crate::agent::tests::local_peer("w1");
+        config.executor = Some(Arc::new(TestAdder { body }));
+        let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
+        let thread = reviews::HostThread {
+            id: "PRRT_1".to_owned(),
+            path: "a.txt".to_owned(),
+            line: Some(1),
+            comments: vec![reviews::HostComment {
+                id: "C_1".to_owned(),
+                author: Some("alice".to_owned()),
+                body: "Say that it was handed on.".to_owned(),
+            }],
+            url: None,
+        };
+        let found = reviews::ReviewThreads::from_host("w", vec![thread], None);
+        let threads: Vec<&ReviewThread> = found.candidates.iter().collect();
+        let signer = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", signer, signer, 1);
+        signed.checks = vec![passed_check(crate::spec::CHANGED, "built-in changed")];
+        let wt = Worktree::for_pull_request(repo, root, "p2p/boss/1", head)
+            .await
+            .unwrap();
+        let done = agent
+            .inner
+            .run_pull_task(
+                &SecretKey::generate().public(),
+                7,
+                Access::Full,
+                share,
+                &wt,
+                PullTask::Reviews(&threads),
+                "review round 1 of 3",
+                &signed,
+                &mut RetryRound::default(),
+                timeout,
+                None,
+            )
+            .await;
+        drop(wt);
+        agent.shutdown().await;
+        done
+    }
+
+    /// Issue #3365: a review round whose check `changed` times out on this worker, on a pull
+    /// request whose CI runs the folder's tests, leaves it to that CI, as a step does (#2790):
+    /// it keeps its checked work, which it then pushes, and its report and its reply to the
+    /// thread it fixed say "`changed` timed out on this worker; CI decides". A test that fails
+    /// still fails the round there, and without such CI the same timeout stops the round's try
+    /// as before.
+    #[tokio::test]
+    async fn a_review_rounds_changed_timeout_is_left_to_pull_request_ci_that_runs_the_tests() {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let share = |ci: &[&str]| {
+            let mut share = ci_share(ci);
+            share.path = repo.path().to_owned();
+            share
+        };
+        let (with_ci, without_ci) = (share(&["test"]), share(&[]));
+        assert!(ci_runs_tests(&with_ci, repo.path(), &[]));
+        assert!(!ci_runs_tests(&without_ci, repo.path(), &[]));
+        let slow = "std::thread::sleep(std::time::Duration::from_secs(600));";
+        let short = Duration::from_secs(5);
+        let note = "`changed` timed out on this worker; CI decides.";
+
+        let left = changed_round(repo.path(), &root, &head, slow, &with_ci, short)
+            .await
+            .unwrap();
+        assert!(left.unverified.is_none());
+        assert!(left.details.contains(note), "{}", left.details);
+        assert!(
+            left.answers.len() == 1 && left.answers[0].answer == Decision::Fixed,
+            "the round keeps its fix, for its push"
+        );
+        assert_eq!(left.answers[0].reply, format!("Added the word. {note}"));
+
+        let failing = "panic!(\"it fails\");";
+        let failed = changed_round(repo.path(), &root, &head, failing, &with_ci, CHECK_TIMEOUT)
+            .await
+            .map(|done| done.details)
+            .unwrap_err();
+        assert!(!failed.is::<MachineStop>(), "{failed:#}");
+        let failed = format!("{failed:#}");
+        assert!(failed.contains("changed"), "{failed}");
+        assert!(!failed.contains("CI decides"), "{failed}");
+
+        let stopped = changed_round(repo.path(), &root, &head, slow, &without_ci, short)
+            .await
+            .map(|done| done.details)
+            .unwrap_err();
+        let why = stopped
+            .downcast_ref::<MachineStop>()
+            .map(|stop| stop.0.clone())
+            .unwrap_or_default();
+        assert!(
+            why.starts_with("check changed timed out after "),
+            "{stopped:#}"
+        );
+    }
+
     /// Issue #1600: a review round its requester stops to move the step while it runs hands
     /// what it changed and hadn't committed to the peer the step moves to, which applies it
     /// and runs the round's checks on it rather than starting the round over. On w1, the
@@ -6316,6 +6534,17 @@ mod tests {
             retry: &mut RetryRound,
             carried: Option<Handed>,
         ) -> Result<VerifiedPullTask> {
+            self.run_within(wt, retry, carried, CHECK_TIMEOUT).await
+        }
+
+        /// [`Self::run`], whose checks time out after `check_timeout`.
+        async fn run_within(
+            &self,
+            wt: &Worktree,
+            retry: &mut RetryRound,
+            carried: Option<Handed>,
+            check_timeout: Duration,
+        ) -> Result<VerifiedPullTask> {
             self.agent
                 .inner
                 .run_pull_task(
@@ -6328,7 +6557,7 @@ mod tests {
                     TIMING_OUT_ROUND,
                     &self.signed,
                     retry,
-                    CHECK_TIMEOUT,
+                    check_timeout,
                     carried,
                 )
                 .await
@@ -6522,6 +6751,105 @@ mod tests {
         assert_eq!(seen.len(), 3, "{seen:?}");
         assert_eq!(seen[2].1, "one\n", "the next try started from the head");
         drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #3365: a CI fix whose check times out while the worker is loaded (both its task
+    /// slots in use) doesn't spend a try on it: it keeps what its model changed and its answer,
+    /// and waits for the machine, as the step's card says, and the round still has all three
+    /// tries after the wait. Its next try, once the machine has room, checks the same work
+    /// again without running the model, and passes. The same timeout on an idle worker counts
+    /// as one of the three tries, as before, and keeps nothing.
+    #[tokio::test]
+    async fn a_check_that_times_out_on_a_loaded_worker_waits_for_the_machine_without_a_try() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const DELAYS: [Duration; 2] = crate::pulls::maintenance::RETRY_DELAYS;
+        let mut fx = TimingOut::new(Staller::new(0, false, None)).await;
+        let flags = tempfile::tempdir().unwrap();
+        let flag = flags.path().join("slow");
+        std::fs::write(&flag, "").unwrap();
+        // Slow while the flag is there.
+        let slow = format!(
+            r#"node -e "require('fs').existsSync('{}') && setTimeout(() => {{}}, 60000)""#,
+            flag.display().to_string().replace('\\', "/")
+        );
+        fx.share.checks = [("fixed".to_owned(), slow.clone())].into();
+        fx.signed.checks[0].command = slow;
+        let inner = &fx.agent.inner;
+        let _own = inner.take_slot(&fx.requester, 7, None).await;
+        let other = inner
+            .take_slot(&SecretKey::generate().public(), 99, None)
+            .await;
+        let plain = || -> anyhow::Error { MachineStop("the model timed out".to_owned()).into() };
+
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx.run_within(&wt, &mut retry, carried, TIMEOUT).await else {
+            panic!("the check timed out");
+        };
+        let said = "check fixed timed out after 5s while the machine was loaded (all 2 of its \
+                    task slots were in use); the next try checks the same work again, without \
+                    running the model";
+        assert_eq!(
+            error
+                .downcast_ref::<MachineStop>()
+                .map(|stop| stop.0.as_str()),
+            Some(said),
+            "{error:#}"
+        );
+        drop(wt);
+        assert!(retry.put_off(&error, DELAYS));
+        let card = retry.scheduled().message();
+        assert!(
+            card.starts_with("waiting for the machine: trying again at ")
+                && card.ends_with(&format!(" UTC, without using a try: {said}")),
+            "{card}"
+        );
+
+        drop(other);
+        std::fs::remove_file(&flag).unwrap();
+        let (wt, carried) = fx.worktree().await;
+        let carried = carried.expect("the next try goes on with the work its last try kept");
+        assert!(carried.answer.is_some(), "and its model's answer");
+        let fixed = fx
+            .run_within(&wt, &mut retry, Some(carried), TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(fx.model.seen.lock().unwrap().len(), 1, "the model ran once");
+        assert_eq!(fx.file_in(&fixed.tree, "a.txt"), "one\nfinished\n");
+        drop(wt);
+        // The wait used none of the round's three tries.
+        assert!(retry.put_off(&plain(), DELAYS));
+        assert!(retry.put_off(&plain(), DELAYS));
+        assert!(!retry.put_off(&plain(), DELAYS) && retry.stops_exhausted());
+
+        // On an idle worker, the same timeout counts as a try, as before.
+        std::fs::write(&flag, "").unwrap();
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx.run_within(&wt, &mut retry, carried, TIMEOUT).await else {
+            panic!("the check timed out");
+        };
+        assert_eq!(
+            error
+                .downcast_ref::<MachineStop>()
+                .map(|stop| stop.0.as_str()),
+            Some("check fixed timed out after 5s"),
+            "{error:#}"
+        );
+        drop(wt);
+        assert!(fx.asks.moved_round().is_none(), "nothing was kept");
+        assert!(retry.put_off(&error, DELAYS));
+        assert!(
+            retry
+                .scheduled()
+                .message()
+                .contains("the last try stopped for the machine: check fixed timed out"),
+            "{}",
+            retry.scheduled().message()
+        );
+        assert!(retry.put_off(&plain(), DELAYS));
+        assert!(!retry.put_off(&plain(), DELAYS) && retry.stops_exhausted());
         fx.agent.shutdown().await;
     }
 

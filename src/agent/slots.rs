@@ -562,6 +562,22 @@ impl Inner {
             .await
     }
 
+    /// Why this agent's machine is loaded while one of its tasks runs (#3365): every one of its
+    /// task slots is held, by others besides that task, or the machine is short of memory or
+    /// disk space, or runs as many tasks as its budget allows ([`Machine::loaded`]). A round
+    /// whose check timed out so waits for the machine rather than spending a try. None when it
+    /// isn't, as far as it can tell.
+    pub(super) fn machine_busy(&self) -> Option<String> {
+        let (held, slots) = {
+            let slots = self.slots.lock().unwrap();
+            (slots.holding.len(), slots.task_slots())
+        };
+        if held > 1 && held >= slots {
+            return Some(format!("all {slots} of its task slots were in use"));
+        }
+        self.machine.as_ref().and_then(Machine::loaded)
+    }
+
     async fn wait_for_slot(
         &self,
         peer: &EndpointId,
