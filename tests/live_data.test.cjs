@@ -15,7 +15,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { app, loadApp, slice } = require("./app-loader.cjs");
+const { app, loadApp, slice, statement } = require("./app-loader.cjs");
 const { Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const eol = String.fromCharCode(10);
@@ -43,7 +43,8 @@ const agent = {
 };
 let source = null;
 const noop = () => {};
-const sandbox = Object.assign(loadApp({ document, Node }), {
+// stamp() says "Yesterday, …" for a time before midnight, with dayWords.
+const sandbox = Object.assign(loadApp({ document, Node }, statement("const dayWords")), {
   $, authLost: false, token: "tab-session",
   state: { ignored: [] },
   chat: { thread: { turns: [] }, drafts: new Map(), active: "all" },
@@ -241,7 +242,7 @@ const sections = {
     // A hidden tab closes its stream; shown again, its open reads the state: updated just now.
     run("pauseEvents()");
     run("live().heard -= 600000; renderLive()");
-    assert.match(stamps()[0], /^Live · updated \d/);
+    assert.equal(stamps()[0], `Live · updated ${run("stamp(live().heard)")}`);
     await open();
     assert.deepEqual(stamps(), Array(3).fill("Live · updated just now"));
     assert.equal(banner.hidden, true);

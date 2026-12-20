@@ -335,7 +335,9 @@ function renderRepoConnectFound(found) {
   // Why the starter pipeline isn't offered shows in its note, not again as a line.
   const starter = detail.kind === "ci" ? detail.starter ?? null : null;
   const notOffered = starter && !starter.may && starter.why_not ? `starter pipeline: ${starter.why_not}` : null;
-  const shown = (l) => !asRows.has(l) && !(notOffered && l.endsWith(notOffered));
+  // Its git hook setups show in their own line, not again as lines.
+  const hooks = detail.kind === "checks" ? detail.hooks ?? null : null;
+  const shown = (l) => !asRows.has(l) && !(notOffered && l.endsWith(notOffered)) && !(hooks && repoConnectHooksSaid(hooks, l));
   $("#repo-connect-lines").replaceChildren(...found.lines.filter(shown).map((l) => el("li", { text: l })));
   const parts = [];
   if (detail.kind === "checks") {
@@ -343,6 +345,7 @@ function renderRepoConnectFound(found) {
     if (existing.length) {
       parts.push(el("p", { class: "muted small", text: `It has: ${existing.map(([n, c]) => `${n} (${c})`).join(", ")}.` }));
     }
+    if (hooks) parts.push(repoConnectHooks(hooks));
     repoConnect.rows = proposals.map((p) => checksDetectRow(p, `From ${p.source}`));
     if (repoConnect.rows.length) parts.push(el("ul", { class: "checks-detect-rows" }, ...repoConnect.rows.map((r) => r.li)));
     if (detail.findings) {
@@ -361,6 +364,28 @@ function renderRepoConnectFound(found) {
   $("#repo-connect-detail").replaceChildren(...parts);
   $("#repo-connect-ask").textContent = found.ask ?? "";
   (repoConnect.rows[0]?.keep ?? $("#repo-connect-text") ?? $("#repo-connect-ok")).focus();
+}
+
+/** The checks stage's line for the repository's git hook setups (`detail.hooks`, #2523): those
+ * it has, that it has none, or why they couldn't be read, which isn't none. */
+function repoConnectHooks(hooks) {
+  if (hooks.error) return el("p", { class: "small", id: "repo-connect-hooks", text: `Git hooks: couldn't be read: ${hooks.error}` });
+  const setups = hooks.setups ?? [];
+  const text = setups.length
+    ? `Git hooks: ${setups.map((s) => s.text).join("; ")}.`
+    : "Git hooks: none. It has no pre-commit, husky or lefthook config, and no core.hooksPath folder.";
+  return el("p", { class: "muted small", id: "repo-connect-hooks", text });
+}
+
+/** Whether the stage's line `line` only says what the hooks line does: a setup whose tool this
+ * machine has, none, or not read. A setup whose tool it lacks keeps its line, which says how to
+ * install it. */
+function repoConnectHooksSaid(hooks, line) {
+  if (!line.startsWith("Git hooks: ")) return false;
+  if (hooks.error) return line.startsWith("Git hooks: not read: ");
+  const setups = hooks.setups ?? [];
+  if (!setups.length) return line.startsWith("Git hooks: none");
+  return setups.some((s) => s.has_tool && line.startsWith(`Git hooks: ${s.text}; `));
 }
 
 /** The starter pipeline the CI stage offers on Azure Repos (#1894). When the repository's
