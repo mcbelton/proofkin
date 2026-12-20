@@ -80,6 +80,39 @@ impl Response {
     }
 }
 
+/// `GET path` of a state the web UI keeps and answers from at once (#3180, such as /api/ops),
+/// once it was worked out again after this call began (`?refresh=1`), so it has what the test
+/// changed before.
+async fn fresh_state(port: u16, token: &str, path: &str) -> Value {
+    let host = format!("127.0.0.1:{port}");
+    let refresh = format!(
+        "{path}{}refresh=1",
+        if path.contains('?') { '&' } else { '?' }
+    );
+    let asked = request(port, "GET", &refresh, &host, Some(token), None).await;
+    assert_eq!(asked.status, 200, "GET {refresh}: {}", asked.body);
+    settled_state(port, token, path).await
+}
+
+/// `GET path` of a state the web UI keeps (#3180) once it has one and no refresh of it runs.
+async fn settled_state(port: u16, token: &str, path: &str) -> Value {
+    let host = format!("127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = request(port, "GET", path, &host, Some(token), None).await;
+        assert_eq!(answer.status, 200, "GET {path}: {}", answer.body);
+        let state = answer.json();
+        if state["state_refreshing"] == false && !state["state_at_ms"].is_null() {
+            return state;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "GET {path} never settled: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn request(
     port: u16,
     method: &str,
@@ -4048,6 +4081,79 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
     agent.shutdown().await;
 }
 
+/// #3180: with 1,000 kept runs, `GET /api/runs?limit=20` answers the newest 20 within 100 ms,
+/// from the runs' index rather than a read of every record, with the total of them all; and
+/// without a limit it still answers every run, newest first. A run saved after the server
+/// started is listed too.
+#[tokio::test]
+async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
+    use proofkin::plan::{Plan, StepState};
+    use proofkin::runs::RunRecord;
+    let _timed = TIMED.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("profiles");
+    let runs = Profile::open_in(&root, "boss").unwrap().runs_dir();
+    let text = "work @worker Do it";
+    let plan = Plan::parse(text).unwrap();
+    let states = std::collections::BTreeMap::from([("work".to_owned(), StepState::Waiting)]);
+    let save = |n: u64| {
+        let mut run = RunRecord::new("boss", "id", text, &plan, &states, n);
+        run.id = format!("run-{n:04}");
+        run.plan = Some(n);
+        run.save(&runs).unwrap();
+    };
+    for n in 1..=1000 {
+        save(n);
+    }
+
+    let (agent, port, token) = ui_of(&root, "boss").await;
+    let host = format!("127.0.0.1:{port}");
+    let get = |path: &'static str| {
+        let (host, token) = (host.clone(), token.clone());
+        async move {
+            let started = std::time::Instant::now();
+            let answer = request(port, "GET", path, &host, Some(&token), None).await;
+            assert_eq!(answer.status, 200, "{path}: {}", answer.body);
+            (answer.json(), started.elapsed())
+        }
+    };
+    // The first answer waits for the index to be read once.
+    let (first, _) = get("/api/runs?limit=20").await;
+    let ids = |page: &Value| -> Vec<String> {
+        page["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let newest: Vec<String> = (981..=1000).rev().map(|n| format!("run-{n:04}")).collect();
+    assert_eq!(ids(&first), newest);
+    assert_eq!(
+        (first["total"].clone(), first["next"].clone()),
+        (json!(1000), json!("run-0981"))
+    );
+    // The fastest of a few, so a busy test machine's pause alone doesn't fail it.
+    let mut fastest = Duration::MAX;
+    for _ in 0..5 {
+        let (page, took) = get("/api/runs?limit=20").await;
+        assert_eq!(page["runs"], first["runs"]);
+        fastest = fastest.min(took);
+    }
+    assert!(fastest < Duration::from_millis(100), "took {fastest:?}");
+
+    save(1001);
+    let (all, _) = get("/api/runs").await;
+    let listed = ids(&all);
+    assert_eq!(listed.len(), 1001);
+    assert_eq!(
+        (listed[0].as_str(), listed[1000].as_str()),
+        ("run-1001", "run-0001")
+    );
+    assert_eq!(all["next"], Value::Null);
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_now() {
     use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
@@ -4290,7 +4396,7 @@ async fn the_page_and_its_assets_match_the_agents_version() {
 
     let page = request(port, "GET", "/", &host, None, None).await;
     assert_eq!(page.status, 200);
-    assert!(page.headers.contains("cache-control: no-store"));
+    assert!(page.headers.contains("cache-control: no-cache"));
     let meta = format!(r#"<meta name="proofkin-version" content="{version}">"#);
     assert!(page.body.contains(&meta));
     assert!(page.body.contains(r#"id="update-banner" hidden>"#));
@@ -4304,8 +4410,354 @@ async fn the_page_and_its_assets_match_the_agents_version() {
     assert!(page.body.contains(&script_tag));
     let script = request(port, "GET", &app, &host, None, None).await;
     assert_eq!(script.status, 200);
-    assert!(script.headers.contains("cache-control: no-store"));
+    assert!(
+        script
+            .headers
+            .contains("cache-control: public, max-age=31536000, immutable")
+    );
     assert!(script.body.contains("function checkUiUpdate("));
+    agent.shutdown().await;
+}
+
+/// `GET path` with `Accept-Encoding: accept`: the response's lowercased head and its raw
+/// body, which may be compressed.
+async fn get_encoded(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    accept: &str,
+) -> (String, Vec<u8>) {
+    let (head, body) = get_with(port, path, token, &[("Accept-Encoding", accept)]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {head}");
+    (head.to_ascii_lowercase(), body)
+}
+
+/// `GET path` with `headers`: the response's head as it came, status line first, and its raw
+/// body.
+async fn get_with(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (String, Vec<u8>) {
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        req += &format!("{name}: {value}\r\n");
+    }
+    if let Some(token) = token {
+        req += &format!("Authorization: Bearer {token}\r\n");
+    }
+    req += "\r\n";
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response");
+    let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+    (head, raw[end + 4..].to_vec())
+}
+
+/// The `ETag` in a response's `head`, as it came.
+fn etag_in(head: &str) -> String {
+    head.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("etag")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| panic!("no ETag: {head}"))
+}
+
+/// #3183: a built-in script asked for with this release's version comes compressed, in at most
+/// 30% of its size, and is kept for good (`immutable`); asked for without the version or with
+/// another one, it is revalidated (`no-cache`), never kept as immutable.
+#[tokio::test]
+async fn a_versioned_script_is_compressed_and_immutable_and_any_other_version_is_revalidated() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let app = format!("/app.js?v={}", env!("CARGO_PKG_VERSION"));
+
+    let (_, plain) = get_encoded(port, &app, None, "identity").await;
+    let (head, packed) = get_encoded(port, &app, None, "br, gzip").await;
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert!(
+        head.contains("cache-control: public, max-age=31536000, immutable"),
+        "{head}"
+    );
+    assert!(!head.contains("no-store"), "{head}");
+    assert!(
+        packed.len() * 10 <= plain.len() * 3,
+        "{} of {} bytes",
+        packed.len(),
+        plain.len()
+    );
+
+    for path in ["/app.js", "/app.js?v=0.0.1", "/app.css?x=1"] {
+        let (head, _) = get_encoded(port, path, None, "br, gzip").await;
+        assert!(head.contains("cache-control: no-cache"), "{path}: {head}");
+        assert!(!head.contains("immutable"), "{path}: {head}");
+    }
+    agent.shutdown().await;
+}
+
+/// #3183: the page is revalidated on every visit (`no-cache`) by its weak `ETag`, the same in
+/// every encoding: asked with it in `If-None-Match`, it answers `304` without a body. It asks
+/// for every script and style by this release's version, each kept as immutable, so a new
+/// release's page, which a visit always revalidates, loads that release's scripts.
+#[tokio::test]
+async fn the_page_revalidates_by_its_etag_and_asks_for_this_releases_scripts() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let version = env!("CARGO_PKG_VERSION");
+
+    let (head, body) = get_with(port, "/", None, &[("Accept-Encoding", "identity")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("cache-control: no-cache"), "{head}");
+    assert!(!lower.contains("no-store"), "{head}");
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+
+    let page = String::from_utf8(body).unwrap();
+    let loads =
+        regex::Regex::new(r#"<(?:script src|link rel="stylesheet" href)="([^"]+)""#).unwrap();
+    let urls: Vec<&str> = loads
+        .captures_iter(&page)
+        .map(|c| c.get(1).unwrap().as_str())
+        .collect();
+    assert!(urls.len() > 40, "{urls:?}");
+    for url in urls {
+        assert!(url.ends_with(&format!("?v={version}")), "{url}");
+        let (head, _) = get_encoded(port, url, None, "br, gzip").await;
+        assert!(head.contains("immutable"), "{url}: {head}");
+    }
+
+    let (head, _) = get_with(port, "/", None, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-encoding: br"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+
+    let (head, body) = get_with(
+        port,
+        "/",
+        None,
+        &[("Accept-Encoding", "br, gzip"), ("If-None-Match", &etag)],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert!(body.is_empty(), "{} bytes", body.len());
+    assert_eq!(etag_in(&head), etag);
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("vary: accept-encoding"), "{head}");
+    assert!(lower.contains("cache-control: no-cache"), "{head}");
+    agent.shutdown().await;
+}
+
+/// #3183: an API list (`GET /api/runs`) comes compressed with a weak `ETag` of its uncompressed
+/// body, the same when sent as it is. The same request with that tag in `If-None-Match`, alone,
+/// strong, in a list or as `*`, gets `304` with no body and the same `ETag` and `Vary`; with
+/// another tag, the list again.
+#[tokio::test]
+async fn an_api_list_is_compressed_with_an_etag_and_a_matching_if_none_match_gets_304() {
+    use std::io::Read;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "solo").unwrap();
+    for i in 0..10u64 {
+        let text = format!("a @x Fix login {i}");
+        let plan = proofkin::plan::Plan::parse(&text).unwrap();
+        let mut run = proofkin::runs::RunRecord::new(
+            "solo",
+            "id",
+            &text,
+            &plan,
+            &Default::default(),
+            1_700_000_000 + i,
+        );
+        run.id = format!("run-{i:02}");
+        run.save(&profile.runs_dir()).unwrap();
+    }
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let token = Some(token.as_str());
+
+    let (head, packed) =
+        get_with(port, "/api/runs", token, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/json"), "{head}");
+    assert!(lower.contains("content-encoding: br"), "{head}");
+    assert!(lower.contains("vary: accept-encoding"), "{head}");
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let mut unpacked = Vec::new();
+    brotli::Decompressor::new(&packed[..], 4096)
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    let list: Value = serde_json::from_slice(&unpacked).unwrap();
+    assert_eq!(list["runs"].as_array().unwrap().len(), 10, "{list}");
+
+    let (head, plain) =
+        get_with(port, "/api/runs", token, &[("Accept-Encoding", "identity")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("content-encoding"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+    assert_eq!(plain, unpacked);
+
+    let strong = etag.trim_start_matches("W/").to_owned();
+    for tags in [
+        etag.clone(),
+        strong,
+        format!("\"other\", {etag}"),
+        "*".to_owned(),
+    ] {
+        let (head, body) = get_with(
+            port,
+            "/api/runs",
+            token,
+            &[("Accept-Encoding", "br, gzip"), ("If-None-Match", &tags)],
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 304 "), "{tags}: {head}");
+        assert!(body.is_empty(), "{tags}: {} bytes", body.len());
+        assert_eq!(etag_in(&head), etag, "{tags}");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("vary: accept-encoding"), "{tags}: {head}");
+        assert!(!lower.contains("content-encoding"), "{tags}: {head}");
+    }
+
+    let (head, body) = get_with(
+        port,
+        "/api/runs",
+        token,
+        &[
+            ("Accept-Encoding", "identity"),
+            ("If-None-Match", "W/\"other\""),
+        ],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert_eq!(body, unpacked);
+    agent.shutdown().await;
+}
+
+/// #3183: the A2A agent card, compressed like any JSON, carries the weak `ETag` of its
+/// uncompressed body, the same in every encoding, never a strong one; asked with it, it gets
+/// `304` with that tag and `Vary: Accept-Encoding`.
+#[tokio::test]
+async fn the_agent_card_is_compressed_with_a_weak_etag_and_its_304_varies_by_encoding() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let on = request(port, "POST", "/api/connect", &host, Some(&token), None).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    let card = "/.well-known/agent-card.json";
+
+    let (head, _) = get_with(port, card, None, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-encoding: br"), "{head}");
+    assert!(
+        lower.contains("cache-control: private, max-age=300"),
+        "{head}"
+    );
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let (head, _) = get_with(port, card, None, &[("Accept-Encoding", "identity")]).await;
+    assert!(
+        !head.to_ascii_lowercase().contains("content-encoding"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+
+    let (head, body) = get_with(
+        port,
+        card,
+        None,
+        &[("Accept-Encoding", "gzip"), ("If-None-Match", &etag)],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert!(body.is_empty(), "{} bytes", body.len());
+    assert_eq!(etag_in(&head), etag);
+    assert!(
+        head.to_ascii_lowercase().contains("vary: accept-encoding"),
+        "{head}"
+    );
+    agent.shutdown().await;
+}
+
+/// #3183: the page's script, asked for with `Accept-Encoding: br, gzip`, comes as brotli in at
+/// most 30% of its size and unpacks to the same script; gzip alone gets gzip; and an API's
+/// JSON is compressed when the request accepts it and sent as it is when not.
+#[tokio::test]
+async fn the_web_uis_scripts_and_api_json_are_compressed_when_the_browser_accepts_it() {
+    use std::io::Read;
+
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let session = new_ui_session(port, &link).await;
+    let app = format!("/app.js?v={}", env!("CARGO_PKG_VERSION"));
+
+    let (head, plain) = get_encoded(port, &app, None, "identity").await;
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    assert!(plain.len() > 100_000, "{} bytes", plain.len());
+
+    let (head, packed) = get_encoded(port, &app, None, "br, gzip").await;
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    assert!(
+        packed.len() * 10 <= plain.len() * 3,
+        "{} of {} bytes",
+        packed.len(),
+        plain.len()
+    );
+    let mut unpacked = Vec::new();
+    brotli::Decompressor::new(&packed[..], 4096)
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    assert_eq!(unpacked, plain);
+    // Kept from the first request: the same bytes again.
+    let (_, again) = get_encoded(port, &app, None, "gzip, deflate, br").await;
+    assert_eq!(again, packed);
+
+    let (head, gzipped) = get_encoded(port, &app, None, "gzip").await;
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(&gzipped[..])
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    assert_eq!(unpacked, plain);
+
+    let (head, plain) = get_encoded(port, "/api/state", Some(&session), "identity").await;
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(
+        plain.len() >= ui::MIN_COMPRESS_BYTES,
+        "{} bytes",
+        plain.len()
+    );
+    let state: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(state["me"]["version"], env!("CARGO_PKG_VERSION"));
+
+    let (head, packed) = get_encoded(port, "/api/state", Some(&session), "gzip").await;
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(&packed[..])
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    let packed_state: Value = serde_json::from_slice(&unpacked).unwrap();
+    assert_eq!(packed_state["me"]["version"], env!("CARGO_PKG_VERSION"));
     agent.shutdown().await;
 }
 
@@ -14631,7 +15083,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
             .status,
         401
     );
-    let ops = get("/api/ops").await.json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     assert_eq!(ops["monitors"][0]["name"], "api");
     assert_eq!(ops["monitors"][0]["availability"], 50.0);
     assert_eq!(ops["monitors"][0]["meets_slo"], false);
@@ -14904,7 +15356,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
     )
     .await;
     assert_eq!(added.status, 200, "{}", added.body);
-    let ops = get("/api/ops").await.json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     let db = ops["monitors"]
         .as_array()
         .unwrap()
@@ -14947,7 +15399,7 @@ async fn ui_shows_health_knowledge_and_fills_in_playbooks() {
     )
     .await;
     assert_eq!(again.status, 404);
-    let ops = get("/api/ops").await.json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     let names: Vec<&str> = ops["monitors"]
         .as_array()
         .unwrap()
@@ -16723,7 +17175,10 @@ async fn the_plan_editor_looks_up_tracking_repositories_and_issues_without_a_lin
     let fixture = TrackerFixture::new();
     let (mut child, port, auth) = fixture.start_ui("0").await;
     let call = |method, path, body| call_ui(port, Some(&auth), method, path, body);
-    let state = call("GET", "/api/tracker", Value::Null).await.json();
+    let state = answer_until(port, &auth, "/api/tracker", "the trackers read", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
     assert_eq!(state["signed_in"], true);
     assert_eq!(state["linked"], false);
     assert!(state["tracker"].is_null());
@@ -16831,7 +17286,10 @@ async fn the_tracker_card_lists_and_checks_runs_without_a_linked_tracker() {
     fixture.seed_unlinked_run();
     let (mut child, port, auth) = fixture.start_ui("0").await;
     let call = |method, path| call_ui(port, Some(&auth), method, path, Value::Null);
-    let state = call("GET", "/api/tracker").await.json();
+    let state = answer_until(port, &auth, "/api/tracker", "the trackers read", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
     assert_eq!(state["linked"], false);
     assert_eq!(state["other"][0]["repo"], "acme/docs");
     let waiting = &state["other"][0]["waiting"][0];
@@ -16841,6 +17299,223 @@ async fn the_tracker_card_lists_and_checks_runs_without_a_linked_tracker() {
     assert_eq!(synced["other"][0]["repo"], "acme/docs");
     assert_eq!(synced["other"][0]["closed"], serde_json::json!([30]));
     assert!(fixture.unlinked_run_settled());
+    // The sync worked the card's state out again: no run is left open.
+    let after = call("GET", "/api/tracker").await.json();
+    assert_eq!(after["other"], json!([]), "{after:#}");
+    child.kill().await.unwrap();
+}
+
+/// How long a [`TrackerFixture`]'s agent answers what a slow endpoint found before a request
+/// refreshes it, in ms, when a test sets it.
+const TRACKER_STATE_MAX_AGE_MS: &str = "500";
+
+/// `GET path` with `auth` once `done` says its answer is the one `what` names.
+async fn answer_until(
+    port: u16,
+    auth: &str,
+    path: &str,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = std::time::Instant::now() + wait();
+    loop {
+        let answer = call_ui(port, Some(auth), "GET", path, Value::Null).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let answer = answer.json();
+        if done(&answer) {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {what}: {answer:#}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `GET path` with `auth`, which answers within [`FAST_ANSWER`].
+async fn fast_answer(port: u16, auth: &str, path: &str) -> Value {
+    let asked = std::time::Instant::now();
+    let answer = call_ui(port, Some(auth), "GET", path, Value::Null).await;
+    let took = asked.elapsed();
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(took < FAST_ANSWER, "{path} took {took:?}");
+    answer.json()
+}
+
+impl TrackerFixture {
+    /// Makes each call of the fake GitHub CLI take `ms` before it answers.
+    fn slow_gh(&self, ms: u64) {
+        std::fs::write(self.home.path().join("slow-gh"), ms.to_string()).unwrap();
+    }
+
+    /// How many calls of the fake GitHub CLI had exactly `args`.
+    fn gh_calls(&self, args: &str) -> usize {
+        std::fs::read_to_string(self.home.path().join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == args)
+            .count()
+    }
+}
+
+/// `GET /api/tracker` answers within 100 ms while its refresh runs a GitHub CLI that takes 2 s
+/// a call: before the first refresh ends it says it has nothing yet, then it answers from what
+/// the last one found, with when. Once that has gone stale a request starts one refresh in the
+/// background, and what it finds, such as a run opened since, replaces the old state (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tracker_state_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background()
+{
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    fixture.seed_unlinked_run();
+    let (mut child, port, auth, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "0"),
+            ("PROOFKIN_TEST_STATE_MAX_AGE_MS", TRACKER_STATE_MAX_AGE_MS),
+        ])
+        .await;
+    let warm = call_ui(port, Some(&auth), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    fixture.slow_gh(2000);
+    let runs = |state: &Value| -> Vec<u64> {
+        let mut numbers: Vec<u64> = state["other"][0]["waiting"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|run| run["number"].as_u64().unwrap())
+            .collect();
+        numbers.sort();
+        numbers
+    };
+
+    for _ in 0..5 {
+        let first = fast_answer(port, &auth, "/api/tracker").await;
+        assert_eq!(first["state_at_ms"], Value::Null, "no state yet: {first:#}");
+        assert_eq!(first["state_refreshing"], true);
+        assert_eq!(first["linked"], false);
+        assert_eq!(first["other"], json!([]));
+        assert!(first.get("board_add").is_some(), "{first:#}");
+    }
+    let found = answer_until(port, &auth, "/api/tracker", "the slow refresh", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
+    assert_eq!(found["state_refreshing"], false);
+    assert_eq!(found["signed_in"], true);
+    assert_eq!(found["other"][0]["repo"], "acme/docs");
+    assert_eq!(runs(&found), [30]);
+    let at = found["state_at_ms"].as_u64().unwrap();
+
+    std::fs::write(
+        fixture.profile.tracker_runs_path(),
+        r#"[{"repo":"acme/docs","host":"github.com","open_runs":[30,40]}]"#,
+    )
+    .unwrap();
+    let max_age: u64 = TRACKER_STATE_MAX_AGE_MS.parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    for _ in 0..5 {
+        let stale = fast_answer(port, &auth, "/api/tracker").await;
+        assert_eq!(runs(&stale), [30], "the last state: {stale:#}");
+        assert_eq!(stale["state_at_ms"], at);
+        assert_eq!(stale["state_refreshing"], true);
+    }
+    let refreshed = answer_until(port, &auth, "/api/tracker", "the run opened since", |s| {
+        runs(s) == [30, 40]
+    })
+    .await;
+    assert!(
+        refreshed["state_at_ms"].as_u64().unwrap() > at,
+        "{refreshed:#}"
+    );
+    assert_eq!(refreshed["state_refreshing"], false);
+    child.kill().await.unwrap();
+}
+
+/// `GET /api/github` answers within 100 ms while its refresh runs a GitHub CLI that takes 2 s:
+/// with the profile's account at once, and the GitHub CLI's accounts and the task branches from
+/// what the last refresh found, with when. Once that has gone stale a request starts one refresh
+/// in the background, and what it finds, such as a scope granted and the task branch of a
+/// repository linked since, replaces the old state (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_github_state_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background() {
+    use proofkin::github::{Repo, RepoStore};
+
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let hosts = |scopes: &str| {
+        json!({ "hosts": { "github.com": [
+            { "state": "success", "login": "alice", "active": true, "scopes": scopes },
+        ] } })
+        .to_string()
+    };
+    let hosts_file = fixture.home.path().join("hosts.json");
+    std::fs::write(&hosts_file, hosts("repo")).unwrap();
+    let (mut child, port, auth, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "0"),
+            ("PROOFKIN_TEST_STATE_MAX_AGE_MS", TRACKER_STATE_MAX_AGE_MS),
+        ])
+        .await;
+    let warm = call_ui(port, Some(&auth), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    fixture.slow_gh(2000);
+    let status = "auth status --json hosts";
+    let scopes = |state: &Value| state["accounts"][0]["scopes"].clone();
+
+    for _ in 0..5 {
+        let first = fast_answer(port, &auth, "/api/github").await;
+        assert_eq!(first["account"]["user"], "alice", "{first:#}");
+        assert_eq!(first["accounts"], json!([]), "no state yet: {first:#}");
+        assert_eq!(first["state_at_ms"], Value::Null);
+        assert_eq!(first["state_refreshing"], true);
+    }
+    let found = answer_until(port, &auth, "/api/github", "the slow refresh", |s| {
+        !s["state_at_ms"].is_null()
+    })
+    .await;
+    assert_eq!(found["accounts"][0]["login"], "alice", "{found:#}");
+    assert_eq!(scopes(&found), json!(["repo"]));
+    assert_eq!(found["repos"], json!([]));
+    assert_eq!(found["state_refreshing"], false);
+    assert_eq!(fixture.gh_calls(status), 1);
+    let at = found["state_at_ms"].as_u64().unwrap();
+
+    std::fs::write(&hosts_file, hosts("repo,project")).unwrap();
+    let clone = git_repo();
+    git(clone.path(), &["branch", "p2p/boss/1-1"]);
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            path: clone.path().to_path_buf(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&fixture.profile.repos_path())
+    .unwrap();
+    let max_age: u64 = TRACKER_STATE_MAX_AGE_MS.parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    for _ in 0..5 {
+        let stale = fast_answer(port, &auth, "/api/github").await;
+        assert_eq!(scopes(&stale), json!(["repo"]), "the last state: {stale:#}");
+        assert_eq!(stale["repos"][0]["name"], "app", "linked shows at once");
+        assert_eq!(stale["repos"][0]["branches"], json!([]));
+        assert_eq!(stale["state_at_ms"], at);
+        assert_eq!(stale["state_refreshing"], true);
+    }
+    let refreshed = answer_until(port, &auth, "/api/github", "the scope and branch", |s| {
+        s["repos"][0]["branches"][0]["name"] == "p2p/boss/1-1"
+    })
+    .await;
+    assert_eq!(scopes(&refreshed), json!(["repo", "project"]));
+    assert!(
+        refreshed["state_at_ms"].as_u64().unwrap() > at,
+        "{refreshed:#}"
+    );
+    assert_eq!(refreshed["state_refreshing"], false);
+    assert_eq!(fixture.gh_calls(status), 2, "one refresh at a time");
     child.kill().await.unwrap();
 }
 
@@ -18201,7 +18876,11 @@ async fn the_page_follows_the_ux_guidelines() {
         );
         let js = request(port, "GET", &url, &host, None, None).await;
         assert_eq!(js.status, 200, "{script}");
-        assert!(js.headers.contains("cache-control: no-store"), "{script}");
+        assert!(
+            js.headers
+                .contains("cache-control: public, max-age=31536000, immutable"),
+            "{script}"
+        );
         assert!(
             js.headers.contains("content-type: text/javascript"),
             "{script}"
@@ -18234,7 +18913,10 @@ async fn the_page_follows_the_ux_guidelines() {
     assert!(page.contains(&format!(r#"<link rel="stylesheet" href="{stylesheet}">"#)));
     let css = request(port, "GET", &stylesheet, &host, None, None).await;
     assert_eq!(css.status, 200);
-    assert!(css.headers.contains("cache-control: no-store"));
+    assert!(
+        css.headers
+            .contains("cache-control: public, max-age=31536000, immutable")
+    );
     let css = css.body;
     let narrow = css
         .split("@media (max-width: 1180px)")
@@ -22292,6 +22974,23 @@ fn the_page_exchanges_only_this_agents_link_and_stores_the_session() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A release build's bundle holds the page's scripts in order, groups only scripts that run
+/// alike, and maps every line back to its file (tests/bundle_ui.test.cjs).
+#[test]
+fn the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bundle_ui.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI bundle's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Connected peers distinguishes busy and off-slot work, colors waits on GitHub or its
 /// team apart from waits for its owner, and shows your task progress.
 #[test]
@@ -23551,6 +24250,34 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
         .arg(&cases)
         .output()
         .expect("node must be installed to run the fake GitHub CLI's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
+    );
+}
+
+/// The web UI performance check's budgets and report (e2e/perf/report.mjs and measure.mjs,
+/// tests/perf_budgets.test.cjs, #3185): a budget is missed only past its limit plus its margin,
+/// or when it wasn't measured; the report's command exits 1 only when a budget whose mode is fail
+/// is missed, and with --annotate warns of each missed warn budget, naming it and by how much; a
+/// page that reads the whole task list again every 20 s with nothing new misses the
+/// idle data budget, which names the endpoint and its data a minute; a long task is named by
+/// the page's functions that ran it, by the whole heaviest path of them, with its script and
+/// layout time; a trace that measured no task leaves the long task budgets unmeasured, missed as
+/// their mode says; and a missed long task budget names each kind of long task before a second
+/// of one kind.
+#[test]
+fn the_perf_checks_budgets_miss_only_past_their_margin_and_name_what_is_behind_them() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/perf_budgets.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the performance check's budget tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -24994,11 +25721,8 @@ async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked
     std::fs::create_dir_all(&root).unwrap();
     let (agent, port, token) = ui_of(&root, "solo").await;
     let host = format!("127.0.0.1:{port}");
-    let start = async || {
-        let res = request(port, "GET", "/api/start", &host, Some(&token), None).await;
-        assert_eq!(res.status, 200, "{}", res.body);
-        res.json()
-    };
+    // Worked out again for each call: the repository below is linked behind the web UI's back.
+    let start = async || fresh_state(port, &token, "/api/start").await;
     let step = |state: &Value, id: &str| {
         state["steps"]
             .as_array()
@@ -25089,6 +25813,56 @@ async fn get_started_shows_without_folders_and_hides_once_a_repository_is_linked
         "{machines}"
     );
     agent.shutdown().await;
+}
+
+/// #3180: sharing a folder from Get started tells every open page that its steps changed, with
+/// a live `start` event, so a shown Get started reads them again without polling.
+#[tokio::test]
+async fn sharing_a_folder_tells_open_pages_that_get_starteds_steps_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let folder = home.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut events = ui_events(port, "/api/events", &token).await;
+    let shared = call_ui(
+        port,
+        Some(&token),
+        "POST",
+        "/api/start/folder",
+        json!({ "name": "notes", "path": folder.to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(shared.status, 200, "{}", shared.body);
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if serde_json::from_str::<Value>(data).is_ok_and(|event| event["type"] == "start") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a start event after sharing a folder");
+    agent.shutdown().await;
+}
+
+/// #3180: Get started (ui/start.js) reads `/api/start` only while it is shown and the tab is
+/// visible: on opening, on the live events that change its steps (one read for a burst), and
+/// every 30 s otherwise; never on another view's change, on other events, or once closed.
+#[test]
+fn get_started_reads_its_steps_only_while_shown_on_events_and_every_30_seconds() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("start_refresh.test.cjs"))
+        .output()
+        .expect("node must be installed to run Get started's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 #[tokio::test]
@@ -26166,7 +26940,7 @@ async fn the_knowledge_api_shows_and_changes_each_topics_and_skills_sharing_scop
         }
     };
 
-    let ops = get("/api/ops").await;
+    let ops = fresh_state(port, &token, "/api/ops").await;
     assert_eq!(
         ops["knowledge"][0]["sharing"],
         json!({ "scope": "own", "why": "default" })
@@ -26351,9 +27125,7 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
         done.json(),
         serde_json::json!({ "topic": "launch", "kept": 1, "withheld": 1, "labels": ["General"] })
     );
-    let ops = call_ui(port, Some(&token), "GET", "/api/ops", Value::Null)
-        .await
-        .json();
+    let ops = fresh_state(port, &token, "/api/ops").await;
     let topic = ops["knowledge"]
         .as_array()
         .unwrap()
@@ -26367,9 +27139,7 @@ async fn the_knowledge_section_imports_from_microsoft_365_through_a_dialog() {
 
 /// The knowledge list's entry for `name` in the ops view.
 async fn listed_topic(port: u16, token: &str, name: &str) -> Value {
-    let ops = call_ui(port, Some(token), "GET", "/api/ops", Value::Null)
-        .await
-        .json();
+    let ops = fresh_state(port, token, "/api/ops").await;
     ops["knowledge"]
         .as_array()
         .unwrap()
@@ -33123,7 +33893,7 @@ async fn deleting_a_knowledge_topic_needs_the_token_and_names_the_stand_in_topic
     assert_eq!(standin_users(&removed), users);
     assert_eq!(kb.names(), ["onboarding"]);
     standin_call(port, &token, "GET", path, Value::Null, 404).await;
-    let ops = standin_call(port, &token, "GET", "/api/ops", Value::Null, 200).await;
+    let ops = fresh_state(port, &token, "/api/ops").await;
     assert_eq!(ops["knowledge"].as_array().unwrap().len(), 1, "{ops}");
     assert_eq!(ops["knowledge"][0]["name"], "onboarding");
 
@@ -37765,6 +38535,10 @@ struct TunnelUi {
 /// 100 ms, and exit.
 const TUNNEL_HOSTS_EXIT: Duration = Duration::from_secs(10);
 
+/// How long the agent of a [`TunnelFixture`] answers what the devtunnel CLI said before a
+/// request refreshes it.
+const TUNNEL_STATE_MAX_AGE_MS: &str = "500";
+
 impl TunnelFixture {
     async fn new() -> Self {
         let agent = TrackerFixture::new();
@@ -37829,6 +38603,8 @@ impl TunnelFixture {
                     ("PROOFKIN_DEVTUNNEL", self.devtunnel.to_str().unwrap()),
                     ("FAKE_DEVTUNNEL_DIR", self.dir.to_str().unwrap()),
                     ("PROOFKIN_TEST_TUNNEL_RELAY", &relay),
+                    // What the devtunnel CLI said goes stale soon, so tests needn't wait for it.
+                    ("PROOFKIN_TEST_STATE_MAX_AGE_MS", TUNNEL_STATE_MAX_AGE_MS),
                 ],
             )
             .await;
@@ -38120,7 +38896,11 @@ async fn relay_one(
 async fn tunnel_setup_makes_a_private_tunnel_whose_port_keeps_host_and_origin_and_adds_its_host() {
     let fixture = TunnelFixture::new().await;
     let mut ui = fixture.start(None).await;
-    let status = ui.tunnel("GET", "/api/tunnel").await;
+    let status = ui
+        .status_until("what the devtunnel CLI says", |s| {
+            !s["state_at_ms"].is_null()
+        })
+        .await;
     assert_eq!(status["ready"], "ready", "{status:#}");
     assert_eq!(status["login"], "alice");
     assert_eq!(status["tunnel"], Value::Null);
@@ -38211,8 +38991,9 @@ async fn tunnel_setup_makes_a_private_tunnel_whose_port_keeps_host_and_origin_an
     assert_eq!(fixture.tunnels().as_object().unwrap().len(), 1);
 
     std::fs::write(fixture.dir.join("signed-out"), "").unwrap();
-    let status = ui.tunnel("GET", "/api/tunnel").await;
-    assert_eq!(status["ready"], "signed-out");
+    let status = ui
+        .status_until("the CLI signed out", |s| s["ready"] == "signed-out")
+        .await;
     assert_eq!(status["sign_in"], "devtunnel user login -g");
     let refused = ui.call("POST", "/api/tunnel/start").await;
     assert_eq!(refused.status, 400, "{}", refused.body);
@@ -38594,8 +39375,313 @@ async fn every_remote_access_action_is_refused_through_an_allowed_host() {
     let saved = fixture.agent.profile.reload().unwrap().config.ui_tunnel;
     assert!(saved.is_none());
     // At 127.0.0.1 with the link it answers.
-    assert_eq!(ui.tunnel("GET", "/api/tunnel").await["ready"], "ready");
+    ui.status_until("the CLI ready", |s| s["ready"] == "ready")
+        .await;
     ui.child.kill().await.unwrap();
+}
+
+/// How long a request the page sends may take while a slow endpoint's refresh runs (#3180).
+const FAST_ANSWER: Duration = Duration::from_millis(100);
+
+/// Held by each test that times answers against [`FAST_ANSWER`] for all its run, so one such
+/// test's heavy work (1,000 runs saved, 50 requests at once, slow fake CLIs) doesn't slow
+/// another's timed answers on a busy test machine (#3180).
+static TIMED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// While `GET /api/tunnel`'s refresh runs a devtunnel CLI that takes 2 s, the page's other
+/// requests don't wait for it: 50 sent at once each answer within 100 ms, and the refresh
+/// still runs once they all have (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_requests_answer_within_100_ms_while_the_tunnel_refresh_runs_a_slow_cli() {
+    let _timed = TIMED.lock().await;
+    let fixture = TunnelFixture::new().await;
+    std::fs::write(fixture.dir.join("slow-user-show"), "2000").unwrap();
+    let mut ui = fixture.start(None).await;
+    let warm = ui.call("GET", "/api/inbox").await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    let user_show: Vec<String> = ["user", "show"].map(String::from).to_vec();
+    assert!(
+        !fixture.calls().contains(&user_show),
+        "nothing asks it before a page does"
+    );
+
+    let asked = std::time::Instant::now();
+    let first = ui.tunnel("GET", "/api/tunnel").await;
+    assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+    assert_eq!(first["ready"], "checking", "no state yet: {first:#}");
+    assert_eq!(first["state_at_ms"], Value::Null);
+    assert_eq!(first["state_refreshing"], true);
+    let deadline = std::time::Instant::now() + wait();
+    while !fixture.calls().contains(&user_show) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refresh ran no CLI"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let timed = (0..50).map(|_| async {
+        let sent = std::time::Instant::now();
+        let res = ui.call("GET", "/api/inbox").await;
+        (res.status, sent.elapsed())
+    });
+    let answers = futures_util::future::join_all(timed).await;
+    for (status, took) in &answers {
+        assert_eq!(*status, 200);
+        assert!(*took < FAST_ANSWER, "an answer took {took:?}: {answers:?}");
+    }
+    let during = ui.tunnel("GET", "/api/tunnel").await;
+    assert_eq!(
+        (&during["state_at_ms"], &during["state_refreshing"]),
+        (&Value::Null, &json!(true)),
+        "the refresh ran all along: {during:#}"
+    );
+    let done = ui
+        .status_until("the slow refresh", |s| !s["state_at_ms"].is_null())
+        .await;
+    assert_eq!(done["ready"], "ready", "{done:#}");
+    assert_eq!(done["login"], "alice");
+    ui.child.kill().await.unwrap();
+}
+
+/// `GET /api/tunnel` answers within 100 ms from what the devtunnel CLI said last, with when it
+/// said it and whether a refresh runs. Once that has gone stale a request starts one refresh in
+/// the background, however many ask meanwhile, and its new state replaces the old; Check again
+/// (`?refresh=1`) starts one at once (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tunnel_status_answers_at_once_from_its_last_state_and_refreshes_it_in_the_background()
+{
+    let _timed = TIMED.lock().await;
+    let fixture = TunnelFixture::new().await;
+    let mut ui = fixture.start(None).await;
+    let user_shows = || {
+        fixture
+            .calls()
+            .iter()
+            .filter(|call| call[..] == ["user", "show"])
+            .count()
+    };
+    let first = ui
+        .status_until("the first state", |s| !s["state_at_ms"].is_null())
+        .await;
+    assert_eq!(first["ready"], "ready", "{first:#}");
+    assert_eq!(first["state_refreshing"], false);
+    let at = first["state_at_ms"].as_u64().unwrap();
+    assert_eq!(user_shows(), 1);
+
+    std::fs::write(fixture.dir.join("slow-user-show"), "2000").unwrap();
+    std::fs::write(fixture.dir.join("signed-out"), "").unwrap();
+    let max_age: u64 = TUNNEL_STATE_MAX_AGE_MS.parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(max_age + 100)).await;
+    for _ in 0..5 {
+        let asked = std::time::Instant::now();
+        let stale = ui.tunnel("GET", "/api/tunnel").await;
+        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        assert_eq!(stale["ready"], "ready", "the last state: {stale:#}");
+        assert_eq!(stale["login"], "alice");
+        assert_eq!(stale["state_at_ms"], at);
+        assert_eq!(stale["state_refreshing"], true);
+    }
+    let refreshed = ui
+        .status_until("the refresh", |s| s["ready"] == "signed-out")
+        .await;
+    assert!(
+        refreshed["state_at_ms"].as_u64().unwrap() > at,
+        "{refreshed:#}"
+    );
+    assert_eq!(refreshed["state_refreshing"], false);
+    assert_eq!(user_shows(), 2, "one refresh at a time");
+
+    std::fs::remove_file(fixture.dir.join("signed-out")).unwrap();
+    let again = ui.tunnel("GET", "/api/tunnel?refresh=1").await;
+    assert_eq!(again["state_refreshing"], true);
+    assert_eq!(again["ready"], "signed-out");
+    ui.status_until("Check again", |s| s["ready"] == "ready")
+        .await;
+    ui.child.kill().await.unwrap();
+}
+
+/// The GitHub CLI accounts in `GET /api/start`'s answer, by login.
+fn start_logins(start: &Value) -> Vec<&str> {
+    start["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["login"].as_str().unwrap())
+        .collect()
+}
+
+/// `gh auth status --json hosts` as the fake GitHub CLI answers it: each of `logins` signed in
+/// at github.com.
+fn auth_status(logins: &[&str]) -> String {
+    let accounts: Vec<Value> = logins
+        .iter()
+        .enumerate()
+        .map(|(i, login)| {
+            json!({
+                "state": "success",
+                "login": login,
+                "active": i == 0,
+                "scopes": "repo, read:org, project",
+            })
+        })
+        .collect();
+    json!({ "hosts": { "github.com": accounts } }).to_string()
+}
+
+/// `GET /api/start` answers within 100 ms from Get started's last steps while sharing a folder
+/// (a change to the checklist) starts a refresh whose `gh auth status` takes 2 s, without
+/// waiting for the steps to go stale; the refresh's steps then replace them, with the folder
+/// and the GitHub CLI's new account, and `?refresh=1` reads the CLI again at once (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_started_answers_within_100_ms_from_its_last_steps_while_a_slow_gh_refresh_runs() {
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let home = fixture.home.path();
+    std::fs::write(home.join("auth-status.json"), auth_status(&["alice"])).unwrap();
+    let folder = home.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (mut child, port, token, _) = fixture
+        .start_ui_with(&[("PROOFKIN_TEST_STATE_MAX_AGE_MS", "3600000")])
+        .await;
+    let warm = call_ui(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    let none = call_ui(port, Some(&token), "GET", "/api/start", Value::Null)
+        .await
+        .json();
+    let first = settled_state(port, &token, "/api/start").await;
+    assert_eq!(start_logins(&first), ["alice"], "{first:#}");
+    assert_eq!(first["show"], true, "no folder yet: {first:#}");
+    if none["state_at_ms"].is_null() {
+        let keys = |answer: &Value| {
+            answer
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&none), keys(&first), "no steps yet keeps every field");
+        assert_eq!(keys(&none["facts"]), keys(&first["facts"]));
+    }
+    let at = first["state_at_ms"].as_u64().unwrap();
+
+    std::fs::write(home.join("slow-auth-status"), "2000").unwrap();
+    std::fs::write(
+        home.join("auth-status.json"),
+        auth_status(&["alice", "bob"]),
+    )
+    .unwrap();
+    let shared = call_ui(
+        port,
+        Some(&token),
+        "POST",
+        "/api/start/folder",
+        json!({ "name": "project", "path": folder.display().to_string() }),
+    )
+    .await;
+    assert_eq!(shared.status, 200, "{}", shared.body);
+    for _ in 0..5 {
+        let asked = std::time::Instant::now();
+        let last = call_ui(port, Some(&token), "GET", "/api/start", Value::Null).await;
+        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        let last = last.json();
+        assert_eq!(start_logins(&last), ["alice"], "the last steps: {last:#}");
+        assert_eq!(last["show"], true, "{last:#}");
+        assert_eq!(last["state_at_ms"], at);
+        assert_eq!(last["state_refreshing"], true, "{last:#}");
+    }
+    let refreshed = settled_state(port, &token, "/api/start").await;
+    assert_eq!(start_logins(&refreshed), ["alice", "bob"], "{refreshed:#}");
+    assert_eq!(refreshed["show"], false, "a shared folder: {refreshed:#}");
+    let folders = refreshed["facts"]["folders"].as_array().unwrap();
+    assert!(
+        folders.iter().any(|f| f["name"] == "project"),
+        "{refreshed:#}"
+    );
+    let refreshed_at = refreshed["state_at_ms"].as_u64().unwrap();
+    assert!(refreshed_at > at, "{refreshed:#}");
+
+    std::fs::remove_file(home.join("slow-auth-status")).unwrap();
+    std::fs::write(home.join("auth-status.json"), auth_status(&["carol"])).unwrap();
+    let kept = call_ui(port, Some(&token), "GET", "/api/start", Value::Null).await;
+    assert_eq!(
+        start_logins(&kept.json()),
+        ["alice", "bob"],
+        "fresh: not read again"
+    );
+    let again = fresh_state(port, &token, "/api/start").await;
+    assert_eq!(start_logins(&again), ["carol"], "{again:#}");
+    assert!(again["state_at_ms"].as_u64().unwrap() > refreshed_at);
+    child.kill().await.unwrap();
+}
+
+/// `GET /api/ops` answers within 100 ms: at first with no state (`state_at_ms` null) while its
+/// first refresh runs, then from the health dashboard's last state while the refresh that
+/// deleting a knowledge topic starts takes 1.5 s; that refresh's state then replaces it
+/// (#3180).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_health_dashboard_answers_within_100_ms_from_its_last_state_while_a_slow_refresh_runs()
+{
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let knowledge = fixture.profile.knowledge();
+    knowledge.write("alpha", "The first topic.", "").unwrap();
+    knowledge.write("beta", "The second topic.", "").unwrap();
+    let (mut child, port, token, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TEST_STATE_MAX_AGE_MS", "3600000"),
+            ("PROOFKIN_TEST_STATE_DELAY_MS", "1500"),
+        ])
+        .await;
+    let warm = call_ui(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(warm.status, 200, "{}", warm.body);
+    // The seeded topics, as the profile may come with topics of its own.
+    let topics = |ops: &Value| -> Vec<String> {
+        ops["knowledge"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|name| ["alpha", "beta"].contains(name))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let asked = std::time::Instant::now();
+    let none = call_ui(port, Some(&token), "GET", "/api/ops", Value::Null).await;
+    assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+    let none = none.json();
+    assert_eq!(none["state_at_ms"], Value::Null, "no state yet: {none:#}");
+    assert_eq!(none["state_refreshing"], true);
+    let first = settled_state(port, &token, "/api/ops").await;
+    assert_eq!(topics(&first), ["alpha", "beta"], "{first:#}");
+    let keys = |answer: &Value| {
+        answer
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&none), keys(&first), "no state yet keeps every field");
+    let at = first["state_at_ms"].as_u64().unwrap();
+
+    let deleted = call_ui(port, Some(&token), "DELETE", "/api/kb/beta", Value::Null).await;
+    assert_eq!(deleted.status, 200, "{}", deleted.body);
+    for _ in 0..5 {
+        let asked = std::time::Instant::now();
+        let last = call_ui(port, Some(&token), "GET", "/api/ops", Value::Null).await;
+        assert!(asked.elapsed() < FAST_ANSWER, "{:?}", asked.elapsed());
+        let last = last.json();
+        assert_eq!(topics(&last), ["alpha", "beta"], "the last state: {last:#}");
+        assert_eq!(last["state_at_ms"], at);
+        assert_eq!(last["state_refreshing"], true, "{last:#}");
+    }
+    let refreshed = settled_state(port, &token, "/api/ops").await;
+    assert_eq!(topics(&refreshed), ["alpha"], "{refreshed:#}");
+    assert!(refreshed["state_at_ms"].as_u64().unwrap() > at);
+    child.kill().await.unwrap();
 }
 
 /// The Remote access card on the Settings page shows each state: not installed and not signed
@@ -39102,8 +40188,9 @@ fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_an
 /// changes anything, and a failed stage can be tried again. An Azure DevOps URL offers the
 /// Azure CLI's signed-in account or a token, and connects with the one picked. Its CI stage
 /// (#1894) asks before adding the starter pipeline the account may add, shows its YAML, and links
-/// to it once added; Skip adds nothing; when the account may not, it says why and offers nothing
-/// (tests/repo_connect.test.cjs, run in node).
+/// to it once added; Skip adds nothing; when the account may not, it says why and offers nothing.
+/// Its checks stage shows the repository's git hook setups as one line (#2523): those it has,
+/// none, or that they couldn't be read (tests/repo_connect.test.cjs, run in node).
 #[test]
 fn connect_a_repository_offers_its_hosts_accounts_and_changes_only_what_each_stage_is_confirmed_for()
  {

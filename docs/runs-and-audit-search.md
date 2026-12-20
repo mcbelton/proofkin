@@ -44,6 +44,15 @@ and `next`, the cursor of the older page (`null` on the last one). It also has `
 A request without any of these parameters still answers every run, with `total` and a `null`
 `next`, as it did before them. Any of them, `limit` included, makes it a page.
 
+The runs come from an index the web UI keeps of them (#3180), not from reading every run's
+`run.json` on each request. The index reads them once when the web UI starts. After that, a
+run Proofkin saves (new, or saved again because its state changed) updates the index, and a
+run folder that appears or is removed, such as by another `proofkin` process, is found when
+the runs folder changes. A `run.json` saved again by another process (its modified time or
+size changed) is read again in the background, at most every 10 seconds while the runs are
+asked for, so it shows within about 10 seconds. A `limit` copies only that many runs from the
+index.
+
 ```powershell
 $h = @{ Authorization = "Bearer $token" }
 $page = Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d" -Headers $h

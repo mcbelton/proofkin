@@ -1689,6 +1689,13 @@ the plan that fixes it, and holds other merges until main passes. The details:
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
     order between tests); it never raises a timeout or adds a retry.
+  - **GitHub's failure** (#3120): an issue that says a job was *cancelled after running past
+    its time limit* in an attempt of the run, followed by the line `GitHub kept its log: yes`
+    or `no`, says `No other job failed.` and lists no failing tests, is GitHub's failure, not
+    the tests'. The boss re-runs that run's failed jobs once, though the attempt ended
+    cancelled. If that passes (or a newer run passed), it closes the
+    issue with no `flaky` label and drafts no plan; if it fails again, the issue is **real**.
+    An issue that also lists failing tests is triaged as before.
   - **Real** (the re-run failed again, and no newer run has passed): it comments so, and drafts
     and starts a plan at priority **urgent**. The plan's first step, `find`, finds the merge
     that broke main by testing the merges since main last passed, and ends with `Broke main:

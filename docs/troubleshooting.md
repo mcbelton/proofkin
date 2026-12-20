@@ -482,7 +482,10 @@ member lacks the tool its repository's hook setup needs (`pre-commit`, `lefthook
 husky) or its hook environments. The check's output says what is missing, on which member and
 how to install it, and Doctor's hook lines say it too. Install it on that member and restart
 its agent, or drop `hooks` from `verify:`
-([Git hooks](connect-repository.md#git-hooks)).
+([Git hooks](connect-repository.md#git-hooks)). It also fails, naming the hooks it found, on a
+member with no sandbox to run them in: on Linux, install Bubblewrap (the `bubblewrap` package)
+and allow unprivileged user namespaces; Windows has no such sandbox yet, so leave `hooks` to
+Linux or macOS members.
 
 **A model's own builds (Windows).** When a model builds or tests Rust code in its shell on a
 Windows worker and stops at `linker 'link.exe' not found` or `failed to find tool "cl.exe"`,
@@ -857,7 +860,17 @@ branches leave it open. A pass on a commit that is no longer `main`'s head, as w
 consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
 The
 `ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
-Both issues, and the UX check's, open labeled `P0`.
+Both issues, and the UX check's, open labeled `P0`. On `main`, each also reports a job GitHub
+cancelled after it ran past its time limit (a lost runner): the issue gets a line `` Job `test`
+was cancelled after running past its time limit in attempt 1. `` and then `GitHub kept its log:
+yes` or `no`, and `No other job failed.` when none did.
+`scripts/ci_cancelled.py` tells these jobs apart by the annotation GitHub adds to them
+("exceeded the maximum execution time"). A job a person cancelled is not reported. [Fix main
+first](fix-main-first.md#a-job-github-cancelled) re-runs such a job once: if no other job
+failed and it passes, the issue closes with no `flaky` label and no plan, and a plan is drafted
+only if the re-run fails too (#3120). If the script can't read the run's jobs, their
+annotations or, after 3 tries, whether GitHub kept a log, the issue names no such job, and
+when no other job failed `report-failure` fails rather than guess.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:

@@ -450,7 +450,7 @@ function issueCases() {
   p.setTracker(linked);
   p.redrawChats();
   assert.equal(p.drawn.feed, before + 1);
-  assert.match(take("loadTracker"), /tracker = await api\("\/api\/tracker"\);\s+\/\/[^\n]*\n\s+redrawChats\(\);/);
+  assert.match(take("loadTracker"), /tracker = answer;\s+\/\/[^\n]*\n\s+redrawChats\(\);/);
   // Other Markdown (task text, results) links nothing.
   assert.equal(walk(p.renderMarkdown("Fixes #12 for @alice"), (n) => n.tagName !== "DIV" && n.tagName !== "P" && n instanceof Element).length, 0);
   return `issues (${links.length} links)`;

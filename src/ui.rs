@@ -45,6 +45,9 @@ use crate::trust::{
 use crate::workiq::notice::Notifier;
 
 mod attach;
+mod bundle;
+mod cached;
+mod caching;
 mod capacity;
 mod chat;
 mod chat_actions;
@@ -54,6 +57,7 @@ mod chat_tools;
 mod chats;
 mod checks;
 mod cleared_tasks;
+mod compress;
 mod connect;
 mod decisions;
 mod develop;
@@ -77,8 +81,12 @@ mod knowledge_shares;
 mod live;
 mod models;
 mod ops;
+#[cfg(test)]
+mod page_load;
 mod peer_names;
 mod peers;
+#[cfg(any(test, feature = "test-peers"))]
+mod perf_hooks;
 mod plan_agents;
 mod plan_controls;
 mod plan_images;
@@ -120,6 +128,7 @@ mod watchers;
 mod workers;
 mod workiq;
 
+pub use compress::MIN_COMPRESS_BYTES;
 use documents::{
     create_preview, docs_sandbox_file, is_capability, open_documents, preview_file, preview_index,
     preview_root,
@@ -866,6 +875,9 @@ struct Shared {
     /// The run links and pending automatic resumes `GET /api/state` and `GET /api/runs`
     /// answer, kept until runs or the automatic resumes' tickets change (see [`RunLists`]).
     run_lists: RunLists,
+    /// The saved runs `GET /api/runs` lists, kept as they change (see
+    /// [`crate::runs::index::RunIndex`]).
+    runs_index: Arc<crate::runs::index::RunIndex>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -882,6 +894,11 @@ struct Shared {
     chat_recall: chat_recall::Sessions,
     /// The private Dev Tunnel to the web UI: hosted, checked (see [`tunnel`]).
     tunnel: tunnel::Tunnel,
+    /// The health dashboard's state `GET /api/ops` answers, kept and worked out in the
+    /// background (#3180, see [`ops::kept`]).
+    ops: cached::Cached<Result<Value, String>>,
+    /// Get started's steps `GET /api/start` answers, kept likewise (see [`start::kept`]).
+    start: cached::Cached<Result<start::Steps, String>>,
     /// The flows from an idea (#1047, see [`ideas`]).
     ideas: crate::idea::Ideas,
     /// The boss's capacity reviews and its latest proposal for each peer (#1114, see
@@ -892,6 +909,13 @@ struct Shared {
     kept_clones: crate::github::clones::Notices,
     /// Add existing issues running on the tracker's board, or the last one (#2814).
     board_adds: crate::tracker::BoardAdds,
+    /// What `GET /api/github` found with the GitHub CLI and git last (#3180, see [`github`]).
+    github_state: cached::Cached<github::GithubFound>,
+    /// The linked repositories' clones `GET /api/github` hasn't seen branches for yet, whose
+    /// refresh it asked for already (#3180, see [`github`]).
+    github_asked: Mutex<BTreeSet<PathBuf>>,
+    /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
+    tracker_state: cached::Cached<github::TrackerFound>,
 }
 
 #[derive(Clone)]
@@ -1068,6 +1092,18 @@ fn bad_request(msg: impl ToString) -> ApiError {
     )
 }
 
+/// The routes the web UI's performance fixture adds live content through (see
+/// [`perf_hooks`]); none in a build without them.
+#[cfg(any(test, feature = "test-peers"))]
+fn perf_routes() -> Router<AppState> {
+    perf_hooks::routes()
+}
+
+#[cfg(not(any(test, feature = "test-peers")))]
+fn perf_routes() -> Router<AppState> {
+    Router::new()
+}
+
 /// Admits new work of `kind` its owner asks for on the page (see
 /// [`crate::agent::Agent::try_new_work`]). While a restart waits, it is refused with an answer
 /// the page tells apart from a failure (see [`restarting`]).
@@ -1095,7 +1131,25 @@ fn restarting(error: &anyhow::Error) -> ApiError {
 }
 
 impl Shared {
-    fn send(&self, mut msg: Value) {
+    /// Sends `msg` to the open pages. An `ops` event also means the health dashboard's state
+    /// changed, and `invites`, `workers`, `limits` and `tools` events that Get started's may
+    /// have (a peer joined, a sign-in, a folder shared): they are worked out again (#3180), and
+    /// the pages hear once more if that changes them.
+    fn send(&self, msg: Value) {
+        match msg["type"].as_str() {
+            Some("ops") => {
+                self.ops.changed();
+            }
+            Some("invites" | "workers" | "limits" | "tools") => {
+                self.start.changed();
+            }
+            _ => {}
+        }
+        self.publish(msg);
+    }
+
+    /// Sends `msg` to the open pages, and nothing else.
+    fn publish(&self, mut msg: Value) {
         // Sequence assignment and publication must happen in the same order.
         let mut seq = self.event_seq.lock().unwrap();
         *seq += 1;
@@ -1572,6 +1626,12 @@ impl Shared {
         self.send(json!({ "type": "me", "me": self.me_json() }));
     }
 
+    /// Get started's steps may have changed (a GitHub sign-in, or a folder linked, shared or
+    /// unlinked): the Start page, while it is shown, reads them again (GET /api/start).
+    fn start_changed(&self) {
+        self.start.changed();
+    }
+
     /// The owner's name changed (#1890): its peers read the new one from now on, and pages
     /// show it.
     fn owner_name_changed(&self) {
@@ -1792,6 +1852,8 @@ impl Shared {
         let origin = crate::settings_history::Origin::web_ui();
         let (changed, _) = self.info.profile.update_trust_from(&origin, change)?;
         apply(&self.agent, &changed);
+        // Get started's machines step lists the allowlist's workers.
+        self.start.changed();
         Ok(changed)
     }
 
@@ -1891,7 +1953,16 @@ async fn start_inner(
         |_| info.profile.config.peer_names.clone(),
         |p| p.config.peer_names,
     ));
-    let shared = Arc::new(Shared {
+    let github_kept = github::github_cache(&info.profile);
+    let tracker_kept = github::tracker_cache(&info.profile);
+    let runs_index = crate::runs::index::RunIndex::open(&info.profile.runs_dir());
+    {
+        // Read once, off the server's workers, so the first page doesn't wait for it.
+        let index = runs_index.clone();
+        tokio::task::spawn_blocking(move || index.build());
+    }
+    let start_steps = start::kept(info.profile.clone());
+    let shared = Arc::new_cyclic(|me| Shared {
         agent,
         trust_edits: Mutex::new(()),
         listed_peers: Mutex::default(),
@@ -1934,6 +2005,7 @@ async fn start_inner(
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
         run_lists: RunLists::default(),
+        runs_index,
         ui_hosts: Mutex::new(ui_hosts),
         auth,
         github_sign_ins: github_sign_in::SignIns::default(),
@@ -1941,10 +2013,15 @@ async fn start_inner(
         develop: develop::Leads::default(),
         chat_recall: chat_recall::Sessions::default(),
         tunnel: tunnel::Tunnel::new(),
+        ops: ops::kept(me.clone()),
+        start: start_steps,
         ideas,
         capacity: reviews,
         kept_clones: crate::github::clones::Notices::default(),
         board_adds: crate::tracker::BoardAdds::default(),
+        github_state: github_kept,
+        github_asked: Mutex::default(),
+        tracker_state: tracker_kept,
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -3167,6 +3244,8 @@ async fn start_inner(
         )
         // Remote access: for this computer alone, never through an allowed host.
         .merge(tunnel::routes(&shared))
+        // The performance fixture's hooks, in test builds only (#3185).
+        .merge(perf_routes())
         // The devices signed in, from any of them: one away from this computer can sign out
         // a lost one.
         .route("/api/devices", get(sessions::devices))
@@ -3213,220 +3292,222 @@ async fn start_inner(
         .route("/", get(ui_page))
         .route(
             "/app.css",
-            get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
+            get(|| async { built_in("text/css; charset=utf-8", APP_CSS) }),
         )
         .route(
             "/app.js",
-            get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", APP_JS) }),
         )
         .route(
             "/tools.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TOOLS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TOOLS_JS) }),
         )
         .route(
             "/plan-text.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_TEXT_JS) }),
         )
         .route(
             "/plan-colors.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_COLORS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_COLORS_JS) }),
         )
         .route(
             "/plan-suggest.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUGGEST_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_SUGGEST_JS) }),
         )
         .route(
             "/plan-tree.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_TREE_JS) }),
         )
         .route(
             "/plan-layout.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_LAYOUT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_LAYOUT_JS) }),
         )
         .route(
             "/plan-summary.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_SUMMARY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_SUMMARY_JS) }),
         )
         .route(
             "/plan-timeline.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_TIMELINE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_TIMELINE_JS) }),
         )
         .route(
             "/plan-graph.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_GRAPH_JS) }),
         )
         .route(
             "/plan-designer.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_DESIGNER_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_DESIGNER_JS) }),
         )
         .route(
             "/chat-audience.js",
-            get(|| async { asset("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", CHAT_AUDIENCE_JS) }),
         )
         .route(
             "/markdown.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MARKDOWN_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MARKDOWN_JS) }),
         )
         .route(
             "/md-preview.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MD_PREVIEW_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MD_PREVIEW_JS) }),
         )
         .route(
             "/models.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MODELS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MODELS_JS) }),
         )
         .route(
             "/branches.js",
-            get(|| async { asset("text/javascript; charset=utf-8", BRANCHES_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", BRANCHES_JS) }),
         )
         .route(
             "/resume.js",
-            get(|| async { asset("text/javascript; charset=utf-8", RESUME_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", RESUME_JS) }),
         )
         .route(
             "/task-clear.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TASK_CLEAR_JS) }),
         )
         .route(
             "/task-ask-again.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TASK_ASK_AGAIN_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TASK_ASK_AGAIN_JS) }),
         )
         .route(
             "/pane-filter.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_FILTER_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_FILTER_JS) }),
         )
         .route(
             "/pane-find.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_FIND_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_FIND_JS) }),
         )
         .route(
             "/pane-pages.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_PAGES_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_PAGES_JS) }),
         )
         .route(
             "/pane-sections.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PANE_SECTIONS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PANE_SECTIONS_JS) }),
         )
         .route(
             "/task-groups.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TASK_GROUPS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TASK_GROUPS_JS) }),
         )
         .route(
             "/layout.js",
-            get(|| async { asset("text/javascript; charset=utf-8", LAYOUT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", LAYOUT_JS) }),
         )
         .route(
             "/settings.js",
-            get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", SETTINGS_JS) }),
         )
         .route(
             "/settings-history.js",
-            get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_HISTORY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", SETTINGS_HISTORY_JS) }),
         )
         .route(
             "/start.js",
-            get(|| async { asset("text/javascript; charset=utf-8", START_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", START_JS) }),
         )
         .route(
             "/plan-family.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_FAMILY_JS) }),
         )
         .route(
             "/plan-priority.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_PRIORITY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_PRIORITY_JS) }),
         )
         .route(
             "/plans-graph.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLANS_GRAPH_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLANS_GRAPH_JS) }),
         )
         .route(
             "/plans-view.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLANS_VIEW_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLANS_VIEW_JS) }),
         )
         .route(
             "/m365.js",
-            get(|| async { asset("text/javascript; charset=utf-8", M365_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", M365_JS) }),
         )
         .route(
             "/link.js",
-            get(|| async { asset("text/javascript; charset=utf-8", LINK_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", LINK_JS) }),
         )
         .route(
             "/menu.js",
-            get(|| async { asset("text/javascript; charset=utf-8", MENU_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", MENU_JS) }),
         )
         .route(
             "/avatars.js",
-            get(|| async { asset("text/javascript; charset=utf-8", AVATARS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", AVATARS_JS) }),
         )
         .route(
             "/plan-builder.js",
-            get(|| async { asset("text/javascript; charset=utf-8", PLAN_BUILDER_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", PLAN_BUILDER_JS) }),
         )
         .route(
             "/workers.js",
-            get(|| async { asset("text/javascript; charset=utf-8", WORKERS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", WORKERS_JS) }),
         )
         .route(
             "/connect.js",
-            get(|| async { asset("text/javascript; charset=utf-8", CONNECT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", CONNECT_JS) }),
         )
         .route(
             "/standin.js",
-            get(|| async { asset("text/javascript; charset=utf-8", STANDIN_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", STANDIN_JS) }),
         )
         .route(
             "/standin-setup.js",
-            get(|| async { asset("text/javascript; charset=utf-8", STANDIN_SETUP_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", STANDIN_SETUP_JS) }),
         )
         .route(
             "/inbox.js",
-            get(|| async { asset("text/javascript; charset=utf-8", INBOX_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", INBOX_JS) }),
         )
         .route(
             "/develop.js",
-            get(|| async { asset("text/javascript; charset=utf-8", DEVELOP_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", DEVELOP_JS) }),
         )
         .route(
             "/develop-factory.js",
-            get(|| async { asset("text/javascript; charset=utf-8", DEVELOP_FACTORY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", DEVELOP_FACTORY_JS) }),
         )
         .route(
             "/factory.js",
-            get(|| async { asset("text/javascript; charset=utf-8", FACTORY_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", FACTORY_JS) }),
         )
         .route(
             "/factory-share.js",
-            get(|| async { asset("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
         )
         .route(
             "/factory-work.js",
-            get(|| async { asset("text/javascript; charset=utf-8", FACTORY_WORK_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", FACTORY_WORK_JS) }),
         )
         .route(
             "/tunnel.js",
-            get(|| async { asset("text/javascript; charset=utf-8", TUNNEL_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", TUNNEL_JS) }),
         )
         .route(
             "/devices.js",
-            get(|| async { asset("text/javascript; charset=utf-8", DEVICES_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", DEVICES_JS) }),
         )
         .route(
             "/docs.js",
-            get(|| async { asset("text/javascript; charset=utf-8", DOCS_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", DOCS_JS) }),
         )
         .route(
             "/idea.js",
-            get(|| async { asset("text/javascript; charset=utf-8", IDEA_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", IDEA_JS) }),
         )
         .route(
             "/repo-skill.js",
-            get(|| async { asset("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", REPO_SKILL_JS) }),
         )
         .route(
             "/repo-connect.js",
-            get(|| async { asset("text/javascript; charset=utf-8", REPO_CONNECT_JS) }),
+            get(|| async { built_in("text/javascript; charset=utf-8", REPO_CONNECT_JS) }),
         )
+        // A release build's bundles of the scripts above, with their source maps.
+        .merge(bundle::routes(bundle::EMBEDDED.as_ref()))
         // Outside the token check: the documents sandbox loads them, and they hold no
         // secrets (see crate::docs).
         .route("/docs-sandbox/{file}", get(docs_sandbox_file))
@@ -3441,6 +3522,8 @@ async fn start_inner(
             shared.clone(),
             require_ui_host,
         ))
+        .layer(middleware::from_fn(caching::caching))
+        .layer(middleware::from_fn(compress::compress))
         .with_state(shared.clone());
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -3505,6 +3588,10 @@ async fn start_inner(
         Ok(None) => {}
         Err(e) => shared.system("warn", format!("Could not check the MCP offers: {e:#}")),
     }
+    tunnel::wire(&shared);
+    github::wire(&shared);
+    ops::wire(&shared);
+    start::wire(&shared);
     tunnel::resume(&shared);
     if shared.listens_wide {
         shared.system(
@@ -3542,13 +3629,21 @@ async fn start_inner(
     })
 }
 
+/// The page: revalidated on every visit by its `ETag` (see [`caching`]), so a new release's
+/// page, which asks for its scripts by the new version, loads at once.
 async fn ui_page(State(s): State<AppState>) -> Response {
-    asset(
+    let mut res = asset(
         "text/html; charset=utf-8",
-        INDEX_HTML
+        bundle::page(INDEX_HTML, bundle::EMBEDDED.as_ref())
             .replace("{{version}}", env!("CARGO_PKG_VERSION"))
             .replace("{{profile}}", &s.info.profile.name),
-    )
+    );
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    res.extensions_mut().insert(caching::Revalidate);
+    res
 }
 
 /// The web UI's Content-Security-Policy, on its page and every script and style it loads.
@@ -3557,11 +3652,19 @@ async fn ui_page(State(s): State<AppState>) -> Response {
 const UI_CSP: &str = "default-src 'self'; style-src 'self'; script-src 'self'; \
                       img-src 'self' data:; frame-ancestors 'none'";
 
+/// A file built into the binary, as [`asset`], marked so its compressed bodies are made once
+/// and its `Cache-Control` follows the version in its URL (see [`caching`]).
+fn built_in(content_type: &'static str, file: &'static str) -> Response {
+    let mut res = asset(content_type, file);
+    res.extensions_mut().insert(compress::BuiltIn(file));
+    res
+}
+
+/// A page or file of the web UI, with no `Cache-Control`: its caller or [`caching`] sets it.
 fn asset(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CONTENT_SECURITY_POLICY, UI_CSP),
         ],
