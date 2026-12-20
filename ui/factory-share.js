@@ -70,7 +70,7 @@ function factoryMonitoringForm(agent) {
     error.textContent = "";
     const restore = markBusy(button, busy);
     try {
-      const res = await api(`/api/factory/agents/${enc}/monitoring`, { method: "PUT", body: JSON.stringify(body) });
+      const res = await factoryApi(`/api/factory/agents/${enc}/monitoring`, { method: "PUT", body: JSON.stringify(body) });
       await done(res);
     } catch (err) {
       error.textContent = err.message;
@@ -182,7 +182,7 @@ function factoryWatchForm(agent, w) {
     if (buttonBusy(button)) return;
     const restore = markBusy(button);
     try {
-      const set = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/watch`, {
+      const set = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/watch`, {
         method: "PUT", body: JSON.stringify({ when: when.value.trim(), fail_after: n.value, enabled }),
       });
       toast(done(set));
@@ -308,7 +308,7 @@ function renderFactoryImprove() {
       if (observations.length) body.observations = observations;
       if (note.value.trim()) body.note = note.value.trim();
       if (using) body.provider = using.value;
-      const res = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/improvements`, { method: "POST", body: JSON.stringify(body) });
+      const res = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/improvements`, { method: "POST", body: JSON.stringify(body) });
       factoryState.observationsPicked = new Set();
       const id = res.proposal?.id ?? "";
       toast(res.evaluation ? `Improvement ${id} of ${agent.name} is its draft now; evaluating it (${res.evaluation.id})`
@@ -609,7 +609,7 @@ function factoryDeclineForm(p) {
     const restore = markBusy(go, "Declining…");
     try {
       const body = note.value.trim() ? { note: note.value.trim() } : {};
-      await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/proposals/${encodeURIComponent(p.id)}/decline`, { method: "POST", body: JSON.stringify(body) });
+      await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/proposals/${encodeURIComponent(p.id)}/decline`, { method: "POST", body: JSON.stringify(body) });
       factoryState.declining = null;
       toast(`Declined ${p.id} of ${agent.name}: what runs didn't change`);
       await refreshFactoryAgent();
@@ -662,7 +662,7 @@ function renderFactoryShare() {
     error.textContent = "";
     const restore = markBusy(button);
     try {
-      const set = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/publication`, { method: "PUT", body: JSON.stringify(body) });
+      const set = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/publication`, { method: "PUT", body: JSON.stringify(body) });
       toast(done(set));
       await refreshFactoryAgent(false);
       ($("#factory-unpublish-btn") ?? $("#factory-publish-btn"))?.focus();

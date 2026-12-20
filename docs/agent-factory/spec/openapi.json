@@ -762,6 +762,142 @@
             "$ref": "#/components/responses/NotFound"
           }
         }
+      },
+      "delete": {
+        "operationId": "deleteDraft",
+        "summary": "Delete an agent with no release, for a while",
+        "description": "Deletes a draft, or an import that never became active: its draft, builds, evaluations, history and an import's bundles go to the factory's trash, from which restoreDraft brings it back unchanged for undo_ms (10 minutes); after that they are removed for good, also when the time ended while the agent was stopped. Adds a system line and the audit line naming who deleted it, and sends the factory event ({\"type\":\"factory\",\"agent\":NAME,\"deleted\":true,\"by\":WHO}) to every open page; an agent deleted by proofkin factory delete while the agent runs is sent the same event without by. An agent with releases is retired instead.",
+        "x-acceptance": [
+          "AC-28"
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted: who deleted it, and until when Undo brings it back",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeleted"
+                },
+                "example": {
+                  "name": "fin-analyst",
+                  "by": "alice",
+                  "at": "2026-12-19T14:02:11.250Z",
+                  "undo_ms": 600000,
+                  "undo_until": "2026-12-19T14:12:11.250Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The factory has no agent of that name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the factory has no agent 'fin-analyst'"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It has releases (retire it instead), or its evaluation runs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "'fin-analyst' has releases (1.0.0): retire it instead, so its records are kept"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/factory/drafts/{name}/restore": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The agent's name",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "restoreDraft",
+        "summary": "Undo the deletion of an agent",
+        "description": "Brings back an agent deleted with deleteDraft less than undo_ms ago, as it was: its draft, builds, evaluations, history and an import's bundles. Adds a system line and the audit line naming who restored it, and sends the factory event ({\"type\":\"factory\",\"agent\":NAME,\"restored\":true,\"by\":WHO}). Takes no body.",
+        "x-acceptance": [
+          "AC-28"
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              },
+              "example": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Restored, as it was",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentRestored"
+                },
+                "example": {
+                  "name": "fin-analyst",
+                  "by": "alice",
+                  "deleted_by": "alice",
+                  "deleted_at": "2026-12-19T14:02:11.250Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Nothing of that name was deleted within undo_ms",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "'fin-analyst' wasn't deleted in the last 10 minutes: there is nothing to restore"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The factory has an agent of that name again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the factory has an agent 'fin-analyst' again: delete or rename it to restore the one deleted"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/factory/drafts/{name}/check": {
@@ -2310,6 +2446,7 @@
       "post": {
         "operationId": "setLifecycle",
         "summary": "Deprecate, reactivate or retire an agent",
+        "description": "Retiring with purge deletes its releases, reports and builds 90 days later. A retired agent without that date is given it by retiring it again with purge (its reason optional): nothing is deleted now, and its purge_after says when. Asking again once it has a date, or without purge, is refused as retired already.",
         "x-acceptance": [
           "AC-28"
         ],
@@ -2320,10 +2457,23 @@
               "schema": {
                 "$ref": "#/components/schemas/LifecycleRequest"
               },
-              "example": {
-                "state": "deprecated",
-                "replacement": "fin-analyst-2",
-                "reason": "Replaced by the agent that reads spreadsheets too"
+              "examples": {
+                "deprecate": {
+                  "summary": "Deprecate it in favor of another agent",
+                  "value": {
+                    "state": "deprecated",
+                    "replacement": "fin-analyst-2",
+                    "reason": "Replaced by the agent that reads spreadsheets too"
+                  }
+                },
+                "purge": {
+                  "summary": "Give a retired agent its deletion date",
+                  "value": {
+                    "state": "retired",
+                    "reason": "Its records aren't needed after the audit",
+                    "purge": true
+                  }
+                }
               }
             }
           }
@@ -4515,6 +4665,12 @@
               "$ref": "#/components/schemas/Deployment"
             }
           },
+          "purge_after": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "A retired agent's: when its releases, reports and builds are deleted"
+          },
           "watch_status": {
             "$ref": "#/components/schemas/WatchStatus"
           },
@@ -4735,8 +4891,7 @@
       "LifecycleRequest": {
         "type": "object",
         "required": [
-          "state",
-          "reason"
+          "state"
         ],
         "properties": {
           "state": {
@@ -4753,7 +4908,70 @@
           },
           "reason": {
             "type": "string",
-            "maxLength": 500
+            "maxLength": 500,
+            "description": "Retiring needs one; optional otherwise, and when a retired agent is only given its purge date"
+          },
+          "purge": {
+            "type": "boolean",
+            "description": "With retired: delete its releases, reports and builds 90 days from now; on an agent retired without it, sets that date"
+          }
+        }
+      },
+      "AgentDeleted": {
+        "type": "object",
+        "required": [
+          "name",
+          "by",
+          "at",
+          "undo_ms"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          },
+          "by": {
+            "type": "string",
+            "description": "Who deleted it"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "undo_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "undo_until": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        }
+      },
+      "AgentRestored": {
+        "type": "object",
+        "required": [
+          "name",
+          "by",
+          "deleted_by",
+          "deleted_at"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          },
+          "by": {
+            "type": "string",
+            "description": "Who restored it"
+          },
+          "deleted_by": {
+            "type": "string"
+          },
+          "deleted_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

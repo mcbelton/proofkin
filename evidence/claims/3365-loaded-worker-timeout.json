@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "ROUND-CHECK-TIMEOUT-ON-LOADED-WORKER-WAITS-3365",
+      "area": "pull-requests",
+      "claim": "A pull request's review round or CI fix whose check times out while its worker is loaded (all its task slots in use with other tasks, its memory or disk space under its floor, or its machine's task budget full) doesn't spend one of its three tries: it keeps what its model changed and its answer, the step's card says it is waiting for the machine without using a try, and its next try checks the same work again without running the model. It waits so three times at most, after which such a timeout counts as a machine stop again. The same timeout on an idle worker counts as a try and keeps nothing, as before (issue #3365).",
+      "tests": [
+        "lib::agent::pull_rounds::a_check_that_times_out_on_a_loaded_worker_waits_for_the_machine_without_a_try",
+        "lib::pulls::maintenance::a_timeout_on_a_loaded_machine_waits_for_it_three_times_without_a_try"
+      ]
+    }
+  ]
+}

@@ -507,7 +507,28 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   retiring does, so one left by an earlier version doesn't stop them.
 - **Deprecate** (`--replacement`) makes plan checks warn and name the replacement;
   **retire** refuses the agent in plans, stops its deployments, unpublishes it and keeps its
-  releases and reports for audit (`--purge` deletes them after the retention).
+  releases and reports for audit (`--purge` deletes them after the retention). An agent
+  retired without `--purge` can be given it later, by retiring it again with it: its records
+  then go 90 days from then, and nothing is deleted at once. The web UI's API does the same
+  with `{"state":"retired","purge":true}` on `POST /api/factory/agents/{name}/lifecycle`, and
+  the feed says when they go. In the web UI, a retired agent with no deletion date has
+  **Delete its releases, reports and builds 90 days from now** in its Lifecycle, which asks
+  first, since the date can't be taken back; its Lifecycle then names the date.
+- **Deleting an unreleased agent** (a draft, or an import that never became active):
+  `DELETE /api/factory/drafts/{name}`, behind the web UI's token, moves it to the factory's
+  trash, and `POST /api/factory/drafts/{name}/restore` brings it back unchanged for 10
+  minutes (#3357). Both add a feed line and an audit line naming who did it, answer with who
+  for the page's message, and tell every open page, which also hears of an agent deleted by
+  `proofkin factory delete` while the agent runs. An unknown agent is refused with 404, one
+  with releases with 409 (*retire it instead*), one being evaluated with 409 until that is
+  cancelled, and a restore once the name is taken again with 409.
+
+  In the web UI, such an agent has **Delete agent** in its Lifecycle (one with a release has
+  none). It runs at once, asking nothing: the dialog closes, and where the agent's row was the
+  list offers **Undo** for those 10 minutes, with a message naming who deleted it. A refusal
+  shows by Delete, in the agent's words. When an agent is deleted on another page or by
+  `proofkin factory delete`, every open page drops it from the list; if its dialog was open
+  there, the dialog closes and the factory's card says the agent was deleted, and by whom.
 
 ### 10. Using factory agents
 
@@ -965,7 +986,7 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
 
 ### 14. Interfaces: CLI, web UI, API and MCP
 
-- **CLI**: `proofkin factory templates|new|list|show|edit|check|evaluate|report|release|verify|diff|deploy|rollback|deprecate|retire|metrics|work|baseline|budget|watch|improve|publish|catalog|import|init`.
+- **CLI**: `proofkin factory templates|new|match|list|show|edit|check|build|evaluate|report|init|delete|release|approve|verify|diff|deploy|rollback|deprecate|reactivate|retire|metrics|work|baseline|budget|watch|telemetry|improve|publish|catalog|import`.
 - **Web UI**: an **Agent factory** card: describe or start from a template, the blueprint
   as a form with its problems and capability increases, evaluations with their estimate,
   matrix and failing cases, releases with their sign-offs and the work each did (with its
@@ -976,8 +997,21 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
   decline or send to release sign-off, publishing, and **Agents from peers** (**From peers**): what peers
   publish to you, to import from, and what you share, and with whom. It follows
   [docs/ux-guidelines.md](ux-guidelines.md).
+  - **Delete**: an agent with no release (a draft, or an import that never became active) can
+    be deleted from its dialog. Delete runs at once and offers an inline **Undo** for 10
+    minutes. The server keeps the agent in a trash for that window, then purges it, also when
+    the window ends while the agent is stopped. An agent with a release shows no Delete: retire
+    it instead. Every open page drops the deleted agent from its list, and an open dialog of
+    it closes and says it was deleted.
+  - **Retired without a deletion date**: its Lifecycle offers **Delete its releases, reports
+    and builds 90 days from now**. Its records stay for the retention; nothing is deleted at
+    once.
 - **API**: `/api/factory/*`, as in the [contract](agent-factory/spec/openapi.json), behind the
   web UI's token; a release's work and baselines (section 11) aren't in the contract yet.
+  `DELETE /api/factory/drafts/{name}` deletes an agent with no release into the trash, and
+  `POST /api/factory/drafts/{name}/restore` brings it back unchanged within the window. Both
+  answer 404 for an unknown agent; the delete answers 409 with "retire it instead" for an
+  agent with releases.
 - **MCP**: `factory_templates`, `factory_list`, `factory_draft`, `factory_check`,
   `factory_evaluate` and `factory_status` for editor agents. Releasing, deploying, rolling
   back, retiring, approving, publishing, importing, drift watches and improvements stay with
@@ -995,6 +1029,8 @@ stateDiagram-v2
   [*] --> Draft: describe or template
   [*] --> Imported: import a peer's release
   Imported --> Active: evaluated here, or its report accepted
+  Imported --> [*]: delete
+  Draft --> [*]: delete
   Draft --> Evaluated: build and evaluate
   Evaluated --> Draft: gate failed
   Evaluated --> PendingApproval: request release

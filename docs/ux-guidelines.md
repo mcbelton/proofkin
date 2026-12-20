@@ -1294,6 +1294,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Let another person's peer act as you | Unrecoverable | Its tasks act with your sign-ins, and what they do can't be taken back |
 | Delete digital worker | Unrecoverable | Its profile goes: key, allowlist, shares and audit log |
 | Retire an agent; cancel an evaluation | Unrecoverable | It can't be made active again; the runs still out stop |
+| Delete a retired agent's releases, reports and builds 90 days from now | Unrecoverable | Opens on **Cancel**; nothing goes now, but the date can't be taken back |
 | Roll an agent forward or back | Unrecoverable | Its deployments restart and plans use the new release; going back is another roll, not a restore |
 | Accept a published report for an agent | Unrecoverable | It becomes active without an evaluation on your accounts |
 | Upgrade a peer now; take a peer offline now | Unrecoverable | The tasks it runs for peers stop |
@@ -1325,8 +1326,9 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Use a Factory agent's release for a session's work | Unrecoverable | The choice is recorded for the session; no restore path |
 | Reload Proofkin | Unrecoverable | Unsaved text in the tab is lost |
 
-A forgotten memory item and a deleted conversation have no confirm: they already have their
-inline **Restore** and **Undo**.
+A forgotten memory item, a deleted conversation and a deleted factory agent that was never
+released have no confirm: they already have their inline **Restore** and **Undo** (the agent's
+in the list row it left, for 10 minutes: `POST /api/factory/drafts/{name}/restore`).
 
 ## Theming
 
