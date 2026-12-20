@@ -46,6 +46,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(data))
 }
 
+/// A check the worker didn't run because the step's change touches none of the files it
+/// checks (#2884, see [`crate::check_scope`]): signed as not affected, never as passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotAffected {
+    pub name: String,
+    /// Why, in a few words: "Markdown only", "changes no Rust code".
+    pub why: String,
+}
+
 /// The result of one owner-defined check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
@@ -416,6 +425,11 @@ pub struct Evidence {
     /// sign as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
+    /// Checks the worker didn't run because the step's change touches none of their files
+    /// (#2884, see [`crate::llm::LlmTask::skips_unaffected`]); absent when there were none, so
+    /// other records sign as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_affected: Vec<NotAffected>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitCommit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,6 +505,7 @@ impl Evidence {
             attempts: 0,
             checks: Vec::new(),
             left_to_ci: Vec::new(),
+            not_affected: Vec::new(),
             git: None,
             approved: None,
             finished_unix: SystemTime::now()
@@ -646,6 +661,18 @@ impl Evidence {
             }
             for name in &self.left_to_ci {
                 text += &format!("- ⏭️ `{}`: {LEFT_TO_CI}\n", name.replace('`', "'"));
+            }
+        }
+        if !self.not_affected.is_empty() {
+            if self.checks.is_empty() && self.left_to_ci.is_empty() {
+                text += &format!("**Checks** of {}:\n", self.signer);
+            }
+            for skipped in &self.not_affected {
+                text += &format!(
+                    "- ⏭️ `{}`: not affected ({})\n",
+                    skipped.name.replace('`', "'"),
+                    skipped.why
+                );
             }
         }
         for report in &self.e2e {
@@ -2267,6 +2294,37 @@ mod tests {
         let summary = only.summary();
         assert!(summary.contains("**Checks** of worker:"), "{summary}");
         assert!(summary.contains("`te'st`: left to"), "{summary}");
+    }
+
+    /// Issue #2884: a check not affected by the step's change shows in the record's summary as
+    /// not affected, with why, not as passed; the record signs it, and one without such checks
+    /// signs as before (the field is left out).
+    #[test]
+    fn a_check_not_affected_is_signed_and_shown_as_not_affected_not_passed() {
+        let key = SecretKey::generate();
+        let plain = serde_json::to_string(&record(&key).sign("out", &key)).unwrap();
+        assert!(!plain.contains("not_affected"), "{plain}");
+        let mut e = record(&key);
+        e.checks.clear();
+        e.not_affected = vec![NotAffected {
+            name: "clippy".into(),
+            why: "Markdown only".into(),
+        }];
+        let summary = e.summary();
+        assert!(summary.contains("**Checks** of worker:"), "{summary}");
+        assert!(
+            summary.contains("- ⏭️ `clippy`: not affected (Markdown only)"),
+            "{summary}"
+        );
+        assert!(!summary.contains("passed"), "{summary}");
+        let signed = e.sign("out", &key);
+        signed.verify(&key.public(), "out").unwrap();
+        let back: Evidence =
+            serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+        back.verify(&key.public(), "out").unwrap();
+        let mut forged = signed.clone();
+        forged.not_affected[0].why = "changes no Rust code".into();
+        assert!(forged.verify(&key.public(), "out").is_err());
     }
 
     #[test]

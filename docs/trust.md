@@ -330,7 +330,11 @@ section is the source.
 - **Signed evidence.** A claim counts as proven only by evidence that doesn't rest on a model's
   word: checks the worker's runtime ran, or a teammate's sign-off, each signed with the key of
   the agent that produced it
-  ([evidence-driven development](evidence-driven-development.md)).
+  ([evidence-driven development](evidence-driven-development.md)). A check the worker didn't
+  run because the step's change touched none of its files is signed as not affected, never as
+  passed, and proves only that the change left its inputs untouched, not that they pass it
+  ([#2884](https://github.com/mcbelton/proofkin/issues/2884),
+  [checks a change doesn't affect](evidence-driven-development.md#checks-not-affected)).
   Approvals in the factory are signed by the approver's agent
   ([threat model, TM-8](agent-factory/design/threat-model.md#threats)).
 - **Factory monitoring and improvement** ([#3050](https://github.com/mcbelton/proofkin/issues/3050)).

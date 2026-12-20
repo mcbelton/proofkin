@@ -7,6 +7,7 @@
 //! squad: devboxes
 //! checks: ci
 //! verify: fmt, clippy
+//! force: fmt
 //! wait: overlapping
 //! shared: README.md, docs/**
 //! steps: 3-5
@@ -20,7 +21,10 @@
 //!
 //! `squad:` is the squad the folder's steps run on, `checks:` where checks run (as a plan's
 //! `checks:` line), `verify:` the checks each model step there runs (`verify=`): the folder's
-//! own or built-in ones, such as `hooks`, which runs the repository's own git hooks; `wait:
+//! own or built-in ones, such as `hooks`, which runs the repository's own git hooks; `force:`
+//! the checks that run even on a change that touches none of the files they check, which a
+//! worker otherwise signs as not affected without running them, and that each model step runs
+//! too, as `verify:` does (#2884, see [`crate::check_scope`]); `wait:
 //! overlapping` makes a plan wait for the plans running here that have started and the open
 //! pull requests that change the same files (`wait:` lines), `shared:` the shared docs, as
 //! CODEOWNERS patterns (README.md and CHANGELOG.md without it), `steps:` how many steps a
@@ -56,7 +60,9 @@
 //! doesn't have, unless the step, or one it runs after, is told to create it
 //! ([`Linked::missing_doc_notes`], #2487), and runs it anyway. Their `pr_labels:` hold for
 //! every plan: the boss gives them to each pull request step of the repository's folders as
-//! it sends it, after the step's own labels ([`Linked::pr_labels`]).
+//! it sends it, after the step's own labels ([`Linked::pr_labels`]). So does `force:`: the
+//! boss forces those of a step's checks as it sends it, with the step's own `force=`
+//! ([`Linked::forced`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -206,8 +212,12 @@ pub struct Conventions {
     pub squad: Option<String>,
     /// Where checks run (`checks:`).
     pub checks: Option<PlanChecks>,
-    /// The checks each model step runs (`verify:`).
+    /// The checks each model step runs (`verify:`), with those `force:` names.
     pub verify: Vec<String>,
+    /// The checks that run on every change of a step that runs them, even one that touches
+    /// none of the files they check (`force:`, #2884, see [`Linked::forced`]): each is in
+    /// [`Conventions::verify`] too.
+    pub force: Vec<String>,
     /// Plans wait for overlapping work (`wait: overlapping`).
     pub wait_on_overlap: bool,
     /// The shared docs (`shared:`), as CODEOWNERS patterns; none for README.md and
@@ -249,14 +259,18 @@ impl Conventions {
                     };
                     conventions.checks = Some(checks);
                 }
-                "verify" => {
+                "verify" | "force" => {
                     let bad = |check: &&String| {
                         check.is_empty() || check.contains(|c: char| c.is_whitespace() || c == '=')
                     };
                     if let Some(check) = values.iter().find(bad) {
-                        bail!("verify: {check:?} isn't a check's name");
+                        bail!("{key}: {check:?} isn't a check's name");
                     }
-                    conventions.verify = values;
+                    if key == "force" {
+                        conventions.force = values;
+                    } else {
+                        conventions.verify = values;
+                    }
                 }
                 "wait" => {
                     let value = one(&key, &values)?.to_ascii_lowercase();
@@ -286,9 +300,16 @@ impl Conventions {
                 }
                 "models" => conventions.models = parse_models(&values)?,
                 other => bail!(
-                    "{other}: isn't a plan convention (squad, checks, verify, wait, shared, steps, \
-                     pr_labels, models)"
+                    "{other}: isn't a plan convention (squad, checks, verify, force, wait, shared, \
+                     steps, pr_labels, models)"
                 ),
+            }
+        }
+        // A forced check is one each model step runs too, as a step's `force=` adds to its
+        // `verify=` (#2884).
+        for check in &conventions.force {
+            if !conventions.verify.contains(check) {
+                conventions.verify.push(check.clone());
             }
         }
         Ok(conventions)
@@ -848,6 +869,22 @@ impl Linked {
         labels
     }
 
+    /// The checks of `step` that run whatever it changes: its own (`force=`), then those the
+    /// plan conventions of its folder's repository force (`force:`, #2884), each once, of those
+    /// it runs. The repository is found as for [`Linked::pr_labels`].
+    pub fn forced(&self, step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Vec<String> {
+        let given = self
+            .of_step(step, peers, squads)
+            .map(|repo| &repo.conventions.force);
+        let mut forced: Vec<String> = Vec::new();
+        for check in step.force.iter().chain(given.into_iter().flatten()) {
+            if step.checks.contains(check) && !forced.contains(check) {
+                forced.push(check.clone());
+            }
+        }
+        forced
+    }
+
     /// The drafting errors of `plan` for its steps that change a shared doc their folder's
     /// repository doesn't have ([`RepoConventions::missing_docs`], #2487): "CHANGELOG.md isn't
     /// in acme/app: this step would create it". Such a step would create the file in every pull
@@ -987,6 +1024,14 @@ impl Linked {
             }
             if !c.verify.is_empty() {
                 text += &format!("- Each model step has `verify={}`.\n", c.verify.join(","));
+            }
+            if !c.force.is_empty() {
+                text += &format!(
+                    "- `{}` run on every change of a step that verifies them, even one that \
+                     touches none of their files; Proofkin forces them, so steps don't need \
+                     `force=`.\n",
+                    c.force.join("`, `")
+                );
             }
             if c.leaves_suite_to_ci() {
                 let own = if c.verify.is_empty() {
@@ -2511,6 +2556,7 @@ mod tests {
                 squad: Some("devboxes".into()),
                 checks: Some(PlanChecks::Ci),
                 verify: vec!["fmt".into(), "clippy".into()],
+                force: Vec::new(),
                 wait_on_overlap: true,
                 shared: None,
                 steps: Some(StepsPerChange { min: 2, max: 5 }),
@@ -2729,6 +2775,62 @@ mod tests {
         assert_eq!(labels("own"), ["ci", "Windows"]);
         assert_eq!(labels("web"), ["ci"]);
         assert!(labels("a").is_empty());
+    }
+
+    /// Issue #2884: acme/app's plan conventions force `clippy` (`force:`). A step in app that
+    /// verifies it has it forced, after its own `force=`, each once; a check the step doesn't
+    /// run isn't, nor is clippy in another folder. A forced check is one `verify:` adds to each
+    /// model step too. A bad name is refused.
+    #[test]
+    fn a_repositorys_forced_checks_are_forced_on_its_folders_steps_that_run_them() {
+        let linked = app_with("---\nverify: fmt, clippy\nforce: clippy, hooks\n---\n");
+        let plan = Plan::parse(
+            "a @w1:app verify=fmt,clippy do\nb @w1:app verify=fmt,clippy,test force=test,clippy do\n\
+             c @w1:app verify=fmt do\nd @w1:web verify=clippy do",
+        )
+        .unwrap();
+        let forced = |id: &str| {
+            let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+            linked.forced(step, &[], &SquadStore::default())
+        };
+        assert_eq!(forced("a"), ["clippy"]);
+        assert_eq!(forced("b"), ["test", "clippy"]);
+        assert!(forced("c").is_empty());
+        assert!(forced("d").is_empty());
+        // A forced check is one each model step runs too, as verify: says, before or after it:
+        // applying the conventions adds it to c, which then has it forced.
+        assert_eq!(
+            linked.repos[0].conventions.verify,
+            ["fmt", "clippy", "hooks"]
+        );
+        let text = "c @w1:app verify=fmt do";
+        let applied = linked
+            .apply(text, "", &[], &SquadStore::default(), None)
+            .text;
+        let c = &Plan::parse(&applied).unwrap().steps[0];
+        let mut checks = c.checks.clone();
+        checks.sort();
+        assert_eq!(checks, ["clippy", "fmt", "hooks"], "{applied}");
+        assert_eq!(
+            linked.forced(c, &[], &SquadStore::default()),
+            ["clippy", "hooks"]
+        );
+        for text in [
+            "---\nverify: fmt\nforce: clippy\n---\n",
+            "---\nforce: clippy\nverify: fmt\n---\n",
+        ] {
+            let c = Conventions::parse(text).unwrap();
+            assert_eq!(c.verify, ["fmt", "clippy"], "{text}");
+            assert_eq!(c.force, ["clippy"], "{text}");
+        }
+        let error = format!(
+            "{:#}",
+            Conventions::parse("---\nforce: a=b\n---\n").unwrap_err()
+        );
+        assert!(
+            error.contains("force: \"a=b\" isn't a check's name"),
+            "{error}"
+        );
     }
 
     /// This repository's own plan conventions (issue #1394): steps on #devboxes, checks in

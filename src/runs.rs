@@ -393,7 +393,15 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
             {
                 ci_gate(record)
             }
-            Some(e) if *verified && !e.checks.is_empty() && e.checks_passed() => Verdict::Proven,
+            // A step whose change touched none of its checks' files is proven by the record
+            // that says so (#2884), as by checks that passed.
+            Some(e)
+                if *verified
+                    && (!e.checks.is_empty() || !e.not_affected.is_empty())
+                    && e.checks_passed() =>
+            {
+                Verdict::Proven
+            }
             _ => Verdict::Unverified,
         },
     }
@@ -845,6 +853,7 @@ impl RunRecord {
             prompt: task.prompt.clone(),
             brief: String::new(),
             checks: task.checks.clone(),
+            force: task.forced.clone(),
             attempts: task.attempts,
             claims: claims.iter().map(|c| c.id.clone()).collect(),
             apply: Vec::new(),
@@ -1817,6 +1826,38 @@ mod tests {
         );
         let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
+    }
+
+    /// Issue #2884: a step whose checks its change didn't affect proves its claim by the signed
+    /// record that says so, as by checks that passed; a record with neither checks nor such
+    /// checks proves nothing.
+    #[test]
+    fn a_step_whose_checks_its_change_didnt_affect_proves_its_claim() {
+        let text = "claim: C-1 the docs describe it\n\
+                    docs @worker:repo verify=clippy claims=C-1 Write the docs";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let record = |skipped: bool| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 1);
+            e.attempts = 1;
+            if skipped {
+                e.not_affected = vec![crate::evidence::NotAffected {
+                    name: "clippy".into(),
+                    why: "Markdown only".into(),
+                }];
+            }
+            e.sign("written", &key)
+        };
+        let verdict = |skipped: bool| {
+            let states = BTreeMap::from([(
+                "docs".to_owned(),
+                done("written", Some(record(skipped)), true),
+            )]);
+            let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+            run.claim_results()[0].verdict
+        };
+        assert_eq!(verdict(true), Verdict::Proven);
+        assert_eq!(verdict(false), Verdict::Unverified);
     }
 
     /// Issue #1049: a step that left a check to its pull request's CI proves its claim only

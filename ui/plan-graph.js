@@ -197,6 +197,7 @@ const planGraph = (() => {
       apply: appliedOf(n.apply),
       checks: n.checks ?? [],
       checkResults: n.checkResults ?? [],
+      notAffected: n.notAffected ?? [],
       checkLive: n.checkLive ?? [],
     }));
     const first = new Map();
@@ -282,7 +283,7 @@ const planGraph = (() => {
         model: runsModel ? (planText.valuesOf(s, "model")[0] ?? plan.model ?? null) : null,
         modelOf: chosen("model", plan.model),
         effortOf: chosen("effort", plan.effort),
-        checks: planText.valuesOf(s, "verify"),
+        checks: [...new Set([...planText.valuesOf(s, "verify"), ...planText.valuesOf(s, "force")])],
         after: s.after,
         apply: planText.valuesOf(s, "apply"),
         todo,
@@ -352,6 +353,7 @@ const planGraph = (() => {
         effortOf: card.effort ?? null,
         checks: t.shape?.checks ?? [],
         checkResults: card.checks ?? [],
+        notAffected: card.not_affected ?? [],
         checkLive: ["running", "waiting"].includes(t.status) ? progress.activity?.checks ?? [] : [],
         after: t.after ?? [],
         apply: t.shape?.apply ?? null,
@@ -543,15 +545,22 @@ const planGraph = (() => {
     return n.activity && n.status !== "resumed" ? `${line}: ${n.activity}` : line;
   }
 
-  /// Node `n`'s checks in words: how each ended once its step has ("test passed (3.0 s)"), how
-  /// each is going while they run ("lint running"), else the ones it asks for.
+  /// Node `n`'s checks in words: how each that ran ended once its step has ("test passed
+  /// (3.0 s)"), none when none ran, how each is going while they run ("lint running"), else the
+  /// ones it asks for.
   function checksWords(n) {
     if (n.checkResults.length) {
       return n.checkResults.map((c) => `${c.name} ${c.passed ? "passed" : "failed"}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`).join(", ");
     }
+    if (n.notAffected.length) return "";
     if (n.checkLive.length) return n.checkLive.map((c) => `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}`).join(", ");
     return n.checks.join(", ");
   }
+
+  /// Node `n`'s checks its worker didn't run because its change touches none of their files
+  /// (#2884), in words: "clippy: not affected (Markdown only)", never as passed.
+  const unaffectedWords = (n) => n.notAffected
+    .map((c) => `${c.name}: not affected${c.why ? ` (${c.why})` : ""}`).join(", ");
 
   /// Node `n`'s model and reasoning effort in words, each saying where it comes from when it
   /// is a default: ["model gpt-5.1 (plan default)", "effort high (peer default)"].
@@ -662,11 +671,12 @@ const planGraph = (() => {
   /// (under its status's words), why the boss sent it there and what became of it when the boss
   /// restarted, the change a model suggests (`mark`), the plan check's
   /// `problems` with it, the steps it joins as a fan-in (`fan.joins`) and those it runs in
-  /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, its
-  /// model and effort, and its issue and pull request (a running plan's pull request step says
-  /// when it has none yet).
+  /// parallel with before a fan-in joins them (`fan.parallel`, see fanInsOf), its checks, those
+  /// its change didn't affect on a line of their own, its model and effort, and its issue and
+  /// pull request (a running plan's pull request step says when it has none yet).
   function cardLines(n, problems, mark, fan = {}) {
     const checks = checksWords(n);
+    const unaffected = unaffectedWords(n);
     const model = modelWords(n).join(" · ");
     return [
       n.status && n.status !== "resumed" && n.activity ? { role: "now", text: n.activity, indent: true } : null,
@@ -677,6 +687,7 @@ const planGraph = (() => {
       fan.joins?.length ? { role: "fan-in", text: `Fan-in: joins the work of ${andList(fan.joins)}` } : null,
       fan.parallel?.length ? { role: "parallel", text: `In parallel with ${andList(fan.parallel)}` } : null,
       checks ? { role: "checks", text: `Checks: ${checks}` } : null,
+      unaffected ? { role: "unaffected", text: unaffected } : null,
       model ? { role: "model", text: `${model.charAt(0).toUpperCase()}${model.slice(1)}` } : null,
       ...linksOf(n).map((l) => ({ role: l.role, text: l.text })),
       n.live && n.kind === "pr" && !n.pull?.url ? { role: "pull-state", text: notOpen(n) } : null,
@@ -1120,6 +1131,7 @@ const planGraph = (() => {
     "fan-in": "pg-line pg-fan-in",
     parallel: "pg-line pg-parallel",
     checks: "pg-line pg-checks",
+    unaffected: "pg-line pg-unaffected",
     model: "pg-line pg-model",
     "pull-state": "pg-line pg-pull-state",
   };

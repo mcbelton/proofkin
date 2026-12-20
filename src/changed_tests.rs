@@ -597,7 +597,7 @@ pub async fn changes(dir: &Path, base: &str) -> Result<Vec<FileChange>> {
     Ok(changes)
 }
 
-async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)

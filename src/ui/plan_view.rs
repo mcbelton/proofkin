@@ -7,7 +7,7 @@
 //! what they wait for.
 
 use super::*;
-use crate::evidence::Evidence;
+use crate::evidence::{Evidence, NotAffected};
 use crate::plan::{NamedIssue, Paused, Step, Target, Wait, WaitOn};
 use crate::protocol::{Ci, Phase, Progress, Waiting};
 
@@ -54,6 +54,10 @@ pub(super) struct StepCard {
     /// Its checks as its signed record has them, once it ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) checks: Vec<CheckSeen>,
+    /// Its checks its signed record has as not affected by its change, unrun, each with why
+    /// (#2884), once it ended: never among `checks`, never as passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) not_affected: Vec<NotAffected>,
     /// For a pull request step: where its pull request is. Its number and link are its task's
     /// `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,6 +487,7 @@ impl StepCard {
                 millis: check.millis,
             })
             .collect();
+        self.not_affected = evidence.not_affected.clone();
     }
 }
 
@@ -1040,6 +1045,37 @@ mod tests {
         assert_eq!(moved.kind, "squad");
         assert_eq!(moved.who, "#qa:app");
         assert_eq!(shown(&moved), (Value::Null, Value::Null));
+    }
+
+    /// Issue #2884: a step's card keeps the checks its signed record has as not affected by its
+    /// change apart from those that ran, each with why: a forced check that ran shows as passed
+    /// like any other.
+    #[test]
+    fn a_steps_card_keeps_its_checks_not_affected_apart_from_those_that_ran() {
+        let plan = Plan::parse("docs @w1:app verify=changed force=clippy Write the docs").unwrap();
+        let mut task = step_view(1, 1, &plan.steps[0], None);
+        let id = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "w1", id, id, 1);
+        evidence.attempts = 1;
+        evidence.checks = vec![check("clippy", true, 4_000)];
+        evidence.not_affected = vec![NotAffected {
+            name: "changed".into(),
+            why: "Markdown only".into(),
+        }];
+        let mut done = done("Wrote the docs.");
+        if let StepState::Done { evidence: e, .. } = &mut done {
+            *e = Some(evidence);
+        }
+        show_state(&mut task, &done, 9_000, |_: &str| None::<PeerInfo>);
+        let card = serde_json::to_value(&task.card).unwrap();
+        assert_eq!(
+            card["checks"],
+            json!([{ "name": "clippy", "passed": true, "millis": 4000 }])
+        );
+        assert_eq!(
+            card["not_affected"],
+            json!([{ "name": "changed", "why": "Markdown only" }])
+        );
     }
 
     /// A step's card follows its run: the peer it runs on, when it started, the attempt it is

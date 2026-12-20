@@ -1982,6 +1982,8 @@ Your task:
             }
         };
         let mut results = Vec::<CheckResult>::new();
+        // The checks the last attempt's change didn't affect, which it didn't run (#2884).
+        let mut not_affected = Vec::<crate::evidence::NotAffected>::new();
         // The checks an attempt failed, until a later one passes them: development facts for a
         // plan's boss (#1550).
         let mut fixed_checks = crate::repo_lessons::FixedChecks::default();
@@ -2447,6 +2449,26 @@ Your task:
                 prompt.provider,
                 model.as_deref(),
             );
+            // A check whose files the work so far doesn't touch is signed as not affected,
+            // unrun, for a requester that verifies such a record (#2884); a forced one runs.
+            let unaffected = match start.filter(|_| task.skips_unaffected) {
+                Some((base, _)) => crate::check_scope::changed_files(&ctx.workspace, base)
+                    .await
+                    .map_err(|e| eprintln!("{}: listing the step's changes: {e:#}", self.name))
+                    .ok(),
+                None => None,
+            };
+            let to_run = match &unaffected {
+                Some(files) => {
+                    let (run, skipped) = crate::check_scope::split(&checks, files, &task.forced);
+                    not_affected = skipped;
+                    run
+                }
+                None => {
+                    not_affected.clear();
+                    checks.clone()
+                }
+            };
             let baseline = CheckBaseline {
                 share,
                 start,
@@ -2458,12 +2480,12 @@ Your task:
                 limit_from_history: false,
                 message: Some(&message),
             };
-            let (checked, notes) = self
+            let (mut checked, mut notes) = self
                 .run_task_checks_with(
                     id,
                     task_id,
                     &ctx.workspace,
-                    &checks,
+                    &to_run,
                     (used, attempts),
                     CHECK_TIMEOUT,
                     lock.as_deref(),
@@ -2471,6 +2493,51 @@ Your task:
                     &mut perf_reports,
                 )
                 .await;
+            // Check deps may have updated Cargo.lock after the split: a check that touches it
+            // now runs too, never signed as not affected by the change it signs.
+            if let (Some(files), Some((base, _))) = (&unaffected, start)
+                && !not_affected.is_empty()
+                && (checked.iter()).any(|r| r.name == crate::spec::DEPS && r.passed)
+                && !matches!(checks_end(&checked, defer_to_ci), ChecksEnd::Stopped(_))
+                && let Ok(now) = crate::check_scope::changed_files(&ctx.workspace, base)
+                    .await
+                    .map_err(|e| eprintln!("{}: listing the step's changes: {e:#}", self.name))
+                && now != *files
+            {
+                let skipped: Vec<(&String, Option<&String>)> = (checks.iter().copied())
+                    .filter(|(name, _)| not_affected.iter().any(|s| &s.name == *name))
+                    .collect();
+                let (rerun, still) = crate::check_scope::split(&skipped, &now, &task.forced);
+                not_affected = still;
+                if !rerun.is_empty() {
+                    let baseline = CheckBaseline {
+                        share,
+                        start,
+                        defer_to_ci,
+                        pull_request_ci,
+                        timeouts_to_ci: task.timeouts_to_ci,
+                        comparisons: &mut check_comparisons,
+                        caused: None,
+                        limit_from_history: false,
+                        message: Some(&message),
+                    };
+                    let (more, more_notes) = self
+                        .run_task_checks_with(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            &rerun,
+                            (used, attempts),
+                            CHECK_TIMEOUT,
+                            lock.as_deref(),
+                            Some(baseline),
+                            &mut Vec::new(),
+                        )
+                        .await;
+                    checked.extend(more);
+                    notes.extend(more_notes);
+                }
+            }
             results = checked;
             timings.checked(used, &results);
             if joins {
@@ -2681,6 +2748,7 @@ Your task:
         evidence.checks = results;
         evidence.perf = perf_reports;
         evidence.left_to_ci = left_to_ci;
+        evidence.not_affected = not_affected;
         evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
         evidence.agent = pinned
