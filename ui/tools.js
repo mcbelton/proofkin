@@ -44,8 +44,24 @@ function field(label, control, hint) {
   return el("div", { class: "field" }, el("label", { for: control.id, text: label }), control, help);
 }
 
+/** The newest loadTools (#3442). One started before it that answers after it draws nothing: its
+ * lists are older, and drawing them would replace the list's buttons, the focused one too. It
+ * waits for the newest instead, so whoever awaits it still sees the lists drawn. */
+let toolsLoad = null;
+
 async function loadTools() {
-  const [plugins, mcp, skills] = await Promise.all([api("/api/plugins"), api("/api/mcp"), api("/api/skills")]);
+  const load = Promise.all([api("/api/plugins"), api("/api/mcp"), api("/api/skills")]).then(
+    (lists) => (load === toolsLoad ? showTools(...lists) : toolsLoad),
+    (err) => {
+      if (load === toolsLoad) throw err;
+      return toolsLoad;
+    },
+  );
+  toolsLoad = load;
+  return load;
+}
+
+function showTools(plugins, mcp, skills) {
   tools.plugins = plugins.plugins;
   tools.mcp = mcp;
   tools.skills = skills.skills;
@@ -57,13 +73,14 @@ async function loadTools() {
   if ($("#tools-dialog").open) renderTools();
 }
 
+/** Opens Plugins & tools on `tab`; what it returns settles once the lists it loads are drawn. */
 function openTools(tab) {
   buildTools();
   selectTab(tab ?? tools.tab);
   renderTools();
   $("#tools-dialog").showModal();
   $(`#tab-${tools.tab}`).focus();
-  loadTools().catch((err) => toast(err.message, "error"));
+  return loadTools().catch((err) => toast(err.message, "error"));
 }
 
 function selectTab(name, focus = false) {

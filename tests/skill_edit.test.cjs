@@ -5,8 +5,10 @@
 // real endpoints. tests/ui.rs gives the owner the skill house-style ("Use tabs.") of its own.
 // Its part `descriptions` has the cases of how the list shows skills' descriptions, and how the
 // forms show a refused save (#2033), on the skills tests/ui.rs gives the owner for them.
+// Its part `order` holds the answer of the load opening the dialog starts until a newer load has
+// drawn the lists, and checks the older one draws nothing over them (#3442).
 //
-//   node tests/skill_edit.test.cjs http://127.0.0.1:PORT TOKEN [edit|descriptions]
+//   node tests/skill_edit.test.cjs http://127.0.0.1:PORT TOKEN [edit|descriptions|order]
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -15,13 +17,25 @@ const { loadApp, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const [base, token, part = "edit"] = process.argv.slice(2);
-assert.ok(base && token, "usage: skill_edit.test.cjs BASE_URL TOKEN [edit|descriptions]");
+assert.ok(base && token, "usage: skill_edit.test.cjs BASE_URL TOKEN [edit|descriptions|order]");
 
 const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
 const toasts = [];
+/** Answers held until the test lets them through: the next request for a path in it is sent and
+ * answered, then waits for its gate. */
+const held = new Map();
+/** Holds the answer to the next request for `p`: `got` settles once the agent has answered it,
+ * and `release` lets the answer through to the page. */
+function hold(p) {
+  let release, answered;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const got = new Promise((resolve) => { answered = resolve; });
+  held.set(p, { gate, answered });
+  return { got, release };
+}
 const sandbox = Object.assign(loadApp({ crypto: require("node:crypto").webcrypto }), {
   document,
   Node,
@@ -32,7 +46,16 @@ const sandbox = Object.assign(loadApp({ crypto: require("node:crypto").webcrypto
   SESSION_ENDED: "The session ended",
   UNREACHABLE: "The agent can't be reached",
   showAuthError: () => assert.fail("the agent refused the page's token"),
-  fetch: (p, options) => fetch(base + p, options),
+  fetch: async (p, options) => {
+    const waiting = held.get(p);
+    held.delete(p);
+    const res = await fetch(base + p, options);
+    if (waiting) {
+      waiting.answered();
+      await waiting.gate;
+    }
+    return res;
+  },
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
   state: { trusted: [], squads: [], skills: [] },
   stamp: (ms) => new Date(ms).toISOString(),
@@ -321,8 +344,37 @@ async function descriptions() {
   console.log("ok: a long description shows whole, front matter YAML can't read is noted on its row, and the forms show a refused save");
 }
 
-const parts = { edit: run, descriptions };
-assert.ok(parts[part], `no part ${part}: edit or descriptions`);
+/** Opening Plugins & tools loads its lists; a load started after it whose answer comes first
+ * draws the newer lists, and the opening load, answering last, draws nothing over them (#3442):
+ * the focused Edit stays in the list, focused, and the list keeps the skill added in between. */
+async function order() {
+  const first = hold("/api/skills");
+  const opening = page.openTools("skills");
+  assert.equal(typeof opening?.then, "function", "openTools returns its load, to wait for its drawing");
+  await first.got;
+  assert.equal((await raw("POST", "/api/skills", { name: "later", text: "Added later." })).status, 200);
+  await page.loadTools();
+  skillLine("later");
+
+  // Cancel focuses the skill's Edit, as in the case that failed now and then.
+  await fire(lineButton("house-style", "Edit"), "click");
+  await fire(form().cancel, "click");
+  const edit = lineButton("house-style", "Edit");
+  assert.equal(document.activeElement, edit, "Cancel focuses its Edit");
+
+  first.release();
+  await opening;
+  assert.equal(lineButton("house-style", "Edit"), edit, "the older load drew no new list");
+  assert.equal(document.activeElement, edit, "the focus stays on Edit");
+  assert.ok(page.tools.skills.some((s) => s.name === "later"), "the lists stay the newer ones");
+  skillLine("later");
+
+  assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
+  console.log("ok: a load of Plugins & tools that answers after a newer one draws nothing over it");
+}
+
+const parts = { edit: run, descriptions, order };
+assert.ok(parts[part], `no part ${part}: edit, descriptions or order`);
 parts[part]().catch((err) => {
   console.error(err);
   process.exitCode = 1;

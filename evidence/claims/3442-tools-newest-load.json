@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TOOLS-NEWEST-LOAD-DRAWS",
+      "area": "skills",
+      "claim": "Plugins & tools draws only the newest load of its lists (#3442). A load started before another that answers after it draws nothing, so it never replaces the list's buttons, the focused Edit included, with older lists; it waits for the newest load instead, so whoever awaits it, such as opening the dialog, sees the newer lists drawn.",
+      "tests": [
+        "ui::an_older_load_of_plugins_and_tools_answering_last_draws_nothing_over_a_newer_one"
+      ]
+    }
+  ]
+}
