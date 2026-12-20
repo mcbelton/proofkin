@@ -84,7 +84,7 @@ assert.equal(said(card({ progress: working })), null);
 assert.equal(said(card({ progress: working, restart: null })), null);
 
 // ---------- its plan graph card ----------
-const graphPage = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("const dayWords"));
+const graphPage = loadApp({ document, Node, setTimeout, clearTimeout, console });
 for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-graph.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), graphPage, { filename: file });
 }

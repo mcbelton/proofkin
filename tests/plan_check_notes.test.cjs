@@ -26,7 +26,7 @@ const sandbox = Object.assign(loadApp({
   Event: function Event(type) {
     return newEvent(type);
   },
-}, statement("const dayWords"), "const waitRequests = new Map();", "const openOverlaps = new Set();"), {
+}, "const waitRequests = new Map();", "const openOverlaps = new Set();"), {
   api: async (url) => {
     assert.equal(url, "/api/plans/check");
     return JSON.parse(JSON.stringify(answer));

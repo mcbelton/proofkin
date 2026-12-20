@@ -282,7 +282,7 @@ async function settingsCases() {
 // ---------- a run's links ----------
 async function linksCases() {
   mount(index, "dialog", 'id="run-dialog"');
-  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, setTimeout, clearTimeout }, statement("const dayWords"));
+  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, setTimeout, clearTimeout });
   load(sandbox, "plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js");
   let run = null;
   Object.assign(sandbox, {
@@ -346,7 +346,7 @@ async function linksCases() {
 
 // ---------- the Plans view ----------
 function plansCases() {
-  const sandbox = loadApp({ document, Node, console }, statement("const dayWords"));
+  const sandbox = loadApp({ document, Node, console });
   load(sandbox, "plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js", "plan-family.js",
     "plan-priority.js", "plans-graph.js", "plans-view.js");
   const P = vm.runInContext("plansGraph", sandbox);
@@ -750,7 +750,7 @@ async function addCases() {
     },
     clearTimeout: (id) => timers.delete(id),
   }, ...["let tracker = null;", "let github = null;", "const trackRepoLookups", "let planTrack", "let editorTrack", "let syncPlanKind",
-    "let syncEditorKind", "const dayWords", "const boardAdd = {"].map(statement));
+    "let syncEditorKind", "const boardAdd = {"].map(statement));
   const waits = () => [...timers.values()].map((t) => t.ms);
   const wait = async (ms) => {
     const [id, timer] = [...timers].find(([, t]) => t.ms === ms) ?? assert.fail(`no wait of ${ms} ms: ${waits()}`);
