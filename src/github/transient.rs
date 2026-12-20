@@ -35,6 +35,37 @@ pub(crate) enum Transient {
     /// GitHub refused the request, carrying out none of it, for one of its secondary rate
     /// limits.
     SecondaryRateLimit,
+    /// The GitHub CLI's answer wasn't JSON that could be read (see [`UNREADABLE`], #3351).
+    Unreadable,
+}
+
+/// What the boss says of an answer of the GitHub CLI that isn't JSON it can read, or of the CLI
+/// failing to read JSON itself (#3351): it may read whole the next time, so it passes.
+pub(crate) const UNREADABLE: &str = "gh's answer couldn't be read";
+
+/// The error for an answer of the GitHub CLI that couldn't be read (see [`UNREADABLE`]), with
+/// the start of what it said, `said`, on one line.
+pub(crate) fn unreadable(said: &str) -> anyhow::Error {
+    let said = crate::runs::one_line(said);
+    let mut cut: String = said.chars().take(200).collect();
+    if said.chars().count() > 200 {
+        cut.push('…');
+    }
+    if cut.is_empty() {
+        anyhow::anyhow!("{UNREADABLE}")
+    } else {
+        anyhow::anyhow!("{UNREADABLE}: {cut}")
+    }
+}
+
+/// Whether the GitHub CLI's failure `said` is about JSON it couldn't parse, in the words of Go
+/// (the GitHub CLI's) or of Node.js (a fake's in tests): its own answer or input cut short or
+/// half written, not GitHub's refusal.
+pub(crate) fn unparsable_json(said: &str) -> bool {
+    let said = said.to_lowercase();
+    said.contains("unexpected end of json input")
+        || said.contains("looking for beginning of value")
+        || (said.contains("syntaxerror") && said.contains("json"))
 }
 
 impl Transient {
@@ -75,6 +106,7 @@ impl fmt::Display for Transient {
             Self::NameNotResolved => f.write_str("host name didn't resolve"),
             Self::Server(code) => write!(f, "HTTP {code}"),
             Self::SecondaryRateLimit => f.write_str("secondary rate limit"),
+            Self::Unreadable => f.write_str(UNREADABLE),
         }
     }
 }
@@ -126,6 +158,10 @@ impl Said {
     pub(crate) fn of(line: &str) -> Self {
         let line = line.trim().to_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| line.contains(word));
+        // What follows the words is what the CLI printed, whatever it says.
+        if line.contains(UNREADABLE) {
+            return Self::Passing(Transient::Unreadable);
+        }
         if crate::github_policy::Refusal::of(&line).is_some() {
             return Self::Lasting;
         }

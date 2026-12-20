@@ -3417,8 +3417,12 @@ impl MergeHost for GithubCredentials {
     }
 
     async fn behind_base(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
-        let base = self.plan_pull_base(slug, ready.number).await?;
-        let missing = self.base_missing(slug, &base, &ready.head).await?;
+        use crate::github::{Repeat, retry_transient};
+        // A read whose answer couldn't be read is made again (#3351).
+        let base =
+            retry_transient(Repeat::Safe, || self.plan_pull_base(slug, ready.number)).await?;
+        let missing =
+            retry_transient(Repeat::Safe, || self.base_missing(slug, &base, &ready.head)).await?;
         Ok(missing.then_some(base))
     }
 

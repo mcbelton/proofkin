@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-UNREADABLE-GH-ANSWER-3351",
+      "area": "pull-requests",
+      "claim": "When gh answers one of the boss's merge checks (the pull request's state, or a head-to-base or signed-work comparison) with something that isn't JSON, such as a half-written answer or a gh that failed reading JSON itself, the error says \"gh's answer couldn't be read\", not that GitHub couldn't compare the pull request's head to its base branch. The merge checks ask again after 5, 15 and 40 s, as for a call GitHub fails for a moment, and a retry's progress note names the unreadable answer. If the answer still can't be read, the boss doesn't leave the merge to a person: the step's card says gh's answer couldn't be read and that the boss checks it again, the pull request keeps its place in its merge queue, and no merge attempt is kept for its head; that note goes once a later check of the head reads its answers. A real refusal to compare, such as a 404, is still left to its owner, out of the queue, as before.",
+      "tests": [
+        "lib::github::pull_requests::an_unreadable_gh_answer_to_a_merge_check_is_its_own_error_and_is_asked_again",
+        "lib::plan::merges::a_merge_check_whose_gh_answer_couldnt_be_read_is_checked_again_not_left_to_a_person"
+      ]
+    }
+  ]
+}

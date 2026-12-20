@@ -4,9 +4,146 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
 
+// The files this fake shares with its test (state.json, calls.jsonl, pushes, an answer file) are
+// only ever replaced whole: written to a temporary file beside them, then renamed over them, so a
+// reader never sees one half-written (#3351). A line is added to one under shared.lock, which
+// the test takes too, so two calls never lose each other's lines.
+const pause = new Int32Array(new SharedArrayBuffer(4));
+function sleep(ms) {
+  Atomics.wait(pause, 0, 0, ms);
+}
+// Whether `error` is one Windows gives for a moment on a file another process has open or is
+// replacing: a rename over it, an open, or a removal tries again.
+function busy(error) {
+  return ["EPERM", "EACCES", "EBUSY"].includes(error.code);
+}
+let made = 0;
+function unique() {
+  return `${process.pid}-${process.hrtime.bigint()}-${made++}`;
+}
+// `file`'s text, or `missing` when it doesn't exist and `missing` is given. While Windows refuses
+// it, or it is missing with no `missing` given, it looks again for a few seconds.
+function readShared(file, missing) {
+  const until = Date.now() + 5000;
+  for (;;) {
+    try {
+      return fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT" && missing !== undefined) return missing;
+      if ((error.code !== "ENOENT" && !busy(error)) || Date.now() > until) throw error;
+      sleep(5);
+    }
+  }
+}
+function retryBusy(act) {
+  const until = Date.now() + 5000;
+  for (;;) {
+    try {
+      return act();
+    } catch (error) {
+      if (!busy(error) || Date.now() > until) throw error;
+      sleep(5);
+    }
+  }
+}
+function removeShared(file) {
+  retryBusy(() => fs.rmSync(file, { recursive: true, force: true }));
+}
+// Replaces `file` with `text`, through a temporary file beside it.
+function replaceShared(file, text) {
+  const temp = path.join(path.dirname(file), `.${path.basename(file)}.${unique()}.tmp`);
+  fs.writeFileSync(temp, text);
+  try {
+    retryBusy(() => fs.renameSync(temp, file));
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+// Adds `line` to `file` under shared.lock, and gives the text it had before. `missing` is its text
+// when it doesn't exist, if it may not.
+function appendShared(file, line, missing) {
+  return locked(() => {
+    const text = readShared(file, missing);
+    replaceShared(file, text + line + String.fromCharCode(10));
+    return text;
+  });
+}
+// Runs `change` holding shared.lock: a folder whose `owner` file names its holder ("<pid> <id>").
+// It appears whole: a folder with its owner already written is renamed into place, and a rename
+// onto a folder that isn't empty fails. Only its holder takes it away, unless the holder ended
+// without letting go: then the next caller does.
+function locked(change) {
+  const lock = path.join(__dirname, "shared.lock");
+  const mine = `${process.pid} ${unique()}`;
+  const draft = path.join(__dirname, `.shared.lock.${unique()}.tmp`);
+  fs.mkdirSync(draft);
+  fs.writeFileSync(path.join(draft, "owner"), mine);
+  const until = Date.now() + 60000;
+  // Its owner is read only now and then: on Windows, a folder with a file open in it can't be
+  // renamed, which would hold its holder up as it lets go.
+  let look = Date.now() + 500;
+  for (;;) {
+    try {
+      fs.renameSync(draft, lock);
+      break;
+    } catch (error) {
+      const held = ["EEXIST", "ENOTEMPTY"].includes(error.code) || busy(error);
+      if (!held || Date.now() > until) {
+        removeShared(draft);
+        throw held ? new Error(`shared.lock still held by ${ownerOf(lock)}`) : error;
+      }
+      if (Date.now() > look) {
+        breakIfAbandoned(lock);
+        look = Date.now() + 500;
+      }
+      sleep(2);
+    }
+  }
+  try {
+    return change();
+  } finally {
+    if (ownerOf(lock) === mine) {
+      const done = path.join(__dirname, `.shared.lock.${unique()}.done`);
+      retryBusy(() => fs.renameSync(lock, done));
+      removeShared(done);
+    }
+  }
+}
+function ownerOf(lock) {
+  return readShared(path.join(lock, "owner"), "");
+}
+// Takes `lock` away if its holder's process ended. What it moved aside is put back if it changed
+// hands since it was read, so a live holder keeps it.
+function breakIfAbandoned(lock) {
+  const holder = ownerOf(lock);
+  const pid = Number(holder.split(" ")[0]);
+  if (!(pid > 0) || alive(pid)) return;
+  const taken = path.join(__dirname, `.shared.lock.${unique()}.stale`);
+  try {
+    fs.renameSync(lock, taken);
+  } catch {
+    return;
+  }
+  if (ownerOf(taken) !== holder) {
+    try {
+      fs.renameSync(taken, lock);
+    } catch {}
+  }
+  removeShared(taken);
+}
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
 const args = process.argv.slice(2);
 const log = path.join(__dirname, "calls.jsonl");
-const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
+const state = JSON.parse(readShared(path.join(__dirname, "state.json")));
 const boss = process["env"].GH_TOKEN === "boss-token";
 const threads = boss ? state.bossThreads ?? state.threads : state.threads;
 // #7's merges are recorded without a number; other pull requests' with theirs. Only the boss
@@ -33,8 +170,7 @@ if (args[0] === "-C") {
   }
   if (state.pushRefusal && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
     const attempts = path.join(__dirname, "pushes");
-    const first = !fs.existsSync(attempts);
-    fs.appendFileSync(attempts, String(process.hrtime.bigint()) + String.fromCharCode(10));
+    const first = appendShared(attempts, String(process.hrtime.bigint()), "") === "";
     if (first || state.alwaysRefusePush) {
       if (state.moveHeadOnRefusal) {
         execFileSync("git", ["--git-dir", state.origin, "update-ref", ref, state.moveHeadOnRefusal]);
@@ -49,8 +185,8 @@ if (args[0] === "-C") {
   process.exit(status ?? 1);
 }
 
-const prior = fs.readFileSync(log, "utf8").split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
-const record = (call) => fs.appendFileSync(log, JSON.stringify(call) + String.fromCharCode(10));
+const prior = readShared(log).split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse);
+const record = (call) => appendShared(log, JSON.stringify(call));
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
 if (reruns && state.rerun) Object.assign(state, state.rerun);
