@@ -280,17 +280,23 @@ section is the source.
       servers run what they are sent;
     - rootless Podman's `/tmp/podman-run-$UID` and `/tmp/storage-run-$UID`, which it uses
       when the worker has no `XDG_RUNTIME_DIR`;
-    - the folders of the sockets `$SSH_AUTH_SOCK`, `$DOCKER_HOST` and `$CONTAINER_HOST` name;
+    - the folders of the sockets `$SSH_AUTH_SOCK`, `$DOCKER_HOST` and `$CONTAINER_HOST` name,
+      both where they are named and, through any link, where they really are;
     - `~/.ssh` (SSH's shared connections), `~/.gnupg` and `$GNUPGHOME` (gpg-agent), and
       Docker Desktop's (`~/.docker/desktop`, `~/.docker/run`), Colima's (`~/.colima`),
       Lima's (`~/.lima`) and Rancher Desktop's (`~/.rd`) folders;
+    - Docker Desktop's folders in WSL (`/mnt/wsl/docker-desktop`,
+      `/mnt/wsl/docker-desktop-bind-mounts`);
+    - the Nix and Guix daemons' socket folders (`/nix/var/nix/daemon-socket`,
+      `/var/guix/daemon-socket`), whose daemons build with the network;
     - LXD's (`/var/lib/lxd`, `/var/snap/lxd/common/lxd`) and Incus's (`/var/lib/incus`).
 
     A folder is hidden only if it exists when the hooks start, under its real path, and never
-    `/`, `/tmp` or a folder that holds the home folder, which the hooks read. Of `/run` the
-    sandbox keeps the links directly in it, so NixOS's and Guix's `/run/current-system` still
-    works, and, read-only, the drives mounted in `/run/media`, where the folders above stay
-    hidden. The hook's own `XDG_RUNTIME_DIR` is a private folder in the scratch folder.
+    `/`, `/tmp` or the home folder, which the hooks read. Of `/run` the sandbox keeps the
+    links directly in it, so NixOS's and Guix's `/run/current-system` still works. In a
+    folder it hides, it shows again, read-only, the drives mounted in `/run/media` and the
+    home folder (such as a home folder in `/run`), where the folders above stay hidden. The
+    hook's own `XDG_RUNTIME_DIR` is a private folder in the scratch folder.
     Abstract sockets belong to the network namespace, so none outside it is reachable. A hook
     **can still connect to** a Unix socket in any other folder, and some of those would let it
     out, such as a session bus `dbus-launch` started at a path in `/tmp`, an SSH shared
@@ -302,8 +308,8 @@ section is the source.
     virtual machine, such as WSL 2, they reach the host. Reading a network file system, or a
     folder mounted on demand (autofs, such as `/net`), contacts its server; user and group
     lookups through SSSD (`/var/lib/sss`) reach the directory server. Hooks that need a
-    hidden service, such as pre-commit's `docker` hooks or a display, fail, as do hooks that
-    need a file in a hidden folder.
+    hidden service, such as pre-commit's `docker` hooks, a display or the Nix daemon, fail, as
+    do hooks that need a file in a hidden folder.
   - **Seatbelt (macOS).** `(deny network*)` denies the network and Unix-socket connects
     alike. Writes are limited to the scratch folder and a few devices (`/dev/null`,
     `/dev/zero`, `/dev/dtracehelper`, the terminals `/dev/tty*` and `/dev/fd`). The profile
