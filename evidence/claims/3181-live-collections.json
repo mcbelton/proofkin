@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "LIVE-COLLECTIONS-3181",
+      "area": "web UI",
+      "claim": "The page reads the Inbox and the stand-in's queue, digest and log again on their collection events, not on a 20 s timer: it keeps each one's version, and an event reads only the collection it names, ?since=<version> with If-None-Match, once per event. It merges the items added, changed and removed by id in the list's order, keeps the endpoint's own fields, merges the queue's reactions, which a delta answers as a delta of their own, keeps the Inbox's snoozed requests among the others so a delta that removes one removes it, draws nothing again on a 304, reads nothing for an event it is up to date with, makes one more read for events that come during a read, reads the changes since once a first read ends if an event told of a newer version while it ran, and reads each once with since when the stream opens again. The digest, which is no list, is read with If-None-Match only (issue #3181).",
+      "tests": [
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order",
+        "ui::the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer",
+        "ui::an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed"
+      ]
+    },
+    {
+      "id": "SLOW-PANELS-3181",
+      "area": "web UI",
+      "claim": "Every 5 minutes while the tab shows, and never while it is hidden, the page reads the health panel (/api/ops) and the machine invites only while their card shows, asks for the GitHub, Tracker and Remote access cards, and reads with If-None-Match the parts no collection event follows (issue #3181).",
+      "tests": [
+        "ui::the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer",
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order"
+      ]
+    }
+  ]
+}

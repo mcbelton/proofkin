@@ -2,7 +2,7 @@ use super::cached::{Cached, Refresh};
 use super::*;
 
 /// How long the health dashboard's state is answered before a request works it out again: the
-/// page asks every 20 s while it shows.
+/// page asks on each `ops` event, and every 5 minutes while it shows (#3181).
 const OPS_MAX_AGE: Duration = Duration::from_secs(15);
 
 /// The health dashboard's state, kept (#3180): [`ops_json`] works it out on a blocking thread,

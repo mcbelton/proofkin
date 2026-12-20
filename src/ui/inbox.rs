@@ -25,13 +25,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::inbox_changes::Listing;
 use super::standin::{list, object, only, refused, text};
+use super::versioned::Since;
 use super::{ApiError, AppState, Shared, internal};
 use crate::audit::AuditLog;
 use crate::inbox::actions::{
@@ -92,28 +95,78 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 /// apart (`snoozed`, #2621). Each source says whether it is on, when it last looked and why
 /// that look failed (`sources`, see [`sources_json`]), so a source that can't be read never
 /// shows as an empty Inbox.
-pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+///
+/// The requests are a collection with a version (#3181, see [`super::versioned`] and
+/// [`super::inbox_changes`]): `?since=<version>` answers only the requests added, changed and
+/// removed since, with the other fields as they are now, and `If-None-Match` with the answer's
+/// `ETag` answers `304 Not Modified` while nothing changed. Each change also tells the open
+/// pages on `/api/events`, in an event of type `collection` named `inbox`.
+pub(super) async fn list_requests(
+    State(s): State<AppState>,
+    Query(query): Query<Since>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let since = query.version()?;
+    let turn = s.inbox_changes.turn();
     let profile = owners(&s)?;
-    let requests = Requests::load(&profile).map_err(failed)?;
-    let domain = inbox::sources::mail::domain(&profile);
+    let answer = s.inbox_changes.sync(turn, listing(&profile)?, since);
+    if let Some(event) = answer.event.clone() {
+        s.send(event);
+    }
+    if let Some(res) = answer.reading.not_modified(&headers) {
+        return Ok(res);
+    }
+    Ok(answer.reading.respond(answer.body()))
+}
+
+/// Reads the Inbox now and tells the open pages what changed since its last read (see
+/// [`super::inbox_changes`]). Answers why it couldn't read it.
+pub(super) fn sync(s: &AppState) -> Result<(), String> {
+    let turn = s.inbox_changes.turn();
+    let read = owners(s).and_then(|profile| listing(&profile));
+    let listing = read.map_err(|(_, Json(e))| e["error"].as_str().unwrap_or("").to_owned())?;
+    if let Some(event) = s.inbox_changes.sync(turn, listing, None).event {
+        s.send(event);
+    }
+    Ok(())
+}
+
+/// A route changed a request: the open pages hear of it now, not at the watch's next look.
+fn changed(s: &AppState) {
+    if let Err(why) = sync(s) {
+        eprintln!("Inbox: reading its changes failed: {why}");
+    }
+}
+
+/// The Inbox as [`list_requests`] answers it: each request, in the Inbox's order, and the
+/// answer's other fields.
+fn listing(profile: &Profile) -> Result<Listing, ApiError> {
+    let requests = Requests::load(profile).map_err(failed)?;
+    let domain = inbox::sources::mail::domain(profile);
     let now = crate::runs::unix_now();
-    let (snoozed, shown): (Vec<_>, Vec<_>) = view::sorted(&requests.requests)
+    let items: Vec<(String, Value)> = view::sorted(&requests.requests)
         .into_iter()
-        .partition(|request| request.snoozed_at(now).is_some());
-    let json = |request: &inbox::Request| view::request_json(request, false, domain.as_deref());
-    let listed: Vec<Value> = shown.into_iter().map(json).collect();
-    let snoozed: Vec<Value> = snoozed.into_iter().map(json).collect();
+        .map(|request| {
+            let json = view::request_json(request, false, domain.as_deref());
+            (request.id.clone(), json)
+        })
+        .collect();
+    let snooze_ends = requests
+        .requests
+        .iter()
+        .filter_map(|request| request.snoozed_at(now)?.until)
+        .min();
     let counts = view::counts(&requests.requests, now);
-    let (sources, sources_error) = sources_json(&profile);
-    let on = inbox_on(&profile)?;
-    let status = triage::status::TriageStatus::load(&profile).map_err(failed)?;
+    let (sources, sources_error) = sources_json(profile);
+    let on = inbox_on(profile)?;
+    let status = triage::status::TriageStatus::load(profile).map_err(failed)?;
     let triage_error = status
         .failed
         .as_ref()
         .map(|failure| json!({ "error": failure.error, "at_ms": failure.at.saturating_mul(1000) }));
     // A catalog that can't be read leaves the verdicts only, with why (`kinds_error`, secrets
     // redacted): the list still loads.
-    let (catalogs, kinds_error) = match triage::Catalogs::load(&profile) {
+    let (catalogs, kinds_error) = match triage::Catalogs::load(profile) {
         Ok(catalogs) => (catalogs, None),
         Err(e) => (
             triage::Catalogs::default(),
@@ -126,19 +179,26 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
         .map(|action| action.kind.as_str())
         .chain(triage::VERDICT_KINDS)
         .collect();
-    Ok(Json(json!({
-        "on": on,
-        "requests": listed,
-        "counts": counts,
-        "tallies": triage::tallies(&requests),
-        "untriaged": status.untriaged(on),
-        "triage_error": triage_error,
-        "kinds": kinds,
-        "kinds_error": kinds_error,
-        "snoozed": snoozed,
-        "sources": sources,
-        "sources_error": sources_error,
-    })))
+    let fields: Map<String, Value> = [
+        ("on", json!(on)),
+        ("counts", json!(counts)),
+        ("tallies", json!(triage::tallies(&requests))),
+        ("untriaged", json!(status.untriaged(on))),
+        ("triage_error", json!(triage_error)),
+        ("kinds", json!(kinds)),
+        ("kinds_error", json!(kinds_error)),
+        ("sources", json!(sources)),
+        ("sources_error", json!(sources_error)),
+    ]
+    .into_iter()
+    .map(|(field, value)| (field.to_owned(), value))
+    .collect();
+    Ok(Listing {
+        items,
+        fields,
+        snooze_ends,
+        handled: super::inbox_changes::handled(profile),
+    })
 }
 
 /// Each of the Inbox's sources (#2621), in the order they look: `{source, name, on,
@@ -224,6 +284,7 @@ fn change_request(
         Ok(requests.clone())
     })
     .map_err(|e| refused("id", format!("{e:#}")))?;
+    changed(s);
     let Some(request) = requests.get(id) else {
         return Err(no_request(id));
     };
@@ -345,6 +406,7 @@ pub(super) async fn bulk(
         Ok(results)
     })
     .map_err(failed)?;
+    changed(&s);
     Ok(Json(json!({ "results": results })))
 }
 
@@ -1839,6 +1901,277 @@ mod tests {
             gone["error"],
             "the handler \"deploy\" can't be brought back: a removed handler can be for 10 \
              minutes"
+        );
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// A UI server for `profile`'s owner, and its agent.
+    async fn serve(home: &std::path::Path, profile: Profile) -> (super::super::UiServer, Agent) {
+        let mut config = AgentConfig::new("owner", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: home.to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        (server, agent)
+    }
+
+    /// Adds a request to `profile`'s Inbox as a source's look would, outside the web UI's
+    /// routes, with a text of about 1,500 characters; answers its ID.
+    fn arrive(profile: &Profile, n: usize) -> String {
+        let now = crate::runs::unix_now();
+        let arrived = inbox::Arrived {
+            id: format!("note-{n}"),
+            at: now,
+            sender: inbox::Sender {
+                id: "ada@example.com".into(),
+                name: "Ada".into(),
+            },
+            place: "contoso-labs/widgets".into(),
+            subject: format!("Widget part {n}"),
+            text: format!(
+                "Please look at widget part {n}. {}",
+                "Details. ".repeat(160)
+            ),
+            ..Default::default()
+        };
+        let item = inbox::Item::keep(inbox::Source::Github, arrived, now);
+        Requests::update(profile, |requests| Ok(requests.add(item).id().to_owned())).unwrap()
+    }
+
+    /// `GET /api/inbox` with `since`, and `If-None-Match` set to `etag`: its status, `ETag`,
+    /// body and the body's length.
+    async fn read_inbox(
+        s: &AppState,
+        since: Option<u64>,
+        etag: Option<&str>,
+    ) -> (StatusCode, String, Value, usize) {
+        let query: Since =
+            serde_json::from_value(json!({ "since": since.map(|v| v.to_string()) })).unwrap();
+        let mut headers = HeaderMap::new();
+        if let Some(etag) = etag {
+            headers.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
+        }
+        let res = list_requests(State(s.clone()), Query(query), headers)
+            .await
+            .unwrap();
+        let status = res.status();
+        let tag = res.headers()[axum::http::header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, tag, body, bytes.len())
+    }
+
+    /// The next `collection` event of the Inbox the open pages hear.
+    async fn inbox_event(events: &mut tokio::sync::broadcast::Receiver<String>) -> Value {
+        let next = async {
+            loop {
+                match events.recv().await {
+                    Ok(msg) => {
+                        let msg: Value = serde_json::from_str(&msg).unwrap();
+                        if msg["type"] == "collection" && msg["collection"] == "inbox" {
+                            return msg;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("the events ended: {e}"),
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), next)
+            .await
+            .expect("an Inbox event within 20 s")
+    }
+
+    fn ids(list: &Value) -> Vec<&str> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().or_else(|| v["id"].as_str()).unwrap())
+            .collect()
+    }
+
+    /// #3181: a request a source adds outside the web UI's routes is one event naming it, and
+    /// `GET /api/inbox?since=` answers that request alone, not the whole Inbox; one removed
+    /// likewise. The answer's `ETag` is the Inbox's version: `If-None-Match` with it answers
+    /// `304 Not Modified` until a request changes, with or without `since`.
+    #[tokio::test]
+    async fn a_new_inbox_request_is_one_event_and_a_since_answer_of_that_request_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let first: Vec<String> = (0..10).map(|n| arrive(&profile, n)).collect();
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+        let mut events = s.tx.subscribe();
+
+        let (status, etag, whole, whole_len) = read_inbox(&s, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let version = whole["version"].as_u64().unwrap();
+        assert_eq!(etag, format!("W/\"inbox-{version}\""));
+        assert_eq!(
+            (&whole["collection"], &whole["full"]),
+            (&json!("inbox"), &json!(true))
+        );
+        assert_eq!(whole["requests"].as_array().unwrap().len(), 10);
+        assert_eq!(whole["snoozed"], json!([]));
+        assert_eq!(whole["counts"]["new"], 10, "the other fields as before");
+        for since in [None, Some(version)] {
+            let (status, same, body, _) = read_inbox(&s, since, Some(&etag)).await;
+            assert_eq!(
+                (status, same, body),
+                (StatusCode::NOT_MODIFIED, etag.clone(), Value::Null)
+            );
+        }
+        let (_, _, current, _) = read_inbox(&s, Some(version), None).await;
+        assert_eq!(
+            (&current["added"], &current["changed"], &current["removed"]),
+            (&json!([]), &json!([]), &json!([]))
+        );
+
+        let new = arrive(&profile, 10);
+        let event = inbox_event(&mut events).await;
+        assert_eq!(event["version"], json!(version + 1));
+        assert_eq!(event["changes"], json!([{ "id": new, "kind": "added" }]));
+        assert_eq!(event["truncated"], false);
+        let (status, _, stale, _) = read_inbox(&s, Some(version), Some(&etag)).await;
+        assert_eq!(status, StatusCode::OK, "changed: no longer 304");
+        assert_eq!(stale["full"], false);
+        assert_eq!(ids(&stale["added"]), [new.as_str()]);
+        assert_eq!(
+            (&stale["changed"], &stale["removed"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(stale["counts"]["new"], 11);
+        assert_eq!((stale.get("requests"), stale.get("items")), (None, None));
+        let (_, _, _, delta_len) = read_inbox(&s, Some(version), None).await;
+        assert!(
+            delta_len * 4 < whole_len,
+            "one request's data, not the whole Inbox's: {delta_len} of {whole_len} bytes"
+        );
+
+        Requests::update(&profile, |requests| {
+            requests.requests.retain(|request| request.id != first[3]);
+            Ok(())
+        })
+        .unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(
+            event["changes"],
+            json!([{ "id": first[3], "kind": "removed" }])
+        );
+        let (_, _, gone, _) = read_inbox(&s, Some(version + 1), None).await;
+        assert_eq!(gone["version"], json!(version + 2));
+        assert_eq!(gone["removed"], json!([first[3]]));
+        assert_eq!((&gone["added"], &gone["changed"]), (&json!([]), &json!([])));
+        let (_, _, both, _) = read_inbox(&s, Some(version), None).await;
+        assert_eq!(
+            (ids(&both["added"]), ids(&both["removed"])),
+            (vec![new.as_str()], vec![first[3].as_str()])
+        );
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// #3181: a route that changes a request tells the open pages at once, and a snooze that
+    /// ends is a change too, as the request comes back to the list: `?since=` answers it
+    /// changed, no longer snoozed.
+    #[tokio::test]
+    async fn inbox_routes_and_snoozes_that_end_tell_the_pages_what_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let (one, two) = (arrive(&profile, 1), arrive(&profile, 2));
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+        let mut events = s.tx.subscribe();
+        let (_, _, whole, _) = read_inbox(&s, None, None).await;
+        let version = whole["version"].as_u64().unwrap();
+
+        let _ = ignore(State(s.clone()), Path(one.clone())).await.unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(event["changes"], json!([{ "id": one, "kind": "changed" }]));
+        let (_, _, ignored, _) = read_inbox(&s, Some(version), None).await;
+        assert_eq!(ids(&ignored["changed"]), [one.as_str()]);
+        assert_eq!(ignored["changed"][0]["state"], "ignored");
+        assert_eq!(ignored["counts"]["ignored"], 1);
+
+        let until = now_ms() + 1_000;
+        let body = json!({ "action": "snooze", "ids": [two], "until": until });
+        let _ = bulk(State(s.clone()), Json(body)).await.unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(event["changes"], json!([{ "id": two, "kind": "changed" }]));
+        let snoozed_at = event["version"].as_u64().unwrap();
+        let (_, _, legacy, _) = read_inbox(&s, None, None).await;
+        assert_eq!(ids(&legacy["snoozed"]), [two.as_str()]);
+
+        let event = inbox_event(&mut events).await;
+        assert_eq!(
+            event["changes"],
+            json!([{ "id": two, "kind": "changed" }]),
+            "the snooze ended"
+        );
+        let (_, _, back, _) = read_inbox(&s, Some(snoozed_at), None).await;
+        assert_eq!(ids(&back["changed"]), [two.as_str()]);
+        assert_eq!(back["changed"][0]["snoozed"], Value::Null);
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// #3181: what the handlers did (`/api/inbox/runs` and `/api/inbox/follows`, which have no
+    /// event of their own) moves the Inbox's version with no request listed, so the open pages
+    /// read them again at once, not at their 5-minute refresh: a run a handler records outside
+    /// the web UI's routes is one event, and the old `ETag` no longer answers 304.
+    #[tokio::test]
+    async fn a_handlers_new_run_moves_the_inbox_version_so_pages_read_the_runs_again() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        arrive(&profile, 1);
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+        let mut events = s.tx.subscribe();
+        let (_, etag, whole, _) = read_inbox(&s, None, None).await;
+        let version = whole["version"].as_u64().unwrap();
+
+        std::fs::write(Runs::path(&profile), r#"{"runs":[]}"#).unwrap();
+        let event = inbox_event(&mut events).await;
+        assert_eq!(
+            (&event["version"], &event["changes"], &event["truncated"]),
+            (&json!(version + 1), &json!([]), &json!(false))
+        );
+        let (status, _, since, _) = read_inbox(&s, Some(version), Some(&etag)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the old version's ETag no longer matches"
+        );
+        assert_eq!(
+            (&since["added"], &since["changed"], &since["removed"]),
+            (&json!([]), &json!([]), &json!([]))
         );
         drop(server);
         agent.shutdown().await;

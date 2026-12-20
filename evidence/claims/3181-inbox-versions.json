@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-SINCE-3181",
+      "area": "web UI",
+      "claim": "GET /api/inbox is the versioned collection inbox: ?since=<version> answers only the requests added, changed and removed since, with the Inbox's other fields as they are now, so one new request moves that request's data, not the whole Inbox; If-None-Match with the answer's ETag (the Inbox's version) answers 304 Not Modified until a request changes, with or without since; with no since it answers the whole Inbox as before, in requests and snoozed (issue #3181).",
+      "tests": [
+        "lib::ui::inbox::a_new_inbox_request_is_one_event_and_a_since_answer_of_that_request_alone",
+        "lib::ui::inbox_changes::each_read_records_the_requests_that_changed_since_the_last_one"
+      ]
+    },
+    {
+      "id": "INBOX-EVENTS-3181",
+      "area": "web UI",
+      "claim": "Each change to the Inbox's requests sends one /api/events collection event naming the inbox, its new version and each request added, changed or removed, wherever the change was made: a source's look or a command outside the web UI (found by watching the Inbox's files while a page listens), a route such as ignore or bulk snooze (at once), or a snooze that ends; a change to the answer's other fields alone (sources, kinds), or to what the handlers did (their runs and follows, which the page reads with the Inbox), moves the version with no request listed, and an older read never moves it back (issue #3181).",
+      "tests": [
+        "lib::ui::inbox::a_new_inbox_request_is_one_event_and_a_since_answer_of_that_request_alone",
+        "lib::ui::inbox::inbox_routes_and_snoozes_that_end_tell_the_pages_what_changed",
+        "lib::ui::inbox::a_handlers_new_run_moves_the_inbox_version_so_pages_read_the_runs_again",
+        "lib::ui::inbox_changes::each_read_records_the_requests_that_changed_since_the_last_one",
+        "lib::ui::versioned::fields_changed_moves_the_version_with_no_item_listed"
+      ]
+    }
+  ]
+}

@@ -75,6 +75,7 @@ mod ideas;
 mod idempotency;
 mod images;
 mod inbox;
+mod inbox_changes;
 mod invites;
 mod kept_tasks;
 mod knowledge_shares;
@@ -120,10 +121,14 @@ mod standin_learning;
 mod standin_listening;
 mod standin_setup;
 mod standin_sources;
+mod standin_versions;
 mod start;
 mod tasks;
 mod tools;
 mod tunnel;
+// The Inbox and stand-in collections use it; some of its helpers are not wired up yet (#3181).
+#[allow(dead_code)]
+mod versioned;
 mod watchers;
 mod workers;
 mod workiq;
@@ -818,6 +823,8 @@ struct Shared {
     workiq_chat: Arc<tokio::sync::Mutex<()>>,
     /// The owner's kept chat conversations' answers coming (see [`chats`]).
     chats: chats::Chats,
+    /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).
+    standin_versions: standin_versions::Versions,
     tasks: Mutex<Vec<TaskView>>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
     /// bring back (#2672).
@@ -916,6 +923,9 @@ struct Shared {
     github_asked: Mutex<BTreeSet<PathBuf>>,
     /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
     tracker_state: cached::Cached<github::TrackerFound>,
+    /// The Inbox's version and its last read, which `GET /api/inbox?since=` answers from and
+    /// whose changes go to the open pages (#3181, see [`inbox_changes`]).
+    inbox_changes: inbox_changes::InboxChanges,
 }
 
 #[derive(Clone)]
@@ -1972,6 +1982,8 @@ async fn start_inner(
         tokio::task::spawn_blocking(move || index.build());
     }
     let start_steps = start::kept(info.profile.clone());
+    // Where the collections the page keeps in step keep their versions across restarts (#3181).
+    let versions_dir = info.profile.dir.join("collection-versions");
     let shared = Arc::new_cyclic(|me| Shared {
         agent,
         trust_edits: Mutex::new(()),
@@ -1987,6 +1999,7 @@ async fn start_inner(
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
         chats: chats::Chats::default(),
+        standin_versions: standin_versions::Versions::kept_in(&versions_dir),
         tasks: Mutex::new(tasks),
         cleared: Mutex::default(),
         squads: Mutex::new(squads),
@@ -2032,6 +2045,7 @@ async fn start_inner(
         github_state: github_kept,
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
+        inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -2075,7 +2089,10 @@ async fn start_inner(
     fix_main::start(&shared);
     // The plans the owner's Inbox handlers propose are drafted and started here.
     inbox::serve_plans(&shared);
+    // The open pages hear of each change to the Inbox's requests, wherever it was made.
+    inbox_changes::watch(&shared);
     chats::watch(&shared);
+    standin_versions::watch(&shared);
     watch_workers(&shared);
     capacity::watch(&shared);
     keep_clones_current(&shared);
