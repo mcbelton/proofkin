@@ -2,7 +2,10 @@
 
 When main fails, the repository's workflows open an issue labeled `P0` (#1877): "CI is failing
 on main", "Windows CI is failing on main", "UX check is failing on main". They comment on it
-when main fails again, and close it once main passes. With **Fix main first** on (the default
+when main fails again, and close it once main passes. A job GitHub cancelled on main because it
+ran past its time limit counts as a failure there: its line in the issue says it was
+`cancelled after running past its time limit`, followed by `GitHub kept its log: yes` or `no`
+(#3120). With **Fix main first** on (the default
 for a boss, see [The setting](#the-setting)), the boss takes these issues as urgent work: it
 tells a flaky test from a real break, and drafts and starts the plan that fixes it, ahead of
 feature work.
@@ -93,8 +96,9 @@ issue that links a run of the repository that failed on its default branch:
    has a newer run of that workflow, on the failing commit or an earlier one, that passed, that
    answers it.
 3. Otherwise the boss re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
-   waits for the result. It re-runs only a run whose latest attempt failed: never one that
-   passed or still runs. If GitHub refuses because a re-run already runs (HTTP 403, *This
+   waits for the result. It re-runs only a run whose latest attempt failed, or whose job GitHub
+   cancelled after it ran past its time limit (see
+   [A job GitHub cancelled](#a-job-github-cancelled)): never one that passed or still runs. If GitHub refuses because a re-run already runs (HTTP 403, *This
    workflow is already running*), that is no verdict: the boss waits for that re-run, as in 1.
    Nor is a failure that may pass: a server error (5xx), a rate limit, a timeout or a failed
    connection. The boss tries again at its next look, which finds the attempt if GitHub started
@@ -109,6 +113,23 @@ issue that links a run of the repository that failed on its default branch:
   why each test fails without a change (a race, a lost wake-up, a hang, an order between tests
   or state they share) and fixes that cause. It never raises a timeout or adds a retry.
 
+**GitHub's failure** (#3120): when GitHub cancels a job after it ran past its time limit,
+report-failure says so in the issue: a line with *cancelled after running past its time limit*
+(naming the job: *Job `test` was cancelled after running past its time limit.*),
+then the line `GitHub kept its log: yes` or `GitHub kept its log: no`. An issue with such a job
+and no *Failing tests* is GitHub's failure, not the tests':
+
+- the take comment names the jobs GitHub cancelled and whether it kept their logs, and the boss
+  re-runs the run's failed jobs once, though the run ended cancelled, not failed;
+- if the re-run (or a newer run, as in 2 above) passes, the boss comments **GitHub's failure**
+  on the issue and closes it. It labels nothing `flaky`, drafts no plan and holds no merge; the
+  feed says *Fix main first: acme/app#7 was GitHub's failure, not the tests', so the boss closed
+  it…*, and the audit log records it;
+- if the re-run fails again, the issue is **Real**, below.
+
+An issue that names failing tests as well as such a job is a test failure: it is triaged as
+**Flaky** or **Real**, as before.
+
 **Real** (the re-run, whoever started it, failed again): the boss comments so, and drafts a plan
 at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing
 tests* list), the failing commit, the last commit main passed on (that of the newest run of the
@@ -117,6 +138,20 @@ goal asks to be named `find`, finds which merge broke main by testing the merges
 and ends its result with the line `Broke main: #N`. Then the plan fixes the break forward, in a
 pull request. It doesn't revert a pull request on its own: a revert is the owner's to decide
 (see [The revert](#the-revert)).
+
+### A job GitHub cancelled
+
+GitHub cancels a job that runs past its time limit, as when its runner stopped answering
+(#3120). Such a job isn't a failure, so on `main` (a push, the nightly run or a run by hand)
+the `ci`, `windows` and `ux` workflows report it like one: `report-failure` opens or updates
+the issue, saying the job was cancelled after running past its time limit, and whether GitHub
+kept its log. Runs on `main` don't cancel each other, so there a cancelled job is either
+GitHub's time limit or a person. A job a person cancelled is not reported: GitHub's annotation
+"exceeded the maximum execution time" tells the two apart, and without it no issue opens.
+
+The boss re-runs such a job once, as in step 3. Since no test failed, a re-run that passes is
+not **Flaky** as above: the issue gets no `flaky` label and no plan, and just closes. The boss
+drafts a plan, as for **Real**, only if the re-run fails too.
 
 **Recovered**: before the boss calls a failure real, and again right before it drafts the plan,
 it reads the completed runs of the same workflow on main. Newer means on a commit that comes

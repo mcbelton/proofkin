@@ -35,8 +35,11 @@
 //!   attempt if GitHub started it. Only a definitive refusal makes the issue real. Passed, the
 //!   issue is **flaky**: the boss says so on it with the run, labels it `flaky`, removes `P0`,
 //!   and drafts a plan at priority high that makes each failing test deterministic, finding why
-//!   it fails without a change, never raising a timeout or adding a retry. Failed again, it is a
-//!   **real** break: the boss drafts an urgent plan that names the failing tests, the failing
+//!   it fails without a change, never raising a timeout or adding a retry. An issue whose text
+//!   reports only jobs GitHub cancelled after they ran past its time limit, naming no failing
+//!   test, is **GitHub's failure** when its re-run passes (#3120): the boss closes it with no
+//!   `flaky` label and no plan. Its run's cancelled attempt counts as failed. Failed again, it
+//!   is a **real** break: the boss drafts an urgent plan that names the failing tests, the failing
 //!   commit, the last commit main passed on and the pull requests merged between; its first step
 //!   finds the merge that broke main by testing the merges in that range, then it fixes the
 //!   break forward. Before it calls a failure real, and again right before it drafts that plan,
@@ -129,6 +132,12 @@ pub const VIA: &str = "Fix main first";
 const REAL: &str = "**Real**: ";
 /// How the comment that closes an issue whose failure main recovered from starts.
 const RECOVERED: &str = "**Recovered**: ";
+/// How the comment that closes an issue whose only failure was GitHub's starts (#3120).
+const GITHUBS: &str = "**GitHub's failure**: ";
+/// How report-failure says GitHub cancelled a job after it ran past its time limit (#3120), on a
+/// line that a line saying whether GitHub kept its log ([`KEPT_LOG`]) follows.
+const PAST_TIME_LIMIT: &str = "cancelled after running past its time limit";
+const KEPT_LOG: &str = "GitHub kept its log:";
 /// The most failing tests and merged pull requests a plan's goal names, and the most characters
 /// of failing tests, which keeps the goal within [`crate::plan_draft::MAX_GOAL`].
 const MAX_TESTS: usize = 20;
@@ -203,6 +212,22 @@ pub enum Verdict {
     /// workflow on the default branch, on a later commit, passed (see [`recovered`]). The boss
     /// closed the issue; it gets no plan and holds no merge.
     Recovered,
+    /// GitHub's failure, not the tests' (#3120): the issue reports only jobs GitHub cancelled
+    /// after they ran past its time limit, as when their runner stopped answering, and they
+    /// passed when run again with no change. The boss closed the issue: it gets no plan, no
+    /// `flaky` label, and holds no merge.
+    GithubFailure,
+}
+
+/// A job report-failure said GitHub cancelled after it ran past its time limit (#3120).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancelled {
+    /// Its name, as the issue's line names it in backticks: empty when it names none, or one
+    /// that isn't plain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job: String,
+    /// Whether GitHub kept its log.
+    pub log: bool,
 }
 
 /// What a plan for a broken main names (all checked as they come from GitHub: test ids, commit
@@ -275,6 +300,11 @@ pub struct Taken {
     pub rerun: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<Break>,
+    /// The jobs its text says GitHub cancelled after they ran past its time limit (#3120): its
+    /// run's cancelled attempt counts as failed, and with no failing test named, a re-run that
+    /// passes makes it GitHub's failure, not a flaky one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<Cancelled>,
     /// The issue whose plan takes this failure into account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<u64>,
@@ -306,6 +336,16 @@ pub struct Taken {
     /// took it, or refreshed its marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acted_ms: Option<u64>,
+}
+
+impl Taken {
+    /// Whether its run failed only for GitHub's reasons, as its text says (#3120): it names jobs
+    /// GitHub cancelled after they ran past its time limit, and no failing test. One that names
+    /// failing tests too is triaged as a test failure, flaky if its re-run passes, as a CI-fix
+    /// round re-runs GitHub's failures only when no other check failed (#1267).
+    fn githubs_only(&self) -> bool {
+        !self.cancelled.is_empty() && self.facts.as_ref().is_none_or(|f| f.tests.is_empty())
+    }
 }
 
 /// The `P0` issues the boss took in a repository, by number, and the open ones another agent of
@@ -463,6 +503,66 @@ fn failing_tests(body: &str) -> Vec<String> {
         })
         .take(MAX_TESTS)
         .collect()
+}
+
+/// The jobs an issue's text says GitHub cancelled after they ran past its time limit (#3120):
+/// each line that says [`PAST_TIME_LIMIT`] and that a line saying whether GitHub kept its log
+/// follows (`GitHub kept its log: yes` or `no`). The job is the last plain name in backticks
+/// before those words, if any.
+fn cancelled_jobs(body: &str) -> Vec<Cancelled> {
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let mut cancelled = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let Some(said) = line.find(PAST_TIME_LIMIT) else {
+            continue;
+        };
+        let kept = lines[at + 1..]
+            .iter()
+            .find(|next| !next.is_empty())
+            .and_then(|next| next.strip_prefix(KEPT_LOG))
+            .map(|kept| kept.trim().trim_end_matches('.').to_ascii_lowercase());
+        let log = match kept.as_deref() {
+            Some("yes") => true,
+            Some("no") => false,
+            _ => continue,
+        };
+        let job = line[..said]
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|name| {
+                !name.trim().is_empty()
+                    && name.len() <= 100
+                    && name.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, ' ' | '_' | '-' | '.' | '/' | '(' | ')')
+                    })
+            })
+            .last()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        cancelled.push(Cancelled { job, log });
+    }
+    cancelled
+}
+
+/// The jobs GitHub cancelled after they ran past its time limit, in words: "`test` (GitHub kept
+/// no log)".
+fn cancelled_words(cancelled: &[Cancelled]) -> String {
+    cancelled
+        .iter()
+        .map(|c| {
+            let job = if c.job.is_empty() {
+                "a job".to_owned()
+            } else {
+                format!("`{}`", c.job)
+            };
+            let log = if c.log { "kept its log" } else { "kept no log" };
+            format!("{job} (GitHub {log})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A commit hash as GitHub gives it, if it is one.
@@ -820,6 +920,7 @@ impl Intake<'_> {
                 tests: failing_tests(&issue.body),
                 ..Break::default()
             }),
+            cancelled: cancelled_jobs(&issue.body),
             joined: None,
             plan: None,
             problem: None,
@@ -856,7 +957,10 @@ impl Intake<'_> {
         else {
             return Ok(None);
         };
-        Ok(self.failed_attempt(repo, &run).await?.map(|_| run.id))
+        Ok(self
+            .failed_attempt(repo, &run, !cancelled_jobs(body).is_empty())
+            .await?
+            .map(|_| run.id))
     }
 
     /// Takes taken issue `number` of `repo` as far as it can go now, while this agent acts on it
@@ -913,8 +1017,8 @@ impl Intake<'_> {
                 }
                 self.plan(repo, number).await
             }
-            // Closed as main recovered: nothing is left to do.
-            Verdict::Recovered => Ok(()),
+            // Closed as main recovered, or as GitHub's failure: nothing is left to do.
+            Verdict::Recovered | Verdict::GithubFailure => Ok(()),
             Verdict::Real | Verdict::Urgent if !taken.open => Ok(()),
             // Urgent work, not a break of main: a plan of its own.
             Verdict::Urgent => self.plan(repo, number).await,
@@ -941,7 +1045,9 @@ impl Intake<'_> {
     /// [`recovered`]), or a newer run of its workflow that passed on its commit or an earlier
     /// one; else the run's failed jobs are re-run once, and the re-run answers it. GitHub
     /// refusing that re-run because one already runs is no verdict: that one answers. Before it
-    /// calls the failure real, it reads main again: recovered since, the issue is recovered.
+    /// calls the failure real, it reads main again: recovered since, the issue is recovered. An
+    /// issue that reports only jobs GitHub cancelled after they ran past its time limit
+    /// ([`Taken::githubs_only`]) that passes so is GitHub's failure, not flaky (#3120).
     async fn triage(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -955,7 +1061,10 @@ impl Intake<'_> {
         // says.
         let failed = match taken.rerun {
             Some(attempt) => Some(attempt),
-            None => self.failed_attempt(repo, &run).await?,
+            None => {
+                let cancelled = !taken.cancelled.is_empty();
+                self.failed_attempt(repo, &run, cancelled).await?
+            }
         };
         // What main says now, once read (see [`Intake::main_now`]).
         let mut now: Option<MainNow> = None;
@@ -992,6 +1101,9 @@ impl Intake<'_> {
         let Some((mut verdict, mut answer)) = found else {
             return Ok(());
         };
+        if verdict == Verdict::Flaky && taken.githubs_only() {
+            verdict = Verdict::GithubFailure;
+        }
         let mut facts = taken.facts.clone().unwrap_or_default();
         facts.run = Some(run.id);
         facts.run_url = Some(run.url.clone());
@@ -1027,14 +1139,21 @@ impl Intake<'_> {
     }
 
     /// The attempt `run` of `repo`, as GitHub gives it at its latest attempt, failed on: its
-    /// first attempt that ended failing, none while none did.
-    async fn failed_attempt(&self, repo: &str, run: &Run) -> Result<Option<u32>> {
+    /// first attempt that ended failing, none while none did. With `cancelled`, its issue says
+    /// GitHub cancelled a job after it ran past its time limit (#3120), and an attempt GitHub
+    /// cancelled ended failing too: main's runs don't cancel each other.
+    async fn failed_attempt(&self, repo: &str, run: &Run, cancelled: bool) -> Result<Option<u32>> {
         for attempt in 1..run.attempt {
-            if self.gh.attempt(repo, run.id, attempt).await?.failed() {
+            if self
+                .gh
+                .attempt(repo, run.id, attempt)
+                .await?
+                .ended_failing(cancelled)
+            {
                 return Ok(Some(attempt));
             }
         }
-        Ok(run.failed().then_some(run.attempt))
+        Ok(run.ended_failing(cancelled).then_some(run.attempt))
     }
 
     /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue `number`,
@@ -1056,11 +1175,16 @@ impl Intake<'_> {
         match self.gh.rerun_failed(repo, run.id).await {
             Ok(Rerun::Started) => {
                 self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
+                let tell = if self.taken(repo, number).is_some_and(|t| t.githubs_only()) {
+                    "GitHub's failure"
+                } else {
+                    "a flaky test"
+                };
                 self.boss.tell(
                     "info",
                     &format!(
                         "Fix main first: re-running the failed jobs of run {} of {repo} once, to \
-                         tell a flaky test from a real break ({repo}#{number}): {}",
+                         tell {tell} from a real break ({repo}#{number}): {}",
                         run.id, run.url
                     ),
                 );
@@ -1136,7 +1260,7 @@ impl Intake<'_> {
 
     /// Says what the triage of issue `number` found: on the issue, in the feed and in the
     /// audit log, while this agent still holds the issue (see [`Intake::still_holds`]). A
-    /// recovered issue is closed first.
+    /// recovered issue, or GitHub's failure, is closed first.
     async fn tell_verdict(&mut self, repo: &str, number: u64, verdict: Verdict) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -1174,12 +1298,25 @@ impl Intake<'_> {
                 ),
                 FixMainEvent::Recovered,
             ),
+            Verdict::GithubFailure => (
+                format!(
+                    "{GITHUBS}{answer}, with no change. GitHub cancelled {} after running past \
+                     its time limit, and no test failed, so main isn't broken. The boss closes \
+                     this issue: it drafts no plan and labels nothing `{FLAKY}`.",
+                    cancelled_words(&taken.cancelled)
+                ),
+                format!(
+                    "Fix main first: {repo}#{number} was GitHub's failure, not the tests', so the \
+                     boss closed it, drafting no plan: {answer}"
+                ),
+                FixMainEvent::GithubFailure,
+            ),
         };
         // Another agent's take may have come first, listed late: that one tells.
         if !self.still_holds(repo, number).await? {
             return Ok(());
         }
-        if verdict == Verdict::Recovered {
+        if matches!(verdict, Verdict::Recovered | Verdict::GithubFailure) {
             self.close_recovered(repo, number).await?;
         }
         self.gh.comment(repo, number, &body).await?;
@@ -1472,6 +1609,17 @@ fn refused(said: &str) -> bool {
 /// What the boss says it will do with `taken`, as it takes it.
 fn will_do(taken: &Taken) -> String {
     let triage = |run: u64| {
+        if taken.githubs_only() {
+            return format!(
+                "it re-runs the failed jobs of run {run} once, unless a newer run of that \
+                 workflow already passed or someone else re-ran them: GitHub cancelled {} after \
+                 running past its time limit, and no test failed. Passed, it closes this issue \
+                 as GitHub's failure, with no `{FLAKY}` label and no plan. Failed again, it \
+                 drafts an urgent plan that finds the merge that broke main and fixes it \
+                 forward.",
+                cancelled_words(&taken.cancelled)
+            );
+        }
         format!(
             "it re-runs the failed jobs of run {run} once, unless a newer run of that workflow \
              already passed or someone else re-ran them, to tell a flaky test from a real break. \
@@ -1545,7 +1693,7 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
         (None, None) => "on main".to_owned(),
     };
     match taken.verdict? {
-        Verdict::Recovered => None,
+        Verdict::Recovered | Verdict::GithubFailure => None,
         Verdict::Flaky => Some((
             format!(
                 "Make the failing tests of issue {issue} deterministic. They failed on main \
@@ -1689,6 +1837,84 @@ fn diagnosis_unapplied(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #3120: a job counts as cancelled past GitHub's time limit only on a line saying so
+    /// that a line saying whether GitHub kept its log follows. An issue without those words, or
+    /// without that line, names none, and is triaged as before.
+    #[test]
+    fn only_a_time_limit_line_followed_by_whether_github_kept_its_log_names_a_cancelled_job() {
+        let body = "CI failed: [ci run](https://github.com/acme/app/actions/runs/100).\n\n\
+                    The `test` job was cancelled after running past its time limit.\n\
+                    GitHub kept its log: no\n\n\
+                    Job `windows / test-windows (part 3)` was cancelled after running past its \
+                    time limit.\n\nGitHub kept its log: yes\n";
+        assert_eq!(
+            cancelled_jobs(body),
+            [
+                Cancelled {
+                    job: "test".into(),
+                    log: false,
+                },
+                Cancelled {
+                    job: "windows / test-windows (part 3)".into(),
+                    log: true,
+                },
+            ]
+        );
+        assert_eq!(
+            cancelled_words(&cancelled_jobs(body)),
+            "`test` (GitHub kept no log), `windows / test-windows (part 3)` (GitHub kept its log)"
+        );
+        let unnamed = "A job was cancelled after running past its time limit.\n\
+                       GitHub kept its log: no";
+        assert_eq!(
+            cancelled_words(&cancelled_jobs(unnamed)),
+            "a job (GitHub kept no log)"
+        );
+        for without in [
+            "CI failed. Its jobs: `test` failure, `image` success.\n\nFailing tests:\n\n- `a`\n",
+            "CI failed. Its jobs: `test` cancelled, `image` success.\n",
+            "The `test` job was cancelled after running past its time limit.\n",
+            "The `test` job was cancelled after running past its time limit.\nIts log: no\n",
+            "The `test` job was cancelled after running past its time limit.\n\
+             GitHub kept its log: maybe\n",
+        ] {
+            assert_eq!(cancelled_jobs(without), [], "{without}");
+        }
+    }
+
+    /// Issue #3120: the words report-failure writes, through scripts/ci_cancelled.py, are the
+    /// ones Fix main first reads: the same phrase, then the line saying whether GitHub kept the
+    /// job's log, so an issue the script fills names the job it cancelled.
+    #[test]
+    fn the_cancelled_jobs_script_writes_the_words_fix_main_first_reads() {
+        let script = include_str!("../scripts/ci_cancelled.py");
+        assert!(
+            script.contains(&format!("\nPHRASE = \"{PAST_TIME_LIMIT}\"\n")),
+            "{script}"
+        );
+        let line = "f\"Job `{job.get('name')}` was {PHRASE}.\\nGitHub kept its log: {kept}\"";
+        assert!(line.contains(KEPT_LOG));
+        assert!(script.contains(line), "{script}");
+        assert!(script.contains("kept = \"yes\" if log_kept(repo, job) else \"no\""));
+        let written = format!(
+            "Job `test` was {PAST_TIME_LIMIT}.\nGitHub kept its log: no\n\n\
+             Job `test-windows (part 2)` was {PAST_TIME_LIMIT}.\nGitHub kept its log: yes"
+        );
+        assert_eq!(
+            cancelled_jobs(&written),
+            [
+                Cancelled {
+                    job: "test".into(),
+                    log: false,
+                },
+                Cancelled {
+                    job: "test-windows (part 2)".into(),
+                    log: true,
+                },
+            ]
+        );
+    }
 
     /// Issue #2435: of GitHub's failures of a re-run, as the GitHub CLI reports them, only an
     /// HTTP 4xx other than a rate limit's refuses it for good. A server error, a rate limit, a

@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-GITHUBS-FAILURE",
+      "area": "fix main first",
+      "claim": "Issue #3120: a P0 issue whose text has the line `Job `<name>` was cancelled after running past its time limit.` (the words scripts/ci_cancelled.py writes), followed by the line 'GitHub kept its log: yes' or 'no', and that lists no failing tests, is GitHub's failure. The boss names the cancelled jobs and whether GitHub kept their logs, and re-runs the run's failed jobs once, though the run ended cancelled. If the re-run passes, it closes the issue as GitHub's failure, with no flaky label, no plan and no merge hold, and audits it; if it fails again, it drafts an urgent plan as for a real failure. A line without the phrase, or with no valid 'GitHub kept its log' line after it, names no such job.",
+      "tests": [
+        "fix_main::a_job_cancelled_past_its_time_limit_is_rerun_once_and_its_pass_closes_the_issue",
+        "fix_main::a_job_cancelled_past_its_time_limit_whose_rerun_fails_again_gets_an_urgent_plan",
+        "lib::fix_main::only_a_time_limit_line_followed_by_whether_github_kept_its_log_names_a_cancelled_job",
+        "lib::fix_main::the_cancelled_jobs_script_writes_the_words_fix_main_first_reads"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-GITHUBS-FAILURE-WITH-TESTS",
+      "area": "fix main first",
+      "claim": "Issue #3120: an issue that lists failing tests besides a job GitHub cancelled past its time limit is a test failure, as before: when its re-run passes it is flaky, labeled so, with a plan at priority high to make the tests deterministic.",
+      "tests": [
+        "fix_main::an_issue_with_failing_tests_besides_a_job_cancelled_past_its_time_limit_is_flaky"
+      ]
+    }
+  ]
+}

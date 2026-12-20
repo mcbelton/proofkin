@@ -72,6 +72,13 @@ impl Run {
             )
     }
 
+    /// [`Run::failed`], or, with `cancelled`, cancelled too: its issue says GitHub cancelled a
+    /// job after it ran past its time limit (#3120).
+    pub(super) fn ended_failing(&self, cancelled: bool) -> bool {
+        self.failed()
+            || (cancelled && self.completed() && self.conclusion.as_deref() == Some("cancelled"))
+    }
+
     fn of(v: &Value) -> Option<Run> {
         let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
         Some(Run {

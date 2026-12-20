@@ -2686,3 +2686,194 @@ fn a_newer_run_that_failed_or_still_runs_keeps_main_failing_and_the_last_pass_ne
         },
     );
 }
+
+/// Issue #7 as report-failure opens it about run 100 when GitHub cancelled its `test` job after
+/// it ran past its time limit and kept no log (#3120), with the failing tests of its other jobs
+/// when `tests`. Run 100 ended cancelled, or failed with those tests.
+fn time_limit_issue(gh: &Path, tests: bool, rerun: Value) {
+    let failing = if tests {
+        "\n\nFailing tests:\n\n- `agents::a_peer_reconnects`\n"
+    } else {
+        ""
+    };
+    // As ci.yml's report-failure words it: "did not finish" when no job it needs failed.
+    let opening = if tests {
+        "CI failed"
+    } else {
+        "CI did not finish"
+    };
+    let issue = json!({
+        "number": 7, "title": "CI is failing on main", "author": "github-actions[bot]",
+        "labels": ["P0"],
+        "body": format!(
+            "{opening}: [ci run](https://github.com/acme/app/actions/runs/100) on commit \
+             [badbadb](https://github.com/acme/app/commit/{BAD}). Its jobs: `test` cancelled, \
+             `image` success.\n\nJob `test` was cancelled after running past its time \
+             limit.\nGitHub kept its log: no\n{failing}"
+        ),
+    });
+    seed(gh, json!([issue]), rerun);
+    change_state(gh, |state| {
+        run_100(state)["conclusion"] = json!(if tests { "failure" } else { "cancelled" });
+    });
+}
+
+/// Issue #3120: GitHub cancelled run 100's `test` job on main after it ran past its time limit,
+/// keeping no log, and no test failed. The boss takes the issue and re-runs the job once,
+/// though the run ended cancelled, not failed. The re-run passes: the issue was GitHub's
+/// failure, not a flaky test, so the boss closes it with no `flaky` label and drafts no plan.
+#[test]
+fn a_job_cancelled_past_its_time_limit_is_rerun_once_and_its_pass_closes_the_issue() {
+    with_fake_gh(
+        "a_job_cancelled_past_its_time_limit_is_rerun_once_and_its_pass_closes_the_issue",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            time_limit_issue(gh, false, json!({ "conclusion": "success" }));
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert!(looked.soon, "it looks again soon for the re-run's result");
+            assert_eq!(reruns(gh), 1);
+            let took = comments(gh, 7);
+            assert_eq!(took.len(), 1, "{took:?}");
+            assert!(
+                took[0].starts_with(
+                    "Proofkin's boss took this issue (Fix main first): it re-runs the failed \
+                     jobs of run 100 once, unless a newer run of that workflow already passed or \
+                     someone else re-ran them: GitHub cancelled `test` (GitHub kept no log) \
+                     after running past its time limit, and no test failed. Passed, it closes \
+                     this issue as GitHub's failure, with no `flaky` label and no plan."
+                ),
+                "{}",
+                took[0]
+            );
+            assert!(fake.said(
+                "Fix main first: re-running the failed jobs of run 100 of acme/app once, to tell \
+                 GitHub's failure from a real break"
+            ));
+
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let said = comments(gh, 7);
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert_eq!(
+                said[1],
+                "**GitHub's failure**: the re-run of the failed jobs of \
+                 [run 100](https://github.com/acme/app/actions/runs/100) passed (attempt 2), with \
+                 no change. GitHub cancelled `test` (GitHub kept no log) after running past its \
+                 time limit, and no test failed, so main isn't broken. The boss closes this \
+                 issue: it drafts no plan and labels nothing `flaky`."
+            );
+            assert_eq!(issue_state(gh, 7), "closed");
+            assert!(!labels(gh, 7).contains(&"flaky".to_owned()));
+            assert!(fake.said("Fix main first: acme/app#7 was GitHub's failure"));
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+            assert!(fake.started().is_empty());
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+            let kept = State::load(&profile).unwrap();
+            let taken = &kept.repos["acme/app"].issues[&7];
+            assert_eq!(taken.verdict, Some(Verdict::GithubFailure));
+            assert!(!taken.open);
+            assert_eq!(
+                audited(&profile),
+                [(FixMainEvent::Taken, 7), (FixMainEvent::GithubFailure, 7)]
+            );
+
+            // The next look re-runs, says and drafts nothing more.
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert!(!looked.soon);
+            assert_eq!(reruns(gh), 1);
+            assert_eq!(comments(gh, 7).len(), 2);
+            assert!(fake.drafts().is_empty());
+        },
+    );
+}
+
+/// Issue #3120: as in
+/// [`a_job_cancelled_past_its_time_limit_is_rerun_once_and_its_pass_closes_the_issue`], but the
+/// re-run fails again: a real break, so the boss drafts an urgent plan, as for a failure, and
+/// holds merges while the issue is open.
+#[test]
+fn a_job_cancelled_past_its_time_limit_whose_rerun_fails_again_gets_an_urgent_plan() {
+    with_fake_gh(
+        "a_job_cancelled_past_its_time_limit_whose_rerun_fails_again_gets_an_urgent_plan",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            time_limit_issue(gh, false, json!({ "conclusion": "failure" }));
+
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 1);
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(FAILED), "{said:?}");
+            assert_eq!(issue_state(gh, 7), "open");
+            assert_eq!(labels(gh, 7), ["P0"]);
+            let drafts = fake.drafts();
+            assert_eq!(drafts.len(), 1, "{drafts:?}");
+            assert_eq!(drafts[0].1, "acme/app#7");
+            let plan = Plan::parse(&fake.started()[0]).unwrap();
+            assert_eq!(plan.priority, Some(Priority::Urgent));
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7));
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Real)
+            );
+            assert_eq!(
+                audited(&profile),
+                [
+                    (FixMainEvent::Taken, 7),
+                    (FixMainEvent::Real, 7),
+                    (FixMainEvent::Planned, 7)
+                ]
+            );
+        },
+    );
+}
+
+/// Issue #3120: an issue that names failing tests besides a job GitHub cancelled past its time
+/// limit is a test failure, as a CI-fix round re-runs GitHub's failures only when no other
+/// check failed (#1267): its re-run passing makes it flaky, labeled so, with a plan at priority
+/// high to make the tests deterministic, as before.
+#[test]
+fn an_issue_with_failing_tests_besides_a_job_cancelled_past_its_time_limit_is_flaky() {
+    with_fake_gh(
+        "an_issue_with_failing_tests_besides_a_job_cancelled_past_its_time_limit_is_flaky",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            time_limit_issue(gh, true, json!({ "conclusion": "success" }));
+
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 1);
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(PASSED), "{said:?}");
+            assert_eq!(labels(gh, 7), ["flaky"]);
+            let drafts = fake.drafts();
+            assert_eq!(drafts.len(), 1, "{drafts:?}");
+            assert!(
+                drafts[0]
+                    .0
+                    .contains("Make the failing tests of issue acme/app#7 deterministic."),
+                "{}",
+                drafts[0].0
+            );
+            let plan = Plan::parse(&fake.started()[0]).unwrap();
+            assert_eq!(plan.priority, Some(Priority::High));
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Flaky)
+            );
+        },
+    );
+}
