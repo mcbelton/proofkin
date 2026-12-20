@@ -3,7 +3,7 @@
     {
       "id": "COLLECTION-VERSIONS-3181",
       "area": "web UI",
-      "claim": "A collection the page keeps in step by its changes has a version that moves by one on each recorded change, starting from the time so it grows across restarts; each change makes one /api/events event of type collection naming the collection, its new version and each changed item's ID and kind (added, changed, removed), or truncated when it can't list them (issue #3181).",
+      "claim": "A collection the page keeps in step by its changes has a version that moves by one on each recorded change, starting where its last start left off, or at the time if that is later, so it grows across restarts; each change makes one /api/events event of type collection naming the collection, its new version and each changed item's ID and kind (added, changed, removed), or truncated when it can't list them (issue #3181).",
       "tests": [
         "lib::ui::versioned::each_recorded_change_moves_the_version_and_sends_one_event_naming_its_items"
       ]

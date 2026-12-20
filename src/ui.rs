@@ -1982,6 +1982,8 @@ async fn start_inner(
         tokio::task::spawn_blocking(move || index.build());
     }
     let start_steps = start::kept(info.profile.clone());
+    // Where the collections the page keeps in step keep their versions across restarts (#3181).
+    let versions_dir = info.profile.dir.join("collection-versions");
     let shared = Arc::new_cyclic(|me| Shared {
         agent,
         trust_edits: Mutex::new(()),
@@ -1997,7 +1999,7 @@ async fn start_inner(
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
         chats: chats::Chats::default(),
-        standin_versions: standin_versions::Versions::default(),
+        standin_versions: standin_versions::Versions::kept_in(&versions_dir),
         tasks: Mutex::new(tasks),
         cleared: Mutex::default(),
         squads: Mutex::new(squads),
@@ -2043,7 +2045,7 @@ async fn start_inner(
         github_state: github_kept,
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
-        inbox_changes: inbox_changes::InboxChanges::new(),
+        inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);

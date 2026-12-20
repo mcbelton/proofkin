@@ -1126,9 +1126,10 @@ function keptAnswer(entry, normalize) {
  * (keptMerge, in `order` if given), as is each of the answer's other `lists` that comes as a
  * delta of its own ({ added, changed, removed }, the queue's reactions); a full answer
  * ({ full: true, items }) replaces it, made by `whole` if given, and one older than the copy is
- * left out. An answer with no version is kept as it is, and read whole next time. `normalize`,
- * if given, makes what resolves (the copy keeps the agent's), and `reread` reads it again when a
- * collection event says it changed (onCollectionEvent). */
+ * left out, as is a delta from a version the copy is no longer at (two reads at once): then what
+ * changed since the copy's is read. An answer with no version is kept as it is, and read whole
+ * next time. `normalize`, if given, makes what resolves (the copy keeps the agent's), and
+ * `reread` reads it again when a collection event says it changed (onCollectionEvent). */
 async function readKept(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null } = {}) {
   const all = keptReads();
   const entry = all.get(path) ?? { answer: null, version: null, etag: null, name: null, reread: null, wanted: null };
@@ -1136,6 +1137,8 @@ async function readKept(path, { list = null, order = null, lists = [], whole = n
   all.set(path, entry);
   const kept = entry.answer !== null;
   const since = kept && list && entry.version !== null;
+  // The version the delta asked for is of: another read may move the copy on meanwhile.
+  const asked = since ? entry.version : null;
   const ask = since ? `${path}${path.includes("?") ? "&" : "?"}since=${encodeURIComponent(entry.version)}` : path;
   const answered = {};
   const options = { answered };
@@ -1151,14 +1154,21 @@ async function readKept(path, { list = null, order = null, lists = [], whole = n
     Object.assign(entry, { answer, version: null, etag, name: null });
     return keptAnswer(entry, normalize);
   }
-  // An answer older than the copy (two reads at once) changes nothing.
-  if (kept && entry.version !== null && answer.version < entry.version) return keptCaughtUp(entry, normalize);
+  // An answer older than the copy (two reads at once, a copy kept or not when they began)
+  // changes nothing.
+  if (entry.version !== null && answer.version < entry.version) return keptCaughtUp(entry, normalize);
   if (!list) {
     Object.assign(entry, { answer, version: answer.version, etag, name: answer.collection });
     return keptCaughtUp(entry, normalize);
   }
   const own = keptOwn(answer);
   const delta = answer.full === false && kept && since;
+  // A delta from a version the copy is no longer at (another read moved it on) can't be merged
+  // into it: the copy is as new, or what changed since its version is read.
+  if (delta && entry.version !== asked) {
+    if (entry.version !== null && answer.version <= entry.version) return keptCaughtUp(entry, normalize);
+    return readKept(path, { list, order, lists, whole, normalize, reread });
+  }
   let merged;
   if (delta) {
     merged = { ...entry.answer, ...own, [list]: keptMerge(entry.answer[list], answer, order) };
@@ -1173,6 +1183,14 @@ async function readKept(path, { list = null, order = null, lists = [], whole = n
   }
   Object.assign(entry, { answer: merged, version: answer.version, etag, name: answer.collection });
   return keptCaughtUp(entry, normalize);
+}
+
+/** What the page keeps of the collection read at `path` now, as a read of it resolves it, or
+ * null before a read of it answered (#3181): a read that waited for others shows this, which a
+ * read that ended meanwhile may have made newer than its own answer. */
+function keptLatest(path, normalize = null) {
+  const entry = keptReads().get(path);
+  return entry && entry.answer !== null ? keptAnswer(entry, normalize) : null;
 }
 
 /** The newest version an event told of, by collection (#3181), whether or not the page kept a
@@ -1215,8 +1233,14 @@ function onCollectionEvent(msg) {
 
 /** Runs `reread`, one at a time (#3181): a call while it runs runs it once more afterwards, if
  * a copy it reads is still older than an event said, so a change made during a read isn't
- * missed, and a read that fails isn't tried again and again. */
+ * missed. A read that fails, or that a loader caught the failure of, leaving a copy older than
+ * an event said, is tried again a few times, each after twice as long, not again and again: then
+ * the next event, or the stream's next open, reads it again. */
 function rereadKept(reread) {
+  // How often a read is tried again, and after how long at first and at most.
+  const retries = 6;
+  const retryMs = 1000;
+  const retryMaxMs = 30000;
   rereadKept.running ??= new Map();
   const running = rereadKept.running.get(reread);
   if (running) {
@@ -1228,12 +1252,18 @@ function rereadKept(reread) {
   rereadKept.running.set(reread, run);
   run.done = (async () => {
     try {
-      do {
-        run.again = false;
-        await reread();
-      } while (run.again && behind());
-    } catch {
-      // The next event, or the stream's next open, reads it again.
+      for (let tries = 0; ; tries += 1) {
+        do {
+          run.again = false;
+          try {
+            await reread();
+          } catch {
+            // Tried again below while a copy it reads is behind.
+          }
+        } while (run.again && behind());
+        if (tries >= retries || authLost || !behind()) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs * 2 ** tries, retryMaxMs)));
+      }
     } finally {
       rereadKept.running.delete(reread);
     }

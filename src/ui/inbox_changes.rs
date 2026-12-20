@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -111,9 +111,14 @@ fn hash_of(value: &impl Hash) -> u64 {
 }
 
 impl InboxChanges {
-    pub fn new() -> Self {
+    /// The Inbox's version, kept in folder `dir` for its next start, if given (see
+    /// [`Collection::kept_in`]).
+    pub fn new(dir: Option<&Path>) -> Self {
         Self {
-            collection: Collection::new(NAME),
+            collection: dir.map_or_else(
+                || Collection::new(NAME),
+                |dir| Collection::kept_in(NAME, dir),
+            ),
             turns: AtomicU64::new(0),
             synced: Mutex::default(),
         }
@@ -340,7 +345,7 @@ mod tests {
     /// answers from the newer one and records nothing, so the version never goes back.
     #[test]
     fn each_read_records_the_requests_that_changed_since_the_last_one() {
-        let inbox = InboxChanges::new();
+        let inbox = InboxChanges::new(None);
         let first = inbox.sync(
             inbox.turn(),
             listing(&[("a", "hi"), ("b", "yo")], "x"),

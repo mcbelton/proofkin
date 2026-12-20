@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "COLLECTION-VERSIONS-KEPT-3181",
+      "area": "web UI",
+      "claim": "A collection's version is kept in the profile: the agent starts each collection after every version its last start gave, or at the time if that is later, so a version never repeats or goes back after a restart, however soon after or however the clock moved (issue #3181).",
+      "tests": [
+        "lib::ui::versioned::a_kept_collection_starts_after_every_version_its_last_start_gave"
+      ]
+    },
+    {
+      "id": "LIVE-COLLECTIONS-RACES-3181",
+      "area": "web UI",
+      "claim": "Reads of a collection the page keeps that overlap leave it at the newest version with the right items: an older answer changes nothing even when no copy was kept as the reads began, a delta from a version the copy has moved on from isn't merged into it (what changed since the copy's version is read instead), and a read of the stand-in's parts that waited for the others shows the newest copy kept, not the older one it read. A read an event makes that fails is tried again a few times, after longer each time, while the copy is older than the event said; and the page's 5-minute refresh reads none of the Inbox's collections (issue #3181).",
+      "tests": [
+        "ui::the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer",
+        "ui::an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed"
+      ]
+    }
+  ]
+}

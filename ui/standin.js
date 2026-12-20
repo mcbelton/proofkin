@@ -3344,27 +3344,30 @@ const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-dra
 /// event (#3181), which reads only that one: a read asks for what changed since the copy kept,
 /// and a 304 is nothing changed, so nothing is drawn again.
 async function loadStandinLog(parts = ["queue", "digest", "log"]) {
-  const read = async (part, path, error, what, kept) => {
+  const paths = { queue: "/api/standin/queue", digest: "/api/standin/digest", log: "/api/standin/log" };
+  const read = async (part, error, what, kept) => {
     if (!parts.includes(part)) return null;
     try {
-      const answer = await readKept(path, { ...kept, reread: standinReread(part) });
+      await readKept(paths[part], { ...kept, reread: standinReread(part) });
       $(error).textContent = "";
-      return answer;
+      // A read of this part alone, on its event, may have kept a newer answer while this one
+      // waited for the others: what shows is the newest.
+      return { part };
     } catch (err) {
       $(error).textContent = `Couldn't read the stand-in's ${what}: ${err.message}`;
       return null;
     }
   };
-  const [queue, digest, log] = await Promise.all([
+  const [queue, digest, log] = (await Promise.all([
     // Waiting for you lists the oldest first; the log the newest first. The reactions that wait
     // come with the queue, merged by their question's ID.
-    read("queue", "/api/standin/queue", "#standin-messages-error", "queue", {
+    read("queue", "#standin-messages-error", "queue", {
       list: "queue", order: (a, b) => (a.at_ms ?? 0) - (b.at_ms ?? 0), lists: ["reactions"],
     }),
     // The digest is no list: a read of it asks only whether it changed (If-None-Match).
-    read("digest", "/api/standin/digest", "#standin-digest-error", "digest", {}),
-    read("log", "/api/standin/log", "#standin-log-error", "log", { list: "log", order: (a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0) }),
-  ]);
+    read("digest", "#standin-digest-error", "digest", {}),
+    read("log", "#standin-log-error", "log", { list: "log", order: (a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0) }),
+  ])).map((done) => (done ? keptLatest(paths[done.part]) : null));
   // A queue read again replaces what an action on it refused.
   if (queue) $("#standin-queue-error").textContent = "";
   const queueChanged = queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue);

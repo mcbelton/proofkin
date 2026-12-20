@@ -8,8 +8,11 @@
 //!
 //! **Version.** A collection's version is a whole number that grows by one on each recorded
 //! change (one call of [`Collection::record`], [`Collection::fields_changed`] or
-//! [`Collection::replaced`], which may change several items). It starts, when the agent starts, at the time in ms since the Unix epoch, so
-//! a version from before a restart is older than any after it. The page keeps it as it is and
+//! [`Collection::replaced`], which may change several items). It starts, when the agent starts,
+//! at the time in ms since the Unix epoch, or later: a collection kept in the profile
+//! ([`Collection::kept_in`]) saves a version beyond any it gave, and starts at the later of the
+//! two, so a version from before a restart is older than any after it, even when the clock went
+//! back or the last start recorded more changes than ms went by. The page keeps it as it is and
 //! sends it back; it never does arithmetic on it.
 //!
 //! **Query.** `GET <endpoint>?since=<version>` asks for what changed since `version`. No
@@ -74,6 +77,7 @@
 //! other query parameters shape its answer can't use the version as its `ETag`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use axum::Json;
@@ -92,6 +96,9 @@ const DEFAULT_CAPACITY: usize = 1024;
 pub(super) const MAX_EVENT_CHANGES: usize = 100;
 /// An answer belongs to whoever signed in: kept only by the browser, and revalidated.
 const CACHE_CONTROL: &str = "private, no-cache";
+/// How far beyond its version a kept collection saves the version its next start begins at:
+/// it saves again once its version gets there.
+const RESERVE: u64 = 1 << 20;
 
 /// How an item changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -125,10 +132,15 @@ pub(super) struct Collection {
     name: &'static str,
     capacity: usize,
     log: Mutex<Log>,
+    /// The file that keeps the version the next start begins at, and how far beyond the
+    /// version it saves it: none for a collection kept nowhere.
+    kept: Option<(PathBuf, u64)>,
 }
 
 struct Log {
     version: u64,
+    /// The version `kept` holds: no version from here on was given before it was saved.
+    reserved: u64,
     /// The oldest version a `since` is answered from: every change after it is in `changes`.
     floor: u64,
     /// The changes after `floor`, oldest first.
@@ -151,6 +163,18 @@ impl Collection {
     /// [`Collection::new`], keeping the last `capacity` changed items: a `since` from before
     /// them gets the whole collection.
     pub fn with_capacity(name: &'static str, capacity: usize) -> Self {
+        Self::open(name, capacity, None)
+    }
+
+    /// [`Collection::new`], whose versions go on after its last start's: it keeps in folder
+    /// `dir` (the file `<name>.version`) a version beyond any it gave, and starts at the later
+    /// of that and the time. A file that can't be read or written leaves the time.
+    pub fn kept_in(name: &'static str, dir: &Path) -> Self {
+        let file = dir.join(format!("{name}.version"));
+        Self::open(name, DEFAULT_CAPACITY, Some((file, RESERVE)))
+    }
+
+    fn open(name: &'static str, capacity: usize, kept: Option<(PathBuf, u64)>) -> Self {
         assert!(
             !name.is_empty()
                 && name
@@ -158,16 +182,40 @@ impl Collection {
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "a collection's name goes in its ETag: {name:?}"
         );
-        let start = u64::try_from(super::now_ms()).unwrap_or(u64::MAX / 2);
-        Self {
+        let now = u64::try_from(super::now_ms()).unwrap_or(u64::MAX / 2);
+        let saved = kept
+            .as_ref()
+            .and_then(|(file, _)| std::fs::read_to_string(file).ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let start = now.max(saved);
+        let collection = Self {
             name,
             capacity: capacity.max(1),
             log: Mutex::new(Log {
                 version: start,
+                reserved: start,
                 floor: start,
                 changes: VecDeque::new(),
             }),
+            kept,
+        };
+        collection.keep(&mut collection.log.lock().unwrap());
+        collection
+    }
+
+    /// Once `log`'s version gets to the one kept, keeps one further on, before the version is
+    /// given: the next start begins after every version this one gave.
+    fn keep(&self, log: &mut Log) {
+        let Some((file, reserve)) = &self.kept else {
+            return;
+        };
+        if log.version < log.reserved {
+            return;
         }
+        log.reserved = log.version.saturating_add(*reserve);
+        // Unsaved, the next start begins at the time, as a collection kept nowhere does.
+        let _ = crate::store::write_atomic(file, log.reserved.to_string().as_bytes());
     }
 
     pub fn name(&self) -> &'static str {
@@ -196,6 +244,7 @@ impl Collection {
         let version = {
             let mut log = self.log.lock().unwrap();
             log.version += 1;
+            self.keep(&mut log);
             let version = log.version;
             log.changes.extend(changes.iter().map(|(id, change)| Entry {
                 version,
@@ -216,6 +265,7 @@ impl Collection {
         let version = {
             let mut log = self.log.lock().unwrap();
             log.version += 1;
+            self.keep(&mut log);
             log.version
         };
         self.event(version, &[], false)
@@ -228,6 +278,7 @@ impl Collection {
         let version = {
             let mut log = self.log.lock().unwrap();
             log.version += 1;
+            self.keep(&mut log);
             log.floor = log.version;
             log.changes.clear();
             log.version
@@ -663,6 +714,40 @@ mod tests {
         log.record([("a", Change::Changed)]);
         let body = log.reading(Some(seen)).body(items(&["a"]));
         assert_eq!(ids(&body["changed"]), ["a"]);
+    }
+
+    #[test]
+    fn a_kept_collection_starts_after_every_version_its_last_start_gave() {
+        let dir = tempfile::tempdir().unwrap();
+        // The clock went back an hour since the last start, which saved a version ahead of it.
+        let ahead = u64::try_from(super::super::now_ms()).unwrap() + 3_600_000;
+        std::fs::write(dir.path().join("inbox.version"), ahead.to_string()).unwrap();
+        let first = Collection::kept_in("inbox", dir.path());
+        assert!(
+            first.version() >= ahead,
+            "starts at the version kept, not the time"
+        );
+        first.record([("a", Change::Added)]);
+        let given = first.version();
+        drop(first);
+        assert!(
+            Collection::kept_in("inbox", dir.path()).version() > given,
+            "a restart, the clock still behind, starts after every version given"
+        );
+
+        // A start that records more changes than it kept room for keeps room again first.
+        let file = dir.path().join("standin-log.version");
+        std::fs::write(&file, ahead.to_string()).unwrap();
+        let busy = Collection::open("standin-log", DEFAULT_CAPACITY, Some((file, 2)));
+        for i in 0..5 {
+            busy.record([(format!("m{i}"), Change::Added)]);
+        }
+        busy.fields_changed();
+        busy.replaced();
+        let given = busy.version();
+        assert_eq!(given, ahead + 7);
+        drop(busy);
+        assert!(Collection::kept_in("standin-log", dir.path()).version() > given);
     }
 
     #[test]

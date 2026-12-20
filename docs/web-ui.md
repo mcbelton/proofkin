@@ -2573,9 +2573,13 @@ Now the live stream says what changed, and the page reads only that.
   tab was hidden, an error or 5 minutes away, the page sends each collection's version it has
   with `?since=` (or its `ETag`) and reads one answer per collection: the changes since, or
   `304 Not Modified` where nothing changed. It doesn't read everything again. A version the
-  agent no longer knows, such as after an agent restart, gets the whole collection once. An
-  event that comes while the page's first read of a collection runs is not lost: once that
-  read ends, the page reads the changes since its answer.
+  agent no longer knows, such as after an agent restart, gets the whole collection once.
+  Versions never repeat or go back: the agent keeps each collection's version in its profile
+  (`collection-versions/`) and starts after the last one across restarts, whatever the clock
+  says. A page too slow to keep up with the events is told to reconnect at once, and reads
+  what changed then. An event that comes while the page's first read of a collection runs is
+  not lost: once that read ends, the page reads the changes since its answer. A read an event
+  makes that fails is tried again a few times, after longer each time.
 
 To check it, open the browser's developer tools on a shown tab (**Network**) and leave it
 alone for a minute: there are no requests for `/api/inbox` or `/api/standin/…`. Then

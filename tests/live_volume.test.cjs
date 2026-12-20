@@ -244,6 +244,16 @@ const since = (path, collection) => `${path}?since=${collection.version} ${colle
   assert.ok(!page(`inboxState.info.requests.some((r) => r.id === ${JSON.stringify(gone.id)})`), "the removed snoozed request is gone");
   assert.equal(page("standinState.log.log.length"), 44);
   assert.equal(page("standinState.queue.length"), 18);
+  // Shown for 5 minutes with nothing changed: the slow refresh reads none of the Inbox's
+  // collections. Its runs and follows name no collection, but the Inbox's events read them.
+  const shownIdle = await measure(async () => {
+    for (let at = 0; at < 5 * 60_000; at += 15_000) {
+      await clock.advance(15_000);
+      stream.send({}, "keepalive");
+    }
+  });
+  const inboxReads = collectionReads(shownIdle.sent).filter((r) => r.startsWith("/api/inbox"));
+  assert.deepEqual(inboxReads, [], `5 idle minutes read none of the Inbox: ${list(shownIdle.sent)}`);
   assert.deepEqual(pageErrors, [], "nothing failed that the page doesn't catch");
   console.log("ok: an idle page reads no collection, and a change or a reconnect reads only what changed");
 })().catch((err) => {

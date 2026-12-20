@@ -43,15 +43,16 @@ pub(super) async fn events_stream(
 
 /// A page's live stream: the messages sent from now on, with the private chat's, until both
 /// channels close or the stream's lifetime is up (see [`page_stream`]). A page too slow to
-/// keep up misses those it fell behind on and goes on with the rest.
+/// keep up, which missed messages, gets the stream's `reopen` at once: it opens the stream again
+/// and reloads what it shows, so it misses no change no timer would read again (#3181).
 fn live_events(
     rx: broadcast::Receiver<String>,
     chat: broadcast::Receiver<chat::Item>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let stream = BroadcastStream::new(rx)
-        .filter_map(|msg| msg.ok())
-        .map(|msg| Ok(SseEvent::default().data(msg)))
-        .merge(chat::page_updates(chat));
+        .map(|msg| msg.ok().map(|msg| SseEvent::default().data(msg)))
+        .merge(chat::page_updates(chat).map(|event| event.ok()))
+        .map_while(|event| event.map(Ok));
     page_stream(stream).keep_alive(page_keep_alive())
 }
 
@@ -240,20 +241,34 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
-    /// A page's live stream goes on past what a page too slow to keep up missed, and ends once
-    /// its channels close rather than trying them again (#855), with the `reopen` that tells
-    /// the page to open it again and reload what it shows (#1080).
+    /// A page's live stream ends once its channels close rather than trying them again (#855),
+    /// with the `reopen` that tells the page to open it again and reload what it shows (#1080);
+    /// a page too slow to keep up gets that `reopen` at once, so it reads again what it missed
+    /// (#3181).
     #[tokio::test]
-    async fn the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes() {
+    async fn the_live_stream_tells_a_slow_page_to_reopen_and_ends_when_its_channel_closes() {
+        let reopen = "event: reopen\ndata: {\"type\":\"reopen\"}\n\n";
         let (tx, rx) = broadcast::channel(2);
-        for message in ["one", "two", "three"] {
+        for message in ["one", "two"] {
             tx.send(message.to_owned()).unwrap();
         }
         drop(tx);
         let chat = broadcast::channel(1).1;
         assert_eq!(
             sent_until_it_ends(live_events(rx, chat)).await,
-            ": open\nretry: 3000\n\ndata: two\n\ndata: three\n\nevent: reopen\ndata: {\"type\":\"reopen\"}\n\n"
+            format!(": open\nretry: 3000\n\ndata: one\n\ndata: two\n\n{reopen}")
         );
+
+        let (tx, rx) = broadcast::channel(2);
+        for message in ["one", "two", "three"] {
+            tx.send(message.to_owned()).unwrap();
+        }
+        let chat = broadcast::channel(1);
+        assert_eq!(
+            sent_until_it_ends(live_events(rx, chat.1)).await,
+            format!(": open\nretry: 3000\n\n{reopen}"),
+            "missed one: reopen at once, though the channels are still open"
+        );
+        drop((tx, chat.0));
     }
 }

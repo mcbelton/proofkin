@@ -37,7 +37,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -72,12 +72,14 @@ pub(super) struct Versions {
     digest: Tracked,
 }
 
-impl Default for Versions {
-    fn default() -> Self {
+impl Versions {
+    /// The three collections, each keeping in folder `dir` the version its next start begins
+    /// at (see [`Collection::kept_in`]).
+    pub fn kept_in(dir: &Path) -> Self {
         Self {
-            log: Tracked::new(LOG),
-            queue: Tracked::new(QUEUE),
-            digest: Tracked::new(DIGEST),
+            log: Tracked::new(Collection::kept_in(LOG, dir)),
+            queue: Tracked::new(Collection::kept_in(QUEUE, dir)),
+            digest: Tracked::new(Collection::kept_in(DIGEST, dir)),
         }
     }
 }
@@ -120,9 +122,9 @@ fn key(value: &Value) -> u64 {
 }
 
 impl Tracked {
-    fn new(name: &'static str) -> Self {
+    fn new(collection: Collection) -> Self {
         Self {
-            collection: Collection::new(name),
+            collection,
             seen: Mutex::new(None),
         }
     }

@@ -387,10 +387,12 @@ async function loadInbox({ live = false, retry = false } = {}) {
   const [inbox, runs, follows] = await Promise.allSettled([
     // The requests update on their collection events (#3181): each read asks for what changed
     // since the copy kept, and a 304 is nothing changed. The copy keeps the snoozed requests
-    // among the others, as a delta lists them.
+    // among the others, as a delta lists them. The runs and follows name no collection: the
+    // Inbox's events read them with it (what the handlers did moves its version), so nothing
+    // reads them, or the Inbox with them, on a timer.
     readKept("/api/inbox", { list: "requests", whole: inboxWithSnoozed, reread: inboxReread }),
-    readKept("/api/inbox/runs", { list: "runs", reread: inboxReread }),
-    readKept("/api/inbox/follows", { list: "follows", reread: inboxReread }),
+    readKept("/api/inbox/runs", { list: "runs" }),
+    readKept("/api/inbox/follows", { list: "follows" }),
   ]);
   if (timer !== null) clearTimeout(timer);
   if (seq !== inboxState.seq) return;
