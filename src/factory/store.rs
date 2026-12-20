@@ -739,6 +739,21 @@ impl FactoryStore {
         self.write_draft(name, draft, by, what)
     }
 
+    /// Saves `draft` as the edit of agent `name`'s draft, as [`FactoryStore::save_draft`]
+    /// does, if it still has one: an edit read before the agent was deleted is refused as not
+    /// found, rather than making it again.
+    pub fn edit_draft(&self, name: &str, draft: &Draft, by: &str, what: &str) -> Result<()> {
+        validate_agent_name(name)?;
+        self.prepare()?;
+        let _lock = FileLock::acquire(&self.state_path(name))?;
+        if !self.draft_path(name).exists() {
+            return Err(crate::factory::not_found(format!(
+                "the factory has no draft '{name}'"
+            )));
+        }
+        self.write_draft(name, draft, by, what)
+    }
+
     /// Writes the draft and its history entry; the caller holds the agent's lock.
     fn write_draft(&self, name: &str, draft: &Draft, by: &str, what: &str) -> Result<()> {
         let mut state = read_json(&self.state_path(name))?.unwrap_or_else(|| AgentState::new(name));
@@ -761,7 +776,18 @@ impl FactoryStore {
         validate_agent_name(name)?;
         self.prepare()?;
         let _lock = FileLock::acquire(&self.state_path(name))?;
-        let mut state = read_json(&self.state_path(name))?.unwrap_or_else(|| AgentState::new(name));
+        let state = read_json(&self.state_path(name))?.unwrap_or_else(|| AgentState::new(name));
+        self.change_state(name, state, change)
+    }
+
+    /// Changes `state`, agent `name`'s, with `change`, keeps it and audits what changed; the
+    /// caller holds the agent's lock.
+    fn change_state(
+        &self,
+        name: &str,
+        mut state: AgentState,
+        change: impl FnOnce(&mut AgentState) -> Result<()>,
+    ) -> Result<AgentState> {
         let before = state.history.len();
         change(&mut state)?;
         write_json(&self.state_path(name), &state)?;
@@ -820,6 +846,31 @@ impl FactoryStore {
             .collect())
     }
 
+    /// The audit log's lines from byte `from` on (from its start if it is shorter: it began
+    /// again), whole lines only, and the byte after the last: where to read next.
+    pub fn audit_since(&self, from: u64) -> Result<(Vec<AuditLine>, u64)> {
+        use std::io::{Read, Seek};
+        let path = self.audit_path();
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let len = file.metadata()?.len();
+        let from = if len < from { 0 } else { from };
+        file.seek(std::io::SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        // A line being written now is read whole next time.
+        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let lines = String::from_utf8_lossy(&bytes[..whole])
+            .lines()
+            .filter_map(|l| serde_json::from_str::<AuditLine>(l).ok())
+            .collect();
+        Ok((lines, from + whole as u64))
+    }
+
     /// Where agent `name`'s releases are kept, a folder each.
     pub fn releases_dir(&self, name: &str) -> PathBuf {
         self.agent_dir(name).join("releases")
@@ -845,16 +896,23 @@ impl FactoryStore {
             .collect())
     }
 
-    /// Keeps a new release of agent `name`: its folder written whole from `files` (paths
-    /// in it, `/`-separated), then renamed into place. Fails if `version` has a folder.
+    /// Keeps a new release of agent `name` and changes its state with `change` (its
+    /// version listed), both under its lock: its folder written whole from `files` (paths in
+    /// it, `/`-separated), then renamed into place. Fails if `version` has a folder, and as
+    /// not found once the agent is gone: one deleted meanwhile isn't made again around it.
     pub fn save_release(
         &self,
         name: &str,
         version: &str,
         files: &std::collections::BTreeMap<String, Vec<u8>>,
-    ) -> Result<PathBuf> {
+        change: impl FnOnce(&mut AgentState) -> Result<()>,
+    ) -> Result<AgentState> {
         validate_agent_name(name)?;
         self.prepare()?;
+        let _lock = FileLock::acquire(&self.state_path(name))?;
+        let state = read_json::<AgentState>(&self.state_path(name))?.ok_or_else(|| {
+            crate::factory::not_found(format!("the factory has no agent '{name}'"))
+        })?;
         let dir = self.release_dir(name, version);
         if dir.exists() {
             bail!("{version} is already a release of {name}");
@@ -877,7 +935,11 @@ impl FactoryStore {
             let _ = std::fs::remove_dir_all(&partial);
         }
         written.with_context(|| format!("keeping release {version} of {name}"))?;
-        Ok(dir)
+        let changed = self.change_state(name, state, change);
+        if changed.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        changed
     }
 
     /// Deletes agent `name`'s draft and records (`false` if it had neither), and an import's
@@ -907,6 +969,15 @@ impl FactoryStore {
         let dir = self.agent_dir(name);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+        }
+        if existed {
+            self.audit(&AuditLine {
+                at: now(),
+                agent: name.to_owned(),
+                by: "proofkin".into(),
+                what: "deleted".into(),
+                why: None,
+            });
         }
         Ok(existed)
     }
@@ -1660,6 +1731,54 @@ mod tests {
             1,
             "the deleted one still waits"
         );
+    }
+
+    #[test]
+    fn an_edit_or_release_after_a_delete_is_refused_and_the_deletion_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        let kind = |e: &anyhow::Error| crate::factory::refusal_kind(e);
+        store
+            .create_draft("fin", &draft("v0"), "alice", "drafted")
+            .unwrap();
+        let before = files_of(&store, "fin");
+        store.trash("fin", "alice", at(0)).unwrap();
+
+        // An edit or a release read before the deletion lands after it: refused, and the
+        // agent isn't made again, so Undo still brings it back.
+        let edit = store
+            .edit_draft("fin", &draft("late"), "alice", "edited")
+            .unwrap_err();
+        assert_eq!(kind(&edit), Some(crate::factory::RefusalKind::NotFound));
+        let files = [("release.json".to_owned(), b"{}\n".to_vec())].into();
+        let release = store
+            .save_release("fin", "1.0.0", &files, |s| {
+                s.versions.push("1.0.0".into());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(kind(&release), Some(crate::factory::RefusalKind::NotFound));
+        assert!(store.names().unwrap().is_empty(), "not made again");
+        assert!(!store.release_dir("fin", "1.0.0").exists());
+        store.restore("fin", "alice", at(1)).unwrap();
+        assert_eq!(files_of(&store, "fin"), before);
+
+        // A deletion for good is in the audit log too, read from where the last read ended,
+        // so a watcher hears of an agent it never saw listed.
+        let (_, end) = store.audit_since(0).unwrap();
+        store
+            .create_draft("brief", &draft("v0"), "alice", "drafted")
+            .unwrap();
+        assert!(store.delete("brief").unwrap());
+        let (lines, next) = store.audit_since(end).unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.agent.as_str(), l.what.as_str()))
+                .collect::<Vec<_>>(),
+            [("brief", "deleted")]
+        );
+        assert_eq!(store.audit_since(next).unwrap(), (Vec::new(), next));
     }
 
     #[test]

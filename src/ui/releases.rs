@@ -623,23 +623,44 @@ const GONE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 /// Tells the open pages of each agent that leaves the factory while Proofkin runs, deleted
 /// here or by another process (`proofkin factory delete`): a `factory` event that says
 /// `deleted`, so its list drops it and its open dialog closes. One deleted here is heard of
-/// from its route first.
+/// from its route first. Its deletion is in the audit log, so one made and deleted between
+/// two looks is heard of too.
 async fn watch_gone(store: FactoryStore, s: AppState) {
-    let names = |store: FactoryStore| async move {
-        tokio::task::spawn_blocking(move || store.names().ok())
-            .await
-            .ok()
-            .flatten()
+    // The names listed now, and the agents of the audit log's lines from `from` (from its end
+    // with `None`), with where they end.
+    let look = |store: FactoryStore, from: Option<u64>| async move {
+        tokio::task::spawn_blocking(move || {
+            let (lines, end) = match from {
+                Some(from) => store.audit_since(from).ok()?,
+                None => (
+                    Vec::new(),
+                    std::fs::metadata(store.audit_path()).map_or(0, |m| m.len()),
+                ),
+            };
+            let names = store.names().ok()?;
+            Some((names, lines, end))
+        })
+        .await
+        .ok()
+        .flatten()
     };
-    let mut known = names(store.clone()).await;
+    let (mut known, mut read) = match look(store.clone(), None).await {
+        Some((names, _, end)) => (names, Some(end)),
+        None => (Vec::new(), None),
+    };
     loop {
         tokio::time::sleep(GONE_LOOK).await;
-        let Some(now) = names(store.clone()).await else {
+        let Some((now, lines, end)) = look(store.clone(), read).await else {
             continue;
         };
-        for name in known.iter().flatten().filter(|n| !now.contains(n)) {
+        let gone: std::collections::BTreeSet<&String> = known
+            .iter()
+            .chain(lines.iter().map(|l| &l.agent))
+            .filter(|n| !now.contains(n))
+            .collect();
+        for name in gone {
             s.send(json!({ "type": "factory", "agent": name, "deleted": true }));
         }
-        known = Some(now);
+        (known, read) = (now, Some(end));
     }
 }

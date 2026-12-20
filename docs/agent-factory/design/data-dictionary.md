@@ -157,7 +157,7 @@ Rules that apply to every field:
 | RollbackRequest | reason | string, at most 500 characters | Yes | Internal | Explain the rollback | Audited | Shown in the audit and the agent's history |
 | LifecycleRequest | state | string: deprecated, retired or active | Yes | Internal | Move the agent through its lifecycle | Audited | active undoes a deprecation; a retired agent can't come back |
 | LifecycleRequest | replacement | string, an agent name | No | Internal | Point plans to what to use instead | As long as the agent | Named in plan check warnings |
-| LifecycleRequest | reason | string, at most 500 characters | Yes | Internal | Explain the change | Audited | Shown in the history |
+| LifecycleRequest | reason | string, at most 500 characters | No | Internal | Explain the change | Audited | Shown in the history; retiring needs one, giving a retired agent its purge date doesn't |
 | LifecycleRequest | purge | boolean | No | Internal | Delete a retired agent's records after the retention | Audited | With retired: its releases, reports and builds go 90 days from now; a retired agent without that date gets it, and nothing is deleted at once |
 | AgentDeleted | name | string, an agent name | Yes | Internal | Name the agent deleted | Not stored | An agent with no release: a draft, or an import that never became active |
 | AgentDeleted | by | string, a profile name | Yes | Personal | Say who deleted it, for the toast | trash/<id>/trashed.json for its 10 minutes, then the audit | The owner's profile name |

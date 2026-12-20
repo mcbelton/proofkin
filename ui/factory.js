@@ -823,17 +823,27 @@ async function deleteFactoryAgent(agent, button, error) {
   factoryState.agents = factoryState.agents.filter((a) => a.name !== name);
   factoryNotice("");
   renderFactory();
-  if (factoryState.open === name) $("#factory-agent-dialog").close();
+  const dialog = $("#factory-agent-dialog");
+  if (factoryState.open === name && dialog.open) {
+    // A browser fires close as a task of its own: its handler moves focus, so Undo takes it
+    // only after.
+    const closed = new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+    dialog.close();
+    await closed;
+  }
   toast(`${answer.by ?? "You"} deleted ${name}`);
   const forget = () => {
     factoryState.removed.delete(name);
     renderFactory();
   };
+  // The trash keeps it until undo_until, from when it was deleted, not from this answer.
+  const full = answer.undo_ms ?? FACTORY_UNDO_MS;
+  const until = Date.parse(answer.undo_until ?? "");
   const offer = offerUndo({
     key: `factory:${name}`,
     host: $(`#factory-list [data-agent-removed="${CSS.escape(name)}"]`),
     what: `Deleted ${name}`,
-    ms: answer.undo_ms ?? FACTORY_UNDO_MS,
+    ms: Number.isNaN(until) ? full : Math.min(full, Math.max(0, until - Date.now())),
     restore: () => api(`/api/factory/drafts/${encodeURIComponent(name)}/restore`, { method: "POST" }),
     undone: async () => {
       factoryState.removed.delete(name);

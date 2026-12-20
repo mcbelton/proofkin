@@ -1701,15 +1701,17 @@ fn edit(profile: &Profile, name: &str, from: Option<&Path>) -> Result<()> {
             kept()
         );
     }
-    store.save_draft(
-        name,
-        &Draft {
-            blueprint: blueprint.clone(),
-            ..draft
-        },
-        &profile.name,
-        "edited",
-    )?;
+    store
+        .edit_draft(
+            name,
+            &Draft {
+                blueprint: blueprint.clone(),
+                ..draft
+            },
+            &profile.name,
+            "edited",
+        )
+        .map_err(|e| anyhow!("not saved: {e:#}{}", kept()))?;
     if let Some(path) = edited {
         let _ = std::fs::remove_file(path);
     }

@@ -4891,8 +4891,7 @@
       "LifecycleRequest": {
         "type": "object",
         "required": [
-          "state",
-          "reason"
+          "state"
         ],
         "properties": {
           "state": {
@@ -4909,7 +4908,8 @@
           },
           "reason": {
             "type": "string",
-            "maxLength": 500
+            "maxLength": 500,
+            "description": "Retiring needs one; optional otherwise, and when a retired agent is only given its purge date"
           },
           "purge": {
             "type": "boolean",

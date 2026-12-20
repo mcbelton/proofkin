@@ -1602,9 +1602,16 @@ async function deleteCases() {
   assert.deepStrictEqual(toasts, []);
 
   // Deleted at once, asking nothing: its dialog closes, its row becomes its Undo, in its place,
-  // with focus on Undo, and the toast says who deleted it.
+  // with focus on Undo, and the toast says who deleted it. As a browser does, the dialog fires
+  // close as a task of its own: its handler, which moves focus, doesn't take it from Undo.
   routes["DELETE /api/factory/drafts/drafty"] = { name: "drafty", by: "boss", at: "2025-05-02T10:00:00Z", undo_ms: 600_000 };
+  dialog.close = function close() {
+    this.removeAttribute("open");
+    setTimeout(() => this.dispatchEvent(newEvent("close")), 0);
+  };
   await fire(del, "click");
+  delete dialog.close;
+  await settle();
   assert.strictEqual(asked, null, "Delete asks nothing first");
   assert.ok(!dialog.open);
   assert.deepStrictEqual(listed(), ["live", "(drafty)", "brought", "spare", "factory-retired"]);
@@ -1630,13 +1637,14 @@ async function deleteCases() {
   assert.deepStrictEqual(listed(), ["live", "drafty", "brought", "spare", "factory-retired"]);
   assert.strictEqual(document.activeElement, rowOf("drafty"));
 
-  // Its Undo goes when the agent's trash stops keeping it, focus going to New agent.
+  // Its Undo goes when the agent's trash stops keeping it, at its undo_until (the deletion's
+  // time, not the answer's), focus going to New agent.
   await openAgent("brought");
-  routes["DELETE /api/factory/drafts/brought"] = { name: "brought", by: "boss", undo_ms: 30 };
+  routes["DELETE /api/factory/drafts/brought"] = { name: "brought", by: "boss", undo_ms: 600_000, undo_until: new Date(Date.now() + 200).toISOString() };
   list(live, drafty, spare, old);
   await fire($("#factory-delete-btn"), "click");
   assert.deepStrictEqual(listed(), ["live", "drafty", "(brought)", "spare", "factory-retired"]);
-  await settle(60);
+  await settle(300);
   assert.deepStrictEqual(listed(), ["live", "drafty", "spare", "factory-retired"]);
   assert.strictEqual(document.activeElement, $("#factory-new-btn"));
 

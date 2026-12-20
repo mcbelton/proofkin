@@ -667,6 +667,11 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             agent.clone(),
             changed.clone(),
         );
+        // Agents deleted from the web UI go for good once their Undo time ends, though it
+        // isn't shown this time.
+        tokio::spawn(proofkin::factory::lifecycle::purge_trash(
+            proofkin::factory::FactoryStore::of(&profile),
+        ));
         // Failure observation reads records only: it needs no worker supervisor.
         tokio::spawn(proofkin::factory::observe::drive(
             profile.clone(),

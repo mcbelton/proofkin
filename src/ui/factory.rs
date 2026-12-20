@@ -383,7 +383,7 @@ pub(super) fn put_draft(
         }));
     }
     store
-        .save_draft(
+        .edit_draft(
             name,
             &Draft {
                 blueprint: blueprint.clone(),
@@ -392,7 +392,7 @@ pub(super) fn put_draft(
             by,
             "edited",
         )
-        .map_err(internal)?;
+        .map_err(super::releases::refused)?;
     let problems = runner::draft_problems(&store, name, &blueprint, &catalog_of(s, name)?);
     s.send(json!({ "type": "factory" }));
     // No release yet to ask for more than (see crate::factory::capabilities::increases).
