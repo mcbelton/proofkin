@@ -229,8 +229,11 @@ fn proof_markdown(
 
     if e.checks.is_empty() && e.not_affected.is_empty() {
         md += "No checks ran after the model: the change rests on the model's word and your review.\n";
-    } else if e.checks.is_empty() {
+    } else if e.checks.is_empty() && e.left_to_ci.is_empty() {
         md += "No check ran after the model: the change touches none of the files they check.\n\n";
+    } else if e.checks.is_empty() {
+        md += "No check ran after the model: it left some to the pull request's CI, and the \
+               change touches none of the files of the others.\n\n";
     } else {
         md += &format!(
             "Checks its runtime ran on the change after the model finished ({} attempt{}):\n\n",
@@ -390,6 +393,40 @@ mod tests {
         let md = proof_markdown(&e, &git, None, &ProofContext::default());
         assert!(
             md.contains("- ⏭️ `changed`: left to the pull request's CI\n"),
+            "{md}"
+        );
+    }
+
+    /// Issue #2884: a record whose checks were partly left to the pull request's CI and partly
+    /// not affected by the change says so, not that the change touches none of their files.
+    #[test]
+    fn the_proof_tells_checks_left_to_ci_apart_from_those_not_affected() {
+        let (mut e, git) = record();
+        e.not_affected = vec![crate::evidence::NotAffected {
+            name: "fmt".into(),
+            why: "changes no Rust code".into(),
+        }];
+        let alone = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            alone.contains("the change touches none of the files they check"),
+            "{alone}"
+        );
+        e.left_to_ci = vec!["clippy".into()];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            md.contains(
+                "No check ran after the model: it left some to the pull request's CI, and the \
+                 change touches none of the files of the others.\n"
+            ),
+            "{md}"
+        );
+        assert!(!md.contains("none of the files they check"), "{md}");
+        assert!(
+            md.contains("- ⏭️ `clippy`: left to the pull request's CI\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- ⏭️ `fmt`: not affected (changes no Rust code)\n"),
             "{md}"
         );
     }

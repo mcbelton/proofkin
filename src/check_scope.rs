@@ -112,6 +112,7 @@ pub fn split<'a>(
 /// The files of the repository folder `dir` is in that differ from commit `base`: changed,
 /// added or deleted, and new files Git doesn't ignore, as paths from the repository's root.
 /// Files outside `dir` count too: a workspace's root manifest changes what its members build.
+/// A renamed file counts as both its old path and its new one.
 pub async fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>> {
     use crate::changed_tests::git;
     let diff = git(
@@ -119,6 +120,7 @@ pub async fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>> {
         &[
             "diff",
             "--name-only",
+            "--no-renames",
             "--no-ext-diff",
             "-z",
             base,
@@ -214,6 +216,39 @@ mod tests {
         ] {
             assert_eq!(not_affected(name, command, &docs), None, "{name}");
         }
+    }
+
+    /// Issue #2884: a Rust file renamed to Markdown is a change of Rust code: the change lists
+    /// the old path as well as the new one, so clippy runs.
+    #[tokio::test]
+    async fn a_rust_file_renamed_to_markdown_still_affects_the_rust_checks() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "start"]);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        git(&["mv", "src/lib.rs", "docs/lib.md"]);
+        let changed = changed_files(dir, "HEAD").await.unwrap();
+        assert_eq!(changed, files(&["docs/lib.md", "src/lib.rs"]));
+        let clippy = Some("cargo clippy");
+        assert_eq!(not_affected("clippy", clippy, &changed), None);
     }
 
     /// Issue #2884: a forced check runs even when the change doesn't affect it, and the split

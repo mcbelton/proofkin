@@ -822,7 +822,8 @@ const planText = (() => {
       if (!s.pr && !makesChanges && blank(taskOf(s), TODO)) {
         need("step", i, "todo", s.approve ? "Say what to check before signing off" : "Say what this step should do");
       }
-      if (!s.approve && !s.team && !s.pr && s.target !== WORKIQ && valuesOf(s, "claims").length && !valuesOf(s, "verify").length) {
+      if (!s.approve && !s.team && !s.pr && s.target !== WORKIQ && valuesOf(s, "claims").length
+        && !valuesOf(s, "verify").length && !valuesOf(s, "force").length) {
         need("step", i, "claims", "Without a check, this step can't prove a claim: pick a check, or let a sign-off prove it");
       }
     });

@@ -8328,6 +8328,35 @@ async fn a_docs_only_step_signs_its_rust_checks_not_affected_and_forced_or_rust_
     }
 }
 
+/// Issue #2884: a docs-only step whose check deps updates a stale Cargo.lock has changed a
+/// Rust build file by the time it signs: its clippy runs after deps, and isn't signed as not
+/// affected.
+#[tokio::test]
+async fn a_docs_only_step_whose_deps_updates_cargo_lock_runs_clippy_after_it() {
+    let repo = dependency_repo();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        format!("{DEPENDENCY_MANIFEST}\n[dependencies]\nadded-crate = {{ path = 'added' }}\n"),
+    )
+    .unwrap();
+    commit_file(repo.path(), "Cargo.lock", DEPENDENCY_LOCK);
+    let checks = ["clippy=cargo clippy --version".to_owned()];
+    let (_worker, (boss, _be)) =
+        dependency_worker_with(repo.path(), Arc::new(DocsOrCode), &checks).await;
+    let plan = Plan::parse("docs @worker:app verify=deps,clippy write the guide").unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    let e = step_record(&states, "docs");
+    let ran: Vec<&str> = e.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(ran, ["deps", "clippy"], "{e:?}");
+    assert_eq!(e.checks[0].output, "Cargo.lock: added added-crate 0.1.0");
+    assert!(e.not_affected.is_empty(), "{e:?}");
+}
+
 /// Issue #2309: a step that applies the work of several (`apply=core,docs,tests`) starts only
 /// once each of them is done. It starts from the first one's work and merges the others' onto
 /// it in the order `apply=` names them; work they share from an earlier step (ground's, which

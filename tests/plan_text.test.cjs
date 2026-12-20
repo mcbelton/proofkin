@@ -245,6 +245,8 @@ cases.push(
     "claim0.text: Say what must be true | step0.todo: Say what this step should do"
     + " | step0.claims: Without a check, this step can't prove a claim: pick a check, or let a sign-off prove it"
     + " | step1.todo: Say what to check before signing off"],
+  ["a forced check proves a claim without verify=",
+    needs(planText.parsePlan("claim: C-1 Clippy passes\na @worker:repo force=clippy claims=C-1 Do it")), ""],
   ["a rename reaches the steps that wait for it", edit((p) => planText.renameStep(p, "build", "build-docs")).split("\n").at(-1),
     "confirm after architecture,build-docs approve @me claims=KB-1 Check the knowledge."],
   ["a removed step is no longer waited for", edit((p) => planText.removeStep(p, "architecture")).split("\n").at(-1),

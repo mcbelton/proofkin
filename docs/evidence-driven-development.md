@@ -297,7 +297,9 @@ would take. The outcome is its own, never a pass:
   still proves nothing.
 
 A change that touches one of a check's files runs it as before: Rust code and Markdown in the
-same step still run `clippy`. A step can force a check with `force=clippy`, and a repository
+same step still run `clippy`. The change is the one the step signs: a renamed file counts as
+both its old and its new path, and when `deps` updates `Cargo.lock`, a check that reads it,
+such as `clippy`, runs after it. A step can force a check with `force=clippy`, and a repository
 can with `force:` in its [plan conventions](plan-conventions.md), a comma list in both
 (`force: clippy, fmt`). A forced check runs whatever the change touches and is signed passed
 or failed, never not affected. Both add the check to the step's checks: `force=` to its

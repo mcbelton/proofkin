@@ -2480,7 +2480,7 @@ Your task:
                 limit_from_history: false,
                 message: Some(&message),
             };
-            let (checked, notes) = self
+            let (mut checked, mut notes) = self
                 .run_task_checks_with(
                     id,
                     task_id,
@@ -2493,6 +2493,51 @@ Your task:
                     &mut perf_reports,
                 )
                 .await;
+            // Check deps may have updated Cargo.lock after the split: a check that touches it
+            // now runs too, never signed as not affected by the change it signs.
+            if let (Some(files), Some((base, _))) = (&unaffected, start)
+                && !not_affected.is_empty()
+                && (checked.iter()).any(|r| r.name == crate::spec::DEPS && r.passed)
+                && !matches!(checks_end(&checked, defer_to_ci), ChecksEnd::Stopped(_))
+                && let Ok(now) = crate::check_scope::changed_files(&ctx.workspace, base)
+                    .await
+                    .map_err(|e| eprintln!("{}: listing the step's changes: {e:#}", self.name))
+                && now != *files
+            {
+                let skipped: Vec<(&String, Option<&String>)> = (checks.iter().copied())
+                    .filter(|(name, _)| not_affected.iter().any(|s| &s.name == *name))
+                    .collect();
+                let (rerun, still) = crate::check_scope::split(&skipped, &now, &task.forced);
+                not_affected = still;
+                if !rerun.is_empty() {
+                    let baseline = CheckBaseline {
+                        share,
+                        start,
+                        defer_to_ci,
+                        pull_request_ci,
+                        timeouts_to_ci: task.timeouts_to_ci,
+                        comparisons: &mut check_comparisons,
+                        caused: None,
+                        limit_from_history: false,
+                        message: Some(&message),
+                    };
+                    let (more, more_notes) = self
+                        .run_task_checks_with(
+                            id,
+                            task_id,
+                            &ctx.workspace,
+                            &rerun,
+                            (used, attempts),
+                            CHECK_TIMEOUT,
+                            lock.as_deref(),
+                            Some(baseline),
+                            &mut Vec::new(),
+                        )
+                        .await;
+                    checked.extend(more);
+                    notes.extend(more_notes);
+                }
+            }
             results = checked;
             timings.checked(used, &results);
             if joins {
