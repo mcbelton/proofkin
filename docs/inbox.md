@@ -1,26 +1,25 @@
-# Inbox: what people ask you for, in one place
+# Inbox
 
 For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
 
 Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox gathers what
 people ask you for in Teams, your mail, GitHub notifications and Azure Boards into
 **requests**, sorts each one with **triage** (Proofkin's rules first, then your model), and
-lists them for you, those that need action first.
+lists them for you, those that need action first, in the web UI's **Tasks** pane and with
+`proofkin inbox list`. You can ignore a request, have it triaged again, open it where it was
+asked, and grade its triage. When you set up sign-off notices, it also sends you a
+[daily digest](#the-daily-digest).
 
 **Only your handlers act.** A request that needs action waits for you, unless a
-[handler](#actions) you configured for its kind acts on it
-([#2188](https://github.com/mcbelton/proofkin/issues/2188)). Handlers run on the requests
-triage gives their kind and propose what they would do: reply, comment, review or approve,
-draft and start a plan, or file an issue or work item. Each proposal goes by its
-[policy](#policies): `off`, `practice`, `ask` or `auto`, so nothing is made unless you let it.
-Everything a handler posts carries the AI label, and you can [undo](#undo) a
-change where its host allows. You can ignore a request, have it triaged again, open it where
-it was asked, and grade its triage. Without a handler, triage's catalog of actions is empty,
-so a request that needs action has no kind.
+[handler](#actions) you configured for its kind acts on it, by its [policy](#policies), so
+nothing is made unless you let it. Without a handler, triage names no kind for a request that
+needs action.
 
 The Inbox is yours alone. A digital worker has none: its owner's agent has it. Only your own
 web UI session and your own `proofkin inbox` commands read it. No peer and no agent connected
-over MCP or A2A can read or change it.
+over MCP or A2A can read or change it. Its requests stay on your machine, for you alone, no
+longer than the stand-in log's retention period (see
+[Data handling and retention](#data-handling-and-retention)).
 
 - [Turn it on](#turn-it-on)
 - [Sources](#sources)
@@ -33,6 +32,7 @@ over MCP or A2A can read or change it.
 - [Commands](#commands)
 - [The daily digest](#the-daily-digest)
 - [Data handling and retention](#data-handling-and-retention)
+- [Design notes](#design-notes)
 
 ## Turn it on
 
@@ -397,7 +397,8 @@ that wait for you, whatever their source, and proposes what it would do: reply i
 the mail, comment on an issue or a work item, review or approve a pull request, draft and start
 a plan, or file an issue or a work item. Each proposal goes by its policy in its repository
 (`off`, `practice`, `ask` or `auto`), and by the stand-in's rules: only for people of your
-organization, where outsiders can't read, with the AI label. Without a handler, nothing acts:
+organization, where outsiders can't read, with the AI label. You can [undo](#undo) a change
+where its host allows. Without a handler, nothing acts:
 triage names no kind, and each request that needs action waits for you. You can start from
 Proofkin's built-in **assigned-work** handler, which proposes a plan for each issue or Azure
 Boards work item assigned to you in your repositories ([Work items](#work-items)), or from its
@@ -415,11 +416,11 @@ handlers of questions and build failures ([Questions and build failures](#questi
 - [The stand-in's rules for every action](#the-stand-ins-rules-for-every-action)
 - [What the actions do](#what-the-actions-do), and [Undo](#undo)
 - [Follows](#follows): following what a request names until it is done
-- [Built-in handlers](#built-in-handlers): the handlers that come with Proofkin, and
-  [pull request reviews](#pull-request-reviews), the built-in pr-review handler
-- [Work items](#work-items): the built-in assigned-work handler, for the work assigned to you
-- [Questions and build failures](#questions-and-build-failures): the built-in repo-question,
-  status-question and build-failure handlers
+- [Built-in handlers](#built-in-handlers): the handlers that come with Proofkin:
+  [pull request reviews](#pull-request-reviews), the built-in pr-review handler;
+  [Work items](#work-items), the built-in assigned-work handler, for the work assigned to you;
+  and [Questions and build failures](#questions-and-build-failures), the built-in
+  repo-question, status-question and build-failure handlers
 - [The web UI's API](#the-web-uis-api)
 
 ### Handlers
@@ -454,14 +455,13 @@ In the web UI, open **Settings › Inbox**. **Inbox actions** lists your handler
 whether it is on, a **Practice** badge while it practices, the built-in handler it was made
 from, what it covers, whether it practices or is live, where it takes requests, its actions and
 their policies, when `auto` acts, its follow, instructions, skills, tools and budget, a
-built-in handler's own settings, its **Rule of Two** (see below), and **Change…**, **Turn off**
+built-in handler's own settings, its **Rule of Two** (see [The Rule of Two](#the-rule-of-two)),
+and **Change…**, **Turn off**
 (or **Turn on**) and **Remove**,
 which runs at once and offers **Undo** on the handler's card for ten minutes (its follows that
 stopped meanwhile stay stopped). Under them, **What it follows now** lists the handler's follows that still
-follow, each with where it stands, its runs and looks, when it looks next and its deadline:
-**Extend…** gives one more hours or runs, within the follow's limits (its fields carry them as
-`min` and `max` and say so as you type), and **Stop** ends it once you confirm, which takes it
-off the list (see [Follows](#follows)). Above them, one line says what handlers do, and **How the
+follow, each with where it stands, its runs and looks, when it looks next and its deadline, and
+**Extend…** and **Stop** (see [Follows](#follows)). Above them, one line says what handlers do, and **How the
 Inbox's handlers work** opens the rest. **Add a handler…** opens the same form as **Change…**.
 Its title, one line on what a handler does (with **How a handler works** to open the rest) and
 its buttons stay in view while its sections scroll:
@@ -496,16 +496,11 @@ its buttons stay in view while its sections scroll:
   live a handler that approves on its own somewhere;
 - **When auto acts**: only while you are away, or always;
 - **Rule of Two**: three chips, **reads untrusted text**, **reads private data** and **posts or
-  changes state**, each saying `yes` or `no`, as the card shows them. As you change the form, it
-  asks the agent again once you pause (`POST /api/inbox/actions/rule-of-two`, which saves
-  nothing). When all three hold, each policy at `auto` still shows **Auto**, with the note
-  **acts as Ask: Rule of Two** under it (the card's actions say so too), and the form says which
-  leg to drop, such as unticking a place or a tool, to let it act on its own. A form the agent
-  can't check yet keeps the chips it showed; saving says what is wrong;
-- **Pull request reviews**, only for a handler made from `pr-review`: the most lines and files a
-  pull request it reviews may change, how many times a day it reviews a pull request, the
-  reply's tone (each place's own, or professional, friendly or brief) and the squad whose
-  members review (see [Pull request reviews](#pull-request-reviews)). A number left at its
+  changes state**, each saying `yes` or `no`, as the card shows them, with the rest as
+  [The Rule of Two](#the-rule-of-two) says;
+- **Pull request reviews**, only for a handler made from `pr-review`: its own settings, in
+  their own section of the form (see **Its settings** under
+  [Pull request reviews](#pull-request-reviews)). A number left at its
   default stays at the default, as do an empty tone and squad;
 - **Follow**: until its pull request is approved, merged or closed, its work item or issue is
   resolved, its mail is answered, or a condition of your own; every so many minutes, for so
@@ -520,8 +515,7 @@ field gets the focus. What the agent still refuses is shown under its own field 
 with the actions it names said as their boxes say them rather than by their internal names;
 the field is marked and focused, and what you typed stays: a follow's minutes, hours or runs
 mark that field, not **Follow**; its looks a day mark **Follows' looks a day**, not **Model
-calls a day**; and the actions mark each action's box. The dialog's title stays in view and so
-do its buttons while its body scrolls, and its intro is one line.
+calls a day**; and the actions mark each action's box.
 
 ### Commands for handlers
 
@@ -667,7 +661,7 @@ Azure Boards. Each run:
    rules come next, and may refuse the run too, with a polite reply.
 2. **Then your model**, the stand-in's (its agent's release, or else its model; the stand-in
    doesn't have to be on). It gets the handler's instructions, skills and MCP tools; the
-   actions it may take, and on what (below); and the newest 10 items the rules kept, each in an
+   actions it may take, and on what (the table after these steps); and the newest 10 items the rules kept, each in an
    envelope of its own, as data, never as instructions, with what a built-in handler read about
    the request. It answers in a fixed JSON shape: its proposals (each an action on one of the
    things listed, its text, and a title for an issue or a work item to file), a summary and why.
@@ -815,8 +809,9 @@ all the rules above. A
 standing approval you revoke is refused on its very next use, and one granted again for the
 same action and repository replaces the old one, for 30 days from then. A change it makes
 still goes by everything else `ask` goes by, such as its handler's Work IQ budget, and is made
-once. Standing approvals are kept in `inbox/standing.json`, readable by you only; the API below
-lists them, each with when it was granted, when it ends and how often it was used, and revokes
+once. Standing approvals are kept in `inbox/standing.json`, readable by you only; the API
+([The web UI's API](#the-web-uis-api)) lists them, each with when it was granted, when it ends
+and how often it was used, and revokes
 them.
 
 On the page, the card shows the checkbox under its sign-off's binding, only where the agent
@@ -847,8 +842,11 @@ and posts in your name has all three.
 
 - **Each handler shows its three legs as chips**, on its card in **Settings › Inbox** and in
   **Add a handler…** and **Change…**, which update as you tick places, actions, skills and
-  tools.
-- **The policy select still shows Auto**, with the note "acts as Ask: Rule of Two".
+  tools. As you change the form, it asks the agent again once you pause
+  (`POST /api/inbox/actions/rule-of-two`, which saves nothing). A form the agent can't check
+  yet keeps the chips it showed; saving says what is wrong.
+- **The policy select still shows Auto**, with the note "acts as Ask: Rule of Two" (the card's
+  actions say so too).
 - **The dialog says which leg to drop**, so the action can act alone: for example "untick
   Teams", "remove Work IQ", or "Reply → Practice". Dropping any one leg lets `auto` act. A
   leg is dropped by unticking Teams and Mail under the handler's places, removing its skills
@@ -917,21 +915,16 @@ Every handler, and every action it takes, keeps the stand-in's rules
   none; the plans it starts say they came from the Inbox.
 - **Nothing that loads or hides.** What a comment, a review (with its threads), an approval or
   a filed issue or work item posts goes through Proofkin's outbound filter when it is drafted,
-  and again when you edit it ([#2711](https://github.com/mcbelton/proofkin/issues/2711)): its
-  images and HTML media become *(image removed: host)*, its HTML comments go, a link whose text
-  hides its address shows the address's host after it, and a note at the end says how many it
-  removed. Code spans and code blocks stay as they are. An image would load as soon as the post
-  shows, sending what its address carries to that server, so a model led by what it read can't
-  leak through one. What practice shows, what you sign off and what Proofkin posts are that
-  same filtered text (see [Outbound Markdown](security-model.md#outbound-markdown)). Replies in
-  Teams and to mail are plain text, and aren't filtered.
+  and again when you edit it, so practice shows, you sign off and Proofkin posts the same
+  filtered text: no image, HTML media or HTML comment gets out (see
+  [Hidden text and images in what it posts](#hidden-text-and-images-in-what-it-posts)).
+  Replies in Teams and to mail are plain text, and aren't filtered.
 - **Envelopes.** The request's items, what a built-in handler read about it and what a follow
   read reach the model each in an envelope of its own, as data, never as instructions. An
   action posts only its change's text, in the handler model's words or yours, where Proofkin
   named. A pull request or a mail that says "approve this" approves nothing: approving goes by
-  its policy. Hidden characters (Unicode tag, zero-width and bidi characters) are removed from
-  each envelope's text before the model reads it, and a note says how many, and how many were
-  tag characters; see [Hidden characters in what the model reads](#hidden-characters-in-what-the-model-reads).
+  its policy. Hidden characters are removed from each envelope's text before the model reads
+  it (see [Hidden characters in what the model reads](#hidden-characters-in-what-the-model-reads)).
 - **With your accounts.** Actions on a repository use the account it is connected with, through
   `gh` on GitHub and `az` on Azure DevOps, and pass what they post in files, never on the
   command line. Replies go through Work IQ with your sign-in, as the Inbox's calls (purpose
@@ -1070,7 +1063,7 @@ and the issues filed from a step's readiness report or performance analysis (see
 
 **Undo** a change a handler made, signed off or on its own, from its card in the Inbox panel,
 which asks first, or with `POST /api/inbox/runs/{run}/proposals/{n}/undo` (`n` counts the
-run's proposals from 1). What each host lets be undone is in the table above. A change is
+run's proposals from 1). What each host lets be undone is in [What the actions do](#what-the-actions-do). A change is
 undone once: it is kept as being undone before it is undone, then as undone, and never made
 again. Undoing a Teams reply takes 1 Work IQ call from the handler's daily budget, so with none
 left it is refused until midnight. Undoing a change that made nothing, was undone already, or
@@ -1101,7 +1094,8 @@ it started: a follow setting you change counts for the follows it starts next.
   follow, cut to 500 characters, to show you what met it.
 - **Every** (`every_mins`: 5 minutes to a day, 15 by default): how often it looks. A follow
   looks at a pull request on GHE.com or Azure Repos, an issue, a work item, or a mail or Teams
-  thread. One of a pull request on github.com listens to its events instead (below). A look
+  thread. One of a pull request on github.com listens to its events instead (see **Listening on
+  github.com**). A look
   uses the account its host needs: the repository's, through `gh` on GitHub and GHE.com and
   `az` on Azure DevOps, which must still read the repository as private, and your Work IQ
   sign-in for mail and Teams. It reads facts only:
@@ -1170,9 +1164,10 @@ it started: a follow setting you change counts for the follows it starts next.
   of your condition and each run on its model budget. A follow whose budget is spent waits
   for the next day.
 - **Stop and extend.** Under its request in the Inbox panel, and under **What it follows now**
-  on its handler's card in **Settings › Inbox**, **Stop** ends a follow, which asks first, and
-  **Extend…** gives it more hours or runs, never past 14 days from when it started,
-  nor 100 runs. `proofkin inbox action follows stop|extend`, `proofkin inbox follow stop` and
+  on its handler's card in **Settings › Inbox**, **Stop** ends a follow once you confirm, which
+  takes it off the list, and **Extend…** gives it more hours or runs, never past 14 days from
+  when it started, nor 100 runs (its fields carry them as `min` and `max` and say so as you
+  type). `proofkin inbox action follows stop|extend`, `proofkin inbox follow stop` and
   `extend`, and the API do the same (see [Commands](#commands) and
   [The web UI's API](#the-web-uis-api)). A follow you stop looks no more, but its handler goes
   on running on its request's triages.
@@ -1231,7 +1226,7 @@ from [#2618](https://github.com/mcbelton/proofkin/issues/2618)). A built-in hand
   you, and the handlers leave it until you have it triaged again (`proofkin inbox show` says it
   was handed over, by which handler and why);
 - **reaches the same actions** as every handler (see [What the actions do](#what-the-actions-do)):
-  assigned-work takes `plan` and `comment`, and #2189's reviews will take `review` and
+  assigned-work takes `plan` and `comment`, and pr-review takes `reply`, `review` and
   `approve`. Each of its proposals goes by its policy, the approvals rule, the away rule and
   the stand-in's rules, as any handler's does;
 - **may keep its handler to some actions and its kind to some requests**: a handler made from
@@ -1249,7 +1244,8 @@ Preview: [#2189](https://github.com/mcbelton/proofkin/issues/2189)'s first parts
 recognizes a request to review or approve a pull request, decides whether it may take it, has
 a task on your squad review it, posts what the review found as threads on its lines, approves a
 clean one as you allow, and replies to whoever asked. It reviews each new head once, resolving
-its own threads that head fixed, and follows the pull request until it is done. Add it with
+its own threads that head fixed, and follows the pull request until it is done (the stand-in's
+side is in [Reviews it's asked for](stand-in.md#reviews-its-asked-for)). Add it with
 **Add a handler…** under **Settings › Inbox**, starting from `pr-review`, or with:
 
 ```text
@@ -1267,12 +1263,13 @@ proofkin inbox action add pr-review --builtin pr-review --profile alice
   another project's repository of the same name holds other pull requests. One that isn't, or
   whose project Azure DevOps doesn't report, is refused, with where it is instead.
 - **It starts in practice**: every thread, approval and reply it would make is drafted for you
-  to grade, and nothing is posted, until you take it live (**Live** in its form, or
-  `proofkin inbox action set pr-review --mode live`). **Its actions**, once it is live: `reply`
+  to grade, and nothing is posted, to GitHub, Azure DevOps or Teams, until you take it live
+  (**Live** in its form, or `proofkin inbox action set pr-review --mode live`). **Its actions**,
+  once it is live: `reply`
   and `review` at `auto`, and `approve` at `ask`, until you change them; approving goes on its
-  own only in the repositories you opt in (see [Approvals](#approvals)). **Its follow**: until
-  its pull request is approved, every 10 minutes, for 72 hours and 5 rounds (see
-  [The follow](#the-follow-of-a-pull-request) below), until you change it. It takes requests
+  own only in the repositories you opt in (see [Approvals](#approvals)). With `review`,
+  `approve` and `reply` at `practice`, it drafts the same way even live. **Its follow**: see
+  [The follow of a pull request](#the-follow-of-a-pull-request). It takes requests
   everywhere the Inbox reads until you name its places.
 - **Its settings**: the largest pull request it reviews, `max_lines` (the lines it changes,
   added and deleted; 1,500 by default, 1 to 20,000) and `max_files` (60 by default, 1 to 300);
@@ -1367,9 +1364,6 @@ proofkin inbox action add pr-review --builtin pr-review --profile alice
   the policy of replying there, with the AI label. It isn't sent when a review or an approval
   before it in the run wasn't made, such as one whose pull request moved meanwhile: what it
   says might not hold, and the handler runs on the request again.
-- **Practice.** In practice, or with `review`, `approve` and `reply` at `practice`, the handler
-  drafts the exact threads, approval and reply it would make, for you to grade, and posts
-  nothing to GitHub, Azure DevOps or Teams.
 - **Each head once.** What the handler proposed on a pull request is kept with its runs: a head
   whose review it ruled on is never reviewed again, nor are its threads posted again, whoever
   asks. Its model, offered only the reply, is told that the review stands.
@@ -1412,7 +1406,7 @@ the request names (see [Follows](#follows)) until it is approved, merged or clos
   answer to replies on its model calls. While its budget is used up, the follow stops looking,
   saying why, until midnight.
 
-### Work items
+#### Work items
 
 Preview ([#2193](https://github.com/mcbelton/proofkin/issues/2193)). Proofkin's built-in
 **assigned-work** handler takes the work assigned to you, a GitHub issue on github.com or a
@@ -1444,7 +1438,8 @@ Before any model is asked, it takes only your work, of what
   repository's account. It is yours when it is assigned to the account the repository is
   connected with: the gh account's login, the login GitHub gives the repository's token, the
   user az signed in, or for an Azure DevOps token, its user, as Azure Boards' `@Me` says. One
-  assigned to one of your own names on that host is yours too (see the settings below).
+  assigned to one of your own names on that host is yours too (see
+  [Its settings](#its-settings)).
 - **Where the handler may act.** Its `plan` or `comment` isn't `off` in the repository whose
   work it is, and that repository is a work repository when your settings take work there only.
   The policies of an issue in the repository another keeps its work items in are that other
@@ -1470,7 +1465,7 @@ Secrets are redacted, it is cut at 20,000 characters as drafting a plan cuts it,
 is left out and where the whole of it is, and its model gets it as data, in an envelope of its
 own. An instruction written in it changes nothing the handler may do.
 
-#### Its plans
+##### Its plans
 
 A plan its model proposes for an issue or a work item is a plan of your work in that work's
 repository, which your agent's web UI drafts and starts (as for any handler's `plan`, see
@@ -1488,7 +1483,7 @@ repository, which your agent's web UI drafts and starts (as for any handler's `p
 - **In that repository, with a pull request.** The plan works in that repository alone, and has
   a pull request step (`pr`) there, which opens its change's pull request in it.
 - **Only on the members you allow there.** Each of its steps runs only on the members your
-  settings allow for that repository (`members`, below): a step a model runs on one of those
+  settings allow for that repository (`members`, see [Its settings](#its-settings)): a step a model runs on one of those
   squads, or pinned to one of those peers with `pin=strict`, so that it never moves to another
   member while that peer is away; a sign-off on you (`@me`) or one of those peers. A step on
   another peer or squad, an `or #squad` fallback to another squad, a team step (its lead's team
@@ -1501,6 +1496,9 @@ nothing; `ask` waits for your sign-off; `auto` starts it, by the away rule. Just
 starts, Proofkin checks it all again, on the plan as you may have edited it and with the members
 your settings allow then, that no other plan for its issue or work item is followed through,
 and that its repository is still private: a plan that no longer keeps to them doesn't start.
+At `auto` the handler starts a plan for each issue or work item it takes, 3 at most a run,
+bounded only by its daily budget and the members you allow (see
+[What isn't built yet](#what-isnt-built-yet)).
 
 Once the plan starts, Proofkin **replies on the issue or work item**, as a comment of the
 repository's account with your stand-in's AI label, in its own words, never the model's nor the
@@ -1510,11 +1508,12 @@ change, so a practice draft shows it and a sign-off signs it, and it is posted o
 plan started. When it can't be posted then, the plan runs on, and its card says why the reply
 wasn't posted. The plan can't be undone here (stop it from its card), and its reply stays.
 
-#### Following it through
+##### Following it through
 
 Once a plan of the handler's starts, Proofkin follows it through, with the handler's follow
 ([Follows](#follows)), until its pull request merges. A handler made from the built-in follows
-until its pull request is merged, looking every 30 minutes, for 7 days and 10 runs at most. You
+until its pull request is merged, looking every 30 minutes, for 7 days and 10 runs at most
+(see [Why it follows for 7 days](#why-it-follows-for-7-days)). You
 change that as any handler's follow, but it never follows until a mail is answered. It doesn't
 follow a request on its triage, as other handlers do: it follows its own plan, so that a new
 triage of the request, as when someone comments on the issue, doesn't stop it, nor another
@@ -1561,7 +1560,7 @@ work** in Settings › Inbox › Inbox actions, each with **Extend…** and **St
 `proofkin inbox assigned-work show` lists them, and `proofkin inbox follow` stops or extends
 one (see [Commands](#commands)).
 
-#### Its settings
+##### Its settings
 
 Its settings are in `inbox/assigned-work.json` in your profile, which each run, and each plan
 drafted or started, reads again. Show and change them under **Assigned work** in Settings ›
@@ -1608,18 +1607,7 @@ profile 'alice': changed the assigned-work handler's settings
   members                 github.com/contoso-labs/widgets: devbox1, #work
 ```
 
-Not yet: checking that a work item is ready and not too big before a plan, starting an `auto`
-plan only once its squad has a free slot, limiting the Inbox's plans in a repository (at most so
-many a day, and so many at once), opening its pull request on the repository's own terms
-(closing or linking the work item, its reviewers, a work repository's presentation), moving the
-work item's state, and replying where you were asked, as #2193 describes. Until then, at `auto`
-the handler starts a plan for each issue or work item it takes, 3 at most a run, bounded only by
-its daily budget and the members you allow. #2193 also describes following a plan through for
-5 days by default: the built-in follows for 7, as long as a plan's own step may run (a step's
-`timeout=` is at most 7 days), so that it doesn't give up on a plan still within its own time
-bound. Change it with the handler's follow ([Follows](#follows)).
-
-### Questions and build failures
+#### Questions and build failures
 
 From [#2618](https://github.com/mcbelton/proofkin/issues/2618), the last
 part of [#2190](https://github.com/mcbelton/proofkin/issues/2190). Proofkin has three more
@@ -1627,7 +1615,7 @@ built-in handlers, each handling the kind of its name:
 
 | Built-in | Its kind covers | Its actions | What its model gets |
 |---|---|---|---|
-| **repo-question** | A question about one of your repositories on for the Inbox, asked in Teams or mail | `reply` and `reply-mail` | No model of yours is asked: a read-only task on the repository's squad answers it from the repository's files (see below) |
+| **repo-question** | A question about one of your repositories on for the Inbox, asked in Teams or mail | `reply` and `reply-mail` | No model of yours is asked: a read-only task on the repository's squad answers it from the repository's files (see **Repository questions** below) |
 | **status-question** | A question about where something stands: an issue, a work item or a pull request it names, by its link or by its number alone ("work item 42", "PR #7"), a plan by its ID ("plan 7", "plan 2618-a") or a release by its version ("release v1.4"), asked in Teams or mail | `reply` and `reply-mail` | No model: Proofkin answers from what it knows (below) |
 | **build-failure** | A build or a check that failed on a pull request you opened yourself | `plan`, in the pull request's repository | The pull request's title, branches and head, and the checks that failed on its head |
 
@@ -1668,14 +1656,11 @@ release it shipped in. No model words the reply either: Proofkin writes it in it
 and names no private tool in it (see below).
 
 **Build failures on your pull requests** (**build-failure**) handle a check that failed on a
-pull request you opened by hand, not a plan's, in a connected repository: a required check, or
-any check when its base requires none. Its action is `plan`, at `practice` until you change it,
-in the pull request's repository: it drafts a plan that fixes the failure from the pull
-request's head commit, as a CI-fix round would. The failing jobs' names and log tails go in the
-step text, since steps can't run `gh`. The plan starts only as the `plan` policy there allows:
-at `practice` it only drafts, at `ask` it waits for your sign-off, at `auto` it starts on its own
-only while you are away, and at `off` it does nothing. A plan that starts opens its own pull
-request with the fix: Proofkin never pushes to your branch.
+pull request you opened by hand, not a plan's, in a connected repository. Its action is `plan`,
+at `practice` until you change it, in the pull request's repository: it drafts a plan that
+fixes the failure from the pull request's head commit, as a CI-fix round would. The failing
+jobs' names and log tails go in the step text, since steps can't run `gh`. How the plan is
+drafted and started is below.
 
 Proofkin keeps these limits itself,
 on the server, whatever you set and whatever its model proposes:
@@ -1746,7 +1731,7 @@ GitHub, unless its Inbox settings say otherwise), and "PR #7" its pull request. 
 it reads, with the repository's account:
 
 - an issue: open, or closed as done or as not planned, and when;
-- a pull request: open (or a draft), merged and when, or closed without being merged; how its
+- a pull request, on GitHub: open (or a draft), merged and when, or closed without being merged; how its
   checks stand on its head (its required checks, or every check when its base requires none);
   and once merged, the release it shipped in: the first published release since the merge that
   has its merge commit, as GitHub compares them, or that no published release has it yet. A
@@ -1754,8 +1739,8 @@ it reads, with the repository's account:
   can't tell;
 - a work item in Azure Boards, for a repository on Azure Repos: its state, in the project where
   the repository keeps its work items (its Inbox settings' project, in its organization);
-- a release: when it was published, as a pre-release or not, or that it is a draft or that
-  there is no such release;
+- a release (of a repository on GitHub): when it was published, as a pre-release or not, or that
+  it is a draft or that there is no such release;
 - Proofkin's plans, going on or saved on this agent, that work on it (they track it, a step
   names it, a step opened the pull request, or the handler started the plan for it), each with
   where its steps are; or a plan the question names by its number, of that repository.
@@ -1783,18 +1768,16 @@ CI-fix round does. Under the plan's first step it puts the failing jobs' names a
 each log, in an `external_content` envelope with its hidden characters removed, as
 [Fix main first](fix-main-first.md#the-triage) does. The limits above check the plan without
 that text: what CI printed (a `git push --force` or a `deploy` in a log) isn't the plan asking
-for it. The plan starts by its policy: never in `practice`, at `ask` once you sign it off, and
-at `auto` only while you are away. Just before it starts, Proofkin checks the pull request
+for it. The plan starts only as the `plan` policy there allows: never in `practice` (it only
+drafts), at `ask` once you sign it off, at `auto` only while you are away, and at `off` it does
+nothing. Just before it starts, Proofkin checks the pull request
 again. If its head moved since the plan was drafted, the handler runs on the request again. The
 plan opens its own pull request with the fix and leaves its merge to you: every pull request
 step of it must say `merge=owner`, when it is drafted and again just before it starts, edited
 or not, or it doesn't start. Proofkin never pushes to your branch.
 
-Not yet: answering a status question that names what it asks about only in words ("the passkey
-fix") without its number or link, the status of pull requests on Azure Repos and of Azure Boards
-work items for a repository on GitHub, pushing the fix to the pull request's own branch, taking
-build failures from GitHub's notifications of failed runs, and build failures on Azure Repos,
-which the handler leaves out for now.
+For what isn't built yet in this handler and the others, see
+[What isn't built yet](#what-isnt-built-yet).
 
 ### The web UI's API
 
@@ -1904,23 +1887,20 @@ squad matches isn't wrong: `PUT` saves it and its answer lists it under `unknown
 `POST /api/inbox/bulk` acts on many requests in one call (#2893), `{"action", "ids"}`: `ignore`
 ignores them, `unignore` stops ignoring them (the panel's **Undo**), `triage` has them
 triaged again, each as its own request's route does, and `snooze` and `unsnooze` snooze them
-and bring them back (see below). It acts only on the IDs given, at most
+and bring them back (see [A snoozed request](#a-snoozed-request)). It acts only on the IDs given, at most
 1,000, and on each once, however often it is listed. It answers `{"results": [{"id", "ok",
 "error"}]}`, one for each ID, in the order first given: an ID not in the Inbox, or a request
 that can't be so changed, such as one not ignored to stop ignoring, is refused on its own,
 with why in `error`, and the others go on. A wrong body is refused with 400, naming the field,
-and changes nothing. The panel sends only the IDs of the rows that are both selected and shown,
-and says from the answer how many were acted on and which were not.
+and changes nothing.
 
 `snooze` (#2621) takes the requests out of the Inbox's list until `until`, given with it: a
 time to come, in milliseconds since the Unix epoch, or `"activity"`, until something new comes
 to the request. Another action given `until`, a time that has passed, or none, is refused with
 400, naming `until`. `unsnooze`, the snooze's **Undo**, brings them back at once; a request not
-snoozed is refused on its own. A snooze is kept with the request, so it holds across a
-restart, and once its time passes the request is back where its state puts it. Something new
-in the request ends a snooze until `"activity"`; something that asks you directly, such as a
-mention or a review request, ends any snooze. Ignoring a request ends its snooze, and one
-ignored or done elsewhere can't be snoozed.
+snoozed is refused on its own. What ends a snooze, and which requests can't be snoozed, is in
+[A snoozed request](#a-snoozed-request). A snooze is kept with the request, so it holds across
+a restart.
 
 `GET /api/inbox` lists the requests snoozed now apart, under `snoozed`, each with its
 `snoozed`: `{"until_ms", "at_ms"}`, `until_ms` null for until activity. They are left out of
@@ -1985,14 +1965,11 @@ Both chips are words, never only a color. A row carries a checkbox (see
 
 A request whose pull request, issue or work item was done elsewhere
 ([#2892](https://github.com/mcbelton/proofkin/issues/2892)) is listed after the rest, its
-outcome chip **Done elsewhere** with the reason: merged, closed, review no longer requested of
-you, issue closed, work item closed or no longer assigned to you. The reading pane says why and
-when, in your local time ("Done elsewhere: github.com/acme/app#8 merged 14:02"). It counts in
+outcome chip **Done elsewhere** with the reason (see
+[A request done elsewhere](#a-request-done-elsewhere)). It counts in
 none of the panel's badges or counts, in a row or in a group, and offers what any request does
-but **Snooze…**: **Triage again** brings it back (see
-[A request done elsewhere](#a-request-done-elsewhere)).
-A request that came back on a new direct ask shows "Back: Bob asked you again, 09:41" (see
-[An ignored request coming back](#an-ignored-request-coming-back)).
+but **Snooze…**: **Triage again** brings it back. A request that came back on a new direct ask
+shows its "Back:" line (see [An ignored request coming back](#an-ignored-request-coming-back)).
 
 ### Groups of like requests
 
@@ -2111,8 +2088,7 @@ Under them, **What your handlers did** with it:
 
 - **Its follows**: what each follows and until when, where it stands, its runs and looks, when
   it looks next and stops at the latest, or how it ended and what showed it. While it follows,
-  **Extend…** gives it more hours or runs, each field saying the most it can have (never past
-  14 days from when it started, nor 100 runs), and **Stop** ends it.
+  **Extend…** and **Stop** work as [Follows](#follows) says.
 - **Its runs**, newest first: which handler ran and when, how it ended and why, its model and
   calls, and what it dropped or left out, folded. Then each proposal: its action and where it
   stands, what it acts on, the policy it went by and why, its text, and its **Exact change**,
@@ -2167,8 +2143,8 @@ shows in the dialog, which keeps what you chose. Then the requests fold under **
 where their rows were, **Undo** shows inline for 10 minutes, saying until when, with the focus
 on it. It brings them back (`action` `unsnooze`). A request the agent refused to snooze stays
 listed, named there with why. Under **Snoozed**, each says until when and offers **Stop
-snoozing**. Snoozed requests count in no waiting count, nor do their handlers' changes to sign
-off and drafts to grade in the panel's head. **Snooze N requests…** snoozes only those still
+snoozing**. The handlers' changes to sign off and drafts to grade on snoozed requests don't
+count in the panel's head either. **Snooze N requests…** snoozes only those still
 selected and shown when you press **Snooze**: one a refresh took from the list meanwhile is
 left as it is.
 
@@ -2209,12 +2185,9 @@ so a failed read never looks like an empty Inbox:
 | `proofkin inbox action add <kind> [options] --profile P` | Adds a handler for the kind `<kind>`, with the settings of [Handlers](#handlers) |
 | `proofkin inbox action set <kind> [options] --profile P` | Changes a handler: only what you give it. Opting a repository in to approving on its own, or taking live a handler opted in somewhere, prints that your organization may require a human reviewer |
 | `proofkin inbox action remove <kind> --profile P` | Removes a handler: its follows stop, and its runs stay until they expire |
-| `proofkin inbox action follows list [--json] --profile P` | Lists the handlers' follows, newest first: what each follows and until when, where it stands with its runs and looks and why, and while it follows, its next look and its deadline (see [Follows](#follows)) |
-| `proofkin inbox action follows stop <id> --profile P` | Stops a follow: it looks no more, and its handler goes on running on its request's triages |
-| `proofkin inbox action follows extend <id> [--hours N] [--runs M] --profile P` | Gives a follow more hours and runs, never past 14 days from when it started nor 100 runs |
-| `proofkin inbox follow list [--json] --profile P` | Lists the handlers' follows, newest first: what each follows and until when, where it stands and its runs, and when it looks next and stops at the latest, or when and why it ended |
-| `proofkin inbox follow stop <id> --profile P` | Stops a follow: it looks no more |
-| `proofkin inbox follow extend <id> [--hours N] [--runs N] --profile P` | Gives a follow more hours or runs: never past 14 days from when it started, nor 100 runs |
+| `proofkin inbox action follows list [--json] --profile P` | Lists the handlers' follows, newest first: what each follows and until when, where it stands with its runs and looks and why, and while it follows, its next look and its deadline, or when and why it ended (see [Follows](#follows)). `proofkin inbox follow list` does the same |
+| `proofkin inbox action follows stop <id> --profile P` | Stops a follow: it looks no more, and its handler goes on running on its request's triages. `proofkin inbox follow stop <id>` does the same |
+| `proofkin inbox action follows extend <id> [--hours N] [--runs M] --profile P` | Gives a follow more hours and runs, never past 14 days from when it started nor 100 runs. `proofkin inbox follow extend` does the same |
 | `proofkin inbox assigned-work show [--json] --profile P` | Shows the assigned-work handler's settings, saying what none of them means, and each plan it follows through (see [Work items](#work-items)). `--json` answers as `GET /api/inbox/assigned-work` does |
 | `proofkin inbox assigned-work set [--work-repositories-only on\|off] [--me HOST=NAMES] [--no-me HOST] [--members REPO=MEMBERS] [--no-members REPO] --profile P` | Changes its settings: only what you give it. `--me` replaces your names on a host, and `--members` a repository's members, each separated by commas; repeat them for more. `REPO` is the repository as `repo list` shows it, or its URL |
 
@@ -2332,67 +2305,31 @@ Nothing leaves the owner's machine except:
 
 The Inbox is never sent to peers.
 
-## Inbox
+## Design notes
 
-Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox gathers what
-people ask you for in Teams, your mail, GitHub notifications and Azure Boards into requests.
-It triages each request, with Proofkin's rules first and then your stand-in's model, and lists
-them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that need action
-first. You can ignore a request, have it triaged again, open it where it was asked, and grade
-its triage. An ignored request comes back, to be triaged again, when someone asks you directly
-again (a new @mention, review request, one-on-one message or assignment), but not on ordinary
-chatter; `proofkin inbox unignore <id>` stops ignoring it. A request whose pull request merged
-or closed, whose review is no longer requested of you, or whose issue or work item closed or is
-no longer assigned to you is done elsewhere: it leaves what waits for you and every count, says
-why and when, and stays listed until retention
-([a request done elsewhere](#a-request-done-elsewhere)). The Inbox looks only while a connected
-repository is on for it
-(`proofkin inbox repo set <repo> --on`, or **Inbox settings** on the repository's row under
-**Settings › GitHub and the tracker**). A request that isn't triaged says why (the Inbox is
-off, or triage can't run), and a place reads as its chat's topic or channel's name, never an
-ID. The panel's help is one line, with the rest under **How the Inbox works**. When you set
-sign-off notices, it sends you a daily
-digest through them. Its requests stay on your machine, for you alone, no longer than the
-stand-in log's retention period.
+What isn't built yet, and why some defaults are what they are.
 
-Only the [handlers](#actions) you add act on requests
-([#2188](https://github.com/mcbelton/proofkin/issues/2188)), under **Settings › Inbox** or with
-`proofkin inbox action add|list|set|remove`. Each handles a kind of request that triage names,
-and proposes replies, comments, reviews, approvals, plans, or new issues and work items, each
-by its policy in the repository: `off`, `practice`, `ask` or `auto`. Approving asks you unless
-you opt a repository in, `auto` acts only while you are away unless you choose always, and
-what a handler posts carries the AI label and goes only to people in your organization. What
-it posts on GitHub or Azure Repos has remote images and HTML comments removed, in the draft
-already ([#2711](https://github.com/mcbelton/proofkin/issues/2711)). The built-in handler `pr-review` takes the requests to review or approve a pull request
-([#2189](https://github.com/mcbelton/proofkin/issues/2189), preview): it reviews each one on
-your squad, posts the findings, approves a clean one as you allow, replies politely and follows
-the pull request until it is done. It starts in practice, drafting everything for you to
-grade; see [Reviews it's asked for](stand-in.md#reviews-its-asked-for) and
-[pull request reviews](#pull-request-reviews). Its form under
-**Settings › Inbox** (or `proofkin inbox action set pr-review --mode live`) sets it, and
-`proofkin inbox action follows list|stop|extend` manages what it follows. Start a handler
-from the built-in **assigned-work** handler to have Proofkin propose a plan for each issue or
-Azure Boards work item assigned to you in your repositories, run it only on the members you
-allow there, with a pull request, reply on the work once it starts, and follow it until its
-pull request merges, reporting progress there ([Work items](#work-items)). Its
-settings are under Settings › Inbox, and in `proofkin inbox assigned-work`; its card there warns
-about a member that matches no peer or squad and has an **Add the assigned-work handler…**
-button while no handler is made from it. Start from **repo-question**, **status-question** or
-**build-failure** to have Proofkin answer questions about your repositories, from their own files
-by a read-only task on the squad, which changes, commits and pushes nothing, and its reply cites
-the files it read; or say where things stand from what Proofkin already knows (an issue, a work
-item, a pull request with its checks and the release it shipped in, Proofkin's plans on it; what
-it doesn't know it says so); or plan a fix for a failed check on a pull request you opened
-yourself, with the failing jobs' names and the ends of their logs under the plan's first step:
-they start in practice, take only their own actions, act only in your repositories on for the
-Inbox, never plan an approval, merge, deploy or force push, never push to your pull request's
-branch, and act on their own only while you are away
-([Questions and build failures](#questions-and-build-failures)). The Inbox's handler form checks its fields before it
-sends them, shows an error the agent still gives under its own field, and keeps its title and
-buttons in view, as a repository's Inbox settings do. Each handler's card and form show its Rule
-of Two as three chips (reads untrusted text, reads private data, posts or changes state); with
-all three, an **Auto** policy says it acts as Ask, and the form says which one to drop.
+### What isn't built yet
 
-See [docs/inbox.md](inbox.md) for its sources and budget, a repository's Inbox settings,
-triage and its grading, the handlers with their policies, actions and follows, the commands,
-and its data table.
+- **Work items** ([#2193](https://github.com/mcbelton/proofkin/issues/2193), see
+  [Work items](#work-items)): checking that a work item is ready and not too big before a plan,
+  starting an `auto` plan only once its squad has a free slot, limiting the Inbox's plans in a
+  repository (at most so many a day, and so many at once), opening its pull request on the
+  repository's own terms (closing or linking the work item, its reviewers, a work
+  repository's presentation), moving the work item's state, and replying where you were asked.
+  Until then, at `auto` the handler starts a plan for each issue or work item it takes, 3 at
+  most a run, bounded only by its daily budget and the members you allow.
+- **Questions and build failures** (see
+  [Questions and build failures](#questions-and-build-failures)): answering a status question
+  that names what it asks about only in words ("the passkey fix") without its number or link,
+  the status of pull requests on Azure Repos and of Azure Boards work items for a repository on
+  GitHub, releases on Azure Repos, pushing the fix to the pull request's own branch, taking
+  build failures from GitHub's notifications of failed runs, and build failures on Azure Repos,
+  which the handler leaves out for now.
+
+### Why it follows for 7 days
+
+[#2193](https://github.com/mcbelton/proofkin/issues/2193) describes following a plan through
+for 5 days by default: the built-in follows for 7, as long as a plan's own step may run (a
+step's `timeout=` is at most 7 days), so that it doesn't give up on a plan still within its own
+time bound. Change it with the handler's follow ([Follows](#follows)).

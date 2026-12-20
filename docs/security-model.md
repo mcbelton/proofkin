@@ -885,7 +885,7 @@ draft @my-worker:app mcp=workiq Write the launch FAQ from what my mail and files
   Word, PDF, Markdown and plain-text files, capped at 100,000 characters with a note if cut.
   PDF text needs `pdftotext` on the agent's `PATH`. Other file types return only the name,
   type and size and say they can't be read as text. No Base64 is returned.
-- Every result goes through the [content policy](work-iq.md#4-what-keeps-your-work-data-yours).
+- Every result goes through the [content policy](work-iq.md#3-content-policy).
   `retrieve` keeps results marked `allowed`, plus unmarked People results for your own
   tasks. A `fetch` answer can go to your own tasks without a `contentProtection` mark.
   If it contains a mark other than `allowed`, even inside a fetched entity, the whole

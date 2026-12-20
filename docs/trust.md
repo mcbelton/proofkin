@@ -491,7 +491,6 @@ section is the source.
   gets Microsoft 365 content only with the labels the owner granted; the content's origin
   follows what is made from it; the plan check and the send both check it
   ([content policy](work-iq.md#3-content-policy), [data boundary](work-iq.md#4-data-boundary),
-  [what keeps your work data yours](work-iq.md#4-what-keeps-your-work-data-yours),
   [security model](security-model.md)). A stand-in topic's knowledge may hold only
   the labels the owner allows, `General` and `Public` by default ([setup](stand-in.md#setup)).
   Label grants apply on top of knowledge sharing scopes

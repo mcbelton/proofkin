@@ -2489,7 +2489,8 @@ and a port only if you give one (then only requests naming that port match). Cas
 matter. A running agent picks up a change within seconds. Every other host is still
 refused. The UI still listens on `127.0.0.1` only (unless started with `--ui-listen` in a
 container), and every tab still needs its own
-sign-in. MCP, A2A and the agent card (see below) never answer at these hosts, nor to any
+sign-in. MCP, A2A and the [agent card](connect-other-agents.md#connect-other-agents-mcp-and-a2a)
+never answer at these hosts, nor to any
 request a proxy forwarded. While a
 host is allowed, **This agent** › **Web UI** shows it, and the feed says so when the agent
 starts. For `forbidden host` and the other refusals at a remote host, see
