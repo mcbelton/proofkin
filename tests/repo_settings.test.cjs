@@ -72,7 +72,7 @@ const sandbox = Object.assign(loadApp({
   Event: function Event(type) {
     return newEvent(type);
   },
-}, statement("const repoSettings ="), statement("const dayWords"),
+}, statement("const repoSettings ="),
 "const waitRequests = new Map();", "const openOverlaps = new Set();"), {
   api,
   toast: (text, kind) => toasts.push({ text, kind }),
