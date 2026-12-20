@@ -3530,6 +3530,97 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    /// Issue #2523: Proofkin's own git operations in a worktree run none of the repository's
+    /// hooks, whatever hook setup it has: husky's (`core.hooksPath` set to `.husky/_`), the
+    /// scripts pre-commit and lefthook install in `.git/hooks`, and their configs. Its commits,
+    /// the work it merges in and the unfinished work it keeps all leave every hook unrun, while
+    /// a person's `git commit` in the same repository runs them.
+    #[tokio::test]
+    async fn proofkins_own_worktree_commits_run_no_hook_of_a_repository_that_has_hooks() {
+        let repo = repo().await;
+        let dir = repo.path();
+        let hooks = dir.join("hooks");
+        let marks = tempfile::tempdir().unwrap();
+        let names = [
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "pre-merge-commit",
+            "post-merge",
+            "post-checkout",
+            "post-rewrite",
+            "reference-transaction",
+        ];
+        let mark = |setup: &str, name: &str| {
+            let at = marks.path().join(format!("{setup}-{name}"));
+            let at = at.to_string_lossy().replace('\\', "/");
+            format!("#!/bin/sh\necho ran > '{at}'\nexit 1\n")
+        };
+        let mut scripts = Vec::new();
+        for name in names {
+            scripts.push((format!(".husky/_/{name}"), mark("husky", name)));
+            scripts.push((format!(".git/hooks/{name}"), mark("git-hooks", name)));
+        }
+        for (path, text) in &scripts {
+            write_file(dir, path, text);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        write_file(dir, ".pre-commit-config.yaml", "repos: []\n");
+        write_file(dir, "lefthook.yml", "pre-commit:\n  commands: {}\n");
+        commit_all(dir, &hooks, "Hook setups").await;
+        git(dir, &hooks, &["config", "core.hooksPath", ".husky/_"])
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+
+        let mut wt = Worktree::create(dir, root.path(), "p2p/boss/hooks")
+            .await
+            .unwrap();
+        let other = Worktree::create(dir, root.path(), "p2p/boss/other")
+            .await
+            .unwrap();
+        write_file(&other.path, "c.txt", "c\n");
+        let (_, work) = other.commit("Add c").await.unwrap();
+        write_file(&wt.path, "b.txt", "b\n");
+        let (record, _) = wt.commit("Add b").await.unwrap();
+        assert!(record.commit.is_some());
+        wt.merge_work(&work.unwrap(), None, &[]).await.unwrap();
+        let (record, _) = wt.commit("Merge c").await.unwrap();
+        assert!(record.commit.is_some());
+        write_file(&wt.path, "d.txt", "d\n");
+        wt.keep_unfinished("Unfinished".to_owned());
+        drop(other);
+        drop(wt);
+        let log = git(dir, &hooks, &["log", "--format=%s", "p2p/boss/hooks"])
+            .await
+            .unwrap();
+        assert_eq!(
+            log.lines().take(3).collect::<Vec<_>>(),
+            ["Unfinished", "Merge c", "Add b"]
+        );
+        let ran: Vec<String> = fs::read_dir(marks.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(ran.is_empty(), "hooks ran: {ran:?}");
+
+        // A person's commit in the repository runs its hooks: they are live.
+        let person = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "--allow-empty", "-q", "-m", "By hand"])
+            .output()
+            .unwrap();
+        assert!(!person.status.success());
+        assert!(marks.path().join("husky-pre-commit").exists());
+    }
+
     #[tokio::test]
     async fn only_the_root_lockfile_may_change_during_a_pull_request_deps_check() {
         let repo = repo().await;

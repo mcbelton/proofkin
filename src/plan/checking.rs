@@ -2603,6 +2603,39 @@ ship after build pr #any:app",
         );
     }
 
+    /// Issue #2523: the whole plan check passes a plan whose model step has `verify=hooks` on a
+    /// worker with full access in the folder, though the folder has no check of that name, and
+    /// refuses it, saying why, where the worker has less access.
+    #[test]
+    fn the_plan_check_passes_a_plan_whose_step_has_verify_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let plan = Plan::parse("fix @w:app verify=hooks Fix the parser").unwrap();
+        let mut worker = any_peer("w", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        worker.shares[0].checks.clear();
+        let check = |peer: &PeerInfo| -> Vec<Problem> {
+            let squads = SquadStore::default();
+            let peers = std::slice::from_ref(peer);
+            preflight(&plan, peers, &squads, &kb, &skills, &Recipients::default())
+        };
+
+        let found = check(&worker);
+        assert!(found.is_empty(), "{found:?}");
+
+        worker.shares[0].access = Access::WorkspaceWrite;
+        let found = check(&worker);
+        assert!(
+            found.iter().any(|p| p.error
+                && p.step.as_deref() == Some("fix")
+                && p.message.contains(
+                    "check hooks runs the repository's own git hooks, so it needs full access"
+                )),
+            "{found:?}"
+        );
+    }
+
     /// Issue #2618: a step that only reads (`access=read`) goes only to a member whose release
     /// runs its task read-only (v0.56.26 or later); an older one would run it with all the
     /// access it has in the folder.
