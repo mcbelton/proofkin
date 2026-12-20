@@ -16,7 +16,10 @@
 // end)), found in whichever part holds it. Declaring the functions runs none of the page's own
 // code, and any function a test runs can call any other app.js declares, in any part, so a test
 // never lists the helpers that the code it runs calls. Top-level helpers are therefore
-// `function` declarations in app.js, not `const` arrows.
+// `function` declarations in app.js, not `const` arrows. Every sandbox also gets the few
+// top-level constants those helpers use (`constants` below: dayWords, for stamp()), evaluated
+// from app.js's own statements, unless the test's code declares one; a test may still declare
+// one later with its own top-level `const`.
 //
 // A test replaces one of app.js's functions with a fake (an api that records requests) by
 // defining it after loadApp: Object.assign(sandbox, { api }), or a script that declares it.
@@ -69,19 +72,40 @@ function slice(start, end) {
   return app.slice(first, last);
 }
 
+/** The index of the line that ends the statement starting at `lines[first]`: that line, or the
+ * line at the start of a line that ends it (`};`). */
+function statementEnd(lines, first, head) {
+  let last = first;
+  if (!/;\s*$/.test(lines[first])) {
+    while (last < lines.length && !/^[\]})].*;\s*$/.test(lines[last])) last += 1;
+    assert.ok(last < lines.length, `app.js's statement ${head} ends`);
+  }
+  return last;
+}
+
 /** The top-level statement of app.js that starts a line with `head` ("let draftTree", "const
  * STATUS_TEXT ="): its line, or through the line at the start of a line that ends it (`};`). */
 function statement(head) {
   const lines = app.split(eol);
   const first = lines.findIndex((line) => line.startsWith(head));
   assert.ok(first >= 0, `app.js (ui/app/) has a statement ${head}`);
-  let last = first;
-  if (!/;\s*$/.test(lines[first])) {
-    while (last < lines.length && !/^[\]})].*;\s*$/.test(lines[last])) last += 1;
-    assert.ok(last < lines.length, `app.js's statement ${head} ends`);
-  }
-  return lines.slice(first, last + 1).join(eol);
+  return lines.slice(first, statementEnd(lines, first, head) + 1).join(eol);
 }
+
+/** app.js's top-level constants that every sandbox gets, as helpers any test may run use them:
+ * stamp() needs dayWords for a time on the day before or after today (#3358). Each is name → a
+ * script, at its statement's line of its part, that evaluates the part's own statement and
+ * returns its value. */
+const constants = new Map(["dayWords"].map((name) => {
+  const head = `const ${name} =`;
+  const part = parts.find(({ source }) => source.split(eol).some((line) => line.startsWith(head)));
+  assert.ok(part, `app.js (ui/app/) has a statement ${head}`);
+  const lines = part.source.split(eol);
+  const first = lines.findIndex((line) => line.startsWith(head));
+  const text = lines.slice(first, statementEnd(lines, first, head) + 1).join(eol);
+  const source = `(() => { "use strict"; ${text}${eol}return ${name}; })()`;
+  return [name, new vm.Script(source, { filename: part.file, lineOffset: first })];
+}));
 
 /** The source of app.js's top-level function `name`. */
 function take(name) {
@@ -103,6 +127,15 @@ function loadApp(sandbox, ...code) {
   for (const [name, value] of Object.entries(BROWSER)) if (!Object.hasOwn(sandbox, name)) sandbox[name] = value;
   const context = vm.isContext(sandbox) ? sandbox : vm.createContext(sandbox);
   for (const script of scripts) script.runInContext(context);
+  // A configurable property of the global, which a later top-level `const` of the test's may
+  // still declare; none for a test whose own code declares it.
+  const own = code.join(eol);
+  for (const [name, script] of constants) {
+    const declares = new RegExp(`^\\s*(?:const|let|var|class|function)\\s+${name}\\b`, "m");
+    if (Object.hasOwn(context, name) || declares.test(own)) continue;
+    const value = script.runInContext(context);
+    Object.defineProperty(context, name, { value, writable: true, configurable: true });
+  }
   if (code.length) vm.runInContext(`"use strict";${eol}${code.join(eol)}`, context, { filename: "app.js" });
   return context;
 }
