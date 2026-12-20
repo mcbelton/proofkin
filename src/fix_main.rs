@@ -1945,7 +1945,7 @@ mod tests {
     /// script fills names the job it cancelled, its attempt, and whether it was all.
     #[test]
     fn the_cancelled_jobs_script_writes_the_words_fix_main_first_reads() {
-        let script = include_str!("../scripts/ci_cancelled.py");
+        let script = include_str!("../scripts/ci_cancelled.py").replace("\r\n", "\n");
         assert!(
             script.contains(&format!("\nPHRASE = \"{PAST_TIME_LIMIT}\"\n")),
             "{script}"
