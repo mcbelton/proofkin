@@ -780,8 +780,12 @@ pub struct OwnerMergeRecord {
     /// The pull request's URL, once known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<String>,
-    /// The head approved, and the files in `.proofkin/` it changes.
+    /// The head and base approved, and the files in `.proofkin/` it changes.
     pub head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     pub files: Vec<String>,
     pub diff_hash: String,
 }

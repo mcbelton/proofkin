@@ -275,13 +275,17 @@ pub struct Paused {
 }
 
 /// Its owner's approval of the `.proofkin/` change of a pull request step (see
-/// [`Paused::owner_merges`]): who, when, the head and files their card showed, and the hash of
-/// the change they approved, which alone the boss matches.
+/// [`Paused::owner_merges`]): who, when, the head, base and files their card showed, and the
+/// hash the boss checks again after either tip moves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerMergeApproval {
     pub by: String,
     pub at: u64,
     pub head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     pub files: Vec<String>,
     pub diff_hash: String,
 }

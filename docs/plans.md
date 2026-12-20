@@ -1337,26 +1337,29 @@ naming the file, and the step waits for you. Merge it, close it, or approve its 
 **Merge as owner…** (below) to have the boss merge it. **Try the merge again** has the boss read
 the files again: it helps when a read failed, but a `.proofkin/` change still waits for you.
 
-**Merge as owner** (#3040). The card of a step whose merge the boss left to you for a
-`.proofkin/` change also shows that change: the files in `.proofkin/` the pull request changes
-(added, changed, deleted, or moved in or out) and their diff, as the host gives it (a long one
+**Merge as owner** (#3040). When the boss leaves a `.proofkin/` change to you, the step's card
+and confirmation name the head, base branch and base commit for your approval. The card shows
+the files in `.proofkin/` the pull request changes (added, changed, deleted, or moved in or
+out) and their diff, as the host gives it (a long one
 is cut on the card; the pull request has all of it). The run shows under **Needs you** until
 you approve it. **Merge as owner…** asks first, naming the files, then approves that change:
 the note goes, and the pull request joins its merge queue and merges in its turn, after the
-checks every other pull request gets. Each time the pull request's branch updates (a new head,
-or main merged in), the boss reads its `.proofkin/` change again. While it is the same change,
-your approval stands and the merge goes on without asking you again. When it differs, or the
+checks every other pull request gets. Each time the head or base commit moves, or the pull
+request targets another branch, the boss reads its `.proofkin/` change again (#3366).
+If the change is the same, your approval stands and the merge goes on. When it differs, or the
 branch no longer changes `.proofkin/` at all, the boss drops your approval and records that;
-a change there then waits for you again, and the card shows it. A file the host shows no patch
-for (a binary file, or one whose diff is too large) counts as changed at each new head.
+a change there then waits for you again. When the boss asks again after a base change, the card
+explains why and shows the new change for you to review. A file the host shows no patch
+for (a binary file, or one whose diff is too large) counts as changed at each new head or base.
 
 - Only you approve it: from this computer, or signed in at an allowed host with the profile's
   own GitHub account. A request signed in with another GitHub account, with the link alone at
   an allowed host, or from the stand-in gets `403`. The web UI asks
   `POST /api/plans/{id}/steps/{step}/merge-as-owner` with the files and `diff_hash` its card
-  shows: `409` when the boss hasn't left such a change to you, or when it differs from the one
-  sent (look at it again). Approving the same change again changes nothing.
-- The approval is kept with the run (with who, when, the head, the files and the change's
+  shows: `409` when the boss hasn't left such a change to you, when a saved card still needs
+  its base checked, or when the diff differs from the one sent (look at it again).
+  Approving the same change again changes nothing.
+- The approval is kept with the run (with who, when, the head, base branch and commit, files and
   hash), so a restart of the boss keeps it, and the audit log records it (kind
   `owner_merge`) and any drop. A run resumed from this one asks again.
 - The boss never merges a `.proofkin/` change without a matching approval: **Try the merge

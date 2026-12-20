@@ -168,13 +168,20 @@ section is the source.
   [what tasks may do](security-model.md#what-tasks-may-do)).
 - **Who merges a change to `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
-  [#3040](https://github.com/mcbelton/proofkin/issues/3040)). The boss never merges a pull
+  [#3040](https://github.com/mcbelton/proofkin/issues/3040),
+  [#3366](https://github.com/mcbelton/proofkin/issues/3366)). The boss never merges a pull
   request that changes a repository's `.proofkin/` without the owner's approval, **Merge as
-  owner…** on the step's card. The approval is bound to the change's files and the hash of
-  their diff, and the boss never merges such a change without a matching approval: a changed
-  diff drops it, and a confirmation drawn before the change is refused. The card shows the
-  diff, which is untrusted, as text and never as HTML. Only the owner can approve, not a peer,
-  a link session or a stand-in
+  owner…** on the step's card. An approval is for a head on a base. It records the head, the
+  base branch and its commit, the files and the hash of their diff, and the boss never merges
+  such a change without a matching approval. The boss reads the protected diff again when the
+  head, the base branch or the base commit changes, for example when the pull request is
+  retargeted. It keeps the approval only when the protected diff is the one approved;
+  otherwise it drops the approval and asks again if the pull request still changes
+  `.proofkin/`. A file with no patch to compare needs fresh approval at each new head or
+  base. A confirmation for a different diff or a card missing the base is refused.
+  The card shows the diff, which is
+  untrusted, as text and never as HTML. Only the owner can approve, not a peer, a link
+  session or a stand-in
   ([the merge queue](troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)).
 - **Who can reach Proofkin.**
   - Only people of the owner's organization, in places only the organization reads, and only

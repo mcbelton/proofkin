@@ -32,7 +32,9 @@ use crate::protocol::{Ci, OwnerMerge, Phase, Progress, ReadyPullRequest, Waiting
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
-use crate::pulls::{BatchCi, ChangedFile, ChecksVerdict, ChecksWait, MergeHost};
+use crate::pulls::{
+    BaseChanged, BatchCi, ChangedFile, ChecksVerdict, ChecksWait, MergeHost, PullBase,
+};
 use crate::repo_account::RepoHost;
 use crate::resume::ContinuedPull;
 use crate::retro::RoundKind;
@@ -132,9 +134,8 @@ struct Pull {
     /// The ready head on which the boss stopped waiting for a check run from the workflows its
     /// step's labels start, and what its card says of it (#1646).
     labeled_note: Option<(String, String)>,
-    /// The ready head whose changed files the boss read on its repository's host and found
-    /// none in `.proofkin/` (#1814, #2300), so it may merge.
-    cleared: Option<String>,
+    /// Both tips whose files the boss checked and found safe to merge (#2300, #3366).
+    cleared: Option<Revision>,
     /// The `.proofkin/` change of its ready head whose merge the boss left to its owner, which
     /// its card shows for Merge as owner, and whether its owner approved it (#3040).
     owner_merge: Option<OwnerMerge>,
@@ -586,9 +587,10 @@ enum AttemptKind {
     },
     /// The boss read the files the ready head (this one) changes (#1814, #2300): with no note,
     /// none is in `.proofkin/` and it may merge; the note says why its merge is left to the
-    /// owner, with the `.proofkin/` change its owner may approve (#3040). Last, whether its
-    /// host showed that it changes nothing in `.proofkin/`, unlike one merged meanwhile.
-    Paths(String, Option<Box<OwnerMerge>>, bool),
+    /// owner, with the `.proofkin/` change its owner may approve (#3040).
+    Paths(Revision, Option<Box<OwnerMerge>>),
+    /// The host saw another target before the worker reported it.
+    BaseChanged(Revision, PullBase),
     /// Just before its merge, the ready head (this one) was found held while its repository's
     /// main is failing (#1879): not a merge attempt, the plan holds it.
     Held(String),
@@ -626,6 +628,26 @@ enum HostUpdate {
 enum PullEnd {
     Merged,
     Closed,
+}
+
+struct Revision {
+    head: String,
+    base: String,
+    base_commit: String,
+}
+
+impl Revision {
+    fn of(ready: &ReadyPullRequest) -> Self {
+        Self {
+            head: ready.head.clone(),
+            base: ready.base.clone(),
+            base_commit: ready.base_commit.clone(),
+        }
+    }
+
+    fn matches(&self, ready: &ReadyPullRequest) -> bool {
+        self.head == ready.head && self.base == ready.base && self.base_commit == ready.base_commit
+    }
 }
 
 struct ReviewBatch {
@@ -1069,23 +1091,19 @@ impl Merges {
             if let Some(change) = pull
                 .owner_merge
                 .as_mut()
-                .filter(|change| change.head == ready.head && !change.approved)
+                .filter(|change| change.at(ready) && !change.approved)
                 && let Some(approval) = ctx.pauses.owner_merge(&step.id)
-                && approval.diff_hash == change.diff_hash
+                && change.confirmed_by(&approval)
             {
-                change.approved = true;
-                change.by = Some(approval.by);
+                change.mark_approved(approval.by);
                 pull.sent.merge_attempts.remove(&ready.head);
-                pull.cleared = Some(ready.head.clone());
+                pull.cleared = Some(Revision::of(ready));
                 keep(ctx, &step.id, &pull.sent);
                 changed.push(step.id.clone());
             }
             // A restart forgets the `.proofkin/` change behind a note that leaves its merge to
             // its owner: the boss reads it again, so its owner may still approve it (#3040).
-            if pull
-                .owner_merge
-                .as_ref()
-                .is_none_or(|o| o.head != ready.head)
+            if pull.owner_merge.as_ref().is_none_or(|o| !o.at(ready))
                 && pull
                     .sent
                     .merge_attempts
@@ -1155,25 +1173,36 @@ impl Merges {
             // ready head changes before it joins its merge queue or merges, even when its owner
             // asked the boss to try the merge again: only their approval of that very change
             // (Merge as owner, #3040) lets it merge.
-            if pull.cleared.as_ref() != Some(&ready.head) {
+            if ready.base.is_empty()
+                || ready.base_commit.is_empty()
+                || !pull.cleared.as_ref().is_some_and(|at| at.matches(ready))
+            {
                 if let Ok(current) = &profile {
+                    pull.cleared = None;
                     pull.checking = true;
                     let (agent, current) = (agent.clone(), current.clone());
                     let (step, sent, ready) = (step.id.clone(), pull.sent.clone(), ready.clone());
                     self.jobs.spawn(async move {
                         let read = files_left(&agent, &current, &sent, &ready).await;
-                        let none_there = matches!(read, Ok(None));
-                        let (note, change) = match read {
-                            Ok(left) => left.unwrap_or_default(),
-                            // A merged one is cleared, and its merge then finds it merged.
-                            Err(PullEnd::Closed) => (CLOSED_UNMERGED.to_owned(), None),
-                            Err(PullEnd::Merged) => Default::default(),
+                        let at = Revision::of(&ready);
+                        let (kind, note) = match read {
+                            Ok(Some((note, change))) => (AttemptKind::Paths(at, change), note),
+                            Ok(None) => (AttemptKind::Paths(at, None), String::new()),
+                            Err(ReadStopped::Ended(PullEnd::Closed)) => {
+                                (AttemptKind::Paths(at, None), CLOSED_UNMERGED.into())
+                            }
+                            Err(ReadStopped::Ended(PullEnd::Merged)) => {
+                                (AttemptKind::Merge(at.head), String::new())
+                            }
+                            Err(ReadStopped::BaseChanged(base)) => {
+                                (AttemptKind::BaseChanged(at, base), String::new())
+                            }
                         };
                         // It only reads what the head changes: a restart has it read again.
                         Attempt {
                             step,
                             task: sent.task_id,
-                            kind: AttemptKind::Paths(ready.head, change, none_there),
+                            kind,
                             note,
                             section: None,
                         }
@@ -1404,6 +1433,13 @@ impl Merges {
                         },
                         String::new(),
                     ),
+                    Err(error) if error.is::<BaseChanged>() => {
+                        let base = error.downcast::<BaseChanged>().unwrap().0;
+                        (
+                            AttemptKind::BaseChanged(Revision::of(&ready), base),
+                            String::new(),
+                        )
+                    }
                     Err(error) => {
                         let why = crate::redact::redact(&format!("{error:#}")).0;
                         (
@@ -1474,11 +1510,10 @@ impl Merges {
         progress.merge_owner = ready(progress).is_some() && !boss_merges(&pull.sent);
         // The `.proofkin/` change of the ready head its owner may approve with Merge as owner,
         // or approved (#3040).
-        let head = ready(progress).map(|ready| ready.head.clone());
         progress.owner_merge = pull
             .owner_merge
             .clone()
-            .filter(|change| head.as_ref() == Some(&change.head))
+            .filter(|change| ready(progress).is_some_and(|ready| change.at(ready)))
             .map(Box::new);
         // The boss's own word on the queue, whatever the folder's agent sent; while it waits
         // for pull requests in repositories that land before its own, why (#1158); while main
@@ -1756,19 +1791,42 @@ impl Merges {
                     .change("update", |queues, run| queues.turn_lost(run, &step));
                 false
             }
-            AttemptKind::Paths(head, _, none_there) if note.is_empty() => {
+            AttemptKind::BaseChanged(at, base) => {
+                // Older workers never send new progress for a retarget. Use the host's
+                // observation unless the worker already reported another revision.
+                pull.sent.merge_attempts.remove(&at.head);
+                keep(ctx, &step, &pull.sent);
+                pull.cleared = None;
+                if let Some(StepState::Running {
+                    progress: Some(progress),
+                    ..
+                }) = states.get_mut(&step)
+                    && let Some(ready) = progress.ready_pull_request.as_mut()
+                    && at.matches(ready)
+                {
+                    ready.base = base.branch;
+                    ready.base_commit = base.commit;
+                }
+                true
+            }
+            AttemptKind::Paths(at, _)
+                if !ready_in(&states[&step]).is_some_and(|r| at.matches(r)) =>
+            {
+                // A later report superseded this read. Don't drop or clear its approval.
+                false
+            }
+            AttemptKind::Paths(at, _) if note.is_empty() => {
                 // It no longer changes `.proofkin/`: an approval of a change there goes, so a
                 // later head that makes it again asks its owner again (#3040).
-                if none_there && let Some(dropped) = ctx.pauses.drop_owner_merge(&step) {
+                if let Some(dropped) = ctx.pauses.drop_owner_merge(&step) {
                     let event = OwnerMergeEvent::Dropped;
                     record_owner_merge(ctx, &step, event, &dropped, pull_url(&states[&step]));
                 }
-                pull.cleared = Some(head);
+                pull.cleared = Some(at);
                 pull.owner_merge = None;
-                false
+                true
             }
-            AttemptKind::Paths(head, change, _) => {
-                let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+            AttemptKind::Paths(at, mut change) => {
                 let approval = ctx.pauses.owner_merge(&step);
                 // Its owner approved this very `.proofkin/` change, at this head or an earlier
                 // one (#3040): it may merge, through its merge queue.
@@ -1777,19 +1835,18 @@ impl Merges {
                         .as_ref()
                         .filter(|approval| approval.diff_hash == change.diff_hash)
                 {
-                    change.approved = true;
-                    change.by = Some(approval.by.clone());
+                    change.mark_approved(approval.by.clone());
                     pull.owner_merge = Some(*change);
-                    pull.sent.merge_attempts.remove(&head);
+                    pull.sent.merge_attempts.remove(&at.head);
                     keep(ctx, &step, &pull.sent);
-                    pull.cleared = Some(head);
-                    applies
+                    pull.cleared = Some(at);
                 } else {
                     // What it changes there differs from what its owner approved: the approval
                     // goes, and the owner is asked again.
-                    if change.is_some()
+                    if let Some(change) = change.as_mut()
                         && let Some(dropped) = ctx.pauses.drop_owner_merge(&step)
                     {
+                        change.note_dropped_approval(&dropped);
                         let event = OwnerMergeEvent::Dropped;
                         record_owner_merge(ctx, &step, event, &dropped, pull_url(&states[&step]));
                     }
@@ -1797,13 +1854,13 @@ impl Merges {
                     // A head it approved before isn't cleared any more: it is read again.
                     pull.cleared = None;
                     // Left to its owner, as a merge the boss tried: it leaves its merge queue.
-                    pull.sent.merge_attempts.insert(head, note);
+                    pull.sent.merge_attempts.insert(at.head, note);
                     keep(ctx, &step, &pull.sent);
                     if pull.queued.take().is_some() {
                         self.queue.leave(&[step.as_str()]);
                     }
-                    applies
                 }
+                true
             }
             AttemptKind::Told | AttemptKind::Queue => false,
         };
@@ -2189,6 +2246,8 @@ fn record_owner_merge(
         step: step.to_owned(),
         pull,
         head: approval.head.clone(),
+        base: approval.base.clone(),
+        base_commit: approval.base_commit.clone(),
         files: approval.files.clone(),
         diff_hash: approval.diff_hash.clone(),
     });
@@ -2543,7 +2602,7 @@ async fn try_merge(
         Ok(outcome) => return Ok(outcome),
         Err(error) => error,
     };
-    if stopped.requested() || cancelled.requested() {
+    if error.is::<BaseChanged>() || stopped.requested() || cancelled.requested() {
         return Err(error);
     }
     let SentWork::Task { task, .. } = &sent.work else {
@@ -2628,13 +2687,14 @@ async fn merge_ready(
     if let Some(github) = creds.github() {
         agent.report_github_rate(&github.host, &github.user);
     }
-    let (id, without_ci) = match checked? {
-        PlanMergeCheck::Ready(id) => (id, false),
-        PlanMergeCheck::WithoutCi(id) => (id, true),
+    let (id, without_ci, target) = match checked? {
+        PlanMergeCheck::Ready(id, target) => (id, false, target),
+        PlanMergeCheck::WithoutCi(id, target) => (id, true, target),
         PlanMergeCheck::Behind { base } => return Ok(MergeOutcome::Behind { base }),
         PlanMergeCheck::Reran(check) => return Ok(MergeOutcome::Reran { check }),
         PlanMergeCheck::LabeledMissing(note) => return Ok(MergeOutcome::LabeledMissing { note }),
     };
+    target.require(ready)?;
     // Its CI passed: the merge holds this agent busy from its reserved head on (#1800).
     reserve.merging(agent, &ready.head).await?;
     let merge = MergeFor {
@@ -2712,10 +2772,18 @@ const NEVER_ON_ITS_OWN: &str = "it changes .proofkin/, a change the boss never m
 /// couldn't read what the pull request changes.
 type ProofkinLeft = (String, Option<Box<OwnerMerge>>);
 
+enum ReadStopped {
+    Ended(PullEnd),
+    BaseChanged(PullBase),
+}
+
 /// The note of a merge the boss leaves to its owner (#1814, #2300), for the files its ready
-/// head `head` changes (`files`, or why the boss couldn't read them): none when none is in
+/// pull request changes (`files`, or why the boss couldn't read them): none when none is in
 /// `.proofkin/`. With it, the change its owner may approve (#3040).
-fn proofkin_left(head: &str, files: Result<Vec<ChangedFile>>) -> Option<ProofkinLeft> {
+fn proofkin_left(
+    ready: &ReadyPullRequest,
+    files: Result<Vec<ChangedFile>>,
+) -> Option<ProofkinLeft> {
     let files = match files {
         Ok(files) => files,
         Err(error) => {
@@ -2738,7 +2806,7 @@ fn proofkin_left(head: &str, files: Result<Vec<ChangedFile>>) -> Option<Proofkin
         n => format!(" and {n} more"),
     };
     let note = format!("the boss left the merge to you: {NEVER_ON_ITS_OWN} ({first}{more})");
-    Some((note, protected_change(head, &files).map(Box::new)))
+    Some((note, protected_change(ready, &files).map(Box::new)))
 }
 
 /// Why the boss leaves the merge of `ready`, the pull request of step work `sent`, to its
@@ -2750,7 +2818,7 @@ async fn files_left(
     profile: &Profile,
     sent: &SentStep,
     ready: &ReadyPullRequest,
-) -> Result<Option<ProofkinLeft>, PullEnd> {
+) -> Result<Option<ProofkinLeft>, ReadStopped> {
     let host = async {
         let SentWork::Task { task, .. } = &sent.work else {
             bail!("the step didn't send a pull request task");
@@ -2770,16 +2838,16 @@ async fn files_left(
 
 /// [`files_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
 /// watches without its peer (see [`watch_without_peer`]), through `creds`: none when its owner
-/// approved that head's `.proofkin/` change (`released`, #3040), else what it read, none there
+/// approved that revision's `.proofkin/` change (#3040), else what it read, none there
 /// when it changes nothing in `.proofkin/`, and how it ended when it was merged or closed
 /// meanwhile.
 async fn unattended_left(
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
-    released: &BTreeSet<String>,
-) -> Option<Result<Option<ProofkinLeft>, PullEnd>> {
-    if released.contains(&ready.head) {
+    change: Option<&OwnerMerge>,
+) -> Option<Result<Option<ProofkinLeft>, ReadStopped>> {
+    if change.is_some_and(|change| change.approved && change.at(ready)) {
         return None;
     }
     Some(paths_left(creds, (host, slug), ready).await)
@@ -2793,15 +2861,20 @@ async fn paths_left(
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
-) -> Result<Option<ProofkinLeft>, PullEnd> {
+) -> Result<Option<ProofkinLeft>, ReadStopped> {
     let read = || creds.changed_files(host, slug, ready);
     let files = retry_transient(Repeat::Safe, read).await;
+    if let Err(error) = &files
+        && let Some(BaseChanged(base)) = error.downcast_ref()
+    {
+        return Err(ReadStopped::BaseChanged(base.clone()));
+    }
     if files.is_err()
         && let Some(end) = ended(creds, slug, ready).await
     {
-        return Err(end);
+        return Err(ReadStopped::Ended(end));
     }
-    Ok(proofkin_left(&ready.head, files))
+    Ok(proofkin_left(ready, files))
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -2999,8 +3072,14 @@ impl MergeFor<'_> {
                     return Ok(MergeDone::NotTurn);
                 }
                 match checked {
-                    PlanMergeCheck::Ready(again) => (id, without_ci) = (again, false),
-                    PlanMergeCheck::WithoutCi(again) => (id, without_ci) = (again, true),
+                    PlanMergeCheck::Ready(again, target) => {
+                        target.require(self.ready)?;
+                        (id, without_ci) = (again, false);
+                    }
+                    PlanMergeCheck::WithoutCi(again, target) => {
+                        target.require(self.ready)?;
+                        (id, without_ci) = (again, true);
+                    }
                     PlanMergeCheck::Behind { base } => return Ok(MergeDone::Behind { base }),
                     PlanMergeCheck::Reran(check) => {
                         bail!("CI's `{check}` check was stuck in progress")
@@ -3178,13 +3257,18 @@ impl MergeFor<'_> {
                             .await?
                         {
                             UnattendedPull::Ready { id, ready: now } if now.head == ready.head => {
+                                let target = PullBase {
+                                    branch: now.base,
+                                    commit: now.base_commit,
+                                };
+                                target.require(ready)?;
                                 // Read again right before the try: a person or another boss
                                 // may have moved the base branch since its CI ran (#3115).
                                 if strict && let Some(base) = creds.behind_base(slug, ready).await?
                                 {
                                     return Ok(PlanMergeCheck::Behind { base });
                                 }
-                                return Ok(PlanMergeCheck::Ready(id));
+                                return Ok(PlanMergeCheck::Ready(id, target));
                             }
                             UnattendedPull::Ready { .. } => {
                                 bail!("the pull request's head changed on {}", creds.host_name())
@@ -3393,6 +3477,8 @@ async fn record_batch_merge(
         url: outcome.url.clone(),
         number: outcome.number,
         head: outcome.head.clone(),
+        base: String::new(),
+        base_commit: String::new(),
         without_ci: None,
     };
     let cancelled = RunCancellation::default();
@@ -3537,7 +3623,7 @@ impl BatchLead {
                 let of = self.unless_stopped(creds.pull_base(slug, member.number));
                 match of.await? {
                     Ok(of) => {
-                        base = Some(of);
+                        base = Some(of.branch);
                         continue;
                     }
                     Err(error) => {
@@ -3697,11 +3783,26 @@ impl BatchLead {
             if self.keep(&batch, Stage::Merging)?.is_err() || !self.may_merge(creds) {
                 return Ok(BatchEnd::default());
             }
-            match self.merge(creds, member, id, &base, &expected).await? {
+            // A batch may include another run's entry or an entry saved without a base.
+            // Only its own run can verify an owner approval, so send protected changes
+            // back through the individual check.
+            let target = self
+                .unless_stopped(creds.pull_base(slug, member.number))
+                .await??;
+            let ready = member_ready(member, target);
+            if ready.base != base
+                || !matches!(
+                    self.unless_stopped(paths_left(creds, (host, slug), &ready))
+                        .await?,
+                    Ok(None)
+                )
+            {
+                return Ok(alone(member));
+            }
+            match self.merge(creds, &ready, id, &base, &expected).await? {
                 MemberMerge::Done(Done::Merged) => {
                     line.merged();
                     merge_queue::batch_merged(&self.path, &batch, member, id, Done::Merged)?;
-                    let ready = member_ready(member);
                     let made = creds.pull_merge_commit(slug, &ready);
                     let Some(made) = self.unless_stopped(made).await?? else {
                         eprintln!(
@@ -3757,7 +3858,7 @@ impl BatchLead {
             every: self.wait.every,
             up_to: self.wait.up_to.min(BATCH_MEMBER_WAIT),
         };
-        let ready = member_ready(member);
+        let ready = member_ready(member, base);
         match creds
             .check_ready(
                 host,
@@ -3771,8 +3872,8 @@ impl BatchLead {
             )
             .await?
         {
-            PlanMergeCheck::Ready(id) => Ok((base, id)),
-            PlanMergeCheck::WithoutCi(_) => bail!("its repository has no CI"),
+            PlanMergeCheck::Ready(id, target) => Ok((target.branch, id)),
+            PlanMergeCheck::WithoutCi(..) => bail!("its repository has no CI"),
             PlanMergeCheck::Behind { base } => bail!("it is behind {base}"),
             PlanMergeCheck::Reran(check) => bail!("CI's `{check}` check was stuck in progress"),
             PlanMergeCheck::LabeledMissing(note) => bail!("{note}"),
@@ -3787,19 +3888,19 @@ impl BatchLead {
     async fn merge(
         &self,
         creds: &dyn MergeHost,
-        member: &Member,
+        ready: &ReadyPullRequest,
         id: &str,
         base: &str,
         expected: &str,
     ) -> Result<MemberMerge> {
-        let (slug, ready) = (&self.batch.slug, member_ready(member));
+        let slug = &self.batch.slug;
         let mut tries = 0;
         loop {
             let now = self.unless_stopped(creds.branch_head(slug, base)).await??;
             if now != expected {
                 // A try whose answer was lost may have merged it, and moved the base itself.
                 if tries > 0 {
-                    match creds.merged(slug, &ready).await {
+                    match creds.merged(slug, ready).await {
                         Ok(Some(true)) => return Ok(MemberMerge::Done(Done::Merged)),
                         Ok(Some(false)) => return Ok(MemberMerge::Done(Done::MergedByOther)),
                         Ok(None) | Err(_) => {}
@@ -3808,7 +3909,7 @@ impl BatchLead {
                 return Ok(MemberMerge::BaseMoved(now));
             }
             tries += 1;
-            let error = match creds.merge(slug, id, &ready).await {
+            let error = match creds.merge(slug, id, ready).await {
                 Ok(MergeStart::Merged) => return Ok(MemberMerge::Done(Done::Merged)),
                 // Its rules require GitHub's merge queue (#2496): the member goes alone,
                 // and its own merge follows it in the queue.
@@ -3816,14 +3917,14 @@ impl BatchLead {
                     eprintln!(
                         "{} added #{} of {slug} to its merge queue; it is followed alone",
                         creds.host_name(),
-                        member.number
+                        ready.number
                     );
                     return Ok(MemberMerge::Refused);
                 }
                 Err(error) => error,
             };
             // A lost answer may hide a merge.
-            match creds.merged(slug, &ready).await {
+            match creds.merged(slug, ready).await {
                 Ok(Some(true)) => return Ok(MemberMerge::Done(Done::Merged)),
                 Ok(Some(false)) => return Ok(MemberMerge::Done(Done::MergedByOther)),
                 Ok(None) | Err(_) => {}
@@ -3838,7 +3939,7 @@ impl BatchLead {
                 eprintln!(
                     "{} refused to merge #{} of {slug}: {error:#}",
                     creds.host_name(),
-                    member.number
+                    ready.number
                 );
                 return Ok(MemberMerge::Refused);
             };
@@ -3897,11 +3998,13 @@ fn alone(member: &Member) -> BatchEnd {
     }
 }
 
-fn member_ready(member: &Member) -> ReadyPullRequest {
+fn member_ready(member: &Member, base: PullBase) -> ReadyPullRequest {
     ReadyPullRequest {
         url: member.url.clone(),
         number: member.number,
         head: member.head.clone(),
+        base: base.branch,
+        base_commit: base.commit,
         without_ci: None,
     }
 }
@@ -4168,10 +4271,6 @@ pub(super) async fn watch_without_peer(
     // What it last saw of the pull request: the head without CI checks, and since when
     // (#1367), and how CI stands on its head (#1399).
     let mut head_seen = UnattendedSeen::default();
-    // The heads whose `.proofkin/` change its owner approved (Merge as owner, #3040): the boss
-    // reads no more what they change. Try the merge again doesn't add one: the boss reads what
-    // the head changes again, and leaves a `.proofkin/` change to its owner still (#2300).
-    let mut released: BTreeSet<String> = BTreeSet::new();
     // The `.proofkin/` change of the ready head whose merge the boss left to its owner, which
     // its card shows for Merge as owner, and whether they approved it (#3040).
     let mut owner_change: Option<OwnerMerge> = None;
@@ -4198,12 +4297,10 @@ pub(super) async fn watch_without_peer(
         // boss reads it again, so its owner may still approve it.
         if let Some(change) = owner_change.as_mut().filter(|change| !change.approved)
             && let Some(approval) = ctx.pauses.owner_merge(&step.id)
-            && approval.diff_hash == change.diff_hash
+            && change.confirmed_by(&approval)
         {
-            change.approved = true;
-            change.by = Some(approval.by);
+            change.mark_approved(approval.by);
             sent.merge_attempts.remove(&change.head);
-            released.insert(change.head.clone());
             keep(ctx, &step.id, &sent);
         }
         let known = owner_change.as_ref().map(|change| change.head.clone());
@@ -4321,6 +4418,21 @@ pub(super) async fn watch_without_peer(
                 waiting(why, Waiting::Github, None, false, None, place)
             }
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze, failing, _)) => {
+                if owner_change
+                    .as_ref()
+                    .is_some_and(|change| !change.at(&ready))
+                {
+                    if sent
+                        .merge_attempts
+                        .get(&ready.head)
+                        .is_some_and(|note| note.contains(NEVER_ON_ITS_OWN))
+                    {
+                        sent.merge_attempts.remove(&ready.head);
+                        keep(ctx, &step.id, &sent);
+                    }
+                    owner_change = None;
+                    *shown_change.lock().unwrap() = None;
+                }
                 // The sign-offs that hold its merge as the run knows them now, not as they
                 // were before GitHub answered; one approved later wakes it below.
                 let holding = holding_signoffs(plan, &approved.borrow_and_update(), &step.id);
@@ -4388,7 +4500,7 @@ pub(super) async fn watch_without_peer(
                         None,
                     );
                 } else if let Some(left) =
-                    unattended_left(creds.as_ref(), (host, slug), &ready, &released)
+                    unattended_left(creds.as_ref(), (host, slug), &ready, owner_change.as_ref())
                         .await
                         .and_then(|read| match read {
                             // It no longer changes `.proofkin/`: an approval of a change there
@@ -4400,7 +4512,6 @@ pub(super) async fn watch_without_peer(
                                     let url = Some(pr.url.clone());
                                     record_owner_merge(ctx, &step.id, event, &dropped, url);
                                 }
-                                released.clear();
                                 owner_change = None;
                                 *shown_change.lock().unwrap() = None;
                                 None
@@ -4410,7 +4521,7 @@ pub(super) async fn watch_without_peer(
                         })
                 {
                     match left {
-                        Ok((note, change)) => {
+                        Ok((note, mut change)) => {
                             let approval = ctx.pauses.owner_merge(&step.id);
                             let approved = change.as_ref().zip(approval.as_ref()).filter(
                                 |(change, approval)| approval.diff_hash == change.diff_hash,
@@ -4418,9 +4529,7 @@ pub(super) async fn watch_without_peer(
                             if let Some((change, approval)) = approved {
                                 // Its owner approved this very `.proofkin/` change (#3040).
                                 let mut change = (**change).clone();
-                                change.approved = true;
-                                change.by = Some(approval.by.clone());
-                                released.insert(ready.head);
+                                change.mark_approved(approval.by.clone());
                                 let words = format!(
                                     "ready to merge; {} approved its .proofkin/ change",
                                     approval.by
@@ -4432,25 +4541,29 @@ pub(super) async fn watch_without_peer(
                                 waiting(words, Waiting::Merge, None, false, None, None);
                             } else {
                                 // It differs from what its owner approved: they are asked again.
-                                if change.is_some()
+                                if let Some(change) = change.as_mut()
                                     && let Some(dropped) = ctx.pauses.drop_owner_merge(&step.id)
                                 {
+                                    change.note_dropped_approval(&dropped);
                                     let event = OwnerMergeEvent::Dropped;
                                     let url = Some(pr.url.clone());
                                     record_owner_merge(ctx, &step.id, event, &dropped, url);
                                 }
                                 owner_change = change.map(|change| *change);
                                 *shown_change.lock().unwrap() = owner_change.clone();
-                                // A head it approved before is read again.
-                                released.clear();
                                 sent.merge_attempts.insert(ready.head.clone(), note.clone());
                                 keep(ctx, &step.id, &sent);
                                 waiting(note, Waiting::Person, Some(&ready), false, None, None);
                             }
                         }
                         // Its owner merged or closed it meanwhile (#2805).
-                        Err(PullEnd::Merged) => break (true, false, creds, None),
-                        Err(PullEnd::Closed) => break (false, false, creds, None),
+                        Err(ReadStopped::Ended(PullEnd::Merged)) => {
+                            break (true, false, creds, None);
+                        }
+                        Err(ReadStopped::Ended(PullEnd::Closed)) => {
+                            break (false, false, creds, None);
+                        }
+                        Err(ReadStopped::BaseChanged(_)) => keep_place = strict,
                     }
                 } else if let Some(updating) = queue
                     .updating
@@ -4649,6 +4762,11 @@ pub(super) async fn watch_without_peer(
                                     waiting(note, Waiting::Person, Some(&ready), false, None, None);
                                 }
                             }
+                        }
+                        Err(error) if error.is::<BaseChanged>() => {
+                            sent.merge_attempts.remove(&ready.head);
+                            keep(ctx, &step.id, &sent);
+                            keep_place = strict;
                         }
                         Err(error) => {
                             // Its owner merged or closed it meanwhile (#2805): not a merge the
@@ -4934,6 +5052,7 @@ mod tests {
     /// A `.proofkin` folder deeper down, or one whose name only starts so, doesn't hold it.
     #[test]
     fn a_change_to_proofkin_or_an_unread_list_of_files_leaves_the_merge_to_the_owner() {
+        let ready = ready_at("acme/app", 7, "h1").ready_pull_request.unwrap();
         let left = |paths: &[&str]| {
             let files = paths
                 .iter()
@@ -4942,7 +5061,7 @@ mod tests {
                     ..ChangedFile::default()
                 })
                 .collect();
-            proofkin_left("h1", Ok(files)).map(|(note, _)| note)
+            proofkin_left(&ready, Ok(files)).map(|(note, _)| note)
         };
         assert_eq!(
             left(&[
@@ -4962,7 +5081,7 @@ mod tests {
         let unread =
             anyhow::anyhow!("GitHub lists only the first 3,000 files a pull request changes");
         assert_eq!(
-            proofkin_left("h1", Err(unread))
+            proofkin_left(&ready, Err(unread))
                 .map(|(note, _)| note)
                 .as_deref(),
             Some(
@@ -5163,6 +5282,8 @@ mod tests {
                 url: format!("https://github.com/{slug}/pull/{number}"),
                 number,
                 head: head.into(),
+                base: "main".into(),
+                base_commit: "m1".into(),
                 without_ci: None,
             }),
             ..Progress::new(Phase::PullRequest, "ready")
@@ -5409,6 +5530,7 @@ mod tests {
         mains: std::sync::Mutex<std::collections::VecDeque<String>>,
         branches: HashMap<String, String>,
         conflict: Option<usize>,
+        protected_on: Option<String>,
         made: std::sync::Mutex<HashMap<u64, String>>,
         asked: std::sync::Mutex<Vec<String>>,
     }
@@ -5469,7 +5591,10 @@ mod tests {
         ) -> Result<PlanMergeCheck> {
             let strict = if strict { " against main" } else { "" };
             self.ask(format!("check #{} at {}{strict}", ready.number, ready.head));
-            Ok(PlanMergeCheck::Ready(format!("PR_{}", ready.number)))
+            Ok(PlanMergeCheck::Ready(
+                format!("PR_{}", ready.number),
+                self.pull_base(_slug, ready.number).await?,
+            ))
         }
 
         async fn pull_state(&self, _slug: &str, _ready: &ReadyPullRequest) -> Result<PullState> {
@@ -5501,9 +5626,12 @@ mod tests {
             &self,
             _host: &str,
             _slug: &str,
-            _ready: &ReadyPullRequest,
+            ready: &ReadyPullRequest,
         ) -> Result<Vec<String>> {
-            bail!("not asked of a batch")
+            if self.protected_on.as_ref() == Some(&ready.base_commit) {
+                return Ok(vec![".proofkin/plan-conventions.md".into()]);
+            }
+            Ok(vec!["README.md".into()])
         }
 
         async fn comment(&self, _id: &str, _body: &str) -> Result<()> {
@@ -5582,8 +5710,11 @@ mod tests {
             bail!("not asked of a batch")
         }
 
-        async fn pull_base(&self, _slug: &str, _number: u64) -> Result<String> {
-            Ok("main".into())
+        async fn pull_base(&self, _slug: &str, _number: u64) -> Result<PullBase> {
+            Ok(PullBase {
+                branch: "main".into(),
+                commit: self.mains.lock().unwrap().front().unwrap().clone(),
+            })
         }
 
         async fn branch_head(&self, _slug: &str, branch: &str) -> Result<String> {
@@ -5772,6 +5903,30 @@ mod tests {
         assert!(queues.entries.is_empty());
         assert!(queues.has_outcome("r1", "a", "a1"));
         assert!(queues.has_outcome("r1", "b", "b0"));
+    }
+
+    /// The first merge moves main. The next member now changes `.proofkin/` and only its own
+    /// run can check an owner approval, even though CI passed on the whole train (#3366).
+    #[tokio::test]
+    async fn a_train_sends_a_change_protected_on_the_new_base_back_to_its_own_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let slug = "acme/train-protected";
+        let (path, train) = train_behind_update(dir.path(), slug);
+        let (agent, profile) = merging_boss(dir.path()).await;
+        let host = TrainHost {
+            protected_on: Some("m#5".into()),
+            ..TrainHost::new(&["m1"], &[("p2p/a", "a1")])
+        };
+        let lead = lead_of(&agent, &profile, &path, train);
+        let mut section = None;
+        let ready = queue_entry_of(slug, 5, "a", "a1");
+        let (end, _) = tokio::join!(
+            lead.lead(&host, "github.com", &mut section),
+            joins_once_passed(&path, &host, ready)
+        );
+        assert_eq!(host.merges(), ["merge #5 at a1"]);
+        let alone: Vec<_> = end.unwrap().alone.iter().map(|m| m.number).collect();
+        assert_eq!(alone, [9]);
     }
 
     /// Issue #3041: a train merges nothing on CI from a main older than main as it is, nor at a

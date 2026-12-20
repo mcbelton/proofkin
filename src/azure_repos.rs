@@ -69,7 +69,7 @@ use crate::pulls::reviews::{
 };
 use crate::pulls::{
     Asked, BatchCi, ChecksVerdict, ChecksWait, CiLog, CommitStatus, Conflict, FailedCheck,
-    MergeHost, MergedPullRequest, Opened, PullHead, PullRequestAsk, PullRequestCheck,
+    MergeHost, MergedPullRequest, Opened, PullBase, PullHead, PullRequestAsk, PullRequestCheck,
     ReviewThreads, Status,
 };
 use crate::repo_account::{AzureRepo, Cli, OsCredentialStore, RepoAccount, RepoAccounts};
@@ -565,6 +565,8 @@ impl AzureRepos {
         let mut status = held_by(status, &policies_of(&evaluations)?, &builds);
         if status.merge_state.as_deref() != Some("CLEAN") {
             status.policies_unmet = unmet_policies(&evaluations, &pr);
+        } else {
+            status.base_commit = Some(self.live_base(&pr).await?.commit);
         }
         Ok(status)
     }
@@ -1245,6 +1247,22 @@ impl AzureRepos {
         self.git().await.task_base(&self.repo, base).await
     }
 
+    /// `lastMergeTargetCommit` identifies the build's base, which can lag the target branch.
+    /// Read the branch itself for the diff an owner approves and the boss may merge.
+    async fn live_base(&self, pr: &Value) -> Result<PullBase> {
+        let branch = branch_of(&pr["targetRefName"])
+            .filter(|branch| !branch.is_empty())
+            .context("Azure DevOps didn't report the pull request's base branch")?;
+        let commit = self.branch_head(branch).await?;
+        if !full_commit(&commit) {
+            bail!("Azure DevOps didn't identify the pull request's base commit");
+        }
+        Ok(PullBase {
+            branch: branch.to_owned(),
+            commit,
+        })
+    }
+
     /// The commit branch `branch` of the repository is at now.
     async fn branch_head(&self, branch: &str) -> Result<String> {
         self.branch_tip(branch)
@@ -1551,12 +1569,15 @@ impl AzureRepos {
             ));
         }
         self.require_ancestry(signed, &head).await?;
+        let base = self.live_base(&pr).await?;
         Ok(UnattendedPull::Ready {
             id: pull.number.to_string(),
             ready: ReadyPullRequest {
                 number: pull.number,
                 url,
                 head,
+                base: base.branch,
+                base_commit: base.commit,
                 without_ci: None,
             },
         })
@@ -1598,8 +1619,8 @@ impl AzureRepos {
 
     /// The paths pull request `ready` changes at its ready head, a renamed file's old path too
     /// (#2300), as [`GithubCredentials::plan_pull_paths`] reads them on GitHub: what Azure
-    /// DevOps' commit diff lists of the head since its common commit with the base Azure DevOps
-    /// last merged it with, a page at a time, while it reports the pull request active at that
+    /// DevOps' commit diff lists of the head since its common commit with the current target
+    /// commit, a page at a time, while it reports the pull request active at that
     /// head. Only when it lists them all, up to [`PATHS_PAGES`] pages.
     pub(crate) async fn pull_request_paths(&self, ready: &ReadyPullRequest) -> Result<Vec<String>> {
         self.ready_here(ready)?;
@@ -1610,14 +1631,11 @@ impl AzureRepos {
         if source_commit(&pr) != Some(ready.head.as_str()) {
             bail!("the pull request's head changed on Azure DevOps");
         }
-        let base = pr["lastMergeTargetCommit"]["commitId"]
-            .as_str()
-            .filter(|commit| full_commit(commit))
-            .context("Azure DevOps didn't report the base it merged the pull request with")?;
+        self.live_base(&pr).await?.require(ready)?;
         let mut paths = Vec::new();
         for page in 0..PATHS_PAGES {
             let compared = self
-                .commit_diffs_page(base, &ready.head, page * PATHS_PAGE)
+                .commit_diffs_page(&ready.base_commit, &ready.head, page * PATHS_PAGE)
                 .await?;
             let changes = compared["changes"]
                 .as_array()
@@ -1867,33 +1885,28 @@ impl MergeHost for AzureRepos {
                             );
                         }
                         Policies::Passed => {
+                            let target = self.live_base(&pr).await?;
+                            target.require(ready)?;
                             let with_ci = !builds.is_empty();
                             let tested = if with_ci {
-                                pr["lastMergeTargetCommit"]["commitId"]
-                                    .as_str()
-                                    .map(str::to_owned)
+                                tested_base(&pr)?
                             } else {
-                                Some(checked_base.clone().context(
+                                checked_base.as_deref().context(
                                     "no Azure Pipelines build validation applies to the pull \
                                      request, and its folder's agent sent no record of the \
                                      checks it ran without CI",
-                                )?)
+                                )?
                             };
-                            if strict {
-                                let base = branch_of(&pr["targetRefName"]).context(
-                                    "Azure DevOps didn't report the pull request's base branch",
-                                )?;
-                                if Some(self.branch_head(base).await?) != tested {
-                                    return Ok(PlanMergeCheck::Behind {
-                                        base: base.to_owned(),
-                                    });
-                                }
+                            if strict && target.commit != tested {
+                                return Ok(PlanMergeCheck::Behind {
+                                    base: target.branch,
+                                });
                             }
                             let id = ready.number.to_string();
                             return Ok(if with_ci {
-                                PlanMergeCheck::Ready(id)
+                                PlanMergeCheck::Ready(id, target)
                             } else {
-                                PlanMergeCheck::WithoutCi(id)
+                                PlanMergeCheck::WithoutCi(id, target)
                             });
                         }
                     }
@@ -1970,39 +1983,39 @@ impl MergeHost for AzureRepos {
         _id: &str,
         ready: &ReadyPullRequest,
     ) -> Result<crate::github::MergeStart> {
-        let pr = self.show(ready.number).await?;
-        let merge = match branch_of(&pr["targetRefName"]) {
-            Some(base) => {
-                let rules = self.merge_rules(base).await;
-                if let Some(error) = &rules.policies_error {
-                    // Azure DevOps itself refuses a merge type a policy doesn't allow.
-                    eprintln!(
-                        "{}",
-                        crate::redact::redact(&format!(
-                            "pull request #{}: couldn't read the {base} branch's policies, so \
-                             it completes with a merge commit: {error}",
-                            ready.number
-                        ))
-                        .0
-                    );
-                }
-                let Some(merge) = rules.azure_merge() else {
-                    return Err(MergeRefusal::new(format!(
-                        "the {base} branch's merge strategy policy allows no merge type the \
-                         boss completes a pull request with"
-                    ))
-                    .into());
-                };
-                merge
-            }
-            None => AzureMerge::NoFastForward,
+        let base = &ready.base;
+        let rules = self.merge_rules(base).await;
+        if let Some(error) = &rules.policies_error {
+            // Azure DevOps itself refuses a merge type a policy doesn't allow.
+            eprintln!(
+                "{}",
+                crate::redact::redact(&format!(
+                    "pull request #{}: couldn't read the {base} branch's policies, so \
+                     it completes with a merge commit: {error}",
+                    ready.number
+                ))
+                .0
+            );
+        }
+        let Some(merge) = rules.azure_merge() else {
+            return Err(MergeRefusal::new(format!(
+                "the {base} branch's merge strategy policy allows no merge type the \
+                 boss completes a pull request with"
+            ))
+            .into());
         };
-        let message = match merge {
-            AzureMerge::Squash => {
-                let messages = self
-                    .commit_messages(ready.number)
+        let messages = match merge {
+            AzureMerge::Squash => Some(
+                self.commit_messages(ready.number)
                     .await
-                    .context("couldn't read the pull request's commits for its squash commit")?;
+                    .context("couldn't read the pull request's commits for its squash commit")?,
+            ),
+            _ => None,
+        };
+        let pr = self.show(ready.number).await?;
+        self.live_base(&pr).await?.require(ready)?;
+        let message = match messages {
+            Some(messages) => {
                 let title = pr["title"].as_str().unwrap_or_default();
                 let (subject, body) =
                     crate::pulls::merge_rules::squash_message(title, ready.number, &messages);
@@ -2012,7 +2025,7 @@ impl MergeHost for AzureRepos {
                     format!("{subject}\n\n{body}")
                 }
             }
-            _ => format!("Merge pull request {}", ready.number),
+            None => format!("Merge pull request {}", ready.number),
         };
         let body = json!({
             "status": "completed",
@@ -2102,11 +2115,10 @@ impl MergeHost for AzureRepos {
         if source_commit(&pr) != Some(ready.head.as_str()) {
             bail!("the pull request's head changed on Azure DevOps");
         }
-        let base = branch_of(&pr["targetRefName"])
-            .context("Azure DevOps didn't report the pull request's base branch")?;
-        let tested = pr["lastMergeTargetCommit"]["commitId"].as_str();
-        let behind = tested != Some(self.branch_head(base).await?.as_str());
-        Ok(behind.then(|| base.to_owned()))
+        let base = self.live_base(&pr).await?;
+        base.require(ready)?;
+        let behind = base.commit != tested_base(&pr)?;
+        Ok(behind.then_some(base.branch))
     }
 
     async fn review_pull(&self, _slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
@@ -2137,7 +2149,7 @@ impl MergeHost for AzureRepos {
             .await
     }
 
-    async fn pull_base(&self, _slug: &str, number: u64) -> Result<String> {
+    async fn pull_base(&self, _slug: &str, number: u64) -> Result<PullBase> {
         AzureRepos::pull_base(self, number).await
     }
 
@@ -3031,6 +3043,13 @@ impl ChangedFile {
     }
 }
 
+fn tested_base(pr: &Value) -> Result<&str> {
+    pr["lastMergeTargetCommit"]["commitId"]
+        .as_str()
+        .filter(|commit| full_commit(commit))
+        .context("Azure DevOps didn't report the base it merged the pull request with")
+}
+
 /// The pull request's state as [`crate::pulls::PullRequests::status`] reports it.
 fn status_of(pr: &Value, number: u64) -> Status {
     let head = (|| {
@@ -3074,6 +3093,7 @@ fn status_of(pr: &Value, number: u64) -> Status {
         conflict,
         head,
         base,
+        base_commit: None,
         merge_state: merge_state.map(str::to_owned),
         is_draft: draft,
         draft_mergeable: draft && merge_status == Some("succeeded"),
@@ -3748,6 +3768,8 @@ mod tests {
             url: azure.azure.pull_request_url(7),
             number: 7,
             head: head.clone(),
+            base: "main".into(),
+            base_commit: "b".repeat(40),
             without_ci: Some(Box::new(checked)),
         };
 
@@ -3799,7 +3821,11 @@ mod tests {
         });
         let checked = check(&azure, &ready, Duration::from_secs(120)).await;
         match &checked {
-            Ok(PlanMergeCheck::Ready(id)) => assert_eq!(id, "7"),
+            Ok(PlanMergeCheck::Ready(id, base)) => {
+                assert_eq!(id, "7");
+                assert_eq!(base.branch, "main");
+                assert_eq!(base.commit, "b".repeat(40));
+            }
             Ok(_) => panic!("the boss didn't merge on the build that passed"),
             Err(error) => panic!("{error:#}"),
         }
@@ -3904,6 +3930,8 @@ mod tests {
             url: azure.azure.pull_request_url(7),
             number: 7,
             head: head.clone(),
+            base: "main".into(),
+            base_commit: "b".repeat(40),
             without_ci: None,
         };
         assert!(
@@ -3963,6 +3991,8 @@ mod tests {
             url: azure.azure.pull_request_url(7),
             number: 7,
             head: head.clone(),
+            base: "main".into(),
+            base_commit: "b".repeat(40),
             without_ci: None,
         };
 
@@ -3980,6 +4010,15 @@ mod tests {
 
         // A squash-only policy: a squash, which keeps each trailer once.
         fake.change(|state| state["branchPolicies"] = strategy(true));
+        // The target moved, but lastMergeTargetCommit still names the tested base.
+        fake.change(|state| state["targetTip"] = json!("e".repeat(40)));
+        let Err(error) = azure.merge("acme/app/app", "7", &ready).await else {
+            panic!("completed on a different base commit");
+        };
+        let changed = error.downcast::<crate::pulls::BaseChanged>().unwrap().0;
+        assert_eq!(changed.commit, "e".repeat(40));
+        assert!(fake.lines("merges.jsonl").is_empty());
+        fake.change(|state| state["targetTip"] = json!(ready.base_commit));
         azure.merge("acme/app/app", "7", &ready).await.unwrap();
         let merges = fake.lines("merges.jsonl");
         assert_eq!(merges.len(), 1, "{merges:?}");
@@ -4292,10 +4331,12 @@ mod tests {
             url: azure.azure.pull_request_url(7),
             number: 7,
             head: head.clone(),
+            base: "main".into(),
+            base_commit: "b".repeat(40),
             without_ci: None,
         };
         match check(&azure, &ready, Duration::from_millis(300)).await {
-            Ok(PlanMergeCheck::Ready(id)) => assert_eq!(id, "7"),
+            Ok(PlanMergeCheck::Ready(id, _)) => assert_eq!(id, "7"),
             Ok(_) => panic!("the boss didn't merge on the builds that passed"),
             Err(error) => panic!("{error:#}"),
         }
@@ -4327,7 +4368,7 @@ mod tests {
             ..ready
         };
         match check(&azure, &ready, Duration::from_millis(300)).await {
-            Ok(PlanMergeCheck::WithoutCi(id)) => assert_eq!(id, "7"),
+            Ok(PlanMergeCheck::WithoutCi(id, _)) => assert_eq!(id, "7"),
             Ok(_) => panic!("the boss merged on CI that didn't run"),
             Err(error) => panic!("{error:#}"),
         }
@@ -4772,6 +4813,8 @@ mod tests {
             url: azure.azure.pull_request_url(7),
             number: 7,
             head: signed.clone(),
+            base: "main".into(),
+            base_commit: main.clone(),
             without_ci: None,
         };
 
@@ -4829,7 +4872,7 @@ mod tests {
 
     /// Issue #2300: before it merges, the boss reads the files an Azure Repos pull request
     /// changes at its ready head, as on GitHub: Azure DevOps' commit diff of the head since its
-    /// common commit with the base it last merged it with, a page of 100 at a time, a renamed
+    /// common commit with the live base, a page of 100 at a time, a renamed
     /// file's old path too. Once the pull request's head moved, it reads none.
     #[tokio::test]
     async fn the_boss_reads_the_files_an_azure_pull_request_changes_a_page_at_a_time() {
@@ -4870,6 +4913,8 @@ mod tests {
             url: azure.azure.pull_request_url(7),
             number: 7,
             head: head.clone(),
+            base: "main".into(),
+            base_commit: main.clone(),
             without_ci: None,
         };
 
@@ -4889,6 +4934,13 @@ mod tests {
             .collect();
         let page = |skip: &str| [json!(main), json!(head), json!("100"), json!(skip)];
         assert_eq!(pages, [page("0"), page("100")]);
+
+        // The target moves without a new build. Don't read the old diff for that head.
+        git(dir, &["update-ref", "refs/heads/main", &head]);
+        let moved = azure.pull_request_paths(&ready).await.unwrap_err();
+        let target = moved.downcast::<crate::pulls::BaseChanged>().unwrap().0;
+        assert_eq!(target.commit, head);
+        assert_eq!(target.branch, "main");
 
         // The step's branch moved on: Azure DevOps reports another head, and nothing is read.
         commit(dir, &[("README.md", "more work\n")], &[], "More work");
@@ -5219,7 +5271,9 @@ mod tests {
         let azure = fake.repos();
         let host: &dyn MergeHost = &azure;
         let slug = "acme/app/app";
-        assert_eq!(host.pull_base(slug, 7).await.unwrap(), "main");
+        let base = host.pull_base(slug, 7).await.unwrap();
+        assert_eq!(base.branch, "main");
+        assert_eq!(base.commit, main);
         assert_eq!(host.branch_head(slug, "main").await.unwrap(), main);
 
         let built = host

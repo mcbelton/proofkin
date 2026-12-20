@@ -4,8 +4,24 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::pulls::approvals;
 use crate::pulls::merge_rules::{self, MergeRules};
+use crate::pulls::{PullBase, approvals};
+
+fn pull_base(pr: &serde_json::Value) -> Result<PullBase> {
+    let branch = pr["baseRefName"]
+        .as_str()
+        .filter(|base| safe_branch(base))
+        .context("GitHub didn't report the pull request's base branch")?;
+    // baseRefOid can lag the branch (and survives deletion). Only the live ref pins the diff.
+    let commit = pr["baseRef"]["target"]["oid"]
+        .as_str()
+        .filter(|oid| full_commit_id(oid))
+        .context("GitHub didn't identify the pull request's base commit")?;
+    Ok(PullBase {
+        branch: branch.to_owned(),
+        commit: commit.to_owned(),
+    })
+}
 
 /// Why [`GithubCredentials::check_unattended_pull`] finds a pull request not ready when its
 /// head's rollup failed.
@@ -120,6 +136,7 @@ impl GithubCredentials {
                 "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
                         id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        baseRef { target { oid } }
                         author { login }
                         mergedBy { login }
                         commits(last: 1) { nodes { commit { oid statusCheckRollup { state
@@ -357,10 +374,13 @@ impl GithubCredentials {
         }
         ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
         self.require_pull_ancestry(slug, signed, head).await?;
+        let base = pull_base(pr)?;
         let ready = ReadyPullRequest {
             number: pull.number,
             url: pull.url.clone(),
             head: head.to_owned(),
+            base: base.branch,
+            base_commit: base.commit,
             without_ci: None,
         };
         Ok(UnattendedPull::Ready { id, ready })
@@ -589,6 +609,8 @@ impl GithubCredentials {
                 bail!("the pull request's head changed on GitHub");
             }
             check_plan_pull_branch(pr, branch)?;
+            let target = pull_base(pr)?;
+            target.require(ready)?;
             // Waiting for CI won't resolve a conflict or mark a draft ready for review.
             if pr["mergeable"].as_str() == Some("CONFLICTING")
                 || pr["isDraft"].as_bool() != Some(false)
@@ -676,10 +698,7 @@ impl GithubCredentials {
                 let read = match rules.take().filter(|_| !reread) {
                     Some(read) => read,
                     None => {
-                        let base = pr["baseRefName"]
-                            .as_str()
-                            .filter(|base| safe_branch(base))
-                            .context("GitHub didn't report the pull request's base branch")?;
+                        let base = &target.branch;
                         // Subscribed before the read, so a change during it isn't missed.
                         rules_wait
                             .get_or_insert_with(|| {
@@ -707,21 +726,15 @@ impl GithubCredentials {
                 let queue = rules.as_ref().is_some_and(|read| read.rules.merge_queue);
                 check_plan_pull_clean(pr, replaced, queue)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
-                if strict {
-                    let base = pr["baseRefName"]
-                        .as_str()
-                        .filter(|base| !base.is_empty())
-                        .context("GitHub didn't report the pull request's base branch")?;
-                    if self.base_missing(slug, base, &ready.head).await? {
-                        return Ok(PlanMergeCheck::Behind {
-                            base: base.to_owned(),
-                        });
-                    }
+                if strict && self.base_missing(slug, &target.branch, &ready.head).await? {
+                    return Ok(PlanMergeCheck::Behind {
+                        base: target.branch,
+                    });
                 }
                 if without_ci {
-                    return Ok(PlanMergeCheck::WithoutCi(id));
+                    return Ok(PlanMergeCheck::WithoutCi(id, target));
                 }
-                return Ok(PlanMergeCheck::Ready(id));
+                return Ok(PlanMergeCheck::Ready(id, target));
             }
             // A check run still unfinished past its limit, while its workflow run says its job
             // is done, is stuck (#1623): its job is re-run once, then it is left to a person.
@@ -882,7 +895,7 @@ impl GithubCredentials {
                     filename: path.to_owned(),
                     previous_filename: text("previous_filename"),
                     status: text("status"),
-                    patch: text("patch"),
+                    patch: text("patch").filter(|patch| !patch.trim().is_empty()),
                 });
             }
             if files.len() < 100 {
@@ -893,7 +906,7 @@ impl GithubCredentials {
         bail!("GitHub lists only the first 3,000 files a pull request changes")
     }
 
-    /// Fails unless GitHub reports pull request `ready` open at its ready head.
+    /// Pin both ends of the diff before and after reading the pages of files.
     async fn plan_pull_at_head(&self, slug: &str, ready: &ReadyPullRequest) -> Result<()> {
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
         let pr = &data["repository"]["pullRequest"];
@@ -903,7 +916,7 @@ impl GithubCredentials {
         if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
             bail!("the pull request's head changed on GitHub");
         }
-        Ok(())
+        pull_base(pr)?.require(ready)
     }
 
     /// Merges the base branch into the branch of the pull request `ready` names through
@@ -963,8 +976,7 @@ impl GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<MergeStart> {
         let api = GhApi::new(self.clone());
-        let pull = self.plan_pull_merge_info(slug, ready.number).await?;
-        let rules = merge_rules::read(&api, slug, &pull.base).await;
+        let rules = merge_rules::read(&api, slug, &ready.base).await;
         let needs = &rules.rules;
         if needs.policy.required > 0
             || needs.policy.code_owners
@@ -977,6 +989,7 @@ impl GithubCredentials {
             if pr["headRefOid"].as_str() != Some(ready.head.as_str()) {
                 bail!("the pull request's head changed on GitHub");
             }
+            pull_base(pr)?.require(ready)?;
             let unmet = self.rules_unmet(slug, ready.number, pr, &rules).await?;
             if !unmet.is_empty() {
                 bail!(
@@ -985,8 +998,19 @@ impl GithubCredentials {
                 );
             }
         }
+        let queued = needs.merge_queue
+            && matches!(
+                self.merge_queue_state(slug, ready).await?,
+                QueueState::Queued
+            );
+        // Check the target after the rules and queue reads, just before merging or enqueuing.
+        let pull = self.plan_pull_merge_info(slug, ready.number).await?;
+        pull.base.require(ready)?;
+        if queued {
+            return Ok(MergeStart::Queued);
+        }
         if needs.merge_queue {
-            return self.enqueue_plan_pull(slug, id, ready).await;
+            return self.enqueue_plan_pull(id, ready).await;
         }
         let Some(method) = rules.method() else {
             bail!(
@@ -1059,7 +1083,7 @@ impl GithubCredentials {
             .graphql(
                 "query PlanPullMerge($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-                        title baseRefName
+                        title baseRefName baseRef { target { oid } }
                         commits(first: 100) { nodes { commit { message } } }
                     } }
                 }",
@@ -1068,10 +1092,7 @@ impl GithubCredentials {
             .await?;
         let data = reviews::confirmed(reply)?;
         let pr = &data["repository"]["pullRequest"];
-        let base = pr["baseRefName"]
-            .as_str()
-            .filter(|base| safe_branch(base))
-            .context("GitHub didn't report the pull request's base branch")?;
+        let base = pull_base(pr)?;
         let messages = pr["commits"]["nodes"]
             .as_array()
             .into_iter()
@@ -1079,7 +1100,7 @@ impl GithubCredentials {
             .filter_map(|node| node["commit"]["message"].as_str().map(str::to_owned))
             .collect();
         Ok(PlanPullInfo {
-            base: base.to_owned(),
+            base,
             title: pr["title"].as_str().unwrap_or_default().to_owned(),
             messages,
         })
@@ -1131,17 +1152,9 @@ impl GithubCredentials {
         Ok(unmet)
     }
 
-    /// Adds pull request `id` to its base branch's merge queue at its ready head (#2496), unless
-    /// it is in the queue already. GitHub's refusal is a [`MergeRefusal`].
-    async fn enqueue_plan_pull(
-        &self,
-        slug: &str,
-        id: &str,
-        ready: &ReadyPullRequest,
-    ) -> Result<MergeStart> {
-        if let QueueState::Queued = self.merge_queue_state(slug, ready).await? {
-            return Ok(MergeStart::Queued);
-        }
+    /// Adds pull request `id` to its base branch's merge queue at its ready head (#2496).
+    /// GitHub's refusal is a [`MergeRefusal`].
+    async fn enqueue_plan_pull(&self, id: &str, ready: &ReadyPullRequest) -> Result<MergeStart> {
         let reply = GhApi::new(self.clone())
             .graphql(
                 "mutation EnqueuePullRequest($id: ID!, $head: GitObjectID!) {
@@ -1208,13 +1221,9 @@ impl GithubCredentials {
     }
 
     /// The base branch of pull request `number` (#1174).
-    pub(crate) async fn plan_pull_base(&self, slug: &str, number: u64) -> Result<String> {
+    pub(crate) async fn plan_pull_base(&self, slug: &str, number: u64) -> Result<PullBase> {
         let data = reviews::confirmed(self.pull_request_state(slug, number).await?)?;
-        let base = data["repository"]["pullRequest"]["baseRefName"]
-            .as_str()
-            .filter(|base| safe_branch(base))
-            .context("GitHub didn't report the pull request's base branch")?;
-        Ok(base.to_owned())
+        pull_base(&data["repository"]["pullRequest"])
     }
 
     /// Opens a pull request from `head` into the repository's branch; returns its URL.
@@ -1354,10 +1363,10 @@ fn unattended_ci(pr: &serde_json::Value) -> crate::protocol::Ci {
 /// What the boss's check of a ready pull request found.
 pub(crate) enum PlanMergeCheck {
     /// Its CI passed: the pull request's ID, to merge it.
-    Ready(String),
+    Ready(String, PullBase),
     /// Its repository has no CI, and the checks its folder's agent ran and signed passed
     /// (#1153): the pull request's ID, to merge it.
-    WithoutCi(String),
+    WithoutCi(String, PullBase),
     /// Its CI passed, but the head doesn't contain the base branch's current commit.
     Behind { base: String },
     /// A check of its head was stuck in progress (#1623): the boss re-ran its job once, and
@@ -1421,7 +1430,7 @@ pub(crate) enum QueueState {
 
 /// What the boss's merge of a pull request reads of it first.
 struct PlanPullInfo {
-    base: String,
+    base: PullBase,
     title: String,
     messages: Vec<String>,
 }

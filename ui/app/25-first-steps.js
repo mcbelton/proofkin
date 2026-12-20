@@ -324,35 +324,52 @@ function ownerMergeFiles(om) {
   return Array.isArray(om?.files) ? om.files.map(String) : [];
 }
 
+/** The revision the boss read this diff against, not a possibly newer pull request update. */
+function ownerMergeScope(om) {
+  const scope = [];
+  if (om.head) scope.push(" at head ", el("span", { class: "mono", text: om.head.slice(0, 7) }));
+  if (om.base) {
+    scope.push(" on base branch ", el("bdi", { class: "mono", text: om.base }));
+    if (om.base_commit) scope.push(` (${om.base_commit.slice(0, 7)})`);
+  }
+  return scope;
+}
+
 /** What pull request step `t`'s card shows of the `.proofkin/` change the boss leaves to its
- * owner (#3040), from `progress.owner_merge` ({ files, diff, diff_hash, head, approved }): while
+ * owner (#3040, #3366), from `progress.owner_merge`: while
  * it waits, its files and their diff, as text only (a model or a peer wrote them), with Merge
  * as owner… while its plan runs and a refusal in the agent's words; once approved, that the
  * pull request waits its turn in the merge queue. None for another step. */
 function ownerMergeNode(t, planGoing) {
   const om = t.progress?.owner_merge;
   if (!om || !t.pull_request || t.plan == null || t.for_peer || t.status !== "running") return null;
+  if (!om.head || !om.base || !om.base_commit) {
+    return el("p", { class: "task-progress" },
+      "Waiting for the boss to check the .proofkin/ change against the current head and base.");
+  }
   const files = ownerMergeFiles(om);
   if (om.approved) {
     return el("p", { class: "task-progress owner-merge-approved" },
       el("span", { class: "badge", text: "Approved" }),
-      " You approved its .proofkin/ change (",
+      " Your approval covers this .proofkin/ change", ...ownerMergeScope(om), " in ",
       ...files.flatMap((f, i) => [i ? ", " : "", el("span", { class: "mono", text: f })]),
-      "). The pull request waits its turn in the merge queue like any other.");
+      ". The pull request waits its turn in the merge queue like any other.");
   }
   const key = `${t.plan}:${t.step}`;
   const going = ownerMerges.going.has(key);
   const error = ownerMerges.errors.get(key);
   const refused = error?.hash === om.diff_hash ? error.text : null;
-  const head = typeof om.head === "string" && om.head ? ` at ${om.head.slice(0, 7)}` : "";
   const said = going ? "Approving…" : "Merge as owner…";
   return el("div", { class: "owner-merge" },
     el("p", { class: "task-progress" },
-      `Left to you: its pull request${head} changes .proofkin/, which the boss never merges on its own. Read the change, then merge it as its owner.`),
+      om.approval_dropped_on_base_change
+        ? "The base changed. The boss dropped your approval because it couldn't confirm the same .proofkin/ change. Review it before you approve it again."
+        : "Left to you: the boss never merges a .proofkin/ change on its own. Review the change before approving it.",
+      " Approval is for this change", ...ownerMergeScope(om), "."),
     el("ul", { class: "owner-merge-files", "aria-label": `The .proofkin/ files step ${t.step} changes` },
       ...files.map((f) => el("li", { class: "mono", text: f }))),
     el("pre", {
-      class: "check-live owner-merge-diff", tabindex: "0", "aria-label": `The diff of step ${t.step}'s .proofkin/ change`,
+      class: "check-live owner-merge-diff", role: "region", tabindex: "0", "aria-label": `The diff of step ${t.step}'s .proofkin/ change`,
       text: String(om.diff ?? ""),
     }),
     planGoing ? el("div", { class: "task-actions" }, el("button", {
@@ -374,6 +391,7 @@ function ownerMergeAsk(t, om) {
   const no = $("#owner-merge-cancel");
   const name = mergeHoldName(t);
   $("#owner-merge-h").textContent = `Merge ${name} as its owner?`;
+  $("#owner-merge-scope").replaceChildren(...ownerMergeScope(om));
   $("#owner-merge-files").replaceChildren(...ownerMergeFiles(om).map((f) => el("li", { class: "mono", text: f })));
   ok.textContent = `Merge ${name} as owner`;
   return new Promise((resolve) => {
@@ -391,6 +409,7 @@ function ownerMergeAsk(t, om) {
       resolve(yes);
     }, { once: true });
     dialog.showModal();
+    $("#owner-merge-details").scrollTop = 0;
     no.focus();
   });
 }

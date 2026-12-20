@@ -1112,7 +1112,7 @@ impl Inner {
         let mut review_note = String::new();
         let mut ci_note = String::new();
         let mut last_wait = String::new();
-        let mut ready_head = String::new();
+        let mut ready_sent = None;
         // What it still needs approved (#1126), and what its card was last sent of it.
         let mut approvals_watch =
             crate::pulls::approvals::Watch::new(&head, reviewing, crate::check_history::now_ms());
@@ -2576,24 +2576,27 @@ impl Inner {
                 Some(why) => format!("{note}; {why}"),
                 None => note,
             };
+            let ready = crate::protocol::ReadyPullRequest {
+                url: opened.url.clone(),
+                number: opened.number,
+                head: tip.commit.clone(),
+                base: now.base.clone().unwrap_or_default(),
+                base_commit: now.base_commit.clone().unwrap_or_default(),
+                without_ci: without_ci.cloned().map(Box::new),
+            };
             if last_wait != note
-                || ready_head != tip.commit
+                || ready_sent.as_ref() != Some(&ready)
                 || approvals != approvals_sent
                 || method != method_sent
             {
-                ready_head.clone_from(&tip.commit);
+                ready_sent = Some(ready.clone());
                 approvals_sent.clone_from(&approvals);
                 method_sent.clone_from(&method);
                 self.send_progress(
                     id,
                     task_id,
                     Progress {
-                        ready_pull_request: Some(crate::protocol::ReadyPullRequest {
-                            url: opened.url.clone(),
-                            number: opened.number,
-                            head: tip.commit.clone(),
-                            without_ci: without_ci.cloned().map(Box::new),
-                        }),
+                        ready_pull_request: Some(ready),
                         approvals: approvals.clone().map(Box::new),
                         merge_method: method,
                         ..pull_request_wait(opened, &note, Waiting::Merge)

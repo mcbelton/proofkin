@@ -1130,6 +1130,8 @@ pub struct Status {
     pub head: Option<PullHead>,
     /// The branch it merges into.
     pub base: Option<String>,
+    /// The target commit reported with this head.
+    pub base_commit: Option<String>,
     pub merge_state: Option<String>,
     pub is_draft: bool,
     pub draft_mergeable: bool,
@@ -2546,6 +2548,7 @@ impl PullRequests for ProfilePulls {
             conflict,
             head,
             base: pr["baseRefName"].as_str().map(str::to_owned),
+            base_commit: pr["baseRef"]["target"]["oid"].as_str().map(str::to_owned),
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             ci_started: ci_started(pr),
@@ -3070,6 +3073,34 @@ pub(crate) enum BatchCi {
     Missing(String),
 }
 
+/// The target the host saw when it checked a pull request (#3366).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PullBase {
+    pub branch: String,
+    pub commit: String,
+}
+
+impl PullBase {
+    pub fn require(&self, ready: &ReadyPullRequest) -> Result<()> {
+        if self.branch != ready.base || self.commit != ready.base_commit {
+            return Err(BaseChanged(self.clone()).into());
+        }
+        Ok(())
+    }
+}
+
+/// Not a merge refusal: check the files against the new target before trying again.
+#[derive(Debug)]
+pub(crate) struct BaseChanged(pub PullBase);
+
+impl std::fmt::Display for BaseChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the pull request's base changed")
+    }
+}
+
+impl std::error::Error for BaseChanged {}
+
 /// A file a ready pull request changes, as its repository's host lists it (see
 /// [`MergeHost::changed_files`]): its path, a renamed file's old path, and where the host
 /// gives them, how it changed (`added`, `modified`, `removed`, `renamed`…) and its patch.
@@ -3257,7 +3288,7 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// The base branch of pull request `number` of repository `slug`, which a merge queue batch
     /// is built on.
-    async fn pull_base(&self, slug: &str, number: u64) -> Result<String>;
+    async fn pull_base(&self, slug: &str, number: u64) -> Result<PullBase>;
 
     /// The commit branch `branch` of repository `slug` is at.
     async fn branch_head(&self, slug: &str, branch: &str) -> Result<String>;
@@ -3418,8 +3449,9 @@ impl MergeHost for GithubCredentials {
 
     async fn behind_base(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
         let base = self.plan_pull_base(slug, ready.number).await?;
-        let missing = self.base_missing(slug, &base, &ready.head).await?;
-        Ok(missing.then_some(base))
+        base.require(ready)?;
+        let missing = self.base_missing(slug, &base.branch, &ready.head).await?;
+        Ok(missing.then_some(base.branch))
     }
 
     async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
@@ -3450,7 +3482,7 @@ impl MergeHost for GithubCredentials {
         set_maintenance_status(&api, slug, head, CommitStatus::Success, description).await
     }
 
-    async fn pull_base(&self, slug: &str, number: u64) -> Result<String> {
+    async fn pull_base(&self, slug: &str, number: u64) -> Result<PullBase> {
         self.plan_pull_base(slug, number).await
     }
 
