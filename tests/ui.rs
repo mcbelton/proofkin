@@ -22966,6 +22966,29 @@ fn factory_work_shows_a_releases_work_by_window_with_unknowns_evidence_and_basel
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// An agent never released (a draft, or an import never made active) has Delete in its
+/// Lifecycle, one with a release has none. Delete asks nothing: the dialog closes, the list row
+/// becomes its Undo in the same place, with focus, and the toast names who deleted it; Undo
+/// restores it, its row back with focus, and the Undo goes once the trash stops keeping it. A
+/// refusal shows by Delete in the server's words. An agent deleted on another page or from the
+/// command line leaves the list on the factory's event, and its open dialog closes, the card
+/// saying so; an action answering "has no draft" does the same. A retired agent with no
+/// deletion date gets one, 90 days on, after a confirm. The cases (tests/factory.test.cjs
+/// --delete) run in node on a fake page (#3357).
+#[test]
+fn factory_agents_never_released_are_deleted_with_undo_and_open_pages_follow() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--delete")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The pasted link must be for this agent. The browser then exchanges it and stores the
 /// session only; a rejected link leaves an existing sign-in alone (tests/link.test.cjs).
 #[test]
@@ -30836,6 +30859,319 @@ async fn new_factory_drafts_offer_the_agents_that_already_fit_unless_a_variant_i
     assert_eq!(variant["blueprint"]["name"], "ask2");
     assert_eq!(variant["provenance"]["template"], "researcher");
     assert!(drafted("ask2"));
+    agent.shutdown().await;
+}
+
+/// The next event on the page's stream `events` that `wanted` picks.
+async fn event_where(
+    events: &mut Lines<BufReader<TcpStream>>,
+    wanted: impl Fn(&Value) -> bool,
+) -> Value {
+    loop {
+        let event = next_chat_event(events, false).await;
+        if wanted(&event) {
+            return event;
+        }
+    }
+}
+
+/// #3357: an agent with no release is deleted through the web UI's API to the factory's
+/// trash and restored unchanged; one with releases is refused with the retire hint, an
+/// unknown one with 404, and a restore when its name is taken again with 409. Each deletion
+/// and restoration adds a system line and an audit line naming who did it, answers who for
+/// the toast and sends the factory event; an agent deleted by `proofkin factory delete` while
+/// the agent runs sends that event too. A retired agent kept for good is given its deletion
+/// date through the lifecycle route.
+#[tokio::test]
+async fn unreleased_factory_agents_are_deleted_and_restored_and_every_page_hears_of_it() {
+    use proofkin::factory::blueprint::{Catalog, from_value};
+    use proofkin::factory::release::{Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, release, templates};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("boss");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("profile.json"), r#"{"codex":{"source":"login"}}"#).unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let store = FactoryStore::of(&profile);
+    let catalog = Catalog {
+        providers: [Provider::Codex].into(),
+        ..Catalog::default()
+    };
+    let draft_of = |name: &str| {
+        let mut blueprint = templates::instantiate("researcher", name, &catalog).unwrap();
+        blueprint["approvers"] = json!([]);
+        Draft {
+            blueprint,
+            provenance: Provenance {
+                source: "template".into(),
+                template: Some("researcher".into()),
+                at: "2026-12-19T09:00:00Z".into(),
+                ..Provenance::default()
+            },
+            tries: 0,
+        }
+    };
+    // ask: released; scratch and gone: drafts.
+    let key = SecretKey::generate();
+    let ask = draft_of("ask");
+    store.save_draft("ask", &ask, "boss", "drafted").unwrap();
+    let bp = from_value(&ask.blueprint).unwrap();
+    let built = build::build(&bp, &profile.skills()).unwrap();
+    store.save_build(&built).unwrap();
+    let evaluation = factory_fixture::passed(&store, &bp, &built.hash, &key, 1);
+    let asked = Asked {
+        evaluation: evaluation.id.clone(),
+        version: None,
+        note: None,
+        by: "boss".into(),
+        dir: None,
+        commit: None,
+    };
+    let made = release::request(&store, "boss", &key, "ask", &asked).unwrap();
+    assert_eq!(made.state, ReleaseState::Released);
+    for name in ["scratch", "gone"] {
+        store
+            .save_draft(name, &draft_of(name), "boss", "drafted")
+            .unwrap();
+    }
+
+    let mut config = AgentConfig::new("boss", key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let contract: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs/agent-factory/spec/openapi.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Calls `method path`; asserts its status is `code`, one its contract (the operation at
+    // `template`) lists, with a body that fits that response's schema.
+    let call = |method: &'static str,
+                path: &'static str,
+                template: &'static str,
+                body: Option<Value>,
+                code: u16| {
+        let (host, contract) = (host.clone(), contract.clone());
+        async move {
+            let sent = body.map(|b| b.to_string());
+            let got = request(port, method, path, &host, Some(token), sent.as_deref()).await;
+            assert_eq!(got.status, code, "{method} {path}: {}", got.body);
+            let value = got.json();
+            let response = &contract["paths"][template][method.to_ascii_lowercase()]["responses"]
+                [code.to_string()];
+            assert!(!response.is_null(), "{method} {template} lists no {code}");
+            let response = match response["$ref"].as_str() {
+                Some(r) => contract.pointer(r.strip_prefix('#').unwrap()).unwrap(),
+                None => response,
+            };
+            let schema = &response["content"]["application/json"]["schema"];
+            let wrong = proofkin::spec::contract_mismatches(&value, schema, &contract);
+            assert!(
+                wrong.is_empty(),
+                "{method} {path} {code}: {wrong:?}\n{value:#}"
+            );
+            value
+        }
+    };
+    let one = "/api/factory/drafts/{name}";
+    let restore = "/api/factory/drafts/{name}/restore";
+    for (method, path) in [
+        ("DELETE", "/api/factory/drafts/scratch"),
+        ("POST", "/api/factory/drafts/scratch/restore"),
+    ] {
+        let got = request(port, method, path, &host, None, None).await;
+        assert_eq!(got.status, 401, "{method} {path}");
+    }
+    let mut page = ui_events(port, "/api/events", token).await;
+    let before = call("GET", "/api/factory/drafts/scratch", one, None, 200).await;
+
+    // Deleted: the toast names who, Undo's time is said, and every page hears of it.
+    let deleted = call("DELETE", "/api/factory/drafts/scratch", one, None, 200).await;
+    assert_eq!(
+        (&deleted["name"], &deleted["by"], &deleted["undo_ms"]),
+        (&json!("scratch"), &json!("boss"), &json!(600_000))
+    );
+    let line = event_where(&mut page, |e| {
+        e["item"]["kind"] == "system" && e["item"]["text"].as_str().unwrap().contains("scratch")
+    })
+    .await;
+    assert_eq!(
+        line["item"]["text"],
+        "boss deleted scratch: Undo brings it back for 10 minutes"
+    );
+    let told = event_where(&mut page, |e| {
+        e["type"] == "factory" && e["deleted"] == true
+    })
+    .await;
+    assert_eq!(
+        (&told["agent"], &told["deleted"], &told["by"]),
+        (&json!("scratch"), &json!(true), &json!("boss"))
+    );
+    call("GET", "/api/factory/drafts/scratch", one, None, 404).await;
+    let listed = call(
+        "GET",
+        "/api/factory/agents",
+        "/api/factory/agents",
+        None,
+        200,
+    )
+    .await;
+    assert!(
+        !listed.to_string().contains("\"scratch\""),
+        "the list drops it: {listed}"
+    );
+
+    // Undo brings it back as it was.
+    let restored = call(
+        "POST",
+        "/api/factory/drafts/scratch/restore",
+        restore,
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(
+        (
+            &restored["by"],
+            &restored["deleted_by"],
+            &restored["deleted_at"]
+        ),
+        (&json!("boss"), &json!("boss"), &deleted["at"])
+    );
+    let line = event_where(&mut page, |e| {
+        e["item"]["kind"] == "system" && e["item"]["text"].as_str().unwrap().contains("scratch")
+    })
+    .await;
+    assert_eq!(line["item"]["text"], "boss restored scratch");
+    let told = event_where(&mut page, |e| {
+        e["type"] == "factory" && e["restored"] == true
+    })
+    .await;
+    assert_eq!(
+        (&told["agent"], &told["restored"], &told["by"]),
+        (&json!("scratch"), &json!(true), &json!("boss"))
+    );
+    let after = call("GET", "/api/factory/drafts/scratch", one, None, 200).await;
+    assert_eq!(after, before, "unchanged");
+    let audit = store.audit_lines(Some("scratch")).unwrap();
+    for what in ["deleted; it can be restored for 10 minutes", "restored"] {
+        assert!(
+            audit
+                .iter()
+                .any(|l| l.by == "boss" && l.what.starts_with(what)),
+            "{what}: {audit:?}"
+        );
+    }
+    call(
+        "POST",
+        "/api/factory/drafts/scratch/restore",
+        restore,
+        None,
+        404,
+    )
+    .await;
+
+    // Its name taken again, the one deleted isn't restored over it.
+    call("DELETE", "/api/factory/drafts/scratch", one, None, 200).await;
+    store
+        .save_draft("scratch", &draft_of("scratch"), "boss", "drafted")
+        .unwrap();
+    let taken = call(
+        "POST",
+        "/api/factory/drafts/scratch/restore",
+        restore,
+        None,
+        409,
+    )
+    .await;
+    assert!(
+        taken["error"].as_str().unwrap().contains("again"),
+        "{taken}"
+    );
+
+    // Released: retired instead. Unknown: not found.
+    let released = call("DELETE", "/api/factory/drafts/ask", one, None, 409).await;
+    assert_eq!(
+        released["error"],
+        "'ask' has releases (1.0.0): retire it instead, so its records are kept"
+    );
+    assert!(store.state("ask").unwrap().is_some());
+    let unknown = call("DELETE", "/api/factory/drafts/nope", one, None, 404).await;
+    assert_eq!(unknown["error"], "the factory has no agent 'nope'");
+
+    // Deleted by `proofkin factory delete` while the agent runs: the pages hear of it too.
+    assert!(store.delete("gone").unwrap());
+    let told = event_where(&mut page, |e| {
+        e["type"] == "factory" && e["agent"] == "gone"
+    })
+    .await;
+    assert_eq!(told["deleted"], true);
+
+    // Retired and kept for good, then given its deletion date.
+    let lifecycle = "/api/factory/agents/{name}/lifecycle";
+    let path = "/api/factory/agents/ask/lifecycle";
+    let retired = call(
+        "POST",
+        path,
+        lifecycle,
+        Some(json!({ "state": "retired", "reason": "Replaced" })),
+        200,
+    )
+    .await;
+    assert_eq!(retired["purge_after"], Value::Null);
+    let purging = call(
+        "POST",
+        path,
+        lifecycle,
+        Some(json!({ "state": "retired", "reason": "Audit done", "purge": true })),
+        200,
+    )
+    .await;
+    assert_eq!(purging["state"], "retired");
+    let after = purging["purge_after"].as_str().unwrap();
+    let line = event_where(&mut page, |e| {
+        e["item"]["kind"] == "system"
+            && e["item"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("go after"))
+    })
+    .await;
+    assert_eq!(
+        line["item"]["text"],
+        format!("ask's releases, reports and builds go after {after}")
+    );
+    assert!(
+        store.release_dir("ask", "1.0.0").exists(),
+        "nothing goes now"
+    );
     agent.shutdown().await;
 }
 

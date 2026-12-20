@@ -369,7 +369,7 @@ function factoryBaselines(w, m) {
     listError.textContent = "";
     const restore = markBusy(button, "Clearing…");
     try {
-      await api(`/api/factory/agents/${encodeURIComponent(w.agent)}/releases/${encodeURIComponent(version)}/baselines${skill ? `?skill=${encodeURIComponent(skill)}` : ""}`, { method: "DELETE" });
+      await factoryApi(`/api/factory/agents/${encodeURIComponent(w.agent)}/releases/${encodeURIComponent(version)}/baselines${skill ? `?skill=${encodeURIComponent(skill)}` : ""}`, { method: "DELETE" });
     } catch (err) {
       listError.textContent = err.message;
       restore();
@@ -480,7 +480,7 @@ function factoryBaselineForm(w, m) {
     if (buttonBusy(save)) return;
     const restore = markBusy(save, "Saving…");
     try {
-      await api(`/api/factory/agents/${encodeURIComponent(w.agent)}/releases/${encodeURIComponent(version)}/baselines`, { method: "PUT", body: JSON.stringify(body) });
+      await factoryApi(`/api/factory/agents/${encodeURIComponent(w.agent)}/releases/${encodeURIComponent(version)}/baselines`, { method: "PUT", body: JSON.stringify(body) });
     } catch (err) {
       error.textContent = err.message;
       restore();

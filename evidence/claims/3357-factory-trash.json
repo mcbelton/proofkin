@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-TRASH-3357",
+      "area": "agent-factory",
+      "claim": "Deleting an unreleased agent (a draft, or an import that never became active) with FactoryStore::trash moves its draft, its folder (records, builds, evaluations, history) and an import's bundles to the factory's trash with who deleted it and when, and the audit log names who did. FactoryStore::restore brings it back unchanged for 10 minutes, and refuses once an agent of that name exists again, leaving both as they are. After the window the trash is removed for good, while Proofkin runs and at its next start when the window ended while it was stopped. An agent with releases is refused with 409 and 'retire it instead', and an unknown one with 404, in the texts they had (issue #3357).",
+      "tests": [
+        "lib::factory::store::a_deleted_unreleased_agent_is_restored_unchanged_within_the_undo_time",
+        "lib::factory::store::a_deleted_agent_goes_for_good_when_its_undo_time_ends",
+        "lib::factory::store::deleting_refuses_a_released_or_unknown_agent_and_restoring_a_name_taken_again",
+        "lib::factory::lifecycle::the_trash_is_purged_at_start_when_its_undo_time_ended_while_stopped"
+      ]
+    },
+    {
+      "id": "FACTORY-RETIRED-PURGE-LATER-3357",
+      "area": "agent-factory",
+      "claim": "A retired agent kept without a deletion date can be given one later through the lifecycle's purge: its releases, reports and builds then go 90 days from then, its history says so and who did it, nothing is deleted at once, and a second request keeps the date it has (issue #3357).",
+      "tests": [
+        "lib::factory::lifecycle::a_retired_agent_kept_for_good_can_be_given_a_purge_date_later"
+      ]
+    },
+    {
+      "id": "FACTORY-DELETE-API-3357",
+      "area": "agent-factory",
+      "claim": "The web UI's API deletes an unreleased agent (DELETE /api/factory/drafts/{name}) and restores it (POST /api/factory/drafts/{name}/restore) behind its token: each adds a system line and an audit line naming who did it, answers with who, and sends the factory event to every open page; an unknown agent gets 404, one with releases 409 with 'retire it instead', and a restore of a name taken again 409. An agent deleted by proofkin factory delete while the agent runs sends the factory event too, and the lifecycle route's purge gives a retired agent its deletion date and says so in the feed (issue #3357).",
+      "tests": [
+        "ui::unreleased_factory_agents_are_deleted_and_restored_and_every_page_hears_of_it",
+        "factory::the_agent_factory_design_package_passes_the_checks_its_doc_names"
+      ]
+    },
+    {
+      "id": "FACTORY-DELETE-UI-3357",
+      "area": "agent-factory",
+      "claim": "In the web UI an agent never released (a draft, or an import that never became active) has Delete in its Lifecycle, and one with a release has none. Delete runs at once, asking nothing: its dialog closes, its list row becomes an inline Undo in the same place with focus on it, and a toast names who deleted it. Undo restores it, its row back in place with focus, and the Undo goes when the 10-minute window ends. A refusal shows inline by Delete in the server's words. An agent deleted on another page or by proofkin factory delete leaves the list on the factory's event; its open dialog closes and the card says it was deleted (and by whom when the event says), also when an action of the dialog answers 404 or 'has no draft'. A retired agent with no deletion date gets 'Delete its releases, reports and builds 90 days from now', asked first, and its Lifecycle then names the date (issue #3357).",
+      "tests": [
+        "ui::factory_agents_never_released_are_deleted_with_undo_and_open_pages_follow"
+      ]
+    }
+  ]
+}
