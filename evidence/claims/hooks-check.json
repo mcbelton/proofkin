@@ -3,7 +3,7 @@
     {
       "id": "HOOKS-CHECK-RUNS-BASE-HOOKS",
       "area": "checks",
-      "claim": "On a worker that isolates them, the built-in hooks check runs the pre-commit and commit-msg hooks of the hook setups (pre-commit, husky, lefthook, or a hooks folder committed to the repository that core.hooksPath names) of the commit a step started from on a scratch copy of the step's change: a failing hook fails the check with its output, a passing one passes, the step's folder is left as it was and the scratch folder is removed. Commit-msg hooks get the message the step's commit gets.",
+      "claim": "In the worker's sandbox, the built-in hooks check runs the pre-commit and commit-msg hooks of the hook setups (pre-commit, husky, lefthook, or a hooks folder committed to the repository that core.hooksPath names) of the commit a step started from on a scratch copy of the step's change: a failing hook fails the check with its output, a passing one passes, the step's folder is left as it was and the scratch folder is removed. Commit-msg hooks get the message the step's commit gets.",
       "tests": [
         "lib::hooks_check::a_failing_pre_commit_hook_fails_the_check_with_its_output_and_a_passing_one_passes",
         "lib::hooks_check::a_commit_msg_hook_gets_the_steps_commit_message"
@@ -12,11 +12,22 @@
     {
       "id": "HOOKS-CHECK-BASE-BRANCH-ONLY",
       "area": "checks",
-      "claim": "The hooks check takes the hooks' config and scripts from the commit the step started from, never from the step's worktree, so a hook config or script the step changed is not what runs, including the script a pre-commit config's local script hook runs; scripts only in a clone's .git/hooks are never run.",
+      "claim": "The hooks check takes the hooks' config and every repository script its hooks run (a pre-commit local hook's script or entry, a lefthook run command, a line of a husky or core.hooksPath hook) from the commit the step started from, never from the step's worktree, so a hook config or script the step changed is not what runs. For lefthook, which reads its config from the copy it runs in, the copy has only the base commit's configs under every name lefthook reads, the files they extend and its script folders, so a config the step adds or extends isn't read. A script the base branch's hooks run that is missing on the base branch fails the check before any hook runs, naming it. Scripts only in a clone's .git/hooks are never run.",
       "tests": [
         "lib::hooks_check::a_hook_config_or_script_the_step_changed_is_not_used_but_the_base_branchs_is",
         "lib::hooks_check::a_pre_commit_script_hook_runs_the_base_commits_script",
+        "lib::hooks_check::a_hook_script_the_step_changed_is_not_used_and_one_missing_on_the_base_branch_fails_the_check",
+        "lib::hooks_check::a_lefthook_config_the_step_adds_or_extends_is_not_used_but_the_base_branchs_is",
+        "lib::hook_setup::lefthook_paths_name_every_config_the_files_it_extends_and_its_script_folders",
         "lib::hooks_check::scripts_only_in_a_clones_git_hooks_are_not_run"
+      ]
+    },
+    {
+      "id": "HOOKS-CHECK-REWRITE-FAILS",
+      "area": "checks",
+      "claim": "A hook that rewrites files, such as a formatter, fails the hooks check, naming the files it rewrote; its changes reach neither the step's folder nor the step's commit, and the next hook runs on the step's change as it was.",
+      "tests": [
+        "lib::hooks_check::a_hook_that_rewrites_files_fails_the_check_and_leaves_the_steps_files_as_they_were"
       ]
     },
     {
@@ -31,17 +42,19 @@
     {
       "id": "HOOKS-CHECK-TOOLS-FIRST",
       "area": "checks",
-      "claim": "Before any hook runs, the hooks check confirms, as Connect and proofkin doctor do, that the tools the hooks need are installed, such as pre-commit and the hook environments its config needs. If one is missing, it fails without running a hook, saying what is missing, on which member and how to install it.",
+      "claim": "Before any hook runs, the hooks check confirms, as Connect and proofkin doctor do, that the tools the hooks need are installed, such as pre-commit and the hook environments its config needs. If one is missing, it fails without running a hook, saying what is missing, on which member and the command that sets it up, as missing on the worker and not a fault in the step's code. pre-commit runs with a scratch cache seeded from the worker's, so the worker's cache is never written; a hook environment or program found missing only while the hooks run is reported the same way, apart from the hooks' own failures.",
       "tests": [
-        "lib::hooks_check::a_missing_hook_tool_fails_the_check_without_running_hooks"
+        "lib::hooks_check::a_missing_hook_tool_fails_the_check_without_running_hooks",
+        "lib::hooks_check::a_hook_environment_missing_at_run_time_is_reported_apart_from_hook_failures"
       ]
     },
     {
       "id": "HOOKS-OFF-IN-PROOFKIN-GIT",
       "area": "checks",
-      "claim": "Proofkin's own git operations run none of the repository's hooks, neither those in the clone's .git/hooks nor those in the folder its core.hooksPath names: on a worktree (creating it, committing in it, a clean checkout for a check), and in git run with the account's token (a clone's fast-forward, a push).",
+      "claim": "Proofkin's own git operations run none of the repository's hooks, neither those in the clone's .git/hooks nor those in the folder its core.hooksPath names: on a worktree (creating it, committing in it, merging other work into it, keeping its unfinished work, a clean checkout for a check), whatever hook setup the repository has (husky's core.hooksPath, pre-commit's or lefthook's .git/hooks scripts), and in git run with the account's token (a clone's fast-forward, a push).",
       "tests": [
         "lib::hooks_check::proofkins_own_worktree_commits_run_no_repository_hook",
+        "lib::worktree::proofkins_own_worktree_commits_run_no_hook_of_a_repository_that_has_hooks",
         "lib::github::git::git_with_the_accounts_token_runs_no_repository_hook"
       ]
     }
