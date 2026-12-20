@@ -5,8 +5,8 @@
       "area": "runs",
       "claim": "The runs index reads again, in the background, a run record another process saved again (its modified time or size changed), so GET /api/runs shows its new state; a folder whose record can't be read yet is tried again without sorting the runs again when no run changed (#3180).",
       "tests": [
-        "lib::runs::index::tests::the_runs_index_rereads_a_record_another_process_saved_again",
-        "lib::runs::index::tests::an_unreadable_folder_tried_again_keeps_the_sorted_runs"
+        "lib::runs::index::the_runs_index_rereads_a_record_another_process_saved_again",
+        "lib::runs::index::an_unreadable_folder_tried_again_keeps_the_sorted_runs"
       ]
     },
     {
@@ -14,8 +14,8 @@
       "area": "web UI",
       "claim": "An action that waits for a slow endpoint's refresh answers with the state as it is once its wait is up, even when the refresh hangs; a refresh that fails doesn't replace the last state that didn't, and the next request tries again (#3180).",
       "tests": [
-        "lib::ui::cached::tests::an_action_answers_with_the_state_as_it_is_when_its_refresh_hangs",
-        "lib::ui::cached::tests::a_failed_refresh_keeps_the_last_good_state_and_the_next_request_tries_again"
+        "lib::ui::cached::an_action_answers_with_the_state_as_it_is_when_its_refresh_hangs",
+        "lib::ui::cached::a_failed_refresh_keeps_the_last_good_state_and_the_next_request_tries_again"
       ]
     },
     {
