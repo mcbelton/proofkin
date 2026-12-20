@@ -2930,7 +2930,7 @@ fn proposed(request: &str, now: u64) -> Run {
 /// signing it off as she was shown it before is refused (409) and changes nothing, as is a
 /// sign-off naming no SHA-256 (400), both saying it changed (`"reason": "changed"`, #2623), or
 /// an edit of a title a reply doesn't have. Signed off as
-/// she was shown it, the change is tried once (here not posted, with no Work IQ sign-in) and
+/// she was shown it, while its handler is there and live, the change is tried once (here not posted, with no Work IQ sign-in) and
 /// never again. She declines another, which then can't be signed off or declined again; a run
 /// or a proposal that isn't there is refused (404).
 #[tokio::test]
@@ -2946,6 +2946,12 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
     .unwrap();
     let (agent, port, token) = web_ui(home.path(), &profile).await;
     let owner = Some(token.as_str());
+    // Her review handler is there, live: a removed one's changes are never sent.
+    let actions = json!({ "comment": "ask", "reply": "ask", "review": "ask" });
+    let review = json!({ "kind": "review", "about": REVIEW_ABOUT, "actions": actions });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body["handler"]["mode"], "live", "{}", added.body);
     let proposal =
         |n: &str, answer: &str| format!("/api/inbox/runs/0c1d2e3f/proposals/{n}/{answer}");
     let kept = || std::fs::read(Runs::path(&profile)).unwrap();
