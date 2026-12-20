@@ -10,11 +10,14 @@ repository = "https://github.com/mcbelton/proofkin"
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
+# Brotli for the web UI's responses (src/ui/compress.rs); gzip there uses flate2. Pure Rust.
+brotli = "8.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 data-encoding = "2.11.1"
 # Unpacks within a limit: a PDF's streams (src/attachments/pdf.rs), and the release's tar.gz on
-# Unix (src/upgrade.rs). Already locked, through zip and lopdf.
+# Unix (src/upgrade.rs). Already locked, through zip and lopdf. Also gzips the web UI's
+# responses (src/ui/compress.rs).
 flate2 = "1.1.11"
 futures-util = "0.3.34"
 copilot-sdk = { version = "2.0.7", default-features = false, features = ["runtime"] }
@@ -82,3 +85,11 @@ debug = "line-tables-only"
 
 [profile.test.package."*"]
 debug = false
+
+# Brotli compresses the web UI's built-in files (src/ui/compress.rs), over 1 MB on a page's
+# first load: optimized in debug builds and tests too, where it is otherwise many times slower.
+[profile.dev.package.brotli]
+opt-level = 3
+
+[profile.test.package.brotli]
+opt-level = 3

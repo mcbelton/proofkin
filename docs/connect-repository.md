@@ -171,7 +171,9 @@ digital workers and your own peers (each marked *your own peer*), or a squad, an
 review…** connects the account. Then the dialog
 lists the stages and shows each one's findings with its question. **OK** makes the change (its
 button says what: Clone it, Save the checks, and so on). **Skip: change nothing** goes on
-without it. The checks stage shows each proposed check to keep, edit or drop, the skill and
+without it. The checks stage shows each proposed check to keep, edit or drop, and says which
+[git hook setup](#git-hooks) the repository has, and what the setup needs that a worker lacks.
+The skill and
 first plan stages show their text to edit, and a stage that fails can be tried again. Closing
 the dialog stops the flow: a stage you haven't OKed changes nothing. Once the stages are
 through, the last one, **How well Proofkin fits it**, shows the
@@ -200,7 +202,8 @@ picks the provider whose model runs the tasks. `--squad` and `--worker` take you
 ([On your own peers' machines](#on-your-own-peers-machines)): it asks them through your agent's
 running web UI, and names each one that can't, as the web UI does.
 
-Once the stages are through, it prints the [fit report](#how-well-proofkin-fits-it).
+Once the stages are through, it prints the [fit report](#how-well-proofkin-fits-it). Its
+checks stage prints the repository's [git hook setup](#git-hooks) too, as the web UI shows it.
 `proofkin repo show` prints it again at any time, for the folder the repository is linked as
 on you or your digital workers, or for its URL:
 
@@ -254,8 +257,16 @@ know whether its own hooks (lint, format, secret scans) are part of how it is bu
 | --- | --- |
 | pre-commit | `.pre-commit-config.yaml` |
 | husky | hook files in a `.husky/` folder |
-| lefthook | a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name lefthook reads) |
+| lefthook | a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name lefthook reads), or only a local one (`lefthook-local.yml` and its other names) |
 | a hooks folder | a folder committed to the repository that its `core.hooksPath` names |
+
+A repository can have none of them or several. Connect and doctor read them from the clone's
+current commit, with the `core.hooksPath` set in the clone's own git config, and say so for
+each connected repository, or that it has none. Connect's checks stage also gives them to the
+web UI as a list of their own, `hooks`, next to its lines. The web UI shows them as one line,
+such as "Git hooks: pre-commit (.pre-commit-config.yaml); husky (.husky/: pre-commit).", or
+"Git hooks: none.", or that they couldn't be read and why. A setup whose tool the worker lacks
+also keeps its own line, saying how to install it.
 
 What doesn't count:
 
@@ -272,14 +283,15 @@ it on that worker, or leave `hooks` out of `verify:`.
 The hooks run only as the `hooks` check, never as git hooks. `verify=hooks` runs the
 repository's pre-commit and commit-msg hooks on a step's changes, without credentials and with
 a time limit, using the hook config and scripts on the base branch, never the copies the step
-changed. It runs them only on a worker that can isolate them, denying them the network and
-writes outside the check's scratch folder. No worker can yet, since checks run on the host
-without an OS sandbox, so there the check finds the hooks and checks their tools but launches
-none: it fails, naming the hooks it found and why it ran none. It finds the setup and checks its
+changed. It runs them only in the worker's OS sandbox, which denies them the network and
+writes outside the check's scratch folder: Bubblewrap (`bwrap`) on Linux, Seatbelt on macOS.
+The worker's pre-commit cache is read-only to them. A worker without a sandbox (Windows, or
+Linux without Bubblewrap) finds the hooks and checks their tools but launches none: the check
+fails, naming the hooks it found and why it ran none. It finds the setup and checks its
 tools the same way as Connect and `proofkin doctor`. A missing tool or hook environment fails
-the check without running the hooks, and says what is missing, on which member and how to
-install it; it never passes with a warning. Its failures go back to the model like other
-checks', and a folder's [plan conventions](plan-conventions.md) can add it with
+the check without running the hooks, as "missing on this worker", and says what is missing, on
+which member and how to install it; it never passes with a warning. Its failures go back to the
+model like other checks', and a folder's [plan conventions](plan-conventions.md) can add it with
 `verify: fmt, clippy, hooks` ([the `hooks` check](evidence-driven-development.md#the-hooks-check)).
 
 Proofkin's own git operations still run no repository hook: worktrees run git with
@@ -444,6 +456,11 @@ The web UI uses these endpoints:
   starter pipeline it offers (its `path`, `yaml`, `branch`, `committed`, and `may`, with
   `why_not` when the account may not add it); its confirm adds it only with `text`, the YAML
   shown, and `committed`, whether it was on the branch already, as the stage showed them. The
+  checks stage's `detail.hooks` is the repository's [git hook setups](#git-hooks): its
+  `setups`, each with its `kind` (`pre-commit`, `husky`, `lefthook` or `hooks-path`), its
+  `config`, `folder` or `hooks` as the kind has them, its `text`, the `tool` its hooks need
+  (`null` for none) and `has_tool`, whether this machine has it; an empty list when it has
+  none, and `error` instead when they couldn't be read. The
   checks and skill stages' progress comes as `repo-connect` events. Members that are your own
   peers are asked through the agent, and each one's result is a line of `found` or `done`.
 - `POST /api/repo-connect/member` with `{peer, ask}` asks your own peer `peer` (by its name on

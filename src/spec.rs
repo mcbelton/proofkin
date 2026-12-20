@@ -108,8 +108,9 @@ pub fn about(check: &str) -> &'static str {
             "runs the tests a change adds or edits and the unit tests of the Rust files it changes"
         }
         HOOKS => {
-            "runs the repository's pre-commit and commit-msg hooks from the base branch, only on \
-             a worker that isolates them (none yet); fails if a hook tool is missing"
+            "runs the pre-commit and commit-msg hooks with the base branch's hook config and \
+             scripts, sandboxed; the worker's pre-commit cache is read-only; a missing hook \
+             environment fails as missing on this worker"
         }
         "spec:spec" => "spec/SPEC.md has user stories with testable acceptance criteria",
         "spec:api" => {

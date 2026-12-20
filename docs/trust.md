@@ -239,6 +239,20 @@ section is the source.
   factory has mandatory adversarial cases too
   ([threat model, TM-6](agent-factory/design/threat-model.md#threats),
   [the agent factory](lifecycle.md#the-agent-factory)).
+- **A repository's hooks.** Hook code belongs to the repository, and a step's change to it is
+  untrusted: a model could rewrite a hook to run with git's credentials. So Proofkin's own
+  git operations never run hooks (worktrees run git with `core.hooksPath` set to Proofkin's own
+  folder and commit with `--no-verify`), and `verify=hooks` runs a repository's pre-commit and
+  commit-msg hooks only as a check, without credentials and within the checks' time limit. It
+  takes the hook config and the scripts it calls from the base branch, never the copies the
+  step changed, and fails when such a script is missing there. The hooks run on a scratch
+  copy in the worker's OS sandbox (Bubblewrap on Linux, Seatbelt on macOS), with no network
+  and writing only in the check's scratch folder, so they read the worker's pre-commit cache
+  without writing to it; a worker with no sandbox, such as Windows, runs none and fails the
+  check. A hook tool or environment the worker lacks is reported as "missing on this worker",
+  apart from the hooks' own failures
+  ([the `hooks` check](evidence-driven-development.md#the-hooks-check),
+  [#2523](https://github.com/mcbelton/proofkin/issues/2523)).
 
 ## Unrelated text
 

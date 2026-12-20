@@ -266,6 +266,9 @@ pub enum Detail {
         read: Vec<String>,
         /// What the task found, in Markdown (secrets redacted).
         findings: Option<String>,
+        /// The git hook setups the repository has at its clone's HEAD: none when `setups` is
+        /// empty and there is no `error`.
+        hooks: crate::hook_setup::Report,
     },
     Skill {
         workers: Vec<OnWorker>,
@@ -1280,9 +1283,9 @@ impl<'a> Connector<'a> {
             lines.push("No checks to add: none is proposed that the folder doesn't have".into());
         }
         // Its git hook setups, which worktrees don't run, and the hook tools this machine lacks.
-        let hooks =
-            crate::hook_setup::folder_lines(&clone.path, &crate::hook_setup::Worker::here());
-        lines.extend(hooks.iter().map(|line| line.text().to_owned()));
+        let (hooks, hook_lines) =
+            crate::hook_setup::folder_report(&clone.path, &crate::hook_setup::Worker::here());
+        lines.extend(hook_lines.iter().map(|line| line.text().to_owned()));
         lines.extend(linked.notes.iter().cloned());
         let on = linked.on();
         let ask = (!proposals.is_empty()).then(|| {
@@ -1303,6 +1306,7 @@ impl<'a> Connector<'a> {
                 proposals,
                 read,
                 findings,
+                hooks,
             },
         })
     }
@@ -2682,6 +2686,7 @@ mod tests {
             proposals,
             findings,
             read,
+            hooks,
             ..
         } = &found.detail
         else {
@@ -2705,7 +2710,8 @@ mod tests {
         );
         assert_eq!(findings.as_deref(), Some("## Build\nRun `make build`."));
         assert!(read.iter().any(|f| f == "Makefile"), "{read:?}");
-        // It says the repository's git hook setup: none here.
+        // It says the repository's git hook setup: none here, in its lines and in the result's
+        // own field for the web UI.
         assert!(
             found
                 .lines
@@ -2714,6 +2720,9 @@ mod tests {
             "{:?}",
             found.lines
         );
+        assert_eq!(hooks, &crate::hook_setup::Report::default());
+        let detail = serde_json::to_value(&found.detail).unwrap();
+        assert_eq!(detail["hooks"], serde_json::json!({ "setups": [] }));
         let (task, ctx) = &model.asked()[0];
         assert_eq!(ctx.access, ModelAccess::ReadOnly);
         assert!(task.prompt.contains("### Skill: build-run-discovery"));

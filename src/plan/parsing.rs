@@ -869,9 +869,12 @@ changes, never a whole integration test file nor the whole suite (CI runs that);
 whose work goes to a pull request uses `verify=fmt,clippy,changed` to run them before the pull \
 request opens. `changed` needs full access. The built-in `hooks` runs the repository's own \
 pre-commit and commit-msg hooks (pre-commit, husky, lefthook or a `core.hooksPath` folder) on \
-the step's changes, from the hook config on the base branch, only on a worker that can isolate \
-them (no network, writes only in a scratch folder; none can yet, so elsewhere it fails without \
-running them), and fails if a hook tool is missing; it needs full access.
+a copy of the step's changes, with the base branch's hook config and the scripts its hooks run, \
+never the step's copies. They run in the worker's OS sandbox, with no network and writing only \
+in a scratch folder (Bubblewrap on Linux, Seatbelt on macOS; a worker without one, such as \
+Windows, fails the check without running them). The worker's pre-commit cache is read-only to \
+them, so a hook tool or hook environment the worker lacks fails the check as \"missing on this \
+worker\", apart from the hooks' own failures: that isn't the step's fault. It needs full access.
 - `force=a,b`: checks that run even when the step's change touches none of the files they \
 check, and that the step runs too (as `verify=`). Otherwise the worker skips such a check and \
 signs it as not affected: `changed` and the folder's `clippy` and `fmt` (when they run only \
