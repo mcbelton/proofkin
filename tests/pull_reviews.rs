@@ -1622,14 +1622,31 @@ fn remove_shared(path: &Path) {
 
 /// Adds `line` to the fake gh's `file` in `gh`, under shared.lock as the fake gh does: a folder
 /// whose `owner` file names its holder. It appears whole: a folder with its owner already
-/// written is renamed into place, and a rename onto a folder that isn't empty fails. A gh call
-/// holds it for moments, so one that held it unchanged for 10 s ended without letting go: it is
-/// taken away, and put back if it changed hands since it was read.
+/// written is renamed into place, and a rename onto a folder that isn't empty fails. It goes
+/// only by a rename to the folder named for its holder in shared.lock.gone, which stays, so
+/// whoever takes it away takes only the lock whose holder it read. A gh call holds it for
+/// moments, so one that held it unchanged for 10 s ended without letting go: it is taken away.
 fn append_shared(gh: &Path, file: &str, line: &str) {
     use std::io::ErrorKind;
     use std::time::Instant;
     let lock = gh.join("shared.lock");
     let owner_of = |dir: &Path| fs::read_to_string(dir.join("owner")).unwrap_or_default();
+    // Where the lock of `holder` goes once taken away: a rename there of a later holder's lock
+    // fails, as that folder stays.
+    let gone = |holder: &str| {
+        let name: String = holder
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        gh.join("shared.lock.gone").join(name)
+    };
+    fs::create_dir_all(gh.join("shared.lock.gone")).unwrap();
     let mine = format!("{} {}", std::process::id(), unique());
     let draft = gh.join(format!(".shared.lock.{}.tmp", unique()));
     fs::create_dir(&draft).unwrap();
@@ -1649,13 +1666,7 @@ fn append_shared(gh: &Path, file: &str, line: &str) {
         match &seen {
             Some((was, since)) if *was == holder && !holder.is_empty() => {
                 if since.elapsed() > Duration::from_secs(10) {
-                    let taken = gh.join(format!(".shared.lock.{}.stale", unique()));
-                    if fs::rename(&lock, &taken).is_ok() {
-                        if owner_of(&taken) != holder {
-                            let _ = fs::rename(&taken, &lock);
-                        }
-                        remove_shared(&taken);
-                    }
+                    let _ = fs::rename(&lock, gone(&holder));
                     seen = None;
                 }
             }
@@ -1666,11 +1677,16 @@ fn append_shared(gh: &Path, file: &str, line: &str) {
     let path = gh.join(file);
     let text = read_shared(&path);
     replace_shared(&path, &format!("{text}{line}\n"));
-    if owner_of(&lock) == mine {
-        let done = gh.join(format!(".shared.lock.{}.done", unique()));
-        retry_shared(|| fs::rename(&lock, &done), |_| false).unwrap();
-        remove_shared(&done);
-    }
+    let done = gone(&mine);
+    retry_shared(
+        || match fs::rename(&lock, &done) {
+            // Taken away already.
+            Err(_) if done.exists() => Ok(()),
+            released => released,
+        },
+        |_| false,
+    )
+    .unwrap();
 }
 
 /// A global git configuration, in `dir`, that stands in for the machine's: it only points

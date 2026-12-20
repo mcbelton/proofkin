@@ -71,11 +71,14 @@ function appendShared(file, line, missing) {
 }
 // Runs `change` holding shared.lock: a folder whose `owner` file names its holder ("<pid> <id>").
 // It appears whole: a folder with its owner already written is renamed into place, and a rename
-// onto a folder that isn't empty fails. Only its holder takes it away, unless the holder ended
-// without letting go: then the next caller does.
+// onto a folder that isn't empty fails. It goes only by a rename to the folder named for its
+// holder in shared.lock.gone, which stays: a rename there of a later holder's lock fails, so
+// whoever takes a lock away, its holder or the next caller once its holder ended without letting
+// go, takes away only the one whose holder it read, never a live holder's.
 function locked(change) {
   const lock = path.join(__dirname, "shared.lock");
   const mine = `${process.pid} ${unique()}`;
+  fs.mkdirSync(path.join(__dirname, "shared.lock.gone"), { recursive: true });
   const draft = path.join(__dirname, `.shared.lock.${unique()}.tmp`);
   fs.mkdirSync(draft);
   fs.writeFileSync(path.join(draft, "owner"), mine);
@@ -103,34 +106,33 @@ function locked(change) {
   try {
     return change();
   } finally {
-    if (ownerOf(lock) === mine) {
-      const done = path.join(__dirname, `.shared.lock.${unique()}.done`);
-      retryBusy(() => fs.renameSync(lock, done));
-      removeShared(done);
-    }
+    const done = gone(mine);
+    retryBusy(() => {
+      try {
+        fs.renameSync(lock, done);
+      } catch (error) {
+        // Taken away already.
+        if (!fs.existsSync(done)) throw error;
+      }
+    });
   }
 }
 function ownerOf(lock) {
   return readShared(path.join(lock, "owner"), "");
 }
-// Takes `lock` away if its holder's process ended. What it moved aside is put back if it changed
-// hands since it was read, so a live holder keeps it.
+// Where the lock of `holder` goes once taken away.
+function gone(holder) {
+  return path.join(__dirname, "shared.lock.gone", holder.replace(/[^0-9A-Za-z-]/g, "_"));
+}
+// Takes `lock` away if its holder's process ended. The rename fails if that lock went meanwhile,
+// so a live holder that took it since keeps it.
 function breakIfAbandoned(lock) {
   const holder = ownerOf(lock);
   const pid = Number(holder.split(" ")[0]);
   if (!(pid > 0) || alive(pid)) return;
-  const taken = path.join(__dirname, `.shared.lock.${unique()}.stale`);
   try {
-    fs.renameSync(lock, taken);
-  } catch {
-    return;
-  }
-  if (ownerOf(taken) !== holder) {
-    try {
-      fs.renameSync(taken, lock);
-    } catch {}
-  }
-  removeShared(taken);
+    fs.renameSync(lock, gone(holder));
+  } catch {}
 }
 function alive(pid) {
   try {

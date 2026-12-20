@@ -1595,8 +1595,9 @@ impl Merges {
             .get_mut(&step)
             .filter(|p| p.sent.task_id == task)?;
         pull.checking = false;
-        // Merge checks that read gh's answers end what an unreadable one said (#3351).
-        if matches!(
+        // Merge checks that read gh's answers end what an unreadable one said, and a later
+        // unreadable one says it anew (#3351).
+        let unread_before = if matches!(
             kind,
             AttemptKind::Merge(_)
                 | AttemptKind::Held(_)
@@ -1604,9 +1605,12 @@ impl Merges {
                 | AttemptKind::Behind { .. }
                 | AttemptKind::Reran { .. }
                 | AttemptKind::LabeledMissing { .. }
+                | AttemptKind::Unread { .. }
         ) {
-            pull.unread_note = None;
-        }
+            pull.unread_note.take()
+        } else {
+            None
+        };
         let applies = match kind {
             AttemptKind::Merge(head) => {
                 let applies = !note.is_empty()
@@ -1841,14 +1845,24 @@ impl Merges {
             }
             AttemptKind::Told | AttemptKind::Queue => false,
         };
-        if !applies {
-            return None;
-        }
-        if let Some(StepState::Running {
+        let Some(StepState::Running {
             progress: Some(progress),
             ..
         }) = states.get_mut(&step)
-        {
+        else {
+            return applies.then_some(step);
+        };
+        // The card no longer says what an unreadable answer said once it ended (#3351).
+        let unread_gone = unread_before.is_some_and(|(_, note)| {
+            let shown = format!("; {note}");
+            let was = progress.text.contains(&shown);
+            progress.text = progress.text.replacen(&shown, "", 1);
+            was
+        });
+        if !applies && !unread_gone {
+            return None;
+        }
+        if applies {
             self.show_note(&step, progress);
         }
         Some(step)
@@ -4713,17 +4727,21 @@ pub(super) async fn watch_without_peer(
                     }
                 }
             }
-            Err(error) => waiting(
-                format!(
-                    "{}; waiting for {from}, another peer with the repository, or a person",
-                    waiting_reason(&error)
-                ),
-                Waiting::Person,
-                None,
-                false,
-                None,
-                None,
-            ),
+            Err(error) => {
+                // gh's answer couldn't be read, even after asking again: under the strict merge
+                // queue it keeps its place, unless paused or its merge is held (#3351).
+                let queued = !step.merge_owner
+                    && !ctx.pauses.holds(&step.id)
+                    && ctx.pauses.merge_hold(&step.id).is_none()
+                    && profile.reload().is_ok_and(|current| {
+                        current.config.plan_merge == PlanMerge::Auto
+                            && current.config.plan_merge_queue == PlanMergeQueue::Strict
+                            && current.config.plan_merge_freeze.is_none()
+                    });
+                let (text, kind, keep) = unchecked(&error, from, queued);
+                keep_place = keep;
+                waiting(text, kind, None, false, None, None);
+            }
         }
         // It keeps its place while it waits there, marked seen; else the next one goes on, and
         // it joins again at the end once it is ready.
@@ -4812,6 +4830,26 @@ pub(super) async fn watch_without_peer(
 fn waiting_reason(error: &anyhow::Error) -> String {
     let why = crate::redact::redact(&format!("{error:#}")).0;
     super::cut_text(&crate::runs::one_line(&why), 500)
+}
+
+/// What a pull request watched without its peer `from` says, how it waits, and whether it keeps
+/// its place in its merge queue, when the boss couldn't check it (`error`). gh's answer that
+/// couldn't be read is a wait of GitHub's: the boss checks it again, and it keeps its place
+/// while `queued` (#3351). Anything else waits for a person, out of the queue.
+fn unchecked(error: &anyhow::Error, from: &str, queued: bool) -> (String, Waiting, bool) {
+    let why = waiting_reason(error);
+    if why.contains(crate::github::UNREADABLE) {
+        return (
+            format!("{why}; the boss checks it again"),
+            Waiting::Github,
+            queued,
+        );
+    }
+    (
+        format!("{why}; waiting for {from}, another peer with the repository, or a person"),
+        Waiting::Person,
+        false,
+    )
 }
 
 /// What the pull request step the boss watched for work `signed` adds once its pull request
@@ -5715,6 +5753,13 @@ mod tests {
             let mut merges = queued_merges(&path, &["a"]);
             merges.queue.join(queue_entry_of(slug, 5, "a", "a0"));
             let mut states = BTreeMap::from([("a".to_owned(), running(ready_at(slug, 5, "a0")))]);
+            // A pull request watched without its peer, whose first check failed so, waits as
+            // well: for GitHub in its place, or for a person out of the queue.
+            let (text, kind, keeps) = unchecked(&error, "worker", true);
+            assert_eq!(kind == Waiting::Person, left, "{text}");
+            assert_eq!(keeps, !left, "{text}");
+            assert_eq!(text.contains("the boss checks it again"), !left, "{text}");
+            assert_eq!(text.contains("or a person"), left, "{text}");
             let (kind, note) = merge_attempt(Err(error), "a0".into());
             let attempt = Attempt {
                 step: "a".into(),
@@ -5754,7 +5799,8 @@ mod tests {
                 );
                 assert!(text.contains("the boss checks it again"), "{text}");
                 assert!(!text.contains("GitHub couldn't compare"), "{text}");
-                // The next check reads its answers: the note goes.
+                // The next check reads its answers: the note goes from the card, which is shown
+                // again.
                 let attempt = Attempt {
                     step: "a".into(),
                     task: 1,
@@ -5762,14 +5808,17 @@ mod tests {
                     note: String::new(),
                     section: None,
                 };
-                merges.complete(&agent, &ctx, &mut states, attempt);
-                let mut card = ready_at(slug, 5, "a0");
-                merges.show_note("a", &mut card);
-                assert!(
-                    !card.text.contains(crate::github::UNREADABLE),
-                    "{}",
-                    card.text
-                );
+                let shown = merges.complete(&agent, &ctx, &mut states, attempt);
+                assert_eq!(shown.as_deref(), Some("a"));
+                let StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } = &states["a"]
+                else {
+                    panic!("not running");
+                };
+                assert_eq!(progress.text, ready_at(slug, 5, "a0").text);
+                assert_ne!(progress.waiting, Some(Waiting::Person), "{}", progress.text);
             }
         }
     }
