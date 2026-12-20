@@ -1052,7 +1052,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   they are also denied wherever the sandbox reports `denied_paths`. Either way, no grant
   is or holds Cargo's home, or is, holds or lies in a credential folder or file above.
 - **Toolchain homes that are links** (Copilot, issue #3343): where `CARGO_HOME` or
-  `RUSTUP_HOME` (or `~/.cargo`, `~/.rustup`) is a link, such as a Windows worker's junction
+  `RUSTUP_HOME` (or `~/.cargo`, `~/.rustup`) is a link, or lies behind one (a folder on its
+  way, such as `C:\toolchains`, is a link), such as a Windows worker's junction
   into a Dev Drive, Proofkin grants the same files and folders both by the path as named and
   in the folder the link leads to, since Windows' sandbox checks access on a junction's
   target; nothing more in that folder, and each by both paths or by neither. Cargo's home
@@ -1062,8 +1063,11 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the Dev Drive folder of Rustup's home keeps that folder ungranted. A shell command may also
   run a program right in Cargo's `bin`, or in a toolchain's `bin` in a Rustup home the sandbox
   grants, by its full path (`…\.rustup\toolchains\…\bin\rustfmt.exe`, or `…\bin\rustfmt` as a
-  shell finds it). Only programs: on Windows files ending in `.com`, `.exe`, `.bat` or `.cmd`,
-  elsewhere files with an execute permission. The homes themselves, the toolchain's other
+  shell finds it), quoted where the path has spaces (`& 'C:\Rust Tools\…\rustfmt.exe'`). Only
+  programs: on Windows files ending in `.com`, `.exe`, `.bat` or `.cmd`,
+  elsewhere files with an execute permission, and the program the shell runs for the path as
+  written, so on Unix a `..` after a link in it leads where the link does. The homes
+  themselves, the toolchain's other
   files (its DLLs, say) and a link in a `bin` to a program elsewhere stay refused. Where such a
   link's target is missing, or resolves to no folder the sandbox grants (one with no drive
   letter, a Rustup home that is or holds Cargo's home or meets a credential store, or a Cargo

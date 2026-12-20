@@ -293,8 +293,8 @@ impl RustToolchain {
         paths
     }
 
-    /// Each toolchain home that is a link, as named, with the folder it leads to
-    /// ([`real_home`]).
+    /// Each toolchain home that is or lies behind a link ([`real_home`]), as named, with the
+    /// folder it leads to.
     fn linked_homes(&self) -> Vec<(PathBuf, PathBuf)> {
         [&self.cargo_home, &self.rustup_home]
             .into_iter()
@@ -358,21 +358,23 @@ fn with_real_home(home: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Where the toolchain home `home` leads, if it is a link (a junction or symbolic link, as a
-/// Windows worker's homes on a Dev Drive are, #3343): its path with every link followed, where
-/// that is another existing folder at an absolute path in Unicode that a sandbox policy can
-/// name, not a verbatim one (`\\?\Volume{…}\`).
+/// Where the toolchain home `home` leads, if it or a folder on its way is a link (a junction or
+/// symbolic link, as a Windows worker's homes on a Dev Drive are, #3343, [`link_on_way`]): its
+/// path with every link followed, where that is another existing folder at an absolute path in
+/// Unicode that a sandbox policy can name, not a verbatim one (`\\?\Volume{…}\`).
 fn real_home(home: &Path) -> Option<PathBuf> {
-    let link = std::fs::symlink_metadata(home)
-        .ok()?
-        .file_type()
-        .is_symlink();
-    if !link {
-        return None;
-    }
+    link_on_way(home)?;
     let real = without_verbatim(std::fs::canonicalize(home).ok()?);
     let verbatim = real.to_string_lossy().starts_with(r"\\?\");
     (!verbatim && !same_folder(&real, home) && nameable_folder(&real)).then_some(real)
+}
+
+/// The last folder on the way to `path`, or `path` itself, that is a link (a junction or
+/// symbolic link): a sandbox that checks access on a link's target checks the target of one
+/// above a home as well (`C:\toolchains` linked to a Dev Drive, `C:\toolchains\rustup`).
+fn link_on_way(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))
 }
 
 /// A toolchain home that is a link (a junction or symbolic link) whose target a model's
@@ -477,10 +479,12 @@ impl RustToolchain {
     }
 
     /// The toolchain homes, for these values of `CARGO_HOME` and `RUSTUP_HOME` and this home
-    /// folder ([`Self::locate`]), that are links whose targets a model's sandbox can't reach
-    /// with these `denied` paths: the target is missing, or it resolves to no folder the
-    /// sandbox grants ([`real_home`], [`Self::readable`]), or Cargo's home is or lies in a
-    /// denied path, which the sandbox then denies all of. A home that isn't a link has none.
+    /// folder ([`Self::locate`]), that are links, or lie behind one ([`link_on_way`]), whose
+    /// targets a model's sandbox can't reach with these `denied` paths: the target is missing,
+    /// or it resolves to no folder the sandbox grants ([`real_home`], [`Self::readable`]), or
+    /// Cargo's home is or lies in a denied path, which the sandbox then denies all of. A home
+    /// with no link on its way has none, nor one that isn't there behind a link that leads
+    /// somewhere.
     pub fn unreachable_homes(
         cargo_home: Option<&OsStr>,
         rustup_home: Option<&OsStr>,
@@ -506,20 +510,26 @@ impl RustToolchain {
         .into_iter()
         .filter_map(|(var, value, default)| {
             let named = named_home(value, home, default)?;
-            let link = std::fs::symlink_metadata(&named)
-                .ok()?
-                .file_type()
-                .is_symlink();
-            if !link {
-                return None;
-            }
+            let link = link_on_way(&named)?;
             let resolved = std::fs::canonicalize(&named)
                 .ok()
                 .map(without_verbatim)
                 .filter(|real| real.is_dir());
             let (target, why) = match (resolved, real_home(&named)) {
+                // A home that isn't there behind a link that leads somewhere: no toolchain.
+                (None, _) if link != named.as_path() && std::fs::canonicalize(link).is_ok() => {
+                    return None;
+                }
                 (None, _) => {
-                    let target = std::fs::read_link(&named).ok().map(without_verbatim);
+                    let rest = named.strip_prefix(link).unwrap_or(Path::new(""));
+                    let target = std::fs::read_link(link).ok().map(|target| {
+                        let target = without_verbatim(target);
+                        if rest.as_os_str().is_empty() {
+                            target
+                        } else {
+                            target.join(rest)
+                        }
+                    });
                     (target, Unreachable::Missing)
                 }
                 (Some(real), None) => (Some(real), Unreachable::Unnameable),
@@ -1045,15 +1055,18 @@ impl Workspace {
 
     /// Whether `path`, after resolving `..` and links, names a program ([`program_file`]) right
     /// in a folder of [`Self::with_programs`], whose name isn't a credential file's, outside
-    /// the profile.
+    /// the profile. The program is the one the shell runs for `path` as written, which follows
+    /// a link before a `..` after it on Unix, so `bin/link/../x` is no `bin/x` there.
     fn is_program(&self, path: &str) -> bool {
         let in_programs = |path: &Path| {
             path.parent()
                 .is_some_and(|folder| self.programs.iter().any(|kept| same_folder(kept, folder)))
         };
-        let Some(program) = resolve(&self.root, Path::new(path))
+        let named = Path::new(path);
+        let Some(program) = resolve(&self.root, named)
             .filter(|resolved| in_programs(resolved))
-            .and_then(|resolved| program_file(&resolved))
+            .and_then(|_| absolute(&self.root, named))
+            .and_then(|written| program_file(&written))
             .filter(|program| in_programs(program))
         else {
             return false;
@@ -1173,7 +1186,8 @@ impl Workspace {
     /// not obfuscated ones, so it is no sandbox. A word in a regex pattern ([`patterns::spans`])
     /// isn't checked as a path, nor on Windows one that starts as only a regex does
     /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
-    /// nothing by its name is there ([`Self::names_nothing`]).
+    /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted program's
+    /// path with spaces ([`Self::quoted_programs`]).
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -1220,9 +1234,11 @@ impl Workspace {
             return Some("shell commands may not reference the home folder".into());
         }
         let regexes = patterns::spans(text);
+        let programs = self.quoted_programs(text);
         spans
             .into_iter()
             .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
+            .filter(|(at, _)| !programs.iter().any(|program| program.contains(at)))
             .map(|(_, t)| t)
             .filter(|t| !t.starts_with('-'))
             .filter(|t| !(cfg!(windows) && (t.starts_with('/') || self.names_nothing(t))))
@@ -1234,6 +1250,37 @@ impl Workspace {
                     self.check_shell_path(t)
                 }
             })
+    }
+
+    /// Where in `text`, a shell command, a quoted word (`'…'` or `"…"`) names a program of
+    /// [`Self::with_programs`] ([`Self::is_program`]) by its whole path, spaces and all, as
+    /// `& 'C:\Rust Tools\…\bin\rustfmt.exe'` does: the shell reads it as one word, so the words
+    /// it splits into at its spaces aren't paths of their own. Only a quoted word that stands
+    /// alone, with nothing a shell expands in it.
+    fn quoted_programs(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut found = Vec::new();
+        let mut chars = text.char_indices();
+        while let Some((open, quote)) = chars.find(|&(_, c)| c == '\'' || c == '"') {
+            let Some((close, _)) = chars.find(|&(_, c)| c == quote) else {
+                break;
+            };
+            let word = &text[open + 1..close];
+            let before = text[..open].chars().next_back();
+            let after = text[close + 1..].chars().next();
+            let alone = before.is_none_or(|c| c.is_whitespace() || "&(;|".contains(c))
+                && after.is_none_or(|c| c.is_whitespace() || ");|".contains(c));
+            // Unix shells unescape `\` in double quotes; PowerShell expands `$` and `` ` ``.
+            let escapes = if quote == '"' && !cfg!(windows) {
+                "$`%\\"
+            } else {
+                "$`%"
+            };
+            let plain = !word.contains(|c| escapes.contains(c));
+            if alone && plain && self.is_program(word) {
+                found.push(open..close + 1);
+            }
+        }
+        found
     }
 
     /// Whether `word`, a word of a shell command, is a regex ([`patterns::regex_word`]) that
@@ -1680,17 +1727,7 @@ fn trim_patch_text(text: &str) -> &str {
 /// Absolute, `..`-free path with symlinks resolved on the part that exists. A path whose first
 /// name is `~` starts in the home folder, as the models' file tools read it (#2300).
 fn resolve(root: &Path, path: &Path) -> Option<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return None;
-    }
-    let mut names = path.components();
-    let joined = if names.next() == Some(Component::Normal(OsStr::new("~"))) {
-        std::env::home_dir()?.join(names.as_path())
-    } else if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
+    let joined = absolute(root, path)?;
     let mut normal = PathBuf::new();
     for part in joined.components() {
         match part {
@@ -1714,6 +1751,24 @@ fn resolve(root: &Path, path: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+}
+
+/// `path` as written, from `root` where it is relative, or from the home folder where its first
+/// name is `~`, its `..` and links left as they are.
+fn absolute(root: &Path, path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut names = path.components();
+    Some(
+        if names.next() == Some(Component::Normal(OsStr::new("~"))) {
+            std::env::home_dir()?.join(names.as_path())
+        } else if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        },
+    )
 }
 
 fn lower(name: &OsStr) -> String {
@@ -2774,8 +2829,9 @@ pub(crate) mod tests {
     /// #3343: of the `bin` of a toolchain in a Rustup home the sandbox grants, a shell command
     /// may name only the programs by their full paths, on Windows with or without their
     /// extensions as a shell runs them: not the folder, the toolchain's other files, or a link
-    /// to a program elsewhere. In a Rustup home the sandbox doesn't grant, one that holds
-    /// Cargo's home, it may name none.
+    /// to a program elsewhere, nor on Unix a path that leads elsewhere by a `..` after a link
+    /// in it. In a Rustup home the sandbox doesn't grant, one that holds Cargo's home, it may
+    /// name none.
     #[test]
     fn of_a_toolchains_bin_a_command_may_name_only_its_programs() {
         const PROGRAM: &str = if cfg!(windows) {
@@ -2809,6 +2865,14 @@ pub(crate) mod tests {
         if cfg!(windows) {
             programs.extend([bin.join("rustfmt"), bin.join("RUSTFMT.EXE")]);
         }
+        // `bin/hop/../rustfmt` is `bin/rustfmt` to Windows, which drops `..` first; a Unix
+        // shell follows `hop` first, to the program elsewhere.
+        std::fs::create_dir_all(elsewhere.path().join("child")).unwrap();
+        link_dir(&elsewhere.path().join("child"), &bin.join("hop"));
+        let through_link = bin.join("hop").join("..").join(PROGRAM);
+        if cfg!(windows) {
+            programs.push(through_link.clone());
+        }
         for program in &programs {
             let program = program.to_str().unwrap();
             assert_eq!(w.check_shell_path(program), None, "{program}");
@@ -2821,7 +2885,10 @@ pub(crate) mod tests {
             bin.join("missing"),
             bin.join("linked"),
             elsewhere.path().join(PROGRAM),
-        ] {
+        ]
+        .into_iter()
+        .chain((!cfg!(windows)).then_some(through_link))
+        {
             let path = path.to_str().unwrap();
             assert!(
                 w.check_shell_path(path).is_some(),
@@ -2837,6 +2904,165 @@ pub(crate) mod tests {
             wide.program_folders(&[]),
             [cargo.join("bin")],
             "only Cargo's bin, no toolchain's in Rustup's home"
+        );
+    }
+
+    /// #3343: a command may run a toolchain's program by a quoted full path with spaces in it,
+    /// which the shell reads as one word, but not by the same path unquoted, nor with the quoted
+    /// path joined to another word; a quoted path with spaces that names no program stays
+    /// refused.
+    #[test]
+    fn a_command_may_name_a_program_by_a_quoted_path_with_spaces() {
+        const PROGRAM: &str = if cfg!(windows) {
+            "rustfmt.exe"
+        } else {
+            "rustfmt"
+        };
+        let (home, ws) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rustup = home.path().join("Rust Tools").join("rustup");
+        let bin = rustup.join("toolchains").join("stable").join("bin");
+        write_files(&bin, &[PROGRAM, "rustc_driver.dll"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(PROGRAM), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let rust = RustToolchain::locate(None, Some(rustup.as_os_str()), Some(home.path()));
+        let w = Workspace::new(ws.path())
+            .unwrap()
+            .with_programs(&rust.program_folders(&[]));
+        let program = bin.join(PROGRAM);
+        let program = program.to_str().unwrap();
+        let run = if cfg!(windows) { "& " } else { "" };
+        for command in [
+            format!("{run}'{program}' --check src/lib.rs"),
+            format!("{run}\"{program}\" --check src/lib.rs"),
+            format!("cd src; {run}'{program}' --check lib.rs"),
+        ] {
+            assert_eq!(w.check_command(&command), None, "{command}");
+        }
+        let other = bin.join("rustc_driver.dll");
+        for command in [
+            format!("{run}{program} --check src/lib.rs"),
+            format!("{run}x'{program}' --check src/lib.rs"),
+            format!("{run}'{program}'x --check src/lib.rs"),
+            format!("{run}'{program}' --config-path '{}'", other.display()),
+            format!("{run}'{program}' --check '{}'", rustup.display()),
+        ] {
+            assert!(w.check_command(&command).is_some(), "{command}");
+        }
+    }
+
+    /// #3343: where a folder on the way to the toolchain homes is a link, not the homes
+    /// themselves (`C:\toolchains` a junction to a Dev Drive), the sandbox grants them by the
+    /// folders the link leads to too, a command may run their programs by either path, and
+    /// doctor is quiet; where that link leads nowhere, doctor warns of the home, naming where
+    /// it would be; a home that just isn't there behind a link that leads somewhere is no
+    /// toolchain to warn of.
+    #[test]
+    fn toolchain_homes_behind_a_link_are_granted_by_their_targets_too() {
+        const PROGRAM: &str = if cfg!(windows) {
+            "rustfmt.exe"
+        } else {
+            "rustfmt"
+        };
+        let (home, drive, ws) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let tools = drive.path().join("tools");
+        cargo_home_at(&tools.join("cargo"));
+        let toolchain_bin = Path::new("toolchains").join("stable").join("bin");
+        write_files(
+            &tools.join("rustup"),
+            &[
+                "settings.toml",
+                &toolchain_bin.join(PROGRAM).to_string_lossy(),
+            ],
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let program = tools.join("rustup").join(&toolchain_bin).join(PROGRAM);
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let linked = home.path().join("tools");
+        link_dir(&tools, &linked);
+        let real_tools = without_verbatim(std::fs::canonicalize(&tools).unwrap());
+        let (cargo, rustup) = (linked.join("cargo"), linked.join("rustup"));
+        let (real_cargo, real_rustup) = (real_tools.join("cargo"), real_tools.join("rustup"));
+
+        let rust = RustToolchain::locate(
+            Some(cargo.as_os_str()),
+            Some(rustup.as_os_str()),
+            Some(home.path()),
+        );
+        let denied = rust.cargo_credentials();
+        for credentials in [&cargo, &real_cargo].map(|home| home.join("credentials.toml")) {
+            assert!(
+                denied.contains(&credentials),
+                "{credentials:?} in {denied:?}"
+            );
+        }
+        let readable = rust.readable(&denied);
+        for path in [
+            cargo.join("config.toml"),
+            real_cargo.join("config.toml"),
+            rustup.clone(),
+            real_rustup.clone(),
+        ] {
+            assert!(readable.contains(&path), "{path:?} in {readable:?}");
+        }
+        let folders = rust.program_folders(&denied);
+        for bin in [&rustup, &real_rustup].map(|home| home.join(&toolchain_bin)) {
+            assert!(folders.contains(&bin), "{bin:?} in {folders:?}");
+        }
+        let w = Workspace::new(ws.path()).unwrap().with_programs(&folders);
+        for program in [&rustup, &real_rustup].map(|home| home.join(&toolchain_bin).join(PROGRAM)) {
+            let command = format!("{} --check src/lib.rs", program.display());
+            assert_eq!(w.check_command(&command), None, "{command}");
+        }
+        assert_eq!(
+            RustToolchain::unreachable_homes(
+                Some(cargo.as_os_str()),
+                Some(rustup.as_os_str()),
+                Some(home.path()),
+                &denied,
+            ),
+            []
+        );
+        let none = linked.join("none");
+        assert_eq!(
+            RustToolchain::unreachable_homes(None, Some(none.as_os_str()), Some(home.path()), &[]),
+            [],
+            "no Rustup home behind a link that leads somewhere"
+        );
+
+        let gone = drive.path().join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let broken = home.path().join("broken");
+        link_dir(&gone, &broken);
+        std::fs::remove_dir(&gone).unwrap();
+        let behind = broken.join("rustup");
+        let found = RustToolchain::unreachable_homes(
+            None,
+            Some(behind.as_os_str()),
+            Some(home.path()),
+            &[],
+        );
+        let [found] = &found[..] else {
+            panic!("one warning: {found:?}");
+        };
+        assert_eq!(
+            (found.var, found.home.as_path(), found.why),
+            ("RUSTUP_HOME", behind.as_path(), Unreachable::Missing)
+        );
+        let target = found.target.as_deref().expect("where the link leads");
+        assert!(
+            target.ends_with(Path::new("gone").join("rustup")),
+            "{target:?}"
         );
     }
 
