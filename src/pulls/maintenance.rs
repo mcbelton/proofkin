@@ -179,6 +179,9 @@ pub(crate) struct LateMerge {
     /// The base commit the merge took: a later try, whose push failed, pushes the same merge
     /// while the base is still there.
     pub(crate) base: Option<String>,
+    /// What `note` says of a check changed the merge's checks left to the pull request's CI
+    /// after it timed out on this worker (#3365): a review round's replies say it too.
+    pub(crate) timed_out: Option<String>,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).

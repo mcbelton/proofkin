@@ -244,6 +244,9 @@ async fn shown_fixed(
     })
 }
 
+/// How a review round's reply to a thread it fixed begins, before its commit's short id.
+const FIXED_IN: &str = "Fixed in `";
+
 /// A review round's checked work `result` on the pull request's head `tip`, kept for the
 /// round's later tries until it ends (#1588): its commit if it fixed a thread, built on
 /// `merged` (the base merged in first) or the head, and its reply to each of `threads`.
@@ -332,7 +335,7 @@ async fn kept_review(
                     .chars()
                     .take(7)
                     .collect();
-                (format!("Fixed in `{short}`: {reply}"), true)
+                (format!("{FIXED_IN}{short}`: {reply}"), true)
             }
             (Decision::AlreadyFixed, Some(Ok(on_branch))) => {
                 already.push(location);
@@ -935,6 +938,7 @@ impl Inner {
                 &on,
                 None,
                 pulls.maintenance_check_timeout(),
+                false,
             ))
             .await?;
             let head = late.commit.or((on != ask.commit).then_some(on));
@@ -3195,8 +3199,21 @@ impl Inner {
                 &commit,
                 kept.late.take(),
                 pulls.maintenance_check_timeout(),
+                true,
             ))
             .await?;
+            // A check changed the merge's checks left to the pull request's CI after it timed
+            // out here (#3365): the replies to the threads the round fixed say so, as they say
+            // it of the round's own checks.
+            if let Some(note) = &late.timed_out {
+                for reply in kept.replies.iter_mut().filter(|reply| {
+                    !reply.replied
+                        && reply.body.starts_with(FIXED_IN)
+                        && !reply.body.ends_with(note)
+                }) {
+                    reply.body = format!("{} {note}", reply.body.trim_end());
+                }
+            }
             kept.late = Some(late);
         }
         // The model's checked work is kept if a call to GitHub fails for a moment now: each is

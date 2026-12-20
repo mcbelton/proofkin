@@ -80,6 +80,9 @@ struct CleanMergeChecks {
     /// The tracked files its checks changed: what they checked isn't the merge the round
     /// pushes then.
     changed: Vec<String>,
+    /// What it says of a check changed it left to the pull request's CI after it timed out
+    /// on this worker ([`timed_out_note`]), which `ran` says too.
+    timed_out: Option<String>,
 }
 
 /// What a CI-fix round did.
@@ -1927,6 +1930,7 @@ impl Inner {
                     &commit,
                     kept.late.take(),
                     pulls.maintenance_check_timeout(),
+                    false,
                 ))
                 .await?;
                 kept.late = Some(late);
@@ -2352,6 +2356,7 @@ impl Inner {
                             &fetched,
                             retry,
                             pulls.maintenance_check_timeout(),
+                            false,
                         ))
                         .await?,
                     )
@@ -2551,6 +2556,7 @@ impl Inner {
                 &commit,
                 None,
                 pulls.maintenance_check_timeout(),
+                false,
             ))
             .await?;
             // Recheck, after the merge's checks, that the same branches and head still
@@ -2774,7 +2780,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// this worker: one that fails there too is this worker's failure, not the merge's, which
     /// the round reports and leaves to the pull request's CI. Returns the merge's failures for
     /// a fix commit, as a resolution whose checks failed does, and what the round says of its
-    /// checks.
+    /// checks. With `timeouts_to_ci`, a review round's merge before its push leaves a check
+    /// changed that times out to the pull request's CI, as the round's own checks do (#3365).
     #[allow(clippy::too_many_arguments)]
     async fn check_clean_merge(
         &self,
@@ -2787,6 +2794,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         base: &str,
         retry: &mut RetryRound,
         timeout: Duration,
+        timeouts_to_ci: bool,
     ) -> Result<CleanMergeChecks> {
         let pull_request_ci = ci_runs_tests(share, &wt.path, &signed.left_to_ci);
         let (run, mut left) = update_round_checks(signed, share, access, pull_request_ci);
@@ -2805,6 +2813,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 ran: None,
                 left: merge_verifies_note(&left),
                 changed: Vec::new(),
+                timed_out: None,
             });
         }
         let ctx = TaskContext::new(access, &wt.path);
@@ -2823,7 +2832,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     defer_to_ci: true,
                     pull_request_ci,
                     tests_in_ci: pull_request_ci,
-                    timeouts_to_ci: false,
+                    timeouts_to_ci,
                     comparisons: &mut retry.check_comparisons,
                     caused: None,
                     limit_from_history: false,
@@ -2831,9 +2840,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }),
             )
             .await;
-        if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
+        if let Some(why) = results
+            .iter()
+            .filter(|result| !result.timed_out_for_ci())
+            .find_map(CheckResult::stop_reason)
+        {
             return Err(MachineStop(why).into());
         }
+        let timed_out = timed_out_note(&results);
         // The merge is in the index: a check that formats files changes the workspace only.
         let changed = wt.unstaged_changes().await?;
         let worker: Vec<String> = results
@@ -2871,6 +2885,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
+        if let Some(note) = &timed_out {
+            ran += &format!(" {note}");
+        }
         let unverified = if results.iter().any(|result| result.blocks(true)) {
             retry
                 .failures
@@ -2898,6 +2915,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             ran: Some(ran),
             left: merge_verifies_note(&left),
             changed,
+            timed_out,
         })
     }
 
@@ -2914,7 +2932,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// or changes the merge's files, when CI failed on the base's latest commit, or when it
     /// can't be fetched or merged; the round's report says so. The merge an earlier try made
     /// on `on` (`earlier`) goes on while the base is still at the commit it merged. A machine
-    /// stop of a clean merge's checks stops the try.
+    /// stop of a clean merge's checks stops the try; with `timeouts_to_ci`, a review round's,
+    /// a check changed that times out is left to the pull request's CI instead, as the round's
+    /// own checks leave it (#3365), which the merge's note says.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn merge_base_before_push(
         &self,
@@ -2930,6 +2950,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         on: &str,
         earlier: Option<LateMerge>,
         timeout: Duration,
+        timeouts_to_ci: bool,
     ) -> Result<LateMerge> {
         let Some(base) = base else {
             return Ok(LateMerge::default());
@@ -2938,6 +2959,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             commit: None,
             note: Some(why),
             base: None,
+            timed_out: None,
         };
         let unread = |error: anyhow::Error| {
             left_out(format!(
@@ -3045,6 +3067,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         on,
                         files,
                         timeout,
+                        timeouts_to_ci,
                     )
                 })
                 .await;
@@ -3067,6 +3090,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             &fetched,
             &mut scratch,
             timeout,
+            timeouts_to_ci,
         ))
         .await?;
         drop(slot);
@@ -3083,7 +3107,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             let failed: Vec<String> = unverified
                 .checks
                 .iter()
-                .filter(|check| !check.passed)
+                .filter(|check| check.blocks(true))
                 .map(|check| check.name.clone())
                 .collect();
             return Ok(left_out(format!(
@@ -3100,6 +3124,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             commit: Some(merged),
             note: Some(note),
             base: Some(fetched),
+            timed_out: checked.timed_out,
         })
     }
 
@@ -3112,7 +3137,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// push does. The round then pushes the merge, once, as part of the same round. The push
     /// leaves the base out, and says why, when the model can't resolve them or may not change
     /// their files, or when the checks fail or change files, or the resolution changes other
-    /// files: the step's conflict round merges it next. The worktree is at `on` then.
+    /// files: the step's conflict round merges it next. The worktree is at `on` then. With
+    /// `timeouts_to_ci`, a settled merge's checks leave a check changed that times out to the
+    /// pull request's CI, as [`Self::merge_base_before_push`]'s do.
     #[allow(clippy::too_many_arguments)]
     async fn resolve_base_before_push(
         &self,
@@ -3127,6 +3154,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         on: &str,
         files: &[String],
         timeout: Duration,
+        timeouts_to_ci: bool,
     ) -> Result<LateMerge> {
         let short: String = fetched.chars().take(7).collect();
         let named = conflicts_named(files);
@@ -3137,6 +3165,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                  push leaves it out, and the step's conflict round merges it next."
             )),
             base: None,
+            timed_out: None,
         };
         self.pull_progress(
             id,
@@ -3168,7 +3197,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 .await?
                 .context("Git found nothing to merge")?;
             let moved = moved.map(|moved| moved.summary(base));
-            let (tree, message, done) = if merge.conflicts.is_empty() {
+            let (tree, message, done, timed_out) = if merge.conflicts.is_empty() {
                 let tree = settled_tree(wt, &merge).await?;
                 // Settled without a model, it is a clean merge: the step's own checks check
                 // it, as they check one before the push.
@@ -3176,7 +3205,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let retry = &mut scratch;
                 let checked = on_heap(move || {
                     self.check_clean_merge(
-                        id, task_id, access, share, held, signed, fetched, retry, timeout,
+                        id,
+                        task_id,
+                        access,
+                        share,
+                        held,
+                        signed,
+                        fetched,
+                        retry,
+                        timeout,
+                        timeouts_to_ci,
                     )
                 })
                 .await?;
@@ -3197,7 +3235,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 for words in [checked.ran, checked.left].into_iter().flatten() {
                     done += &format!(" {words}");
                 }
-                (tree, subject, done)
+                (tree, subject, done, checked.timed_out)
             } else {
                 let conflicts = PullTask::Conflicts(&merge);
                 let held: &Worktree = wt;
@@ -3229,14 +3267,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     "after resolving its conflicts in {named}. {}",
                     resolution.details
                 );
-                (resolution.tree, message, done)
+                (resolution.tree, message, done, None)
             };
             let commit = wt.commit_merge(&tree, fetched, &message).await?;
             wt.continue_from(&commit).await?;
-            Ok::<_, anyhow::Error>(Ok((commit, done, moved)))
+            Ok::<_, anyhow::Error>(Ok((commit, done, moved, timed_out)))
         }
         .await;
-        let (commit, done, moved) = match resolved {
+        let (commit, done, moved, timed_out) = match resolved {
             Ok(Ok(resolved)) => resolved,
             Ok(Err(why)) => {
                 wt.reset_to(on).await?;
@@ -3265,6 +3303,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             commit: Some(commit),
             note: Some(note),
             base: Some(fetched.to_owned()),
+            timed_out,
         })
     }
 
@@ -3415,6 +3454,40 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             bail!("the requester no longer has edit access to the folder");
         }
         Ok((access, active))
+    }
+
+    /// What stops a round's try when one of its checks stopped it (`why`, see
+    /// [`CheckResult::stop_reason`]); `timed_out` if it timed out ([`timeout_reason`]). A check
+    /// that timed out while the machine was loaded, now or as the checks started (`loaded`),
+    /// may only have been slowed by it (#3365): a review round or CI fix (`here`) keeps what its
+    /// model changed in `wt` and its answer, and waits for the machine without spending a try
+    /// ([`RetryRound::loaded`]); its next try runs the checks on that work again, without the
+    /// model.
+    async fn check_stop(
+        &self,
+        here: Option<&PullAsks>,
+        wt: &Worktree,
+        why: String,
+        timed_out: Option<String>,
+        loaded: Option<String>,
+        retry: &mut RetryRound,
+    ) -> anyhow::Error {
+        if let (Some(here), Some(why)) = (here, timed_out)
+            && let Some(load) = self.machine_busy().or(loaded)
+        {
+            let next = if left_count(wt, true).await == Some(0) {
+                "the next try starts over"
+            } else {
+                here.keep_round(&why);
+                "the next try checks the same work again, without running the model"
+            };
+            retry.loaded = Some(load.clone());
+            return MachineStop(format!(
+                "{why} while the machine was loaded ({load}); {next}"
+            ))
+            .into();
+        }
+        MachineStop(why).into()
     }
 
     /// Runs a pull request round's model and checks in `wt` (see [`PullTask`]): its checked
@@ -4082,7 +4155,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     }
                 }
                 if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
-                    return Err(MachineStop(why).into());
+                    // A deps check that timed out on a loaded machine waits for it, as the
+                    // other checks do below (#3365).
+                    let timed_out = results.iter().find_map(timeout_reason);
+                    let here = here.as_deref();
+                    let loaded = loaded.clone();
+                    return Err(self
+                        .check_stop(here, wt, why, timed_out, loaded, retry)
+                        .await);
                 }
                 let is_ci = matches!(work, PullTask::Ci(..));
                 let compares = is_ci || matches!(work, PullTask::Reviews(_)) || update.is_some();
@@ -4194,30 +4274,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     if is_ci {
                         note_timeouts(&mut retry.timed_out, &results, share);
                     }
-                    // A check that timed out while the machine was loaded may only have been
-                    // slowed by it (#3365): the round keeps what its model changed and its answer,
-                    // and waits for the machine without spending a try; its next try runs the
-                    // checks on that work again, without the model.
                     let timed_out = results
                         .iter()
                         .filter(|r| r.blocks(defer_to_ci))
                         .find_map(timeout_reason);
-                    if let (Some(here), Some(why)) = (here.as_deref(), timed_out)
-                        && let Some(load) = self.machine_busy().or_else(|| loaded.clone())
-                    {
-                        let next = if left_count(wt, true).await == Some(0) {
-                            "the next try starts over"
-                        } else {
-                            here.keep_round(&why);
-                            "the next try checks the same work again, without running the model"
-                        };
-                        retry.loaded = Some(load.clone());
-                        return Err(MachineStop(format!(
-                            "{why} while the machine was loaded ({load}); {next}"
-                        ))
-                        .into());
-                    }
-                    return Err(MachineStop(why).into());
+                    let here = here.as_deref();
+                    let loaded = loaded.clone();
+                    return Err(self
+                        .check_stop(here, wt, why, timed_out, loaded, retry)
+                        .await);
                 }
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
                 // tests CI's own run passed is left to CI, as a warning (issue #1301).
@@ -6106,6 +6171,108 @@ mod tests {
         );
     }
 
+    /// Issue #3365: a review round's merge of its base right before its push leaves a check
+    /// changed that times out on this worker to the pull request's CI that runs the folder's
+    /// tests, as the round's own checks do, and says so; the merge of a CI fix or an update
+    /// round (`timeouts_to_ci` false) stops its try on it, as before.
+    #[tokio::test]
+    async fn a_review_rounds_merge_before_its_push_leaves_a_changed_timeout_to_ci() {
+        let repo = crate::worktree::tests::repo().await;
+        // The base has a crate with three tests, so that the one test the merge adds is too
+        // few to leave to the pull request's CI without running it.
+        let dir = repo.path();
+        let manifest = "[package]\nname = \"merge_timeout\"\nversion = \"0.1.0\"\n\
+                        edition = \"2021\"\n\n[workspace]\n";
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn one() -> u32 {\n    1\n}\n").unwrap();
+        let many = "#[test]\nfn a() {}\n\n#[test]\nfn b() {}\n\n#[test]\nfn c() {}\n";
+        std::fs::write(dir.join("tests/many.rs"), many).unwrap();
+        crate::worktree::tests::commit_all(dir, &dir.join("hooks"), "crate").await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let mut share = ci_share(&["test"]);
+        share.path = dir.to_owned();
+        let (agent, _events) = crate::agent::Agent::bind(crate::agent::tests::local_peer("w1"))
+            .await
+            .unwrap();
+        let signer = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", signer, signer, 1);
+        signed.checks = vec![passed_check(crate::spec::CHANGED, "built-in changed")];
+        let wt = Worktree::for_pull_request(dir, &root, "p2p/boss/1", &head)
+            .await
+            .unwrap();
+        assert!(ci_runs_tests(&share, &wt.path, &[]));
+        // The merge adds a test that hangs.
+        let lib = "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    \
+                   fn added() {\n        \
+                   std::thread::sleep(std::time::Duration::from_secs(600));\n    }\n}\n";
+        std::fs::write(wt.path.join("src/lib.rs"), lib).unwrap();
+        let id = SecretKey::generate().public();
+        let short = Duration::from_secs(5);
+        let note = "`changed` timed out on this worker; CI decides.";
+
+        let mut retry = RetryRound::default();
+        let left = agent
+            .inner
+            .check_clean_merge(
+                &id,
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                &signed,
+                &head,
+                &mut retry,
+                short,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(left.unverified.is_none());
+        assert_eq!(left.timed_out.as_deref(), Some(note), "{:?}", left.ran);
+        let ran = left.ran.unwrap_or_default();
+        assert!(ran.ends_with(note), "{ran}");
+
+        let mut retry = RetryRound::default();
+        let stopped = agent
+            .inner
+            .check_clean_merge(
+                &id,
+                7,
+                Access::Full,
+                &share,
+                &wt,
+                &signed,
+                &head,
+                &mut retry,
+                short,
+                false,
+            )
+            .await
+            .map(|checked| checked.ran)
+            .unwrap_err();
+        let why = stopped
+            .downcast_ref::<MachineStop>()
+            .map(|stop| stop.0.clone())
+            .unwrap_or_default();
+        assert!(
+            why.starts_with("check changed timed out after "),
+            "{stopped:#}"
+        );
+        drop(wt);
+        agent.shutdown().await;
+    }
+
     /// Issue #1600: a review round its requester stops to move the step while it runs hands
     /// what it changed and hadn't committed to the peer the step moves to, which applies it
     /// and runs the round's checks on it rather than starting the round over. On w1, the
@@ -6850,6 +7017,81 @@ mod tests {
         );
         assert!(retry.put_off(&plain(), DELAYS));
         assert!(!retry.put_off(&plain(), DELAYS) && retry.stops_exhausted());
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #3365: a round's built-in `deps` check that times out while the worker is loaded
+    /// waits for the machine without a try, keeping what its model changed, as its other checks
+    /// do.
+    #[tokio::test]
+    async fn a_deps_check_that_times_out_on_a_loaded_worker_waits_for_the_machine() {
+        let mut fx = TimingOut::new(Staller::new(0, false, None)).await;
+        // A package with a lockfile for deps to update, at the pull request's head.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(fx.repo.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"deps_timeout\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [workspace]\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 3\n\n[[package]]\nname = \"deps_timeout\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", ""),
+        ];
+        std::fs::create_dir_all(fx.repo.path().join("src")).unwrap();
+        for (file, text) in files {
+            std::fs::write(fx.repo.path().join(file), text).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "package"]);
+        fx.head = git(&["rev-parse", "HEAD"]);
+        fx.signed
+            .checks
+            .insert(0, passed_check(crate::spec::DEPS, "built-in deps"));
+        let inner = &fx.agent.inner;
+        let _own = inner.take_slot(&fx.requester, 7, None).await;
+        let _other = inner
+            .take_slot(&SecretKey::generate().public(), 99, None)
+            .await;
+
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx
+            .run_within(&wt, &mut retry, carried, Duration::ZERO)
+            .await
+        else {
+            panic!("the deps check timed out");
+        };
+        assert_eq!(
+            error
+                .downcast_ref::<MachineStop>()
+                .map(|stop| stop.0.as_str()),
+            Some(
+                "check deps timed out after 0s while the machine was loaded (all 2 of its task \
+                 slots were in use); the next try checks the same work again, without running \
+                 the model"
+            ),
+            "{error:#}"
+        );
+        assert!(retry.loaded.is_some());
+        drop(wt);
+        assert!(fx.asks.moved_round().is_some(), "the model's work is kept");
         fx.agent.shutdown().await;
     }
 

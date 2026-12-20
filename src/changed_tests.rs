@@ -837,6 +837,14 @@ async fn run_tests(
         }
         for command in commands(unit, &names, locked) {
             let left = until.saturating_duration_since(Instant::now());
+            // Its lines as they come, so a run that times out still says how the tests it
+            // finished went: a test that failed before another hung fails the check (#3365).
+            let (live, mut lines) = tokio::sync::mpsc::unbounded_channel();
+            let options = crate::evidence::CheckOptions {
+                env: env.to_vec(),
+                live: Some(live),
+                ..Default::default()
+            };
             let (result, _) = crate::evidence::run_check_options(
                 slots.as_ref(),
                 CHANGED,
@@ -848,6 +856,18 @@ async fn run_tests(
             )
             .await;
             if result.stop_reason().is_some() {
+                let mut said = String::new();
+                while let Ok(line) = lines.try_recv() {
+                    said += &line;
+                }
+                let found = outcomes(&said);
+                if found.values().any(|o| *o == Outcome::Failed) {
+                    ran.failed_runs.push(format!(
+                        "$ {command}\n{}",
+                        crate::evidence::tail(&said, RUN_KEPT)
+                    ));
+                }
+                ran.outcomes.extend(found);
                 ran.stopped = Some(timed_out_while(result, RUNNING));
                 return ran;
             }
@@ -1702,5 +1722,44 @@ mod more;
         assert!(slow.passed, "{}", slow.output);
         assert!(slow.millis >= 15_000, "{}", slow.millis);
         assert!(slow.output.contains("`tests::adds`"), "{}", slow.output);
+    }
+
+    /// Issue #3365: when a test fails and another then hangs in the same run of check changed,
+    /// the check fails on the failed test once the run times out, and isn't left to the pull
+    /// request's CI as a timeout.
+    #[tokio::test]
+    async fn a_test_that_fails_before_another_hangs_in_the_same_run_fails_check_changed() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+        let lib = LIB.replace(
+            "mod tests {\n",
+            "mod tests {\n    #[test]\n    fn fails() {\n        panic!(\"it fails\");\n    }\n\n    \
+             #[test]\n    fn hangs() {\n        \
+             std::thread::sleep(std::time::Duration::from_secs(600));\n    }\n\n",
+        );
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+        let env = [(
+            "CARGO_TARGET_DIR".to_owned(),
+            root.path().join("target").to_string_lossy().into_owned(),
+        )];
+        let start = Start {
+            commit: &base,
+            prefix: Path::new(""),
+            repo: dir,
+            root: root.path(),
+        };
+        let limits = Limits {
+            build: crate::evidence::CHECK_TIMEOUT,
+            tests: Duration::from_secs(10),
+        };
+        let (mut result, _) = run_limited(dir, Some(start), None, limits, &env, |_| {}).await;
+        assert_eq!(result.stop_reason(), None, "{}", result.output);
+        assert!(!result.passed, "{}", result.output);
+        for part in ["Failed: `tests::fails`.", "running the tests"] {
+            assert!(result.output.contains(part), "{}", result.output);
+        }
+        result.leave_timeout_to_ci();
+        assert!(result.blocks(true), "{}", result.output);
     }
 }
