@@ -125,13 +125,37 @@ jobs:
             exit 1
           fi
           for try in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev bubblewrap; then
               exit 0
             fi
             if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
           done
           show_sources
           exit 1
+      # The hooks check runs hooks under Bubblewrap, which needs unprivileged user namespaces:
+      # Ubuntu 24.04 restricts them through AppArmor (#3362). Bubblewrap must then start a
+      # sandbox, so the hooks check's sandbox tests run here rather than skip.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if ! bwrap --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc true; then
+            echo "::error::Bubblewrap can't start a sandbox, so the hooks check's sandbox tests would skip"
+            exit 1
+          fi
+      # The runner has no login session, so no runtime folder: make /run/user/$UID as logind
+      # would, a tmpfs of the runner's own that runs programs, in /run, which the hooks'
+      # sandbox hides. The hooks check's Bubblewrap test then listens there and puts its scratch
+      # folder there, and PROOFKIN_TEST_HOOKS_SANDBOX=required on the evidence step fails it
+      # rather than letting it skip either case (#3362).
+      - name: Provide a runtime folder
+        run: |
+          runtime="/run/user/$(id -u)"
+          sudo mkdir -p "$runtime"
+          sudo mount -t tmpfs -o "mode=700,uid=$(id -u),gid=$(id -g)" tmpfs "$runtime"
+          probe="$runtime/probe.sh"
+          printf '#!/bin/sh\n' > "$probe" && chmod +x "$probe" && "$probe" && rm "$probe"
       # When memory and half the swap run out, earlyoom ends the biggest build or test process
       # (rustc, the linker, a test binary), so the run fails with a log rather than the machine
       # stopping (#3190). It leaves the runner's own processes alone by name, and the runner
@@ -158,6 +182,8 @@ jobs:
       - name: Evidence (gates, tests, claims)
         timeout-minutes: 35
         shell: bash scripts/ci_capped.sh {0}
+        env:
+          PROOFKIN_TEST_HOOKS_SANDBOX: required
         run: python3 scripts/evidence.py
       - name: Show test failures
         if: failure() || cancelled()
