@@ -207,10 +207,17 @@ impl CheckResult {
             return None;
         }
         let output = self.output.trim();
+        // "timed out after 776s", or with the part that timed out after it on the same line,
+        // such as check changed's "timed out after 776s running the tests".
         if self.exit_code.is_none()
             && output
                 .strip_prefix("timed out after ")
-                .and_then(|secs| secs.strip_suffix('s'))
+                .filter(|rest| !rest.contains('\n'))
+                .and_then(|rest| {
+                    rest.split_once(' ')
+                        .map_or(rest, |(secs, _)| secs)
+                        .strip_suffix('s')
+                })
                 .is_some_and(|secs| secs.parse::<u64>().is_ok())
         {
             return Some(format!("check {} {output}", self.name));
@@ -2424,6 +2431,11 @@ mod tests {
         for (code, output, reason) in [
             (None, "timed out after 1800s", "timed out after 1800s"),
             (
+                None,
+                "timed out after 776s running the tests",
+                "timed out after 776s running the tests",
+            ),
+            (
                 Some(1),
                 "write: No space left on device",
                 "ran out of disk space",
@@ -2461,6 +2473,8 @@ mod tests {
         for (code, output) in [
             (Some(1), "assertion failed"),
             (Some(1), "timed out after 1800s"),
+            (None, "timed out after 1800s building\nerror[E0425]"),
+            (None, "timed out after soon"),
             (Some(137), "Killed"),
             (None, "could not start the check: permission denied"),
             (Some(0), "test passed: No space left on device was handled"),
@@ -2687,7 +2701,22 @@ mod tests {
         // The inner shell starts a ping in the background, holding held.txt open, and ends.
         let slow = "cmd /D /C start /b ping -n 60 127.0.0.1 >held.txt \
             & echo started>started.txt & ping -n 60 127.0.0.1 >NUL";
-        let check = run_check("slow", slow, dir.path(), Duration::from_secs(120));
+        // A check queue of its own: waiting for one of the machine's slots, which its agents'
+        // checks and other tests' builds share, could outlast the wait for the marker.
+        let slots = CheckSlots {
+            home: dir.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        let check = run_check_in(
+            Ok(&slots),
+            "slow",
+            slow,
+            dir.path(),
+            Duration::from_secs(120),
+            |_| {},
+        );
         let marker = async {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

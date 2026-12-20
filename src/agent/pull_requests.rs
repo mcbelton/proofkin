@@ -244,6 +244,9 @@ async fn shown_fixed(
     })
 }
 
+/// How a review round's reply to a thread it fixed begins, before its commit's short id.
+const FIXED_IN: &str = "Fixed in `";
+
 /// A review round's checked work `result` on the pull request's head `tip`, kept for the
 /// round's later tries until it ends (#1588): its commit if it fixed a thread, built on
 /// `merged` (the base merged in first) or the head, and its reply to each of `threads`.
@@ -332,7 +335,7 @@ async fn kept_review(
                     .chars()
                     .take(7)
                     .collect();
-                (format!("Fixed in `{short}`: {reply}"), true)
+                (format!("{FIXED_IN}{short}`: {reply}"), true)
             }
             (Decision::AlreadyFixed, Some(Ok(on_branch))) => {
                 already.push(location);
@@ -360,10 +363,16 @@ async fn kept_review(
                 (format!("Not changed: {reply}{why}"), thread.copilot)
             }
         };
+        // The model's words: through the outbound filter (#2711), read as they are posted.
+        let body = crate::redact::redact(&crate::outbound::filtered(&body)).0;
         replies.push(KeptReply {
             thread: (*thread).clone(),
-            // The model's words: through the outbound filter (#2711), read as they are posted.
-            body: crate::redact::redact(&crate::outbound::filtered(&body)).0,
+            // A reply that resolves its thread says so (#3363): a comment after it is new.
+            body: if resolve {
+                reviews::resolving_body(&body)
+            } else {
+                body
+            },
             resolve,
             replied: false,
             resolved: false,
@@ -935,6 +944,7 @@ impl Inner {
                 &on,
                 None,
                 pulls.maintenance_check_timeout(),
+                false,
             ))
             .await?;
             let head = late.commit.or((on != ask.commit).then_some(on));
@@ -2892,8 +2902,21 @@ impl Inner {
         };
         if let Some(reason) = blocked {
             let locations: Vec<_> = pending.iter().map(|thread| thread.location()).collect();
+            // A thread someone commented on after a round resolved it (#3363), by its link.
+            let reopened: Vec<_> = pending
+                .iter()
+                .filter_map(|thread| thread.reopened())
+                .map(|thread| thread.named())
+                .collect();
+            let reopened = match reopened.as_slice() {
+                [] => String::new(),
+                named => format!(
+                    "; a comment came on {} after a round resolved it",
+                    named.join(", ")
+                ),
+            };
             let note = format!(
-                "a person to address {} ({reason})",
+                "a person to address {} ({reason}{reopened})",
                 conflicts_named(&locations)
             );
             waiting.push((crate::redact::redact(&note).0, Waiting::Person));
@@ -3198,8 +3221,21 @@ impl Inner {
                 &commit,
                 kept.late.take(),
                 pulls.maintenance_check_timeout(),
+                true,
             ))
             .await?;
+            // A check changed the merge's checks left to the pull request's CI after it timed
+            // out here (#3365): the replies to the threads the round fixed say so, as they say
+            // it of the round's own checks.
+            if let Some(note) = &late.timed_out {
+                for reply in kept.replies.iter_mut().filter(|reply| {
+                    !reply.replied
+                        && reply.body.starts_with(FIXED_IN)
+                        && !reply.body.ends_with(note)
+                }) {
+                    reply.body = format!("{} {note}", reply.body.trim_end());
+                }
+            }
             kept.late = Some(late);
         }
         // The model's checked work is kept if a call to GitHub fails for a moment now: each is

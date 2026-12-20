@@ -3119,7 +3119,13 @@ async fn start_inner(
         .route("/api/factory/matches", post(factory::match_agents))
         .route(
             "/api/factory/drafts/{name}",
-            get(factory::get_draft).put(factory::save_draft),
+            get(factory::get_draft)
+                .put(factory::save_draft)
+                .delete(factory::delete_draft),
+        )
+        .route(
+            "/api/factory/drafts/{name}/restore",
+            post(factory::restore_draft),
         )
         .route(
             "/api/factory/drafts/{name}/check",

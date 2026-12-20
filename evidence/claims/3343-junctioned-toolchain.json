@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "SEC-JUNCTIONED-TOOLCHAIN-3343",
+      "area": "security",
+      "claim": "On a worker whose toolchain homes (CARGO_HOME and RUSTUP_HOME, else ~/.cargo and ~/.rustup) are links, such as a Windows worker's junctions into a Dev Drive (issue #3343), the sandbox grants what it grants in each home both by the path as named and by the folder the link leads to, links followed, and by both paths or by neither: Cargo's config files, the sources of its crates and Rustup's home, and nothing more in either. Cargo's home itself is never granted, by either path, nor a Rustup home that leads into it or holds it, nor one that is, holds or lies in a credential store by either path, links on the way to the store followed too; Cargo's credential files are denied by both paths. A model's shell command may name a program right in Cargo's bin, or in a toolchain's bin in a Rustup home the sandbox grants, by its full path, by either path, to run it (rustfmt.exe, cargo.exe): only programs, on Windows files ending in .com, .exe, .bat or .cmd, named with or without the extension, elsewhere files with an execute permission. The homes themselves, their other files and folders, a link in a bin to a program elsewhere, the programs of a Rustup home the sandbox doesn't grant, and Cargo's credentials stay refused.",
+      "tests": [
+        {"test": "lib::llm::policy::toolchain_homes_that_are_junctions_are_granted_by_their_targets_too", "os": "windows"},
+        {"test": "lib::llm::copilot::toolchain_homes_that_are_junctions_are_read_by_their_targets_and_their_programs_run", "os": "windows"},
+        {"test": "lib::llm::policy::of_a_toolchains_bin_a_command_may_name_only_its_programs"},
+        {"test": "lib::llm::policy::a_linked_rustup_home_that_holds_a_linked_credential_store_is_granted_by_neither_path"}
+      ]
+    },
+    {
+      "id": "OPS-UNREACHABLE-TOOLCHAIN-LINK-3343",
+      "area": "setup",
+      "claim": "Where a toolchain home (CARGO_HOME and RUSTUP_HOME, else ~/.cargo and ~/.rustup) is a junction or symbolic link whose target a model's sandbox can't reach, because the target is missing or resolves to no folder the sandbox grants, such as a Rustup home that holds Cargo's home or a credential store, or a Cargo home that is or lies in a credential store by its name or its target, so the sandbox grants none of it (issue #3343), proofkin doctor and an agent that runs models at its start warn of it, naming the home, its target and what to do; for a missing target, that Cargo can't use it in a model's sandboxed shell or out of it, and to mount the drive it is on. A home that is a junction to an existing folder the sandbox grants, or a real folder, gets no warning, nor does a linked Cargo home for holding its own credential files.",
+      "tests": [
+        {"test": "lib::llm::policy::toolchain_homes_that_are_junctions_to_missing_folders_are_warned_of", "os": "windows"},
+        {"test": "lib::llm::policy::toolchain_homes_that_are_junctions_to_existing_folders_get_no_warning", "os": "windows"},
+        {"test": "lib::llm::policy::a_linked_rustup_home_that_holds_a_linked_credential_store_is_granted_by_neither_path"},
+        {"test": "lib::llm::policy::a_linked_cargo_home_in_a_credential_store_is_warned_of"}
+      ]
+    }
+  ]
+}

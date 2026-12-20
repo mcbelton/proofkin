@@ -877,31 +877,33 @@ pub fn request(
         RELEASE_FILE.into(),
         (serde_json::to_string_pretty(&release)? + "\n").into_bytes(),
     );
-    store
-        .save_release(name, &release.manifest.version, &files)
-        .map_err(|e| invalid(format!("{e:#}")))?;
     let version = release.manifest.version.clone();
     let waiting = release
         .pending()
         .iter()
         .map(|a| a.approver.clone())
         .collect::<Vec<_>>();
-    store.update_state(name, |s| {
-        s.versions.push(version.clone());
-        sort_versions(&mut s.versions);
-        let what = match release.state {
-            ReleaseState::Released => format!("released {version}"),
-            _ => format!(
-                "asked to release {version}, waiting for {}",
-                waiting.join(", ")
-            ),
-        };
-        s.changed(&asked.by, what, release.manifest.note.as_deref());
-        if release.state == ReleaseState::Released {
-            activate(s, &version);
-        }
-        Ok(())
-    })?;
+    store
+        .save_release(name, &version, &files, |s| {
+            s.versions.push(version.clone());
+            sort_versions(&mut s.versions);
+            let what = match release.state {
+                ReleaseState::Released => format!("released {version}"),
+                _ => format!(
+                    "asked to release {version}, waiting for {}",
+                    waiting.join(", ")
+                ),
+            };
+            s.changed(&asked.by, what, release.manifest.note.as_deref());
+            if release.state == ReleaseState::Released {
+                activate(s, &version);
+            }
+            Ok(())
+        })
+        .map_err(|e| match crate::factory::refusal_kind(&e) {
+            Some(_) => e,
+            None => invalid(format!("{e:#}")),
+        })?;
     Ok(release)
 }
 

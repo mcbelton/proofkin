@@ -342,6 +342,10 @@ impl Executor for Reviewer {
                 // Its change breaks the folder's check: the round's checks fail it.
                 "breaks" if attempt == 1 => "fixed",
                 "already" | "stale" | "predates" => "already_fixed",
+                // A person disputes the first round's fix on its resolved thread (#3363): the
+                // next round declines.
+                "reopened" if attempt == 1 => "fixed",
+                "reopened" => "declined",
                 "redo" if attempt > 1 => {
                     let last = thread["comments"].as_array().unwrap().last().unwrap();
                     assert!(
@@ -12026,6 +12030,390 @@ fn a_resolved_declined_thread_clears_the_steps_status_and_it_merges_without_a_ne
             assert_eq!(f.head(), f.signed, "no new commit");
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "no new round");
             assert_eq!(f.summaries().len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// What a round's reply that resolves its thread ends with (#3363).
+const RESOLVED_MARKER: &str = "<!-- proofkin-review-resolved -->";
+/// The link of the comment a person writes on a thread after a round resolved it.
+const DISPUTE_URL: &str = "https://github.com/acme/app/pull/7#discussion_r3363";
+
+/// A person's comment on thread `id` after a round resolved it (#3363), which the fake GitHub
+/// shows the boss once the thread is resolved, and the step's agent once the boss opened it again.
+fn dispute(id: &str) -> Value {
+    let mut said = comment(
+        &format!("{id}-dispute"),
+        "maintainer",
+        "User",
+        "This fix doesn't hold: please look again.",
+    );
+    said["url"] = json!(DISPUTE_URL);
+    said
+}
+
+/// Where the first call of `op` is among the fake GitHub's calls.
+fn first_call(calls: &[Value], op: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c["op"] == op)
+        .unwrap_or_else(|| panic!("no {op} call"))
+}
+
+/// Issue #3363: a round fixes a person's comment, and its reply resolves the thread, marked so.
+/// The person then disputes the fix on the resolved thread. Right before its merge the boss
+/// finds that comment after the round's resolving reply: it opens the thread again and doesn't
+/// merge, and the step's card says why. The step's next round answers the thread like any open
+/// one, and once a person resolves it the boss merges.
+#[test]
+fn a_comment_after_a_rounds_resolving_reply_holds_the_merge_and_the_next_round_takes_it() {
+    with_fake_gh(
+        "a_comment_after_a_rounds_resolving_reply_holds_the_merge_and_the_next_round_takes_it",
+        async |gh| {
+            let mut disputed = thread("reopened", "maintainer", "User");
+            disputed["bossComment"] = dispute("reopened");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            let fixed = f.calls("ReplyToReviewThread")[0]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(fixed.starts_with("Fixed in `"), "{fixed}");
+            assert!(fixed.contains(RESOLVED_MARKER), "{fixed}");
+            assert!(fixed.ends_with(REPLY_MARKER), "{fixed}");
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "reopened"})]
+            );
+            wait_for("the next round's reply", || {
+                f.calls("ReplyToReviewThread").len() == 2 || run.task.is_finished()
+            })
+            .await;
+            let answered = f.calls("ReplyToReviewThread")[1]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(answered.starts_with("Not changed: "), "{answered}");
+            assert!(!answered.contains(RESOLVED_MARKER), "{answered}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves the thread: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            assert!(
+                first_call(&calls, "BossUnresolveReviewThread")
+                    < first_call(&calls, "MergeAttempt")
+            );
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a round fixes a person's comment and resolves its thread, and no one comments
+/// on it after. The boss reads the review threads right before its merge, finds nothing new,
+/// and merges without opening any thread again.
+#[test]
+fn a_thread_a_round_resolved_with_no_later_comment_merges_after_the_boss_reads_it() {
+    with_fake_gh(
+        "a_thread_a_round_resolved_with_no_later_comment_merges_after_the_boss_reads_it",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("fix", "maintainer", "User")]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let fixed = f.calls("ReplyToReviewThread")[0]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(fixed.contains(RESOLVED_MARKER), "{fixed}");
+            assert!(fixed.ends_with(REPLY_MARKER), "{fixed}");
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+            let calls = all_calls(&f);
+            assert!(
+                first_call(&calls, "BossReopenedReviewThreads")
+                    < first_call(&calls, "MergeAttempt")
+            );
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: the marker, not who wrote a comment, tells a round's resolving reply from a new
+/// comment, when its author can write to the repository. A resolved thread whose newest comment
+/// is a marked resolving reply, written here by the person's own account, which can write, after
+/// an unmarked comment from the step's account, has nothing new: the boss merges, and opens no
+/// thread again.
+#[test]
+fn a_resolved_thread_whose_newest_comment_is_a_writers_marked_resolving_reply_merges() {
+    with_fake_gh(
+        "a_resolved_thread_whose_newest_comment_is_a_writers_marked_resolving_reply_merges",
+        async |gh| {
+            let mut settled = thread("settled", "maintainer", "User");
+            settled["isResolved"] = json!(true);
+            settled["comments"].as_array_mut().unwrap().extend([
+                comment("settled-unmarked", "Worker", "User", "Looking into it."),
+                comment(
+                    "settled-reply",
+                    "maintainer",
+                    "User",
+                    &format!("Done.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+                ),
+            ]);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![settled]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            assert!(
+                first_call(&calls, "BossReopenedReviewThreads")
+                    < first_call(&calls, "MergeAttempt")
+            );
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a round resolved a thread, and the person challenged it. Then an account that
+/// can't write to the repository comments on it with Proofkin's reply marker. Its mark doesn't
+/// count: the challenge still holds the merge, and the boss opens the thread again. Once a
+/// person resolves it again, the boss merges.
+#[test]
+fn a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge() {
+    with_fake_gh(
+        "a_marked_comment_from_an_account_that_cant_write_doesnt_answer_a_challenge",
+        async |gh| {
+            let mut spoofed = thread("spoofed", "maintainer", "User");
+            spoofed["isResolved"] = json!(true);
+            let mut challenge = comment(
+                "spoofed-challenge",
+                "maintainer",
+                "User",
+                "This fix doesn't hold: please look again.",
+            );
+            challenge["url"] = json!(DISPUTE_URL);
+            spoofed["comments"].as_array_mut().unwrap().extend([
+                comment(
+                    "spoofed-fixed",
+                    "Worker",
+                    "User",
+                    &format!(
+                        "Fixed in `abcdef0`: Reviewed.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"
+                    ),
+                ),
+                challenge,
+                comment(
+                    "spoofed-mark",
+                    "stranger",
+                    "User",
+                    &format!("Never mind.\n\n{REPLY_MARKER}"),
+                ),
+            ]);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![spoofed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "spoofed"})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves it again: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: a step whose rounds are used up has a resolved thread a person commented on
+/// after its round's resolving reply. The boss opens the thread again instead of merging; the
+/// step, with no round left, waits for a person, and its card names the thread by the link of
+/// the new comment. A person then resolves it again with no new comment, and the boss merges.
+#[test]
+fn once_the_rounds_are_used_up_a_reopened_thread_waits_for_a_person_named_by_its_link() {
+    with_fake_gh(
+        "once_the_rounds_are_used_up_a_reopened_thread_waits_for_a_person_named_by_its_link",
+        async |gh| {
+            let mut disputed = thread("disputed", "maintainer", "User");
+            disputed["isResolved"] = json!(true);
+            disputed["comments"].as_array_mut().unwrap().push(comment(
+                "disputed-fixed",
+                "Worker",
+                "User",
+                &format!("Fixed in `abcdef0`: Reviewed.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+            ));
+            disputed["bossComment"] = dispute("disputed");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            // Three earlier rounds: its automatic rounds are used up.
+            f.state["conversation"] = json!(
+                (1..=3)
+                    .map(|n| recorded_round(
+                        &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                        &format!("earlier-{n}"),
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            let named = format!(
+                "a person to address `README.md:1` (the pull request's maintenance rounds are \
+                 used up; a comment came on {DISPUTE_URL} (`README.md:1`) after a round resolved \
+                 it)"
+            );
+            run.says(&named).await;
+            assert!(
+                run.updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| { p.text.contains(&named) && p.waiting == Some(Waiting::Person) })
+            );
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "disputed"})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves it again: the boss doesn't open it again, and merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: the boss can't read the review threads right before its merge. It fails
+/// closed: it doesn't merge, the step's card says it couldn't read them, and on its next pass it
+/// reads them again and merges.
+#[test]
+fn when_the_boss_cant_read_the_review_threads_it_doesnt_merge_and_reads_them_again() {
+    with_fake_gh(
+        "when_the_boss_cant_read_the_review_threads_it_doesnt_merge_and_reads_them_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["bossFails"] = json!({"ReopenedReviewThreads": 1});
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("the boss couldn't read the review threads, so it didn't merge: ")
+                .await;
+            assert!(run.updates.lock().unwrap().iter().any(|p| {
+                p.text.contains("couldn't read the review threads")
+                    && p.text.contains("it reads them again on its next pass")
+            }));
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            let failed = first_call(&calls, "BossGithubFailed");
+            assert_eq!(calls[failed]["variables"]["op"], "ReopenedReviewThreads");
+            let merged = first_call(&calls, "MergeAttempt");
+            assert!(failed < first_call(&calls, "BossReopenedReviewThreads"));
+            assert!(first_call(&calls, "BossReopenedReviewThreads") < merged);
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3363: the boss can't open again a resolved thread a person commented on after a
+/// round's resolving reply. It doesn't merge, its card doesn't say it opened the thread, and on
+/// its next pass it opens it again, for the step's next round.
+#[test]
+fn when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again() {
+    with_fake_gh(
+        "when_the_boss_cant_open_a_thread_again_it_doesnt_merge_and_tries_again",
+        async |gh| {
+            let mut disputed = thread("reopened", "maintainer", "User");
+            disputed["bossComment"] = dispute("reopened");
+            let mut f = Fixture::new(gh, Mode::Replies, vec![disputed]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["bossFails"] = json!({"UnresolveReviewThread": 1});
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says(&format!(
+                "the boss didn't merge: a comment came on {DISPUTE_URL} (`README.md:1`) ("
+            ))
+            .await;
+            assert!(run.updates.lock().unwrap().iter().any(|p| {
+                p.text.contains(
+                    "but the boss couldn't open it again; it tries again on its next pass",
+                ) && !p.text.contains("so the boss opened it again")
+            }));
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL} (`README.md:1`) after \
+                 a round resolved it, so the boss opened it again for the step's next round"
+            ))
+            .await;
+            let calls = all_calls(&f);
+            let failed = first_call(&calls, "BossGithubFailed");
+            assert_eq!(calls[failed]["variables"]["op"], "UnresolveReviewThread");
+            assert!(failed < first_call(&calls, "BossUnresolveReviewThread"));
+            assert_eq!(
+                f.calls("BossUnresolveReviewThread"),
+                [json!({"id": "reopened"})]
+            );
+            wait_for("the next round's reply", || {
+                f.calls("ReplyToReviewThread").len() == 2 || run.task.is_finished()
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert!(f.calls("MergeAttempt").is_empty());
+
+            // A person resolves the thread: the boss merges.
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.calls("MergeAttempt").len(), 1);
+            assert_eq!(f.calls("BossUnresolveReviewThread").len(), 1);
             f.shutdown().await;
         },
     );

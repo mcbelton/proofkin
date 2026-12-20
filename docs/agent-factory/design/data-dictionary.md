@@ -138,6 +138,7 @@ Rules that apply to every field:
 | AgentSummary | watch_status | WatchStatus | No | Internal | Show whether its failures are watched | Not stored (computed) | From its failure monitoring and drift watch; the agent's detail adds its monitoring and newest 50 observations |
 | AgentSummary | monitoring | object {enabled, since, by, accepted, total, observations} or null | No | Internal | Show its failure monitoring and what it observed | agents/<name>/monitoring.json, as long as the agent | In the agent's detail only (null in the list): whether it is on, who last turned it on or off and when, the estimate they accepted, how many observations it keeps, and its newest 50 Observations |
 | AgentSummary | proposals | array of Proposal | No | Internal | Show its improvement proposals | Kept with the proposals | In the agent's detail only: its newest 10, each with its comparison |
+| AgentSummary | purge_after | string (date-time) or null | No | Internal | Say when a retired agent's records go | agents/<name>/state.json, as long as the agent | Set by retiring it with purge, or by asking for purge once it is retired; its releases, reports and builds are deleted after it |
 | DeployRequest | version | string, semantic version | No | Internal | Choose the release | Kept with the deployment | Defaults to the active release |
 | DeployRequest | folders | array of shared folder names | No | Internal | Choose where it works | Kept with the deployment | None or empty: the release's deploy folders; refused when that names none too |
 | DeployRequest | start | boolean | No | Internal | Start it now | Kept with the deployment | Also starts it with the owner's agent |
@@ -156,7 +157,17 @@ Rules that apply to every field:
 | RollbackRequest | reason | string, at most 500 characters | Yes | Internal | Explain the rollback | Audited | Shown in the audit and the agent's history |
 | LifecycleRequest | state | string: deprecated, retired or active | Yes | Internal | Move the agent through its lifecycle | Audited | active undoes a deprecation; a retired agent can't come back |
 | LifecycleRequest | replacement | string, an agent name | No | Internal | Point plans to what to use instead | As long as the agent | Named in plan check warnings |
-| LifecycleRequest | reason | string, at most 500 characters | Yes | Internal | Explain the change | Audited | Shown in the history |
+| LifecycleRequest | reason | string, at most 500 characters | No | Internal | Explain the change | Audited | Shown in the history; retiring needs one, giving a retired agent its purge date doesn't |
+| LifecycleRequest | purge | boolean | No | Internal | Delete a retired agent's records after the retention | Audited | With retired: its releases, reports and builds go 90 days from now; a retired agent without that date gets it, and nothing is deleted at once |
+| AgentDeleted | name | string, an agent name | Yes | Internal | Name the agent deleted | Not stored | An agent with no release: a draft, or an import that never became active |
+| AgentDeleted | by | string, a profile name | Yes | Personal | Say who deleted it, for the toast | trash/<id>/trashed.json for its 10 minutes, then the audit | The owner's profile name |
+| AgentDeleted | at | string (date-time) | Yes | Internal | Say when it was deleted | trash/<id>/trashed.json for its 10 minutes | To the millisecond |
+| AgentDeleted | undo_ms | integer | Yes | Internal | Say how long Undo is offered | Not stored | 600000: 10 minutes, as a deleted conversation |
+| AgentDeleted | undo_until | string (date-time) or null | No | Internal | Say when it is removed for good | Not stored (computed) | Its draft, builds, evaluations and history are removed from the trash after it |
+| AgentRestored | name | string, an agent name | Yes | Internal | Name the agent restored | Not stored | Back as it was when deleted |
+| AgentRestored | by | string, a profile name | Yes | Personal | Say who restored it, for the toast | Audited | The owner's profile name |
+| AgentRestored | deleted_by | string, a profile name | Yes | Personal | Say who had deleted it | Audited | From its trashed.json |
+| AgentRestored | deleted_at | string (date-time) | Yes | Internal | Say when it had been deleted | Not stored | From its trashed.json |
 | Metrics | agent | string | Yes | Internal | Name the agent | Not stored (computed from the audit) | The agent's name |
 | Metrics | since | string (date-time) | Yes | Internal | Say what period is shown | Not stored | Start of the period; 7 days by default |
 | Metrics | versions | array of {version, tasks, done, failed, refused, p50_secs, p95_secs, attempts, check_pass_rate, models, usage} | Yes | Internal | Compare versions in use | Not stored (the audit keeps the entries 90 days) | Usage is tokens where the provider reports them; never prompt text |

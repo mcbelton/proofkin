@@ -714,12 +714,67 @@ struct Ran {
     stopped: Option<CheckResult>,
 }
 
-/// Runs `tests` in `dir`, by unit, with the environment variables `env`, until `deadline`.
+/// The `cargo test --no-run` commands that build the test binaries of `targets` of `package`
+/// (its folder, empty for the step's folder), each short enough for any shell.
+fn build_commands(package: &str, targets: &[&Target], locked: bool) -> Vec<String> {
+    let mut head = "cargo test".to_owned();
+    if locked {
+        head += " --locked";
+    }
+    if !package.is_empty() {
+        head += &format!(" --manifest-path \"{package}/Cargo.toml\"");
+    }
+    let mut commands = Vec::new();
+    let mut command = head.clone();
+    for target in targets {
+        let args = target.args();
+        if command.len() + args.len() + 10 > MAX_COMMAND && command != head {
+            commands.push(std::mem::replace(&mut command, head.clone()) + " --no-run");
+        }
+        command += &format!(" {args}");
+    }
+    commands.push(command + " --no-run");
+    commands
+}
+
+/// How check changed's runs are limited: its builds of the test binaries and its tests each
+/// get their own time, so a slow build on a loaded machine doesn't cut the tests' time (#3365).
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// The longest one build of the test binaries may take, so one that hangs still stops.
+    build: Duration,
+    /// How long the tests may take, from the check's start, not counting its builds.
+    tests: Duration,
+}
+
+/// What a check changed run that timed out says, with the part that timed out (`part`, such
+/// as [`BUILDING`]) after its time: "timed out after 776s running the tests". Other results
+/// stay as they are.
+fn timed_out_while(mut result: CheckResult, part: &str) -> CheckResult {
+    let timed_out = format!("check {CHANGED} timed out after ");
+    if result
+        .stop_reason()
+        .is_some_and(|why| why.starts_with(&timed_out))
+    {
+        result.output = format!("{} {part}", result.output.trim());
+    }
+    result
+}
+
+/// The part of check changed that timed out when its build of the test binaries did.
+const BUILDING: &str = "building the tests";
+/// The part of check changed that timed out when its tests did.
+const RUNNING: &str = "running the tests";
+
+/// Runs `tests` in `dir`, by unit, with the environment variables `env`. It first builds
+/// their test binaries, each build for at most `build`, and moves the tests' deadline `until`
+/// on by the time the builds took; the tests then run until `until`.
 async fn run_tests(
     dir: &Path,
     tests: &[&Selected],
     env: &[(String, String)],
-    deadline: Instant,
+    build: Duration,
+    until: &mut Instant,
     progress: &mut impl FnMut(CheckProgress),
 ) -> Ran {
     let locked = dir.join("Cargo.lock").is_file();
@@ -738,9 +793,58 @@ async fn run_tests(
         ..Default::default()
     };
     let slots = crate::check_slots::CheckSlots::for_user();
+    let mut by_package: BTreeMap<&str, Vec<&Target>> = BTreeMap::new();
+    for unit in by_unit.keys() {
+        by_package
+            .entry(&unit.package)
+            .or_default()
+            .push(&unit.target);
+    }
+    // A package whose build failed runs none of its tests: they would only fail the same way.
+    let mut unbuilt: Vec<&str> = Vec::new();
+    for (package, targets) in by_package {
+        for command in build_commands(package, &targets, locked) {
+            let began = Instant::now();
+            let (result, _) = crate::evidence::run_check_options(
+                slots.as_ref(),
+                CHANGED,
+                &command,
+                dir,
+                build,
+                &options,
+                &mut *progress,
+            )
+            .await;
+            *until += began.elapsed();
+            if result.stop_reason().is_some() {
+                ran.stopped = Some(timed_out_while(result, BUILDING));
+                return ran;
+            }
+            if !result.passed {
+                ran.unexplained = true;
+                ran.failed_runs.push(format!(
+                    "$ {command}\n{}",
+                    crate::evidence::tail(&result.output, RUN_KEPT)
+                ));
+                unbuilt.push(package);
+                break;
+            }
+        }
+    }
     for (unit, names) in by_unit {
+        if unbuilt.contains(&unit.package.as_str()) {
+            continue;
+        }
         for command in commands(unit, &names, locked) {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = until.saturating_duration_since(Instant::now());
+            // Its lines as they come, so a run that times out still says how the tests it
+            // finished went: a test that failed before another hung fails the check (#3365).
+            let (live, mut lines) = tokio::sync::mpsc::unbounded_channel();
+            let options = crate::evidence::CheckOptions {
+                env: env.to_vec(),
+                live: Some(live),
+                ..Default::default()
+            };
             let (result, _) = crate::evidence::run_check_options(
                 slots.as_ref(),
                 CHANGED,
@@ -752,7 +856,19 @@ async fn run_tests(
             )
             .await;
             if result.stop_reason().is_some() {
-                ran.stopped = Some(result);
+                let mut said = String::new();
+                while let Ok(line) = lines.try_recv() {
+                    said += &line;
+                }
+                let found = outcomes(&said);
+                if found.values().any(|o| *o == Outcome::Failed) {
+                    ran.failed_runs.push(format!(
+                        "$ {command}\n{}",
+                        crate::evidence::tail(&said, RUN_KEPT)
+                    ));
+                }
+                ran.outcomes.extend(found);
+                ran.stopped = Some(timed_out_while(result, RUNNING));
                 return ran;
             }
             let found = outcomes(&result.output);
@@ -771,10 +887,12 @@ async fn run_tests(
 
 /// Runs the `changed` check in the step's folder `dir`: the tests its change adds or edits
 /// since the commit it started from (`start`), and the unit tests of the source files it
-/// changes (see [`select`]), for at most `timeout`, with the environment variables `env`. A
-/// test that fails and was on that commit is run there too; one that fails there as well
-/// doesn't fail the check, which names it. Passes, saying so, when there is nothing to run, and
-/// when it leaves the tests to `ci`, the pull request's CI (see [`choose`]).
+/// changes (see [`select`]), with the environment variables `env`. Its tests may take
+/// `timeout`, not counting the build of their test binaries, which has a limit of `timeout`
+/// of its own (#3365). A test that fails and was on that commit is run there too; one that
+/// fails there as well doesn't fail the check, which names it. Passes, saying so, when there is
+/// nothing to run, and when it leaves the tests to `ci`, the pull request's CI (see
+/// [`choose`]).
 pub(crate) async fn run(
     dir: &Path,
     start: Option<Start<'_>>,
@@ -798,8 +916,25 @@ pub(crate) async fn run_reporting(
     env: &[(String, String)],
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Skipped) {
+    let limits = Limits {
+        build: timeout,
+        tests: timeout,
+    };
+    run_limited(dir, start, ci, limits, env, &mut progress).await
+}
+
+/// Runs the `changed` check as [`run_reporting`] does, within `limits`.
+async fn run_limited(
+    dir: &Path,
+    start: Option<Start<'_>>,
+    ci: Option<PullRequestCi>,
+    limits: Limits,
+    env: &[(String, String)],
+    mut progress: impl FnMut(CheckProgress),
+) -> (CheckResult, Skipped) {
     let started = Instant::now();
-    let deadline = started + timeout;
+    // The builds of the test binaries move it on by the time they take.
+    let mut until = started + limits.tests;
     let done = |passed: bool, output: String| CheckResult {
         name: CHANGED.to_owned(),
         command: format!("built-in {CHANGED}"),
@@ -865,7 +1000,7 @@ pub(crate) async fn run_reporting(
         );
         return (done(true, notes.join("\n")), skipped);
     }
-    let mut ran = run_tests(dir, &tests, env, deadline, &mut progress).await;
+    let mut ran = run_tests(dir, &tests, env, limits.build, &mut until, &mut progress).await;
     if let Some(stopped) = ran.stopped.take() {
         return (stopped_after(stopped, &ran, &tests, notes), skipped);
     }
@@ -905,7 +1040,17 @@ pub(crate) async fn run_reporting(
     let mut anyway: Vec<String> = Vec::new();
     let mut counted: Vec<String> = added.iter().map(|t| t.name.clone()).collect();
     if !existing.is_empty() {
-        match on_start(dir, &start, &existing, env, deadline, &mut progress).await {
+        match on_start(
+            dir,
+            &start,
+            &existing,
+            env,
+            limits.build,
+            &mut until,
+            &mut progress,
+        )
+        .await
+        {
             Ok(before) => {
                 for test in &existing {
                     if before.get(&test.name) == Some(&Outcome::Failed) {
@@ -988,15 +1133,17 @@ fn stopped_after(
     stopped
 }
 
-/// The outcomes of `tests` on the commit the step started from, in a clean checkout of it.
-/// It builds into the step's folder's `target` unless `CARGO_TARGET_DIR` says where, so
-/// what both share is built once.
+/// The outcomes of `tests` on the commit the step started from, in a clean checkout of it,
+/// built for at most `build` and run until the tests' deadline `until`, which its build moves
+/// on as [`run_tests`] does. It builds into the step's folder's `target` unless
+/// `CARGO_TARGET_DIR` says where, so what both share is built once.
 async fn on_start(
     dir: &Path,
     start: &Start<'_>,
     tests: &[&Selected],
     env: &[(String, String)],
-    deadline: Instant,
+    build: Duration,
+    until: &mut Instant,
     progress: &mut impl FnMut(CheckProgress),
 ) -> Result<BTreeMap<String, Outcome>, String> {
     let wt = crate::worktree::Worktree::for_check(start.repo, start.root, start.commit)
@@ -1010,7 +1157,7 @@ async fn on_start(
     if !target_set && let Some(target) = target.to_str() {
         env.push(("CARGO_TARGET_DIR".to_owned(), target.to_owned()));
     }
-    let ran = run_tests(&base_dir, tests, &env, deadline, progress).await;
+    let ran = run_tests(&base_dir, tests, &env, build, until, progress).await;
     if let Some(stopped) = ran.stopped {
         return Err(crate::runs::one_line(&stopped.output));
     }
@@ -1526,5 +1673,93 @@ mod more;
             "{}",
             counted.output
         );
+    }
+
+    /// Issue #3365: the build of the test binaries doesn't count against the tests' time, so a
+    /// build slower than that time no longer times the tests out; and the build has a limit of
+    /// its own, so one that hangs still stops, saying the build timed out.
+    #[tokio::test]
+    async fn a_slow_build_no_longer_cuts_the_changed_checks_tests_time_and_a_hung_one_stops() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+        // Each build of the package takes at least 15 s, longer than the tests' 10 s.
+        std::fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n    std::thread::sleep(std::time::Duration::from_secs(15));\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), LIB.replace("a + b\n", "b + a\n")).unwrap();
+        let env = [(
+            "CARGO_TARGET_DIR".to_owned(),
+            root.path().join("target").to_string_lossy().into_owned(),
+        )];
+        let changed = |build: u64| {
+            let start = Start {
+                commit: &base,
+                prefix: Path::new(""),
+                repo: dir,
+                root: root.path(),
+            };
+            let limits = Limits {
+                build: Duration::from_secs(build),
+                tests: Duration::from_secs(10),
+            };
+            run_limited(dir, Some(start), None, limits, &env, |_| {})
+        };
+
+        let (mut hung, _) = changed(3).await;
+        assert_eq!(
+            hung.stop_reason().as_deref(),
+            Some("check changed timed out after 3s building the tests"),
+            "{}",
+            hung.output
+        );
+        hung.leave_timeout_to_ci();
+        assert!(hung.timed_out_for_ci(), "{}", hung.output);
+
+        let (slow, _) = changed(600).await;
+        assert!(slow.passed, "{}", slow.output);
+        assert!(slow.millis >= 15_000, "{}", slow.millis);
+        assert!(slow.output.contains("`tests::adds`"), "{}", slow.output);
+    }
+
+    /// Issue #3365: when a test fails and another then hangs in the same run of check changed,
+    /// the check fails on the failed test once the run times out, and isn't left to the pull
+    /// request's CI as a timeout.
+    #[tokio::test]
+    async fn a_test_that_fails_before_another_hangs_in_the_same_run_fails_check_changed() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+        let lib = LIB.replace(
+            "mod tests {\n",
+            "mod tests {\n    #[test]\n    fn fails() {\n        panic!(\"it fails\");\n    }\n\n    \
+             #[test]\n    fn hangs() {\n        \
+             std::thread::sleep(std::time::Duration::from_secs(600));\n    }\n\n",
+        );
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+        let env = [(
+            "CARGO_TARGET_DIR".to_owned(),
+            root.path().join("target").to_string_lossy().into_owned(),
+        )];
+        let start = Start {
+            commit: &base,
+            prefix: Path::new(""),
+            repo: dir,
+            root: root.path(),
+        };
+        let limits = Limits {
+            build: crate::evidence::CHECK_TIMEOUT,
+            tests: Duration::from_secs(10),
+        };
+        let (mut result, _) = run_limited(dir, Some(start), None, limits, &env, |_| {}).await;
+        assert_eq!(result.stop_reason(), None, "{}", result.output);
+        assert!(!result.passed, "{}", result.output);
+        for part in ["Failed: `tests::fails`.", "running the tests"] {
+            assert!(result.output.contains(part), "{}", result.output);
+        }
+        result.leave_timeout_to_ci();
+        assert!(result.blocks(true), "{}", result.output);
     }
 }

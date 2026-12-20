@@ -68,10 +68,31 @@ CI runs the whole suite on the pull request. So, where that CI runs the tests:
   doesn't run tests, `changed` runs them as before.
 - **A `changed` that times out after the model finished is a warning**, not a failure. The
   step ends done with the warning on its card and in the pull request's description, and CI
-  decides. A test that fails, or a build error, still fails the check.
+  decides. A test that fails, or a build error, still fails the check. A pull request's
+  review round does the same (#3365): it pushes its work, and its comment, card and replies
+  say "`changed` timed out on this worker; CI decides." A CI fix's `changed` that times out
+  still stops its try
+  ([details](pull-request-steps.md#a-review-round-whose-changed-timed-out)). On a loaded
+  worker, a review round's or CI fix's check that times out waits for the machine without
+  spending a try ([more](pull-request-steps.md)).
+- **Its tests get their own time** (issue
+  [#3365](https://github.com/mcbelton/proofkin/issues/3365)): building the test binaries
+  doesn't count against them ([more](#the-tests-own-time)).
 - **The checks tool selects the same tests** as the runtime's `changed` and names any test it
   skipped, saying it ran a subset, so the model isn't told a run passed that the runtime's
   won't.
+
+## The tests' own time
+
+Issue [#3365](https://github.com/mcbelton/proofkin/issues/3365). `changed` first builds the
+test binaries (`cargo test --no-run`), then runs the tests. Its tests get their own 30
+minutes, which start after the binaries are built, so a slow build, such as on a machine that
+is loaded, no longer takes time from the tests: before, one deadline covered both, and the
+tests got only what the build left of it (776 seconds on a loaded Dev Box). Each build has a
+30-minute limit of its own, so one that hangs still stops. A timeout says which part ran out
+of time: *timed out after 1800s building the tests* or *timed out after 776s running the
+tests*. Either is a `changed` timeout, left to the pull request's CI as above; a build error
+still fails the check.
 
 ## A timeout while its checks run
 

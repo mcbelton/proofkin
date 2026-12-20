@@ -60,6 +60,7 @@ if (jobReruns && state.jobRerun) Object.assign(state, state.jobRerun);
 const user = (login) => ({ login, __typename: "User" });
 const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread"];
 const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
+const unresolveOps = ["UnresolveReviewThread", "BossUnresolveReviewThread"];
 const replyMarker = "<!-- proofkin-review-reply -->";
 const statusFor = (commit) => prior.findLast((c) =>
   ["CommitStatus", "BossCommitStatus"].includes(c.op) && c.variables.commit === commit)?.variables;
@@ -733,13 +734,31 @@ function head() {
   return execFileSync("git", ["--git-dir", state.origin, "rev-parse", state.branch], { encoding: "utf8" }).trim();
 }
 const comments = (thread) => {
-  const replies = prior.filter((c) => replyOps.includes(c.op) && c.variables.id === thread.id)
-    .map((c, i) => ({ id: `${thread.id}-own-${i}`,
+  const own = prior.flatMap((c, at) =>
+    replyOps.includes(c.op) && c.variables.id === thread.id ? [{ c, at }] : []);
+  const replies = own.map(({ c }, i) => ({ id: `${thread.id}-own-${i}`,
       author: user(c.op === "BossReplyToReviewThread" ? "Boss" : "Worker"),
       body: c.variables.body, diffHunk: "" }));
+  // `thread.bossComment` comes right after the reply that first resolved the thread, or after
+  // its comments when the test set it resolved (#3363): the boss sees it at once, the step's
+  // agent once the boss opened the thread again.
+  const resolvedAt = prior.findIndex((c) => resolveOps.includes(c.op) && c.variables.id === thread.id);
+  const reopened = prior.some((c) => c.op === "BossUnresolveReviewThread" && c.variables.id === thread.id);
+  if (thread.bossComment && (resolvedAt >= 0 || thread.isResolved) && (boss || reopened)) {
+    const before = resolvedAt < 0 ? 0 : own.filter(({ at }) => at < resolvedAt).length;
+    return [...thread.comments, ...replies.slice(0, before), thread.bossComment, ...replies.slice(before)];
+  }
   return thread.followUp
     ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
     : [...thread.comments, ...replies];
+};
+// A thread is resolved as the last resolve or unresolve of it left it, else as the test set it;
+// `thread.resolvedAgain`: a person resolved it last.
+const resolvedNow = (thread) => {
+  if (thread.resolvedAgain) return true;
+  const last = prior.findLast((c) => [...resolveOps, ...unresolveOps].includes(c.op)
+    && c.variables.id === thread.id);
+  return last ? resolveOps.includes(last.op) : Boolean(thread.isResolved);
 };
 const known = (id) => threads.find((thread) => thread.id === id);
 
@@ -759,6 +778,14 @@ const fails = boss ? undefined
 if (fails) {
   record({ op: "GithubFailed", variables: { op, said: fails } });
   fs.writeSync(2, fails + String.fromCharCode(10));
+  process.exit(1);
+}
+// The boss's first calls of each operation `state.bossFails` names fail that many times, as
+// when its sign-in is refused for a moment (#3363).
+const bossFailed = prior.filter((c) => c.op === "BossGithubFailed" && c.variables.op === op).length;
+if (boss && bossFailed < (state.bossFails?.[op] ?? 0)) {
+  record({ op: "BossGithubFailed", variables: { op } });
+  fs.writeSync(2, "gh: Bad credentials (HTTP 401)" + String.fromCharCode(10));
   process.exit(1);
 }
 
@@ -911,6 +938,7 @@ switch (op) {
     data({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
     break;
   case "ReviewThreads":
+  case "ReopenedReviewThreads":
     assert.ok(query.includes("id isResolved isOutdated path line"));
     if (variables.id !== "PR_7") {
       assert.ok(other(Number(variables.id.replace("PR_", ""))), variables.id);
@@ -919,8 +947,7 @@ switch (op) {
     }
     assert.equal(variables.id, "PR_7");
     data({ node: { reviewThreads: page(threads.map((thread) => ({
-      ...thread, comments: page(comments(thread), 2, null), isResolved: thread.isResolved
-        || prior.some((c) => resolveOps.includes(c.op) && c.variables.id === thread.id),
+      ...thread, comments: page(comments(thread), 2, null), isResolved: resolvedNow(thread),
     })), 4) } });
     break;
   case "ReviewThreadComments":
@@ -955,6 +982,13 @@ switch (op) {
     assert.ok(prior.some((c) => c.op === (boss ? "BossReplyToReviewThread" : "ReplyToReviewThread")
       && c.variables.id === variables.id));
     data({ resolveReviewThread: { thread: { isResolved: true } } });
+    break;
+  case "UnresolveReviewThread":
+    assert.ok(boss);
+    assert.ok(query.includes("unresolveReviewThread"));
+    assert.ok(known(variables.id));
+    assert.ok(resolvedNow(known(variables.id)));
+    data({ unresolveReviewThread: { thread: { isResolved: false } } });
     break;
   case "PullRequestUpdateComment":
     assert.equal(variables.id, "PR_7");
