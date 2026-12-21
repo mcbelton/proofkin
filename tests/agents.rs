@@ -1,6 +1,8 @@
 //! Multi-agent tests over real iroh QUIC endpoints on localhost (`Network::Local`:
 //! direct IPs only, no relays or lookup services, so no internet is needed).
 
+#[path = "common/check_slots.rs"]
+mod check_slots;
 mod common;
 
 use std::collections::BTreeSet;
@@ -5889,38 +5891,11 @@ async fn built_in_spec_checks_prove_a_spec_package_with_read_only_access() {
 
 #[tokio::test]
 async fn a_worker_reports_check_slot_waits_and_built_in_checks_dont_wait() {
-    const TEST_HOME: &str = "PROOFKIN_TEST_CHECK_SLOT_WORKER_HOME";
-    let Some(home) = std::env::var_os(TEST_HOME) else {
-        // Give the worker its own home and limit without changing other tests' environment.
-        let home = tempfile::tempdir().unwrap();
-        let output = timeout(
-            Duration::from_secs(120),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "a_worker_reports_check_slot_waits_and_built_in_checks_dont_wait",
-                ])
-                .envs([
-                    (TEST_HOME, home.path().as_os_str()),
-                    ("PROOFKIN_HOME", home.path().as_os_str()),
-                    ("PROOFKIN_CHECK_SLOTS", std::ffi::OsStr::new("1")),
-                ])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .expect("the worker test finishes in time")
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "stdout: {}; stderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let Some(home) = check_slots::private_home().await else {
         return;
     };
 
-    let slots = std::path::Path::new(&home).join("check-slots");
+    let slots = home.join("check-slots");
     std::fs::create_dir_all(&slots).unwrap();
     let slot = std::fs::File::create(slots.join("slot-1.lock")).unwrap();
     slot.try_lock().unwrap();
@@ -7372,6 +7347,15 @@ async fn dependency_worker_with(
     executor: Arc<dyn Executor>,
     checks: &[String],
 ) -> (Started, Started) {
+    start_worker_with_checks(repo, executor, checks, true).await
+}
+
+async fn start_worker_with_checks(
+    folder: &Path,
+    executor: Arc<dyn Executor>,
+    checks: &[String],
+    worktrees: bool,
+) -> (Started, Started) {
     let mut worker = Node::new("worker");
     worker.executor = Some(executor);
     let mut boss = Node::new("boss");
@@ -7380,10 +7364,10 @@ async fn dependency_worker_with(
         .shares
         .add_with(
             "app",
-            repo,
+            folder,
             Access::Full,
             parse_checks(checks).unwrap(),
-            true,
+            worktrees,
         )
         .unwrap();
     worker.grant("boss", Access::Full, &["app"]);
@@ -20523,29 +20507,38 @@ async fn a_steps_timeout_leaves_out_its_wait_in_its_workers_queue_for_a_free_slo
 }
 
 /// Issue #2004, through a run: the time the runtime runs a step's checks after its model
-/// doesn't use up its `timeout=`. Its model answers at once, then its check runs 40 s, longer
-/// than the step's `timeout=35s`; its worker says it runs its checks meanwhile, so the step is
+/// doesn't use up its `timeout=`. Its model answers at once, then its check runs 5 s, longer
+/// than the step's `timeout=3s`; its worker says it runs its checks meanwhile, so the step is
 /// done, not cancelled, and its card says the time its checks ran apart. Were that time
 /// counted, its timeout would cancel it while the check ran.
 #[tokio::test]
 async fn a_steps_timeout_leaves_out_the_time_the_runtime_runs_its_checks() {
-    let repo = git_repo();
-    let slow = if cfg!(windows) {
-        "slow=ping -n 41 127.0.0.1 >nul"
+    if check_slots::private_home().await.is_none() {
+        return;
+    }
+    // Use a plain share so Git worktree setup can't consume the short model timeout.
+    let folder = tempfile::tempdir().unwrap();
+    let delay = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >nul"
     } else {
-        "slow=sleep 40"
+        "sleep 5"
     };
+    let slow = format!("slow={} && {delay}", exists_check("built.txt"));
     let model = Arc::new(FakeExecutor {
         providers: vec![Provider::Copilot],
         dropped: Arc::default(),
     });
     let (_worker, (boss, _be)) =
-        dependency_worker_with(repo.path(), model, &[slow.to_owned()]).await;
-    let plan = Plan::parse("build @worker:app verify=slow timeout=35s create built.txt").unwrap();
+        start_worker_with_checks(folder.path(), model, &[slow], false).await;
+    let plan = Plan::parse("build @worker:app verify=slow timeout=3s create built.txt").unwrap();
+    let ctx = RunContext {
+        clock_look: Some(Duration::from_millis(100)),
+        ..RunContext::default()
+    };
     let mut said = Vec::new();
     let states = timeout(
         wait(),
-        run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |_, state| {
             if let StepState::Running {
                 progress: Some(progress),
                 ..
@@ -20567,13 +20560,15 @@ async fn a_steps_timeout_leaves_out_the_time_the_runtime_runs_its_checks() {
     };
     assert_eq!(evidence.checks.len(), 1);
     assert!(
-        evidence.checks[0].name == "slow" && evidence.checks_passed(),
+        evidence.checks[0].name == "slow"
+            && evidence.checks[0].millis > 3_000
+            && evidence.checks_passed(),
         "{}",
         evidence.checks[0].output
     );
     assert!(
         said.iter()
-            .any(|text| text.contains(" of its 35 s; checks ") && text.ends_with(", counted apart")),
+            .any(|text| text.contains(" of its 3 s; checks ") && text.ends_with(", counted apart")),
         "{said:?}"
     );
 }
@@ -21441,6 +21436,9 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
 async fn a_task_its_checks_verified_teaches_its_worker_a_lesson_once() {
     use proofkin::knowledge::{KnowledgeBase, parse_mark};
 
+    if check_slots::private_home().await.is_none() {
+        return;
+    }
     let (knowledge, memory) = worker_memory(
         "analyst",
         &[("q3-board", "Revenue was 12.", &["Confidential"])],

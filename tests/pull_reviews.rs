@@ -4776,8 +4776,10 @@ fn a_pull_request_without_its_peer_waits_for_the_head_its_update_made() {
             f.state["updateLag"] = json!(true);
             f.save();
             f.advance_main("other.txt", "Merged by someone else");
+            let mut ctx = RunContext::default();
+            ctx.merge_checks.every = Duration::from_millis(50);
             let run =
-                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+                f.unattended_plan_in(&["ship after impl pr @worker:app comments=off ci=off"], ctx);
             wait_for("the boss to merge main in", || {
                 !f.calls("BossUpdateBranch").is_empty()
             })
@@ -4785,6 +4787,8 @@ fn a_pull_request_without_its_peer_waits_for_the_head_its_update_made() {
             let looks = || f.calls("BossPullRequestState").len();
             let before = looks();
             wait_for("the boss to look again", || looks() >= before + 3).await;
+            run.says("the boss merged it in through GitHub; waiting for CI on the merge")
+                .await;
             let updates = f.calls("BossUpdateBranch");
             assert_eq!(
                 updates.len(),
@@ -8264,21 +8268,97 @@ fn a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart() {
 }
 
 #[test]
-fn pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness() {
+fn a_review_round_fixes_and_declines_threads_and_answers_a_follow_up() {
     with_fake_gh(
-        "pull_request_steps_address_reviews_and_follow_copilot_and_merge_readiness",
-        async |gh| {
-            fixes_and_declines(gh).await;
-            failing_checks_and_round_limit(gh).await;
-            for mode in [Mode::Markers, Mode::MovedHead, Mode::NoModel, Mode::Off] {
-                leaves_reviews_to_people(gh, mode).await;
-            }
-            ready_only_after_checks_copilot_and_counted_threads(gh).await;
-            draft_waits_for_checks_and_review_before_promotion(gh).await;
-            permanent_copilot_refusals_are_not_repeated(gh).await;
-            temporary_copilot_failures_retry_only_on_own_pushes_while_rounds_are_left(gh).await;
-            a_new_pr_does_not_ask_copilot_by_default(gh).await;
-        },
+        "a_review_round_fixes_and_declines_threads_and_answers_a_follow_up",
+        fixes_and_declines,
+    );
+}
+
+#[test]
+fn failed_review_checks_offer_retry_and_respect_the_round_limit_on_resume() {
+    with_fake_gh(
+        "failed_review_checks_offer_retry_and_respect_the_round_limit_on_resume",
+        failing_checks_and_round_limit,
+    );
+}
+
+#[test]
+fn conflict_markers_leave_review_threads_to_people() {
+    with_fake_gh(
+        "conflict_markers_leave_review_threads_to_people",
+        async |gh| leaves_reviews_to_people(gh, Mode::Markers).await,
+    );
+}
+
+#[test]
+fn a_moved_head_leaves_review_threads_to_people() {
+    with_fake_gh("a_moved_head_leaves_review_threads_to_people", async |gh| {
+        leaves_reviews_to_people(gh, Mode::MovedHead).await
+    });
+}
+
+#[test]
+fn a_worker_without_a_model_leaves_review_threads_to_people() {
+    with_fake_gh(
+        "a_worker_without_a_model_leaves_review_threads_to_people",
+        async |gh| leaves_reviews_to_people(gh, Mode::NoModel).await,
+    );
+}
+
+#[test]
+fn comments_off_still_counts_open_review_threads() {
+    with_fake_gh(
+        "comments_off_still_counts_open_review_threads",
+        async |gh| leaves_reviews_to_people(gh, Mode::Off).await,
+    );
+}
+
+#[test]
+fn merge_readiness_waits_for_checks_copilot_and_counted_threads_across_resumes() {
+    with_fake_gh(
+        "merge_readiness_waits_for_checks_copilot_and_counted_threads_across_resumes",
+        ready_only_after_checks_copilot_and_counted_threads,
+    );
+}
+
+#[test]
+fn a_draft_waits_for_passing_checks_and_a_new_review_before_promotion() {
+    with_fake_gh(
+        "a_draft_waits_for_passing_checks_and_a_new_review_before_promotion",
+        draft_waits_for_checks_and_review_before_promotion,
+    );
+}
+
+#[test]
+fn a_copilot_403_stops_requests_even_after_a_push() {
+    with_fake_gh(
+        "a_copilot_403_stops_requests_even_after_a_push",
+        async |gh| permanent_copilot_refusal(gh, 403).await,
+    );
+}
+
+#[test]
+fn a_copilot_422_stops_requests_even_after_a_push() {
+    with_fake_gh(
+        "a_copilot_422_stops_requests_even_after_a_push",
+        async |gh| permanent_copilot_refusal(gh, 422).await,
+    );
+}
+
+#[test]
+fn temporary_copilot_errors_retry_only_on_own_pushes_while_rounds_remain() {
+    with_fake_gh(
+        "temporary_copilot_errors_retry_only_on_own_pushes_while_rounds_remain",
+        temporary_copilot_failures_retry_only_on_own_pushes_while_rounds_are_left,
+    );
+}
+
+#[test]
+fn a_new_pull_request_does_not_ask_copilot_by_default() {
+    with_fake_gh(
+        "a_new_pull_request_does_not_ask_copilot_by_default",
+        a_new_pr_does_not_ask_copilot_by_default,
     );
 }
 
@@ -13887,37 +13967,35 @@ async fn draft_waits_for_checks_and_review_before_promotion(gh: &Path) {
     f.shutdown().await;
 }
 
-async fn permanent_copilot_refusals_are_not_repeated(gh: &Path) {
-    for code in [403, 422] {
-        let mut f = Fixture::new(gh, Mode::Replies, vec![]).await;
-        f.profile.set_copilot_review(true).unwrap();
-        f.state["openNew"] = json!(true);
-        f.state["mergeStateStatus"] = json!("CLEAN");
-        f.state["copilotResponses"] = json!([code]);
-        let run = f.start();
-        wait_for("a ready comment despite Copilot's refusal", || {
-            f.ready_comments().len() == 1
-        })
-        .await;
-        let progress = f.finish(run, false).await;
-        let notice = format!("HTTP {code}");
-        assert_eq!(
-            progress.iter().filter(|p| p.text.contains(&notice)).count(),
-            1
-        );
-        f.state["threads"] = json!([thread("fix", "writer", "User")]);
-        let run = f.start();
-        wait_for("the step to push its fix", || !f.summaries().is_empty()).await;
-        f.wait_polls(2).await;
-        assert_ne!(f.head(), f.signed);
-        let progress = f.finish(run, true).await;
-        assert!(progress.iter().all(|p| !p.text.contains(&notice)));
-        assert_eq!(
-            f.calls("RequestCopilot"),
-            [json!({"head": f.signed, "code": code})]
-        );
-        f.shutdown().await;
-    }
+async fn permanent_copilot_refusal(gh: &Path, code: u16) {
+    let mut f = Fixture::new(gh, Mode::Replies, vec![]).await;
+    f.profile.set_copilot_review(true).unwrap();
+    f.state["openNew"] = json!(true);
+    f.state["mergeStateStatus"] = json!("CLEAN");
+    f.state["copilotResponses"] = json!([code]);
+    let run = f.start();
+    wait_for("a ready comment despite Copilot's refusal", || {
+        f.ready_comments().len() == 1
+    })
+    .await;
+    let progress = f.finish(run, false).await;
+    let notice = format!("HTTP {code}");
+    assert_eq!(
+        progress.iter().filter(|p| p.text.contains(&notice)).count(),
+        1
+    );
+    f.state["threads"] = json!([thread("fix", "writer", "User")]);
+    let run = f.start();
+    wait_for("the step to push its fix", || !f.summaries().is_empty()).await;
+    f.wait_polls(2).await;
+    assert_ne!(f.head(), f.signed);
+    let progress = f.finish(run, true).await;
+    assert!(progress.iter().all(|p| !p.text.contains(&notice)));
+    assert_eq!(
+        f.calls("RequestCopilot"),
+        [json!({"head": f.signed, "code": code})]
+    );
+    f.shutdown().await;
 }
 
 async fn temporary_copilot_failures_retry_only_on_own_pushes_while_rounds_are_left(gh: &Path) {

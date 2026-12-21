@@ -187,7 +187,12 @@ the peers and run the batch's live checks on them (see
 
 On pushes to `main` and on pull requests, [.github/workflows/ci.yml](../.github/workflows/ci.yml)
 runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image (on
-pull requests only when what it is built from changed). On pull requests labeled `windows`,
+pull requests only when what it is built from changed). On Linux, `test-build` makes one
+nextest archive and lists the tests. Three runners share the archive, split by the last
+recorded times from `main` or by count. The required `test` job checks the claims and
+checks that the three JUnit files together cover each listed test exactly once (#3503).
+
+On pull requests labeled `windows`,
 the same `ci` run also runs the checks on Windows, so a push makes one run. A pull request
 opened with the label gets them from windows.yml's own run for the label alone: `ci` skips
 them as it opens, so the two runs don't cancel each other and leave a cancelled check.
@@ -311,6 +316,9 @@ runs only that check, and `--test-output FILE` matches the claims against a save
 once for each part of the tests' results, it matches the claims on all of them: a test that
 failed in any part failed, and a file it can't read (missing, or a JUnit file cut short) fails
 the tests with a `NO TEST RESULTS` line naming it (`unread_test_outputs` in `report.json`).
+For an exact split, also pass `--test-list FILE`, the output of `cargo nextest list --profile
+evidence --message-format json`. A missing, extra or repeated test in the combined JUnit
+files fails the gate even if every claim is proven.
 `--partition count:1/2` runs only that part of the tests, with nextest's `--partition`, and
 matches no claims, as no part's results prove them all; `--gate NAME=RESULT` reports a gate
 that ran elsewhere, which passed only if `RESULT` is `success` (#2059). `--partition time:1/3
@@ -330,7 +338,7 @@ the first 30 lines of its output (if the tests didn't build, the last 40 lines o
 log), and `report.json` (`failed_tests`) and `report.md` list them too. CI keeps the whole
 report as an artifact and puts `summary.md` on the run's summary page: ci.yml's `test` job as
 `evidence-report`, and windows.yml's `test-windows` job as `evidence-report-windows`, made
-from every part of the Windows tests' JUnit files (`--test-output` once for each) with
+from every part's JUnit file (`--test-output` once for each) with
 `fmt-clippy`'s results as its fmt and clippy gates (`--gate`). The summary has the gates, the
 claims counted by status with only the unproven ones in full, the failed and 10 slowest tests
 and how many tests prove no claim. The whole report no longer fits GitHub's 1024 KB limit for

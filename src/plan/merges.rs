@@ -5169,9 +5169,9 @@ pub(super) async fn watch_without_peer(
         let mut every = match account.filter(|_| RepoHost::of_host(host) == RepoHost::Github) {
             Some((gh_host, gh_user)) => {
                 agent.report_github_rate(&gh_host, &gh_user);
-                rate_limit::pace(&gh_host, &gh_user, Duration::from_secs(30))
+                rate_limit::pace(&gh_host, &gh_user, ctx.merge_checks.every)
             }
-            None => Duration::from_secs(30),
+            None => ctx.merge_checks.every,
         };
         // While CI runs on its update, or a wait of its host's keeps its place, it looks as
         // often as a merge check does.

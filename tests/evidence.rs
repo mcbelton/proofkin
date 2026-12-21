@@ -708,6 +708,119 @@ const SAVED_TIMES: &str = r#"{"tests": {
 const NEXTEST_CONFIG: &str =
     "[profile.evidence]\nfail-fast = false\n\n[profile.evidence.junit]\npath = \"junit.xml\"\n";
 
+/// The Linux build writes the filters once, alongside the archive, from the times the
+/// previous join saved. Require an exact split and successful jobs even with complete JUnit.
+#[test]
+fn linux_splits_the_archive_from_the_joined_results_and_rejects_a_cancelled_part() {
+    let ci = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/ci.yml"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let split = ci
+        .split_once("python3 - <<'PY'\n")
+        .unwrap()
+        .1
+        .split_once("\n          PY\n")
+        .unwrap()
+        .0
+        .lines()
+        .map(|line| line.strip_prefix("          ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let slow = r#"<testsuite name="proofkin::agents"><testcase name="a_slow_one" time="38.5"/></testsuite>"#;
+    let quick = r#"<testsuite name="proofkin::agents"><testcase name="a_quick_one" time="0.25"/></testsuite>"#;
+    let rest = r#"<testsuites>
+      <testsuite name="proofkin"><testcase name="shares::tests::a_share_is_listed" time="0.12"/></testsuite>
+      <testsuite name="proofkin::bin/proofkin"><testcase name="tests::parses_args" time="0.01"/></testsuite>
+    </testsuites>"#;
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("target/evidence/tests.json", NEXTEST_LIST),
+        (".config/nextest.toml", NEXTEST_CONFIG),
+        (
+            "target/results/linux-results-build/tests.json",
+            NEXTEST_LIST,
+        ),
+        ("target/results/linux-results-1/junit.xml", slow),
+        ("target/results/linux-results-2/junit.xml", quick),
+        ("target/results/linux-results-3/junit.xml", rest),
+    ];
+    let join = ci.split_once("python3 scripts/evidence.py ").unwrap().1;
+    let args = join
+        .split_once("\n      - ")
+        .unwrap()
+        .0
+        .replace("\\\n", " ")
+        .replace('"', "")
+        .replace("$FMT", "success")
+        .replace("$CLIPPY", "success")
+        .replace("$GATES", "success")
+        .replace("$BUILD", "success");
+    let run = |parts: &str, files: &[(&str, &str)]| {
+        let args = args.replace("$PARTS", parts);
+        gate_in(files, &args.split_whitespace().collect::<Vec<_>>(), None)
+    };
+    let Some((out, repo)) = run("success", &files) else {
+        return;
+    };
+    assert!(out.status.success(), "{}", stdout(&out));
+    let joined = report(repo.path());
+    assert_eq!(joined["meta"]["tests_passed"], 4);
+    assert_eq!(joined["claims"][0]["status"], "proven");
+    let build = repo.path().join("linux-tests");
+    std::fs::create_dir(&build).unwrap();
+    let out = Command::new(python().unwrap())
+        .current_dir(repo.path())
+        .env("RUNNER_TEMP", repo.path())
+        .args(["-c", &split])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (part, names) in [
+        (1, vec!["a_slow_one"]),
+        (2, vec!["a_quick_one"]),
+        (
+            3,
+            vec!["shares::tests::a_share_is_listed", "tests::parses_args"],
+        ),
+    ] {
+        let config = std::fs::read_to_string(build.join(format!("part-{part}.toml"))).unwrap();
+        assert_eq!(config.matches("test(=").count(), names.len(), "{config}");
+        for name in names {
+            assert!(config.contains(&format!("test(={name})")), "{config}");
+        }
+    }
+    for result in ["failure", "cancelled", "skipped", "timed_out"] {
+        let (out, _) = run(result, &files).unwrap();
+        assert!(!out.status.success(), "{}", stdout(&out));
+        assert!(stdout(&out).contains(&format!("test-part (it ran elsewhere: {result})")));
+    }
+    let (out, _) = run("success", &files[..files.len() - 1]).unwrap();
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("NO TEST RESULTS"));
+
+    // All claims still pass if a part repeats another's test. The listing must catch it.
+    let mut overlap = files;
+    overlap.last_mut().unwrap().1 = NEXTEST_JUNIT;
+    let (out, repo) = run("success", &overlap).unwrap();
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("2 extra or repeated test(s)"));
+    assert!(!repo.path().join("target/test-times/linux.json").exists());
+
+    // A new test that hasn't even been claimed yet must not disappear from every part.
+    let extra = NEXTEST_LIST.replace("a_quick_one", "a_new_one\": {}, \"a_quick_one");
+    let mut incomplete = files;
+    incomplete[3].1 = &extra;
+    let (out, _) = run("success", &incomplete).unwrap();
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("1 missing test(s), first: proofkin::agents::a_new_one"));
+}
+
 /// Issue #2883: `--partition time:K/N --times FILE` lists the tests nextest would run and runs
 /// part K of their split by the times in FILE, through a copy of the nextest config whose
 /// evidence profile's default-filter names exactly that part's tests: the slow test alone in

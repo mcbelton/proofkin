@@ -245,11 +245,9 @@ const realMerge = (pinned, number) => {
   assert.equal(git("merge", "-q", "--no-ff", "--no-edit", "-m", `Merge pull request #${number}`, pinned).status, 0);
   assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
 };
-const mainHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"],
-  { encoding: "utf8" }).trim();
+const mainHead = () => branchTip("main");
 const target = state.baseRefName ?? "main";
-const targetHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", target],
-  { encoding: "utf8" }).trim();
+const targetHead = () => branchTip(target);
 // With `state.mainMovesAfterBatchMerge` (a pull request's number), someone merges a commit into
 // main by hand right after that pull request's merge, before the boss reads main again: between
 // two members of a batch (#3115).
@@ -548,7 +546,7 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
 const filesEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]pulls[/]\d+[/]files[?]/.test(arg));
 if (filesEndpoint) {
   const number = Number(filesEndpoint.split("/")[4]);
-  const oid = headOf(number);
+  const oid = number === 7 ? visibleHead() : headOf(number);
   assert.ok(boss, "only the boss reads the files a pull request changes");
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
@@ -865,11 +863,23 @@ const page = (nodes, size = 2, after = variables.after) => {
     hasNextPage: end < nodes.length, endCursor: end < nodes.length ? String(end) : null,
   } };
 };
-function head() {
-  if (state.headOverride) return state.headOverride;
-  const ref = path.join(state.origin, "refs", "heads", state.branch);
+// Read each loose ref afresh, without starting Git on every poll. Git handles packed refs.
+function branchTip(branch) {
+  const ref = path.join(state.origin, "refs", "heads", branch);
   if (fs.existsSync(ref)) return fs.readFileSync(ref, "utf8").trim();
-  return execFileSync("git", ["--git-dir", state.origin, "rev-parse", state.branch], { encoding: "utf8" }).trim();
+  return execFileSync("git", ["--git-dir", state.origin, "rev-parse", branch], { encoding: "utf8" }).trim();
+}
+function head() {
+  return state.headOverride || branchTip(state.branch);
+}
+function visibleHead() {
+  // Until GitHub shows the boss its update, both the pull request and its checks
+  // still name the old head (#3115).
+  if (boss && state.updateLag) {
+    const update = prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.updated);
+    if (update) return update.variables.head;
+  }
+  return head();
 }
 const comments = (thread) => {
   const own = prior.flatMap((c, at) =>
@@ -961,11 +971,7 @@ switch (op) {
     // Which job each check run runs (#1717).
     assert.ok(query.includes("conclusion completedAt detailsUrl"));
     assert.ok(query.includes("checkSuite { status app { slug } }"));
-    // With `state.updateLag`, GitHub took the boss's Update branch but still shows the boss the
-    // head from before it, with that head's checks (#3115).
-    const lagged = boss && state.updateLag
-      && prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.updated)?.variables.head;
-    const current = lagged || head();
+    const current = visibleHead();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
     const updateConflict = prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.conflict
@@ -1052,7 +1058,7 @@ switch (op) {
       break;
     }
     assert.equal(variables.number, 7);
-    const current = head();
+    const current = visibleHead();
     const oid = state.checkCommitOverride ?? current;
     const checks = checksFor(current);
     data({ repository: { pullRequest: { state: pullState(prior), headRefOid: current,

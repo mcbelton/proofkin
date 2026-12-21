@@ -3816,7 +3816,7 @@ pub(crate) async fn run_plan_reporting(
                 Ok(()) = retry_changes.changed() => Woke::Changed,
                 () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
                     if waiting || machine_waiting || pin_waits.any() => Woke::Changed,
-                () = tokio::time::sleep(CLOCK_LOOK), if ticking => Woke::Changed,
+                () = tokio::time::sleep(ctx.clock_look.unwrap_or(CLOCK_LOOK)), if ticking => Woke::Changed,
                 () = tokio::time::sleep(ROUND_DRAIN_LOOK), if pulls_running => Woke::Changed,
                 // Queued pull requests watch for their turn.
                 () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => Woke::Changed,

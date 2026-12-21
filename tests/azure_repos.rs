@@ -2493,6 +2493,7 @@ async fn on_azure_repos_the_boss_follows_and_merges_a_pull_request_whose_agent_i
 
     // The run resumed with no peer to take the pull request over: the boss watches it.
     let mut ctx = RunContext::default();
+    ctx.merge_checks.every = Duration::from_millis(50);
     let pull = json!({
         "request": {
             "pull": {
