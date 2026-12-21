@@ -1960,8 +1960,10 @@ requests are among the items, with their `snoozed`, unless `snoozed=false`. Each
 row's summary: `id`, `state`, `revision`, `asked_ms`, `headline`, `from`, `standing`, `ask`,
 `item_count`, `link`, `account`, `back`, `done_elsewhere`, `snoozed`, the newest place
 (`place`), triage's `verdict`, `kind`, `repo` and `current` (`triage`), the handler holding it
-(`held`: `handler`, `at_ms`), and `hidden`, how many hidden characters (such as text
-direction controls) its newest text holds. Its text, places, references, grades, context and
+(`held`: `handler`, `at_ms`), `hidden`, how many hidden characters (such as text
+direction controls) its newest text holds, and `stamp`, which changes whenever anything of
+the request does, its triage and grades too, which don't move its `revision`: the panel reads
+the request in full again when its row's `stamp` changes. Its text, places, references, grades, context and
 triage's reasons are in `GET /api/inbox/requests/{id}`, which gives the request in full, with
 an `ETag` and `304` when it hasn't changed. With `?since=<version>`, a page's query answers
 what was `added`, `changed` and `removed` in the whole filtered list since, as summaries, with

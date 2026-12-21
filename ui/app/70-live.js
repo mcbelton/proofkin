@@ -152,15 +152,19 @@ function liveRelease(part = null) {
     syncAskTurns();
     liveHeard("tasks");
   }
-  if (parts.has("runs")) liveRuns().catch((err) => toast(err.message, "error"));
+  if (parts.has("runs")) liveRuns({ lists: true }).catch((err) => toast(err.message, "error"));
 }
 
 /** The evidence runs read again, and their stamp says so. A read that answers once live
  * updates are paused draws nothing: the runs are read again on Resume. While their section
- * isn't in view (a hidden Tasks pane, or the cards above it filling the pane), nothing is read:
- * the read waits until it is (#3182). */
-async function liveRuns() {
-  if (typeof readWhenShown === "function" && !readWhenShown("runs", $("#runs-h")?.closest("section"), liveRuns, true)) return;
+ * isn't in view (a hidden Tasks pane, or the cards above it filling the pane), the runs aren't
+ * read: the read waits until it is (#3182). With `lists` (a change of the runs, not a state
+ * read that brought them), what the task cards show of them is read meanwhile (loadRunLists). */
+async function liveRuns({ lists = false } = {}) {
+  if (typeof readWhenShown === "function" && !readWhenShown("runs", $("#runs-h")?.closest("section"), liveRuns, true)) {
+    if (lists) await loadRunLists({ hold: () => liveHold({ part: "runs", count: 0 }) });
+    return;
+  }
   await loadRuns({ hold: () => liveHold({ part: "runs", count: 0 }) });
   liveHeard("runs");
 }
@@ -425,8 +429,11 @@ function connectEvents() {
     if (!source.awaitOpened || events !== source) return;
     source.awaitOpened = false;
     const opened = JSON.parse(e.data).seq;
+    // What the page heard before this stream: an event heard on it while the state read
+    // answers comes after `opened`, and says nothing of those the page missed before it.
+    const heard = heardSeq;
     const read = await stateRead;
-    const known = Math.max(read ?? -Infinity, heardSeq ?? -Infinity);
+    const known = Math.max(read ?? -Infinity, heard ?? -Infinity);
     if (!(known >= opened) && events === source) reload();
   });
   source.onmessage = (e) => {
@@ -608,7 +615,7 @@ function applyEvent(msg) {
   }
   else if (msg.type === "audit") Promise.resolve(liveAudit()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "runs") {
-    if (!liveHold({ part: "runs", count: 1 })) liveRuns().catch((err) => toast(err.message, "error"));
+    if (!liveHold({ part: "runs", count: 1 })) liveRuns({ lists: true }).catch((err) => toast(err.message, "error"));
   }
   else if (msg.type === "schedules") Promise.resolve(liveSchedules()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
@@ -618,7 +625,7 @@ function applyEvent(msg) {
   else if (msg.type === "plan-settings") {
     settingRead("auto-resume", loadAutoResume);
     // Pending automatic resumes follow the owner's setting.
-    if (!liveHold({ part: "runs", count: 1 })) liveRuns().catch((err) => toast(err.message, "error"));
+    if (!liveHold({ part: "runs", count: 1 })) liveRuns({ lists: true }).catch((err) => toast(err.message, "error"));
     settingRead("delegate", loadDelegateSetting);
     settingRead("merge", loadMergeSetting);
     settingRead("merge-queue", loadMergeQueueSetting);

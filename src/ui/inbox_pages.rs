@@ -111,9 +111,11 @@ fn searched(request: &Value) -> Vec<&str> {
 /// `done_elsewhere` and `snoozed` as they are; its newest place (`place`: `source`,
 /// `source_name`, `where`, `link`, `at_ms`); triage's `verdict`, `kind`, `repo` and whether it
 /// is `current`, without why or the model's; the handler that holds it and since when (`held`,
-/// without why); and how many hidden characters its newest text holds (`hidden`, see
-/// [`hidden_count`]), for the row's warning. Its text, places, references, grades, context and
-/// triage's reasons are in the request's own read.
+/// without why); how many hidden characters its newest text holds (`hidden`, see
+/// [`hidden_count`]), for the row's warning; and a `stamp` of the whole request, which moves
+/// whenever any of it does (its triage, its grades), as its `revision` doesn't, so the page
+/// knows when the request's own read it keeps is old (#3182). Its text, places, references,
+/// grades, context and triage's reasons are in the request's own read.
 pub(super) fn summary(request: &Value) -> Value {
     let place = request["places"]
         .as_array()
@@ -154,7 +156,16 @@ pub(super) fn summary(request: &Value) -> Value {
         "done_elsewhere": request["done_elsewhere"],
         "snoozed": request["snoozed"],
         "hidden": hidden_count(request["text"].as_str().unwrap_or_default()),
+        "stamp": stamp(request),
     })
+}
+
+/// A stamp of `request` as the API shows it, the same for the same request.
+fn stamp(request: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    request.to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// The page `page` of `listing`'s requests the `filters` and the search keep, as `reading`
@@ -325,5 +336,27 @@ mod tests {
         assert!(found("NAMES the owner"));
         assert!(found("small look"));
         assert!(!found("names the reviewer"));
+    }
+
+    /// A row's stamp moves when its request's triage or grades change, which don't move its
+    /// revision, so the page reads the request's whole read again (#3182); the same request
+    /// keeps its stamp.
+    #[test]
+    fn a_rows_stamp_moves_with_its_triage_and_grades_though_its_revision_doesnt() {
+        let request = json!({
+            "id": "r1", "revision": 3, "text": "can you look?",
+            "triage": { "verdict": "act", "why": "it names the owner" }, "graded": null,
+        });
+        let stamp = |request: &Value| summary(request)["stamp"].clone();
+        assert!(stamp(&request).is_string());
+        assert_eq!(stamp(&request), stamp(&request.clone()));
+        let mut triaged = request.clone();
+        triaged["triage"]["why"] = json!("it asks the team");
+        let mut graded = request.clone();
+        graded["graded"] = json!({ "grade": "good" });
+        for changed in [&triaged, &graded] {
+            assert_eq!(summary(changed)["revision"], summary(&request)["revision"]);
+            assert_ne!(stamp(changed), stamp(&request), "{changed}");
+        }
     }
 }

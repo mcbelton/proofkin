@@ -6,11 +6,12 @@
 // - A stream that opens again (the agent's `reopen`) with an `opened` no newer than what the
 //   page heard reads nothing again but the private chat's catch-up.
 // - One that opens after events the page missed reads the state again, once, and each other
-//   endpoint once in that load.
+//   endpoint once in that load, even when an event comes on it while it checks its state.
 // - The feed's Show more reads the page before its newest, once, and puts it above.
+// - Settings opens reading the settings that waited for it once each.
 "use strict";
 const assert = require("node:assert/strict");
-const { $, EventSource, answer, document, load, pageErrors, requests, settle, useVirtualClock, version } =
+const { $, EventSource, answer, document, load, navigate, pageErrors, requests, settle, useVirtualClock, version } =
   require("./whole-page.cjs");
 
 useVirtualClock(Date.UTC(2025, 0, 1));
@@ -79,6 +80,17 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
   assert.deepEqual(readTwice(again), [], "each endpoint is read once in the load again");
   assert.ok(again.length > 10 && again.length <= 15, `the load again reads what the page shows: ${again.join(", ")}`);
 
+  // Opened again after an event the page didn't hear, with the next event already coming while
+  // the page checks its state: what it heard before this stream opened says it missed one.
+  before = requests.length;
+  EventSource.last.send({ type: "reopen" }, "reopen");
+  EventSource.last.open();
+  EventSource.last.send({ type: "opened", seq: SEQ + 1 }, "opened");
+  EventSource.last.send({ type: "approvals", seq: SEQ + 2, approvals: [] });
+  await settle(60);
+  const missed = gets(before).filter((p) => !chatCatchUp(p));
+  assert.equal(missed.filter((p) => p.startsWith("/api/state")).length, 1, `a missed event loads again: ${missed.join(", ")}`);
+
   // Show more puts the 15 before the newest page above it, read once, and is gone at the start.
   before = requests.length;
   const more = $("#feed .feed-more");
@@ -91,6 +103,16 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
   assert.equal(texts[0], "item 1");
   assert.equal(texts[15], "item 16");
   assert.equal($("#feed .feed-more"), null, "nothing before the first item");
+
+  // Settings opens on Data and retention: the assigned-work handler's settings and the
+  // stand-in's, which waited for it to show, are read as it opens, each once.
+  before = requests.length;
+  navigate("#settings/data");
+  await settle(60);
+  const settings = gets(before).filter((p) => !chatCatchUp(p));
+  for (const p of ["/api/inbox/assigned-work", "/api/standin"]) {
+    assert.equal(settings.filter((s) => s === p).length, 1, `${p} is read once as Settings opens: ${settings.join(", ")}`);
+  }
 
   assert.deepEqual(pageErrors.map(String), []);
   console.log(`ok: ${start.length} reads at start, each once`);

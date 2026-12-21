@@ -3486,7 +3486,7 @@ function standinLogMore() {
   if (standinState.logMore) return standinState.logMore;
   standinState.logMore = (async () => {
     try {
-      const answer = await api(`${path}&cursor=${encodeURIComponent(page.next)}`);
+      const answer = await keptPage(path, `${path}&cursor=${encodeURIComponent(page.next)}`);
       // Another search, or a first page read whole again, started the pages over.
       if (standinState.logPath !== path || standinState.logPages.get(path) !== page) return false;
       const items = answer?.items ?? answer?.log ?? [];

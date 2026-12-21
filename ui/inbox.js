@@ -372,7 +372,7 @@ async function inboxReadMore() {
   inboxState.moreError = "";
   inboxDrawMore();
   try {
-    const page = await api(`${INBOX_LIST_PATH}&cursor=${encodeURIComponent(cursor)}`);
+    const page = await keptPage(INBOX_LIST_PATH, `${INBOX_LIST_PATH}&cursor=${encodeURIComponent(cursor)}`);
     const items = Array.isArray(page?.items) ? page.items : [];
     if (inboxState.next === cursor) inboxState.next = typeof page?.next === "string" ? page.next : null;
     keptAppend(INBOX_LIST_PATH, "requests", items);
@@ -399,35 +399,45 @@ function inboxDrawMore() {
 
 /** Request `r` as its reading pane draws it (#3182): a page lists it as its row's summary, with
  * no text, places, references or triage's why, so the pane reads it whole once
- * (GET /api/inbox/requests/{id}) and again only once its revision moves; meanwhile it draws the
- * summary, its newest place as its places. Its state comes from the list, newer than the read. */
+ * (GET /api/inbox/requests/{id}) and again only once its summary changes (inboxDetailKey);
+ * meanwhile it draws the summary, its newest place as its places. Its state comes from the
+ * list, newer than the read. */
 function inboxDetailed(r) {
   if (Array.isArray(r.places)) return r;
+  const key = inboxDetailKey(r);
   const read = inboxState.details.get(r.id);
-  if (read && read.revision === r.revision) {
+  if (read && read.key === key) {
     const { state, snoozed, back, done_elsewhere: elsewhere } = r;
-    return { ...read, state, snoozed, back, done_elsewhere: elsewhere };
+    return { ...read.request, state, snoozed, back, done_elsewhere: elsewhere };
   }
-  if (inboxState.detailFailed.get(r.id) !== r.revision) inboxReadDetail(r);
+  if (inboxState.detailFailed.get(r.id) !== key) inboxReadDetail(r);
   return { ...r, places: r.place ? [r.place] : [] };
 }
 
+/** What says request `r`'s summary changed, so its whole read is old (#3182): its `stamp`,
+ * which moves with whatever it lists, its triage and grade too, which its `revision` doesn't. */
+function inboxDetailKey(r) {
+  return r.stamp ?? r.revision;
+}
+
 /** Reads request `r` whole for its reading pane (#3182), once at a time, and draws the panel
- * again with it. A failure says so on its row, in the agent's words, and isn't read again until
- * the row is opened again or the request changes. */
+ * again with it. The read is kept for the summary it was read for, so one newer than the
+ * summary shown isn't read again until the summary changes. A failure says so on its row, in
+ * the agent's words, and isn't read again until the row is opened again or the request changes. */
 async function inboxReadDetail(r) {
   if (inboxState.detailReads.has(r.id)) return;
   inboxState.detailReads.add(r.id);
+  const key = inboxDetailKey(r);
   try {
     const answer = await api(`/api/inbox/requests/${encodeURIComponent(r.id)}`);
     const request = { ...answer };
     // Its messages, runs and follows: the panel reads the handlers' apart.
     for (const field of ["items", "runs", "follows"]) delete request[field];
-    inboxState.details.set(r.id, request);
+    inboxState.details.set(r.id, { key, request });
     inboxState.detailFailed.delete(r.id);
     if (inboxState.errors.get(r.id)?.startsWith(INBOX_DETAIL_FAILED)) inboxState.errors.delete(r.id);
   } catch (err) {
-    inboxState.detailFailed.set(r.id, r.revision);
+    inboxState.detailFailed.set(r.id, key);
     inboxState.errors.set(r.id, `${INBOX_DETAIL_FAILED}: ${err.message}`);
   } finally {
     inboxState.detailReads.delete(r.id);

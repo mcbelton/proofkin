@@ -2015,32 +2015,53 @@ async function states() {
 // where the next page starts. Show more reads the next page, by that cursor, once every request
 // read is drawn; opening a row reads its request whole, once, and again only once it changes.
 async function serverPages() {
+  // The Inbox's version, the requests it no longer has, each request's stamp (it moves with
+  // its triage and grades, which its revision doesn't) and its revision as its own read has it.
+  let version = 7;
+  const removed = new Set();
+  const stamps = new Map();
+  const revisions = new Map();
   const summary = (i) => {
     const repo = `github.com/acme/r${i}`;
     return {
       id: `p${i}`, state: "waiting", revision: 1, asked_ms: 100000 - i, headline: `Request ${i + 1}`, from: "Bob Example",
       standing: "organization", ask: "mention", item_count: 1, place: place({ where: repo, at_ms: 100000 - i }), link: null,
       account: repo, triage: { verdict: "act", kind: null, repo, current: true }, held: false, back: null,
-      done_elsewhere: null, snoozed: null, hidden: 0,
+      done_elsewhere: null, snoozed: null, hidden: 0, stamp: stamps.get(`p${i}`) ?? "s1",
     };
   };
   const all = Array.from({ length: 60 }, (_, i) => summary(i));
-  const page = (items, next) => ({
-    collection: "inbox", version: 7, since: null, full: true, items, total: all.length, next, limit: 50,
+  const page = (items, next, at = 7) => ({
+    collection: "inbox", version: at, since: null, full: true, items, total: all.length - removed.size, next, limit: 50,
     on: true, counts: { waiting: all.length }, tallies: {},
   });
+  const delta = (since, changed) => ({
+    collection: "inbox", version, since, full: false, added: [], changed, removed: [...removed], total: all.length - removed.size,
+    next: "c50", limit: 50, on: true, counts: { waiting: all.length - removed.size }, tallies: {},
+  });
   const whole = (i, more = {}) => {
-    const { place: newest, hidden, ...rest } = summary(i);
+    const { place: newest, hidden, stamp, ...rest } = summary(i);
     return {
-      ...rest, places: [newest], refs: [], text: `What request ${i + 1} says`, triage: triage({ repo: newest.where, why: `Why ${i + 1}` }),
+      ...rest, revision: revisions.get(`p${i}`) ?? 1, places: [newest], refs: [], text: `What request ${i + 1} says`,
+      triage: triage({ repo: newest.where, why: `Why ${i + 1}${stamp === "s1" ? "" : ` (${stamp})`}` }),
       graded: null, grades: [], items: [{ id: "m1" }], runs: [], follows: [], ...more,
     };
   };
   const reads = [];
   let failing = null;
+  // How many times Show more's page was read: the first answer was read before the Inbox's
+  // last change (version 7), the next after it.
+  let paged = 0;
+  let changes = [];
   answer = (call) => {
     if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), "c50") };
-    if (call === "GET /api/inbox?limit=50&cursor=c50") return { body: page(all.slice(50), null) };
+    if (call === "GET /api/inbox?limit=50&cursor=c50") {
+      paged += 1;
+      if (paged === 1) return { body: page(all.slice(50), null, 7) };
+      return { body: page(all.slice(50).filter((r) => !removed.has(r.id)), null, version) };
+    }
+    const since = /^GET \/api\/inbox\?limit=50&since=(\d+)$/.exec(call);
+    if (since) return { body: delta(Number(since[1]), changes.map((i) => summary(i))) };
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
     const read = /^GET \/api\/inbox\/requests\/(p\d+)$/.exec(call);
@@ -2067,12 +2088,19 @@ async function serverPages() {
   assert.equal(words(more), "Show more");
   assert.deepEqual(reads, [], "no request is read whole until its row opens");
 
-  // Show more reads the next page by its cursor, once, and draws it.
+  // The Inbox changes (p55 goes) while Show more reads its next page, whose first answer was read
+  // before the change: it is read again, so the request gone stays gone.
+  version = 8;
+  removed.add("p55");
+  await S.loadInbox();
+  await settled();
   let from = requests.length;
   await fire(more, "click");
   await settled();
-  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&cursor=c50"]);
-  assert.equal(drawn().length, 60);
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&cursor=c50", "GET /api/inbox?limit=50&cursor=c50"],
+    "a page older than the list read is read again");
+  assert.equal(drawn().length, 59);
+  assert.ok(!drawn().includes("p55"), "the request the agent no longer has isn't drawn again");
   assert.equal($("#inbox-more").hidden, true, "nothing more to read");
 
   // Opening a row reads its request whole, once, and its pane shows what the summary leaves out.
@@ -2102,9 +2130,34 @@ async function serverPages() {
   await settled();
   assert.deepEqual(reads, ["p3", "p4", "p5", "p6", "p5"], "opened again, it is read again");
   assert.ok(!words(rowOf("p5")).includes("can't be read"), "and the error goes");
+
+  // Its triage changes, which moves its row's stamp but not its revision: the open request is
+  // read whole again, and shows the new why.
+  readRow("p3");
+  await settled();
+  reads.length = 0;
+  version = 9;
+  stamps.set("p3", "s2");
+  changes = [3];
+  await S.loadInbox();
+  await settled();
+  assert.deepEqual(reads, ["p3"], "a request whose stamp moved is read again");
+  assert.ok(lines(rowOf("p3")).some((line) => line.includes("Why 4 (s2)")), lines(rowOf("p3")).join(" | "));
+
+  // A request read whole newer than its row (its revision moved on, the row's change not read
+  // yet) is read once, not again each time the panel draws.
+  reads.length = 0;
+  revisions.set("p7", 2);
+  readRow("p7");
+  await settled();
+  for (let i = 0; i < 3; i += 1) {
+    vm.runInContext("renderInbox()", sandbox);
+    await settled();
+  }
+  assert.deepEqual(reads, ["p7"], "a read newer than the row isn't read again");
   assert.deepEqual(toasts, []);
 
-  console.log("ok: an Inbox the agent pages draws its first page's summaries, Show more reads the next page by its cursor, and opening a row reads its request whole once, again only when opened again after a failure");
+  console.log("ok: an Inbox the agent pages draws its first page's summaries, Show more reads the next page by its cursor, again if it is older than the list read, and opening a row reads its request whole once, again only when opened again after a failure or when its row's stamp moves");
 }
 
 /// Needs you with an Inbox read by pages (#3182): a request whose action waits for a sign-off

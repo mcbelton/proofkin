@@ -841,6 +841,12 @@ function settingWanted(key, read) {
   Promise.resolve().then(read).catch(() => {});
 }
 
+/** Whether setting `key`'s first read still waits for a page of settings to show (settingRead,
+ * #3182): opening one reads it then, so nothing else need read it again meanwhile. */
+function settingWaits(key) {
+  return ["settings", "start"].some((id) => listReads().has(`setting:${key}:${id}`));
+}
+
 /** Makes `old`, an element that holds only its words (a count's badge), say what `fresh`, drawn
  * from the latest, says: its attributes and words change in place, the element stays. */
 function sayInPlace(old, fresh) {
@@ -1378,6 +1384,21 @@ function keptAppend(path, list, items, order = null) {
   if (!entry || entry.answer === null) return null;
   entry.answer = { ...entry.answer, [list]: keptMerge(entry.answer[list], { added: items }, order) };
   return keptAnswer(entry);
+}
+
+/** Reads `ask`, a later page of the paged collection kept at `path` (#3182), for keptAppend:
+ * a page older than the copy (its `version` below the copy's), read before a change the copy
+ * already has, may hold rows changed or removed since, which no later change mends, so it is
+ * read again, at most `tries` times in all. */
+async function keptPage(path, ask, tries = 3) {
+  for (let i = 1; ; i += 1) {
+    // Read again, it isn't shared with a read begun before (api).
+    const page = await api(ask, i > 1 ? { answered: {} } : {});
+    const entry = keptReads().get(path);
+    const stale = entry && entry.version !== null && Number.isFinite(page?.version) && page.version < entry.version;
+    if (!stale) return page;
+    if (i >= tries) throw new Error("the list kept changing while its next page was read; try again");
+  }
 }
 
 /** Drops the copy kept of the collection at `path` (#3182): a page of a search or a filter no

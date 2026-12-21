@@ -245,7 +245,8 @@ mod tests {
 
     /// `GET /api/state` keeps the run links and pending automatic resumes (#1003): two calls
     /// with no run change between them read the runs once, and a run resumed, then saved,
-    /// between calls is in the next call's links, which `GET /api/runs` answers too.
+    /// between calls is in the next call's links, which `GET /api/runs` answers too, and
+    /// `GET /api/runs?lists=true` alone, without the saved runs (#3182).
     #[tokio::test]
     async fn the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved() {
         let root = tempfile::tempdir().unwrap();
@@ -302,6 +303,14 @@ mod tests {
         assert_eq!(runs["run_links"], links);
         assert_eq!(runs["auto_resumes"], json!([]));
         assert_eq!(reads(), before + 3);
+        // Asked for the lists alone (#3182), it answers them, with no saved run.
+        let query = serde_json::from_value(json!({ "lists": "true" })).unwrap();
+        let Json(only) = list_runs(State(s.clone()), Query(query)).await.unwrap();
+        assert_eq!(only["run_links"], links);
+        assert_eq!(only["auto_resumes"], json!([]));
+        assert_eq!(only["resuming"], json!([]));
+        assert!(only.get("runs").is_none(), "no saved run: {only}");
+        assert_eq!(reads(), before + 3, "the lists are kept");
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

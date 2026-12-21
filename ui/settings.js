@@ -604,9 +604,11 @@ function settingsApply(hash, focus = true) {
   if (!before.open && typeof loadRepoAccounts === "function") loadRepoAccounts().then(settingsRefresh, () => {});
   // So are the Inbox's handlers (#2188) and the assigned-work handler's settings (#2193):
   // another of the owner's tabs may have changed them. With Modified only ticked, the
-  // settings shown follow what they say.
+  // settings shown follow what they say. A setting whose first read waits for Settings to show
+  // is read by that as it opens (settingWaits, #3182), not again here.
+  const waits = (key) => typeof settingWaits === "function" && settingWaits(key);
   if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsLoaded, () => {});
-  if (!before.open && typeof loadInboxAssigned === "function") loadInboxAssigned().catch(() => {});
+  if (!before.open && typeof loadInboxAssigned === "function" && !waits("inbox-assigned")) loadInboxAssigned().catch(() => {});
   // So are the standing approvals (#2623): one may have been granted, used or revoked since.
   if (!before.open && typeof loadInboxStanding === "function") loadInboxStanding().catch(() => {});
   // So is the settings history (#2622): each card's last change.
@@ -615,7 +617,7 @@ function settingsApply(hash, focus = true) {
   if (!before.open && typeof loadDevices === "function") loadDevices().then(settingsRefresh, () => {});
   // Data and retention reads only what it shows and the page didn't read yet (#3182): the
   // stand-in's retention, not its log.
-  if (route.section === "data" && typeof loadStandinInfo === "function" && !standinState.info && !standinState.infoReading) {
+  if (route.section === "data" && typeof loadStandinInfo === "function" && !standinState.info && !standinState.infoReading && !waits("standin")) {
     loadStandinInfo().then(settingsRefresh, () => {});
   }
   const search = document.getElementById("settings-search");

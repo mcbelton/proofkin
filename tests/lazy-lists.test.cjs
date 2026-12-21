@@ -7,7 +7,8 @@
 // and an IntersectionObserver that tells a card it scrolled into view. Every request goes to a
 // fake agent that answers only the routes the cases expect; anything else fails.
 // - `pane`: a collapsed Tasks pane reads none of its Inbox, its evidence runs or the stand-in's
-//   lists, however often the page refreshes; opening the pane reads the Inbox once, the runs
+//   lists, however often the page refreshes, but a change of the runs reads what the task cards
+//   show of them (GET /api/runs?lists=true); opening the pane reads the Inbox once, the runs
 //   below it once they scroll into view, and the stand-in's card, in Settings, reads its lists
 //   only once it shows and is in view; on a phone's width a pane collapsed on a wider screen
 //   reads its Inbox once it shows;
@@ -194,6 +195,28 @@ async function paneCases() {
   // Laid out again with the pane still collapsed, still nothing.
   await layOut();
   assert.deepEqual(made(from, "/api/inbox", "/api/runs", "/api/standin/"), []);
+
+  // A change of the runs while their section is out of view reads what the task cards show of
+  // them, the run lists, and none of the saved runs (#3182).
+  const links = [{ id: "run-2", resumes: "run-1" }, { id: "run-1", resumed_by: ["run-2"] }];
+  const resuming = { id: "run-2", resumes: "run-1", plan: "p", step_outcomes: { work: "failed" } };
+  routes["GET /api/runs?lists=true"] = { resuming: [resuming], run_links: links, auto_resumes: [], run_superseded: [] };
+  const drawTasks = sandbox.renderTasks;
+  let drawn = 0;
+  // app.js's state, which the run lists are kept in, with a saved run and one that was resuming
+  // then, and loadRuns' count of reads.
+  const saved = { id: "run-1", steps_done: 1, step_outcomes: { work: "done" } };
+  const ended = { id: "run-0", resumes: "run-x", plan: "p", step_outcomes: {} };
+  Object.assign(sandbox, { state: { runs: [saved, ended] }, runListsRequest: 0, renderTasks: () => drawn++ });
+  await sandbox.liveRuns({ lists: true });
+  sandbox.renderTasks = drawTasks;
+  assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs?lists=true"], "only the run lists are read");
+  assert.deepEqual(JSON.parse(JSON.stringify(sandbox.state.runLinks)), links);
+  assert.deepEqual([...sandbox.state.runs].map((r) => r.id), ["run-1", "run-2"], "the saved runs stay, the resuming ones are new");
+  assert.equal(drawn, 1, "the task cards are drawn again with them");
+  delete sandbox.state;
+  delete sandbox.runListsRequest;
+  from = requests.length;
 
   // The pane opens: the Inbox is read, once, as it shows; the evidence runs, below it, and the
   // stand-in's card, in Settings, still read nothing.
