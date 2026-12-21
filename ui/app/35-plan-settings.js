@@ -599,7 +599,7 @@ async function lessonsPullAct(p, act, { ask, request, done, mark, key = null }) 
   try {
     const result = await api(...request);
     if (key) requestKey(key, true);
-    toast(typeof done === "function" ? done(result) : done);
+    toast(done instanceof Function ? done(result) : done);
   } catch (err) {
     refused = err.message;
   } finally {
