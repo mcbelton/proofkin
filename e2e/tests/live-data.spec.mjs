@@ -4,8 +4,8 @@
 // updates wait, and Resume shows what waited (WCAG 2.2.2). Rule 11: each says how fresh it is;
 // the stream lost, each says "Last seen …" under one "Reconnecting…" banner with the Lost
 // contact status and nothing turns Failed; the agent back, the banner goes; and a hidden tab
-// shown again reads the agent again. Both rules gate: a finding fails the test, naming the
-// rule, check, element and measurement (ux/live-data.mjs says each check).
+// shown again, after the agent changed, reads the agent again. Both rules gate: a finding fails
+// the test, naming the rule, check, element and measurement (ux/live-data.mjs says each check).
 import { test, expect } from "../ux/fixtures.mjs";
 import { describeFailures } from "../ux/run.mjs";
 import { classify, describeNotFailing } from "../ux/rules.mjs";

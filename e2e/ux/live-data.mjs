@@ -22,8 +22,8 @@
 //   lost-as-failed      lost contact shown as Failed: in the banner, in a part's stamp, or as
 //                       more Failed chips in a part than before
 //   banner-stays        the agent back, the banner or a "Last seen" stays
-//   hidden-return       a hidden tab shown again doesn't read the agent's state again, or doesn't
-//                       say "updated just now"
+//   hidden-return       a hidden tab shown again, after the agent changed meanwhile, doesn't
+//                       read the agent's state again, or doesn't say "updated just now"
 //
 // checkPause and checkStale open the page with its stream wrapped (watchLiveStream), so they can
 // bring it news and drop its stream; liveView reads what the page shows, and pauseFindings and
@@ -307,8 +307,21 @@ async function agentCall(agent, route) {
   return res.json();
 }
 
-/** Opens `agent`'s page with its stream wrapped, and Tasks shown, once its parts have said how
- * fresh they are (or 20 s passed). */
+/** Adds a skill to `agent` as the test, not as the page: the agent tells its pages' streams. */
+async function agentAddSkill(agent, name) {
+  const res = await fetch(`${agent.origin}/api/skills`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${agent.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name, text: `---\nname: ${name}\ndescription: Steps added while the page's tab was hidden.\n---\n\nCheck the page.\n`,
+    }),
+  });
+  if (!res.ok) throw new Error(`POST /api/skills: ${res.status}`);
+}
+
+/** Opens `agent`'s page with its stream wrapped, and Tasks shown with the evidence runs in view
+ * (they are read as they come into view, #3182), once its parts have said how fresh they are
+ * (or 20 s passed). */
 async function openLive(page, agent) {
   await page.addInitScript(watchLiveStream);
   await page.goto(agent.link);
@@ -317,6 +330,7 @@ async function openLive(page, agent) {
   if (await tab.isVisible()) await tab.click();
   const toggle = page.locator("#tasks-pane .pane-toggle");
   if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+  await page.locator("#runs-h").scrollIntoViewIfNeeded();
   return viewWhen(page, (v) => everyPart(v, (s) => LIVE.test(s)), 20000);
 }
 
@@ -382,8 +396,8 @@ async function setShown(page, shown) {
 
 /**
  * Rule 11 on `agent`'s page: drops its stream while the agent doesn't answer, lets the agent
- * answer again, then hides the tab for STALE_MS on the page's clock and shows it. Returns its
- * findings.
+ * answer again, then hides the tab for STALE_MS on the page's clock, the agent changing
+ * meanwhile, and shows it. Returns its findings.
  */
 export async function checkStale(page, agent) {
   const states = countRequests(page, "/api/state");
@@ -400,6 +414,9 @@ export async function checkStale(page, agent) {
   const back = await viewWhen(page, (v) => !v.banners.length && everyPart(v, (s) => LIVE.test(s)), 30000);
 
   await setShown(page, false);
+  // The agent changes while the tab is hidden: a tab that missed nothing reads nothing again
+  // as it is shown (#3182), and one that missed this reads the agent's state again.
+  await agentAddSkill(agent, `hidden-tab-${Date.now()}`);
   await page.clock.fastForward(STALE_MS);
   const stale = await view(page);
   const readBefore = states.n;

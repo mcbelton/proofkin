@@ -697,7 +697,11 @@ function inboxShown() {
  * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). While the tasks pane
  * is hidden, a live update reads nothing: it waits until the pane shows (#3182). */
 async function loadInbox({ live = false, retry = false } = {}) {
-  if (live && typeof readWhenShown === "function" && !readWhenShown("inbox", $("#tasks-pane"), inboxReread)) return;
+  if (live && typeof readWhenShown === "function" && !readWhenShown("inbox", $("#tasks-pane"), inboxReread)) {
+    // The address #inbox waits for the panel: it shows the tasks pane, which reads it.
+    if (inboxState.showPending) inboxShowFromHash();
+    return;
+  }
   const seq = ++inboxState.seq;
   let timer = null;
   if (retry) {
@@ -5661,20 +5665,28 @@ function initInbox() {
 /** The address #inbox brings the panel into view at any width: the tasks pane's tab on a
  * narrow screen, that pane expanded and not behind another maximized one, the panel's card
  * open, and its heading focused. The panel shows once the Inbox loads, so until then the
- * address waits for it. */
+ * address waits for it; an Inbox read put off while the tasks pane doesn't show (#3182) is
+ * read as the address shows that pane. */
 function inboxShowFromHash() {
   if (typeof location === "undefined" || location.hash !== "#inbox") return;
   const panel = $("#inbox-panel");
   inboxState.showPending = !panel || panel.hidden;
-  if (inboxState.showPending) return;
-  if (typeof setLayout === "function") {
-    let next = paneLayout;
-    if (next.tab !== "right") next = layoutTab(next, "right");
-    if (next.right.collapsed) next = layoutToggle(next, "right");
-    if (next.maximized && next.maximized !== "right") next = layoutMaximize(next, next.maximized);
-    if (next.cards.includes("inbox")) next = layoutToggleCard(next, "inbox");
-    if (next !== paneLayout) setLayout(next);
+  if (inboxState.showPending) {
+    if (panel && typeof listReads === "function" && listReads().has("inbox")) inboxShowPane();
+    return;
   }
+  inboxShowPane();
   panel.scrollIntoView?.({ block: "start" });
   $("#inbox-h").focus();
+}
+
+/** Shows the tasks pane and the Inbox's card in it, for the address #inbox. */
+function inboxShowPane() {
+  if (typeof setLayout !== "function") return;
+  let next = paneLayout;
+  if (next.tab !== "right") next = layoutTab(next, "right");
+  if (next.right.collapsed) next = layoutToggle(next, "right");
+  if (next.maximized && next.maximized !== "right") next = layoutMaximize(next, next.maximized);
+  if (next.cards.includes("inbox")) next = layoutToggleCard(next, "inbox");
+  if (next !== paneLayout) setLayout(next);
 }

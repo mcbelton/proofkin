@@ -198,19 +198,40 @@ const DIGEST = { period: "away", digest: null, notices: null, daily: false, last
 /** The paths this file answers. */
 const MESSAGES_PATH = /^\/api\/standin\/(queue|log|digest)(\/|$)/;
 
+/** The entries of `log` that the query `query` keeps, as src/ui/standin_pages.rs keeps them:
+ * those of a `decision` it names (comma-separated), with each of the words of `q`, case aside,
+ * in who asked (name or ID), where (the place's name or ID) or the question. */
+function logKept(log, query) {
+  const decisions = query.get("decision")?.split(",").map((d) => d.trim()).filter(Boolean) ?? [];
+  const words = (query.get("q") ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  return log.filter((entry) => {
+    if (decisions.length && !decisions.includes(entry.decision)) return false;
+    const text = [entry.asker?.name, entry.asker?.id, entry.chat_name, entry.where, entry.question_shown ?? entry.question]
+      .filter((field) => typeof field === "string").join("\n").toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+}
+
 /**
- * What the agent answers `method` `path` with `body`, as src/ui/standin.rs does, from `state`,
- * which the actions change: { status, json }. Each write is recorded in `state.writes`; a write
- * this file doesn't know is refused (404), so a test sees it.
+ * What the agent answers `method` `path` (with the query `query`) with `body`, as
+ * src/ui/standin.rs does, from `state`, which the actions change: { status, json }. Each write is
+ * recorded in `state.writes`; a write this file doesn't know is refused (404), so a test sees it.
+ * The log, asked with a `decision` or a search (`q`), answers the messages they keep and how
+ * many (`total`), as the agent filters and searches it (#3182): all of them at once, with no
+ * next page, each whole, so Show more shows the next 20 of them without reading again.
  */
-export function answerMessages(state, method, path, body) {
+export function answerMessages(state, method, path, body, query = new URLSearchParams()) {
   const now = AT + 60 * MINUTE;
   const secs = Math.floor(now / 1000);
   if (method !== "GET") state.writes.push({ method, path, body });
   if (method === "GET") {
     if (path === "/api/standin/queue") return { status: 200, json: { queue: queueOf(state), reactions: [] } };
     if (path === "/api/standin/log") {
-      return { status: 200, json: { log: state.log, since: null, retention: { days: 30, shown: "30 days" }, queue_days: 7 } };
+      const log = query.has("decision") || query.has("q") ? logKept(state.log, query) : state.log;
+      return {
+        status: 200,
+        json: { log, total: log.length, next: null, since: null, retention: { days: 30, shown: "30 days" }, queue_days: 7 },
+      };
     }
     if (path === "/api/standin/digest") return { status: 200, json: DIGEST };
   }
@@ -281,11 +302,11 @@ export async function routeMessages(page, state = messagesState()) {
   });
   await page.route((url) => MESSAGES_PATH.test(url.pathname), async (route) => {
     const request = route.request();
-    const { pathname } = new URL(request.url());
+    const { pathname, searchParams } = new URL(request.url());
     const gate = state.gates?.get(`${request.method()} ${pathname}`);
     if (gate) await gate;
     const data = request.postData();
-    const { status, json } = answerMessages(state, request.method(), pathname, data ? JSON.parse(data) : undefined);
+    const { status, json } = answerMessages(state, request.method(), pathname, data ? JSON.parse(data) : undefined, searchParams);
     await route.fulfill({ status, json });
   });
   return state;

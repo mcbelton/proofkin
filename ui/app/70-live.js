@@ -350,9 +350,18 @@ function liveSkills() {
   return shows.some(Boolean) ? read() : null;
 }
 
-/** The schedules, read while they are in view (#3182). */
+/** The schedules, read while they are in view, or once Get started shows, whose Set up more
+ * says whether any is set up (#3182). Null while the read waits. */
 function liveSchedules() {
-  return readShown("schedules", $("#schedules-h")?.closest("section"), loadSchedules, true);
+  const places = [["schedules", $("#schedules-h")?.closest("section"), true]];
+  const start = $("#start");
+  if (start) places.push(["schedules-start", start]);
+  const read = () => {
+    for (const [key] of places) listReads().delete(key);
+    return loadSchedules();
+  };
+  const shows = places.map(([key, node, inView]) => readWhenShown(key, node, read, inView));
+  return shows.some(Boolean) ? read() : null;
 }
 
 let events = null;

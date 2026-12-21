@@ -159,6 +159,12 @@ test.describe("connections to the agent", () => {
       await expect(feed).toBeVisible();
       await expect(feed).toContainText("Can you review the session store after lunch?");
       await expect.poll(() => openStreams(page)).toEqual(["/api/events"]);
+      // The Skills list is read once it is in view (#3182): the tab shows it before it's hidden.
+      const toggle = page.locator("#tasks-pane .pane-toggle");
+      if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+      await page.locator("#skills-box").scrollIntoViewIfNeeded();
+      await expect(page.locator("#skills-summary")).toHaveText(/^Skills \(\d+\)$/);
+      await expect(feed).toBeVisible();
 
       await setShown(page, false);
       await expect.poll(() => openStreams(page), { message: "a hidden tab's streams" }).toEqual([]);

@@ -1921,10 +1921,10 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   a task, a running time, or the runs read again) while the event stream brings news, or
   Resume doesn't show what waited (rule 5); or a live part's stamp doesn't say "Live · updated
   …", still says "just now" long after the page last heard from the agent, or, a hidden tab
-  shown again, doesn't read the agent again; when the event stream drops, a part doesn't keep
-  its cards and say "Last seen …" under one "Reconnecting…" banner with the Lost contact
-  status, lost contact shows as Failed, or the banner doesn't clear when the agent is back
-  (rule 11; `e2e/ux/live-data.mjs`, in the `live-data` project below).
+  shown again after the agent changed, doesn't read the agent again; when the event stream
+  drops, a part doesn't keep its cards and say "Last seen …" under one "Reconnecting…" banner
+  with the Lost contact status, lost contact shows as Failed, or the banner doesn't clear when
+  the agent is back (rule 11; `e2e/ux/live-data.mjs`, in the `live-data` project below).
 
 The checks are rules of #2565 ([e2e/ux/rules.mjs](../e2e/ux/rules.mjs)): axe's WCAG 2.2 AA and
 best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, the pause for
@@ -2756,7 +2756,8 @@ follow them yet:
 - **A part that isn't shown reads nothing.** A collapsed pane, a closed dialog and a card out
   of view make no request. With the tasks pane collapsed, there is no request for the Inbox,
   the stand-in's log, queue or digest, or the runs until it is opened. The health, schedules,
-  ideas, skills and evidence runs cards are read as they scroll into view. When a list is
+  ideas, skills and evidence runs cards are read as they scroll into view (the schedules also
+  once **Get started** shows, whose **Set up more** says whether any is set up). When a list is
   opened, it reads its first page with `total`: the Inbox 50 requests, the stand-in's
   messages 20 and the feed 30 (in `/api/state`), each with a **Show more** that sends the
   page's `next` as `cursor` (the feed also reads its next page as it is scrolled to its top).
