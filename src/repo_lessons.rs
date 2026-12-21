@@ -74,11 +74,11 @@ mod scope;
 
 pub use merge::{Following, GRACE, MergeMode, approve, deps_on, hold, mode_of, set_deps, set_mode};
 pub(crate) use merge::{Readiness, merge_hold};
-pub(crate) use proposals::audit as audit_repo;
 pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
     line_of, listing, repair_now, set_on, tend_all,
 };
+pub(crate) use proposals::{audit as audit_repo, scheduled, tend_scheduled};
 pub(crate) use repair::request as repair_request;
 pub use repair::{
     AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
@@ -814,22 +814,28 @@ impl Github for Account {
             Some(readiness) => return Ok(readiness),
             None => {}
         }
-        let repair = |why: &str| {
+        let id = pr["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("GitHub didn't identify the pull request")?;
+        let changes_requested = self
+            .creds
+            .changes_requested(&repo.slug, pull.number)
+            .await?;
+        // A review submitted before CI started waits for it, as one during CI does.
+        let ci_starting = Readiness::before_repair(pr);
+        let repair = |threads| {
             Readiness::Repair(repair::Needs {
                 head: head.clone(),
-                why: why.to_owned(),
+                threads,
+                changes_requested,
                 failing: failing.clone(),
             })
         };
-        if self
-            .creds
-            .changes_requested(&repo.slug, pull.number)
-            .await?
-        {
-            return Ok(repair("a review asks for changes"));
-        }
-        if failing.is_some() {
-            return Ok(repair(crate::github::CHECKS_FAILED));
+        if (changes_requested || failing.is_some()) && ci_starting.is_none() {
+            return Ok(repair(
+                crate::pulls::reviews::open_thread_count(&self.creds, id).await?,
+            ));
         }
         // Its head must hold the boss's last commit on it, as a plan's must hold the signed
         // work: one opened before the boss kept its commit holds its base.
@@ -838,7 +844,6 @@ impl Github for Account {
         } else {
             &pull.commit
         };
-        let id = pr["id"].as_str().unwrap_or_default().to_owned();
         let pr = PullRef {
             number: pull.number,
             url: pull.url.clone(),
@@ -866,13 +871,9 @@ impl Github for Account {
             // An open review thread a repair answers; failed checks, a head that isn't clean:
             // not ready, in its words.
             Err(error) => {
-                let threads = !head.is_empty()
-                    && !id.is_empty()
-                    && crate::pulls::reviews::has_open_thread(&self.creds, &repo.slug, &id, false)
-                        .await
-                        .unwrap_or(false);
-                if threads {
-                    repair("an open review thread needs to be resolved")
+                let threads = crate::pulls::reviews::open_thread_count(&self.creds, id).await?;
+                if !head.is_empty() && threads > 0 {
+                    ci_starting.unwrap_or_else(|| repair(threads))
                 } else if let Some(wait) = own_failed
                     && format!("{error:#}") == crate::github::CHECKS_FAILED
                 {
@@ -1055,7 +1056,7 @@ async fn after_run(
         name: run.boss.clone(),
         id: run.boss_id.clone(),
     };
-    // Repairs wait for the web UI's hourly look, which has the agent's peers (#2816).
+    // The web UI's look has the agent's peers for repairs (#2816).
     proposals::tend_each(github, None, profile, &boss, now, notice, notice).await;
     Ok(())
 }
@@ -1899,6 +1900,14 @@ struct Store {
     rejected: Vec<Rejected>,
 }
 
+/// A plan can open, replace or close a pull between the web UI's scheduled looks.
+pub(crate) static PULLS_CHANGED: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(()));
+
+pub(crate) fn open_pull(profile: &Profile, repo: &Repo) -> Result<Option<LessonsPull>> {
+    Ok(scheduled(profile, repo, crate::runs::unix_now())?.0)
+}
+
 impl Store {
     fn path(profile_dir: &Path, repo: &Repo) -> Result<PathBuf> {
         crate::profile::validate_name(&repo.name).context("invalid folder name")?;
@@ -1931,8 +1940,13 @@ impl Store {
         let path = Self::path(profile_dir, repo)?;
         let _lock = FileLock::acquire(&path)?;
         let mut store = Self::read(profile_dir, repo)?;
+        let open = |s: &Self| s.pull.as_ref().filter(|_| !s.off).map(|p| p.number);
+        let before = open(&store);
         let result = edit(&mut store);
         write_atomic(&path, &serde_json::to_vec_pretty(&store)?)?;
+        if open(&store) != before {
+            PULLS_CHANGED.send_replace(());
+        }
         Ok(result)
     }
 
@@ -2224,21 +2238,24 @@ mod tests {
                         },
                     ))
                 }
-                Some(why @ ("failing" | "threads")) => Readiness::Repair(super::repair::Needs {
-                    head: self.branch(&pull.branch).unwrap_or_default(),
-                    why: if why == "failing" {
-                        "failed GitHub checks need to be fixed".into()
-                    } else {
-                        "an open review thread needs to be resolved".into()
-                    },
-                    failing: self
-                        .failing_checks
-                        .lock()
-                        .unwrap()
-                        .get(&pull.number)
-                        .filter(|_| why == "failing")
-                        .cloned(),
-                }),
+                Some(why @ ("failing" | "threads" | "two threads")) => {
+                    Readiness::Repair(super::repair::Needs {
+                        head: self.branch(&pull.branch).unwrap_or_default(),
+                        threads: match why {
+                            "threads" => 1,
+                            "two threads" => 2,
+                            _ => 0,
+                        },
+                        changes_requested: false,
+                        failing: self
+                            .failing_checks
+                            .lock()
+                            .unwrap()
+                            .get(&pull.number)
+                            .filter(|_| why == "failing")
+                            .cloned(),
+                    })
+                }
                 _ => Readiness::Waiting("waiting for GitHub checks to finish".into()),
             })
         }

@@ -3915,8 +3915,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .merge-hold .btn { margin-left: auto; }
 .merge-hold .row-actions { margin-left: auto; }
 .merge-hold .row-actions .btn { margin-left: 0; }
-/* A lessons pull request's repair (#2816): its lines under the row's, each a whole line. */
-.merge-hold .lessons-repair-line { flex-basis: 100%; }
+#lessons-pulls .row-actions { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+#lessons-pulls :is(.lessons-wait, .lessons-repair-line, .form-error) { flex-basis: 100%; overflow-wrap: anywhere; }
 /* Address now's worker picker (#2854): one worker a line, what it misses beside its name. Its
    form sits in a wrapper, so that picking a worker isn't a change guardDialog asks to discard. */
 .lessons-repair-workers { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }

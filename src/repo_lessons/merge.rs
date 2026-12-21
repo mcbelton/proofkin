@@ -1,5 +1,5 @@
 //! Merging a repository's lessons pull request (#2462). [`super::proposals::tend`] follows the
-//! open one, hourly and after each run, and the boss merges it itself, as it merges a plan's
+//! open one, on GitHub events, timed looks and after each run, and merges it as it merges a plan's
 //! pull request, once all of these hold:
 //!
 //! - it is ready: its base is still the repository's branch, its required checks passed on its
@@ -59,8 +59,11 @@ const OTHER_EVIDENCE: &str = "its evidence names more than its lesson's evidence
 /// Why the boss doesn't merge a lessons pull request of a repository whose merge is off.
 const OFF: &str = "left to you: the boss doesn't merge this repository's lessons pull requests \
                    (merge off)";
-/// What a lessons pull request waits for while the boss asks its owner.
-const ASKING: &str = "ready: waiting for you to approve its merge";
+const CHECKING: &str = "waiting for GitHub checks to finish";
+const CI_STARTING: &str = "waiting for GitHub checks to start";
+const RECHECK: &str = "waiting for the boss to check GitHub again";
+const ASKING: &str = "ready: waiting for your approval";
+const APPROVED: &str = "approved: the boss checks it again before merging";
 /// What a lessons pull request waits for during its grace period.
 const GRACING: &str = "ready: the boss merges it once it has been ready for an hour, unless \
                        you hold or close it";
@@ -119,7 +122,11 @@ pub fn set_mode(
             following.ready = None;
             following.asking = None;
             following.approved = None;
-            following.waiting = None;
+            if mode == MergeMode::Off {
+                following.waiting = Some(OFF.into());
+            } else if !following.needs_repair() {
+                following.waiting = Some(RECHECK.into());
+            }
             following.told = None;
         }
         changed
@@ -209,7 +216,21 @@ impl Readiness {
         {
             return Some(Self::Outdated(None));
         }
+        // The shared unattended check reports open threads before pending CI. A review
+        // submitted during CI shouldn't send a worker until the head's checks finish, nor a
+        // failed check while another still runs.
+        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        if crate::pulls::ci_running(rollup) {
+            return Some(Self::Waiting(CHECKING.into()));
+        }
         None
+    }
+
+    /// Why lessons pull request `pr` waits rather than going to a repair round: no check other
+    /// than the boss's own `proofkin` status started on its head yet, so a review submitted
+    /// before CI starts doesn't send a worker either. None once CI started.
+    pub(crate) fn before_repair(pr: &serde_json::Value) -> Option<Self> {
+        (!crate::pulls::ci_started(pr)).then(|| Self::Waiting(CI_STARTING.into()))
     }
 
     /// The head whose CI failed, and the checks GitHub names failing on it, when it says so.
@@ -254,9 +275,37 @@ pub struct Following {
 }
 
 impl Following {
+    pub(super) fn opened() -> Self {
+        Self {
+            waiting: Some(CHECKING.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Older records may have no reason until the first look, or still say to approve
+    /// after the owner held or approved the pull request.
+    pub(super) fn reason(&self) -> String {
+        if let Some(who) = &self.held {
+            return format!("held by {who} until released");
+        }
+        if self.asking.is_some() {
+            return if self.approved == self.asking {
+                APPROVED
+            } else {
+                ASKING
+            }
+            .into();
+        }
+        self.waiting
+            .as_deref()
+            .filter(|why| !why.trim().is_empty())
+            .unwrap_or(CHECKING)
+            .to_owned()
+    }
+
     /// Whether the boss found it needs a repair when it last looked (#2889).
     pub fn needs_repair(&self) -> bool {
-        self.waiting.is_some() && self.waiting == self.repairing
+        self.held.is_none() && self.waiting.is_some() && self.waiting == self.repairing
     }
 }
 
@@ -304,6 +353,14 @@ pub fn hold(profile: &Profile, repo: &Repo, held: bool, by: &By, from: &str) -> 
                 following.ready = None;
                 following.asking = None;
                 following.approved = None;
+                following.waiting = Some(following.reason());
+            } else if was {
+                let reason = if store.merge == MergeMode::Off {
+                    OFF
+                } else {
+                    RECHECK
+                };
+                following.waiting = Some(reason.into());
             }
             (was != held).then(|| pull.url.clone())
         })
@@ -339,6 +396,7 @@ pub fn approve(profile: &Profile, repo: &Repo, head: &str, by: &By, from: &str) 
             return Some(Err(asking));
         }
         pull.following.approved = Some(asking.clone());
+        pull.following.waiting = Some(APPROVED.into());
         Some(Ok((pull.url.clone(), asking)))
     })?;
     let (url, head) = match asked {
@@ -440,6 +498,15 @@ impl Follow<'_> {
             (self.github, self.profile, self.repo, self.pull, self.now);
         let follow = self;
         if let Readiness::Waiting(why) = readiness {
+            let why = match &pull.repair {
+                Some(r) if why.starts_with("waiting for GitHub checks") => match r.state {
+                    super::RepairState::Assigned | super::RepairState::Running => {
+                        format!("repair round {} on {}: {why}", r.round, r.worker)
+                    }
+                    _ => format!("repaired head: {why}"),
+                },
+                _ => why,
+            };
             follow.wait(why)?;
             return Ok(Followed::default());
         }
@@ -1032,7 +1099,7 @@ impl Follow<'_> {
             at_unix: now,
             lessons: kept,
             commit: resolved.to_owned(),
-            following: Following::default(),
+            following: Following::opened(),
             repair: None,
         };
         let old = pull.number;
@@ -1120,11 +1187,16 @@ impl Follow<'_> {
         why: &str,
     ) -> Result<Followed> {
         let (repo, pull) = (self.repo, self.pull);
-        let merged = self
-            .github
-            .merge(repo, pull, id, head)
-            .await
-            .with_context(|| format!("merging {}", pull.url))?;
+        self.ready_waiting("merging")?;
+        let merged = match self.github.merge(repo, pull, id, head).await {
+            Ok(merged) => merged,
+            Err(error) => {
+                self.ready_waiting(
+                    "merge not confirmed: waiting for the boss to check GitHub again",
+                )?;
+                return Err(error).with_context(|| format!("merging {}", pull.url));
+            }
+        };
         if !merged {
             // The base branch's rules require GitHub's merge queue, which merges it (#2496).
             self.ready_waiting("in GitHub's merge queue")?;
@@ -1924,6 +1996,7 @@ mod tests {
             .unwrap();
         assert!(!card.asking, "approved, it asks no more");
         assert_eq!(card.asked, None);
+        assert_eq!(card.waiting.as_deref(), Some(APPROVED));
         let approval = origins(&g).last().unwrap().origin.clone().unwrap();
         assert!(
             approval.starts_with(&format!(
@@ -2088,11 +2161,19 @@ mod tests {
         assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
         let following = open_pull(&g).unwrap().following;
         assert_eq!(following.held.as_deref(), Some("alice"));
+        assert_eq!(
+            following.waiting.as_deref(),
+            Some("held by alice until released")
+        );
         assert_eq!(following.ready, None);
 
         // Released, its grace period starts again; its owner sets ask meanwhile, so it doesn't
         // merge, and the boss asks next time.
         assert!(hold(&g.profile, &g.repo, false, &owner(), "the web UI").unwrap());
+        assert_eq!(
+            open_pull(&g).unwrap().following.waiting.as_deref(),
+            Some(RECHECK)
+        );
         assert!(tend_stored(&g, &github, now + GRACE).await.is_empty());
         let (profile, repo) = (g.profile.clone(), g.repo.clone());
         github.meanwhile(move || {
@@ -2171,6 +2252,10 @@ mod tests {
         assert!(store.rejected.is_empty(), "{:?}", store.rejected);
         let open = store.pull.unwrap();
         assert_eq!(open.url, next);
+        assert_eq!(
+            open.following.waiting.as_deref(),
+            Some("waiting for GitHub checks to finish")
+        );
         assert_eq!(open.lessons.len(), 5);
         let reopened = github.opened()[1].clone();
         let skill = run_git(
@@ -2372,6 +2457,81 @@ mod tests {
         ] {
             assert_eq!(fails(&line, &lesson), Some(OTHER_EVIDENCE), "{line}");
         }
+    }
+
+    #[test]
+    fn a_review_during_pending_checks_waits_until_the_checks_finish() {
+        let pr = |state| {
+            serde_json::json!({
+                "state": "OPEN", "baseRefName": "main", "reviewDecision": "CHANGES_REQUESTED",
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": state}}}]}
+            })
+        };
+        assert_eq!(
+            Readiness::before_reviews(&pr("PENDING"), "main"),
+            Some(Readiness::Waiting(
+                "waiting for GitHub checks to finish".into()
+            ))
+        );
+        for state in ["SUCCESS", "FAILURE"] {
+            assert_eq!(Readiness::before_reviews(&pr(state), "main"), None);
+        }
+        // One check failed while another still runs: the worker waits for every result. A
+        // failed run whose re-run still runs hasn't finished either; one a re-run passed has.
+        let run = |name: &str, status: &str, conclusion: &str| serde_json::json!({"name": name, "status": status, "conclusion": conclusion});
+        let rollup = |nodes: serde_json::Value| {
+            serde_json::json!({
+                "state": "OPEN", "baseRefName": "main",
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+                    "state": "FAILURE", "contexts": {"nodes": nodes}
+                }}}]}
+            })
+        };
+        let failed = run("lint", "COMPLETED", "FAILURE");
+        for nodes in [
+            serde_json::json!([failed.clone(), run("test", "IN_PROGRESS", "")]),
+            serde_json::json!([failed.clone(), run("lint", "QUEUED", "")]),
+        ] {
+            assert_eq!(
+                Readiness::before_reviews(&rollup(nodes), "main"),
+                Some(Readiness::Waiting(CHECKING.into()))
+            );
+        }
+        let rerun_passed = serde_json::json!([failed.clone(), run("lint", "COMPLETED", "SUCCESS")]);
+        assert_eq!(
+            Readiness::before_reviews(&rollup(rerun_passed), "main"),
+            None
+        );
+        let all_done = serde_json::json!([failed, run("test", "COMPLETED", "SUCCESS")]);
+        assert_eq!(Readiness::before_reviews(&rollup(all_done), "main"), None);
+    }
+
+    #[test]
+    fn a_review_before_ci_starts_waits_for_it_instead_of_a_repair() {
+        let head = "a".repeat(40);
+        let pr = |rollup: serde_json::Value| {
+            serde_json::json!({
+                "state": "OPEN", "baseRefName": "main", "headRefOid": head,
+                "reviewDecision": "CHANGES_REQUESTED",
+                "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": rollup}}]}
+            })
+        };
+        let starting = Some(Readiness::Waiting(CI_STARTING.into()));
+        let own = |state: &str| {
+            serde_json::json!({
+                "state": state, "contexts": {"nodes": [{"context": "proofkin", "state": state}]}
+            })
+        };
+        for rollup in [serde_json::Value::Null, own("SUCCESS"), own("FAILURE")] {
+            let pr = pr(rollup);
+            assert_eq!(Readiness::before_reviews(&pr, "main"), None, "{pr}");
+            assert_eq!(Readiness::before_repair(&pr), starting, "{pr}");
+        }
+        let started = pr(serde_json::json!({
+            "state": "SUCCESS",
+            "contexts": {"nodes": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+        }));
+        assert_eq!(Readiness::before_repair(&started), None);
     }
 
     #[test]

@@ -274,7 +274,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
                 branch: pull.branch.clone(),
                 file: pull.file.clone(),
                 at_unix: pull.at_unix,
-                waiting: following.waiting.clone(),
+                waiting: Some(following.reason()),
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
@@ -613,8 +613,18 @@ pub(super) fn lesson_said(line: &str) -> &str {
 /// Whether linked repository `repo` has its lessons on and, at `now`, a lessons pull request
 /// open or lessons due to be proposed: tending it may ask GitHub something.
 fn pending(profile: &Profile, repo: &Repo, now: u64) -> bool {
-    Store::read(&profile.dir, repo)
-        .is_ok_and(|store| !store.off && (store.pull.is_some() || due(&store.lessons, now)))
+    scheduled(profile, repo, now).is_ok_and(|(pull, draft)| pull.is_some() || draft)
+}
+
+/// What the web UI follows, and whether its draft clock has work to do.
+pub(crate) fn scheduled(
+    profile: &Profile,
+    repo: &Repo,
+    now: u64,
+) -> Result<(Option<LessonsPull>, bool)> {
+    let store = Store::read(&profile.dir, repo)?;
+    let draft = !store.off && store.pull.is_none() && due(&store.lessons, now);
+    Ok((store.pull.filter(|_| !store.off), draft))
 }
 
 /// Whether one of the repositories linked to `profile` (`repos`) is [`pending`] at `now`.
@@ -632,7 +642,7 @@ fn due(waiting: &[Lesson], now: u64) -> bool {
 }
 
 /// Tends the development lessons of each repository linked to `profile` (see [`tend`]) with
-/// its GitHub account, as `by`: the web UI does every hour, with its agent's peers as the
+/// its GitHub account, as `by`, with its agent's peers as the
 /// `workers` that repair lessons pull requests (see [`super::repair`]). Nothing is asked of
 /// GitHub unless a repository with lessons on has a lessons pull request open or lessons due.
 /// What happened goes to `notice`, and what went wrong to `failed`.
@@ -743,31 +753,72 @@ pub(super) async fn tend_with(
     now: u64,
 ) -> Result<Vec<String>> {
     Ok(
-        tend_asked(github, workers, profile, repo, by, mode, None, now)
+        tend_scoped(github, workers, profile, repo, by, Tend::All(mode), now)
             .await?
             .0,
     )
 }
 
-/// [`tend_with`], with the repair round its owner `asked` for now of its lessons pull request
-/// numbered as it says, if any (#2889): what it said, and what became of their ask, when its
-/// lessons pull request was followed to a repair. An ask follows only that pull request, while
-/// it is still the open one: it opens none.
-#[allow(clippy::too_many_arguments)]
-async fn tend_asked(
+/// Only a full tend (after a plan) can both close one pull and propose the next.
+pub(super) enum Tend<'a> {
+    All(MergeMode),
+    Draft,
+    Pull(u64),
+    Repair(u64, &'a RepairAsk),
+}
+
+/// The UI's two independent clocks: check just this pull, or propose due lessons.
+pub(crate) async fn tend_scheduled(
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    workers: &dyn Workers,
+    number: Option<u64>,
+) -> Result<Vec<String>> {
+    // The owner may have unlinked or replaced the folder since the timer was set.
+    if !RepoStore::load(&profile.repos_path())?.repos.contains(repo) {
+        return Ok(Vec::new());
+    }
+    let cli = crate::repo_account::Cli::gh();
+    let creds = crate::repo_account::github_for(profile, &repo.host, &repo.slug, &cli).await?;
+    let scope = number.map_or(Tend::Draft, Tend::Pull);
+    let github = Account::new(creds);
+    let (said, _) = tend_scoped(
+        &github,
+        Some(workers),
+        profile,
+        repo,
+        by,
+        scope,
+        crate::runs::unix_now(),
+    )
+    .await?;
+    Ok(said)
+}
+
+/// [`tend_with`], limited to `scope`, with the outcome of a repair its owner asked for (#2889).
+pub(super) async fn tend_scoped(
     github: &dyn Github,
     workers: Option<&dyn Workers>,
     profile: &Profile,
     repo: &Repo,
     by: &By,
-    mode: MergeMode,
-    asked: Option<(u64, &RepairAsk)>,
+    scope: Tend<'_>,
     now: u64,
 ) -> Result<(Vec<String>, Option<Answer>)> {
     let _one = TENDING.lock().await;
     let store = Store::read(&profile.dir, repo)?;
     // Checked once no other tending runs: one may have followed the pull request it asks about
     // to its end, or opened another, meanwhile.
+    let (mode, asked) = match scope {
+        Tend::All(mode) => (mode, None),
+        Tend::Draft if store.pull.is_some() => return Ok((Vec::new(), None)),
+        Tend::Pull(number) if store.pull.as_ref().is_none_or(|pull| pull.number != number) => {
+            return Ok((Vec::new(), None));
+        }
+        Tend::Draft | Tend::Pull(_) => (store.merge, None),
+        Tend::Repair(number, ask) => (store.merge, Some((number, ask))),
+    };
     if let Some((number, _)) = asked {
         let why = if store.off {
             Some(format!("development lessons are off for {}", repo.slug))
@@ -833,7 +884,9 @@ async fn tend_asked(
         super::repair::closed(&pull, workers);
         said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
     }
-    said.extend(propose(github, profile, repo, by, now).await?);
+    if matches!(scope, Tend::All(_) | Tend::Draft) {
+        said.extend(propose(github, profile, repo, by, now).await?);
+    }
     Ok((said, answer))
 }
 
@@ -847,7 +900,7 @@ fn refused(why: String) -> Answer {
 
 /// Runs one repair round of linked repository `repo`'s open lessons pull request `number` now,
 /// as its owner `owner` asked from `from` (#2889, see [`super::repair`]), with the boss's
-/// GitHub account, as `boss`, and `workers`: the boss follows it first, as it does every hour,
+/// GitHub account, as `boss`, and `workers`: the boss follows it first, as at a scheduled look,
 /// and the round starts only while it needs a repair and none runs. What the boss said, and
 /// what became of the ask; a round that starts is audited.
 #[allow(clippy::too_many_arguments)]
@@ -883,15 +936,13 @@ pub(super) async fn repair_now_with(
     from: &str,
     now: u64,
 ) -> Result<(Vec<String>, Answer)> {
-    let merge = Store::read(&profile.dir, repo)?.merge;
-    let (said, answer) = tend_asked(
+    let (said, answer) = tend_scoped(
         github,
         Some(workers),
         profile,
         repo,
         boss,
-        merge,
-        Some((number, asked)),
+        Tend::Repair(number, asked),
         now,
     )
     .await?;
@@ -1184,7 +1235,7 @@ async fn propose(
         at_unix: now,
         lessons: chosen,
         commit: commit.clone(),
-        following: Following::default(),
+        following: Following::opened(),
         repair: None,
     };
     let n = pull.lessons.len();

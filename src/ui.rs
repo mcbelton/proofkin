@@ -818,6 +818,7 @@ fn peer_usage_json(
 
 struct Shared {
     agent: Agent,
+    lessons: repo_lessons::Schedule,
     trust_edits: Mutex<()>,
     listed_peers: Mutex<PeerListing>,
     can_invite: bool,
@@ -2041,6 +2042,7 @@ async fn start_inner(
     let versions_dir = info.profile.dir.join("collection-versions");
     let shared = Arc::new_cyclic(|me| Shared {
         agent,
+        lessons: repo_lessons::Schedule::new(),
         trust_edits: Mutex::new(()),
         listed_peers: Mutex::default(),
         can_invite: invites.is_some() && info.profile.config.owner.is_none(),
@@ -2906,6 +2908,10 @@ async fn start_inner(
             put(repo_lessons::hold_lessons),
         )
         .route("/api/lessons/pulls", get(repo_lessons::lessons_pulls))
+        .route(
+            "/api/lessons/pulls/check",
+            post(repo_lessons::check_lessons_pull),
+        )
         .route(
             "/api/lessons/pulls/{number}/repair",
             post(repo_lessons::repair_lessons_pull),

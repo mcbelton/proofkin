@@ -535,6 +535,22 @@ pub(crate) async fn has_open_thread(
     has_open_thread_matching(creds, slug, id, writer_only, |_| true).await
 }
 
+/// All unresolved review threads, including those past the first page.
+pub(crate) async fn open_thread_count(creds: &GithubCredentials, id: &str) -> Result<usize> {
+    let api = GhApi::new(creds.clone());
+    let mut cursor = None;
+    let mut open = 0;
+    loop {
+        let threads: Page<ThreadNode> =
+            page(&api, id, cursor.as_deref(), THREADS, "reviewThreads").await?;
+        open += threads.nodes.iter().filter(|t| !t.is_resolved).count();
+        cursor = threads.page_info.next(cursor.as_deref())?;
+        if cursor.is_none() {
+            return Ok(open);
+        }
+    }
+}
+
 pub(crate) async fn has_open_thread_matching(
     creds: &GithubCredentials,
     slug: &str,

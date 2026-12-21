@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-PULL-CI-START-3448",
+      "area": "repo-lessons",
+      "claim": "A lessons pull request whose head has no CI check besides the boss's own status, or whose failed check runs alongside another still running, waits for its checks rather than sending a repair worker.",
+      "tests": [
+        "lib::repo_lessons::merge::a_review_before_ci_starts_waits_for_it_instead_of_a_repair",
+        "lib::repo_lessons::merge::a_review_during_pending_checks_waits_until_the_checks_finish"
+      ]
+    },
+    {
+      "id": "LESSONS-PULL-DISCOVERY-3448",
+      "area": "repo-lessons",
+      "claim": "A lessons pull request the scan finds after startup is looked at at once, without moving the deadline of one already looked at, and a repository's draft tend doesn't start again while its last one runs.",
+      "tests": [
+        "lib::ui::repo_lessons::a_pull_found_after_startup_is_looked_at_once_without_moving_tracked_ones",
+        "lib::ui::repo_lessons::a_draft_tick_starts_no_second_tend_while_the_first_runs"
+      ]
+    }
+  ]
+}
