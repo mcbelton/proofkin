@@ -202,7 +202,7 @@ jobs:
               print("No matching times; splitting by count.")
           PY
       - name: Share the test archive and split
-        timeout-minutes: 6
+        timeout-minutes: 15
         uses: actions/upload-artifact@v7
         with:
           name: linux-test-build
@@ -337,8 +337,19 @@ jobs:
           sudo mount -t tmpfs -o "mode=700,uid=$(id -u),gid=$(id -g)" tmpfs "$runtime"
           probe="$runtime/probe.sh"
           printf '#!/bin/sh\n' > "$probe" && chmod +x "$probe" && "$probe" && rm "$probe"
+      # The archive is about 2 GB: a slow download gets 15 minutes and one more try (part 1 of
+      # #3526's run 50906589206 timed out at 6 minutes, while parts 2 and 3 took about one).
       - name: Download the test archive and split
-        timeout-minutes: 6
+        id: archive
+        timeout-minutes: 15
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-test-build
+          path: ${{ runner.temp }}/linux-tests
+      - name: Download the test archive and split again
+        if: steps.archive.outcome == 'failure'
+        timeout-minutes: 15
         uses: actions/download-artifact@v8
         with:
           name: linux-test-build
