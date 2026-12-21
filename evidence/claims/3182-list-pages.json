@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "LIST-PAGES-3182",
+      "area": "web UI",
+      "claim": "A paged list answers limit items a page (30 when not given, 100 at most; 0 or not a whole number refused naming limit), with total, limit and the next page's cursor, which starts right after the item that ended the page before, so an item removed between pages skips none; a cursor the server didn't give, or one with since, is refused naming cursor; q keeps items with every word, case aside, and a filter refuses an unknown value naming itself; with since a version, a paged query answers the changes of the whole filtered list with its total, showing only the items it lists, or its first page whole when more of the kept items changed than a page holds; and the ETag names the query's shape, so a page answers 304 only to the same query (issue #3182).",
+      "tests": [
+        "lib::ui::pages::a_page_is_asked_by_limit_cursor_search_or_a_filter_and_a_bad_one_is_refused",
+        "lib::ui::pages::pages_follow_by_their_cursor_and_an_item_removed_between_them_skips_none",
+        "lib::ui::pages::a_paged_answer_since_a_version_is_the_filtered_lists_changes_and_its_etag_its_shape",
+        "lib::ui::pages::a_search_keeps_items_with_every_word_and_a_filter_refuses_an_unknown_value"
+      ]
+    },
+    {
+      "id": "INBOX-PAGES-3182",
+      "area": "web UI",
+      "claim": "GET /api/inbox with limit, cursor, q or a filter (state, snoozed, ask, verdict, kind, repo) answers a page of row summaries filtered and searched on the server, with total and next, the pages reaching every request once in the whole answer's order; a summary leaves out the text, places, references, grades, context and triage's reasons, and counts the newest text's hidden characters as the page's warning does, not emoji sequences; GET /api/inbox/requests/{id} gives the request in full with a 304 for its ETag; since a version with a page's query answers the filtered list's changes; and with none of these parameters the answer is as before (issue #3182).",
+      "tests": [
+        "lib::ui::inbox::the_inbox_answers_pages_of_row_summaries_filtered_and_searched_on_the_server",
+        "lib::ui::inbox_pages::a_rows_hidden_count_counts_invisible_characters_but_not_emoji_sequences",
+        "lib::ui::inbox_pages::a_search_finds_a_request_by_triages_why_as_the_pages_find_did",
+        "lib::ui::inbox::a_new_inbox_request_is_one_event_and_a_since_answer_of_that_request_alone"
+      ]
+    },
+    {
+      "id": "STANDIN-PAGES-3182",
+      "area": "web UI",
+      "claim": "GET /api/standin/log and /api/standin/queue with limit, cursor, q, decision or (the queue's) list answer pages of row summaries filtered and searched on the server, with total and next, the pages reaching every entry once in the whole log's order; a row leaves out the question, its formatting, the reasons, the model's use and the drafts, and keeps a one-line preview of 200 characters at most; an unknown decision or list, and a page of the log asked since a time, are refused naming the field; GET /api/standin/log/{id} and /api/standin/queue/{id} give the question in full with a 304 for their ETag, and 404 naming id for a question they don't have; since a version with a page's query answers the filtered list's changes; and with none of these parameters both answer as before (issue #3182).",
+      "tests": [
+        "lib::ui::standin_versions::the_standin_log_and_queue_answer_pages_of_row_summaries_and_one_entry_in_full",
+        "lib::ui::standin_versions::one_new_standin_message_moves_one_entry_and_one_event_per_collection_it_changes",
+        "lib::ui::standin_versions::if_none_match_with_the_version_answers_304_until_the_log_queue_or_digest_changes"
+      ]
+    }
+  ]
+}

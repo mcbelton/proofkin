@@ -34,6 +34,9 @@
 //!   to now: its end (`digest.to`, and `shown`, which says it) moving on is no change, so two
 //!   answers of one version can differ in it; anything else is. `?since=<time>` still asks for
 //!   the digest of that time, answered whole, without a version.
+//!
+//! The log and the queue also answer in pages of row summaries, filtered and searched here,
+//! with `limit`, `cursor`, `q` or a filter (#3182, see [`super::standin_pages`]).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -45,7 +48,9 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Value, json};
 
+use super::pages::Page;
 use super::standin::{digest_of, entry_of, queue_of, refused, suggested_of};
+use super::standin_pages::{Filters, List, summary};
 use super::versioned::{Change, Collection, Reading};
 use super::{ApiError, AppState, Shared, internal};
 use crate::profile::Profile;
@@ -213,18 +218,23 @@ pub(super) fn asked(since: Option<&String>) -> Result<Asked, ApiError> {
 }
 
 /// The answer of a collection's endpoint: reads it, sends the event of what changed since the
-/// last read, and answers `304` when `headers` name the version, else `shape`'s body.
+/// last read, and answers `304` when `headers` name the version (and the shape of `page`, if
+/// paged), else `shape`'s body.
 fn answer(
     s: &Shared,
     tracked: &Tracked,
     since: Option<u64>,
+    page: Option<&Page>,
     headers: &HeaderMap,
     read: impl FnOnce() -> Result<Snapshot, ApiError>,
     shape: impl FnOnce(&Reading, Snapshot) -> Value,
 ) -> Result<Response, ApiError> {
-    let (reading, now, event) = tracked.read(since, read)?;
+    let (mut reading, now, event) = tracked.read(since, read)?;
     if let Some(event) = event {
         s.send(event);
+    }
+    if let Some(page) = page {
+        page.shape(&mut reading);
     }
     if let Some(res) = reading.not_modified(headers) {
         return Ok(res);
@@ -262,6 +272,7 @@ pub(super) fn log(
         s,
         &s.standin_versions.log,
         since,
+        None,
         headers,
         read,
         |reading, now| {
@@ -273,6 +284,85 @@ pub(super) fn log(
             body
         },
     )
+}
+
+/// `GET /api/standin/log` paged: the page `page` of the entries `filters` keep, as row
+/// summaries, or their changes since `since` (see [`super::standin_pages`]), with the
+/// retention period and how long a taken message waits.
+pub(super) fn log_page(
+    s: &Shared,
+    profile: &Profile,
+    since: Option<u64>,
+    (page, filters): (&Page, &Filters),
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let read = || log_now(profile);
+    answer(
+        s,
+        &s.standin_versions.log,
+        since,
+        Some(page),
+        headers,
+        read,
+        |reading, now| {
+            let kept = filters.kept(page, now.items);
+            let mut body = page.body(reading, kept, |entry| summary(&entry));
+            merge(&mut body, now.extras);
+            body
+        },
+    )
+}
+
+/// `GET /api/standin/queue` paged: the page `page` of the list `filters` name, the waiting
+/// messages or the suggested reactions, as row summaries, or its changes since `since` (see
+/// [`super::standin_pages`]).
+pub(super) fn queue_page(
+    s: &Shared,
+    profile: &Profile,
+    since: Option<u64>,
+    (page, filters): (&Page, &Filters),
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let read = || queue_now(profile);
+    let reactions = filters.list == List::Reactions;
+    answer(
+        s,
+        &s.standin_versions.queue,
+        since,
+        Some(page),
+        headers,
+        read,
+        |reading, now| {
+            let items = now
+                .items
+                .into_iter()
+                .filter(|(id, _)| id.starts_with(REACTION) == reactions);
+            let kept = filters.kept(page, items);
+            let mut body = page.body(reading, kept, |entry| summary(&entry));
+            // A delta's: the first page whole, when more changed than a page holds, has none.
+            if body["full"] == false {
+                body["removed"] = json!(own_removed(&body["removed"], reactions));
+            }
+            body["list"] = json!(if reactions { "reactions" } else { "waiting" });
+            body
+        },
+    )
+}
+
+/// The IDs in `removed`, a list's answer of the queue's changes, of the suggested reactions'
+/// items by their question's ID with `reaction`, else of the waiting messages': each list's
+/// answer names the other's items as gone, and each keeps its own.
+fn own_removed(removed: &Value, reaction: bool) -> Vec<String> {
+    removed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|id| match id.strip_prefix(REACTION) {
+            Some(question) => reaction.then(|| question.to_owned()),
+            None => (!reaction).then(|| id.to_owned()),
+        })
+        .collect()
 }
 
 /// `GET /api/standin/queue` for the changes since `since`, or the whole queue (see the
@@ -288,6 +378,7 @@ pub(super) fn queue(
         s,
         &s.standin_versions.queue,
         since,
+        None,
         headers,
         read,
         |reading, now| {
@@ -307,22 +398,11 @@ pub(super) fn queue(
                 return body;
             }
             // Each list's answer names the other's items as gone: each keeps its own.
-            let removed = |list: &Value, reaction: bool| -> Vec<String> {
-                list.as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter_map(|id| match id.strip_prefix(REACTION) {
-                        Some(question) => reaction.then(|| question.to_owned()),
-                        None => (!reaction).then(|| id.to_owned()),
-                    })
-                    .collect()
-            };
-            body["removed"] = json!(removed(&body["removed"], false));
+            body["removed"] = json!(own_removed(&body["removed"], false));
             body["reactions"] = json!({
                 "added": suggested["added"].take(),
                 "changed": suggested["changed"].take(),
-                "removed": removed(&suggested["removed"], true),
+                "removed": own_removed(&suggested["removed"], true),
             });
             body
         },
@@ -342,6 +422,7 @@ pub(super) fn digest(
         s,
         &s.standin_versions.digest,
         since,
+        None,
         headers,
         read,
         |reading, now| {
@@ -620,8 +701,7 @@ mod tests {
         since: &str,
         headers: HeaderMap,
     ) -> (StatusCode, String, usize, Value) {
-        let since = serde_json::from_value(json!({ "since": since })).unwrap();
-        read(super::super::standin::queue_list(State(s.clone()), Query(since), headers).await).await
+        read(super::super::standin::queue_list(State(s.clone()), query(since), headers).await).await
     }
 
     async fn get_digest(
@@ -867,5 +947,203 @@ mod tests {
         .await
         .expect("the page hears of it");
         assert_eq!(heard["changes"], json!([{ "id": new, "kind": "added" }]));
+    }
+
+    /// `GET /api/standin/log`, or `/api/standin/queue` with `queue`, with the query `pairs`.
+    async fn get_page(
+        s: &AppState,
+        queue: bool,
+        pairs: &[(&str, &str)],
+        headers: HeaderMap,
+    ) -> Result<(StatusCode, String, usize, Value), ApiError> {
+        use super::super::standin::{log_list, queue_list};
+        let query: HashMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let res = if queue {
+            queue_list(State(s.clone()), Query(query), headers).await
+        } else {
+            log_list(State(s.clone()), Query(query), headers).await
+        };
+        Ok(read(Ok(res?)).await)
+    }
+
+    /// #3182: with `limit`, the stand-in's log and its queue answer pages of row summaries,
+    /// with the total and the next page's cursor, which reach every entry once and in the
+    /// whole answer's order; `decision` and `q` narrow them on the server, and an unknown
+    /// decision or list is refused naming it. A row leaves out the question, its formatting,
+    /// the reasons, the model's use and the drafts; `GET /api/standin/log/{id}` and
+    /// `/api/standin/queue/{id}` give them, with a 304 for their ETag, and 404 for a question
+    /// they don't have. A page's `ETag` names its query, and `since` a version answers the
+    /// changes of the filtered list.
+    #[tokio::test]
+    async fn the_standin_log_and_queue_answer_pages_of_row_summaries_and_one_entry_in_full() {
+        let f = fixture().await;
+        let s = f.server.shared.clone();
+        for i in 0..35 {
+            taken(&f.profile, &format!("asker{i}"));
+        }
+        let skip = json!({
+            "id": "", "at": crate::runs::unix_now() - 30,
+            "asker": { "id": "zed@example.com", "name": "Zed" },
+            "where": "19:design@thread.v2", "question": "thanks all",
+            "decision": "skip", "rule": 1, "reason": "no question",
+        });
+        let skipped = log::record_entry(&f.profile, serde_json::from_value(skip).unwrap())
+            .unwrap()
+            .id;
+        let (_, whole_tag, whole_size, whole) = get_log(&s, "", HeaderMap::new()).await;
+        assert_eq!(whole["log"].as_array().unwrap().len(), 36);
+        assert_eq!(whole.get("total"), None, "no paging parameter: as before");
+        let version = whole["version"].as_u64().unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut pairs = vec![("limit", "10")];
+            if let Some(cursor) = &cursor {
+                pairs.push(("cursor", cursor));
+            }
+            let (status, _, size, page) =
+                get_page(&s, false, &pairs, HeaderMap::new()).await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!((&page["total"], &page["limit"]), (&json!(36), &json!(10)));
+            assert_eq!(
+                page["queue_days"],
+                log::QUEUE_DAYS,
+                "with the log's other fields"
+            );
+            assert!(size * 10 < whole_size, "{size} of {whole_size} bytes");
+            for row in page["items"].as_array().unwrap() {
+                for left_out in [
+                    "question",
+                    "question_html",
+                    "question_shown",
+                    "reason",
+                    "reasons",
+                    "model_use",
+                    "draft",
+                    "held_draft",
+                    "reply",
+                ] {
+                    assert_eq!(row.get(left_out), None, "{left_out}");
+                }
+                assert_eq!(
+                    (&row["held"], &row["practice"]),
+                    (&json!(false), &json!(false))
+                );
+            }
+            seen.extend(ids(&page["items"]).into_iter().map(str::to_owned));
+            match page["next"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(seen, ids(&whole["log"]), "every entry once, in order");
+
+        let (_, _, _, page) = get_page(&s, false, &[("q", "ASKER7")], HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(page["total"], 1);
+        let row = &page["items"][0];
+        assert_eq!(row["asker"]["name"], "asker7");
+        let preview = row["preview"].as_str().unwrap();
+        assert!(preview.starts_with("asker7 asks: can the login page ship this week?"));
+        assert!(
+            preview.ends_with('…') && preview.chars().count() <= 200,
+            "{preview}"
+        );
+        let asker7 = row["id"].as_str().unwrap().to_owned();
+        let (_, _, _, page) = get_page(&s, false, &[("decision", "skip")], HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(ids(&page["items"]), [skipped.as_str()]);
+        for (queue, pairs, field) in [
+            (false, vec![("decision", "maybe")], "decision"),
+            (false, vec![("limit", "5"), ("since", "1d")], "since"),
+            (true, vec![("list", "all")], "list"),
+        ] {
+            let Err((status, body)) = get_page(&s, queue, &pairs, HeaderMap::new()).await else {
+                panic!("{pairs:?} is refused");
+            };
+            assert_eq!(
+                (status, &body.0["field"]),
+                (StatusCode::BAD_REQUEST, &json!(field))
+            );
+        }
+
+        let (_, _, _, queue) = get_page(&s, true, &[("limit", "5")], HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            (&queue["total"], &queue["list"]),
+            (&json!(35), &json!("waiting"))
+        );
+        assert!(queue["items"][0].get("no_draft").is_some(), "{queue}");
+        assert_eq!(queue["items"][0].get("question"), None);
+        let (_, _, _, reactions) = get_page(&s, true, &[("list", "reactions")], HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            (&reactions["total"], &reactions["items"]),
+            (&json!(0), &json!([]))
+        );
+
+        let (_, page_tag, _, _) = get_page(&s, false, &[("limit", "5")], HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(
+            page_tag.starts_with(&format!("W/\"standin-log-{version}-")),
+            "{page_tag}"
+        );
+        assert_ne!(page_tag, whole_tag);
+        let (status, _, _, _) = get_page(&s, false, &[("limit", "5")], if_none_match(&page_tag))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, _, _, _) = get_page(
+            &s,
+            false,
+            &[("limit", "5"), ("q", "x")],
+            if_none_match(&page_tag),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "another query: another page");
+
+        use super::super::pages::http_get;
+        let path = format!("/api/standin/log/{asker7}");
+        let (status, tag, entry) = http_get(&s, &path, None).await;
+        assert_eq!(status, 200, "{entry}");
+        assert!(entry["question"].as_str().unwrap().len() > 1500);
+        assert_eq!(entry["reason"], "no topic covers it");
+        assert_eq!(http_get(&s, &path, Some(&tag)).await.0, 304);
+        let path = format!("/api/standin/queue/{asker7}");
+        let (status, tag, waiting) = http_get(&s, &path, None).await;
+        assert_eq!(status, 200, "{waiting}");
+        assert!(waiting.get("no_draft").is_some() && waiting["question"].is_string());
+        assert_eq!(http_get(&s, &path, Some(&tag)).await.0, 304);
+        let (status, _, gone) = http_get(&s, &format!("/api/standin/queue/{skipped}"), None).await;
+        assert_eq!((status, &gone["field"]), (404, &json!("id")));
+        assert_eq!(http_get(&s, "/api/standin/log/nope", None).await.0, 404);
+
+        let new = taken(&f.profile, "megan");
+        let since = version.to_string();
+        let (_, _, _, delta) = get_page(
+            &s,
+            false,
+            &[("since", &since), ("decision", "take-message")],
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delta["full"], false);
+        assert_eq!(ids(&delta["added"]), [new.as_str()]);
+        assert_eq!(delta["added"][0].get("question"), None, "a summary");
+        assert_eq!(
+            (&delta["total"], &delta["next"]),
+            (&json!(36), &Value::Null)
+        );
     }
 }

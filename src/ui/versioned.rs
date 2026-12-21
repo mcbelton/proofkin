@@ -49,7 +49,9 @@
 //! headers, whatever its `since`: the page has that version already. The browser sends it by
 //! itself for a URL it has a copy of; for `?since=`, the page sends the `ETag` of the version it
 //! has. The body-hash `ETag` of [`super::caching`] (#3183) leaves an answer that has this one
-//! alone.
+//! alone. An answer that other query parameters shape, such as a page of the list (see
+//! [`super::pages`]), adds their shape to it: `W/"<name>-<version>-<shape>"`, so it answers
+//! `304` only to a request of the same shape.
 //!
 //! **Event.** Each recorded change sends one event on `/api/events`:
 //!
@@ -74,7 +76,8 @@
 //! sends its event (`Shared::send`). Then an answer is never older than the version it gives:
 //! at worst it shows a change the page will be told of again, which applies the same twice.
 //! Everything the answer's items show must change through a recorded change; an endpoint whose
-//! other query parameters shape its answer can't use the version as its `ETag`.
+//! other query parameters shape its answer adds their shape to the `ETag` (see
+//! [`Reading::shape`]), as every paged list does (see [`super::pages`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -116,6 +119,13 @@ pub(super) struct Since {
 }
 
 impl Since {
+    /// The `since` of `query`, all of a request's query parameters.
+    pub fn of(query: &HashMap<String, String>) -> Self {
+        Self {
+            since: query.get("since").cloned(),
+        }
+    }
+
     /// The version asked for, or `None` for the whole collection.
     pub fn version(&self) -> Result<Option<u64>, ApiError> {
         match self.since.as_deref().map(str::trim) {
@@ -314,6 +324,7 @@ impl Collection {
             version: log.version,
             since,
             delta: since.and_then(|since| log.delta(since)),
+            shape: None,
         }
     }
 }
@@ -367,7 +378,7 @@ impl Log {
 }
 
 /// The items that changed since a version, by ID.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Delta {
     added: Vec<String>,
     changed: Vec<String>,
@@ -376,16 +387,24 @@ struct Delta {
 
 /// What one request answers: the collection's version, and what changed since the version it
 /// asked for, or the whole collection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Reading {
     name: &'static str,
     version: u64,
     since: Option<u64>,
     /// `None`: the whole collection.
     delta: Option<Delta>,
+    /// The shape of the query parameters besides `since` that shape the answer, if any.
+    shape: Option<String>,
 }
 
 impl Reading {
+    /// Adds `shape`, the query parameters besides `since` that shape the answer (letters and
+    /// digits), to its `ETag`: it answers `304` only to a request of the same shape.
+    pub fn shape(&mut self, shape: &str) {
+        self.shape = Some(shape.to_owned());
+    }
+
     /// The collection's version the answer gives.
     pub fn version(&self) -> u64 {
         self.version
@@ -396,9 +415,34 @@ impl Reading {
         self.delta.is_none()
     }
 
-    /// The opaque tag of the version: `<name>-<version>`.
+    /// The IDs the answer lists as added or changed, or `None` for the whole collection.
+    pub fn listed(&self) -> Option<HashSet<&str>> {
+        let delta = self.delta.as_ref()?;
+        Some(
+            delta
+                .added
+                .iter()
+                .chain(&delta.changed)
+                .map(String::as_str)
+                .collect(),
+        )
+    }
+
+    /// This reading, answering the whole collection rather than its changes since: the same
+    /// version, `since` and `ETag`.
+    pub fn whole(&self) -> Self {
+        Self {
+            delta: None,
+            ..self.clone()
+        }
+    }
+
+    /// The opaque tag of the version: `<name>-<version>`, then `-<shape>` when it is set.
     fn tag(&self) -> String {
-        format!("{}-{}", self.name, self.version)
+        match &self.shape {
+            Some(shape) => format!("{}-{}-{shape}", self.name, self.version),
+            None => format!("{}-{}", self.name, self.version),
+        }
     }
 
     /// The headers every answer carries: its `ETag`, `Cache-Control` and `Vary`.
