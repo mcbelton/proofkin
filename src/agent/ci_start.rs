@@ -5,6 +5,10 @@
 //! for its owner. Its owner's Run CI again pushes one at once. On a host that queues its CI
 //! again without a commit (Azure DevOps' build validations, #1396), it queues it instead, as
 //! often. None of this is a CI failure: no CI fix round runs and no attempt is spent.
+//!
+//! The count outlives a restart of the agent, such as an upgrade's (#2898): the step, sent
+//! again, reads its empty commits back from the pull request's branch, and the queues it
+//! noted in the folder's clone, so it doesn't start CI again on its own as often again.
 
 use iroh::EndpointId;
 
@@ -18,6 +22,9 @@ use crate::shares::Share;
 /// How many empty commits a step pushes on its own to start CI again on a head, counting
 /// those it pushed on the empty commits before it, until its owner steps in.
 pub(super) const CI_RESTARTS: u32 = 2;
+
+/// The first line of the message of each empty commit a step pushes to start CI again.
+pub(super) const CI_RESTART_SUBJECT: &str = "Start CI again";
 
 /// The empty commits a pull request step pushed to start CI again, or the times it queued its
 /// host's CI again on a head (on Azure Repos, its build validations).
@@ -39,6 +46,30 @@ impl CiRestarts {
         match &self.last {
             Some((commit, pushes)) if commit == head => *pushes,
             _ => 0,
+        }
+    }
+
+    /// Reads back how many it pushed or queued in a row up to `head` of `branch` in folder
+    /// `share`, when it doesn't know `head` (#2898): a restart of this agent, such as an
+    /// upgrade's, forgot them. What it can't read counts as none, as before, and is read again
+    /// at its next look.
+    async fn read_back(&mut self, pulls: &dyn PullRequests, share: &str, branch: &str, head: &str) {
+        if self.last.as_ref().is_some_and(|(commit, _)| commit == head) {
+            return;
+        }
+        let read = async {
+            let (repo, creds) = pulls.merge_repository(share).await?;
+            if let Some(queued) = creds.ci_queued(&repo, head).await? {
+                return anyhow::Ok((queued, true));
+            }
+            let pushed = creds
+                .ci_restart_commits(&repo, branch, head, CI_RESTART_SUBJECT)
+                .await?;
+            Ok((pushed, false))
+        };
+        if let Ok((times, queued)) = read.await {
+            self.last = Some((head.to_owned(), times));
+            self.queued = queued;
         }
     }
 }
@@ -75,6 +106,9 @@ impl Inner {
         restarts: &mut CiRestarts,
     ) -> CiStart {
         let redact = |text: &str| crate::redact::redact(text).0;
+        restarts
+            .read_back(pulls, &share.name, &ask.branch, &tip.commit)
+            .await;
         let pushes = restarts.on(&tip.commit);
         let status = pulls.actions_status(&share.name).await;
         let mut said = found.describe();
@@ -107,7 +141,14 @@ impl Inner {
                     } else {
                         format!("{n} of the {CI_RESTARTS} times it queues it on its own")
                     };
-                    let note = format!("{queued} on `{short}` to start CI: {why}");
+                    let mut note = format!("{queued} on `{short}` to start CI: {why}");
+                    let recorded = async {
+                        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+                        creds.record_ci_queued(&repo, &tip.commit, n).await
+                    };
+                    if let Err(error) = recorded.await {
+                        note += &format!(" (couldn't record it in the folder's clone: {error:#})");
+                    }
                     self.pull_notice(id, task_id, opened, &redact(&note));
                     return CiStart::Queued;
                 }
@@ -133,7 +174,7 @@ impl Inner {
                 )
             };
             let message = format!(
-                "Start CI again\n\n{said}.\n\nProofkin pushed this empty commit, with the tree of \
+                "{CI_RESTART_SUBJECT}\n\n{said}.\n\nProofkin pushed this empty commit, with the tree of \
                  `{short}`, so that GitHub starts the pull request's CI again: {why}."
             );
             let pushed = async {

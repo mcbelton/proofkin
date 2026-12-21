@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UPG-ROUND-DRAIN-2898",
+      "area": "network",
+      "claim": "Once a peer's upgrade wait passes the round drain time (3 hours from the wait's since by default, set with proofkin plans upgrade-round-drain), the boss hands that peer's squad pull request steps to another member of the step's squad that pushed to the folder's repository with the repository's own account and doesn't wait to upgrade itself; a member that can't push, hasn't said, or checked with another account never gets a round, and with no such member the rounds stay on the peer and its card says why. Steps pinned to the peer stay. A handed-on round leaves the peer's upgrade holds as the boss asks the peer to stop it, and its kept work and its model's answer come back with the stopped task for the member it goes to, so a peer whose rounds of two pull requests follow one another upgrades. The feed says once that the peer's rounds go to other members.",
+      "tests": [
+        "lib::plan::upgrade_rounds::a_peer_past_the_round_drain_hands_both_pull_requests_to_a_member_that_pushes",
+        "lib::plan::upgrade_rounds::a_member_that_cant_push_with_the_repositorys_account_never_gets_a_round",
+        "lib::plan::upgrade_rounds::a_member_placement_picks_after_the_look_is_checked_before_it_gets_a_round",
+        "lib::agent::peer_upgrade::rounds_past_the_round_drain_go_with_their_kept_work_and_leave_the_holds"
+      ]
+    }
+  ]
+}

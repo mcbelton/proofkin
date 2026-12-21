@@ -1,5 +1,6 @@
-// The connected peer cards from ui/app.js say how long an upgrade request waited, whether
-// the peer drains, and offer Upgrade now (after asking) to a boss that controls the peer.
+// The connected peer cards from ui/app.js say how long an upgrade request waited, what holds it
+// (#2898), whether the peer drains, and offer Upgrade now (after asking) to a boss that controls
+// the peer.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -60,15 +61,31 @@ assert.equal(upgradeWaited(0, 2 * hour), "2 h");
 assert.equal(upgradeWaited(0, 2 * hour + 5 * 60 * 1000), "2 h 5 min");
 
 const since = Date.now() - (hour + 5 * 60 * 1000);
-const waiting = { version: "0.53.0", since_ms: since, draining: false, now: false, installing: false, steps_left: 0 };
+const waiting = { version: "0.53.0", since_ms: since, draining: false, now: false, installing: false, steps_left: 0, holds: [] };
 let shown = text(card({ upgrade_status: "waiting", upgrade_wait: waiting }));
-assert(shown.includes("upgrading to v0.53.0 when idle · waited 1 h 5 min"), shown);
+assert(shown.includes("waiting 1 h 5 min to upgrade to v0.53.0 when idle"), shown);
 assert(!shown.includes("Upgrading when idle"), "the wait replaces the old line");
 
 shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, draining: true, steps_left: 2 } }));
 assert(shown.includes("draining to upgrade to v0.53.0 · 2 steps left · waited 1 h 5 min"), shown);
 shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, draining: true, steps_left: 1 } }));
 assert(shown.includes("draining to upgrade to v0.53.0 · 1 step left"), shown);
+
+// What holds it (#2898): a step by its plan, a round by its pull request, all of them, in words.
+const step = { kind: "step", plan: 2558, step: "review" };
+const round = { kind: "round", pull_request: 42, url: "https://github.com/o/r/pull/42", round: "review round 1 of 3" };
+shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, since_ms: Date.now() - 3 * hour, holds: [step] } }));
+assert(shown.includes("waiting 3 h to upgrade to v0.53.0: step review of plan 2558 runs on it"), shown);
+assert(!shown.includes("when idle"), "it says what it waits for instead");
+assert(!/steps_left|draining|\{/.test(shown), `no raw fields: ${shown}`);
+shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, holds: [round] } }));
+assert(shown.includes("waiting 1 h 5 min to upgrade to v0.53.0: review round 1 of 3 of pull request #42 runs on it"), shown);
+shown = text(card({ upgrade_status: "waiting",
+  upgrade_wait: { ...waiting, draining: true, steps_left: 2, holds: [step, round, { kind: "step", step: "build" }] } }));
+assert(shown.includes("draining to upgrade to v0.53.0 · 2 steps left · waited 1 h 5 min: step review of plan 2558, "
+  + "review round 1 of 3 of pull request #42 and step build run on it"), shown);
+shown = text(card({ upgrade_status: "waiting", upgrade_wait: { ...waiting, now: true, holds: [step] } }));
+assert(shown.includes("stopping its tasks to upgrade to v0.53.0 now · waited 1 h 5 min: step review of plan 2558 runs on it"), shown);
 
 // Upgrade now only with control permission, and not while it is offline or already installing.
 const labels = (c) => buttons(c).map((b) => text(b));

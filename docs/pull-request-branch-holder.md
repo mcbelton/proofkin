@@ -203,7 +203,25 @@ check of a pull request step. It then:
   installing an upgrade, the boss waits for it to come back, as for a member that restarts
   (above), and sends the step to it again, which follows the same pull request on.
 
-Until then the peer may run an older version than its install's binary, as when agents
+Several held pull requests whose rounds come one after another could still keep one work
+slot held, so that the peer is never idle. So after a **drain limit** (3 h by default,
+configurable), the boss hands the peer's pull request rounds to another member of its squad,
+as it does new squad steps for a draining peer, and the peer upgrades between the rounds
+(#2898). The other member must be able to push to the pull request's branch with the
+repository's own account; one that can't doesn't get the round, which stays with the peer.
+The round's kept work and its replies go with it, so the member carries on from where the
+peer's round was.
+
+While the peer waits, its card and **Settings › Peers** say how long it has waited and what
+holds it, for example **waiting 3 h to upgrade to v0.56.24: step `review` of plan 2558 runs
+on it**: a step's own run, or a pull request round in progress. The wait keeps its start time
+across a boss restart.
+
+A CI-start count survives an upgrade restart: a step that waits for its owner after two
+failed CI starts ([When a pull request's CI doesn't start](ci-start.md)) makes no new
+attempt on the new release.
+
+Until it upgrades, the peer may run an older version than its install's binary, as when agents
 share one install and another upgraded it. A round's checks tool still runs at the agent's
 own version: the agent starts it from the binary it runs from while that can still be
 started (on Linux and Windows). Otherwise the install's binary refuses to serve it, and the

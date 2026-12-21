@@ -74,6 +74,15 @@ pub(super) enum PlanCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// After how many minutes a peer's upgrade request hands its pull request rounds (review,
+    /// CI-fix, conflict and update) to other members of their squads that can push to their
+    /// branches with the repository's own account, or `off` (180 by default).
+    UpgradeRoundDrain {
+        /// Minutes (1 or more), or `off`.
+        setting: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// For how many minutes, after a peer's provider refused a model when a step's session
     /// started there, placement skips that peer for steps that need that model (30 by
     /// default).
@@ -471,6 +480,32 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
                     profile.name
                 ),
                 None => println!("Upgrade drains are off for '{}'.", profile.name),
+            }
+        }
+        PlanCommand::UpgradeRoundDrain { setting, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let minutes = match setting.trim() {
+                "off" => None,
+                minutes => Some(
+                    minutes
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|m| *m > 0)
+                        .with_context(|| {
+                            format!("expected minutes (1 or more) or off, not {minutes:?}")
+                        })?,
+                ),
+            };
+            profile.set_upgrade_round_drain(minutes)?;
+            match minutes {
+                Some(minutes) => println!(
+                    "For '{}', the pull request rounds of a peer whose upgrade request waited {minutes} minutes go to other members of their squads that can push with the repository's own account.",
+                    profile.name
+                ),
+                None => println!(
+                    "Pull request rounds stay on peers waiting to upgrade for '{}'.",
+                    profile.name
+                ),
             }
         }
         PlanCommand::ModelRefusal { minutes, profile } => {

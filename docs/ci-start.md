@@ -40,7 +40,9 @@ head, as after any push.
 - **At most twice in a row.** The step counts the empty commits it pushed on the heads they
   made: if CI doesn't start on the second either, it pushes no more and waits for you,
   saying so. A push of any other commit (yours, or a review or CI round's) starts the count
-  again. The count lives in the running step: a restart of the folder's agent starts it again.
+  again. The count outlives a restart of the folder's agent, such as an upgrade's (#2898):
+  the step, sent again, counts the empty commits at the head of the pull request's branch, so
+  one that waited for you still waits.
 - **Run CI again** on the step's card, or `POST /api/pr/run-ci` with `{"pr": "1363"}` (a
   number or the pull request's URL), pushes the empty commit at once, whatever the status
   page says and however many the step pushed. It counts as one of the two.
@@ -58,5 +60,7 @@ didn't start on `9834022`: Azure Pipelines didn't run its build validation `Buil
 last build's result expired)**. The step queues them again
 (`az repos pr policy queue`, by their evaluations), without a commit, and gives what it queued
 the same 10 minutes to start, at most twice in a row on a head, and
-**Run CI again** queues them at once. Azure DevOps has no status page Proofkin reads, so the
+**Run CI again** queues them at once. A queue leaves no commit, so the step notes how many it
+queued on the head in the folder's clone (`refs/notes/proofkin-ci-queued`): a restart of the
+folder's agent doesn't start the count again. Azure DevOps has no status page Proofkin reads, so the
 step doesn't wait for one.

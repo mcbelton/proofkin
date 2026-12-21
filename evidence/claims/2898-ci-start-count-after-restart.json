@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-START-COUNT-RESTART-2898",
+      "area": "plans",
+      "claim": "The count of times a pull request step started CI again outlives a restart of the agent that holds its branch, such as an upgrade: on GitHub the step reads it back from the empty \"Start CI again\" commits in a row at the branch head (each with its parent's tree), and on Azure Repos, where CI is queued without a commit, from a refs/notes/proofkin-ci-queued note the step writes on the head in the folder's clone. A step that waited for its owner after two CI starts still waits for its owner after an upgrade restart, with no new empty commit and no model call (issue #2898).",
+      "tests": [
+        "pull_reviews::a_step_waiting_for_its_owner_after_two_ci_starts_still_waits_after_an_upgrade_restart"
+      ]
+    }
+  ]
+}

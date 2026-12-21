@@ -16,7 +16,9 @@ use crate::check_slots::Machine;
 use crate::evidence::Evidence;
 use crate::factory::routing::Fallback;
 use crate::llm::{Access, Executor, LlmTask, Provider, Usage};
-use crate::protocol::{ALPN, MachineInfo, Message, Origin, Progress, ResourceLimits, WaitCounts};
+use crate::protocol::{
+    ALPN, MachineInfo, Message, Origin, Phase, Progress, ResourceLimits, WaitCounts,
+};
 use crate::shares::{DATA_SHARE, ShareInfo, ShareStore};
 use crate::trust::{TrustStore, TrustedPeer};
 use crate::upgrade::PeerUpdater;
@@ -74,8 +76,10 @@ use offers::OfferListings;
 pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
+pub(crate) use peer_upgrade::waited_text;
 pub use peer_upgrade::{
-    RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeWait, Work, WorkKind,
+    HeldBy, RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeWait, Work,
+    WorkKind,
 };
 pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
@@ -959,6 +963,40 @@ struct PendingTask {
     queued: bool,
     /// What its peer's lost connections did to it, for a plan step (#2260).
     outages: Outages,
+    /// The pull request it follows and its round in progress, as its peer last said: what
+    /// holds the peer's upgrade off (#2898).
+    pull: PullSeen,
+}
+
+/// What a pull request step's peer last said of its pull request (#2898).
+#[derive(Debug, Default)]
+struct PullSeen {
+    /// The pull request it follows, once its peer named it.
+    pull: Option<crate::pulls::retry::PullRef>,
+    /// Its maintenance round in progress, as its peer names it ("review round 1 of 3"); none
+    /// between its looks, when it holds no work there.
+    round: Option<String>,
+    /// Its requester stopped it to hand it on with its round in progress (#1600), as a peer
+    /// waiting to upgrade hands its rounds on (#2898): it holds that peer's upgrade off no more.
+    handed: bool,
+}
+
+impl PullSeen {
+    fn saw(&mut self, progress: &Progress) {
+        if let Some(pull) = &progress.pull {
+            self.pull = Some(pull.clone());
+        }
+        let working = progress.waiting.is_none()
+            && !matches!(
+                progress.phase,
+                Phase::Queued | Phase::Reconnecting | Phase::PeerPaused
+            );
+        self.round = progress
+            .log
+            .as_ref()
+            .and_then(|log| log.round.clone())
+            .filter(|_| working && progress.pull.is_some());
+    }
 }
 
 /// A plan step's waits for its peer's lost connections (#2260): its peer's time away adds up

@@ -1372,16 +1372,21 @@ impl Shared {
                         }))
                     })
                     .collect();
-                // The upgrade request it accepted and hasn't finished: since when, and
-                // whether it drains (no new squad or #any steps) with this boss's steps left.
+                // The upgrade request it accepted and hasn't finished: since when (`since`, Unix
+                // seconds, kept across this boss's restart), whether it drains (no new squad or
+                // #any steps) with this boss's steps left, and what holds it (#2898): this
+                // boss's steps it runs and its pull request steps' rounds in progress there.
                 let upgrade_wait = upgrade_waits.get(&p.id).map(|wait| {
                     json!({
                         "version": wait.version,
+                        "since": wait.since,
                         "since_ms": wait.since.saturating_mul(1000),
                         "draining": wait.draining,
+                        "rounds_drain": wait.rounds,
                         "now": wait.now,
                         "installing": wait.installing,
                         "steps_left": self.agent.pending_steps_to(p.id),
+                        "holds": wait.holds,
                     })
                 });
                 // The models its providers refused when this agent's tasks started there

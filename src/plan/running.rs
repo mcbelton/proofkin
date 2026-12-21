@@ -56,6 +56,9 @@ use super::routing::{
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::{StepClock, TimeoutResumes};
+use super::upgrade_rounds::{
+    ROUND_DRAIN_LOOK, RoundDrains, cant_hand_on, drained, hand_on, left_out, waited,
+};
 use super::{
     AvailabilityStep, DEFAULT_CHANGE_ROUNDS, Fallback, KeptWork, Plan, Recipients, RunContext,
     SentStep, SentWork, SquadStore, Step, StepRoute, StepState, Target, WorkLog, ancestors,
@@ -1287,6 +1290,8 @@ pub(crate) async fn run_plan_reporting(
     let mut machine_waits: Box<HashMap<String, MachineWait>> = Box::default();
     // Pull request steps whose round waits on their peer (#1670).
     let mut round_waits = Box::new(RoundWaits::new(plan));
+    // Pull request steps whose peer waited past the round drain time to upgrade (#2898).
+    let mut round_drains: Box<RoundDrains> = Box::default();
     // The timeout clock of each step's work (#1629): its card says how much of its timeout it
     // has used.
     let mut clocks: Box<HashMap<String, StepClock>> = Box::default();
@@ -3558,6 +3563,105 @@ pub(crate) async fn run_plan_reporting(
                 on_update(&id, &states[&id], None);
             }
         }
+        // A pull request step on a squad whose peer waited past the round drain time to upgrade
+        // goes to a member of its squad that pushes to its branch with the repository's own
+        // account, as a round its peer can't start moves (#1670): that member takes its pull
+        // request over, with what its round in progress kept and replied, and its peer can
+        // upgrade between rounds (#2898).
+        if round_drains.due(now) {
+            let waits = agent.upgrade_waits_by_name();
+            for drained in drained(plan, &states, &targets, &waits) {
+                let id = drained.id;
+                if moving.contains_key(&id) || ctx.moves.after_of(&id).is_some() {
+                    continue;
+                }
+                let Some(planned) = plan.steps.iter().find(|s| s.id == id) else {
+                    continue;
+                };
+                let (peer, squad) = (drained.peer, drained.squad);
+                let why = waited(&peer, &drained.wait, crate::runs::unix_now());
+                let peers: Vec<PeerInfo> = agent
+                    .peers()
+                    .into_iter()
+                    .filter(|p| agent.departure(&p.name).is_none())
+                    .collect();
+                let before = routes
+                    .get(&id)
+                    .and_then(|route| route.pull.as_ref())
+                    .or_else(|| ctx.resume.pulls.get(&id))
+                    .or_else(|| handovers.get(&id));
+                let takeover = |to: Option<&Target>, why: &str| {
+                    moved_takeover(
+                        agent,
+                        plan,
+                        planned,
+                        &states,
+                        squads,
+                        &peer,
+                        to,
+                        open_pulls.get(&id),
+                        pull_asks.get(&id),
+                        before,
+                        why,
+                    )
+                };
+                let decided = match takeover(None, "") {
+                    Err(cant) => RoundMove::Stays(cant_hand_on(&peer, &why, &cant)),
+                    Ok(pull) => {
+                        let on_squad = Step {
+                            target: Target::Squad(squad.clone()),
+                            ..planned.clone()
+                        };
+                        let members = squads.online(&squad, &peers).unwrap_or_default();
+                        let blocked = left_out(&on_squad, &members, &peer, &waits);
+                        let mut route = StepRoute {
+                            tried: routes.get(&id).map(|r| r.tried.clone()).unwrap_or_default(),
+                            pull: Some(pull),
+                            ..StepRoute::default()
+                        };
+                        route.tried.insert(peer.clone());
+                        route
+                            .tried
+                            .extend(blocked.iter().map(|(name, _)| name.clone()));
+                        let next = pick_for_step(&on_squad, &states, Some(&route), &history);
+                        hand_on(&on_squad, &squad, &peer, &why, &blocked, &waits, &next)
+                    }
+                };
+                let note = match decided {
+                    RoundMove::To { peer: member, why } => {
+                        match takeover(Some(&Target::Peer(member.clone())), &why) {
+                            Ok(pull) => {
+                                let stopped = stops
+                                    .remove(&id)
+                                    .is_some_and(|stop| stop.send(why.clone()).is_ok());
+                                if stopped {
+                                    handing.insert(id.clone(), pull);
+                                    routes.entry(id.clone()).or_default().member =
+                                        Some(RoundMember {
+                                            squad: squad.clone(),
+                                            peer: member,
+                                        });
+                                    moving.insert(id.clone(), (Target::Squad(squad), why, false));
+                                    round_drains.moved(&id);
+                                }
+                                continue;
+                            }
+                            Err(cant) => cant_hand_on(&peer, &why, &cant),
+                        }
+                    }
+                    RoundMove::Stays(note) => note,
+                };
+                if let Some(before) = round_drains.stay(&id, note.clone())
+                    && let Some(StepState::Running {
+                        progress: Some(progress),
+                        ..
+                    }) = states.get_mut(&id)
+                {
+                    progress.text = noted(&progress.text, before.as_deref(), &note);
+                    on_update(&id, &states[&id], None);
+                }
+            }
+        }
         // A pinned step that waited on its peer for its `move-after=` goes to its fallback, and
         // one whose peer stayed away to its folder's squad if a member can run it (#1943).
         let mut fell_back = false;
@@ -3642,6 +3746,12 @@ pub(crate) async fn run_plan_reporting(
             }
         }
         let ticking = clocks.values().any(StepClock::ticking);
+        // A running pull request step looks now and then whether its peer waited past the round
+        // drain time to upgrade (#2898).
+        let pulls_running = plan
+            .steps
+            .iter()
+            .any(|step| step.pr && matches!(states.get(&step.id), Some(StepState::Running { .. })));
         // What it took in is saved and what it started is done: while it waits, a restart
         // its owner asked for may go ahead, unless the restart would lose the run (#1800).
         if sections {
@@ -3659,6 +3769,7 @@ pub(crate) async fn run_plan_reporting(
                 () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
                     if waiting || machine_waiting || pin_waits.any() => Woke::Changed,
                 () = tokio::time::sleep(CLOCK_LOOK), if ticking => Woke::Changed,
+                () = tokio::time::sleep(ROUND_DRAIN_LOOK), if pulls_running => Woke::Changed,
                 // Queued pull requests watch for their turn.
                 () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => Woke::Changed,
                 joined = running.join_next(), if !running.is_empty() => Woke::Ended(joined),

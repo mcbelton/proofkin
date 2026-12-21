@@ -1120,9 +1120,9 @@ textarea { resize: vertical; }
 .peer-head .badge { flex: none; }
 /* No text under 12 px in the peers pane (#1395): its load and machine warning badges too. */
 #peers-pane .badge { font-size: 12px; }
-.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github, .peer .trust-own, .peer .trust-usage, .peer .trust-absences { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github, .peer .trust-own, .peer .trust-usage, .peer .trust-absences, .peer .trust-upgrade-wait { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 /* A typed GitHub login that isn't the proven account, and a pause until a peer proves its account. */
-.peer .trust-github.trust-flagged, .peer .trust-hold { font-size: 12px; color: var(--warn); overflow-wrap: anywhere; }
+.peer .trust-github.trust-flagged, .peer .trust-hold, .peer .trust-upgrade-wait.warn-text { font-size: 12px; color: var(--warn); overflow-wrap: anywhere; }
 /* What a peer's tasks used of your accounts: today, this month and its caps, a line each. */
 .peer .trust-usage { display: grid; }
 .peer-meta .mono, .peer-id .mono { font-size: 12px; }

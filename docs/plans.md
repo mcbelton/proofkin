@@ -1644,7 +1644,13 @@ because another agent of its install was upgrading it
 to install exactly the boss's version and restart. A newer boss release replaces the one it
 waits for, and a peer that waits past the drain time (an hour) gets no new squad, `#any` or
 fallback steps until it upgrades, though it still takes the pull request and its rounds for
-a branch it holds (see `proofkin plans upgrade-drain`). A peer holding a branch that a pull
+a branch it holds (see `proofkin plans upgrade-drain`). The time it has waited survives the
+boss's restart, and its card and **Settings › Peers** say how long it has waited and what holds
+it: a step's own run, or a pull request round in progress. After a drain limit (3 h by
+default, configurable), its pull request rounds go to another member of its squad too, and
+it upgrades between rounds
+([more](pull-request-branch-holder.md#a-peer-that-holds-branches-upgrades-between-rounds)).
+A peer holding a branch that a pull
 request step of a running plan is about to take is asked only once the step has taken it
 ([more](pull-request-branch-holder.md#the-boss-holds-back-the-upgrade)).
 

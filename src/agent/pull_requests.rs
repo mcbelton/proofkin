@@ -8,7 +8,7 @@ use iroh::EndpointId;
 use tokio::sync::{Notify, watch};
 
 use super::approvals::ApprovalAsk;
-use super::ci_start::{CiRestarts, CiStart};
+use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, ReviewPoll, VerifiedPullTask, merge_wait_on,
     merged_base_note, pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait,
@@ -1946,7 +1946,8 @@ impl Inner {
                         match started.await {
                             CiStart::Pushed(commit) => {
                                 asks.acted.store(true, Ordering::SeqCst);
-                                pushed_round = Some((commit.clone(), "Start CI again".to_owned()));
+                                pushed_round =
+                                    Some((commit.clone(), CI_RESTART_SUBJECT.to_owned()));
                                 approvals_watch.pushed(&commit);
                                 head = commit;
                                 last_wait.clear();

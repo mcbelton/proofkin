@@ -195,6 +195,11 @@ pub struct RepoCheck {
     /// or failed for what a person has to mend (signing in, a permission, a policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again_at_ms: Option<u64>,
+    /// It was checked with the account the repository's pushes and pull requests take
+    /// ([`crate::repo_account::github_for`]): a pull request round of a peer waiting to upgrade
+    /// goes only to a member whose check passed with it (#2898). Older agents don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repo_account: bool,
 }
 
 impl RepoCheck {
@@ -383,21 +388,23 @@ pub trait GithubPolicy: Send + Sync {
     async fn check(&self, repo: &Repo) -> RepoCheck;
 }
 
-/// [`GithubPolicy`] with a profile's account through the GitHub CLI.
+/// [`GithubPolicy`] with the account each repository's pushes take, through the GitHub CLI:
+/// the one it was connected to, else the profile's ([`crate::repo_account::github_for`]).
 pub struct ProfilePolicy(pub crate::profile::Profile);
 
 #[async_trait]
 impl GithubPolicy for ProfilePolicy {
     async fn check(&self, repo: &Repo) -> RepoCheck {
-        // Fetching the token runs the GitHub CLI and waits for it.
-        let profile = self.0.clone();
-        match tokio::task::spawn_blocking(move || profile.github()).await {
-            Ok(Ok(creds)) => {
+        let cli = crate::repo_account::Cli::gh();
+        match crate::repo_account::github_for(&self.0, &repo.host, &repo.slug, &cli).await {
+            Ok(creds) => {
                 let user = creds.user.clone();
-                check_repo(&GhProbe(creds), &user, repo).await
+                RepoCheck {
+                    repo_account: true,
+                    ..check_repo(&GhProbe(creds), &user, repo).await
+                }
             }
-            Ok(Err(error)) => RepoCheck::problem(format!("{error:#}")),
-            Err(error) => RepoCheck::problem(format!("couldn't fetch the GitHub token: {error}")),
+            Err(error) => RepoCheck::problem(format!("{error:#}")),
         }
     }
 }

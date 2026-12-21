@@ -108,6 +108,10 @@
 //   saying why not; a refusal shows in the dialog in the agent's words, a peer's restore asks
 //   first where it lets another person's peer act as you, and Close and Escape close it, the
 //   focus back on History….
+// upgrades: Settings › Peers says, for each connected peer that waits to upgrade, how long it
+//   has waited and what holds it (#2898): each step by its plan, each round by its pull request,
+//   all of them in words, a draining one marked; an offline peer, or one whose wait ended, has
+//   no such line.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -116,7 +120,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "devices", "busy", "workers", "events", "origins", "history"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -3611,6 +3615,41 @@ async function historyCases() {
   await fire($("#settings-history-close"), "click");
 }
 
+// ---------- upgrades ----------
+async function upgradesCases() {
+  S.initSettings(win);
+  await loadAll();
+  run(statement("const peerPausePending ="), "app.js");
+  go("#settings/peers");
+  const waited = Date.now() - (3 * 60 + 5) * 60 * 1000;
+  const wait = { version: "0.56.24", since_ms: waited, draining: false, now: false, installing: false, steps_left: 1 };
+  const step = { kind: "step", plan: 2558, step: "review" };
+  const round = { kind: "round", pull_request: 42, url: "https://github.com/ada/app/pull/42", round: "review round 1 of 3" };
+  sandbox.state.trusted = [
+    { name: "alice", id: "a1", connected: true },
+    { name: "bob", id: "b2", connected: true },
+    { name: "carol", id: "c3", connected: false },
+  ];
+  sandbox.state.peers = [
+    { name: "alice", id: "a1", upgrade_wait: { ...wait, holds: [step] } },
+    { name: "bob", id: "b2", upgrade_wait: { ...wait, draining: true, steps_left: 2, holds: [step, round] } },
+  ];
+  sandbox.drawTrustList();
+  const line = (i) => $("#trust-list").children[i].querySelector(".trust-upgrade-wait");
+  const marked = (n) => (n.getAttribute("class") ?? "").split(" ").includes("warn-text");
+  assert.equal(words(line(0)), "Waiting 3 h 5 min to upgrade to v0.56.24: step review of plan 2558 runs on it");
+  assert.ok(!marked(line(0)));
+  assert.equal(words(line(1)),
+    "Draining to upgrade to v0.56.24 · 2 steps left · waited 3 h 5 min: step review of plan 2558 and review round 1 of 3 of pull request #42 run on it");
+  assert.ok(marked(line(1)), "a draining peer's wait is marked");
+  assert.equal(line(2), null, "an offline peer says nothing of a wait");
+
+  // Its wait ended: the line goes once the list is drawn again.
+  sandbox.state.peers[0].upgrade_wait = null;
+  sandbox.drawTrustList();
+  assert.equal(line(0), null);
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
@@ -3618,6 +3657,7 @@ const cases = {
   lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,
   origins: originsCases,
   history: historyCases,
+  upgrades: upgradesCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

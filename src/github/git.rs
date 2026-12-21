@@ -574,6 +574,91 @@ impl GithubCredentials {
         Ok((commit, recorded.err().map(|error| format!("{error:#}"))))
     }
 
+    /// How many empty commits that start CI again (#1367) end task branch `branch` at `head`
+    /// in a row: each has its parent's tree, one parent, and `subject` as its message's first
+    /// line. A pull request step reads back those it pushed before its agent restarted
+    /// (#2898). The branch is fetched first when the clone doesn't have `head`.
+    pub(crate) async fn ci_restart_commits(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        subject: &str,
+    ) -> Result<u32> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let dir = Some(repo.path.as_path());
+        let object = format!("{head}^{{commit}}");
+        if self.git(dir, &["cat-file", "-e", &object]).await.is_err() {
+            self.fetch_pr_branch(repo, branch).await?;
+        }
+        // An owner's Run CI again adds to the step's own two: twenty is plenty to count.
+        let log = self
+            .git(
+                dir,
+                &[
+                    "log",
+                    "--first-parent",
+                    "-n",
+                    "21",
+                    "--format=%H%x1f%T%x1f%P%x1f%s",
+                    head,
+                ],
+            )
+            .await?;
+        let commits: Vec<Vec<&str>> = log
+            .lines()
+            .map(|line| line.split('\x1f').collect())
+            .collect();
+        let mut pushed = 0;
+        for pair in commits.windows(2) {
+            let (commit, parent) = (&pair[0], &pair[1]);
+            let empty = commit.len() == 4
+                && commit[3] == subject
+                && Some(&commit[2]) == parent.first()
+                && commit.get(1) == parent.get(1);
+            if !empty {
+                break;
+            }
+            pushed += 1;
+        }
+        Ok(pushed)
+    }
+
+    /// Notes in the clone that a pull request step queued its host's CI again on `head`
+    /// `times` times in a row (#1396): that leaves no commit, so a step whose agent restarted
+    /// reads it back with [`Self::ci_queued`] (#2898).
+    pub(crate) async fn record_ci_queued(&self, repo: &Repo, head: &str, times: u32) -> Result<()> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let name = format!("user.name={}", self.user);
+        let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
+        let notes = format!("--ref={}", crate::worktree::CI_QUEUED_REF);
+        let times = times.to_string();
+        self.git(
+            Some(repo.path.as_path()),
+            &[
+                "-c", &name, "-c", &email, "notes", &notes, "add", "-f", "-m", &times, head,
+            ],
+        )
+        .await
+        .map(drop)
+    }
+
+    /// How many times in a row a pull request step queued its host's CI again on `head`, as
+    /// [`Self::record_ci_queued`] noted it; none if it noted none.
+    pub(crate) async fn ci_queued(&self, repo: &Repo, head: &str) -> Result<Option<u32>> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        crate::worktree::read_note_under(&repo.path, crate::worktree::CI_QUEUED_REF, head)
+            .await?
+            .map(|note| note.trim().parse().context("reading the CI queues' note"))
+            .transpose()
+    }
+
     /// Deletes task branch `branch`: on GitHub first (if it was pushed), then in the
     /// clone, so a failure leaves it listed to try again.
     pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> Result<()> {

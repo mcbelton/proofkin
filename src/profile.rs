@@ -664,6 +664,11 @@ pub struct ProfileConfig {
     /// the peer (`proofkin plans upgrade-drain`, #1163): unset is an hour, 0 is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_drain_minutes: Option<u32>,
+    /// Minutes a peer's upgrade request waits before this boss hands the peer's pull request
+    /// rounds to other members of their squads (`proofkin plans upgrade-round-drain`, #2898):
+    /// unset is 3 hours, 0 is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_round_drain_minutes: Option<u32>,
     /// Finish accepted work, but do not take new work from peers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
@@ -955,12 +960,28 @@ pub struct BossLimits {
 /// How long a peer's upgrade request waits for an idle moment when nothing says otherwise.
 pub const DEFAULT_UPGRADE_DRAIN: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// How long a peer's upgrade request waits before its pull request rounds go to other members,
+/// when nothing says otherwise (#2898).
+pub const DEFAULT_UPGRADE_ROUND_DRAIN: std::time::Duration =
+    std::time::Duration::from_secs(3 * 3600);
+
 impl ProfileConfig {
     /// How long a peer's upgrade request waits for an idle moment before this boss stops
     /// placing new squad, `#any` and fallback steps on it; `None` when it never does.
     pub fn upgrade_drain(&self) -> Option<std::time::Duration> {
         match self.upgrade_drain_minutes {
             None => Some(DEFAULT_UPGRADE_DRAIN),
+            Some(0) => None,
+            Some(minutes) => Some(std::time::Duration::from_secs(u64::from(minutes) * 60)),
+        }
+    }
+
+    /// How long a peer's upgrade request waits, from when it was first asked, before this boss
+    /// hands the peer's pull request rounds to other members of their squads (#2898); `None`
+    /// when it never does.
+    pub fn upgrade_round_drain(&self) -> Option<std::time::Duration> {
+        match self.upgrade_round_drain_minutes {
+            None => Some(DEFAULT_UPGRADE_ROUND_DRAIN),
             Some(0) => None,
             Some(minutes) => Some(std::time::Duration::from_secs(u64::from(minutes) * 60)),
         }
@@ -1426,6 +1447,19 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.upgrade_drain_minutes = Some(minutes.unwrap_or(0));
+        profile.write_config()
+    }
+
+    /// Hands the pull request rounds of a peer whose upgrade request waited `minutes` to other
+    /// members of their squads (see [`ProfileConfig::upgrade_round_drain`]); `None` never does.
+    pub fn set_upgrade_round_drain(&self, minutes: Option<u32>) -> Result<()> {
+        ensure!(
+            minutes != Some(0),
+            "the round drain time is at least 1 minute; use off to keep a peer's rounds on it"
+        );
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.upgrade_round_drain_minutes = Some(minutes.unwrap_or(0));
         profile.write_config()
     }
 

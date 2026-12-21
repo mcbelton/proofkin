@@ -460,19 +460,48 @@ function upgradeWaited(sinceMs, nowMs = Date.now()) {
   return m ? `${h} h ${m} min` : `${h} h`;
 }
 
-// What its accepted upgrade request is doing, how long it has waited, and, while it drains,
-// how many of this boss's steps it still has.
+// One thing that holds a peer's upgrade off (#2898), in words: "step review of plan 2558", or
+// "review round 1 of 3 of pull request #42".
+function upgradeHoldWords(hold) {
+  if (hold.kind === "round") return `${hold.round} of pull request #${hold.pull_request}`;
+  return hold.plan != null ? `step ${hold.step} of plan ${hold.plan}` : `step ${hold.step}`;
+}
+
+// What holds a peer's upgrade off, all of it: "step review of plan 2558 runs on it", "a and b
+// run on it"; null when nothing does.
+function upgradeHoldsText(holds) {
+  const words = (holds ?? []).map(upgradeHoldWords);
+  if (!words.length) return null;
+  const list = words.length === 1 ? words[0] : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+  return `${list} ${words.length === 1 ? "runs" : "run"} on it`;
+}
+
+// What its accepted upgrade request is doing, how long it has waited, what holds it (#2898)
+// and, while it drains, how many of this boss's steps it still has.
 function peerUpgradeWaitText(p, nowMs = Date.now()) {
   const wait = p.upgrade_wait;
   if (!wait) return null;
   if (wait.installing) return `installing v${wait.version}`;
-  const waited = `waited ${upgradeWaited(wait.since_ms, nowMs)}`;
-  if (wait.now) return `stopping its tasks to upgrade to v${wait.version} now · ${waited}`;
+  const waited = upgradeWaited(wait.since_ms, nowMs);
+  const held = upgradeHoldsText(wait.holds);
+  const by = held ? `: ${held}` : "";
+  if (wait.now) return `stopping its tasks to upgrade to v${wait.version} now · waited ${waited}${by}`;
   if (wait.draining) {
     const left = wait.steps_left === 1 ? "1 step left" : `${wait.steps_left} steps left`;
-    return `draining to upgrade to v${wait.version} · ${left} · ${waited}`;
+    return `draining to upgrade to v${wait.version} · ${left} · waited ${waited}${by}`;
   }
-  return `upgrading to v${wait.version} when idle · ${waited}`;
+  return `waiting ${waited} to upgrade to v${wait.version}${by || " when idle"}`;
+}
+
+/** Settings › Peers: how long a connected peer has waited to upgrade, and what holds it (#2898). */
+function trustUpgradeWait(t) {
+  const peer = t.connected ? state.peers.find((p) => p.id === t.id) : null;
+  const text = peer ? peerUpgradeWaitText(peer) : null;
+  if (!text) return null;
+  return el("span", {
+    class: peer.upgrade_wait.draining ? "trust-upgrade-wait warn-text" : "trust-upgrade-wait",
+    text: `${text[0].toUpperCase()}${text.slice(1)}`,
+  });
 }
 
 const peerPausePending = new Set();
@@ -828,6 +857,7 @@ function drawTrustList() {
         t.own
           ? el("span", { class: "trust-own", title: "You marked this peer as your own, so its tasks may use account-backed offers without being named for each server", text: "Your peer" })
           : null,
+        trustUpgradeWait(t),
         trustAbsences(t),
         trustUsage(t),
         trustOrigins(t),

@@ -283,6 +283,7 @@ impl Agent {
                 rejoining: false,
                 queued: false,
                 outages: Default::default(),
+                pull: Default::default(),
             },
         );
         let local = if target == me {
@@ -833,6 +834,7 @@ impl Inner {
                 rejoining: false,
                 queued: false,
                 outages: Default::default(),
+                pull: Default::default(),
             },
         );
         self.add_approval(me, self.name.clone(), task_id, ask, None);

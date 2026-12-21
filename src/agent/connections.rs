@@ -683,6 +683,8 @@ impl Inner {
             // A step sent to it again reached it (#3219).
             task.outages.reached = true;
             task.queued = progress.phase == Phase::Queued;
+            // What holds its peer's upgrade off: its pull request's round in progress (#2898).
+            task.pull.saw(&progress);
             // Only a question's answer reports its tool calls (#2757), and only as counts.
             let question = matches!(
                 &task.request,
