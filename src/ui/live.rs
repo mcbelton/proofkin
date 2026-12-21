@@ -1,13 +1,187 @@
 use super::*;
+use axum::http::HeaderMap;
+use versioned::{Change, Collection, Since};
 
-pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+impl TaskView {
+    fn summary(&self) -> Value {
+        let mut row = json!(self.fields());
+        let (target, folder) = if self.workiq {
+            (self.target.as_str(), None)
+        } else {
+            self.target.split_once(':').map_or(
+                (self.target.as_str(), self.folder.as_deref()),
+                |(peer, folder)| (peer, Some(folder)),
+            )
+        };
+        row["peer"] = json!(self.card.peer.as_deref().unwrap_or(target));
+        row["folder"] = json!(folder);
+        row["title"] = json!(crate::llm::title_of(&self.prompt));
+        row["has_output"] = json!(self.output.is_some());
+        // Why a step failed or was cancelled, for the plan's card and graph before its output
+        // is read: its output's first line, as the page's planGraph cuts it.
+        if matches!(self.status, "failed" | "cancelled")
+            && let Some(line) = self
+                .output
+                .as_deref()
+                .and_then(|out| out.lines().map(str::trim).find(|l| !l.is_empty()))
+        {
+            row["reason"] = json!(crate::team::clip(line, 200));
+        }
+        row["counts"] = json!({
+            "images": self.images.len(),
+            "attachments": self.attachments.len(),
+            "checks": self.card.checks.len(),
+        });
+        if let Some(progress) = row.get_mut("progress").and_then(Value::as_object_mut) {
+            progress.remove("output");
+            progress.remove("last_round");
+        }
+        if !self.card.is_empty() {
+            // The plan's graph, table and Timeline draw from the card (planGraph.fromTasks), and
+            // its card shows its latest events: only its activity log by round and attempt
+            // waits for the task's detail read.
+            row["card"] = json!(StepCard {
+                activity: self.card.activity.as_ref().map(|log| {
+                    crate::step_activity::ActivityView {
+                        latest: log.latest.clone(),
+                        ..Default::default()
+                    }
+                }),
+                ..self.card.clone()
+            });
+        }
+        row
+    }
+}
+
+/// Count the same entries as needsYouItems: a blocked plan once, a task waiting on
+/// a person once, and sign-offs only through the approval list.
+fn needs_you(tasks: &[TaskView]) -> usize {
+    let mut plans = HashSet::new();
+    let mut waiting = 0;
+    for task in tasks.iter().filter(|t| !t.finished()) {
+        if let Some(plan) = task.plan
+            && task
+                .paused
+                .waits
+                .iter()
+                .any(|w| w.blocked || !w.files.is_empty())
+        {
+            plans.insert(plan);
+        }
+        if let Some(progress) = &task.progress
+            && ((task.paused.merge.is_some()
+                && progress.waiting == Some(crate::protocol::Waiting::Merge))
+                || (task.status == "running"
+                    && Status::of_progress(progress, true) == Some(Status::NeedsYou)))
+        {
+            waiting += 1;
+        }
+    }
+    waiting + plans.len()
+}
+
+/// State has many publishers. Compare the actual summaries at read time, including
+/// changes to restored tasks, and version the other fields (including `seq`) too.
+pub(super) struct StateChanges {
+    collection: Collection,
+    previous: Option<StateSnapshot>,
+}
+
+pub(super) struct StateSnapshot {
+    pub fields: Value,
+    tasks: Vec<(String, Value)>,
+}
+
+impl StateChanges {
+    pub fn new(dir: &std::path::Path) -> Self {
+        Self {
+            collection: Collection::kept_in("state", dir),
+            previous: None,
+        }
+    }
+
+    fn read(
+        &mut self,
+        s: &Shared,
+        since: Option<u64>,
+        headers: &HeaderMap,
+    ) -> Result<Response, ApiError> {
+        let now = snapshot(s)?;
+        if let Some(previous) = self.previous.take() {
+            let mut before: BTreeMap<_, _> = previous.tasks.into_iter().collect();
+            let mut changes = Vec::new();
+            for (id, row) in &now.tasks {
+                match before.remove(id) {
+                    None => changes.push((id.clone(), Change::Added)),
+                    Some(old) if old != *row => changes.push((id.clone(), Change::Changed)),
+                    Some(_) => {}
+                }
+            }
+            changes.extend(before.into_keys().map(|id| (id, Change::Removed)));
+            // The existing events already notify pages. Publishing another here would
+            // advance the snapshot's own watermark on every read.
+            if self.collection.record(changes).is_none() && previous.fields != now.fields {
+                self.collection.fields_changed();
+            }
+        }
+        let now = self.previous.insert(now);
+        let reading = self.collection.reading(since);
+        if let Some(response) = reading.not_modified(headers) {
+            return Ok(response);
+        }
+        let listed = reading.listed();
+        let items = now
+            .tasks
+            .iter()
+            .filter(|(id, _)| listed.as_ref().is_none_or(|ids| ids.contains(id.as_str())));
+        let mut body = reading.body(items.cloned());
+        let fields = body.as_object_mut().unwrap();
+        if since.is_none() {
+            let tasks = fields.remove("items").unwrap();
+            fields.insert("tasks".into(), tasks);
+        } else if let Some(removed) = fields.get_mut("removed").and_then(Value::as_array_mut) {
+            // The collection log keys by string, but the page merges tasks by numeric id.
+            for id in removed {
+                *id = json!(id.as_str().unwrap().parse::<u64>().unwrap());
+            }
+        }
+        fields.extend(now.fields.as_object().unwrap().clone());
+        Ok(reading.respond(body))
+    }
+}
+
+/// `GET /api/state` keeps the original `tasks` list; `?since=` uses the collection
+/// protocol with task summaries as items and current counts beside the delta.
+pub(super) async fn state(
+    State(s): State<AppState>,
+    Query(query): Query<Since>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let since = query.version()?;
+    // Serialize reads, including the run and Inbox files, off the async workers.
+    tokio::task::spawn_blocking(move || s.state_changes.lock().unwrap().read(&s, since, &headers))
+        .await
+        .map_err(internal)?
+}
+
+pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     // Serialize the task and peer snapshots with their publishers. Read the watermark
     // before the other fields so it cannot cover an update the snapshot missed.
     let listed = s.listed_peers.lock().unwrap();
-    let (seq, tasks) = {
+    let (seq, tasks, waiting, stopped) = {
         let tasks = s.tasks.lock().unwrap();
         let seq = *s.event_seq.lock().unwrap();
-        (seq, tasks.clone())
+        let rows = tasks
+            .iter()
+            .map(|task| (task.id.to_string(), task.summary()))
+            .collect::<Vec<_>>();
+        (
+            seq,
+            rows,
+            needs_you(&tasks),
+            Shared::stopped_task_runs(&tasks),
+        )
     };
     let listing = s.peer_listing();
     let mut v = s.peers_json(&listing);
@@ -26,21 +200,25 @@ pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiE
     if let Some(event) = pruned {
         s.send(event);
     }
-    v["tasks"] = json!(tasks);
-    v["approvals"] = approvals_json(&s);
-    // The run lists can read every saved run (#3364): off the async workers.
-    let shared = s.clone();
-    let (links, auto_resumes, superseded) = tokio::task::spawn_blocking(move || {
-        let profile = shared.profile_now();
-        shared.run_lists(&profile)
-    })
-    .await
-    .map_err(internal)?;
+    let profile = s.profile_now();
+    let approvals = s.agent.approvals();
+    let waiting = waiting + approvals.len();
+    v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
+    match inbox::needs_you(&profile) {
+        Ok(inbox) => v["counts"]["needs_you"] = json!(waiting + inbox),
+        Err(error) => {
+            v["counts"]["needs_you"] = Value::Null;
+            v["counts"]["inbox_error"] = json!(crate::redact::redact(&format!("{error:#}")).0);
+        }
+    }
+    v["approvals"] = json!(approvals);
+    let (links, auto_resumes, superseded) = s.run_lists(&profile);
     v["auto_resumes"] = auto_resumes;
     v["run_links"] = links;
     v["run_superseded"] = superseded;
+    v["saved_runs"] = s.saved_runs(&profile, stopped.iter().map(String::as_str));
     v["builtin_checks"] = folder_defaults::builtin_checks_json();
-    Ok(Json(v))
+    Ok(StateSnapshot { fields: v, tasks })
 }
 
 /// The page's stream. The private chat's messages come on it too (see
@@ -205,7 +383,7 @@ mod tests {
             s.system("info", format!("item {n}"));
         }
 
-        let Json(v) = state(State(s.clone())).await.unwrap();
+        let v = snapshot(&s).unwrap().fields;
         let texts: Vec<&str> = v["feed"]
             .as_array()
             .unwrap()
@@ -227,6 +405,153 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
+    /// A step's summary in `GET /api/state` keeps what the plan view draws from its card
+    /// (planGraph.fromTasks): its model and effort, waits, failure, not-affected checks and
+    /// where it was placed, and the latest events its card shows. Only its activity log by
+    /// round and attempt waits for the task's detail read (#3505).
+    #[tokio::test]
+    async fn the_state_keeps_a_steps_plan_view_card_and_latest_events_but_not_its_whole_log() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let body = PlanBody {
+            text: "retro: off\nwork approve @me Do it".to_owned(),
+            images: Default::default(),
+        };
+        let Json(plan) = create_plan(State(s.clone()), Json(body)).await.unwrap();
+        let id = plan["steps"]["work"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let shown = json!({
+            "model": { "name": "gpt-5", "from": "step", "default": false },
+            "effort": { "name": "high", "from": "plan", "default": true },
+            "waits": [{ "kind": "ci", "since_ms": 5, "until_ms": 9 }],
+            "not_affected": [{ "name": "docs", "why": "Markdown only" }],
+            "failure": "w1 stopped before it finished the task",
+            "placed": "moved to w1",
+        });
+        let latest = json!([{ "at_ms": 7, "kind": "edit", "text": "edited src/a.rs (+1/−0)" }]);
+        let rounds = json!([{
+            "attempt": 1, "started_ms": 5, "summary": "1 edit", "left_out": 0,
+            "lines": latest,
+        }]);
+        s.update_task(id, |t| {
+            let mut card = serde_json::to_value(&t.card).unwrap();
+            card.as_object_mut()
+                .unwrap()
+                .extend(shown.as_object().unwrap().clone());
+            card["activity"] = json!({ "latest": latest, "rounds": rounds, "rounds_left_out": 2 });
+            t.card = serde_json::from_value(card).unwrap();
+        });
+
+        let now = snapshot(&s).unwrap();
+        let (_, row) = now
+            .tasks
+            .iter()
+            .find(|(t, _)| *t == id.to_string())
+            .unwrap();
+        for (field, value) in shown.as_object().unwrap() {
+            assert_eq!(&row["card"][field], value, "{field}: {row}");
+        }
+        assert_eq!(
+            row["card"]["activity"],
+            json!({ "latest": latest, "rounds": [] }),
+            "{row}"
+        );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A failed or cancelled step's summary in `GET /api/state` says why it stopped (`reason`):
+    /// its output's first line, cut at 200 characters, without its output (#3505). From those
+    /// summaries alone the plan graph's card draws why a step failed, its model and its waits,
+    /// and a plan whose work goes on elsewhere says "Earlier, work was cancelled by you at …"
+    /// (tests/state_summaries.test.cjs, run in node).
+    #[tokio::test]
+    async fn the_plan_view_draws_why_a_step_stopped_from_the_states_summaries() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let plan = |text: &str| {
+            let body = PlanBody {
+                text: format!("retro: off\n{text}"),
+                images: Default::default(),
+            };
+            create_plan(State(s.clone()), Json(body))
+        };
+        let Json(stopped) = plan("work approve @me Do it").await.unwrap();
+        cancel_at_signoff(&s, &stopped["steps"]["work"]).await;
+        let Json(broken) = plan("build approve @me Build it").await.unwrap();
+        let failed = broken["steps"]["build"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let why = format!("check test failed: {}", "the parser panicked ".repeat(15));
+        s.update_task(failed, |t| {
+            t.status = "failed";
+            t.finished_ms = Some(t.started_ms + 1000);
+            t.output = Some(format!("\n  {why}\nThe model had changed two files."));
+            let mut card = serde_json::to_value(&t.card).unwrap();
+            card["model"] = json!({ "name": "gpt-5", "from": "step", "default": false });
+            card["waits"] = json!([{ "kind": "ci", "since_ms": 5, "until_ms": 9 }]);
+            t.card = serde_json::from_value(card).unwrap();
+        });
+
+        let now = snapshot(&s).unwrap();
+        let row = |id: &Value| {
+            let id = id.as_u64().unwrap().to_string();
+            now.tasks.iter().find(|(t, _)| *t == id).unwrap().1.clone()
+        };
+        let (failed, cancelled) = (
+            row(&broken["steps"]["build"]),
+            row(&stopped["steps"]["work"]),
+        );
+        let reason = failed["reason"].as_str().unwrap();
+        assert_eq!(reason.chars().count(), 200, "{failed}");
+        assert_eq!(
+            reason,
+            format!("{}…", why.trim().chars().take(199).collect::<String>())
+        );
+        assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+        assert!(
+            cancelled["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("Cancelled by ")),
+            "{cancelled}"
+        );
+
+        let cases =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/state_summaries.test.cjs");
+        let mut node = std::process::Command::new("node")
+            .arg(&cases)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node must be installed to draw the plan view");
+        let rows = json!({ "failed": failed, "cancelled": cancelled }).to_string();
+        std::io::Write::write_all(&mut node.stdin.take().unwrap(), rows.as_bytes()).unwrap();
+        let out = node.wait_with_output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert_eq!(said.trim(), "ok");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
     /// Cancels plan step `task` once a sign-off is open; the id of the run saved.
     async fn cancel_at_signoff(s: &AppState, task: &Value) -> String {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -236,6 +561,9 @@ mod tests {
         })
         .await
         .expect("an open sign-off");
+        let counts = &snapshot(s).unwrap().fields["counts"];
+        assert_eq!(counts["approvals"], 1);
+        assert_eq!(counts["needs_you"], 1, "not both sign-off and step");
         let task = task.as_u64().unwrap();
         let Json(cancelled) = cancel_task(State(s.clone()), Path(task), Default::default())
             .await
@@ -256,7 +584,7 @@ mod tests {
         let lists = || {
             let s = s.clone();
             async move {
-                let Json(state) = state(State(s)).await.unwrap();
+                let state = snapshot(&s).unwrap().fields;
                 (state["run_links"].clone(), state["auto_resumes"].clone())
             }
         };
@@ -311,6 +639,50 @@ mod tests {
         assert_eq!(only["resuming"], json!([]));
         assert!(only.get("runs").is_none(), "no saved run: {only}");
         assert_eq!(reads(), before + 3, "the lists are kept");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A page reads the saved runs a page at a time (#3505), so `GET /api/state` and
+    /// `GET /api/runs?lists=true` say which stopped tasks' runs are saved, for their cards' Try
+    /// again; and `GET /api/runs/stats?saved=true` which of its runs are, with their titles,
+    /// for Performance's links, while without it the stats are what the command prints.
+    #[tokio::test]
+    async fn the_state_and_the_stats_say_which_runs_are_saved_beyond_the_pages_read() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let body = PlanBody {
+            text: "retro: off\nwork approve @me Do it".to_owned(),
+            images: Default::default(),
+        };
+        let Json(plan) = create_plan(State(s.clone()), Json(body)).await.unwrap();
+        let run = cancel_at_signoff(&s, &plan["steps"]["work"]).await;
+
+        assert_eq!(snapshot(&s).unwrap().fields["saved_runs"], json!([run]));
+        let query = serde_json::from_value(json!({ "lists": "true" })).unwrap();
+        let Json(lists) = list_runs(State(s.clone()), Query(query)).await.unwrap();
+        assert_eq!(lists["saved_runs"], json!([run]));
+
+        let title = s
+            .runs_index
+            .runs()
+            .iter()
+            .find(|r| r.id == run)
+            .unwrap()
+            .title
+            .clone();
+        let query = serde_json::from_value(json!({ "saved": "true" })).unwrap();
+        let Json(stats) = runs_stats(State(s.clone()), Query(query)).await.unwrap();
+        assert_eq!(stats["runs"][0]["run"], json!(run), "{stats}");
+        assert_eq!(stats["saved_runs"], json!({ run.as_str(): title }));
+        let Json(plain) = runs_stats(
+            State(s.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(plain.get("saved_runs").is_none(), "{plain}");
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

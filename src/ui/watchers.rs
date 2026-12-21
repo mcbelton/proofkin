@@ -217,7 +217,7 @@ mod tests {
         .await
         .expect("the notices do not hold up the feed");
 
-        let Json(state) = state(State(server.shared.clone())).await.unwrap();
+        let state = live::snapshot(&server.shared).unwrap().fields;
         let warnings: Vec<_> = state["feed"]
             .as_array()
             .unwrap()

@@ -11,9 +11,10 @@
     {
       "id": "PERF-FIXTURE-LEAD-OPENS",
       "area": "web ui",
-      "claim": "The performance fixture's 2,000-message Lead session is the latest changed one (e2e/perf/fixture.mjs), so a session the UX check's seed starts after the fixture is written lists behind it and the page opens the fixture's session as it loads; startPerfAgent refuses to go on unless the boss lists it first with all its messages, and the cold load checks the page opened it (#3185).",
+      "claim": "The performance fixture's 2,000-message Lead session is the latest changed one (e2e/perf/fixture.mjs), so a session the UX check's seed starts after the fixture is written lists behind it. startPerfAgent refuses to go on unless the boss lists it first with all its messages. The conversation waits for the Lead tab, which opens the newest 20 messages of that session (#3185, #3505).",
       "tests": [
-        "lib::ui::perf_hooks::the_perf_fixture_writes_a_profile_the_boss_reads_whole"
+        "lib::ui::perf_hooks::the_perf_fixture_writes_a_profile_the_boss_reads_whole",
+        "ui::the_first_view_keeps_its_load_budget_at_ten_times_todays_volume"
       ]
     }
   ]

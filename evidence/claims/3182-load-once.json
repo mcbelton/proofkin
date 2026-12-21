@@ -1,6 +1,19 @@
 {
   "claims": [
     {
+      "id": "UI-STATE-TASK-SUMMARIES-3505",
+      "area": "web ui",
+      "claim": "State refreshes use the previous ETag and version, keep the page on a 304, and merge task summaries by numeric ID, including removals. An unchanged open task keeps its details. Chat retains answers and sources and catches up an answer missed while disconnected. Inbox changes update the collapsed Tasks count without a list read, and a visible runs refresh gets the page and task links together (#3505).",
+      "tests": [
+        "lib::ui::page_load::api_json_is_compressed",
+        "lib::ui::inbox::older_runs_that_wait_on_the_owner_are_still_listed",
+        "ui::the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel",
+        "ui::the_runs_list_answers_20_of_1000_kept_runs_within_100_ms",
+        "ui::a_collapsed_tasks_pane_reads_no_inbox_standin_or_runs_until_it_opens"
+      ]
+    },
+    {
       "id": "UI-LOAD-ONCE",
       "area": "web ui",
       "claim": "The whole page, loaded as a browser loads it, sends each GET once per load, however many of its parts ask for it, and shows the feed's newest page from GET /api/state without reading /api/feed. The page stream's first event, opened, gives the seq of the last event sent before it: a page whose state or last heard event is as new reads nothing again as the stream opens but the private chat's catch-up, and one that missed events reads the state again once and each other endpoint once in that load. An agent numbers its events on from the time it started, so a page loads again after a restart.",

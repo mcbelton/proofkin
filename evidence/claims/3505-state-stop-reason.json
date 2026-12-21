@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-STATE-STOP-REASON-3505",
+      "area": "web ui",
+      "claim": "A failed or cancelled step's summary in GET /api/state says why it stopped (reason: its output's first line, cut at 200 characters) without its output, so from the summaries alone the plan graph's card says why a step failed, its model and its waits, and a plan whose work goes on elsewhere says \"Earlier, work was cancelled by you at …\" (#3505).",
+      "tests": [
+        "lib::ui::live::the_plan_view_draws_why_a_step_stopped_from_the_states_summaries"
+      ]
+    }
+  ]
+}

@@ -245,8 +245,11 @@ function needsYouShowPane() {
   if (typeof setLayout === "function" && typeof paneLayout !== "undefined" && paneLayout.right.collapsed) {
     setLayout(layoutToggle(paneLayout, "right"));
   }
-  $("#needs-you")?.scrollIntoView?.({ block: "nearest" });
-  $("#needs-you-h")?.focus();
+  // If only the unread Inbox needs attention, neither heading is visible yet.
+  needsYouShowPane.waiting = $("#needs-you")?.hidden;
+  const target = needsYouShowPane.waiting ? $("#tasks-pane-toggle") : $("#needs-you-h");
+  target?.scrollIntoView?.({ block: "nearest" });
+  target?.focus();
 }
 
 /** Draws the strip from what the page knows (state.tasks, state.approvals, the Inbox), hidden
@@ -277,17 +280,26 @@ function renderNeedsYou() {
     renderNeedsYou.seen = now;
     renderNeedsYou.inboxRead = read.inbox;
   }
-  if (!changed) return;
-  renderNeedsYou.said = said;
   // An item may stand for several (the Inbox's waiting requests not read, #3182).
   const total = items.reduce((n, item) => n + (item.count ?? 1), 0);
-  strip.hidden = !items.length;
-  $("#needs-you-h").textContent = statusCounted("needs_you", total);
   const count = $("#tasks-pane-needs-you");
   if (count) {
-    count.hidden = !items.length;
-    $("#tasks-pane-needs-you-count").textContent = statusCounted("needs_you", total);
+    // The agent includes the Inbox even before the pane opens. Keep its share of the
+    // count as live tasks and approvals change between state reads.
+    const local = items.filter((item) => item.go.kind !== "inbox").length;
+    const head = Number.isFinite(state.inboxCounts?.needs_you) ? state.inboxCounts.needs_you + local : total;
+    const error = state.inboxCounts?.inbox_error;
+    count.hidden = head <= 0 && !error;
+    count.title = error ? `The Inbox couldn't be counted: ${error}` : "Expand the tasks pane at what needs you";
+    const text = head > 0 ? statusCounted("needs_you", head) : "";
+    const label = $("#tasks-pane-needs-you-count");
+    const value = error ? [text, "Inbox count unavailable"].filter(Boolean).join(" · ") : text;
+    if (label.textContent !== value) label.textContent = value;
   }
+  if (!changed) return;
+  renderNeedsYou.said = said;
+  strip.hidden = !items.length;
+  $("#needs-you-h").textContent = statusCounted("needs_you", total);
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset?.needsYouGo : null;
   const first = needsYouShownAtFirst();
   const more = items.slice(first);
@@ -298,4 +310,8 @@ function renderNeedsYou() {
   $("#needs-you-list").replaceChildren(...items.slice(0, first).map(needsYouRow));
   $("#needs-you-fold").replaceChildren(...(fold ? [fold] : []));
   if (focused) [...strip.querySelectorAll("[data-needs-you-go]")].find((b) => b.dataset.needsYouGo === focused)?.focus();
+  if (needsYouShowPane.waiting && !strip.hidden) {
+    needsYouShowPane.waiting = false;
+    if (document.activeElement === $("#tasks-pane-toggle")) $("#needs-you-h").focus();
+  }
 }

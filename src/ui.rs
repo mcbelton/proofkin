@@ -350,9 +350,14 @@ struct TaskView {
     /// What the work used, as its provider (or peer) reported it.
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<Usage>,
+    #[serde(skip)]
     prompt: String,
     target: String,
+    /// A standalone task's share. A plan step already names it in `target`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     status: &'static str,
+    #[serde(skip)]
     output: Option<String>,
     started_ms: u128,
     finished_ms: Option<u128>,
@@ -383,7 +388,7 @@ struct TaskView {
     /// No provider or peer answers it (`target` is `workiq` or `workiq:<agent id>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     workiq: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     workiq_ask: Option<chat::WorkIqAnswer>,
     /// For peers' results: "verified" (signed by the peer for this output) or "unverified".
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -408,7 +413,7 @@ struct TaskView {
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting_since_ms: Option<u128>,
     /// For a pull request step: the report of its latest maintenance round, while it runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     last_round: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redo: Option<RedoView>,
@@ -443,7 +448,7 @@ struct TaskView {
     paused: StepPauses,
     /// For a plan step: what the plan view's step card, Timeline and table show of it beyond
     /// the fields above (#1399, see [`plan_view`]).
-    #[serde(skip_serializing_if = "StepCard::is_empty")]
+    #[serde(skip)]
     card: StepCard,
     /// For a plan step: its plan as a whole, as the plan view shows it: when it started and
     /// ended, and its `wait:` lines (#1399).
@@ -451,11 +456,11 @@ struct TaskView {
     plan_run: PlanRunView,
     /// The images sent with it (Run task, Chat), each with the link that serves it (see
     /// [`images`]).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     images: Vec<crate::images::ShownImage>,
     /// What is told of the documents, topics and links attached to it (Run task, Chat, a step
     /// of a plan From an idea, see [`crate::attachments`]): never their text.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     attachments: Vec<crate::attachments::Told>,
     /// For a question sent through Chat: what it asked, so Tasks can ask it again (#1808).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -480,30 +485,57 @@ struct TaskView {
     cancelling: bool,
 }
 
-/// A task as the page gets it: its fields, its `state` in the closed set of statuses (#2620,
-/// see [`TaskView::state`]), and `clear_keeps` where Clear finished keeps it (#3118, see
-/// [`TaskView::clear_keeps`]).
+/// The fields common to the state snapshot and a single task. Don't clone or serialize
+/// prompts, results or activity logs just to build the list (#3505).
+#[derive(Serialize)]
+struct TaskFields<'a> {
+    #[serde(flatten, with = "TaskView")]
+    task: &'a TaskView,
+    state: Status,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    clear_keeps: bool,
+}
+
+impl TaskView {
+    fn fields(&self) -> TaskFields<'_> {
+        let state = self.state();
+        TaskFields {
+            task: self,
+            state,
+            clear_keeps: Self::keeps(self.finished(), state),
+        }
+    }
+}
+
+/// The full task, including the fields read on open, as also sent on live updates.
 impl Serialize for TaskView {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct Fields<'a>(&'a TaskView);
-        impl Serialize for Fields<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                TaskView::serialize(self.0, serializer)
-            }
-        }
         #[derive(Serialize)]
         struct Shown<'a> {
             #[serde(flatten)]
-            fields: Fields<'a>,
-            state: Status,
-            #[serde(skip_serializing_if = "std::ops::Not::not")]
-            clear_keeps: bool,
+            fields: TaskFields<'a>,
+            prompt: &'a str,
+            output: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            workiq_ask: Option<&'a chat::WorkIqAnswer>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            last_round: Option<&'a str>,
+            #[serde(skip_serializing_if = "StepCard::is_empty")]
+            card: &'a StepCard,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            images: &'a [crate::images::ShownImage],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            attachments: &'a [crate::attachments::Told],
         }
-        let state = self.state();
         Shown {
-            fields: Fields(self),
-            state,
-            clear_keeps: TaskView::keeps(self.finished(), state),
+            fields: self.fields(),
+            prompt: &self.prompt,
+            output: self.output.as_deref(),
+            workiq_ask: self.workiq_ask.as_ref(),
+            last_round: self.last_round.as_deref(),
+            card: &self.card,
+            images: &self.images,
+            attachments: &self.attachments,
         }
         .serialize(serializer)
     }
@@ -842,6 +874,7 @@ struct Shared {
     /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).
     standin_versions: standin_versions::Versions,
     tasks: Mutex<Vec<TaskView>>,
+    state_changes: Mutex<live::StateChanges>,
     /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
     /// bring back (#2672).
     cleared: Mutex<cleared_tasks::ClearedTasks>,
@@ -1045,6 +1078,9 @@ struct ReadRunLists {
     auto_resumes: Vec<crate::resume::automatic::PendingResume>,
     /// The saved runs a later plan superseded, each with that plan (see [`superseded_list`]).
     superseded: Vec<Value>,
+    /// Every saved run's ID, so a task card can tell its run is saved without the page reading
+    /// every run (see [`Shared::saved_runs`]).
+    saved: HashSet<String>,
 }
 
 /// Each saved run that a later plan superseded, whole or in part, as `found` says (#2785,
@@ -1128,6 +1164,7 @@ impl RunLists {
             links,
             auto_resumes,
             superseded: superseded_list(superseded),
+            saved: named().map(|run| run.summary.id.clone()).collect(),
         });
         let mut kept = self.kept.lock().unwrap();
         if kept.changes == changes {
@@ -1693,6 +1730,28 @@ impl Shared {
         (json!(lists.links), auto_resumes, json!(lists.superseded))
     }
 
+    /// The saved runs among `runs`, in order and once each, from the runs index as
+    /// [`Shared::run_lists`] reads it. A failed or cancelled step offers Try again only when its
+    /// run is saved, and the page reads the saved runs a page at a time (#3505).
+    fn saved_runs<'a>(&self, profile: &Profile, runs: impl IntoIterator<Item = &'a str>) -> Value {
+        let lists = self.run_lists.now(profile);
+        let saved: BTreeSet<&str> = runs
+            .into_iter()
+            .filter(|id| lists.saved.contains(*id))
+            .collect();
+        json!(saved)
+    }
+
+    /// The runs of the tasks [`Shared::saved_runs`] is asked about: the failed or cancelled
+    /// ones', whose cards offer to resume them.
+    fn stopped_task_runs(tasks: &[TaskView]) -> BTreeSet<String> {
+        tasks
+            .iter()
+            .filter(|t| matches!(t.status, "failed" | "cancelled"))
+            .filter_map(|t| t.run.clone())
+            .collect()
+    }
+
     fn publish_peers(&self, changed_only: bool) {
         let mut listed = self.listed_peers.lock().unwrap();
         let listing = self.peer_listing();
@@ -2076,6 +2135,7 @@ async fn start_inner(
         chats: chats::Chats::default(),
         standin_versions: standin_versions::Versions::kept_in(&versions_dir),
         tasks: Mutex::new(tasks),
+        state_changes: Mutex::new(live::StateChanges::new(&versions_dir)),
         cleared: Mutex::default(),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -2589,7 +2649,7 @@ async fn start_inner(
                 .delete(clear_tasks),
         )
         .route("/api/tasks/restore", post(cleared_tasks::restore))
-        .route("/api/tasks/{id}", delete(cancel_task))
+        .route("/api/tasks/{id}", get(tasks::detail).delete(cancel_task))
         .route("/api/tasks/{id}/images/{at}", get(images::task_image))
         .route("/api/images/takes", get(images::takes))
         // What a message may attach (#1840): the + menu, its checks, and saving an attachment
@@ -4605,6 +4665,7 @@ mod tests {
             usage: None,
             prompt: String::new(),
             target: String::new(),
+            folder: None,
             status,
             output: None,
             started_ms: 0,

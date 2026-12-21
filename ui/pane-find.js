@@ -224,7 +224,7 @@ function paneFindTaskRecord(t) {
   const peer = typeof peerShown === "function" ? peerShown(t.target) : t.target;
   const paused = t.paused?.plan || t.paused?.step;
   return {
-    text: [t.prompt, t.step, t.plan_run?.title],
+    text: [t.prompt ?? t.title, t.step, t.plan_run?.title, t.folder],
     numbers: [t.id],
     is: [t.status, shown, paused ? "paused" : null, t.approval ? "approval" : null, ...paneFindNeeds([t])],
     peer: [t.target, peer, t.squad, t.for_peer],

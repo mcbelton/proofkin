@@ -82,7 +82,7 @@ function panePagesAuditAsk(parsed, on) {
 function panePagesUrl(path, params, limit, before = null) {
   const query = new URLSearchParams(params);
   query.set("limit", String(limit));
-  if (before !== null && before !== undefined) query.set("before", String(before));
+  if (before !== null && before !== undefined) query.set(path === "/api/runs" ? "cursor" : "before", String(before));
   return `${path}?${query}`;
 }
 
@@ -180,6 +180,7 @@ function panePages(spec, options = {}) {
   const error = part("error");
   const more = part("more");
   const older = part("older");
+  const olderLabel = older?.textContent;
   const olderError = part("older-error");
   const status = part("older-status");
   const host = part("filter-host");
@@ -204,6 +205,7 @@ function panePages(spec, options = {}) {
 
   /** Draws the list from what it holds; `why` says why nothing can match, else null. */
   function draw(why) {
+    options.onItems?.(items);
     if (total === null) list.removeAttribute("data-total");
     else list.setAttribute("data-total", String(total));
     const cards = bar.apply(items, { total }).map((item) => spec.card(item));
@@ -223,7 +225,7 @@ function panePages(spec, options = {}) {
     else list.removeAttribute("aria-busy");
   }
 
-  async function reload({ fresh = false } = {}) {
+  async function reload({ fresh = false, hold = null, lists = false } = {}) {
     const turn = ++asked;
     const want = ask();
     if (want.none) {
@@ -233,21 +235,24 @@ function panePages(spec, options = {}) {
       total = 0;
       error.textContent = "";
       draw(want.none);
-      return;
+      return lists ? loadRunLists({ hold }) : undefined;
     }
     busy(true);
     let res;
     try {
-      res = await fetchJson(panePagesUrl(spec.path, want.params, panePagesLimit(fresh ? 0 : items.length, spec.page, spec.most)));
+      const path = panePagesUrl(spec.path, want.params, panePagesLimit(fresh ? 0 : items.length, spec.page, spec.most));
+      res = lists ? await loadRunLists({ hold, path: `${path}&lists=true` }) : await fetchJson(path);
     } catch (err) {
       if (turn !== asked) return;
       busy(false);
+      if (hold?.()) return;
       error.textContent = err.message;
       if (list.closest("[hidden]")) throw err;
       return;
     }
     if (turn !== asked) return;
     busy(false);
+    if (lists ? !res : hold?.()) return;
     error.textContent = "";
     const got = spec.read(res);
     spec.answered?.(got, doc);
@@ -281,7 +286,7 @@ function panePages(spec, options = {}) {
     } finally {
       loadingOlder = false;
       older.removeAttribute("aria-disabled");
-      older.textContent = "Load older";
+      older.textContent = olderLabel;
       if (turn === asked) busy(false);
     }
     // A live update or a new find while it loaded drew the list again: this page is stale.
@@ -328,7 +333,7 @@ function panePagesSection(id) {
   if (panePagesOnPage[id]) return panePagesOnPage[id];
   if (typeof document !== "object" || !document.getElementById(`${id}-list`)
     || !document.getElementById(`${id}-filter-host`)) return null;
-  panePagesOnPage[id] = panePages(PANE_PAGES_SPECS[id]);
+  panePagesOnPage[id] = panePages(PANE_PAGES_SPECS[id], id === "runs" ? { onItems: keepRunRows } : {});
   return panePagesOnPage[id];
 }
 

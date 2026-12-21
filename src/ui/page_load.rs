@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::sync::atomic::Ordering;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{MIN_COMPRESS_BYTES, UiInfo, UiServer, bundle};
@@ -272,12 +272,34 @@ async fn a_repeat_visit_sends_no_static_bytes() {
 
 /// #3183: API JSON comes compressed when the browser accepts it: `GET /api/state` as brotli for
 /// `br, gzip` and as gzip for gzip alone, smaller than sent as it is, and the same JSON.
+/// #3505: even the uncompressed snapshot has only task summaries, revalidated as one
+/// state across encodings. A changed summary comes back alone in a delta.
 #[tokio::test]
 async fn api_json_is_compressed() {
     let root = tempfile::tempdir().unwrap();
     let (agent, server, port) = served(root.path()).await;
     let bearer = format!("Bearer {}", server.shared.token);
     let auth = ("Authorization", bearer.as_str());
+    let mut task = super::tests::task(1, "done", Some(7));
+    task.target = "worker:app".into();
+    task.started_ms = 100;
+    task.finished_ms = Some(200);
+    task.prompt = format!("Check the links\n{}", "private instructions ".repeat(500));
+    task.output = Some("full result ".repeat(500));
+    task.usage = Some(crate::llm::Usage {
+        output_tokens: Some(42),
+        ..Default::default()
+    });
+    server
+        .shared
+        .tasks
+        .lock()
+        .unwrap()
+        .extend((1..=500).map(|id| {
+            let mut row = task.clone();
+            row.id = id;
+            row
+        }));
 
     let plain = get(port, "/api/state", &[auth, ("Accept-Encoding", "identity")]).await;
     assert_eq!(plain.status, 200, "{}", plain.head);
@@ -294,6 +316,72 @@ async fn api_json_is_compressed() {
         "{}",
         plain.body.len()
     );
+    assert!(plain.body.len() < 300_000, "{} bytes", plain.body.len());
+    let whole: Value = serde_json::from_slice(&plain.body).unwrap();
+    assert_eq!(whole["tasks"].as_array().unwrap().len(), 500);
+    assert!(whole.get("items").is_none());
+    let row = &whole["tasks"][0];
+    assert_eq!(row["title"], "Check the links");
+    assert_eq!(row["peer"], "worker");
+    assert_eq!(row["folder"], "app");
+    assert_eq!(row["state"], "done");
+    assert_eq!(row["started_ms"], 100);
+    assert_eq!(row["finished_ms"], 200);
+    assert_eq!(row["usage"]["output_tokens"], 42);
+    assert!(row.get("prompt").is_none() && row.get("output").is_none());
+    // The first peers event can advance the watermark during the first read.
+    // Revalidate the new version in that case, never accept 200 for unchanged state.
+    let mut version = whole["version"].clone();
+    let mut seq = whole["seq"].clone();
+    let mut etag = plain.header("etag").unwrap().to_owned();
+    for attempt in 1..=5 {
+        let reply = get(
+            port,
+            "/api/state",
+            &[auth, BROWSER, ("If-None-Match", &etag)],
+        )
+        .await;
+        if reply.status == 304 {
+            assert!(reply.body.is_empty());
+            assert_eq!(reply.header("etag"), Some(etag.as_str()));
+            break;
+        }
+        let newer: Value = serde_json::from_slice(&reply.plain()).unwrap();
+        assert_ne!(newer["seq"], seq, "unchanged state must answer 304");
+        assert!(attempt < 5, "state never settled for revalidation");
+        seq = newer["seq"].clone();
+        version = newer["version"].clone();
+        etag = reply.header("etag").unwrap().to_owned();
+    }
+
+    server.shared.tasks.lock().unwrap()[49].target = "other:app".into();
+    let path = format!("/api/state?since={version}");
+    let changed = get(port, &path, &[auth, ("If-None-Match", &etag)]).await;
+    assert_eq!(changed.status, 200, "{}", changed.head);
+    assert_ne!(changed.header("etag"), Some(etag.as_str()));
+    let delta: Value = serde_json::from_slice(&changed.body).unwrap();
+    assert_eq!(delta["full"], false);
+    assert_eq!(delta["since"], version);
+    assert!(delta.get("tasks").is_none() && delta.get("items").is_none());
+    assert_eq!(delta["changed"].as_array().unwrap().len(), 1);
+    let row = &delta["changed"][0];
+    assert_eq!(row["id"], 50);
+    assert_eq!(row["peer"], "other");
+    assert!(row.get("prompt").is_none() && row.get("output").is_none());
+
+    {
+        let mut tasks = server.shared.tasks.lock().unwrap();
+        tasks.remove(49);
+        task.id = 501;
+        tasks.push(task);
+    }
+    let path = format!("/api/state?since={}", delta["version"]);
+    let changed = get(port, &path, &[auth]).await;
+    let delta: Value = serde_json::from_slice(&changed.body).unwrap();
+    assert_eq!(delta["removed"], json!([50]));
+    assert_eq!(delta["added"][0]["id"], 501);
+    assert!(delta["added"][0].get("output").is_none());
+    assert!(delta["added"][0].get("prompt").is_none());
 
     for (accept, coding) in [("br, gzip", "br"), ("gzip", "gzip")] {
         let reply = get(port, "/api/state", &[auth, ("Accept-Encoding", accept)]).await;

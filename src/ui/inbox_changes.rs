@@ -167,6 +167,9 @@ impl InboxChanges {
                 event = self.collection.record(changes).or_else(|| {
                     (fields != synced.fields).then(|| self.collection.fields_changed())
                 });
+                if let (Some(event), Some(counts)) = (&mut event, listing.fields.get("attention")) {
+                    event["inbox_counts"] = counts.clone();
+                }
             }
             *synced = Synced {
                 turn: turn.0,

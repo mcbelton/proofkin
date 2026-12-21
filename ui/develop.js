@@ -38,9 +38,9 @@ const developState = {
   open: null,
   // The page chose the open session already (the latest one, at first).
   chosen: false,
-  // Only the sessions' list was read since, the Lead tab not chosen (#3182): choosing it reads
-  // the rest (developShown).
-  stale: false,
+  // The list read while the tab was hidden, possibly still in flight. Choosing Lead
+  // needs the settings and newest messages, not another read of the same list.
+  listRead: null,
   newMode: "ask_first",
   // Drops answers to requests a later one overtook.
   seq: 0,
@@ -73,6 +73,7 @@ const developState = {
   // The feed's messages as drawn: their keys, and what each was drawn from.
   drawn: new Map(),
   drawnSession: null,
+  messageDetails: new Map(),
   // A pause or resume of the open session's follow-through (its watch's, while it keeps watch)
   // is being saved: "pausing" or "resuming".
   following: null,
@@ -687,7 +688,7 @@ function developFoundLine(f) {
 function developSummary(session) {
   return {
     ...session,
-    messages: Array.isArray(session.messages) ? session.messages.length : session.messages,
+    messages: session.total ?? (Array.isArray(session.messages) ? session.messages.length : session.messages),
     waiting: Boolean(session.waiting),
     running: Boolean(session.turn),
     state: session.turn ? "answering" : session.waiting ? "waiting" : "idle",
@@ -697,32 +698,86 @@ function developSummary(session) {
 
 // ---------- loading ----------
 
+const DEVELOP_PAGE = 20;
+
+/** Keep the chronology used by approval results and the list's last activity. The feed
+ * draws it in reverse. */
+async function developPage(id, cursor = null) {
+  const current = developState.open;
+  const held = !cursor && current?.id === id && current.limit ? current.messages.length : 0;
+  const path = `/api/develop/sessions/${encodeURIComponent(id)}?limit=${Math.max(DEVELOP_PAGE, Math.min(100, held))}`;
+  const page = await api(cursor ? `${path}&cursor=${encodeURIComponent(cursor)}` : path);
+  if (page.limit != null || page.messages[0]?.at != null) page.messages = [...page.messages].reverse();
+  // The server caps a refresh at 100. Keep earlier pages only where they still join
+  // the refreshed one: dropping old messages from a session changes their indices.
+  if (held > DEVELOP_PAGE && page.next && page.messages.length) {
+    const first = page.messages[0];
+    const overlap = current.messages.findIndex((m) => m.at === first.at && m.at_ms === first.at_ms && m.role === first.role);
+    if (overlap > 0) {
+      page.messages = [...current.messages.slice(0, overlap), ...page.messages];
+      page.next = current.next;
+    }
+  }
+  return page;
+}
+
+async function developEarlier(session, button) {
+  if (session !== developState.open || session.loadingEarlier) return;
+  session.loadingEarlier = true;
+  const restore = markBusy(button, "Loading…");
+  $("#develop-error").textContent = "";
+  try {
+    const page = await developPage(session.id, session.next);
+    if (session !== developState.open) return;
+    const focus = document.activeElement === button;
+    const before = session.messages.length;
+    const oldest = session.messages[0].at;
+    session.messages = [...page.messages.filter((m) => m.at < oldest), ...session.messages];
+    session.next = page.next;
+    renderDevelopMade();
+    renderDevelopFeed();
+    if (focus) {
+      const first = $("#develop-feed").querySelectorAll(".develop-msg")[before];
+      first?.setAttribute("tabindex", "-1");
+      first?.focus();
+    }
+  } catch (err) {
+    if (session === developState.open) $("#develop-error").textContent = err.message;
+  } finally {
+    session.loadingEarlier = false;
+    restore();
+  }
+}
+
 /** Loads the sessions, how they are kept, the budgets and the open session (at first, the
  * latest one; an archived one stays open), and again the archived sessions and the search
  * while the list shows them. `listOnly`, as the page loads or a session changes while the Lead
  * tab isn't chosen (#3182), reads only the sessions' list: the settings and the open session,
- * with all its messages, wait until the tab is (developShown). */
-async function loadDevelop(listOnly = false) {
+ * with its newest messages, wait until the tab is (developShown). */
+async function loadDevelop(listOnly = false, listRead = null) {
   const seq = ++developState.seq;
   developState.peersKey = developPeersKey();
+  const sessions = listRead ?? api("/api/develop/sessions");
+  developState.listRead = listOnly ? sessions : null;
   if (listOnly) {
     try {
-      const list = await api("/api/develop/sessions");
+      const list = await sessions;
       if (seq !== developState.seq) return;
       developDrawList(list);
-      developState.stale = true;
       renderDevelop();
     } catch (err) {
+      if (developState.listRead === sessions) developState.listRead = null;
       if (seq === developState.seq && !authLost) $("#develop-error").textContent = err.message;
     }
     return;
   }
   try {
-    const [list, settings] = await Promise.all([api("/api/develop/sessions"), api("/api/develop/settings")]);
+    const [list, settings] = await Promise.all([sessions, api("/api/develop/settings")]);
+    if (seq !== developState.seq) return;
     const wanted = developState.chosen ? developState.open?.id : list.sessions[0]?.id;
     const listed = wanted && (list.sessions.some((s) => s.id === wanted) || developState.open?.archived_ms);
     const open = listed
-      ? await api(`/api/develop/sessions/${encodeURIComponent(wanted)}`).catch((err) => {
+      ? await developPage(wanted).catch((err) => {
         if (err.status === 404) return null;
         throw err;
       })
@@ -731,7 +786,6 @@ async function loadDevelop(listOnly = false) {
     developDrawList(list);
     developState.settings = settings;
     developState.chosen = true;
-    developState.stale = false;
     developState.open = open;
     renderDevelop();
   } catch (err) {
@@ -767,7 +821,7 @@ async function developOpen(id) {
     return;
   }
   try {
-    const open = await api(`/api/develop/sessions/${encodeURIComponent(id)}`);
+    const open = await developPage(id);
     if (seq !== developState.seq) return;
     developState.open = open;
     renderDevelop();
@@ -776,13 +830,28 @@ async function developOpen(id) {
   }
 }
 
-/** Shows `session` (as the agent answered with it) as the open session. */
+/** Shows `session` (as the agent answered with it) as the open session. A change's answer has
+ * the whole conversation: over a page of it, the session's state shows at once with the
+ * messages shown, and the page is read again (#3182), keeping Show earlier and the messages'
+ * toggles. */
 function developShow(session) {
-  developState.seq++;
+  const seq = ++developState.seq;
   developState.chosen = true;
-  developState.open = session;
+  const shown = developState.open;
+  const paged = session.limit == null && shown?.id === session.id && shown.limit != null;
+  developState.open = paged
+    ? { ...session, messages: shown.messages, total: shown.total, next: shown.next, limit: shown.limit }
+    : session;
   developRemember(session);
   renderDevelop();
+  if (!paged) return null;
+  return developPage(session.id).then((page) => {
+    if (seq !== developState.seq) return;
+    developState.open = page;
+    renderDevelop();
+  }, (err) => {
+    if (seq === developState.seq && !authLost) $("#develop-error").textContent = err.message;
+  });
 }
 
 /** Puts `session` (as the agent answered with it) in the lists that show it: at hand (where a
@@ -844,6 +913,7 @@ function developHidden() {
 // ---------- drawing ----------
 
 function renderDevelop() {
+  if (developState.drawnSession !== (developState.open?.id ?? null)) developState.messageDetails.clear();
   renderDevelopSessions();
   renderDevelopLead();
   renderDevelopFollow();
@@ -1387,7 +1457,7 @@ function developWatchBody(session, form) {
 /** Chips for the issues the session filed (to GitHub, with their state) and the plans it ran
  * (to their card in Tasks, with their status). */
 function renderDevelopMade() {
-  const made = developMade(developState.open?.messages);
+  const made = developMade(developState.open?.messages?.map(developFullMessage));
   const box = $("#develop-made");
   box.hidden = !made.issues.length && !made.plans.length;
   const issues = made.issues.map((issue) => {
@@ -1468,6 +1538,54 @@ function renderDevelopUsage() {
   developSetText($("#develop-usage"), [used ? `This session used ${used}` : "", budget].filter(Boolean).join(" · "));
 }
 
+function developFullMessage(row) {
+  const detail = developState.messageDetails.get(row.at);
+  return detail?.message && detail.summary === JSON.stringify(row) ? detail.message : row;
+}
+
+async function developToggleMessage(session, row, button) {
+  const details = developState.messageDetails;
+  const summary = JSON.stringify(row);
+  let detail = details.get(row.at);
+  if (detail?.summary !== summary) {
+    detail = { summary };
+    details.set(row.at, detail);
+  }
+  if (detail.loading) return;
+  if (!detail.message) {
+    detail.loading = true;
+    const restore = markBusy(button, "Loading…");
+    $("#develop-error").textContent = "";
+    try {
+      const message = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages/${row.at}`);
+      if (message.at_ms !== row.at_ms || message.role !== row.role || !message.text?.startsWith(row.text ?? "")) {
+        throw new Error("The conversation changed. Open the session again.");
+      }
+      detail.message = message;
+    } catch (err) {
+      if (details.get(row.at) === detail) $("#develop-error").textContent = err.message;
+      return;
+    } finally {
+      detail.loading = false;
+      restore();
+    }
+  }
+  if (details.get(row.at) !== detail) return;
+  detail.open = !detail.open;
+  const focus = document.activeElement === button;
+  renderDevelopMade();
+  renderDevelopFeed();
+  if (focus) $(`#develop-message-${row.at}`)?.focus();
+}
+
+/** Whether message `row` of a page of the conversation, a summary, leaves out something its
+ * whole message shows (src/ui/develop/pages.rs): the rest of its text, its tool calls, its
+ * events, its images and attachments or its request's arguments. */
+function developRowLeavesOut(row) {
+  return Boolean(row.cut || row.tool_calls || row.event_count || row.image_count || row.attachment_count
+    || row.approval?.arguments_left_out);
+}
+
 /** The conversation, drawn again only where it changed: a new message is added (and said by
  * the screen reader, the feed being a log); a changed one is replaced in its place. */
 function renderDevelopFeed() {
@@ -1478,6 +1596,7 @@ function renderDevelopFeed() {
     developState.drawnSession = session?.id ?? null;
     developState.drawn.clear();
     feed.replaceChildren();
+    feed.scrollTop = 0;
   }
   if (!messages.length) {
     developState.drawn.clear();
@@ -1486,7 +1605,7 @@ function renderDevelopFeed() {
       el("p", { text: "Ask about the code, a pull request or the board, or say what to build: the lead reads the repository and your board, answers, and files issues and runs plans, asking you first unless you let it act on its own." })));
     return;
   }
-  const nearEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const nearTop = feed.scrollTop < 80;
   const keys = developKeys(messages);
   // The Factory's suggestion for the session's work (ui/develop-factory.js, #3047), among them.
   const factory = typeof developFactoryKey === "function" ? developFactoryKey(session) : null;
@@ -1499,28 +1618,52 @@ function renderDevelopFeed() {
     }
   }
   const nodes = new Map([...feed.children].map((c) => [c.getAttribute("data-key"), c]));
-  let added = false;
-  messages.forEach((m, i) => {
+  let previous = null;
+  const full = { ...session, messages: messages.map(developFullMessage) };
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i];
+    const detail = developState.messageDetails.get(row.at);
+    const expanded = detail?.open && full.messages[i] !== row;
+    const m = expanded ? full.messages[i] : row;
     const waiting = session.waiting?.id && m.approval?.id === session.waiting.id;
     // How the owner approved a request this page answered: its card's Try again sends it again.
     const approvedAs = developState.approvedAs.has(m.approval?.id) ? JSON.stringify(developState.approvedAs.get(m.approval.id)) : "";
     // Where an approved run_plan_after's plan is in Tasks, which its card's Show in Tasks goes to;
     // and the repository its #N are numbers of, which its pull requests are named by.
-    const kept = JSON.stringify(developKeptAt(m.approval, session));
-    const drawnFrom = `${JSON.stringify(m)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}|${approvedAs}|${kept}|${session.mentions_repo ?? ""}`;
+    const kept = JSON.stringify(developKeptAt(m.approval, full));
+    const drawnFrom = `${JSON.stringify(m)}|${Boolean(expanded)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}|${approvedAs}|${kept}|${session.mentions_repo ?? ""}`;
     const node = nodes.get(keys[i]);
-    if (node && developState.drawn.get(keys[i]) === drawnFrom) return;
-    const fresh = developMessageNode(m, session);
+    if (node && developState.drawn.get(keys[i]) === drawnFrom) {
+      previous = node;
+      continue;
+    }
+    const fresh = developMessageNode(m, full);
+    if (row.at != null && (expanded || developRowLeavesOut(row))) {
+      const count = (row.attachment_count ?? 0) + (row.image_count ?? 0);
+      const files = count ? ` (${count} attachment${count === 1 ? "" : "s"})` : "";
+      const toggle = el("button", {
+        type: "button", class: "btn small", id: `develop-message-${row.at}`, "aria-expanded": String(Boolean(expanded)),
+        text: expanded ? "Show summary" : `Show message${files}`,
+      });
+      toggle.addEventListener("click", () => developToggleMessage(session, row, toggle));
+      fresh.querySelector(".msg-body").append(toggle);
+    }
     fresh.setAttribute("data-key", keys[i]);
     developState.drawn.set(keys[i], drawnFrom);
     if (node) node.replaceWith(fresh);
+    else if (previous) previous.after(fresh);
     else {
-      feed.append(fresh);
-      added = true;
+      feed.prepend(fresh);
+      if (nearTop) feed.scrollTop = 0;
     }
-  });
-  if (factory && developFactoryFeed(feed, session, keys)) added = true;
-  if (added && nearEnd) feed.scrollTop = feed.scrollHeight;
+    previous = fresh;
+  }
+  if (factory) developFactoryFeed(feed, session, keys);
+  if (session.next) {
+    const earlier = el("button", { type: "button", class: "btn small", text: "Show earlier" });
+    earlier.addEventListener("click", () => developEarlier(session, earlier));
+    feed.append(earlier);
+  }
 }
 
 /** A turn's cost line: what it used; on Copilot, what a premium request is for its model (see
@@ -1561,11 +1704,11 @@ function developMessageNode(m, session) {
     el("div", { class: "msg-body" },
       meta,
       m.ended ? el("span", { class: "badge danger", text: DEVELOP_ENDED[m.ended] ?? m.ended }) : null,
-      el("div", { class: "bubble" }, markdownShown.chat(m.text ?? "", developRefs(m, session))),
+      el("div", { class: "bubble" }, markdownShown.chat((m.text ?? "") + (m.cut ? "…" : ""), developRefs(m, session))),
       m.images?.length ? imageShownList(m.images, mine ? "Images you sent" : "Images") : null,
       m.attachments?.length ? attachmentShownList(m.attachments, mine ? "What you attached" : "Attached") : null,
       m.tools?.length ? developToolsNode(m) : null,
-      m.approval ? developApprovalNode(m.approval, session) : null));
+      m.approval && !m.approval.arguments_left_out ? developApprovalNode(m.approval, session) : null));
 }
 
 /** What happened to what the session made (or, while it keeps watch, in what the boss runs),
@@ -2657,7 +2800,9 @@ function developPeersKey() {
 function developShown() {
   developState.leadKey = "";
   renderDevelop();
-  if (!developState.chosen || developState.stale) loadDevelop();
+  if (!developState.chosen || developState.listRead) {
+    loadDevelop(false, developState.peersKey === developPeersKey() ? developState.listRead : null);
+  }
 }
 
 function initDevelop() {

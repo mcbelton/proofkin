@@ -83,7 +83,7 @@ function page({ hidden = false } = {}) {
   const noop = () => {};
   const chat = { history: new Map([[1, { id: 1 }]]), drafts: new Map(), active: "all" };
   const context = Object.assign(loadApp({}), {
-    ...clock, document, EventSource,
+    ...clock, document, EventSource, structuredClone,
     signIn: Promise.resolve(null), authLost: false, token: "tab-session",
     state: {}, chat,
     $: (sel) => nodes[sel],

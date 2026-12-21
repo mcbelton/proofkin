@@ -357,8 +357,8 @@ const planGraph = (() => {
         checkLive: ["running", "waiting"].includes(t.status) ? progress.activity?.checks ?? [] : [],
         after: t.after ?? [],
         apply: t.shape?.apply ?? null,
-        todo: t.prompt ?? "",
-        title: firstSentence(t.prompt),
+        todo: t.prompt ?? t.title ?? "",
+        title: firstSentence(t.prompt ?? t.title),
         status,
         activity: ["running", "waiting"].includes(t.status) ? progress.text || null : null,
         task: t.id,
@@ -372,8 +372,9 @@ const planGraph = (() => {
         attempts: progress.attempts ?? card.attempts ?? null,
         startedMs: card.started_ms ?? null,
         finishedMs: t.finished_ms ?? null,
-        // Why it failed: its card's line, or (kept from before cards were) its error's first.
-        failure: t.status === "failed" ? card.failure || clip(firstLine(t.output), 200) || null : null,
+        // Why it failed: its card's line, or (kept from before cards were) its error's first,
+        // as its summary's `reason` says before its output is read.
+        failure: t.status === "failed" ? card.failure || clip(firstLine(t.reason ?? t.output), 200) || null : null,
         wait: waitOf(t, status, statuses),
         waited: card.waits ?? [],
         placed: placedOf(card.placed, ["running", "waiting"].includes(t.status) ? progress.text : null, t.note),

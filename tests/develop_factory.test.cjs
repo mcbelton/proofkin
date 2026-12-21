@@ -190,7 +190,7 @@ async function reuseCases() {
     ["Why it fits", AGENT.why],
     ["What it covers", "Analyze the quarterly reports and flag risks: R1 and R2 (100% of its runs passed)"],
   ]);
-  assert.equal(feed.children.at(-1).getAttribute("data-key"), "factory:f1", "it comes after the messages said before it");
+  assert.equal(feed.children[0].getAttribute("data-key"), "factory:f1", "it comes above the messages said before it");
   const use = button(shown, "Use fin-analyst 1.2.0…");
   assert.match(use.className, /\bprimary\b/);
   assert.ok(button(shown, "Dismiss"));

@@ -2200,9 +2200,10 @@ updates run as they do in a tab someone is looking at. Through the DevTools prot
   records API bytes and requests a minute, by endpoint (ids in a path count as `:id`, and an
   open event stream counts the bytes it sent in the window), long tasks, and redraw time a
   minute (script, style, layout and paint).
-- **Opening screens**: Settings, the stand-in card, the Inbox and the running plan's view, each
-  opened from the main page once it is quiet. It records requests, bytes, and the time until
-  the screen shows and its requests end.
+- **Opening screens**: Settings, the stand-in card, the Inbox, the running plan's view and Lead,
+  each opened from the main page once it is quiet. It records requests, bytes, and the time
+  until the screen shows and its requests end. The Lead tab, not the cold load, opens the
+  newest 20 messages of the fixture's 2,000-message session.
 - **Elements**: how many are on the page after each of the above. For the largest count, it
   names the largest parts that have an id.
 - **Static files**: whether each of the page's own files came compressed and may be cached
@@ -2586,12 +2587,15 @@ Now the live stream says what changed, and the page reads only that.
   not lost: once that read ends, the page reads the changes since its answer. A read an event
   makes that fails is tried again a few times, after longer each time.
 
-- **Long lists come in pages.** ([#3182](https://github.com/mcbelton/proofkin/issues/3182).)
-  The Inbox, the stand-in log and its queue also answer a page at a time, filtered and
-  searched on the agent: `limit` (30 by default, 100 at most), `cursor` (the last page's
-  `next`), `q` and each list's filters. Each item is its row's summary, and one item's read
-  (`GET /api/inbox/requests/{id}`, `/api/standin/log/{id}`, `/api/standin/queue/{id}`) gives
-  the rest. A page's `ETag` names its query, and `?since=` with a page's query answers the
+- **Long lists come in pages.** ([#3182](https://github.com/mcbelton/proofkin/issues/3182),
+  [#3505](https://github.com/mcbelton/proofkin/issues/3505).)
+  The Inbox, the stand-in log and its queue, and a Lead conversation's messages also answer a
+  page at a time, filtered and searched on the agent: `limit` (30 by default, 100 at most),
+  `cursor` (the last page's `next`), `q` and each list's filters. Each item is its row's
+  summary, and one item's read (`GET /api/inbox/requests/{id}`, `/api/standin/log/{id}`,
+  `/api/standin/queue/{id}`, `/api/develop/sessions/{id}/messages/{at}`) gives the rest.
+  `GET /api/state`'s tasks are summaries too, and the stand-in's digest comes as one
+  ([below](#state-tasks-and-the-digest-as-summaries)). A page's `ETag` names its query, and `?since=` with a page's query answers the
   filtered list's changes, or its first page when more changed than a page holds. Without
   these parameters, each answers as before ([Inbox](inbox.md#the-web-uis-api),
   [stand-in](stand-in.md), and [the contract every paged list shares](#long-lists-by-pages)).
@@ -2665,12 +2669,43 @@ same gets `304 Not Modified`, and another page doesn't.
   (`cut: true` when it was), its tool calls and events counted (`tool_calls`,
   `failed_tool_calls`, `event_count`) rather than listed, and a request for approval without
   its `arguments` unless it waits for you (`arguments_left_out: true`). Its time, model,
-  usage, cost, images and attachments are as they are.
-  `GET /api/develop/sessions/{id}/messages/{at}` answers message `at` whole, as the whole
-  session has it, or `404`.
+  usage and cost are as they are. Its attachments and images are left out, and only their
+  counts stay. `GET /api/develop/sessions/{id}/messages/{at}` answers message `at` whole: its
+  full text, its attachments, and the links to its images, or `404`. The page reads it once,
+  when the message opens.
+- **The stand-in's queue.** `GET /api/standin/queue` takes `limit` and `cursor` as the other
+  lists do. `GET /api/standin/queue/{id}` reads one item's details on their own, formatting
+  only that item.
 
 A request with none of these parameters to the Inbox, the stand-in log or queue,
 `GET /api/runs` or `GET /api/develop/sessions/{id}` answers as it did before these pages.
+
+### State, tasks and the digest as summaries
+
+([#3505](https://github.com/mcbelton/proofkin/issues/3505).)
+
+- **`GET /api/state`'s tasks are summaries.** Each task is what its card shows: its id, title,
+  state, times, the peer and folder, and the counts the card displays. A plan step keeps what
+  the plan's graph, table and Timeline draw from its step card (its model and effort, waits,
+  checks, failure and where it was placed). A failed or cancelled task says why it stopped in
+  `reason`, its output's first line cut at 200 characters, which the plan's graph and its
+  "Cancelled by …" or "Earlier, … was cancelled by …" line use. A step keeps its activity log's
+  latest 3 events, which its card shows (`card.activity.latest`, with no `rounds`). A task's
+  **output and prompt** and a step's activity log by round and attempt are left out, and are
+  read when the task opens, or its **Activity…** dialog does, with `GET /api/tasks/{id}`, which
+  needs the page's token as the rest of the API does. The page reads it once per opening, and
+  the open dialog again as the latest events change. With
+  500 tasks in the performance fixture, the summaries weigh under 300 KB. On refresh the
+  page sends `?since=` and the last `ETag`. It merges added and changed summaries and
+  removes tasks by numeric ID. An unchanged state answers `304 Not Modified`
+  ([above](#changes-drive-the-updates-not-a-timer)).
+- **`counts.needs_you` counts what needs you, Inbox requests included.** The Tasks pane's
+  head shows it while the pane is collapsed. Inbox change events carry the new Inbox count
+  so the page doesn't have to read the list. A request waiting for both an answer and an
+  action's sign-off counts once.
+- **The stand-in's digest comes as a summary.** `GET /api/standin/digest?summary=1` answers
+  the digest's summary, and `GET /api/standin/digest` without it answers its details as
+  before. The two have their own `ETag`s, and both keep the digest's versions and deltas.
 
 ### The page reads only what shows
 
@@ -2705,8 +2740,8 @@ that is hidden, and reads long lists a page at a time:
   your sign-off or a practice draft's grade is read whole and added to the list, even when it
   is past the pages read. Waiting requests past those pages show in **Needs you** as one item,
   "N more Inbox requests", which goes to the Inbox, and count in its total. While the Tasks
-  pane is collapsed the Inbox isn't read, so the count in the pane's head counts only the
-  tasks and approvals that need you until the pane opens.
+  pane is collapsed the Inbox isn't read: the count in the pane's head is the agent's
+  `counts.needs_you`, which includes the Inbox's requests.
 - **Settings' cards wait for Settings.** The GitHub card's Inbox settings for each repository
   (`GET /api/inbox/repos`) are read only once **Settings** shows the card.
 - **Get started waits for the agent.** An agent just started answers `/api/start` before it
@@ -2718,9 +2753,6 @@ To check it, open the browser's developer tools on the tab (**Network**), collap
 pane and reload: there are no requests for `/api/inbox` or `/api/runs` until you open the
 pane. Then open a stand-in message twice: `/api/standin/log/<id>` shows once.
 
-The evidence runs are still read whole when their pane shows, and the stand-in's queue and
-digest are read whole when its card shows.
-
 ### Lists and their pages
 
 The lists, what a page of each is, and where its items are read whole:
@@ -2729,17 +2761,19 @@ The lists, what a page of each is, and where its items are read whole:
 | --- | --- | --- | --- |
 | Inbox | `GET /api/inbox?limit=` | `GET /api/inbox/requests/{id}` | `q`; `state`, `snoozed`, `ask`, `verdict`, `kind`, `repo`, `source`, `grade` ([Inbox](inbox.md#the-web-uis-api)) |
 | Stand-in log | `GET /api/standin/log?limit=` | `GET /api/standin/log/{id}` | `q`; `decision` |
-| Stand-in queue | `GET /api/standin/queue?limit=` | `GET /api/standin/queue/{id}` | `q`; `decision`, `list` (`waiting` or `reactions`) |
+| Stand-in queue | `GET /api/standin/queue?limit=&cursor=` | `GET /api/standin/queue/{id}` | `q`; `decision`, `list` (`waiting` or `reactions`) |
+| Stand-in digest | `GET /api/standin/digest?summary=1` (not paged) | `GET /api/standin/digest` | none |
+| Tasks | `tasks` in `GET /api/state` (summaries, not paged) | `GET /api/tasks/{id}` | none |
 | Evidence runs | `GET /api/runs?limit=` | `GET /api/runs/{id}` | `q`; `verdict`, `plan`, `since`, `until`; `cursor` (or `before`) ([runs](runs-and-audit-search.md#get-apiruns)) |
 | Activity feed | `GET /api/feed` | none: an item is already whole | `q`; `kind`, `level` |
-| A lead session's conversation | `GET /api/develop/sessions/{id}?limit=` | `GET /api/develop/sessions/{id}/messages/{at}` | `q` |
+| A lead session's conversation | `GET /api/develop/sessions/{id}?limit=&cursor=` | `GET /api/develop/sessions/{id}/messages/{at}` | `q` |
 
 A page's item is a **summary**: what its row draws, such as a request's headline, its
 sender and its state, or a stand-in entry's one-line `preview` of at most 200 characters. What
 only a detail view uses is left out: the Inbox request's text, places, references, grades,
 context and triage's reasons; the stand-in question's HTML, its reasons, the model's use and
-the drafts; a run's step outcomes; a conversation's tool calls and events, and the whole text
-of a long message. These are one read away, when the item is opened, in the endpoint under
+the drafts; a run's step outcomes; a conversation's tool calls and events, its attachments and
+images, and the whole text of a long message; a task's output and prompt. These are one read away, when the item is opened, in the endpoint under
 **One item whole**; the Inbox and stand-in reads have their own `ETag`, so opening the same
 item again while it is the same gets `304 Not Modified`. A search and the filters run on the
 agent over the whole
@@ -2747,12 +2781,12 @@ list, not over the page the browser holds, and `total` says how many items they 
 
 ### Reading only what is on screen
 
-([#3182](https://github.com/mcbelton/proofkin/issues/3182).) The aim is that the page reads
+([#3182](https://github.com/mcbelton/proofkin/issues/3182),
+[#3505](https://github.com/mcbelton/proofkin/issues/3505).) The aim is that the page reads
 only what the owner sees, so that a first view takes few requests and little data however long
 the lists grow: at most 15 API requests and 300 KB, interactive within 1.5 s, at today's
-volume and at 10 times it (a boss with 1,000 Inbox requests, 500 stand-in messages, 2,000
-runs and a 2,000-turn lead conversation). The rules the page follows, and where it doesn't
-follow them yet:
+volume and at 10 times it (a boss with 500 finished tasks, 1,000 Inbox requests, 500 stand-in
+messages, 2,000 runs and a 2,000-message Lead conversation). The rules the page follows:
 
 - **A part that isn't shown reads nothing.** A collapsed pane, a closed dialog and a card out
   of view make no request. With the tasks pane collapsed, there is no request for the Inbox,
@@ -2768,43 +2802,65 @@ follow them yet:
   **Show more** then follows that query's `next`. What the agent can't search, such as an
   Inbox find's `since:`, is matched in the page among the requests found.
 - **An item is read whole once, when opened.** Opening a stand-in message reads
-  `GET /api/standin/log/{id}` once, and an Inbox request `GET /api/inbox/requests/{id}`.
+  `GET /api/standin/log/{id}` once, a stand-in queue item `GET /api/standin/queue/{id}`, an
+  Inbox request `GET /api/inbox/requests/{id}`, a task `GET /api/tasks/{id}` (its output and
+  prompt), and a Lead message `GET /api/develop/sessions/{id}/messages/{at}`, offered by its
+  **Show message** only where its summary leaves something out: the rest of its text, its tool
+  calls, events, images or attachments, or its request's arguments.
 - **No endpoint is read twice in one load.** The page shares one read between the parts that
   need the same answer, such as `/api/skills`, instead of each asking
   ([above](#changes-drive-the-updates-not-a-timer)).
 - **`/api/state` keeps to what the page draws at start.** It carries the feed's newest page,
   not the whole feed, and no longer each machine's history, which the `peers` event brings.
-  The live stream (`/api/events`) and `?since=<version>` then keep what is shown current
-  ([above](#changes-drive-the-updates-not-a-timer)).
+  Its tasks are summaries, without their output and prompt
+  ([above](#state-tasks-and-the-digest-as-summaries)), so it stays small with the 500 tasks
+  the agent keeps. The live stream (`/api/events`) and `?since=<version>` then keep what is
+  shown current ([above](#changes-drive-the-updates-not-a-timer)).
+- **Evidence runs read one page.** Scrolling the card into view reads `GET /api/runs?limit=20`
+  once, without reading all the runs first. The run links still come with `/api/state`.
+  When runs change while the card shows, `&lists=true` refreshes the links with the page.
+  Both also say which runs of stopped steps are saved (`saved_runs`), so a failed step's
+  Try again doesn't wait for that run's page. Performance asks
+  `GET /api/runs/stats?saved=true`, whose `saved_runs` gives the title of each saved run it
+  lists or says one resumes, for its evidence links.
+- **Lead and the stand-in read pages and summaries.** A Lead conversation's newest messages
+  come first, in pages of `limit` with `cursor` for the earlier ones. A change's answer
+  (a message sent, a cancel, a new mode) has the whole conversation: the open page keeps its
+  messages and is read again. The stand-in's queue
+  comes in pages, and its digest as a summary, each with its details read when opened.
 
-Not yet: `/api/state` still carries every task the agent keeps (up to 500, each with its
-output), and the run links. The evidence runs card reads `GET /api/runs` whole, then its first
-page, as it comes into view. The stand-in's queue and digest are read whole when its card
-shows, and the **Lead** tab reads its open conversation whole when it is chosen (as the page
-loads, while the tab isn't chosen, it reads only the sessions' list). A request without
-`limit`, `cursor`, `q` or a filter answers as it always did.
+The budget for the first view is **15 requests and 300 KB, at today's volume and at 10
+times it, with finished tasks in the fixture** (56 at today's volume, 500 at ten times it,
+each with its output) **and no endpoint read twice in one load**.
 
 Two tests in `tests/ui.rs` hold the first view to this budget,
 `the_first_view_keeps_its_load_budget_at_todays_volume` and
 `the_first_view_keeps_its_load_budget_at_ten_times_todays_volume`. Each writes the performance
 fixture ([e2e/perf/fixture.mjs](../e2e/perf/fixture.mjs) `--scale 1` or `--scale 10`) into a
-new boss and starts its web UI. The fixture has no finished tasks (`--no-tasks`), as the
-issue's test names none. Then it loads the whole page against it as a browser does
-(`tests/load-budget.test.cjs`), with the stream opened as the agent opens it. That page has
-no layout, so no card ever scrolls into view: the cards read only as they scroll into view
-(above) are left out of the measure. The first view
-must send at most 15 requests, whose answers weigh at most 300,000 bytes, each answered, with
-no error shown. Another boss on the same fixture, just started, must then answer the GETs that
-view sent, one after another, within 1.5 s in all. That time is held strictly only in a
-release build of those two tests alone, as CI's `latency` job runs them with
+new boss and starts its web UI. `tests/load-budget.test.cjs` loads the whole page against it
+with the stream opened as the agent opens it. It counts uncompressed response bodies and
+checks for duplicate GETs by path, even with different queries.
+
+After measuring the first view, the test opens the relevant tabs and simulates scrolling
+each card into view by notifying the page's observers. The first reads of Tasks, the
+Inbox and the Lead session list already counted in the first view count toward their
+own limits too. Opening Lead reuses that list.
+
+| Card | At most this many requests | At most this many bytes | Included |
+| --- | ---: | ---: | --- |
+| Tasks | 1 | 265,000 | All of `/api/state` |
+| Inbox | 4 | 40,000 | First 50 requests, actions, runs and follows |
+| Evidence runs | 2 | 30,000 | First 20 runs and the audit log that loads alongside them |
+| Lead | 3 | 30,000 | Sessions, settings and the newest 20 messages |
+| Stand-in | 4 | 40,000 | Settings, first 20 queue and log entries each, and digest summary |
+
+The test then opens a task, a Lead message and a stand-in queue item. Each must read its
+details once, not before opening. Another boss on the same fixture, just started, must
+answer the first view's GETs, one after another, within 1.5 s in all. That time is held
+strictly only in a release build of those two tests alone, as CI's `latency` job runs them with
 `PROOFKIN_STRICT_LOAD_BUDGET=1`; in the suite's run, a debug build among other tests, each
 prints the time it measured and fails only above 10 s. The request and byte budgets hold in
-every run. When the budget tests were added, both
-volumes measured 14 requests: about 32.7 KB at today's volume and 33.1 KB at ten times it,
-with 24 KB of that the Inbox's first page. At ten times today's volume, the boss just started
-answered them in about 1.1 s, 0.8 s of it `GET /api/state`. Before the Inbox read pages, the
-first view sent 16 requests and read 1.45 MB at ten times today's volume, almost all of it the
-whole Inbox.
+every run.
 
 ## Host on a VPS (container image)
 

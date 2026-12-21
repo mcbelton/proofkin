@@ -165,7 +165,7 @@ async function liveRuns({ lists = false } = {}) {
     if (lists) await loadRunLists({ hold: () => liveHold({ part: "runs", count: 0 }) });
     return;
   }
-  await loadRuns({ hold: () => liveHold({ part: "runs", count: 0 }) });
+  await loadRuns({ lists, hold: () => liveHold({ part: "runs", count: 0 }) });
   liveHeard("runs");
 }
 
@@ -252,7 +252,9 @@ async function loadState() {
   const load = currentLoad() ?? beginLoad();
   const request = ++stateRequest;
   heldEvents ??= [];
-  const asked = api("/api/state", { cache: "no-store" });
+  // Live events mutate the page's lists. Keep the versioned snapshot separate so
+  // a delta always merges into the exact state its `since` names.
+  const asked = readKept("/api/state", { list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store" }).then(loadCopy);
   stateRead = asked.then((s) => (Number.isFinite(s?.seq) ? s.seq : null), () => null);
   const s = await asked.catch((err) => {
     endLoad(load);
@@ -276,9 +278,13 @@ async function loadState() {
       ...(paused ? {} : {
         feed: s.feed, feedNext: s.feed_page?.next ?? null, tasks: s.tasks,
         runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
+        savedRuns: s.saved_runs ?? [],
       }),
       ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
+      inboxCounts: Number.isFinite(s.counts?.needs_you)
+        ? { needs_you: s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null).length }
+        : s.counts,
     });
     live().delayed = !!delayedRefresh;
     setLiveLost(false);
@@ -392,7 +398,7 @@ let snapshotSeq;
 const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
-  if (STATE_EVENTS.has(msg.type)) {
+  if (STATE_EVENTS.has(msg.type) || (msg.collection === "inbox" && msg.inbox_counts)) {
     if (heldEvents) {
       heldEvents.push(msg);
       return;
@@ -681,7 +687,13 @@ function applyEvent(msg) {
   else if (msg.type === "github") onGithubEvent();
   else if (msg.type === "tracker") onTrackerEvent();
   // A collection the page keeps a copy of changed (#3181): it reads what changed since.
-  else if (msg.type === "collection") onCollectionEvent(msg);
+  else if (msg.type === "collection") {
+    if (msg.collection === "inbox" && msg.inbox_counts && msg.version > (keptHeard().get("inbox") ?? -1)) {
+      state.inboxCounts = msg.inbox_counts;
+      renderNeedsYou();
+    }
+    onCollectionEvent(msg);
+  }
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));

@@ -280,8 +280,9 @@ function planSupersededConfirm(found, runId) {
  * was cancelled by you at 11:08 PM." */
 function planStopHistory(s) {
   const at = s.finished_ms ? ` at ${stamp(s.finished_ms)}` : "";
-  const m = /^Cancelled by ([^:]+?)(?:\.|: ([\s\S]*))$/.exec(s.output ?? "");
-  if (!m) return `Earlier, ${s.step} stopped${at}: ${s.output}`;
+  const why = s.reason ?? s.output ?? "";
+  const m = /^Cancelled by ([^:]+?)(?:\.|: ([\s\S]*))$/.exec(why);
+  if (!m) return `Earlier, ${s.step} stopped${at}: ${why}`;
   return `Earlier, ${s.step} was cancelled by ${m[1]}${at}${m[2] ? `: ${m[2]}` : "."}`;
 }
 

@@ -230,7 +230,7 @@ async function changeOpensTheSettingsAgain() {
   // Another session opens folded, its line with the defaults it runs with; New session shows
   // the settings in full.
   await fire(change(), "click");
-  routes["GET /api/develop/sessions/s2"] = () => ({
+  routes["GET /api/develop/sessions/s2?limit=20"] = () => ({
     body: session({ id: "s2", peer: undefined, provider: "copilot", model: null, effort: null, folder: "web" }),
   });
   await fire($("#develop-sessions").querySelector('[data-session="s1"] .develop-item-open'), "click");

@@ -47,8 +47,9 @@ With `limit` (#3182), each run is a row: what the run list's card shows of it (`
 the resumed run's plan (`resumes_plan`) or its steps' roll-up (`state`), which
 `GET /api/runs/{id}` has. The answer has `runs`, `total`, `next`, `limit` and `version`, the
 version of the runs' index the page is of, which moves each time a run is saved, added or
-removed; it leaves out `resuming`, `run_links`, `auto_resumes` and `run_superseded`, which
-`GET /api/state` has. A page that hasn't changed gets `304 Not Modified` for the `ETag` it
+removed. It leaves out `resuming`, `run_links`, `auto_resumes` and `run_superseded` unless
+`lists=true` is also given. With `lists=true` and no `limit`, the agent returns only those
+four fields, not the saved runs. A page that hasn't changed gets `304 Not Modified` for the `ETag` it
 was given, as every API list does. `since` stays a time here, not a version.
 
 A request without any of these parameters still answers every run, with `total` and a `null`

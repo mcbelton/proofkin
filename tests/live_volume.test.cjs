@@ -145,6 +145,8 @@ const words = (node) => node.textContent.replace(/\s+/g, " ").trim();
 const since = (path, collection) => `${path}?since=${collection.version} ${collection.etag()}`;
 // The path of the stand-in log's first page (#3182).
 const LOG = "/api/standin/log?limit=20";
+const QUEUE = "/api/standin/queue?limit=20";
+const DIGEST = "/api/standin/digest?summary=1";
 // The path of the Inbox's first page (#3182).
 const INBOX = "/api/inbox?limit=50";
 
@@ -164,8 +166,8 @@ const INBOX = "/api/inbox?limit=50";
   const first = (path) => requests.find((r) => r.path === path && r.status === 200);
   assert.ok(Math.abs(first(INBOX).bytes - 176 * KB) < 10 * KB, `the Inbox weighs ${first(INBOX).bytes} B`);
   assert.ok(Math.abs(first(LOG).bytes - 106 * KB) < 6 * KB, `the log weighs ${first(LOG).bytes} B`);
-  assert.ok(Math.abs(first("/api/standin/queue").bytes - 48 * KB) < 4 * KB, `the queue weighs ${first("/api/standin/queue").bytes} B`);
-  assert.ok(Math.abs(first("/api/standin/digest").bytes - 14 * KB) < 2 * KB, `the digest weighs ${first("/api/standin/digest").bytes} B`);
+  assert.ok(Math.abs(first(QUEUE).bytes - 48 * KB) < 4 * KB, `the queue weighs ${first(QUEUE).bytes} B`);
+  assert.ok(Math.abs(first(DIGEST).bytes - 14 * KB) < 2 * KB, `the digest weighs ${first(DIGEST).bytes} B`);
   assert.equal(page("inboxState.info.requests.length"), 116, "the Inbox keeps its snoozed requests among the others");
   assert.equal(page("standinState.queue.length"), 17);
   assert.equal(page("standinState.log.log.length"), 42);
@@ -190,7 +192,7 @@ const INBOX = "/api/inbox?limit=50";
   });
   assert.deepEqual(collectionReads(question.sent), [
     `${LOG}&since=${had.log} W/"standin-log-${had.log}" 200`,
-    `/api/standin/queue?since=${had.queue} W/"standin-queue-${had.queue}" 200`,
+    `${QUEUE}&since=${had.queue} W/"standin-queue-${had.queue}" 200`,
   ], "one read of each collection the question changed, of what changed since");
   assert.equal(question.sent.length, 2, `nothing else is read: ${list(question.sent)}`);
   assert.ok(question.bytes < 2 * bytesOf(asked) + 2 * KB, `a new question moves ${question.bytes} B`);
@@ -246,9 +248,9 @@ const INBOX = "/api/inbox?limit=50";
     `/api/inbox/follows ${requests.findLast((r) => r.path === "/api/inbox/follows").headers["If-None-Match"]} 304`,
     `/api/inbox/runs ${requests.findLast((r) => r.path === "/api/inbox/runs").headers["If-None-Match"]} 304`,
     `${INBOX}&since=${hadAll.inbox} W/"inbox-${hadAll.inbox}" 200`,
-    `/api/standin/digest ${digestEtag()} 304`,
+    `${DIGEST} ${digestEtag()} 304`,
     `${LOG}&since=${hadAll.log} W/"standin-log-${hadAll.log}" 200`,
-    `/api/standin/queue?since=${hadAll.queue} W/"standin-queue-${hadAll.queue}" 304`,
+    `${QUEUE}&since=${hadAll.queue} W/"standin-queue-${hadAll.queue}" 304`,
   ].sort(), "each collection is read once, with what changed since, and a 304 where nothing did");
   const moved = back.sent.filter((r) => COLLECTIONS.includes(base(r))).reduce((sum, r) => sum + r.bytes, 0);
   assert.ok(moved < bytesOf(later) + bytesOf(answered) + 2 * KB, `the collections moved ${moved} B`);

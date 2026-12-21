@@ -33,7 +33,9 @@
 //!   with the digest in `added`, `changed` or `items`. While the owner is away the digest runs
 //!   to now: its end (`digest.to`, and `shown`, which says it) moving on is no change, so two
 //!   answers of one version can differ in it; anything else is. `?since=<time>` still asks for
-//!   the digest of that time, answered whole, without a version.
+//!   the digest of that time, without a version. `?summary=1` omits `shown` and replaces the
+//!   digest's lists with counts, including in deltas. It shares the details' version, but not
+//!   their `ETag`.
 //!
 //! The log and the queue also answer in pages of row summaries, filtered and searched here,
 //! with `limit`, `cursor`, `q` or a filter (#3182, see [`super::standin_pages`]).
@@ -49,7 +51,7 @@ use axum::response::Response;
 use serde_json::{Value, json};
 
 use super::pages::Page;
-use super::standin::{digest_of, entry_of, queue_of, refused, suggested_of};
+use super::standin::{digest_of, entry_of, queue_of, refused, suggested_of, summarize_digest};
 use super::standin_pages::{Filters, List, summary};
 use super::versioned::{Change, Collection, Reading};
 use super::{ApiError, AppState, Shared, internal};
@@ -120,7 +122,9 @@ impl Snapshot {
     }
 }
 
-fn key(value: &Value) -> u64 {
+/// Whether `value` changed: its key (a hash of its JSON), which a row's summary carries as its
+/// revision too.
+pub(super) fn key(value: &Value) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.to_string().hash(&mut hasher);
     hasher.finish()
@@ -218,13 +222,13 @@ pub(super) fn asked(since: Option<&String>) -> Result<Asked, ApiError> {
 }
 
 /// The answer of a collection's endpoint: reads it, sends the event of what changed since the
-/// last read, and answers `304` when `headers` name the version (and the shape of `page`, if
-/// paged), else `shape`'s body.
+/// last read, and answers `304` when `headers` name the version and the query's shape as
+/// `tag` sets it, else `shape`'s body.
 fn answer(
     s: &Shared,
     tracked: &Tracked,
     since: Option<u64>,
-    page: Option<&Page>,
+    tag: impl FnOnce(&mut Reading),
     headers: &HeaderMap,
     read: impl FnOnce() -> Result<Snapshot, ApiError>,
     shape: impl FnOnce(&Reading, Snapshot) -> Value,
@@ -233,9 +237,7 @@ fn answer(
     if let Some(event) = event {
         s.send(event);
     }
-    if let Some(page) = page {
-        page.shape(&mut reading);
-    }
+    tag(&mut reading);
     if let Some(res) = reading.not_modified(headers) {
         return Ok(res);
     }
@@ -272,7 +274,7 @@ pub(super) fn log(
         s,
         &s.standin_versions.log,
         since,
-        None,
+        |_| {},
         headers,
         read,
         |reading, now| {
@@ -301,7 +303,7 @@ pub(super) fn log_page(
         s,
         &s.standin_versions.log,
         since,
-        Some(page),
+        |reading| page.shape(reading),
         headers,
         read,
         |reading, now| {
@@ -329,7 +331,7 @@ pub(super) fn queue_page(
         s,
         &s.standin_versions.queue,
         since,
-        Some(page),
+        |reading| page.shape(reading),
         headers,
         read,
         |reading, now| {
@@ -378,7 +380,7 @@ pub(super) fn queue(
         s,
         &s.standin_versions.queue,
         since,
-        None,
+        |_| {},
         headers,
         read,
         |reading, now| {
@@ -409,22 +411,25 @@ pub(super) fn queue(
     )
 }
 
-/// `GET /api/standin/digest` for its change since `since`, or the whole digest (see the
-/// module's doc).
+/// `GET /api/standin/digest` for its summary or its details, optionally since a version.
 pub(super) fn digest(
     s: &Shared,
     profile: &Profile,
     since: Option<u64>,
+    summary: bool,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || digest_now(profile);
     answer(
         s,
         &s.standin_versions.digest,
         since,
-        None,
+        |reading| {
+            if summary {
+                reading.shape("summary");
+            }
+        },
         headers,
-        read,
+        || digest_now(profile, summary),
         |reading, now| {
             let mut body = reading.body(now.items);
             if since.is_none()
@@ -477,21 +482,24 @@ fn queue_now(profile: &Profile) -> Result<Snapshot, ApiError> {
     Ok(Snapshot::new(items, Value::Null))
 }
 
-/// The digest now. Its end moving on while the owner is away is no change: its key leaves it
-/// out, and `shown`, which says it.
-fn digest_now(profile: &Profile) -> Result<Snapshot, ApiError> {
-    let digest = digest_of(profile, None)?;
-    let mut same = digest.clone();
-    if let Some(fields) = same.as_object_mut() {
-        fields.remove("shown");
+/// The digest now. Both shapes track the details: a changed answer can leave every count
+/// unchanged. The end moving on while the owner is away is no change, nor is `shown`.
+fn digest_now(profile: &Profile, summary: bool) -> Result<Snapshot, ApiError> {
+    let mut digest = digest_of(profile, None, summary)?;
+    let shown = digest.as_object_mut().and_then(|d| d.remove("shown"));
+    let to = (digest["period"] == "away").then(|| digest["digest"]["to"].take());
+    let version_key = key(&digest);
+    if let Some(to) = to {
+        digest["digest"]["to"] = to;
     }
-    if same["period"] == "away"
-        && let Some(fields) = same.get_mut("digest").and_then(Value::as_object_mut)
-    {
-        fields.remove("to");
+    if let Some(shown) = shown {
+        digest["shown"] = shown;
+    }
+    if summary {
+        summarize_digest(&mut digest);
     }
     Ok(Snapshot {
-        keys: vec![key(&same)],
+        keys: vec![version_key],
         items: vec![(DIGEST_ID.to_owned(), digest)],
         extras: Value::Null,
     })
@@ -507,7 +515,7 @@ fn refresh(s: &Shared) -> Result<(), String> {
     let reads: [(&Tracked, Read); 3] = [
         (&versions.log, log_now),
         (&versions.queue, queue_now),
-        (&versions.digest, digest_now),
+        (&versions.digest, |profile| digest_now(profile, true)),
     ];
     let mut failed = Vec::new();
     for (tracked, read) in reads {
@@ -849,6 +857,9 @@ mod tests {
     /// and turning the daily digest on changes the digest only.
     #[tokio::test]
     async fn if_none_match_with_the_version_answers_304_until_the_log_queue_or_digest_changes() {
+        use super::super::pages::http_get;
+        use crate::standin::digest;
+
         let f = fixture().await;
         let s = f.server.shared.clone();
         taken(&f.profile, "adele");
@@ -909,6 +920,62 @@ mod tests {
         let (_, _, _, since) = get_digest(&s, &digest_at.to_string(), HeaderMap::new()).await;
         assert_eq!(since["changed"][0]["daily"], true, "{since}");
         assert_eq!(since["changed"][0]["period"], Value::Null, "{since}");
+
+        // #3505: the card and its details track the same digest, but never share an ETag.
+        let path = "/api/standin/digest";
+        let card = "/api/standin/digest?summary=1";
+        let (status, empty_tag, empty) = http_get(&s, card, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(empty["digest"], Value::Null);
+        assert_eq!(empty["daily"], true);
+        assert!(empty.get("shown").is_none());
+
+        let now = chrono::Local::now().timestamp();
+        digest::State {
+            away_since: Some(now - 3600),
+            ..Default::default()
+        }
+        .save(&digest::path(&f.profile))
+        .unwrap();
+        let (status, tag, brief) = http_get(&s, card, Some(&empty_tag)).await;
+        assert_eq!(status, 200);
+        assert_eq!(brief["period"], "away");
+        assert_eq!(brief["summary"], true);
+        assert_eq!(brief["digest"]["counts"]["taken"], 2);
+        assert_eq!(brief["digest"]["waiting_count"], 2);
+        assert!(brief.get("shown").is_none());
+        assert!(
+            brief["digest"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| !v.is_array())
+        );
+        assert!(!brief.to_string().contains("login page"));
+        assert_eq!(http_get(&s, card, Some(&tag)).await.0, 304);
+
+        let (status, detail_tag, details) = http_get(&s, path, Some(&tag)).await;
+        assert_eq!(status, 200);
+        assert_ne!(tag, detail_tag);
+        assert_eq!(brief["version"], details["version"]);
+        assert_eq!(brief["digest"]["counts"], details["digest"]["counts"]);
+        assert_eq!(details["digest"]["waiting"].as_array().unwrap().len(), 2);
+        assert!(details["shown"].as_str().unwrap().contains("login page"));
+        assert_eq!(http_get(&s, card, Some(&detail_tag)).await.0, 200);
+
+        taken(&f.profile, "megan");
+        let delta = format!("{card}&since={}", brief["version"]);
+        let (status, _, body) = http_get(&s, &delta, Some(&tag)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["changed"][0]["digest"]["waiting_count"], 3);
+        assert!(!body.to_string().contains("login page"));
+        let (_, _, recent) = http_get(&s, &format!("{card}&since=1d"), None).await;
+        assert_eq!(recent["period"], "since");
+        assert_eq!(recent["digest"]["waiting_count"], 3);
+        assert!(recent.get("version").is_none());
+        assert!(!recent.to_string().contains("login page"));
+        let (status, _, bad) = http_get(&s, &format!("{path}?summary=maybe"), None).await;
+        assert_eq!((status, &bad["field"]), (400, &json!("summary")));
 
         let too_big = query("99999999999999999999999");
         let refused = super::super::standin::log_list(State(s.clone()), too_big, HeaderMap::new());
@@ -1063,6 +1130,7 @@ mod tests {
             (false, vec![("decision", "maybe")], "decision"),
             (false, vec![("limit", "5"), ("since", "1d")], "since"),
             (true, vec![("list", "all")], "list"),
+            (true, vec![("cursor", "!")], "cursor"),
         ] {
             let Err((status, body)) = get_page(&s, queue, &pairs, HeaderMap::new()).await else {
                 panic!("{pairs:?} is refused");
@@ -1073,15 +1141,31 @@ mod tests {
             );
         }
 
-        let (_, _, _, queue) = get_page(&s, true, &[("limit", "5")], HeaderMap::new())
-            .await
-            .unwrap();
+        use super::super::pages::http_get;
+        let (status, queue_tag, queue) = http_get(&s, "/api/standin/queue?limit=5", None).await;
+        assert_eq!(status, 200);
         assert_eq!(
             (&queue["total"], &queue["list"]),
             (&json!(35), &json!("waiting"))
         );
         assert!(queue["items"][0].get("no_draft").is_some(), "{queue}");
         assert_eq!(queue["items"][0].get("question"), None);
+        let cursor = queue["next"].as_str().unwrap();
+        let next = format!("/api/standin/queue?cursor={cursor}");
+        let (status, _, rest) = http_get(&s, &next, Some(&queue_tag)).await;
+        assert_eq!(status, 200);
+        assert_eq!(rest["total"], queue["total"]);
+        assert_eq!(rest["next"], Value::Null);
+        let (_, _, _, waiting) = get_queue(&s, "", HeaderMap::new()).await;
+        let mut seen = ids(&queue["items"]);
+        assert_eq!(seen.len(), 5);
+        seen.extend(ids(&rest["items"]));
+        assert_eq!(seen, ids(&waiting["queue"]));
+        let id = rest["items"][0]["id"].as_str().unwrap();
+        let (_, _, detail) = http_get(&s, &format!("/api/standin/queue/{id}"), None).await;
+        assert_eq!(detail, waiting["queue"][5]);
+        assert!(detail["question"].as_str().unwrap().len() > 1500);
+        assert!(rest["items"][0].get("question").is_none());
         let (_, _, _, reactions) = get_page(&s, true, &[("list", "reactions")], HeaderMap::new())
             .await
             .unwrap();
@@ -1112,7 +1196,6 @@ mod tests {
         .unwrap();
         assert_eq!(status, StatusCode::OK, "another query: another page");
 
-        use super::super::pages::http_get;
         let path = format!("/api/standin/log/{asker7}");
         let (status, tag, entry) = http_get(&s, &path, None).await;
         assert_eq!(status, 200, "{entry}");
@@ -1145,5 +1228,23 @@ mod tests {
             (&delta["total"], &delta["next"]),
             (&json!(36), &Value::Null)
         );
+
+        // A message can leave the queue while its suggested reaction still waits.
+        let reaction = json!({
+            "emoji": "eyes", "why": "a mention", "reacted": { "state": "suggested" }
+        });
+        log::record_reaction(
+            &f.profile,
+            &asker7,
+            serde_json::from_value(reaction).unwrap(),
+        )
+        .unwrap();
+        log::mark_done(&f.profile, &asker7, crate::runs::unix_now()).unwrap();
+        let (status, _, suggestion) = http_get(&s, &path, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(suggestion["reaction"]["waits"], true);
+        assert!(suggestion.get("no_draft").is_none());
+        log::dismiss_reaction(&f.profile, &asker7, crate::runs::unix_now()).unwrap();
+        assert_eq!(http_get(&s, &path, None).await.0, 404);
     }
 }

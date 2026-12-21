@@ -557,6 +557,14 @@ pub(super) fn start_task_with(
         Route::Squad(_, choice) => choice.peer.name.clone(),
     };
     let mut view = standalone_task(id, body.provider, prompt, target, via);
+    if !chat && !matches!(route, Route::Local(_)) {
+        view.folder = Some(
+            task.share
+                .as_deref()
+                .unwrap_or(crate::shares::DATA_SHARE)
+                .into(),
+        );
+    }
     view.chat = asked;
     if images || !attached.is_empty() {
         let kept = s
@@ -678,6 +686,7 @@ pub(super) fn standalone_task(
         usage: None,
         prompt,
         target,
+        folder: None,
         status: "running",
         output: None,
         started_ms: now_ms(),
@@ -955,6 +964,27 @@ fn save_task_run(
             None
         }
     }
+}
+
+/// `GET /api/tasks/{id}`: one task's prompt and result, including its attachments
+/// and step activity, from the same live or restored task as the state summary.
+pub(super) async fn detail(
+    State(s): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<TaskView>, ApiError> {
+    s.tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|task| task.id == id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("There is no task #{id} in Tasks.") })),
+            )
+        })
 }
 
 /// Cancels a running task, or the whole plan a step belongs to. Dropping a

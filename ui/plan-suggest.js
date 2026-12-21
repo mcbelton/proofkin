@@ -217,7 +217,7 @@ const planSuggest = (() => {
       add(planIssue, runs.find((r) => r.id === run)?.title || null,
         `the plan's issue: steps ${steps.map((t) => t.step).filter(Boolean).join(", ")}`);
       for (const t of steps) {
-        const said = oneLine(t.prompt);
+        const said = oneLine(t.prompt ?? t.title);
         const title = t.approval ? `Sign-off: ${said}` : t.pull_request ? (said ? `Pull request: ${said}` : "Pull request") : said;
         add(t.issue, title, t.step ? `step ${t.step}'s issue` : null);
       }

@@ -28,8 +28,8 @@ pub(super) struct AuditQuery {
 /// before #3182) the `next` cursor of the page before (a run's id); and `limit`, 20 runs by
 /// default, at most 200. Asked for none of them, it answers every run, as before them. Asked
 /// for a `limit`, its runs are rows (see [`RunRow`]), with the page's `limit` and the index's
-/// `version`, and no more (#3182). Asked for the `lists`, it answers them and the runs resuming
-/// now, and no saved run: what the task cards show while the runs' section isn't read (#3182).
+/// `version` (#3182). `lists` asks for the task cards' run links and active resumptions,
+/// alone while the runs card is hidden or alongside its page on a runs event.
 #[derive(Default, Deserialize)]
 pub(super) struct RunsQuery {
     #[serde(default)]
@@ -67,6 +67,11 @@ pub(super) struct StatsQuery {
     /// Only the runs of the plan with this ID.
     #[serde(default)]
     plan: Option<String>,
+    /// Also answer `saved_runs`: of the runs the stats list or say they resume, each saved
+    /// evidence run's title by its ID, which the page opens (#3505). Without it, the answer is
+    /// what the command prints.
+    #[serde(default)]
+    saved: Option<String>,
 }
 
 /// Where this boss's plan runs' time and premium requests went, from their ledgers (#2267):
@@ -76,14 +81,33 @@ pub(super) struct StatsQuery {
 pub(super) async fn runs_stats(
     State(s): State<AppState>,
     Query(query): Query<StatsQuery>,
-) -> Result<Json<crate::run_stats::Stats>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let (since, plan) = (query.since.as_deref(), query.plan.as_deref());
     let filter = crate::run_stats::Filter::of_query(since, plan).map_err(bad_request)?;
     let dir = s.info.profile.runs_dir();
-    tokio::task::spawn_blocking(move || crate::run_stats::gather(&dir, &filter))
-        .await
-        .map(Json)
-        .map_err(internal)
+    let saved = query.saved.is_some();
+    tokio::task::spawn_blocking(move || {
+        let stats = crate::run_stats::gather(&dir, &filter);
+        let mut body = json!(stats);
+        if saved {
+            let wanted: HashSet<&str> = stats
+                .runs
+                .iter()
+                .flat_map(|run| std::iter::once(run.run.as_str()).chain(run.resumes.as_deref()))
+                .collect();
+            let runs = s.runs_index.runs();
+            let titles: BTreeMap<&str, &str> = runs
+                .iter()
+                .filter(|run| wanted.contains(run.id.as_str()))
+                .map(|run| (run.id.as_str(), run.title.as_str()))
+                .collect();
+            body["saved_runs"] = json!(titles);
+        }
+        body
+    })
+    .await
+    .map(Json)
+    .map_err(internal)
 }
 
 #[derive(Serialize)]
@@ -165,11 +189,14 @@ pub(super) async fn list_runs(
     State(s): State<AppState>,
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if query.lists.is_some() {
-        return tokio::task::spawn_blocking(move || run_lists_only(&s))
-            .await
-            .map(Json)
-            .map_err(internal);
+    if query.lists.is_some() && query.limit.is_none() {
+        return tokio::task::spawn_blocking(move || {
+            let (resuming, _) = resuming_runs(&s);
+            with_run_lists(&s, resuming, json!({}))
+        })
+        .await
+        .map(Json)
+        .map_err(internal);
     }
     let filter = crate::runs::search::Filter::of_query(
         query.q.as_deref(),
@@ -198,10 +225,14 @@ pub(super) async fn list_runs(
         None
     };
     if let (Some(limit), Some(_)) = (limit, &query.limit) {
-        // Rows only: no read of the runs resuming now, nor of the run lists (#3182).
         return tokio::task::spawn_blocking(move || {
             // The version first: the runs read after it are as new as it says, or newer.
             let version = s.runs_index.version();
+            if query.lists.is_some() {
+                let (resuming, runs) = resuming_runs(&s);
+                let page = run_rows(&runs, version, &filter, query.cursor(), limit);
+                return with_run_lists(&s, resuming, page);
+            }
             let runs = s.runs_index.runs();
             run_rows(&runs, version, &filter, query.cursor(), limit)
         })
@@ -226,29 +257,22 @@ fn listed_runs(
     let page = crate::runs::search::page(runs.iter(), filter, before, limit);
     // With the links, the pending automatic resumes and the superseded runs `GET /api/state`
     // has, so the page keeps them as runs change.
-    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
-    json!({
-        "runs": page.runs,
-        "total": page.total,
-        "next": page.next,
-        "resuming": resuming,
-        "run_links": links,
-        "auto_resumes": auto_resumes,
-        "run_superseded": superseded,
-    })
+    let body = json!({ "runs": page.runs, "total": page.total, "next": page.next });
+    with_run_lists(s, resuming, body)
 }
 
-/// What [`list_runs`] answers asked for the `lists`: the runs resuming now and the run lists,
-/// as [`listed_runs`] has them, without the saved runs. It blocks.
-fn run_lists_only(s: &Shared) -> Value {
-    let (resuming, _) = resuming_runs(s);
-    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
-    json!({
-        "resuming": resuming,
-        "run_links": links,
-        "auto_resumes": auto_resumes,
-        "run_superseded": superseded,
-    })
+/// What the task cards need besides the saved runs: with the run lists, which of the stopped
+/// tasks' runs are saved (`saved_runs`), whichever pages of runs the page read. It blocks.
+fn with_run_lists(s: &Shared, resuming: Vec<ResumingRun>, mut body: Value) -> Value {
+    let profile = s.profile_now();
+    let (links, auto_resumes, superseded) = s.run_lists(&profile);
+    let stopped = Shared::stopped_task_runs(&s.tasks.lock().unwrap());
+    body["resuming"] = json!(resuming);
+    body["run_links"] = links;
+    body["auto_resumes"] = auto_resumes;
+    body["run_superseded"] = superseded;
+    body["saved_runs"] = s.saved_runs(&profile, stopped.iter().map(String::as_str));
+    body
 }
 
 /// The runs resuming another now, from their checkpoints, but those saved since, and the saved
@@ -593,6 +617,7 @@ pub(super) async fn open_run_pull_request(
         usage: None,
         prompt,
         target: peer.name.clone(),
+        folder: task.share.clone(),
         status: "running",
         output: None,
         started_ms: now_ms(),

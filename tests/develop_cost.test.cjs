@@ -86,7 +86,7 @@ D.initDevelop();
 
 /** Each message's line above it, as the feed shows it. */
 async function linesOf(view) {
-  routes[`GET /api/develop/sessions/${view.id}`] = () => ({ body: view });
+  routes[`GET /api/develop/sessions/${view.id}?limit=20`] = () => ({ body: view });
   await D.developOpen(view.id);
   return $("#develop-feed").querySelectorAll(".develop-msg .meta").map((meta) => meta.textContent);
 }
@@ -134,7 +134,7 @@ async function aCopilotTurnSaysItsModelsMultiplierAndTheSessionTotal() {
     "Lead · T500 · gpt-6-preview · 1,000 tokens in, 20 tokens out, 1 premium request "
       + "· Proofkin doesn't know how many premium requests a request to gpt-6-preview counts as "
       + "· session total so far: 4.33 premium requests",
-  ]);
+  ].reverse());
 }
 
 async function aTurnOnTheDefaultModelOrOnClaudeSaysOnlyWhatIsKnown() {

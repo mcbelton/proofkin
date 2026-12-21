@@ -512,7 +512,7 @@ const typingIn = (withCaret) => {
 // with a step, a sign-off and a pull request step, each with its issue, and an older one
 // tracked in another repository.
 const TASKS = [
-  { id: 1, plan: 7, step: "old", run: "r-old", prompt: "Write the old notes", target: "@bob",
+  { id: 1, plan: 7, step: "old", run: "r-old", title: "Write the old notes", target: "@bob",
     issue: { number: 3, url: "https://github.com/acme/docs/issues/3" }, plan_issue: { number: 2, url: "https://github.com/acme/docs/issues/2" } },
   { id: 2, plan: 9, step: "fix", run: "r-9", prompt: "Fix the parser\nfor good", target: "@bob:app",
     issue: { number: 41, url: "https://github.com/acme/app/issues/41" }, plan_issue: { number: 40, url: "https://github.com/acme/app/issues/40" } },

@@ -377,6 +377,7 @@ pub(super) fn step_view(
             .availability_line()
             .unwrap_or_else(|| step.prompt.clone()),
         target: target.clone(),
+        folder: None,
         status: "waiting",
         output: None,
         started_ms: now_ms(),

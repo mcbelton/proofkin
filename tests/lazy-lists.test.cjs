@@ -105,13 +105,13 @@ const page = (items, next) => ({
 });
 /// The answer of each request the cases expect: by "METHOD path", or by a function of the path.
 const routes = {
-  "GET /api/runs": { runs: [] },
+  "GET /api/runs?limit=20": { runs: [], total: 0, next: null },
   "GET /api/inbox?limit=50": { requests: [] },
   "GET /api/inbox/runs": { runs: [] },
   "GET /api/inbox/follows": { follows: [] },
   "GET /api/standin": { enabled: true, topics: [], offer: { skills: [], mcp: [] } },
-  "GET /api/standin/queue": { queue: [], reactions: [] },
-  "GET /api/standin/digest": { digest: null },
+  "GET /api/standin/queue?limit=20": { collection: "standin-queue", version: 1, full: true, items: [], total: 0, next: null },
+  "GET /api/standin/digest?summary=1": { summary: true, digest: null },
 };
 function standinLog(p) {
   const url = new URL(p, "http://agent");
@@ -165,13 +165,12 @@ const sandbox = Object.assign(loadApp({}), {
   stamp: (ms) => new Date(ms).toISOString(),
   getComputedStyle: () => ({ display: "block" }),
   matchMedia: (query) => ({ media: query, matches: phone && query === "(max-width: 760px)" }),
-  // The evidence runs as app.js reads them; drawing them is other tests' (pane_pages).
-  loadRuns: () => sandbox.api("/api/runs"),
+  window: { location: { hash: "" }, addEventListener() {}, setTimeout, clearTimeout },
   liveHeard: () => {},
   renderInbox: () => {},
   inboxDrawStates: () => {},
 });
-for (const file of ["inbox.js", "standin.js"]) {
+for (const file of ["pane-filter.js", "pane-find.js", "pane-pages.js", "inbox.js", "standin.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const S = vm.runInContext("standinState", sandbox);
@@ -209,13 +208,11 @@ async function paneCases() {
   const ended = { id: "run-0", resumes: "run-x", plan: "p", step_outcomes: {} };
   Object.assign(sandbox, { state: { runs: [saved, ended] }, runListsRequest: 0, renderTasks: () => drawn++ });
   await sandbox.liveRuns({ lists: true });
-  sandbox.renderTasks = drawTasks;
   assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs?lists=true"], "only the run lists are read");
   assert.deepEqual(JSON.parse(JSON.stringify(sandbox.state.runLinks)), links);
   assert.deepEqual([...sandbox.state.runs].map((r) => r.id), ["run-1", "run-2"], "the saved runs stay, the resuming ones are new");
   assert.equal(drawn, 1, "the task cards are drawn again with them");
-  delete sandbox.state;
-  delete sandbox.runListsRequest;
+  sandbox.state.runs = [];
   from = requests.length;
 
   // The pane opens: the Inbox is read, once, as it shows; the evidence runs, below it, and the
@@ -230,12 +227,20 @@ async function paneCases() {
   // The evidence runs scroll into view: they are read, once (#3182).
   const runs = $("#runs-h").closest("section");
   await scrolled(runs, true);
-  assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs"], "the runs in view are read once");
+  assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs?limit=20"], "the runs in view are read once");
 
   // While they show, a refresh reads them at once.
   from = requests.length;
   await sandbox.liveRuns();
-  assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs"]);
+  assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs?limit=20"]);
+  from = requests.length;
+  routes["GET /api/runs?limit=20&lists=true"] = {
+    ...routes["GET /api/runs?lists=true"], runs: [], total: 0, next: null,
+  };
+  await sandbox.liveRuns({ lists: true });
+  assert.deepEqual(made(from, "/api/runs"), ["GET /api/runs?limit=20&lists=true"]);
+  assert.deepEqual([...sandbox.state.runs].map((r) => r.id), ["run-2"]);
+  sandbox.renderTasks = drawTasks;
 
   // Settings opens on the stand-in's card: it shows, but it isn't read until it is in view.
   from = requests.length;
@@ -248,7 +253,7 @@ async function paneCases() {
   // Scrolled into view, it reads each of its lists once: the log's first page by its limit.
   await scrolled(card(), true);
   assert.deepEqual(made(from, "/api/standin/").sort(), [
-    "GET /api/standin/digest", "GET /api/standin/log?limit=20", "GET /api/standin/queue",
+    "GET /api/standin/digest?summary=1", "GET /api/standin/log?limit=20", "GET /api/standin/queue?limit=20",
   ], "the card in view reads its lists once each");
 
   // On a phone, which shows one pane at a time, a pane collapsed on a wider screen shows whole
@@ -334,6 +339,38 @@ async function detailCases() {
   await fire(row("m2"), "click");
   await settle();
   assert.equal(reads("m2"), 1, "a message whose row didn't change isn't read again");
+
+  const q1 = full("q1", 5, "First question for you, with more than forty characters.", { waits: true });
+  const q2 = full("q2", 4, "Second question for you, with the answer beyond the preview.", { waits: true });
+  const queue = "/api/standin/queue?limit=20";
+  const waiting = { collection: "standin-queue", version: 2, full: true, total: 2, limit: 20 };
+  routes[`GET ${queue}&since=1`] = { ...waiting, items: [summary(q1)], next: "next+" };
+  routes[`GET ${queue}&cursor=next%2B`] = { ...waiting, items: [summary(q2)], next: null };
+  routes["GET /api/standin/queue/q2"] = q2;
+  const start = requests.length;
+  await sandbox.loadStandinLog(["queue"]);
+  await fire($("#standin-view-waiting"), "click");
+  assert.deepEqual(rows(), ["q1"]);
+  assert.equal($("#standin-view-waiting").textContent, "Waiting for you (2)");
+  assert.equal($("#standin-messages-more").hidden, false);
+  await fire($("#standin-messages-more"), "click");
+  assert.deepEqual(rows(), ["q1", "q2"]);
+  assert.equal($("#standin-messages-more").hidden, true);
+  await Promise.all([fire(row("q2"), "click"), fire(row("q2"), "click")]);
+  await fire(row("q2"), "click");
+  assert.match($("#standin-reader").textContent, /beyond the preview/);
+  assert.deepEqual(made(start, "/api/standin/queue"), [
+    `GET ${queue}&since=1`, `GET ${queue}&cursor=next%2B`, "GET /api/standin/queue/q2",
+  ]);
+  const changed = { ...q2, question: "The edited question that waits for you." };
+  routes[`GET ${queue}&since=2`] = {
+    ...waiting, version: 3, full: false, changed: [summary(changed)], removed: [], added: [], next: null,
+  };
+  routes["GET /api/standin/queue/q2"] = changed;
+  await sandbox.loadStandinLog(["queue"]);
+  assert.deepEqual(rows(), ["q1", "q2"]);
+  assert.match($("#standin-reader").textContent, /edited question/, "refresh updates the selected item on page two");
+  assert.equal(made(start, "/api/standin/queue/q2").length, 2);
   assert.deepEqual(stray, []);
   assert.deepEqual(toasts, []);
   console.log("ok: opening a stand-in message reads it in full once, and again only when its row changes");

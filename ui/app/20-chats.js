@@ -711,10 +711,22 @@ function syncAskTurn(task) {
  * page's unless live updates are paused, when the turns still follow the agent's). */
 function syncAskTurns(tasks = state.tasks) {
   if (authLost) return;
+  let reload = false;
   for (const turn of chat.thread.turns) {
     const task = turn.task.id != null && tasks.find((t) => t.id === turn.task.id);
-    if (task && task !== turn.task) syncAskTurn(task);
+    if (!task || task === turn.task) continue;
+    // A snapshot's summary has no answer or sources. Keep the ones already shown;
+    // if an answer arrived while disconnected, catch up from the open conversation.
+    if (task.prompt == null && task.title != null) {
+      if (!askRunning(turn.task)) continue;
+      if (!askRunning(task) && chat.thread.id) {
+        reload = true;
+        continue;
+      }
+      syncAskTurn({ ...task, output: turn.task.output });
+    } else syncAskTurn(task);
   }
+  if (reload) chatReloadThread();
 }
 
 async function stopAsk(turn) {

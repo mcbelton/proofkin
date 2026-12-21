@@ -941,31 +941,18 @@ function approvalItem(a) {
 }
 
 // ---------- evidence runs ----------
-let runsRequest = 0;
-// The reads of the run lists (loadRuns' and loadRunLists'): an answer older than the last begun
-// changes none of them.
 let runListsRequest = 0;
-/** Reads the evidence runs and draws them, unless `hold()`, asked once they are read, says they
- * wait (live updates paused, #2619). */
-async function loadRuns({ hold = null } = {}) {
-  const request = ++runsRequest;
-  const lists = ++runListsRequest;
-  const res = await api("/api/runs");
-  if (request !== runsRequest || hold?.()) return;
-  const list = $("#runs-list");
-  // Keep active resumptions for their step links, but only list saved evidence runs here.
-  const runs = [...res.runs, ...(res.resuming ?? [])];
-  keepRunLists(runs, lists === runListsRequest ? res : null);
-  // The section asks for its own page of runs, as its toolbar and the find ask (#2499).
-  const pages = typeof panePagesSection === "function" ? panePagesSection("runs") : null;
-  if (pages) return pages.reload();
-  $("#runs-count").textContent = res.runs.length;
-  list.replaceChildren();
-  if (!res.runs.length) {
-    list.append(el("li", { class: "empty" }, "No runs yet. Run a ", el("strong", { text: "Plan" }),
-      " with claim: lines and verify= checks to collect evidence."));
-  }
-  for (const r of res.runs.slice(0, 20)) list.append(runCard(r));
+/** The state already brought the task cards' run lists. On a runs event, refresh them
+ * in the same request as the visible card's page. */
+async function loadRuns({ hold = null, lists = false } = {}) {
+  await panePagesSection("runs")?.reload({ hold, lists });
+}
+
+function keepRunRows(rows) {
+  // A find or a chip hides rows, not the task cards' links to runs already read.
+  const ids = new Set(rows.map((r) => r.id));
+  const other = (state.runs ?? []).filter((r) => !ids.has(r.id));
+  keepRunLists([...rows, ...other], null);
 }
 
 /** Keeps evidence runs `runs` and `res`'s run lists (null: those kept are newer): how runs resume
@@ -975,18 +962,19 @@ function keepRunLists(runs, res) {
   const links = res ? res.run_links ?? [] : state.runLinks ?? [];
   const pending = res ? res.auto_resumes ?? [] : state.autoResumes ?? [];
   const superseded = res ? res.run_superseded ?? [] : state.runSuperseded ?? [];
-  const changed = JSON.stringify([runs, links, pending, superseded])
-    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? []]);
-  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded });
+  const saved = res ? res.saved_runs ?? [] : state.savedRuns ?? [];
+  const changed = JSON.stringify([runs, links, pending, superseded, saved])
+    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? [], state.savedRuns ?? []]);
+  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded, savedRuns: saved });
   if (changed) renderTasks();
 }
 
-/** Reads what the task cards show of the evidence runs while their section isn't read (#3182):
+/** Reads what the task cards show of the evidence runs when a runs event arrives:
  * the run lists and the runs resuming now (GET /api/runs?lists=true), not the saved runs. Keeps
  * them unless `hold()`, asked once they are read, says they wait (live updates paused). */
-async function loadRunLists({ hold = null } = {}) {
+async function loadRunLists({ hold = null, path = "/api/runs?lists=true" } = {}) {
   const request = ++runListsRequest;
-  const res = await api("/api/runs?lists=true");
+  const res = await api(path);
   if (request !== runListsRequest || hold?.()) return;
   const resuming = res.resuming ?? [];
   const going = new Set(resuming.map((r) => r.id));
@@ -994,6 +982,7 @@ async function loadRunLists({ hold = null } = {}) {
   // resuming now are these.
   const saved = (state.runs ?? []).filter((r) => "steps_done" in r && !going.has(r.id));
   keepRunLists([...saved, ...resuming], res);
+  return res;
 }
 
 /** Evidence run `r`'s card (GET /api/runs), tagged with what the pane's find bar reads of it. */
@@ -1067,7 +1056,9 @@ async function loadRunStats(filter) {
   const query = new URLSearchParams();
   if (filter.since) query.set("since", filter.since);
   if (filter.plan) query.set("plan", filter.plan);
-  const path = `/api/runs/stats${query.toString() ? `?${query}` : ""}`;
+  // Which of its runs are saved, whether or not the runs card read their page (#3505).
+  query.set("saved", "true");
+  const path = `/api/runs/stats?${query}`;
   const error = $("#run-stats-error");
   error.textContent = "";
   for (const id of ["#run-stats-since", "#run-stats-plan"]) $(id).removeAttribute("aria-invalid");
@@ -1189,9 +1180,17 @@ function runStatsSkipped(skipped) {
     el("ul", {}, ...skipped.map((s) => el("li", {}, "Run ", el("span", { class: "mono whole-word", text: s.run }), ...wholeWords(`: ${s.why}`)))));
 }
 
-/** Whether run `id` is a saved evidence run the page lists, which opens in the page. */
+/** Whether run `id` is a saved evidence run, which opens in the page: one the page read, or one
+ * the shown stats say is saved (their `saved_runs`). */
 function runStatsSaved(id) {
-  return (state.runs ?? []).some((r) => r.id === id && typeof r.started_unix === "number");
+  return Object.hasOwn(runStats.shown?.saved_runs ?? {}, id)
+    || (state.runs ?? []).some((r) => r.id === id && typeof r.started_unix === "number");
+}
+
+/** Saved run `id`'s title, as the shown stats or the runs read have it. */
+function runStatsTitle(id) {
+  const saved = runStats.shown?.saved_runs ?? {};
+  return (Object.hasOwn(saved, id) ? saved[id] : null) || state.runs?.find((r) => r.id === id)?.title || null;
 }
 
 /** Run `run` of the stats, the `i`th: its plan and id, with its evidence run to open when it is
@@ -1200,7 +1199,7 @@ function runStatsSaved(id) {
 function runStatsRunNode(run, i) {
   const id = `run-stats-run-${i}`;
   const saved = runStatsSaved(run.run);
-  const title = saved ? state.runs.find((r) => r.id === run.run)?.title : null;
+  const title = saved ? runStatsTitle(run.run) : null;
   const runId = (text) => el("span", { class: "mono whole-word", text });
   const meta = [];
   if (run.issue) meta.push(...wholeWords(run.issue), " · ");

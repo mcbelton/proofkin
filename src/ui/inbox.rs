@@ -80,6 +80,31 @@ fn no_request(id: &str) -> ApiError {
     )
 }
 
+/// One entry per visible request needing an answer, sign-off or practice grade,
+/// even when several proposals wait on the same request (ui/app/27-needs-you.js).
+pub(super) fn needs_you(profile: &Profile) -> anyhow::Result<usize> {
+    if profile.config.owner.is_some() {
+        return Ok(0);
+    }
+    count_waiting(profile, &Requests::load(profile)?, crate::runs::unix_now())
+}
+
+fn count_waiting(profile: &Profile, requests: &Requests, now: u64) -> anyhow::Result<usize> {
+    let runs = Runs::load(profile)?;
+    let pending: std::collections::HashSet<_> = runs
+        .runs
+        .iter()
+        .filter(|run| waits_for_owner(run))
+        .map(|run| &run.request)
+        .collect();
+    Ok(requests
+        .requests
+        .iter()
+        .filter(|r| !r.put_away() && r.snoozed_at(now).is_none())
+        .filter(|r| r.state == inbox::State::Waiting || pending.contains(&r.id))
+        .count())
+}
+
 /// Whether `profile`'s Inbox is on: a connected repository is on for it.
 fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
     let repos = InboxRepos::load(profile).map_err(failed)?;
@@ -173,6 +198,11 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
         .filter_map(|request| request.snoozed_at(now)?.until)
         .min();
     let counts = view::counts(&requests.requests, now);
+    // A collapsed Tasks pane follows the count on collection events without reading a page.
+    let attention = match count_waiting(profile, &requests, now) {
+        Ok(n) => json!({ "needs_you": n }),
+        Err(e) => json!({ "inbox_error": crate::redact::redact(&format!("{e:#}")).0 }),
+    };
     let (sources, sources_error) = sources_json(profile);
     let on = inbox_on(profile)?;
     let status = triage::status::TriageStatus::load(profile).map_err(failed)?;
@@ -198,6 +228,7 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
     let fields: Map<String, Value> = [
         ("on", json!(on)),
         ("counts", json!(counts)),
+        ("attention", attention),
         ("tallies", json!(triage::tallies(&requests))),
         ("untriaged", json!(status.untriaged(on))),
         ("triage_error", json!(triage_error)),
@@ -760,20 +791,21 @@ pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, 
     Ok(Json(json!({ "runs": listed })))
 }
 
+fn waits_for_owner(run: &Run) -> bool {
+    run.proposals.iter().any(|p| {
+        p.acted.as_ref().is_some_and(|acted| {
+            acted.status == actions::Status::Asking
+                || (acted.status == actions::Status::Practice && acted.graded.is_none())
+        })
+    })
+}
+
 /// The runs [`list_runs`] lists of `runs` (oldest first), newest first.
 fn listed_runs(runs: &[Run]) -> impl Iterator<Item = &Run> {
-    let waits = |run: &Run| {
-        run.proposals.iter().any(|p| {
-            p.acted.as_ref().is_some_and(|acted| {
-                acted.status == actions::Status::Asking
-                    || (acted.status == actions::Status::Practice && acted.graded.is_none())
-            })
-        })
-    };
     runs.iter()
         .rev()
         .enumerate()
-        .filter(move |(i, run)| *i < 100 || waits(run))
+        .filter(|(i, run)| *i < 100 || waits_for_owner(run))
         .map(|(_, run)| run)
 }
 
@@ -1860,6 +1892,37 @@ mod tests {
         assert_eq!(listed.len(), 102, "{listed:?}");
         assert_eq!((listed[0], listed[99]), ("r103", "r4"));
         assert_eq!(&listed[100..], ["r1", "r0"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        for (n, run) in runs.iter_mut().take(4).enumerate() {
+            run.request = arrive(&profile, n);
+        }
+        let asking = runs[0].request.clone();
+        Runs::update(&profile, |saved| {
+            saved.runs = runs;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(needs_you(&profile).unwrap(), 2, "one sign-off, one draft");
+        let changes = super::super::inbox_changes::InboxChanges::new(None);
+        changes.sync(changes.turn(), listing(&profile).unwrap(), None);
+        Requests::update(&profile, |requests| {
+            let request = requests.requests.iter_mut().find(|r| r.id == asking);
+            request.unwrap().state = inbox::State::Waiting;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(needs_you(&profile).unwrap(), 2, "each request counts once");
+        let changed = changes.sync(changes.turn(), listing(&profile).unwrap(), None);
+        assert_eq!(changed.event.unwrap()["inbox_counts"]["needs_you"], 2);
+        Runs::update(&profile, |saved| {
+            saved.runs.clear();
+            Ok(())
+        })
+        .unwrap();
+        let changed = changes.sync(changes.turn(), listing(&profile).unwrap(), None);
+        assert_eq!(changed.event.unwrap()["inbox_counts"]["needs_you"], 1);
     }
 
     /// #2672: removing a handler through the API answers how long it can be brought back, and
@@ -2282,8 +2345,32 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(home.path(), "owner").unwrap();
         let (one, two) = (arrive(&profile, 1), arrive(&profile, 2));
+        Requests::update(&profile, |requests| {
+            for request in &mut requests.requests {
+                request.state = inbox::State::Waiting;
+            }
+            Ok(())
+        })
+        .unwrap();
         let (server, agent) = serve(home.path(), profile.clone()).await;
         let s = server.shared.clone();
+        // The collapsed pane has not read /api/inbox. Two steps share a blocked
+        // plan; a separate running task needs a person.
+        let mut step = super::super::tests::task(1, "waiting", Some(4));
+        let mut wait = crate::plan::WaitOn::new(crate::plan::Wait::Plan(3));
+        wait.blocked = true;
+        step.paused.waits.push(wait);
+        let mut next = step.clone();
+        next.id = 2;
+        let mut task = super::super::tests::task(3, "running", None);
+        let mut progress =
+            crate::protocol::Progress::new(crate::protocol::Phase::Running, "Review");
+        progress.waiting = Some(crate::protocol::Waiting::Person);
+        task.progress = Some(progress);
+        s.tasks.lock().unwrap().extend([step, next, task]);
+        let count =
+            || super::super::live::snapshot(&s).unwrap().fields["counts"]["needs_you"].clone();
+        assert_eq!(count(), 4, "one plan, one task and two Inbox requests");
         let mut events = s.tx.subscribe();
         let (_, _, whole, _) = read_inbox(&s, None, None).await;
         let version = whole["version"].as_u64().unwrap();
@@ -2295,6 +2382,7 @@ mod tests {
         assert_eq!(ids(&ignored["changed"]), [one.as_str()]);
         assert_eq!(ignored["changed"][0]["state"], "ignored");
         assert_eq!(ignored["counts"]["ignored"], 1);
+        assert_eq!(count(), 3, "ignored requests no longer need the owner");
 
         let until = now_ms() + 1_000;
         let body = json!({ "action": "snooze", "ids": [two], "until": until });
@@ -2304,6 +2392,7 @@ mod tests {
         let snoozed_at = event["version"].as_u64().unwrap();
         let (_, _, legacy, _) = read_inbox(&s, None, None).await;
         assert_eq!(ids(&legacy["snoozed"]), [two.as_str()]);
+        assert_eq!(count(), 2, "the snoozed request doesn't count");
 
         let event = inbox_event(&mut events).await;
         assert_eq!(
@@ -2314,6 +2403,7 @@ mod tests {
         let (_, _, back, _) = read_inbox(&s, Some(snoozed_at), None).await;
         assert_eq!(ids(&back["changed"]), [two.as_str()]);
         assert_eq!(back["changed"][0]["snoozed"], Value::Null);
+        assert_eq!(count(), 3, "a snooze that ended counts again");
         drop(server);
         agent.shutdown().await;
     }

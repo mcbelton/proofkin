@@ -73,7 +73,7 @@ const plansGraph = (() => {
   /// nothing else names it: TITLE_CHARS at most, ending with "…" when cut.
   function firstLine(steps) {
     for (const t of steps) {
-      const line = String(t.prompt ?? "").split("\n").map((l) => l.trim()).find(Boolean);
+      const line = String(t.prompt ?? t.title ?? "").split("\n").map((l) => l.trim()).find(Boolean);
       if (!line) continue;
       const chars = [...line.replace(/\s+/g, " ")];
       return chars.length > TITLE_CHARS ? `${chars.slice(0, TITLE_CHARS - 1).join("")}…` : chars.join("");
