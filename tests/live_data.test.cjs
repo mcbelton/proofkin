@@ -10,7 +10,9 @@
 // - `stale`: each part says how fresh it is ("Live · updated just now", then the time); a lost
 //   stream keeps the cards, marks them "Last seen", and shows one banner with the Lost contact
 //   chip (never Failed) and "Reconnecting…", which clears itself once the state loads again; a
-//   hidden tab shown again says "updated just now".
+//   hidden tab shown again says "updated just now";
+// - `back`: a lost stream that opens again having missed nothing (its `opened`, #3182) reads
+//   nothing again, and its banner, "Last seen" stamps and Reconnecting… pill clear all the same.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -248,6 +250,33 @@ const sections = {
     await open();
     assert.deepEqual(stamps(), Array(3).fill("Live · updated just now"));
     assert.equal(banner.hidden, true);
+  },
+
+  async back() {
+    await open();
+    const label = $("#net-status .label");
+    sandbox.renderMe = () => { label.textContent = "Online"; };
+    run("live().heard -= 600000");
+    source.onerror();
+    assert.equal($("#live-banner").hidden, false);
+    assert.equal(label.textContent, "Reconnecting…");
+
+    // The agent back, its new stream's `opened` says the page missed nothing (#3182): the state
+    // isn't read again, and the page is live all the same.
+    const reads = { n: 0 };
+    const api = sandbox.api;
+    sandbox.api = (...args) => { reads.n++; return api(...args); };
+    const known = await run("stateRead");
+    run("connectEvents()");
+    source.onopen();
+    const opened = { data: JSON.stringify({ type: "opened", seq: known }) };
+    for (const listener of source.listeners.opened) listener(opened);
+    await settle();
+    assert.equal(reads.n, 0, "nothing missed: the state isn't read again");
+    assert.equal($("#live-banner").hidden, true, "the banner clears itself");
+    assert.equal(label.textContent, "Online", "the pill no longer says Reconnecting…");
+    assert.deepEqual(stamps(), Array(3).fill("Live · updated just now"));
+    for (const sel of ["#feed", "#task-list", "#runs-list"]) assert.equal($(sel).dataset.live, undefined, sel);
   },
 };
 

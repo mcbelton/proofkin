@@ -2603,7 +2603,8 @@ Now the live stream says what changed, and the page reads only that.
   new. The stream's first message, `opened`, gives the number of the last event sent before
   it (`seq`). A page whose state is as new as that number (the `seq` of `GET /api/state`, or
   the last event it heard) missed nothing, and reads nothing again as the stream opens, but
-  the private chat's catch-up. Otherwise it loads again, once. An agent that restarts numbers
+  the private chat's catch-up; a "Reconnecting…" banner and the "Last seen" stamps of a lost
+  stream clear all the same. Otherwise it loads again, once. An agent that restarts numbers
   its events on from the time it started, so a page always loads again after a restart.
   `GET /api/state` carries only what the page needs at start: the feed's newest page (above)
   and no longer each machine's history or the agent's clock, which come with the `peers`

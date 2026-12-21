@@ -19836,6 +19836,14 @@ fn live_parts_say_how_fresh_they_are_and_a_lost_stream_shows_last_seen_under_one
     live_data_cases("stale");
 }
 
+/// A lost stream that opens again having missed nothing (its `opened` no newer than what the
+/// page knows, #3182) reads nothing again, and clears its "Reconnecting…" banner, the parts'
+/// "Last seen" stamps and the pill all the same: the parts say "Live · updated just now".
+#[test]
+fn a_lost_stream_back_with_nothing_missed_clears_its_banner_and_last_seen() {
+    live_data_cases("back");
+}
+
 /// The Needs you strip lists what waits on the owner (#2619): approvals waiting for them,
 /// merge holds and merges left to them, pull request steps that need a person, and Inbox
 /// requests waiting for an answer, a sign-off or a draft's grade. A step's own sign-off isn't

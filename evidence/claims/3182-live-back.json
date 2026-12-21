@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "3182-LIVE-BACK",
+      "area": "web ui",
+      "claim": "A lost event stream that opens again having missed nothing (its opened event no newer than the state the page read or the last event it heard, #3182) reads nothing again, and clears the \"Reconnecting…\" banner with the Lost contact status, the parts' \"Last seen\" stamps and the pill's Reconnecting… all the same: the feed, Tasks and the evidence runs say \"Live · updated just now\".",
+      "tests": [
+        "ui::a_lost_stream_back_with_nothing_missed_clears_its_banner_and_last_seen"
+      ]
+    }
+  ]
+}

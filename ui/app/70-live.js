@@ -176,6 +176,17 @@ function setLiveLost(lost) {
   renderLive();
 }
 
+/** A stream open again that missed nothing (#3182): what the page shows is the agent's latest,
+ * read again or not, so the lost-contact banner, the "Last seen" stamps and the pill's
+ * Reconnecting… go, as a new state's load clears them. */
+function liveBack() {
+  if (live().lost) {
+    setLiveLost(false);
+    if (state.me) renderMe();
+  }
+  liveHeard();
+}
+
 /** The pause button, the stamps, the lost-contact banner and the lists' marks, as they are. */
 function renderLive(now = Date.now()) {
   const say = (node, text) => {
@@ -443,7 +454,9 @@ function connectEvents() {
     const heard = heardSeq;
     const read = await stateRead;
     const known = Math.max(read ?? -Infinity, heard ?? -Infinity);
-    if (!(known >= opened) && events === source) reload();
+    if (events !== source) return;
+    if (!(known >= opened)) reload();
+    else liveBack();
   });
   source.onmessage = (e) => {
     watchStream(source, STREAM_SILENCE);
