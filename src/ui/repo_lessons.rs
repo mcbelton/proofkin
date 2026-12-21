@@ -456,6 +456,8 @@ pub(super) struct Schedule {
     pull: TimeDelta,
     wake: Arc<Notify>,
     looks: Mutex<HashMap<String, Look>>,
+    /// Repositories whose draft tend runs: the next draft tick doesn't queue another.
+    drafting: Mutex<HashSet<String>>,
 }
 
 struct Look {
@@ -464,6 +466,8 @@ struct Look {
     events: Subscription,
     next: DateTime<Utc>,
     running: bool,
+    /// Not looked at since it was tracked: the scan that finds it looks at once.
+    fresh: bool,
 }
 
 impl Schedule {
@@ -481,6 +485,7 @@ impl Schedule {
             pull: TimeDelta::seconds(pull.into()),
             wake: Arc::new(Notify::new()),
             looks: Mutex::default(),
+            drafting: Mutex::default(),
         }
     }
 
@@ -503,6 +508,25 @@ impl Schedule {
             Look::new(github_events::hub(), self, repo, number, branch)
         });
         use_look(look)
+    }
+
+    /// A pull the scan finds, at startup or opened later by this or another process, is
+    /// looked at once; one already looked at keeps its deadline.
+    fn found(&self, repo: &Repo, number: u64, branch: &str) {
+        self.track(repo, number, branch, |look| {
+            if look.fresh {
+                look.next = look.next.min(Utc::now());
+            }
+        });
+    }
+
+    /// Reserves `repo`'s draft tend: false while an earlier one still runs.
+    fn start_draft(&self, repo: &Repo) -> bool {
+        self.drafting.lock().unwrap().insert(repo.name.clone())
+    }
+
+    fn draft_done(&self, repo: &Repo) {
+        self.drafting.lock().unwrap().remove(&repo.name);
     }
 
     /// An approval or a returning repair worker needs a fresh look even if one is running.
@@ -552,6 +576,7 @@ impl Look {
             events,
             next: Utc::now() + schedule.pull,
             running: false,
+            fresh: true,
         }
     }
 
@@ -575,6 +600,7 @@ impl Look {
         // Check now covers any deliveries already queued for this pull.
         self.heard();
         self.running = true;
+        self.fresh = false;
         self.next = now + every;
         true
     }
@@ -601,7 +627,7 @@ impl Look {
 
 /// Reconcile the subscriptions at startup, when a plan changes the open pulls and on
 /// timed looks. Only the draft clock can propose waiting lessons.
-fn refresh(s: &AppState, draft: bool, first: bool) -> anyhow::Result<()> {
+fn refresh(s: &AppState, draft: bool) -> anyhow::Result<()> {
     let profile = s.profile_now();
     let repos = RepoStore::load(&profile.repos_path())?;
     let mut open = HashSet::new();
@@ -610,15 +636,16 @@ fn refresh(s: &AppState, draft: bool, first: bool) -> anyhow::Result<()> {
         match repo_lessons::scheduled(&profile, &repo, now) {
             Ok((Some(pull), _)) => {
                 open.insert(repo.name.clone());
-                s.lessons.track(&repo, pull.number, &pull.branch, |look| {
-                    if first {
-                        look.next = Utc::now();
-                    }
-                });
+                s.lessons.found(&repo, pull.number, &pull.branch);
             }
             Ok((None, true)) if draft => {
-                let s = s.clone();
-                tokio::spawn(async move { tend(&s, &repo, None).await });
+                if s.lessons.start_draft(&repo) {
+                    let s = s.clone();
+                    tokio::spawn(async move {
+                        tend(&s, &repo, None).await;
+                        s.lessons.draft_done(&repo);
+                    });
+                }
             }
             Ok((None, _)) => {}
             Err(error) => {
@@ -641,7 +668,6 @@ pub(super) fn watch(shared: &AppState) {
     let wake = shared.lessons.wake.clone();
     tokio::spawn(async move {
         let mut draft_at = None;
-        let mut first = true;
         let mut scan_at = Utc::now();
         loop {
             let Some(s) = weak.upgrade() else { break };
@@ -649,12 +675,11 @@ pub(super) fn watch(shared: &AppState) {
             let now = Utc::now();
             let draft = schedule.draft.is_some() && draft_at.is_none_or(|at| at <= now);
             if now >= scan_at || draft {
-                if let Err(error) = refresh(&s, draft, first) {
+                if let Err(error) = refresh(&s, draft) {
                     eprintln!("Couldn't follow lessons pull requests: {error:#}");
                 }
                 // Also discover pulls opened by a separate process, without asking GitHub.
                 scan_at = now + schedule.pull;
-                first = false;
                 if draft {
                     draft_at = schedule.draft.map(|every| now + every);
                 }
@@ -1070,6 +1095,39 @@ mod tests {
             schedule.looks.lock().unwrap().clear();
             assert_eq!(schedule.next(draft_at), draft_at);
         }
+    }
+
+    #[test]
+    fn a_pull_found_after_startup_is_looked_at_once_without_moving_tracked_ones() {
+        let schedule = Schedule::with_settings(|_| None);
+        let next = |schedule: &Schedule| schedule.looks.lock().unwrap()["app"].next;
+        // The web UI's list tracked it first; the scan still finds it unlooked at.
+        schedule.track(&app(), 31, "proofkin/lessons-1", |_| ());
+        assert!(next(&schedule) > Utc::now() + DEBOUNCE);
+        schedule.found(&app(), 31, "proofkin/lessons-1");
+        assert!(next(&schedule) <= Utc::now());
+        let now = Utc::now();
+        let looked = |look: &mut Look| look.reserve(now, schedule.pull);
+        assert!(schedule.track(&app(), 31, "proofkin/lessons-1", looked));
+        schedule.found(&app(), 31, "proofkin/lessons-1");
+        assert_eq!(next(&schedule), now + schedule.pull);
+        // Its replacement, opened by another process, is new to the scan.
+        schedule.found(&app(), 32, "proofkin/lessons-2");
+        assert!(next(&schedule) <= Utc::now());
+    }
+
+    #[test]
+    fn a_draft_tick_starts_no_second_tend_while_the_first_runs() {
+        let schedule = Schedule::with_settings(|_| None);
+        let other = Repo {
+            name: "web".into(),
+            ..app()
+        };
+        assert!(schedule.start_draft(&app()));
+        assert!(!schedule.start_draft(&app()));
+        assert!(schedule.start_draft(&other));
+        schedule.draft_done(&app());
+        assert!(schedule.start_draft(&app()));
     }
 
     #[tokio::test]

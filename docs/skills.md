@@ -340,9 +340,11 @@ pace is for drafting new lessons. It looks at the open one sooner:
   one check.
 - **When a repair round ends**, even if resolving the last thread didn't need a push.
 - **Every five minutes by default** while a lessons pull request is open, even without
-  events (`PROOFKIN_REPO_LESSONS_PR_SECS` sets the interval in seconds, default 300).
+  events (`PROOFKIN_REPO_LESSONS_PR_SECS` sets the interval in seconds, default 300). It
+  checks one at once when it first finds it, even one another Proofkin process opened.
 
-These checks never propose a new batch, even if the pull request has merged or closed.
+These checks never propose a new batch, even if the pull request has merged or closed. A
+repository's next draft doesn't start while its last one still runs.
 
 **No peer approves it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the
@@ -426,9 +428,9 @@ their text.
 
 ### The boss has lessons pull requests repaired
 
-When a lessons pull request's checks fail, or they finish with an open review thread or a
-request for changes, and its head still changes only lines the boss proposed, the boss's next
-look at it (see above) starts one repair assignment (#2816), including one already open when the
+When a lessons pull request's checks have started and finished, with one failed, an open
+review thread or a request for changes, and its head still changes only lines the boss proposed,
+the boss's next look at it (see above) starts one repair assignment (#2816), including one already open when the
 boss upgraded, unless the
 [repair mode](#the-repair-mode-and-address-now) is **Ask me** or **Off**. It goes to one of
 your own connected peers that shares a folder linked to the repository with pull request steps

@@ -60,6 +60,7 @@ const OTHER_EVIDENCE: &str = "its evidence names more than its lesson's evidence
 const OFF: &str = "left to you: the boss doesn't merge this repository's lessons pull requests \
                    (merge off)";
 const CHECKING: &str = "waiting for GitHub checks to finish";
+const CI_STARTING: &str = "waiting for GitHub checks to start";
 const RECHECK: &str = "waiting for the boss to check GitHub again";
 const ASKING: &str = "ready: waiting for your approval";
 const APPROVED: &str = "approved: the boss checks it again before merging";
@@ -216,15 +217,20 @@ impl Readiness {
             return Some(Self::Outdated(None));
         }
         // The shared unattended check reports open threads before pending CI. A review
-        // submitted during CI shouldn't send a worker until the head's checks finish.
+        // submitted during CI shouldn't send a worker until the head's checks finish, nor a
+        // failed check while another still runs.
         let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        if matches!(
-            crate::pulls::ci_state(rollup).as_deref(),
-            Some("PENDING" | "EXPECTED")
-        ) {
+        if crate::pulls::ci_running(rollup) {
             return Some(Self::Waiting(CHECKING.into()));
         }
         None
+    }
+
+    /// Why lessons pull request `pr` waits rather than going to a repair round: no check other
+    /// than the boss's own `proofkin` status started on its head yet, so a review submitted
+    /// before CI starts doesn't send a worker either. None once CI started.
+    pub(crate) fn before_repair(pr: &serde_json::Value) -> Option<Self> {
+        (!crate::pulls::ci_started(pr)).then(|| Self::Waiting(CI_STARTING.into()))
     }
 
     /// The head whose CI failed, and the checks GitHub names failing on it, when it says so.
@@ -2470,6 +2476,62 @@ mod tests {
         for state in ["SUCCESS", "FAILURE"] {
             assert_eq!(Readiness::before_reviews(&pr(state), "main"), None);
         }
+        // One check failed while another still runs: the worker waits for every result. A
+        // failed run whose re-run still runs hasn't finished either; one a re-run passed has.
+        let run = |name: &str, status: &str, conclusion: &str| serde_json::json!({"name": name, "status": status, "conclusion": conclusion});
+        let rollup = |nodes: serde_json::Value| {
+            serde_json::json!({
+                "state": "OPEN", "baseRefName": "main",
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+                    "state": "FAILURE", "contexts": {"nodes": nodes}
+                }}}]}
+            })
+        };
+        let failed = run("lint", "COMPLETED", "FAILURE");
+        for nodes in [
+            serde_json::json!([failed.clone(), run("test", "IN_PROGRESS", "")]),
+            serde_json::json!([failed.clone(), run("lint", "QUEUED", "")]),
+        ] {
+            assert_eq!(
+                Readiness::before_reviews(&rollup(nodes), "main"),
+                Some(Readiness::Waiting(CHECKING.into()))
+            );
+        }
+        let rerun_passed = serde_json::json!([failed.clone(), run("lint", "COMPLETED", "SUCCESS")]);
+        assert_eq!(
+            Readiness::before_reviews(&rollup(rerun_passed), "main"),
+            None
+        );
+        let all_done = serde_json::json!([failed, run("test", "COMPLETED", "SUCCESS")]);
+        assert_eq!(Readiness::before_reviews(&rollup(all_done), "main"), None);
+    }
+
+    #[test]
+    fn a_review_before_ci_starts_waits_for_it_instead_of_a_repair() {
+        let head = "a".repeat(40);
+        let pr = |rollup: serde_json::Value| {
+            serde_json::json!({
+                "state": "OPEN", "baseRefName": "main", "headRefOid": head,
+                "reviewDecision": "CHANGES_REQUESTED",
+                "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": rollup}}]}
+            })
+        };
+        let starting = Some(Readiness::Waiting(CI_STARTING.into()));
+        let own = |state: &str| {
+            serde_json::json!({
+                "state": state, "contexts": {"nodes": [{"context": "proofkin", "state": state}]}
+            })
+        };
+        for rollup in [serde_json::Value::Null, own("SUCCESS"), own("FAILURE")] {
+            let pr = pr(rollup);
+            assert_eq!(Readiness::before_reviews(&pr, "main"), None, "{pr}");
+            assert_eq!(Readiness::before_repair(&pr), starting, "{pr}");
+        }
+        let started = pr(serde_json::json!({
+            "state": "SUCCESS",
+            "contexts": {"nodes": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
+        }));
+        assert_eq!(Readiness::before_repair(&started), None);
     }
 
     #[test]

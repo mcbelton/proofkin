@@ -822,6 +822,8 @@ impl Github for Account {
             .creds
             .changes_requested(&repo.slug, pull.number)
             .await?;
+        // A review submitted before CI started waits for it, as one during CI does.
+        let ci_starting = Readiness::before_repair(pr);
         let repair = |threads| {
             Readiness::Repair(repair::Needs {
                 head: head.clone(),
@@ -830,7 +832,7 @@ impl Github for Account {
                 failing: failing.clone(),
             })
         };
-        if changes_requested || failing.is_some() {
+        if (changes_requested || failing.is_some()) && ci_starting.is_none() {
             return Ok(repair(
                 crate::pulls::reviews::open_thread_count(&self.creds, id).await?,
             ));
@@ -871,7 +873,7 @@ impl Github for Account {
             Err(error) => {
                 let threads = crate::pulls::reviews::open_thread_count(&self.creds, id).await?;
                 if !head.is_empty() && threads > 0 {
-                    repair(threads)
+                    ci_starting.unwrap_or_else(|| repair(threads))
                 } else if let Some(wait) = own_failed
                     && format!("{error:#}") == crate::github::CHECKS_FAILED
                 {
