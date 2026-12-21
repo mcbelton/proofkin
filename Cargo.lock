@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "proofkin"
-version = "0.56.29"
+version = "0.56.30"
 dependencies = [
  "anyhow",
  "async-trait",
