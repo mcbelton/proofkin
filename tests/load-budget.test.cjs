@@ -7,18 +7,28 @@
 // by the agent at BASE, signed in with TOKEN. The stream opens as the agent opens it (`opened`
 // with the seq of the state the page read), and once nothing is left to answer, the first view
 // must have sent at most 15 requests (e2e/perf/budgets.json's cold-requests) whose answers weigh
-// at most 300,000 bytes in all (cold-api-bytes), each answered, with no error shown. It prints
-// "ok: ..." then what it sent, as JSON: each request's method, path, status and bytes.
+// at most 300,000 bytes in all (cold-api-bytes), each endpoint read once. Then bring each card
+// into view and open individual items (#3505). Only the first view's requests go back to the
+// Rust test for its cold timing, as JSON after the "ok: ..." line.
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const { EventSource, context, idle, load, pageErrors, requests, serveFrom, toasts } = require("./whole-page.cjs");
+const { $, EventSource, context, idle, load, navigate, pageErrors, requests, serveFrom, toasts, useVirtualClock } =
+  require("./whole-page.cjs");
 
 const MAX_REQUESTS = 15;
 const MAX_BYTES = 300_000;
 const [scale, base, token] = process.argv.slice(2);
-assert.ok(scale && base && token, "usage: node tests/load-budget.test.cjs SCALE BASE TOKEN");
+assert.ok(["1", "10"].includes(scale) && base && token, "usage: node tests/load-budget.test.cjs SCALE BASE TOKEN");
 serveFrom(base, token);
+// Let short deferred reads run, but don't charge a slow machine's five-second Get started
+// retry to whichever card happens to be opening. The Rust replay still uses wall time.
+const clock = useVirtualClock(Date.now());
+async function settled() {
+  await idle();
+  await clock.advance(350);
+  await idle();
+}
 // A wait nothing ends (no timer or request left) mustn't pass as a run that ended well.
 process.on("exit", (code) => {
   if (code === 0 && !finished) {
@@ -28,6 +38,144 @@ process.on("exit", (code) => {
 });
 let finished = false;
 
+// The whole page has no layout. Deliver the browser's intersection to the actual observers
+// the page registered, just as in lazy-lists.test.cjs.
+const watched = new Map();
+context.IntersectionObserver = class {
+  constructor(callback) { this.callback = callback; }
+  observe(node) { watched.set(node, this); }
+  unobserve(node) { watched.delete(node); }
+  disconnect() {
+    for (const [node, observer] of watched) if (observer === this) watched.delete(node);
+  }
+};
+
+async function scrollToCard(node) {
+  assert.ok(node && !node.closest("[hidden]"), `the card ${node?.id} shows`);
+  node.scrollIntoView();
+  for (const [target, observer] of watched) {
+    observer.callback([{ target, isIntersecting: target === node }], observer);
+  }
+  await settled();
+}
+
+const endpoint = (r) => r.path.split("?")[0];
+const report = [];
+function budget(name, sent, maxRequests, maxBytes, required = []) {
+  const bytes = sent.reduce((sum, r) => sum + r.bytes, 0);
+  const list = sent.map((r) => `${r.method} ${r.path} ${r.status} ${r.bytes}`).join("; ");
+  assert.ok(sent.every((r) => r.status === 200 || r.status === 304), `${name}: unanswered request: ${list}`);
+  assert.ok(sent.length <= maxRequests, `${name}: at most ${maxRequests} requests, not ${sent.length}: ${list}`);
+  assert.ok(bytes <= maxBytes, `${name}: at most ${maxBytes} bytes, not ${bytes}: ${list}`);
+  const reads = sent.filter((r) => r.method === "GET").map(endpoint);
+  assert.deepEqual(reads, [...new Set(reads)], `${name}: one read per endpoint, regardless of query: ${list}`);
+  for (const path of required) {
+    assert.ok(sent.some((r) => r.method === "GET" && r.path === path && r.status === 200 && r.bytes > 0),
+      `${name}: expected GET ${path}: ${list}`);
+  }
+  assert.deepEqual(toasts().filter((t) => t.includes("error")), [], `${name}: the page shows no error`);
+  assert.deepEqual(pageErrors.map(String), []);
+  report.push(`${name}: ${sent.length} requests, ${bytes} bytes`);
+}
+
+async function firstCardReads(first) {
+  const { LEAD_SESSION } = await import("../e2e/perf/fixture.mjs");
+  const session = `/api/develop/sessions/${LEAD_SESSION}`;
+  assert.ok(!first.some((r) => /^\/api\/(runs\b|standin\b|develop\/sessions\/|tasks\/)/.test(r.path)),
+    "runs, stand-in, Lead conversation and task details wait until shown");
+
+  // Tasks and Inbox are already in the open pane. Charge their initial reads too, not
+  // just any extra requests made on scrolling.
+  let from = requests.length;
+  await scrollToCard($("#inbox-panel"));
+  budget("Inbox", [...first.filter((r) => r.path.startsWith("/api/inbox")), ...requests.slice(from)],
+    4, 40_000, ["/api/inbox?limit=50"]);
+  assert.equal(vm.runInContext("inboxState.info.requests.length", context), 50);
+  assert.ok($("#inbox-list .inbox-request"));
+
+  from = requests.length;
+  await scrollToCard($("#tasks-h").closest("section"));
+  budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
+    1, 265_000, ["/api/state"]);
+  assert.ok($("#task-list .task.done .task-details"));
+
+  from = requests.length;
+  await scrollToCard($("#runs-h").closest("section"));
+  // The audit log below the runs also loads at this intersection.
+  budget("Runs", requests.slice(from), 2, 30_000, ["/api/runs?limit=20"]);
+  assert.equal($("#runs-list").dataset.total, String(200 * scale));
+  assert.equal($("#runs-list").children.length, 20);
+
+  from = requests.length;
+  $('[data-mode="develop"]').click();
+  await scrollToCard($("#develop-view"));
+  budget("Lead", [...first.filter((r) => endpoint(r) === "/api/develop/sessions"), ...requests.slice(from)],
+    3, 30_000, ["/api/develop/sessions", "/api/develop/settings", `${session}?limit=20`]);
+  const lead = vm.runInContext("developState.open", context);
+  assert.equal(lead.id, LEAD_SESSION);
+  assert.equal(lead.total, 200 * scale);
+  assert.equal(lead.messages.length, 20);
+  assert.equal(lead.messages.at(-1).at, lead.total - 1);
+  assert.ok(lead.messages.every((m) => !m.images && !m.attachments && !m.tools));
+
+  // Settings reads the stand-in's configuration before the intersection, alongside
+  // unrelated settings. Its lists and digest must wait for the card.
+  from = requests.length;
+  navigate("#settings/standin");
+  await settled();
+  const settings = requests.slice(from).filter((r) => r.path.startsWith("/api/standin"));
+  assert.deepEqual(settings.map((r) => r.path), ["/api/standin"]);
+  from = requests.length;
+  await scrollToCard($("#standin-h").closest(".card"));
+  budget("Stand-in", [...settings, ...requests.slice(from)], 4, 40_000, [
+    "/api/standin/queue?limit=20", "/api/standin/log?limit=20", "/api/standin/digest?summary=1",
+  ]);
+  const standin = vm.runInContext("standinState", context);
+  assert.equal(standin.queueTotal, 20 * scale);
+  assert.equal(standin.queue.length, 20);
+  assert.ok(standin.queue.every((q) => typeof q.preview === "string" && !("question" in q)));
+  assert.equal(standin.digest.summary, true);
+  assert.equal(standin.digestDetail, null);
+}
+
+async function openDetail(button, path) {
+  const from = requests.length;
+  assert.ok(!requests.some((r) => endpoint(r) === path), `${path} wasn't read before opening`);
+  button.click();
+  await settled();
+  assert.deepEqual(requests.slice(from).map((r) => `${r.method} ${r.path} ${r.status}`), [`GET ${path} 200`]);
+  assert.deepEqual(pageErrors.map(String), []);
+}
+
+async function detailsOnOpen() {
+  const standin = vm.runInContext("standinState", context);
+  $("#standin-view-waiting").click();
+  const row = $("#standin-messages .standin-row-open");
+  const id = row.dataset.id;
+  assert.ok(standin.queue.some((q) => q.id === id && !q.question));
+  await openDetail(row, `/api/standin/queue/${id}`);
+  const question = standin.details.get(id)?.entry?.question;
+  assert.ok(question && $("#standin-reader").textContent.includes(question), "the reader shows the full question");
+
+  navigate("");
+  await settled();
+  const lead = vm.runInContext("developState.open", context);
+  const message = lead.messages.find((m) => m.role === "lead" && m.cut);
+  assert.ok(message, "a Lead answer longer than its preview");
+  const selector = `#develop-message-${message.at}`;
+  const shown = () => $(selector).closest(".msg-body").querySelector(".bubble").textContent;
+  const preview = shown();
+  await openDetail($(selector), `/api/develop/sessions/${lead.id}/messages/${message.at}`);
+  assert.equal($(selector).getAttribute("aria-expanded"), "true");
+  assert.ok(shown().length > preview.length, "the Lead answer expands beyond its preview");
+
+  // A finished plan's steps or the group for older tasks may be folded.
+  const task = $("#task-list .task.done");
+  context.taskGroupsReveal(`task:${task.dataset.task}`);
+  await openDetail(task.querySelector(".task-details summary"), `/api/tasks/${task.dataset.task}`);
+  assert.ok(task.querySelector(".task-details .result")?.textContent, "the task shows its output");
+}
+
 (async () => {
   const started = Date.now();
   await load();
@@ -35,18 +183,17 @@ let finished = false;
   assert.ok(Number.isFinite(seq), `the page read the state's seq: ${seq}`);
   EventSource.last.open();
   EventSource.last.send({ type: "opened", seq }, "opened");
-  await idle();
+  await settled();
   const ms = Date.now() - started;
   const sent = requests.map(({ method, path, status, bytes }) => ({ method, path, status, bytes }));
-  const bytes = sent.reduce((sum, r) => sum + r.bytes, 0);
-  const list = sent.map((r) => `${r.method} ${r.path} ${r.status} ${r.bytes}`).join("; ");
-  assert.deepEqual(sent.filter((r) => r.status !== 200 && r.status !== 304).map((r) => `${r.method} ${r.path} ${r.status}`), [],
-    "the agent answers each request");
-  assert.ok(sent.length <= MAX_REQUESTS, `the first view sends at most ${MAX_REQUESTS} requests, not ${sent.length}: ${list}`);
-  assert.ok(bytes <= MAX_BYTES, `the first view reads at most ${MAX_BYTES} bytes, not ${bytes}: ${list}`);
-  assert.deepEqual(toasts().filter((t) => t.includes("error")), [], "the page shows no error");
-  assert.deepEqual(pageErrors.map(String), []);
-  console.log(`ok: at scale ${scale}, the first view sent ${sent.length} requests reading ${bytes} bytes, in ${ms} ms`);
+  budget("First view", sent, MAX_REQUESTS, MAX_BYTES);
+  const tasks = vm.runInContext("state.tasks", context);
+  assert.equal(tasks.length, scale === "1" ? 56 : 500);
+  assert.ok(tasks.every((t) => t.finished_ms && t.has_output && !("output" in t) && !("prompt" in t)),
+    "every finished task with output arrived as a summary");
+  await firstCardReads(sent);
+  await detailsOnOpen();
+  console.log(`ok: at scale ${scale}, first view in ${ms} ms; ${report.join("; ")}`);
   console.log(JSON.stringify(sent));
   finished = true;
   process.exit(0);

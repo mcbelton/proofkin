@@ -1,13 +1,172 @@
 use super::*;
+use axum::http::HeaderMap;
+use versioned::{Change, Collection, Since};
 
-pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+impl TaskView {
+    fn summary(&self) -> Value {
+        let mut row = json!(self.fields());
+        let (target, folder) = if self.workiq {
+            (self.target.as_str(), None)
+        } else {
+            self.target.split_once(':').map_or(
+                (self.target.as_str(), self.folder.as_deref()),
+                |(peer, folder)| (peer, Some(folder)),
+            )
+        };
+        row["peer"] = json!(self.card.peer.as_deref().unwrap_or(target));
+        row["folder"] = json!(folder);
+        row["title"] = json!(crate::llm::title_of(&self.prompt));
+        row["has_output"] = json!(self.output.is_some());
+        row["counts"] = json!({
+            "images": self.images.len(),
+            "attachments": self.attachments.len(),
+            "checks": self.card.checks.len(),
+        });
+        if let Some(progress) = row.get_mut("progress").and_then(Value::as_object_mut) {
+            progress.remove("output");
+            progress.remove("last_round");
+        }
+        if !self.card.is_empty() {
+            let card = &self.card;
+            row["card"] = json!(StepCard {
+                kind: card.kind.clone(),
+                who: card.who.clone(),
+                peer: card.peer.clone(),
+                started_ms: card.started_ms,
+                attempt: card.attempt,
+                attempts: card.attempts,
+                checks: card.checks.clone(),
+                pull: card.pull.clone(),
+                ..Default::default()
+            });
+        }
+        row
+    }
+}
+
+/// Count the same entries as needsYouItems: a blocked plan once, a task waiting on
+/// a person once, and sign-offs only through the approval list.
+fn needs_you(tasks: &[TaskView]) -> usize {
+    let mut plans = HashSet::new();
+    let mut waiting = 0;
+    for task in tasks.iter().filter(|t| !t.finished()) {
+        if let Some(plan) = task.plan
+            && task
+                .paused
+                .waits
+                .iter()
+                .any(|w| w.blocked || !w.files.is_empty())
+        {
+            plans.insert(plan);
+        }
+        if let Some(progress) = &task.progress
+            && ((task.paused.merge.is_some()
+                && progress.waiting == Some(crate::protocol::Waiting::Merge))
+                || (task.status == "running"
+                    && Status::of_progress(progress, true) == Some(Status::NeedsYou)))
+        {
+            waiting += 1;
+        }
+    }
+    waiting + plans.len()
+}
+
+/// State has many publishers. Compare the actual summaries at read time, including
+/// changes to restored tasks, and version the other fields (including `seq`) too.
+pub(super) struct StateChanges {
+    collection: Collection,
+    previous: Option<StateSnapshot>,
+}
+
+pub(super) struct StateSnapshot {
+    pub fields: Value,
+    tasks: Vec<(String, Value)>,
+}
+
+impl StateChanges {
+    pub fn new(dir: &std::path::Path) -> Self {
+        Self {
+            collection: Collection::kept_in("state", dir),
+            previous: None,
+        }
+    }
+
+    fn read(
+        &mut self,
+        s: &Shared,
+        since: Option<u64>,
+        headers: &HeaderMap,
+    ) -> Result<Response, ApiError> {
+        let now = snapshot(s)?;
+        if let Some(previous) = self.previous.take() {
+            let mut before: BTreeMap<_, _> = previous.tasks.into_iter().collect();
+            let mut changes = Vec::new();
+            for (id, row) in &now.tasks {
+                match before.remove(id) {
+                    None => changes.push((id.clone(), Change::Added)),
+                    Some(old) if old != *row => changes.push((id.clone(), Change::Changed)),
+                    Some(_) => {}
+                }
+            }
+            changes.extend(before.into_keys().map(|id| (id, Change::Removed)));
+            // The existing events already notify pages. Publishing another here would
+            // advance the snapshot's own watermark on every read.
+            if self.collection.record(changes).is_none() && previous.fields != now.fields {
+                self.collection.fields_changed();
+            }
+        }
+        let now = self.previous.insert(now);
+        let reading = self.collection.reading(since);
+        if let Some(response) = reading.not_modified(headers) {
+            return Ok(response);
+        }
+        let listed = reading.listed();
+        let items = now
+            .tasks
+            .iter()
+            .filter(|(id, _)| listed.as_ref().is_none_or(|ids| ids.contains(id.as_str())));
+        let mut body = reading.body(items.cloned());
+        let fields = body.as_object_mut().unwrap();
+        if since.is_none() {
+            let tasks = fields.remove("items").unwrap();
+            fields.insert("tasks".into(), tasks);
+        } else if let Some(removed) = fields.get_mut("removed").and_then(Value::as_array_mut) {
+            // The collection log keys by string, but the page merges tasks by numeric id.
+            for id in removed {
+                *id = json!(id.as_str().unwrap().parse::<u64>().unwrap());
+            }
+        }
+        fields.extend(now.fields.as_object().unwrap().clone());
+        Ok(reading.respond(body))
+    }
+}
+
+/// `GET /api/state` keeps the original `tasks` list; `?since=` uses the collection
+/// protocol with task summaries as items and current counts beside the delta.
+pub(super) async fn state(
+    State(s): State<AppState>,
+    Query(query): Query<Since>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let since = query.version()?;
+    // Serialize reads, including the run and Inbox files, off the async workers.
+    tokio::task::spawn_blocking(move || s.state_changes.lock().unwrap().read(&s, since, &headers))
+        .await
+        .map_err(internal)?
+}
+
+pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     // Serialize the task and peer snapshots with their publishers. Read the watermark
     // before the other fields so it cannot cover an update the snapshot missed.
     let listed = s.listed_peers.lock().unwrap();
-    let (seq, tasks) = {
+    let (seq, tasks, waiting) = {
         let tasks = s.tasks.lock().unwrap();
         let seq = *s.event_seq.lock().unwrap();
-        (seq, tasks.clone())
+        let rows = tasks
+            .iter()
+            .map(|task| (task.id.to_string(), task.summary()))
+            .collect::<Vec<_>>();
+        (seq, rows, needs_you(&tasks))
     };
     let listing = s.peer_listing();
     let mut v = s.peers_json(&listing);
@@ -26,21 +185,24 @@ pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiE
     if let Some(event) = pruned {
         s.send(event);
     }
-    v["tasks"] = json!(tasks);
-    v["approvals"] = approvals_json(&s);
-    // The run lists can read every saved run (#3364): off the async workers.
-    let shared = s.clone();
-    let (links, auto_resumes, superseded) = tokio::task::spawn_blocking(move || {
-        let profile = shared.profile_now();
-        shared.run_lists(&profile)
-    })
-    .await
-    .map_err(internal)?;
+    let profile = s.profile_now();
+    let approvals = s.agent.approvals();
+    let waiting = waiting + approvals.len();
+    v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
+    match inbox::needs_you(&profile) {
+        Ok(inbox) => v["counts"]["needs_you"] = json!(waiting + inbox),
+        Err(error) => {
+            v["counts"]["needs_you"] = Value::Null;
+            v["counts"]["inbox_error"] = json!(crate::redact::redact(&format!("{error:#}")).0);
+        }
+    }
+    v["approvals"] = json!(approvals);
+    let (links, auto_resumes, superseded) = s.run_lists(&profile);
     v["auto_resumes"] = auto_resumes;
     v["run_links"] = links;
     v["run_superseded"] = superseded;
     v["builtin_checks"] = folder_defaults::builtin_checks_json();
-    Ok(Json(v))
+    Ok(StateSnapshot { fields: v, tasks })
 }
 
 /// The page's stream. The private chat's messages come on it too (see
@@ -205,7 +367,7 @@ mod tests {
             s.system("info", format!("item {n}"));
         }
 
-        let Json(v) = state(State(s.clone())).await.unwrap();
+        let v = snapshot(&s).unwrap().fields;
         let texts: Vec<&str> = v["feed"]
             .as_array()
             .unwrap()
@@ -236,6 +398,9 @@ mod tests {
         })
         .await
         .expect("an open sign-off");
+        let counts = &snapshot(s).unwrap().fields["counts"];
+        assert_eq!(counts["approvals"], 1);
+        assert_eq!(counts["needs_you"], 1, "not both sign-off and step");
         let task = task.as_u64().unwrap();
         let Json(cancelled) = cancel_task(State(s.clone()), Path(task), Default::default())
             .await
@@ -256,7 +421,7 @@ mod tests {
         let lists = || {
             let s = s.clone();
             async move {
-                let Json(state) = state(State(s)).await.unwrap();
+                let state = snapshot(&s).unwrap().fields;
                 (state["run_links"].clone(), state["auto_resumes"].clone())
             }
         };

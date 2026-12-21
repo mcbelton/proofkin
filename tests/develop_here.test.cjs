@@ -147,14 +147,14 @@ async function thisAgentIsFirstAndChosenWhenSignedIn() {
   // Sending starts the session on this agent: no peer.
   routes["POST /api/develop/sessions"] = () => ({ body: { id: "s1", title: "Q", folder: "web", provider: "copilot", messages: [], mode: "ask_first" } });
   routes["POST /api/develop/sessions/s1/messages"] = routes["POST /api/develop/sessions"];
-  routes["GET /api/develop/sessions/s1"] = routes["POST /api/develop/sessions"];
+  routes["GET /api/develop/sessions/s1?limit=20"] = routes["POST /api/develop/sessions"];
   requests.length = 0;
   await D.developSend("Where is issue 7?");
   const made = requests.find((r) => r.method === "POST" && r.path === "/api/develop/sessions");
   assert.equal(made.body.peer, undefined);
   assert.equal(made.body.provider, "copilot");
   assert.equal(made.body.folder, "web");
-  delete routes["GET /api/develop/sessions/s1"];
+  delete routes["GET /api/develop/sessions/s1?limit=20"];
   listed = { ...listed, sessions: [] };
 }
 

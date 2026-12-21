@@ -133,7 +133,7 @@ const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` I
   await first;
   await settle();
   assert.deepEqual(sent(0), [
-    "/api/standin/queue", "/api/standin/digest", "/api/standin/log?limit=20",
+    "/api/standin/queue?limit=20", "/api/standin/digest?summary=1", "/api/standin/log?limit=20",
     `/api/standin/log?limit=20&since=${early} If-None-Match: W/"standin-log-${early}"`,
   ]);
   assert.deepEqual(ids(S.standinState.log.log), ["b0", "b", "a"], "the change the event told of shows");
@@ -161,7 +161,7 @@ const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` I
   from = requests.length;
   S.applyEvent(queue.set([...queue.items, entry("q0", 500, "Earlier?")], { reactions: [entry("r1", 700, "React?")] }));
   await settle();
-  assert.deepEqual(sent(from), [`/api/standin/queue?since=${had.queue} If-None-Match: W/"standin-queue-${had.queue}"`]);
+  assert.deepEqual(sent(from), [`/api/standin/queue?limit=20&since=${had.queue} If-None-Match: W/"standin-queue-${had.queue}"`]);
   assert.deepEqual(ids(S.standinState.queue), ["q0", "q1"]);
   assert.deepEqual(ids(S.standinState.reactions), ["r1"], "the reaction the delta added is merged in");
   assert.equal(drawn.queue, once.queue + 1);
@@ -198,7 +198,7 @@ const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` I
   assert.equal(drawn.ops, before.ops, "the health panel, not shown, isn't read");
   assert.equal(drawn.invites, before.invites, "the invites, not shown, aren't read");
   assert.deepEqual([drawn.github, drawn.tracker, drawn.tunnel], [before.github + 1, before.tracker + 1, before.tunnel + 1]);
-  assert.equal(requests.slice(from).filter((r) => r.path === "/api/standin/digest").length, 1, "the digest, which no event follows, is read");
+  assert.equal(requests.slice(from).filter((r) => r.path === "/api/standin/digest?summary=1").length, 1, "the digest, which no event follows, is read");
   assert.ok(requests.slice(from).every((r) => r.match), "each with If-None-Match");
   shown.add("health");
   shown.add("machine-invites");

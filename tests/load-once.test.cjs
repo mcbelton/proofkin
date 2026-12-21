@@ -11,7 +11,7 @@
 // - Settings opens reading the settings that waited for it once each.
 "use strict";
 const assert = require("node:assert/strict");
-const { $, EventSource, answer, document, load, navigate, pageErrors, requests, settle, useVirtualClock, version } =
+const { $, EventSource, Versioned, answer, context, document, load, navigate, pageErrors, requests, settle, useVirtualClock, version } =
   require("./whole-page.cjs");
 
 useVirtualClock(Date.UTC(2025, 0, 1));
@@ -24,10 +24,26 @@ const me = {
 // before them; GET /api/feed answers newest first, as src/ui/feed.rs does.
 const item = (i) => ({ id: i, kind: "system", level: "info", text: `item ${i}`, ts: Date.UTC(2025, 0, 1) - (45 - i) * 1000 });
 const items = (from, to) => Array.from({ length: to - from + 1 }, (_, k) => item(from + k));
-answer("GET /api/state", () => ({
-  me, peers: [], trusted: [], squads: [], tasks: [], ignored: [], projects: [], peer_names: {}, approvals: [],
+const task = {
+  id: 7, provider: "copilot", status: "done", state: "done", started_ms: SEQ / 1000, finished_ms: SEQ / 1000 + 1000,
+  title: "Summarize the change", peer: "ada", target: "ada", folder: "app", has_output: true,
+  counts: { images: 0, attachments: 1, checks: 2 },
+};
+let needsYou = 0;
+answer("GET /api/workers", { workers: [], folders: [], profile: "boss" });
+const snapshot = () => ({
+  me, peers: [], trusted: [], squads: [], tasks: [task], ignored: [], projects: [], peer_names: {}, approvals: [],
+  counts: { tasks: 1, approvals: 0, needs_you: needsYou },
   builtin_checks: [], seq: SEQ, feed: items(16, 45), feed_page: { version: "v1", total: 45, next: "c15", limit: 30 },
-}));
+});
+answer("GET /api/state", () => new Versioned(200, {
+  ...snapshot(), collection: "state", version: 1, full: true,
+}, 'W/"state-1"'));
+answer("GET /api/state?since=1", () => new Versioned(304, null, 'W/"state-1"'));
+answer("GET /api/tasks/7", { status: 200, body: {
+  ...task, prompt: "Summarize the change in **detail**.", output: "The **finished** result.",
+  attachments: [{ name: "notes.txt", chars: 5 }],
+} });
 answer("GET /api/feed", (_, { path }) => {
   assert.equal(path, "/api/feed?limit=30&cursor=c15", "Show more reads the page before the newest");
   return { items: items(1, 15).reverse(), version: "v1", total: 45, next: null, limit: 30 };
@@ -36,7 +52,10 @@ answer("GET /api/feed", (_, { path }) => {
 const gets = (from = 0) => requests.slice(from).filter((r) => r.method === "GET").map((r) => r.path);
 function readTwice(paths) {
   const counts = new Map();
-  for (const p of paths) counts.set(p, (counts.get(p) ?? 0) + 1);
+  for (const path of paths) {
+    const p = path.split("?")[0];
+    counts.set(p, (counts.get(p) ?? 0) + 1);
+  }
   return [...counts].filter(([, n]) => n > 1).map(([p, n]) => `${p} (${n} times)`);
 }
 const chatCatchUp = (p) => p.startsWith("/api/private-chat");
@@ -60,6 +79,19 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
   assert.ok(!start.some((p) => p.startsWith("/api/feed")), "the feed comes with the state");
   assert.equal(feedTexts().length, 30, "the state's newest page shows");
   assert.equal(feedTexts()[0], "item 16");
+  const card = () => $("#task-7");
+  const toggle = () => card().querySelector(".task-details summary").click();
+  const taskReads = () => gets().filter((path) => path === "/api/tasks/7").length;
+  assert.match(card().textContent, /ada:app/);
+  assert.match(card().textContent, /Summarize the change/);
+  assert.match(card().textContent, /1 attachment · 2 checks/);
+  assert.doesNotMatch(card().textContent, /in detail|finished result/);
+  toggle();
+  await settle();
+  assert.equal(taskReads(), 1);
+  assert.match(card().textContent, /Summarize the change in detail/);
+  assert.match(card().textContent, /notes\.txt/);
+  assert.match(card().querySelector(".result").textContent, /finished result/);
 
   // The agent asks the page to open its stream again; nothing was sent meanwhile.
   let before = requests.length;
@@ -77,8 +109,19 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
   await settle(60);
   const again = gets(before).filter((p) => !chatCatchUp(p));
   assert.equal(again.filter((p) => p.startsWith("/api/state")).length, 1, "the state is read again once");
+  const refreshed = requests.slice(before).find((r) => r.path === "/api/state?since=1");
+  assert.equal(refreshed.headers["If-None-Match"], 'W/"state-1"');
+  assert.equal(refreshed.status, 304);
   assert.deepEqual(readTwice(again), [], "each endpoint is read once in the load again");
   assert.ok(again.length > 10 && again.length <= 15, `the load again reads what the page shows: ${again.join(", ")}`);
+  assert.equal(taskReads(), 1, "an unchanged summary on reconnect keeps the open task's read");
+  assert.ok(card().querySelector(".task-details").open);
+  assert.match(card().querySelector(".result").textContent, /finished result/);
+  toggle();
+  assert.doesNotMatch(card().textContent, /in detail|finished result/);
+  toggle();
+  await settle();
+  assert.equal(taskReads(), 2, "reopening reads it once again");
 
   // Opened again after an event the page didn't hear, with the next event already coming while
   // the page checks its state: what it heard before this stream opened says it missed one.
@@ -103,6 +146,55 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
   assert.equal(texts[0], "item 1");
   assert.equal(texts[15], "item 16");
   assert.equal($("#feed .feed-more"), null, "nothing before the first item");
+
+  // Only the Inbox needs attention. It stays unread while collapsed, even as the
+  // count changes with no change to any task, approval or previously drawn row.
+  $("#tasks-pane-toggle").click();
+  before = requests.length;
+  let revision = 1;
+  for (const n of [3, 0, 1]) {
+    needsYou = n;
+    const { tasks, ...fields } = snapshot();
+    const since = revision++;
+    answer(`GET /api/state?since=${since}`, new Versioned(200, {
+      ...fields, collection: "state", version: revision, since, full: false, added: [], changed: [], removed: [],
+    }, `W/"state-${revision}"`));
+    await context.loadState();
+    assert.equal($("#tasks-pane-needs-you").hidden, n === 0);
+    if (n) assert.equal($("#tasks-pane-needs-you-count").textContent, n === 1 ? "1 needs you" : "3 need you");
+  }
+  assert.deepEqual(gets(before).filter((p) => p.startsWith("/api/inbox")), []);
+  before = requests.length;
+  const inboxChanged = (version, n) => EventSource.last.send({
+    type: "collection", collection: "inbox", seq: SEQ + version, version, inbox_counts: { needs_you: n },
+  });
+  inboxChanged(7, 0);
+  assert.ok($("#tasks-pane-needs-you").hidden);
+  inboxChanged(9, 1);
+  inboxChanged(8, 3);
+  await settle();
+  assert.equal($("#tasks-pane-needs-you-count").textContent, "1 needs you");
+  assert.deepEqual(gets(before), [], "live counts need neither a page nor a fresh snapshot");
+  assert.equal(taskReads(), 2);
+  answer("GET /api/inbox?limit=50", { on: true, requests: [
+    { id: "r1", state: "waiting", headline: "Review the change", asked_ms: SEQ / 1000, places: [] },
+  ] });
+  answer("GET /api/inbox/runs", { runs: [] });
+  answer("GET /api/inbox/follows", { follows: [] });
+  $("#tasks-pane-needs-you").click();
+  await settle(60);
+  assert.equal(document.activeElement, $("#needs-you-h"), "focus reaches the strip once its Inbox item arrives");
+  assert.match($("#needs-you-list").textContent, /Review the change/);
+
+  const { tasks, ...fields } = snapshot();
+  answer(`GET /api/state?since=${revision}`, new Versioned(200, {
+    ...fields, collection: "state", version: 5, since: revision, full: false,
+    added: [{ ...task, id: 8, title: "New summary" }], changed: [], removed: [7],
+  }, 'W/"state-5"'));
+  await context.loadState();
+  assert.equal(card(), null, "a removed task leaves the list");
+  assert.match($("#task-8").textContent, /New summary/);
+  assert.equal(taskReads(), 2, "merging summaries didn't reload details");
 
   // Settings opens on Data and retention: the assigned-work handler's settings and the
   // stand-in's, which waited for it to show, are read as it opens, each once.

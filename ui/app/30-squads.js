@@ -941,31 +941,18 @@ function approvalItem(a) {
 }
 
 // ---------- evidence runs ----------
-let runsRequest = 0;
-// The reads of the run lists (loadRuns' and loadRunLists'): an answer older than the last begun
-// changes none of them.
 let runListsRequest = 0;
-/** Reads the evidence runs and draws them, unless `hold()`, asked once they are read, says they
- * wait (live updates paused, #2619). */
-async function loadRuns({ hold = null } = {}) {
-  const request = ++runsRequest;
-  const lists = ++runListsRequest;
-  const res = await api("/api/runs");
-  if (request !== runsRequest || hold?.()) return;
-  const list = $("#runs-list");
-  // Keep active resumptions for their step links, but only list saved evidence runs here.
-  const runs = [...res.runs, ...(res.resuming ?? [])];
-  keepRunLists(runs, lists === runListsRequest ? res : null);
-  // The section asks for its own page of runs, as its toolbar and the find ask (#2499).
-  const pages = typeof panePagesSection === "function" ? panePagesSection("runs") : null;
-  if (pages) return pages.reload();
-  $("#runs-count").textContent = res.runs.length;
-  list.replaceChildren();
-  if (!res.runs.length) {
-    list.append(el("li", { class: "empty" }, "No runs yet. Run a ", el("strong", { text: "Plan" }),
-      " with claim: lines and verify= checks to collect evidence."));
-  }
-  for (const r of res.runs.slice(0, 20)) list.append(runCard(r));
+/** The state already brought the task cards' run lists. On a runs event, refresh them
+ * in the same request as the visible card's page. */
+async function loadRuns({ hold = null, lists = false } = {}) {
+  await panePagesSection("runs")?.reload({ hold, lists });
+}
+
+function keepRunRows(rows) {
+  // A find or a chip hides rows, not the task cards' links to runs already read.
+  const ids = new Set(rows.map((r) => r.id));
+  const other = (state.runs ?? []).filter((r) => !ids.has(r.id));
+  keepRunLists([...rows, ...other], null);
 }
 
 /** Keeps evidence runs `runs` and `res`'s run lists (null: those kept are newer): how runs resume
@@ -981,12 +968,12 @@ function keepRunLists(runs, res) {
   if (changed) renderTasks();
 }
 
-/** Reads what the task cards show of the evidence runs while their section isn't read (#3182):
+/** Reads what the task cards show of the evidence runs when a runs event arrives:
  * the run lists and the runs resuming now (GET /api/runs?lists=true), not the saved runs. Keeps
  * them unless `hold()`, asked once they are read, says they wait (live updates paused). */
-async function loadRunLists({ hold = null } = {}) {
+async function loadRunLists({ hold = null, path = "/api/runs?lists=true" } = {}) {
   const request = ++runListsRequest;
-  const res = await api("/api/runs?lists=true");
+  const res = await api(path);
   if (request !== runListsRequest || hold?.()) return;
   const resuming = res.resuming ?? [];
   const going = new Set(resuming.map((r) => r.id));
@@ -994,6 +981,7 @@ async function loadRunLists({ hold = null } = {}) {
   // resuming now are these.
   const saved = (state.runs ?? []).filter((r) => "steps_done" in r && !going.has(r.id));
   keepRunLists([...saved, ...resuming], res);
+  return res;
 }
 
 /** Evidence run `r`'s card (GET /api/runs), tagged with what the pane's find bar reads of it. */

@@ -28,8 +28,8 @@ pub(super) struct AuditQuery {
 /// before #3182) the `next` cursor of the page before (a run's id); and `limit`, 20 runs by
 /// default, at most 200. Asked for none of them, it answers every run, as before them. Asked
 /// for a `limit`, its runs are rows (see [`RunRow`]), with the page's `limit` and the index's
-/// `version`, and no more (#3182). Asked for the `lists`, it answers them and the runs resuming
-/// now, and no saved run: what the task cards show while the runs' section isn't read (#3182).
+/// `version` (#3182). `lists` asks for the task cards' run links and active resumptions,
+/// alone while the runs card is hidden or alongside its page on a runs event.
 #[derive(Default, Deserialize)]
 pub(super) struct RunsQuery {
     #[serde(default)]
@@ -165,11 +165,14 @@ pub(super) async fn list_runs(
     State(s): State<AppState>,
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if query.lists.is_some() {
-        return tokio::task::spawn_blocking(move || run_lists_only(&s))
-            .await
-            .map(Json)
-            .map_err(internal);
+    if query.lists.is_some() && query.limit.is_none() {
+        return tokio::task::spawn_blocking(move || {
+            let (resuming, _) = resuming_runs(&s);
+            with_run_lists(&s, resuming, json!({}))
+        })
+        .await
+        .map(Json)
+        .map_err(internal);
     }
     let filter = crate::runs::search::Filter::of_query(
         query.q.as_deref(),
@@ -198,10 +201,14 @@ pub(super) async fn list_runs(
         None
     };
     if let (Some(limit), Some(_)) = (limit, &query.limit) {
-        // Rows only: no read of the runs resuming now, nor of the run lists (#3182).
         return tokio::task::spawn_blocking(move || {
             // The version first: the runs read after it are as new as it says, or newer.
             let version = s.runs_index.version();
+            if query.lists.is_some() {
+                let (resuming, runs) = resuming_runs(&s);
+                let page = run_rows(&runs, version, &filter, query.cursor(), limit);
+                return with_run_lists(&s, resuming, page);
+            }
             let runs = s.runs_index.runs();
             run_rows(&runs, version, &filter, query.cursor(), limit)
         })
@@ -226,29 +233,18 @@ fn listed_runs(
     let page = crate::runs::search::page(runs.iter(), filter, before, limit);
     // With the links, the pending automatic resumes and the superseded runs `GET /api/state`
     // has, so the page keeps them as runs change.
-    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
-    json!({
-        "runs": page.runs,
-        "total": page.total,
-        "next": page.next,
-        "resuming": resuming,
-        "run_links": links,
-        "auto_resumes": auto_resumes,
-        "run_superseded": superseded,
-    })
+    let body = json!({ "runs": page.runs, "total": page.total, "next": page.next });
+    with_run_lists(s, resuming, body)
 }
 
-/// What [`list_runs`] answers asked for the `lists`: the runs resuming now and the run lists,
-/// as [`listed_runs`] has them, without the saved runs. It blocks.
-fn run_lists_only(s: &Shared) -> Value {
-    let (resuming, _) = resuming_runs(s);
+/// What the task cards need besides the saved runs. It blocks.
+fn with_run_lists(s: &Shared, resuming: Vec<ResumingRun>, mut body: Value) -> Value {
     let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
-    json!({
-        "resuming": resuming,
-        "run_links": links,
-        "auto_resumes": auto_resumes,
-        "run_superseded": superseded,
-    })
+    body["resuming"] = json!(resuming);
+    body["run_links"] = links;
+    body["auto_resumes"] = auto_resumes;
+    body["run_superseded"] = superseded;
+    body
 }
 
 /// The runs resuming another now, from their checkpoints, but those saved since, and the saved
@@ -593,6 +589,7 @@ pub(super) async fn open_run_pull_request(
         usage: None,
         prompt,
         target: peer.name.clone(),
+        folder: task.share.clone(),
         status: "running",
         output: None,
         started_ms: now_ms(),

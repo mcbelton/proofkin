@@ -182,9 +182,63 @@ async function cardCases() {
   assert.equal(text(card(6).querySelector(".form-error")), refusal);
 }
 
+async function summaryCases() {
+  const cancelled = tasks()[2];
+  const { prompt, output, ...fields } = cancelled;
+  const summary = { ...fields, title: "Short title", has_output: true };
+  const draw = (t) => {
+    sandbox.state.tasks = [t];
+    sandbox.renderTasks();
+  };
+  const toggle = (open) => {
+    const details = card(3).querySelector(".task-details");
+    details.open = open;
+    return fire(details, "toggle");
+  };
+  const sent = requests.length;
+  draw(summary);
+  assert.equal(button(3), null, "a title isn't a prompt to ask again");
+  let release;
+  gate = new Promise((resolve) => { release = resolve; });
+  answer = () => ({ body: cancelled });
+  const loading = toggle(true);
+  draw({ ...summary });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests.slice(sent).map((r) => r.path), ["/api/tasks/3"], "redrawing shares the pending read");
+  assert.match(text(card(3)), /Loading task/);
+  release();
+  await loading;
+  assert.ok(text(card(3)).includes(output), "the read fills the redrawn card");
+  assert.ok(button(3));
+  answer = (r) => {
+    assert.equal(JSON.parse(r.body).prompt, prompt, "Ask again sends the full prompt");
+    return { status: 400, body: { error: "Not available" } };
+  };
+  await fire(button(3), "click");
+  assert.equal(text(card(3).querySelector(".form-error")), "Not available");
+  assert.equal(requests.length, sent + 2, "button redraws don't fetch the task again");
+
+  // A changed summary replaces a pending read. A late result must not replace the new error.
+  await toggle(false);
+  gate = new Promise((resolve) => { release = resolve; });
+  const stale = toggle(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  gate = Promise.resolve();
+  answer = () => ({ status: 404, body: { error: "No such task." } });
+  draw({ ...summary, finished_ms: summary.finished_ms + 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  answer = () => ({ body: cancelled });
+  release();
+  await stale;
+  assert.equal(text(card(3).querySelector(".task-details .form-error")), "No such task.");
+  assert.equal(button(3), null);
+  assert.equal(requests.length, sent + 4, "one new read per opening or changed summary");
+}
+
 (async () => {
   offerCases();
   await cardCases();
+  await summaryCases();
   console.log("ok: Ask again asks a cancelled or failed chat question again with its choices and links the two cards");
 })().catch((err) => {
   console.error(err);

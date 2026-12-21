@@ -976,8 +976,8 @@ async function logCases() {
   // log says when, and the next question shows with focus on its Done.
   await filter("take-message");
   await view("waiting");
-  let sent = requests.length;
   const first = (await waitingCard("c3c3c3c3")).querySelector(".standin-done");
+  let sent = requests.length;
   const marking = fire(first, "click");
   assert.equal(first.textContent, "Marking done…");
   assert.ok(held(first), "Done is held while it sends");
@@ -1003,6 +1003,7 @@ async function logCases() {
   await filter("");
   await view("waiting");
   S.standinState.queue = [answered, ...S.standinState.queue];
+  S.standinState.queueAll = 2;
   S.renderStandinQueue();
   counted(2, "2 questions wait for you");
   const why = await refusal("POST", "/api/standin/queue/a1a1a1a1/done", undefined, "id");
@@ -1020,8 +1021,9 @@ async function logCases() {
   assert.equal(textOf("#standin-queue-error"), "");
 
   // The last one: Waiting for you says nothing waits, the count goes, focus stays in the list.
+  const last = await waitingCard("b2b2b2b2");
   sent = requests.length;
-  await fire((await waitingCard("b2b2b2b2")).querySelector(".standin-done"), "click");
+  await fire(last.querySelector(".standin-done"), "click");
   assert.equal(requests.length - sent, 1);
   assert.deepEqual(await queueNow(), []);
   assert.equal(textOf("#standin-messages"), "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.");
@@ -1086,6 +1088,17 @@ async function digestCases() {
   const { audit } = auditing();
   const gapPath = "/api/standin/digest/gaps/answer";
   await S.loadStandin();
+  const detailReads = () => requests.filter((r) => r.path === "/api/standin/digest").length;
+  assert.equal(detailReads(), 0);
+  assert.ok(requests.some((r) => r.path === "/api/standin/digest?summary=1"));
+  assert.match(textOf("#standin-digest"), /still wait for you/);
+  assert.equal($("#standin-digest h4"), null);
+  const toggle = () => fire($("#standin-digest-toggle"), "click");
+  await Promise.all([toggle(), toggle()]);
+  await toggle();
+  assert.equal($("#standin-digest h4"), null);
+  await toggle();
+  assert.equal(detailReads(), 1, "opening the same digest again uses its details");
   const { digest } = (await raw("GET", "/api/standin/digest")).body;
   const box = $("#standin-digest");
   assert.deepEqual(box.querySelectorAll("h4").map((h) => h.textContent),
@@ -1229,6 +1242,10 @@ async function answerCases() {
   // Escape hides the reply, Resume taking focus; unchanged, Discard drops it without asking,
   // and focus goes back to Answer….
   const C3 = "c3c3c3c3";
+  await openMessage(C3);
+  assert.deepEqual(requests.filter((r) => r.path === `/api/standin/queue/${C3}`), [
+    { method: "GET", path: `/api/standin/queue/${C3}` },
+  ]);
   let sent = requests.length;
   await openAnswer(C3);
   assert.equal(requests.length, sent, "opening a reply sends nothing");
@@ -3737,9 +3754,11 @@ async function writingCases() {
   await S.loadStandin();
   const suggested = (await raw("GET", "/api/standin/queue")).body.reactions;
   assert.deepEqual(suggested.map((entry) => entry.id), ["f6f6f6f6", "a7a7a7a7"]);
+  await fire($("#standin-jump-reactions"), "click");
   assert.ok(!$("#standin-reactions-h").hidden && !$("#standin-reactions").hidden);
   assert.equal(textOf("#standin-reactions-h"), "Suggested reactions");
   const item = (id) => $(`#standin-reactions li[data-id="${id}"]`);
+  for (const entry of suggested) await fire(item(entry.id).querySelector(".standin-reaction-open"), "click");
   const f6 = suggested[0];
   assert.ok(!f6.chat_name.startsWith("19:"), f6.chat_name);
   assert.equal(words(item("f6f6f6f6")), `Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.chat_name} Question: ${f6.question} `

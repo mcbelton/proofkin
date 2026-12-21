@@ -1164,7 +1164,7 @@ function drawActivityDialog() {
   const shown = activityShown;
   if (!shown) return;
   const t = (state.tasks ?? []).find((task) => task.id === shown.id);
-  const activity = t?.card?.activity ?? { latest: [], rounds: [] };
+  const activity = t?.card?.activity ?? openTaskDetails().get(shown.id)?.task?.card?.activity ?? { latest: [], rounds: [] };
   const drawn = JSON.stringify(activity);
   if (drawn === shown.drawn) return;
   shown.drawn = drawn;
@@ -1332,7 +1332,88 @@ function checksToolGapNode({ why, now }) {
     ` ${reason.charAt(0).toUpperCase()}${reason.slice(1)}. Tests that need loopback, or Git's sh.exe on Windows, ${now ? "can't" : "couldn't"} run in the model's shell, only in the checks after it.`);
 }
 
+function taskPromptNodes(t) {
+  const name = activityTaskName(t);
+  return [
+    promptNode(t),
+    t.images?.length ? imageShownList(t.images, `Images sent with ${name}`, `task-${t.id}-image`) : null,
+    t.attachments?.length ? attachmentShownList(t.attachments, `Attached to ${name}`) : null,
+  ];
+}
+
+/** Only open cards keep their detail read. The task list gets rebuilt on every live update. */
+function openTaskDetails() {
+  openTaskDetails.byId ??= new Map();
+  return openTaskDetails.byId;
+}
+
+function taskDetailsNode(t, title) {
+  const opened = openTaskDetails();
+  const label = t.has_output ? (t.status === "failed" ? "Prompt and error" : "Prompt and result") : "Prompt";
+  const parts = [label];
+  for (const word of ["image", "attachment", "check"]) {
+    const count = t.counts?.[`${word}s`];
+    if (count) parts.push(nOf(count, word));
+  }
+  const summary = el("summary", { text: parts.join(" · ") });
+  const body = el("div");
+  const details = el("details", { class: "task-details", open: opened.has(t.id) }, summary, body);
+  const draw = (entry) => {
+    if (entry.error) {
+      body.replaceChildren(el("p", { class: "form-error", role: "alert", text: entry.error }),
+        el("button", { type: "button", class: "btn small", onclick: () => {
+          summary.focus();
+          read();
+        } }, "Retry"));
+    } else if (entry.task) {
+      const task = entry.task;
+      body.replaceChildren(...taskPromptNodes(task).filter(Boolean));
+      appendTaskActivity(body, task);
+      // A live warning already shows on the summary, but a past one is in the output.
+      const gap = checksToolGap(task);
+      if (gap && !gap.now) body.append(checksToolGapNode(gap));
+      appendTaskResult(body, task, title);
+    } else {
+      body.replaceChildren(el("p", { class: "muted small", role: "status", text: "Loading task…" }));
+    }
+  };
+  const read = async () => {
+    const entry = { key: JSON.stringify(t), draw };
+    opened.set(t.id, entry);
+    draw(entry);
+    try {
+      const task = await api(`/api/tasks/${t.id}`, { cache: "no-store" });
+      if (task?.id !== t.id || typeof task.prompt !== "string") throw new Error("The agent didn't return this task.");
+      entry.task = task;
+    } catch (err) {
+      entry.error = err.message;
+    }
+    // Redraws replace the body. Closing or changing the task invalidates the read.
+    if (opened.get(t.id) !== entry) return;
+    entry.draw(entry);
+    if ($("#activity-dialog")?.open) drawActivityDialog();
+  };
+  const current = opened.get(t.id);
+  if (current) {
+    if (current.key !== JSON.stringify(t)) read();
+    else {
+      current.draw = draw;
+      draw(current);
+    }
+  }
+  details.addEventListener("toggle", () => {
+    if (!details.isConnected) return;
+    if (!details.open) {
+      opened.delete(t.id);
+      body.replaceChildren();
+    } else if (!opened.has(t.id)) return read();
+  });
+  return details;
+}
+
 function taskNode(t, planGoing = false) {
+  const summary = t.prompt == null && t.title != null;
+  if (!summary) openTaskDetails().delete(t.id);
   const retry = stepRetryChoice({ ...t, planGoing }, t.progress, runsKnown());
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
@@ -1350,10 +1431,11 @@ function taskNode(t, planGoing = false) {
   const [head, tail] = t.step
     ? [`Step ${t.step} · ${stepLabel()} → `, ""]
     : [`#${t.id} · ${runs(providerLabel(t.provider))} → `, t.squad ? ` · #${t.squad}` : ""];
+  const target = t.folder && !t.target?.includes(":") ? `${t.peer ?? t.target}:${t.folder}` : t.target ?? t.peer;
   const title = t.workiq
     ? `${t.step ? `Step ${t.step}` : `#${t.id}`} · ${workiqWho(t.target)}`
-    : `${head}${peerTargetText(t.target)}${tail}`;
-  const titleParts = t.workiq ? wholeWords(title) : peerTargetParts(t.target, head, tail);
+    : `${head}${peerTargetText(target)}${tail}`;
+  const titleParts = t.workiq ? wholeWords(title) : peerTargetParts(target, head, tail);
   // Started by another agent (over MCP or A2A), a lead session, the Inbox or a schedule, not
   // in this UI; or a step of a team run this agent leads for a peer.
   const via = t.via === "Develop" ? " · asked by a lead session"
@@ -1392,11 +1474,7 @@ function taskNode(t, planGoing = false) {
       retry?.kind === "resumed" ? statusNode("resumed")
         : statusNode(statusOfTask(t), status === t.status ? undefined : waitingTitle(t.progress)),
       retry?.kind === "resumed" ? null : statusDetailNode(t)),
-    promptNode(t),
-    // The images sent with it (#1401), each opening full size.
-    t.images?.length ? imageShownList(t.images, `Images sent with ${t.step ? `step ${t.step}` : `task #${t.id}`}`, `task-${t.id}-image`) : null,
-    // What else was attached to it (#1840), by name.
-    t.attachments?.length ? attachmentShownList(t.attachments, `Attached to ${t.step ? `step ${t.step}` : `task #${t.id}`}`) : null,
+    ...(summary ? [el("div", { class: "task-prompt", text: t.title })] : taskPromptNodes(t)),
     meta);
   const review = reviewText(t);
   if (review) {
@@ -1433,17 +1511,7 @@ function taskNode(t, planGoing = false) {
       node.append(...taskActivityNode(t.progress.activity));
     }
   }
-  // Its latest events and the button to its whole activity log (#2783), while it runs and
-  // after it ended.
-  const log = stepLogNode(t);
-  if (log) node.append(log);
-  // Why the boss sent it where it runs or ran (#1943), once its peer's progress says other
-  // things: why it moved there, the members it skipped and why, or that it runs again with
-  // more time.
-  const placed = stepPlacedText(t);
-  if (placed) {
-    node.append(el("p", { class: "task-meta step-placed", title: "Why the boss sent it to this peer", text: placed }));
-  }
+  if (!summary) appendTaskActivity(node, t);
   // What became of it when the boss restarted while its run waited for it at a peer (#1991).
   const restart = stepRestartWords(t);
   if (restart) {
@@ -1456,17 +1524,8 @@ function taskNode(t, planGoing = false) {
   // waiting long (#1839).
   const inLine = t.plan != null && typeof stepInLineNode === "function" ? stepInLineNode(t) : null;
   if (inLine) node.append(inLine);
-  // The peers it isn't on because their provider refused its model (#1963), unless its
-  // progress above says so.
-  const modelSkips = stepModelSkips(t, t.status === "running" || paused ? t.progress?.text : null);
-  if (modelSkips.length) {
-    node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
-  }
-  // Its model works, or worked, without the checks tool, so tests that need loopback can't run
-  // in its shell (#2781).
   const noChecksTool = checksToolGap(t);
   if (noChecksTool) node.append(checksToolGapNode(noChecksTool));
-  if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     // Held while its repository's main is failing (#1879): its owner may merge it anyway.
@@ -1503,12 +1562,6 @@ function taskNode(t, planGoing = false) {
   // Review threads with comments from collaborators its rounds don't act on (#1213).
   if (t.status === "running" && t.pull_request && t.progress?.held_reviews?.length) {
     node.append(heldReviewsNode(t.progress.held_reviews));
-  }
-  // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
-  if (t.status === "running" && t.progress?.output) {
-    const live = el("pre", { class: "check-live", tabindex: "0", "aria-label": `Output of task #${t.id} so far`, text: t.progress.output });
-    node.append(live);
-    requestAnimationFrame(() => { live.scrollTop = live.scrollHeight; });
   }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
@@ -1587,10 +1640,6 @@ function taskNode(t, planGoing = false) {
       el("p", { class: "task-meta", text: t.team ? `${t.team.lead}'s team run ${t.team.run}: ${t.team.verdict}` : `${t.target}'s team:` }),
       teamStepsNode(team, `The team steps of ${t.step ? `step ${t.step}` : `task #${t.id}`}`)));
   }
-  // Why it was cancelled or skipped (by you, a failed step, or the agent stopping).
-  if (t.output && ["cancelled", "skipped"].includes(t.status)) {
-    node.append(t.status === "cancelled" ? cancellationLine(t.output) : el("p", { class: "task-meta task-why", text: t.output }));
-  }
   if (t.preview) {
     const pack = t.preview_label === "review pack";
     node.append(el("div", { class: "task-actions" },
@@ -1616,7 +1665,36 @@ function taskNode(t, planGoing = false) {
         onclick: () => openRun(t.run),
       }, "Evidence run")));
   }
-  if (t.output !== null && t.output !== undefined && !["cancelled", "skipped"].includes(t.status)) {
+  if (summary) node.append(taskDetailsNode(t, title));
+  else appendTaskResult(node, t, title);
+  return node;
+}
+
+function appendTaskActivity(node, t) {
+  const log = stepLogNode(t);
+  if (log) node.append(log);
+  const placed = stepPlacedText(t);
+  if (placed) {
+    node.append(el("p", { class: "task-meta step-placed", title: "Why the boss sent it to this peer", text: placed }));
+  }
+  const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
+  const modelSkips = stepModelSkips(t, t.status === "running" || paused ? t.progress?.text : null);
+  if (modelSkips.length) {
+    node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
+  }
+  if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
+  // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
+  if (t.status === "running" && t.progress?.output) {
+    const live = el("pre", { class: "check-live", tabindex: "0", "aria-label": `Output of task #${t.id} so far`, text: t.progress.output });
+    node.append(live);
+    requestAnimationFrame(() => { live.scrollTop = live.scrollHeight; });
+  }
+}
+
+function appendTaskResult(node, t, title) {
+  if (["cancelled", "skipped"].includes(t.status)) {
+    if (t.output) node.append(t.status === "cancelled" ? cancellationLine(t.output) : el("p", { class: "task-meta task-why", text: t.output }));
+  } else if (t.output != null) {
     const open = openResults.has(t.id) ? openResults.get(t.id) : true;
     const heading = t.redo ? "Earlier result" : t.status === "failed" ? "Error" : "Result";
     const details = el("details", { open: open || undefined },
@@ -1633,7 +1711,6 @@ function taskNode(t, planGoing = false) {
   }
   // A chat question that failed or was cancelled is asked again from its card (ui/task-ask-again.js).
   if (typeof taskAskAgainNodes === "function") node.append(...taskAskAgainNodes(t));
-  return node;
 }
 
 /** A task's result as its card and the large view show it, drawn only by the Markdown renderer
@@ -1771,7 +1848,7 @@ function planNode(planId, steps, plans = null) {
         const reveal = goesOn && typeof taskGroupsReveal === "function";
         const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
-          title: s.approval_wait ? chipText : detail || s.prompt,
+          title: s.approval_wait ? chipText : detail || s.title || s.prompt,
           "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
           onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
@@ -2563,6 +2640,11 @@ function initMoveDialog() {
 }
 
 function renderTasks() {
+  const opened = openTaskDetails();
+  if (opened.size) {
+    const kept = new Set(state.tasks.map((t) => t.id));
+    for (const id of opened.keys()) if (!kept.has(id)) opened.delete(id);
+  }
   // An open Priority menu on a plan's card stays put: the list is drawn again once it closes.
   if (typeof deferWhileMenuOpen === "function" && deferWhileMenuOpen([$("#task-list")], renderTasks)) return;
   // The Merging card in Settings says which pull requests wait and which are held (#1198).

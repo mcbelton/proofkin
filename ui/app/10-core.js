@@ -1312,7 +1312,7 @@ async function readKept(path, options = {}) {
 }
 
 /** readKept's read, which no load shares. */
-async function readKeptNow(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null } = {}) {
+async function readKeptNow(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null, cache } = {}) {
   const all = keptReads();
   const entry = all.get(path) ?? { answer: null, version: null, etag: null, name: null, reread: null, wanted: null };
   if (reread) entry.reread = reread;
@@ -1324,6 +1324,7 @@ async function readKeptNow(path, { list = null, order = null, lists = [], whole 
   const ask = since ? `${path}${path.includes("?") ? "&" : "?"}since=${encodeURIComponent(entry.version)}` : path;
   const answered = {};
   const options = { answered };
+  if (cache) options.cache = cache;
   // Set by the page, If-None-Match makes the browser leave its cache out: the 304 comes here.
   if (kept && entry.etag) Object.assign(options, { cache: "no-store", headers: { "If-None-Match": entry.etag } });
   let answer = await api(ask, options);
@@ -1349,7 +1350,7 @@ async function readKeptNow(path, { list = null, order = null, lists = [], whole 
   // into it: the copy is as new, or what changed since its version is read.
   if (delta && entry.version !== asked) {
     if (entry.version !== null && answer.version <= entry.version) return keptCaughtUp(entry, normalize);
-    return readKeptNow(path, { list, order, lists, whole, normalize, reread });
+    return readKeptNow(path, { list, order, lists, whole, normalize, reread, cache });
   }
   let merged;
   if (delta) {

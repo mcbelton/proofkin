@@ -243,7 +243,7 @@ function helperCases() {
 
 // ---------- the pane ----------
 const feed = $("#develop-feed");
-const cards = () => feed.querySelectorAll(".develop-approval");
+const cards = () => feed.querySelectorAll(".develop-approval").reverse(); // In request order.
 const button = (root, text) => root.querySelectorAll("button").find((b) => b.textContent === text);
 // A button held while a request runs (#2670): aria-disabled, never disabled, so it keeps its focus.
 const held = (b) => b.getAttribute("aria-disabled") === "true" && !b.disabled;
@@ -374,8 +374,8 @@ async function newSessionCases() {
   assert.ok($("#develop-cancel").hidden && $("#develop-turn-spinner").hidden);
   assert.equal($("#develop-turn-status").textContent, "");
   assert.equal(feed.children.length, 2);
-  assert.equal(feed.children[0], first, "the earlier message stays as it was");
-  assert.equal(feed.children[1].querySelector(".badge").textContent, "Cancelled");
+  assert.equal(feed.children[1], first, "the earlier message stays as it was");
+  assert.equal(feed.children[0].querySelector(".badge").textContent, "Cancelled");
   assert.equal(D.developComposer(true), "");
   assert.equal(document.activeElement, $("#develop-input"));
 
@@ -529,7 +529,7 @@ async function approvalCases() {
   assert.equal(link.getAttribute("href"), "https://github.com/acme/api/issues/812");
   assert.equal(link.getAttribute("aria-label"), "Issue #812, Add X, on GitHub (opens a new tab)");
   assert.equal(chip.querySelector(".badge").textContent, "open");
-  assert.equal(feed.querySelectorAll(".develop-tools summary").at(-1).textContent, "What was done");
+  assert.equal(feed.querySelector(".develop-tools summary").textContent, "What was done");
 
   // Approved while the agent waits to restart (#1800): the lead's next turn is turned away, and
   // that shows as a notice in the agent's words, not as a failure.
@@ -585,7 +585,7 @@ async function approvalCases() {
     ...issue812,
     "GET /api/develop/sessions": () => listed,
     "GET /api/develop/settings": () => ({ body: settings }),
-    "GET /api/develop/sessions/s1": () => ({ body: at4({ ...fourth, error: slow }) }),
+    "GET /api/develop/sessions/s1?limit=20": () => ({ body: at4({ ...fourth, error: slow }) }),
   };
   D.onDevelopEvent({ type: "develop", session: "s1" });
   await tick();
@@ -611,7 +611,7 @@ async function approvalCases() {
     ...issue812,
     "GET /api/develop/sessions": () => listed,
     "GET /api/develop/settings": () => ({ body: settings }),
-    "GET /api/develop/sessions/s1": () => ({ body: at4({ ...fourth, state: "approved", decided_ms: 380, outcome },
+    "GET /api/develop/sessions/s1?limit=20": () => ({ body: at4({ ...fourth, state: "approved", decided_ms: 380, outcome },
       owner(outcome, 380, { answers: "r4" })) }),
   };
   D.onDevelopEvent({ type: "develop", session: "s1" });
@@ -639,7 +639,7 @@ async function approvalCases() {
     "POST /api/develop/approvals/r5": () => ({ body: { approving: true, session: at5({ ...fifth, approving: true }) } }),
     "GET /api/develop/sessions": () => listed,
     "GET /api/develop/settings": () => ({ body: settings }),
-    "GET /api/develop/sessions/s1": () => ({ body: at5({ ...fifth, state: "approved", decided_ms: 400, outcome: quick },
+    "GET /api/develop/sessions/s1?limit=20": () => ({ body: at5({ ...fifth, state: "approved", decided_ms: 400, outcome: quick },
       owner(quick, 400, { answers: "r5" })) }),
   };
   let answer5;
@@ -727,7 +727,7 @@ async function planCases() {
       assert.deepEqual(r.body, { text: edited, develop_approval: "r3" });
       return { body: { plan: 9, steps: { a: 1, b: 2 }, develop: "s1" } };
     },
-    "GET /api/develop/sessions/s1": () => ({
+    "GET /api/develop/sessions/s1?limit=20": () => ({
       body: view({ mode: "ask_first", messages: [...base, { ...asking, approval: { ...request, state: "approved" } }, ran] }),
     }),
   };
@@ -791,7 +791,7 @@ async function followCases() {
     "Step cancelled: Plan 9's step a was cancelled by the owner.", "Plan ended: Plan 9 ended: cancelled.",
     "(2 earlier events were left out)",
   ]);
-  assert.equal(feed.children.at(-1).querySelector(".md").textContent, "Plan 9 was cancelled.");
+  assert.equal(feed.children[0].querySelector(".md").textContent, "Plan 9 was cancelled.");
 
   // Pause follow-through says so while it is saved; a refusal shows in the agent's words.
   routes = { "POST /api/develop/sessions/s1/follow": () => ({ status: 404, body: { error: "no such session" } }) };
@@ -1203,6 +1203,54 @@ async function mentionCases() {
   sandbox.markdownShown.chat = fake;
 }
 
+async function pageCases() {
+  const path = "/api/develop/sessions/s1";
+  const latest = owner("Preview", 300, { at: 2, cut: true, attachment_count: 1 });
+  routes = {
+    [`GET ${path}?limit=20`]: () => ({ body: view({ limit: 20, total: 3, next: "a+b",
+      messages: [latest, lead("Second", 200, { at: 1 })] }) }),
+    [`GET ${path}?limit=20&cursor=a%2Bb`]: () => ({ body: view({ limit: 20, total: 3, next: null,
+      messages: [owner("First", 100, { at: 0 })] }) }),
+    [`GET ${path}/messages/2`]: () => ({ body: owner("Preview in full", 300, { at: 2, attachments: [{ name: "notes.md" }] }) }),
+  };
+  sandbox.attachmentShownList = (files) => sandbox.el("div", { text: files[0].name });
+  const from = requests.length;
+  await D.developOpen("s1");
+  const texts = () => feed.querySelectorAll(".md").map((n) => n.textContent);
+  assert.deepEqual(texts(), ["Preview…", "Second"]);
+  assert.doesNotMatch(feed.textContent, /notes\.md/);
+  await fire(button(feed, "Show earlier"), "click");
+  assert.deepEqual(texts(), ["Preview…", "Second", "First"]);
+  assert.equal(button(feed, "Show earlier"), undefined);
+  const open = () => fire($("#develop-message-2"), "click");
+  await Promise.all([open(), open()]);
+  assert.match(feed.textContent, /notes\.md/);
+  await open();
+  assert.doesNotMatch(feed.textContent, /notes\.md/);
+  await open();
+  assert.equal(texts()[0], "Preview in full");
+  assert.deepEqual(requests.slice(from).map((r) => r.path), [
+    `${path}?limit=20`, `${path}?limit=20&cursor=a%2Bb`, `${path}/messages/2`,
+  ]);
+
+  // A live update that cannot fit the earlier pages in the server's limit keeps them
+  // and their cursor, even when a new message arrives.
+  const messages = Array.from({ length: 125 }, (_, at) => lead(`Message ${at}`, at, { at }));
+  const page = (start, end) => () => ({ body: view({
+    limit: end - start, total: end, next: String(start), messages: messages.slice(start, end).reverse(),
+  }) });
+  routes[`GET ${path}?limit=20`] = page(104, 124);
+  for (let end = 104; end > 4; end -= 20) routes[`GET ${path}?limit=20&cursor=${end}`] = page(end - 20, end);
+  routes[`GET ${path}?limit=100`] = page(25, 125);
+  await D.developOpen("s1");
+  for (let i = 0; i < 5; i++) await fire(button(feed, "Show earlier"), "click");
+  await D.developOpen("s1");
+  assert.equal(texts().length, 121);
+  assert.equal(texts()[0], "Message 124");
+  assert.equal(texts().at(-1), "Message 4");
+  assert.equal(D.developState.open.next, "4");
+}
+
 function wiringCases() {
   // app.js shows the pane with the tab, sends through it, and hands it live updates and the
   // plan editor's Run while it edits a lead's plan.
@@ -1363,6 +1411,7 @@ async function peerCases() {
   await mentionCases();
   wiringCases();
   await modeSwitchCases();
+  await pageCases();
   console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans its lead drafts, the plans waiting to start, Show in Tasks for a kept plan, pull requests named as such and the mode switch it is in");
 })().catch((err) => {
   console.error(err);

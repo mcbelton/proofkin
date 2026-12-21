@@ -11,6 +11,8 @@ struct StoredTask {
     usage: Option<Usage>,
     prompt: String,
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<String>,
@@ -98,6 +100,7 @@ impl From<&TaskView> for StoredTask {
             usage: t.usage.clone(),
             prompt: t.prompt.clone(),
             target: t.target.clone(),
+            folder: t.folder.clone(),
             status: t.status.to_owned(),
             output: t.output.as_deref().map(|out| match out.char_indices().nth(KEPT_OUTPUT) {
                 None => out.to_owned(),
@@ -164,6 +167,7 @@ impl StoredTask {
             usage: self.usage,
             prompt: self.prompt,
             target: self.target,
+            folder: self.folder,
             status: finished.unwrap_or("cancelled"),
             output: if finished.is_some() {
                 self.output

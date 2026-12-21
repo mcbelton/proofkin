@@ -252,6 +252,10 @@ async function check() {
   assert.deepEqual(links(card), [first.workiq_ask.sources[0].link]);
   assert.deepEqual(links($("#ask-feed")), links(card));
   assert(!card.textContent.includes("Step undefined"));
+  page.syncAskTurns([{ id: first.id, title: "First question", status: "done", has_output: true }]);
+  page.renderAskConversation();
+  assert.match(feed(), /The launch moved to May.*Launch plan/);
+  assert.deepEqual(links($("#ask-feed")), links(card));
 
   // A follow-up continues the conversation; one answered before the reply shows at once.
   replies.push(next);
@@ -301,7 +305,12 @@ async function check() {
   assert(feed().includes("Slowly: who moved it?Sales (Work IQ)Asking Sales… 1sSearching your mail"), feed());
   assert.equal(button("Stop").disabled, false);
   assert(sendBusy());
-  page.upsertTask({ ...slow, id: 902, status: "cancelled", output: "Stopped by you before Microsoft 365 answered." });
+  // The answer came while the stream was down. Only the conversation has its text.
+  state.tasks[state.tasks.length - 1] = { ...slow, id: 902, status: "done", output: "Answered while disconnected." };
+  page.syncAskTurns([{ id: 902, title: slow.prompt, status: "done", has_output: true }]);
+  await tick();
+  assert.match(feed(), /Answered while disconnected\./);
+  assert(!sendBusy());
 
   // New conversation: the next question starts another, and the agent keeps it apart.
   page.newAskConversation();

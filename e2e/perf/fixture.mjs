@@ -11,8 +11,7 @@
 //   node e2e/perf/fixture.mjs --write DIR   write the files into profile folder DIR, and print
 //                                           how many of each it wrote, as JSON; with
 //                                           --scale N, at N times a busy live boss's volume
-//                                           (10 unless given; 1 is today's), and with
-//                                           --no-tasks, without tasks.json (#3182)
+//                                           (10 unless given; 1 is today's)
 //   node e2e/perf/fixture.mjs               start the agent on them, print its link and keep
 //                                           it running (Ctrl+C stops it)
 //
@@ -294,7 +293,7 @@ function inboxRequests(r, now, counts) {
 /** A Lead session of 2,000 messages, the owner and the lead in turn: the lead's answers are
  * sometimes long, and some call its tools. The live session keeps 200 (MAX_MESSAGES in
  * src/develop.rs); this one is ten times that, as an older or imported one can be. It is the
- * latest changed session (LEAD_AHEAD_MS), so the page opens it as it loads. */
+ * latest changed session (LEAD_AHEAD_MS), so the Lead tab opens it first. */
 function leadSession(r, nowMs, counts) {
   const messages = [];
   const start = nowMs - counts.lead_messages * 90000;
@@ -315,24 +314,23 @@ function leadSession(r, nowMs, counts) {
   };
 }
 
-/** How many of each the fixture has at `scale` times a busy live boss's volume (#3182): COUNTS
- * is 10 times it, and 1 is today's volume, a tenth of each (at least one). */
+/** A busy boss keeps 56 finished tasks today, capped at the agent's 500 (#3505).
+ * The other collections at today's volume are a tenth of COUNTS. */
 export function scaledCounts(scale = 10) {
   if (!(scale > 0)) throw new Error(`the scale must be a number above 0, not ${scale}`);
-  return Object.fromEntries(Object.entries(COUNTS).map(([kind, n]) => [kind, Math.max(1, Math.round((n * scale) / 10))]));
+  const counts = Object.fromEntries(Object.entries(COUNTS).map(([kind, n]) => [kind, Math.max(1, Math.round((n * scale) / 10))]));
+  counts.tasks = Math.min(COUNTS.tasks, Math.max(1, Math.round(56 * scale)));
+  return counts;
 }
 
 /** Writes the fixture's files into profile folder `profileDir`, their times counted back from
  * `nowMs`. The Inbox's requests go after any it has already. `scale` picks the volume
- * (scaledCounts: 10, the default, is COUNTS), and `withTasks` false leaves tasks.json out, so
- * the boss starts with no finished task. Returns how many of each it wrote. */
-export function prepare(profileDir, nowMs = Date.now(), { scale = 10, withTasks = true } = {}) {
+ * (scaledCounts: 10, the default, is COUNTS). Returns how many of each it wrote. */
+export function prepare(profileDir, nowMs = Date.now(), { scale = 10 } = {}) {
   const counts = scaledCounts(scale);
   const r = random(3185);
   const now = Math.floor(nowMs / 1000);
-  // Made even when left out, so the rest is the same either way.
-  const taskFile = tasks(r, nowMs, counts);
-  if (withTasks) writeJson(path.join(profileDir, "tasks.json"), taskFile);
+  writeJson(path.join(profileDir, "tasks.json"), tasks(r, nowMs, counts));
   for (const [id, record] of runs(r, nowMs, counts)) {
     writeJson(path.join(profileDir, "runs", id, "run.json"), record);
   }
@@ -343,7 +341,7 @@ export function prepare(profileDir, nowMs = Date.now(), { scale = 10, withTasks 
   const kept = fs.existsSync(requestsFile) ? JSON.parse(fs.readFileSync(requestsFile, "utf8")).requests ?? [] : [];
   writeJson(requestsFile, { requests: [...kept, ...inboxRequests(r, now, counts)] });
   writeJson(path.join(profileDir, "develop", `${LEAD_SESSION}.json`), leadSession(r, nowMs, counts));
-  return withTasks ? counts : { ...counts, tasks: 0 };
+  return counts;
 }
 
 /** The feed's lines, as a busy boss's are: plans starting and stopping, steps done and failed,
@@ -387,7 +385,7 @@ export async function call(agent, method, route, body) {
 /**
  * Starts the UX check's test agent (start.mjs) on the fixture: its files written before it
  * starts, its usual content seeded, then the feed's lines added. Throws unless the fixture's
- * Lead session, all its messages, is the one the page opens as it loads. Returns the agent as
+ * Lead session, all its messages, is the one the Lead tab opens first. Returns the agent as
  * startAgent does, with `fixture`, how many of each it has, and `lead`, the Lead session's id.
  */
 export async function startPerfAgent({ quiet = true } = {}) {
@@ -418,8 +416,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (!dir) throw new Error("--write needs the profile folder to write into");
     const scaleAt = process.argv.indexOf("--scale");
     const scale = scaleAt > 0 ? Number(process.argv[scaleAt + 1]) : 10;
-    const withTasks = !process.argv.includes("--no-tasks");
-    console.log(JSON.stringify(prepare(path.resolve(dir), Date.now(), { scale, withTasks })));
+    console.log(JSON.stringify(prepare(path.resolve(dir), Date.now(), { scale })));
   } else {
     const agent = await startPerfAgent({ quiet: false });
     try {

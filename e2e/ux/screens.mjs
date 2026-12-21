@@ -506,10 +506,10 @@ export const SCREENS = [
     },
   },
   {
-    name: "Tasks: Evidence runs, Load older",
+    name: "Tasks: Evidence runs, Show more",
     root: "#tasks-pane",
     open: async (page, { plans }) => {
-      // Evidence runs, paged by the server (#2499): the newest 20 of how many, Load older pages
+      // Evidence runs, paged by the server (#2499): the newest 20 of how many, Show more pages
       // back with the focus kept on it, and a chip of its toolbar asks the server again.
       await servePages(page);
       await openTasks(page, plans);
@@ -521,7 +521,7 @@ export const SCREENS = [
       await expect(page.locator("#runs-count")).toHaveText(`40 of ${PAGED.runs}`);
       await expect(page.locator("#runs-older-status")).toHaveText(`20 older evidence runs loaded: 40 of ${PAGED.runs} shown.`);
       await expect(older).toBeFocused();
-      await expect(older).toHaveText("Load older");
+      await expect(older).toHaveText("Show more");
       await page.locator('#runs-filter [data-chip="pass"]').click();
       await expect(page.locator("#runs-count")).toHaveText(String(Math.floor(PAGED.runs / 3)));
       await expect(page.locator("#runs-more")).toBeHidden();

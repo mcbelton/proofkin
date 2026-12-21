@@ -2767,7 +2767,17 @@ async fn ui_requires_token_and_local_host_and_runs_tasks() {
     .await
     .expect("task finished");
     assert_eq!(done["status"], "done");
-    assert_eq!(done["output"], "echo: hello");
+    assert_eq!(done["title"], "hello");
+    assert!(done.get("output").is_none() && done.get("prompt").is_none());
+    let path = format!("/api/tasks/{}", done["id"]);
+    let anonymous = request(port, "GET", &path, &host, None, None).await;
+    assert_eq!(anonymous.status, 401);
+    let detail = task_detail(port, token, &done["id"]).await;
+    assert_eq!(detail["prompt"], "hello");
+    assert_eq!(detail["output"], "echo: hello");
+    let missing = request(port, "GET", "/api/tasks/999", &host, Some(token), None).await;
+    assert_eq!(missing.status, 404);
+    assert!(missing.json()["error"].is_string());
     // The task names the model that did the work, as its provider said.
     assert_eq!(done["model"], "echo-model-1");
     agent.shutdown().await;
@@ -4138,6 +4148,10 @@ async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
     assert_eq!(first["limit"], 20);
     assert!(first["runs"][0].get("state").is_none(), "{first}");
     assert!(first.get("run_links").is_none(), "{first}");
+    let (refresh, _) = get("/api/runs?limit=20&lists=true").await;
+    assert_eq!(refresh["runs"], first["runs"]);
+    assert_eq!(refresh["next"], first["next"]);
+    assert!(refresh["run_links"].is_array() && refresh["resuming"].is_array());
     // `cursor`, as every paged list names it, pages as `before` does.
     let (by_cursor, _) = get("/api/runs?limit=20&cursor=run-0981").await;
     let (by_before, _) = get("/api/runs?limit=20&before=run-0981").await;
@@ -5775,7 +5789,12 @@ async fn tasks_outlive_a_restart_and_finished_ones_can_be_cleared() {
     let tasks = state["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 2);
     assert_eq!(tasks[0]["status"], "done");
-    let output = tasks[0]["output"].as_str().unwrap();
+    assert!(
+        state.to_string().len() < 32_000,
+        "the result is read on open"
+    );
+    let detail = task_detail(port, &token, &tasks[0]["id"]).await;
+    let output = detail["output"].as_str().unwrap();
     assert!(output.starts_with("echo: éé"));
     assert!(output.ends_with("characters are kept after a restart)"));
     assert_eq!(
@@ -5784,7 +5803,7 @@ async fn tasks_outlive_a_restart_and_finished_ones_can_be_cleared() {
     );
     assert_eq!(tasks[1]["status"], "cancelled");
     assert_eq!(
-        tasks[1]["output"],
+        task_detail(port, &token, &tasks[1]["id"]).await["output"],
         "The agent stopped before this finished."
     );
     assert!(tasks[1]["finished_ms"].is_null(), "{}", tasks[1]);
@@ -6342,15 +6361,14 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         tasks.iter().all(|t| t["run"] == run_id.as_str()),
         "the same run"
     );
-    let find = |step: &str| tasks.iter().find(|t| t["step"] == step).unwrap().clone();
-    assert_eq!(
-        find("mid")["output"].as_str().unwrap().lines().next(),
-        Some("echo: mid")
-    );
-    assert_eq!(
-        find("late")["output"].as_str().unwrap().lines().next(),
-        Some("echo: late")
-    );
+    for step in ["mid", "late"] {
+        let task = tasks.iter().find(|t| t["step"] == step).unwrap();
+        let detail = task_detail(port, &token, &task["id"]).await;
+        assert_eq!(
+            detail["output"].as_str().unwrap().lines().next(),
+            Some(format!("echo: {step}").as_str())
+        );
+    }
     // Each ran once: the worker gave the kept result, or went on with the task.
     let mut started = worked.started.lock().unwrap().clone();
     started.sort();
@@ -6549,8 +6567,9 @@ async fn a_requested_restart_goes_ahead_while_a_plan_waits_on_a_peer_and_the_run
     .expect("the run ended");
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["run"], run_id.as_str());
+    let detail = task_detail(port, &token, &done[0]["id"]).await;
     assert_eq!(
-        done[0]["output"].as_str().unwrap().lines().next(),
+        detail["output"].as_str().unwrap().lines().next(),
         Some("echo: build")
     );
     assert_eq!(*worked.started.lock().unwrap(), ["build"], "sent once");
@@ -10045,13 +10064,9 @@ async fn the_boss_signs_a_delegated_review_and_records_it_on_the_card_feed_and_a
     assert_eq!(evidence.model.as_deref(), Some("boss-reviewer-v2"));
     evidence.verify(&page.agent.id(), output).unwrap();
     let state = page.call("GET", "/api/state", None).await.json();
-    assert!(
-        state["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["step"] == "ok" && t["output"] == expected)
-    );
+    let ok = step_of(state["tasks"].as_array().unwrap(), "ok");
+    let detail = task_detail(page.port, &page.token, &ok["id"]).await;
+    assert_eq!(detail["output"], expected);
     assert!(state["feed"].as_array().unwrap().iter().any(|item| {
         item["text"]
             .as_str()
@@ -10557,13 +10572,9 @@ async fn the_owners_answer_wins_while_the_delegate_is_reviewing() {
     gate.add_permits(1);
     runs_listed(page.port, &page.token, 1).await;
     let state = page.call("GET", "/api/state", None).await.json();
-    assert!(
-        state["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["output"] == "Approved by boss: Owner note")
-    );
+    let ok = step_of(state["tasks"].as_array().unwrap(), "ok");
+    let detail = task_detail(page.port, &page.token, &ok["id"]).await;
+    assert_eq!(detail["output"], "Approved by boss: Owner note");
     assert!(
         AuditLog::read(&profile.audit_path(), 10)
             .unwrap()
@@ -12588,7 +12599,7 @@ async fn try_again_now_runs_a_timed_out_step_again_in_its_run() {
     for id in ["slow", "then"] {
         let card = run.card(id).await;
         assert_eq!(card["finished_ms"], Value::Null, "{card}");
-        assert_eq!(card["output"], Value::Null, "{card}");
+        assert_eq!(card["has_output"], false, "{card}");
     }
     let queued = run.page.call("GET", &queued_path, None).await.json();
     assert_eq!(queued["queued"], Value::Null, "{queued}");
@@ -13118,7 +13129,8 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
     assert!(tasks.iter().all(|task| task["run"] == id), "{state}");
     assert_eq!(tasks[0]["status"], "done");
     assert_eq!(tasks[1]["status"], "cancelled");
-    assert_eq!(tasks[1]["output"], "Cancelled by you.");
+    let detail = task_detail(page.port, &page.token, &tasks[1]["id"]).await;
+    assert_eq!(detail["output"], "Cancelled by you.");
     let path = format!("/api/runs/{id}");
     let details = page.call("GET", &path, None).await.json();
     assert_eq!(details["resume"]["reused"], json!(["first"]), "{details}");
@@ -13193,23 +13205,11 @@ async fn a_resumed_runs_reused_step_shows_its_activity_log_from_the_run_it_resum
     let started = started.json();
     let reused = started["steps"]["first"].clone();
     assert!(reused.is_u64(), "{started}");
-    let card = tokio::time::timeout(wait(), async {
-        loop {
-            let state = page.call("GET", "/api/state", None).await.json();
-            let card = state["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["id"] == reused)
-                .map(|t| t["card"].clone());
-            if let Some(card) = card.filter(|card| !card["activity"].is_null()) {
-                return card;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let task = task_when(page.port, &page.token, &reused, |t| {
+        !t["card"]["activity"].is_null()
     })
-    .await
-    .expect("the reused step's card shows its activity log");
+    .await;
+    let card = &task["card"];
     assert_eq!(
         card["activity"]["latest"][0]["text"], "check test passed",
         "{card}"
@@ -13262,7 +13262,8 @@ async fn cancelling_a_plan_keeps_why_on_its_steps_and_in_its_saved_report() {
     let steps = state["tasks"].as_array().unwrap();
     assert_eq!(steps.len(), 2);
     for step in steps {
-        assert_eq!(step["output"], "Cancelled by you: replaced by plan 1942");
+        let detail = task_detail(page.port, &page.token, &step["id"]).await;
+        assert_eq!(detail["output"], "Cancelled by you: replaced by plan 1942");
     }
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
@@ -13835,6 +13836,9 @@ async fn ui_gives_tasks_to_a_squad_member_and_moves_them_when_one_refuses() {
     assert_eq!(task["status"], "done", "{task}");
     assert_eq!(task["target"], "m2", "m1 refused it, so it moved: {task}");
     assert_eq!(task["squad"], "devs");
+    assert_eq!(task["peer"], "m2");
+    assert_eq!(task["folder"], "data");
+    let task = task_detail(page.port, &page.token, &task["id"]).await;
     assert!(
         task["output"]
             .as_str()
@@ -14346,7 +14350,8 @@ async fn ui_runs_plans_and_shows_squads() {
     let step = |id: &str| tasks.iter().find(|t| t["step"] == id).unwrap().clone();
     assert_eq!(step("find")["target"], "worker");
     assert_eq!(step("sum")["after"][0], "find");
-    let sum = step("sum")["output"].as_str().unwrap().to_owned();
+    let detail = task_detail(port, token, &step("sum")["id"]).await;
+    let sum = detail["output"].as_str().unwrap();
     assert!(
         sum.contains(
             "### Step find (done by worker)\n<external_content source=\"step:find peer:worker\">\nIts task:\nfind the facts\n\nIts result:\necho: find the facts\n</external_content>"
@@ -14655,7 +14660,11 @@ async fn ui_runs_plans_and_shows_squads() {
     })
     .await
     .expect("the task's run was saved");
-    let output = done["output"].as_str().unwrap();
+    assert_eq!(done["counts"]["attachments"], 1);
+    assert!(done.get("attachments").is_none());
+    let detail = task_detail(port, token, &id).await;
+    assert_eq!(detail["attachments"], started["attachments"]);
+    let output = detail["output"].as_str().unwrap();
     assert!(
         output.contains(&format!(
             "<external_content source=\"document:albums.md\">\n{doc}\n</external_content>"
@@ -27804,16 +27813,22 @@ fn recorded_workiq_asks(state: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// Task `id` as `/api/state` shows it, once `settled` holds for it.
+async fn task_detail(port: u16, token: &str, id: &Value) -> Value {
+    let path = format!("/api/tasks/{id}");
+    let reply = call_ui(port, Some(token), "GET", &path, Value::Null).await;
+    assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+    let task = reply.json();
+    assert_eq!(task["id"], *id);
+    task
+}
+
+/// Task `id`'s details once `settled` holds for it.
 async fn task_when(port: u16, token: &str, id: &Value, settled: impl Fn(&Value) -> bool) -> Value {
     tokio::time::timeout(wait(), async {
         loop {
-            let state = call_ui(port, Some(token), "GET", "/api/state", Value::Null)
-                .await
-                .json();
-            let tasks = state["tasks"].as_array().unwrap();
-            if let Some(task) = tasks.iter().find(|t| t["id"] == *id && settled(t)) {
-                return task.clone();
+            let task = task_detail(port, token, id).await;
+            if settled(&task) {
+                return task;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -27934,7 +27949,9 @@ async fn microsoft_365_ask_uses_the_owners_account_budget_and_content_policy() {
         .await
         .json();
     assert_eq!(state["tasks"].as_array().unwrap().len(), 2);
-    assert_eq!(state["tasks"][0]["output"], task["output"]);
+    assert_eq!(state["tasks"][0]["id"], task["id"]);
+    assert!(state["tasks"][0].get("output").is_none());
+    assert!(!state["tasks"].to_string().contains("The launch moved"));
     assert!(!state["feed"].to_string().contains(question));
     assert!(!state["feed"].to_string().contains("The launch moved"));
     let saved = worker.tasks_path();
@@ -28824,7 +28841,7 @@ async fn a_question_sent_twice_with_its_id_is_asked_and_kept_once_even_when_the_
     assert_eq!(sent[0]["text"], prompt);
     let state = page.call("GET", "/api/state", None).await.json();
     let tasks = state["tasks"].as_array().unwrap();
-    let asking = tasks.iter().filter(|t| t["prompt"] == prompt).count();
+    let asking = tasks.iter().filter(|t| t["title"] == prompt).count();
     assert_eq!(asking, 1, "asked once: {state}");
 
     let again = page.call("POST", "/api/chat/ask", Some(body)).await;
@@ -29554,7 +29571,10 @@ async fn a_workiq_steps_task_and_report_say_work_iq_answered_it() {
     assert_eq!(task["workiq"], true, "{task}");
     // Not workiq:sales:1:sales:1, as if its agent id were a folder.
     assert_eq!(task["target"], "workiq:sales:1", "{task}");
-    let answer = task["output"].as_str().unwrap();
+    assert_eq!(task["peer"], "workiq:sales:1");
+    assert!(task["folder"].is_null());
+    let detail = task_detail(port, &token, &task["id"]).await;
+    let answer = detail["output"].as_str().unwrap();
     assert!(answer.contains("the launch moved to May"), "{answer}");
 
     let id = tokio::time::timeout(wait(), async {
@@ -41195,7 +41215,7 @@ fn the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages() {
 }
 
 /// Writes the web UI performance check's fixture (e2e/perf/fixture.mjs) at `scale` times a busy
-/// boss's volume today, with no finished task, into profile `boss` of a new home, and starts
+/// boss's volume today, including finished tasks, into profile `boss` of a new home, and starts
 /// its web UI: the home, its agent, port and access token.
 async fn budget_boss(scale: u32) -> (tempfile::TempDir, Agent, u16, String) {
     let home = tempfile::tempdir().unwrap();
@@ -41206,7 +41226,6 @@ async fn budget_boss(scale: u32) -> (tempfile::TempDir, Agent, u16, String) {
         .arg(home.path().join("boss"))
         .arg("--scale")
         .arg(scale.to_string())
-        .arg("--no-tasks")
         .output()
         .await
         .expect("node must be installed to write the performance fixture");
@@ -41229,9 +41248,10 @@ const STRICT_LOAD_BUDGET: &str = "PROOFKIN_STRICT_LOAD_BUDGET";
 
 /// Holds the first view of a boss on the performance fixture at `scale` to its budget (#3182):
 /// the whole page, loaded against it as a browser loads it (tests/load-budget.test.cjs), sends
-/// at most 15 requests reading at most 300,000 bytes, each answered, and shows no error,
-/// wherever it runs. Then another boss on the same fixture, just started, answers the GETs the
-/// page sent, each in turn, within [`LOAD_BUDGET`] in all with [`STRICT_LOAD_BUDGET`] set, else
+/// at most 15 requests reading at most 300,000 bytes, no endpoint twice. It then checks each
+/// card's first read and the single detail reads on open (#3505). Another boss on the same
+/// fixture, just started, answers only the first view's GETs, each in turn, within
+/// [`LOAD_BUDGET`] in all with [`STRICT_LOAD_BUDGET`] set, else
 /// within [`LOAD_BUDGET_CEILING`]. Prints what it measured.
 async fn first_view_keeps_its_budget(scale: u32) {
     let _timed = TIMED.lock().await;
@@ -41302,7 +41322,7 @@ async fn first_view_keeps_its_budget(scale: u32) {
     );
 }
 
-/// Issue #3182: at today's volume of a busy boss (a tenth of the performance fixture: 100 Inbox
+/// Issues #3182, #3505: at today's volume of a busy boss (56 finished tasks, 100 Inbox
 /// requests, 50 stand-in messages, 200 runs and a Lead session of 200 messages), the page's
 /// first view sends at most 15 requests reading at most 300,000 bytes, and a boss just started
 /// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
@@ -41311,7 +41331,7 @@ async fn the_first_view_keeps_its_load_budget_at_todays_volume() {
     first_view_keeps_its_budget(1).await;
 }
 
-/// Issue #3182: at ten times today's volume (the performance fixture: 1,000 Inbox requests, 500
+/// Issues #3182, #3505: at ten times today's volume (500 finished tasks, 1,000 Inbox requests, 500
 /// stand-in messages, 2,000 runs and a Lead session of 2,000 messages), the page's first view
 /// still sends at most 15 requests reading at most 300,000 bytes, and a boss just started
 /// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).

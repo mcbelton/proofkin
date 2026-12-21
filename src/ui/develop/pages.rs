@@ -2,7 +2,8 @@
 //! [`crate::ui::pages`]): `GET /api/develop/sessions/{id}` with `limit`, `cursor` or `q`
 //! answers the session with its newest messages, newest first, each a summary of what the
 //! conversation draws of it, with `total`, `next` and `limit`; `GET
-//! /api/develop/sessions/{id}/messages/{at}` answers one message whole.
+//! /api/develop/sessions/{id}/messages/{at}` answers one message whole, including its
+//! attachments and the links to its images.
 
 use std::collections::HashMap;
 
@@ -75,8 +76,9 @@ pub(super) fn page(view: &mut Value, asked: &Page) {
 
 /// Message `message` (as the session's view has it) at place `at`, as a page has it: its text
 /// cut at [`PREVIEW_CHARS`] (`cut` when it was), its tool calls and events counted
-/// (`tool_calls`, `failed_tool_calls` and `event_count`), and its request for approval without
-/// its arguments unless it waits for the owner; the rest as it is.
+/// (`tool_calls`, `failed_tool_calls` and `event_count`), its images and attachments counted
+/// (`image_count` and `attachment_count`), and its request for approval without its arguments
+/// unless it waits for the owner; the rest as it is.
 pub(super) fn summary(mut message: Value, at: usize) -> Value {
     message["at"] = json!(at);
     if let Some(text) = message["text"].as_str()
@@ -90,8 +92,14 @@ pub(super) fn summary(mut message: Value, at: usize) -> Value {
         message["tool_calls"] = json!(tools.len());
         message["failed_tool_calls"] = json!(failed);
     }
-    if let Some(Value::Array(events)) = message.as_object_mut().and_then(|m| m.remove("events")) {
-        message["event_count"] = json!(events.len());
+    for (field, count) in [
+        ("events", "event_count"),
+        ("images", "image_count"),
+        ("attachments", "attachment_count"),
+    ] {
+        if let Some(Value::Array(items)) = message.as_object_mut().and_then(|m| m.remove(field)) {
+            message[count] = json!(items.len());
+        }
     }
     if let Some(approval) = message["approval"].as_object_mut()
         && approval.get("state").and_then(Value::as_str) != Some("waiting")
@@ -244,14 +252,30 @@ mod tests {
     /// answers it whole, as the whole session has it, or 404.
     #[tokio::test]
     async fn a_session_is_read_whole_by_pages_and_a_message_whole_by_itself() {
+        use crate::attachments::{AttachedText, Source};
+        use crate::images::{NewImage, tests::png};
+        use crate::ui::pages::http_get;
+
         let f = super::super::tests::fixture(false).await;
         let s = f.shared();
         let id = f.session().await;
         let long = "word ".repeat(PREVIEW_CHARS);
-        Sessions::of(&s.info.profile)
+        let sessions = Sessions::of(&s.info.profile);
+        let images = sessions.images(&id).unwrap();
+        sessions
             .update(&id, |session| {
                 for i in 0..4u64 {
-                    session.ask(&format!("{long}{i}"), i * 10)?;
+                    session.ask_with(
+                        &format!("{long}{i}"),
+                        &[NewImage::new(format!("screen{i}.png"), png(64))],
+                        &[AttachedText::new(
+                            Source::Topic,
+                            &format!("topic{i}"),
+                            "notes",
+                        )],
+                        &images,
+                        i * 10,
+                    )?;
                     let tools = vec![ToolCall {
                         name: "state".to_owned(),
                         arguments: json!({ "why": i }),
@@ -277,7 +301,9 @@ mod tests {
         assert_eq!(whole["messages"].as_array().unwrap().len(), 8);
         assert!(whole.get("total").is_none());
 
-        let Json(first) = paged(&[("limit", "3")]).await.unwrap();
+        let path = format!("/api/develop/sessions/{id}");
+        let (status, _, first) = http_get(&s, &format!("{path}?limit=3"), None).await;
+        assert_eq!(status, 200);
         assert_eq!(ats(&first), vec![7, 6, 5]);
         assert_eq!(
             (first["total"].clone(), first["limit"].clone()),
@@ -285,12 +311,20 @@ mod tests {
         );
         assert_eq!(first["messages"][0]["tool_calls"], 1);
         assert_eq!(first["messages"][1]["cut"], true);
+        assert_eq!(first["messages"][1]["image_count"], 1);
+        assert_eq!(first["messages"][1]["attachment_count"], 1);
+        assert!(first["messages"][1].get("images").is_none());
+        assert!(first["messages"][1].get("attachments").is_none());
         assert_eq!(first["id"], whole["id"]);
         let next = first["next"].as_str().unwrap().to_owned();
         let Json(older) = paged(&[("limit", "3"), ("cursor", next.as_str())])
             .await
             .unwrap();
         assert_eq!(ats(&older), vec![4, 3, 2]);
+        let cursor = older["next"].as_str().unwrap();
+        let (_, _, last) = http_get(&s, &format!("{path}?cursor={cursor}"), None).await;
+        assert_eq!(ats(&last), vec![1, 0]);
+        assert_eq!(last["next"], Value::Null);
         for (bad, field) in [([("limit", "0")], "limit"), ([("cursor", "x")], "cursor")] {
             let (status, body) = paged(&bad).await.unwrap_err();
             assert_eq!(
@@ -300,11 +334,23 @@ mod tests {
         }
 
         let one = |at: &str| message(State(s.clone()), Path((id.clone(), at.to_owned())));
-        let Json(full) = one("6").await.unwrap();
+        let (status, tag, full) = http_get(&s, &format!("{path}/messages/6"), None).await;
+        assert_eq!(status, 200);
         let mut expected = whole["messages"][6].clone();
         expected["at"] = json!(6);
         assert_eq!(full, expected);
-        assert!(full["text"].as_str().unwrap().ends_with("3"));
+        assert_eq!(full["text"], format!("{long}3"));
+        assert_eq!(full["attachments"][0]["name"], "topic3");
+        assert_eq!(
+            full["images"][0]["url"],
+            format!("{path}/messages/6/images/0")
+        );
+        assert_eq!(
+            http_get(&s, &format!("{path}/messages/6"), Some(&tag))
+                .await
+                .0,
+            304
+        );
         let Json(lead) = one("7").await.unwrap();
         assert_eq!(lead["tools"][0]["arguments"], json!({ "why": 3 }));
         for missing in ["8", "x"] {

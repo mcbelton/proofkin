@@ -62,7 +62,7 @@ const served = (request) => {
     "GET /api/develop/archive": () => ({ body: { sessions: server.archived, kept: server.kept() } }),
   }[`${request.method} ${request.path}`];
   if (listed) return listed;
-  const one = /^\/api\/develop\/sessions\/([\w-]+)$/.exec(request.path);
+  const one = /^\/api\/develop\/sessions\/([\w-]+)\?limit=20$/.exec(request.path);
   const session = one && request.method === "GET" ? server.find(one[1]) : null;
   return session ? () => ({ body: full(session) }) : null;
 };

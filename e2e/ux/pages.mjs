@@ -1,8 +1,7 @@
 // The Tasks pane's Evidence runs and Audit log, paged by the server (#2499), for the UX check:
-// more of each than a page holds, so Load older has pages to load. The test agent has few runs
+// more of each than a page holds, so each section has pages to load. The test agent has few runs
 // and little in its log, so the check routes the sections' own requests (those that ask for a
-// `limit`) to these, as GET /api/runs and GET /api/audit answer them, and leaves the rest (the
-// Tasks state's full GET /api/runs) to the agent. The page is open already, its sections
+// `limit`) to these, as GET /api/runs and GET /api/audit answer them. The page is open already, its sections
 // loaded from the agent, so it loads again once they are routed.
 import { expect } from "@playwright/test";
 
@@ -37,7 +36,7 @@ const verdictOf = (r) => (r.pull_request_checks_passed ? "pr" : !r.claims ? "non
  * many as `limit`, and where the next one starts. */
 function pageOf(items, params, at) {
   const limit = Number(params.get("limit"));
-  const before = params.get("before");
+  const before = params.get("cursor") ?? params.get("before");
   const start = before === null ? 0 : items.findIndex((item, i) => at(item, i) === before) + 1;
   const page = items.slice(start, start + limit);
   const more = start + limit < items.length;

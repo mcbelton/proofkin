@@ -321,13 +321,14 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
     let (port, ui_token) = rest.split_once("/#t=").unwrap();
     let port: u16 = port.parse().unwrap();
     let ui_auth = format!("Bearer {ui_token}");
-    let admin = |method: &'static str, path: &'static str, body: Option<String>| {
+    let admin = |method: &'static str, path: &str, body: Option<String>| {
         let auth = ui_auth.clone();
+        let path = path.to_owned();
         async move {
             request(
                 port,
                 method,
-                path,
+                &path,
                 &[("Authorization", auth.as_str())],
                 body.as_deref(),
             )
@@ -558,15 +559,14 @@ async fn other_agents_hand_work_to_peers_over_mcp_and_a2a() {
     );
     // It shows up in the owner's Tasks, marked as asked by another agent.
     let state = admin("GET", "/api/state", None).await.json();
-    assert!(
-        state["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["via"] == "MCP" && t["output"] == "echo: hello"),
-        "{}",
-        state["tasks"]
-    );
+    let row = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["via"] == "MCP" && t["title"] == "hello")
+        .unwrap();
+    let detail = admin("GET", &format!("/api/tasks/{}", row["id"]), None).await;
+    assert_eq!(detail.json()["output"], "echo: hello");
     // A problem is the calling model's to see, not a protocol error.
     let nobody = mcp(
         vec![],

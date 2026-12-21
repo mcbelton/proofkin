@@ -46,7 +46,7 @@ const agent = {
 let source = null;
 const noop = () => {};
 const sandbox = Object.assign(loadApp({ document, Node }), {
-  $, authLost: false, token: "tab-session",
+  $, structuredClone, authLost: false, token: "tab-session",
   state: { ignored: [] },
   chat: { thread: { turns: [] }, drafts: new Map(), active: "all" },
   EventSource: class {

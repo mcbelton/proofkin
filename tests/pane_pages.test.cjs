@@ -146,7 +146,7 @@ function askCases() {
   assert.equal(auditAsk("peer:a peer:b").none, "The audit log is found by one peer: at a time.");
 
   assert.equal(P.panePagesUrl("/api/runs", { verdict: "fail", q: "a b" }, 20), "/api/runs?verdict=fail&q=a+b&limit=20");
-  assert.equal(P.panePagesUrl("/api/runs", {}, 20, "r26"), "/api/runs?limit=20&before=r26");
+  assert.equal(P.panePagesUrl("/api/runs", {}, 20, "r26"), "/api/runs?limit=20&cursor=r26");
   assert.equal(P.panePagesUrl("/api/audit", {}, 50, 0), "/api/audit?limit=50&before=0");
   // A live update asks for what the list holds, a page at least, and at most what the server gives.
   assert.equal(P.panePagesLimit(0, 20, 200), 20);
@@ -190,12 +190,12 @@ async function runsCases() {
   assert.equal($("#runs-filter-count").textContent, "20 of 45");
   assert.equal(list.getAttribute("data-total"), "45");
   assert.equal($("#runs-more").hidden, false);
-  assert.equal(older.textContent, "Load older");
+  assert.equal(older.textContent, "Show more");
 
   // Load older: its button is busy and says so while the page loads; a second press asks nothing.
   older.focus();
   let clicked = fire(older, "click");
-  assert.deepEqual(server.urls().slice(1), ["/api/runs?limit=20&before=r26"]);
+  assert.deepEqual(server.urls().slice(1), ["/api/runs?limit=20&cursor=r26"]);
   assert.equal(older.getAttribute("aria-disabled"), "true", "busy, it keeps its focus (#2670)");
   assert.equal(older.disabled, false);
   assert.equal(document.activeElement, older);
@@ -208,14 +208,14 @@ async function runsCases() {
   assert.equal($("#runs-older-error").textContent, "The agent didn't answer in time.");
   assert.equal($("#runs-older-error").getAttribute("role"), "alert");
   assert.equal(older.hasAttribute("aria-disabled"), false);
-  assert.equal(older.textContent, "Load older");
+  assert.equal(older.textContent, "Show more");
   assert.equal(list.children.length, 20);
   assert.equal(document.activeElement, older);
 
   // It loads: the older page follows the newest, the count and the status say how many, and
   // the focus stays on the button while older ones remain.
   clicked = fire(older, "click");
-  assert.equal(server.last().url, "/api/runs?limit=20&before=r26");
+  assert.equal(server.last().url, "/api/runs?limit=20&cursor=r26");
   assert.equal($("#runs-older-error").textContent, "");
   server.last().resolve({ runs: runs(25, 6), total: 45, next: "r6" });
   await clicked;
@@ -237,7 +237,7 @@ async function runsCases() {
   // The last page: the button goes, and the first run it loaded takes the focus.
   older.focus();
   clicked = fire(older, "click");
-  assert.equal(server.last().url, "/api/runs?limit=20&before=r7");
+  assert.equal(server.last().url, "/api/runs?limit=20&cursor=r7");
   server.last().resolve({ runs: runs(6, 1), total: 46, next: null });
   await clicked;
   assert.equal(list.children.length, 46);
@@ -302,7 +302,7 @@ async function runsCases() {
   loading = section.reload();
   older.focus();
   clicked = fire(older, "click");
-  assert.equal(server.last().url, "/api/runs?verdict=fail&limit=20&before=r26");
+  assert.equal(server.last().url, "/api/runs?verdict=fail&limit=20&cursor=r26");
   const olderPage = server.last();
   server.calls.at(-2).resolve({ runs: runs(46, 27), total: 46, next: "r27" });
   await loading;
@@ -314,7 +314,7 @@ async function runsCases() {
   assert.equal(document.activeElement, older);
   // The button then asks past the new end.
   clicked = fire(older, "click");
-  assert.equal(server.last().url, "/api/runs?verdict=fail&limit=20&before=r27");
+  assert.equal(server.last().url, "/api/runs?verdict=fail&limit=20&cursor=r27");
   server.last().resolve({ runs: runs(26, 7), total: 46, next: "r7" });
   await clicked;
   assert.equal(list.children.length, 40);
@@ -420,12 +420,27 @@ async function findCases() {
   const pageWin = fakeWindow();
   pageWin.localStorage = fakeStorage();
   Object.assign(sandbox, {
-    window: pageWin, api: server.fetch,
+    window: pageWin, api: server.fetch, state: { runs: [{ id: "active" }] }, renderTasks() {},
     setTimeout: (fn, ms) => pageWin.setTimeout(fn, ms), clearTimeout: (id) => pageWin.clearTimeout(id),
   });
   const onPage = P.panePagesSection("runs");
   assert.ok(onPage);
   assert.equal(P.panePagesSection("runs"), onPage);
+  const start = server.calls.length;
+  const first = sandbox.loadRuns();
+  assert.deepEqual(server.urls().slice(start), ["/api/runs?limit=20"]);
+  server.last().resolve({ runs: runs(1, 1), total: 1, next: null });
+  await first;
+  assert.deepEqual(server.urls().slice(start), ["/api/runs?limit=20"], "no whole-list read before or after the page");
+  assert.deepEqual(plain(sandbox.state.runs.map((r) => r.id)), ["r1", "active"]);
+  let paused = false;
+  const refresh = sandbox.loadRuns({ hold: () => paused });
+  paused = true;
+  server.last().resolve({ runs: runs(2, 1), total: 2, next: null });
+  await refresh;
+  assert.deepEqual(ids("#runs-list"), ["run-r1"], "a page arriving after Pause is not drawn");
+  assert.deepEqual(plain(sandbox.state.runs.map((r) => r.id)), ["r1", "active"]);
+  pageWin.flush();
   const sent = server.calls.length;
   P.panePagesFindChanged();
   P.panePagesFindChanged();

@@ -7,7 +7,7 @@
 //   interaction; long tasks;
 // - 60 s with nothing new, then 60 s of the fixture's live stream (stream.mjs): API bytes a
 //   minute, by endpoint; long tasks; redraw time a minute (script, style, layout and paint);
-// - opening Settings, the stand-in card, the Inbox and a plan's view, each from the main page:
+// - opening Settings, the stand-in card, the Inbox, a plan's view and Lead from the main page:
 //   requests, bytes and time;
 // - the elements on the page, and whether its static files come compressed and may be cached.
 //
@@ -94,6 +94,18 @@ const OPENINGS = [
       await expect(page.locator("#graph-dialog-graph svg").first()).toBeVisible();
     },
   },
+  {
+    name: "Lead",
+    open: (page) => page.locator('[data-mode="develop"]').click(),
+    ready: async (page, agent) => {
+      await expect(page.locator("#develop-feed")).toBeVisible();
+      await expect.poll(() => page.evaluate(() => {
+        const session = developState.open;
+        return { id: session?.id, total: session?.total, shown: session?.messages.length };
+      }), { message: "Lead opens the newest page of the fixture's session" })
+        .toEqual({ id: agent.lead, total: agent.fixture.lead_messages, shown: 20 });
+    },
+  },
 ];
 
 test("the web UI's cost on ten times a busy boss's data, held against its budgets", async ({ page }, testInfo) => {
@@ -128,10 +140,7 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
     const settled = await net.waitForQuiet({ since: from, quiet: 1000, cap: 30000 });
     await sleep(Math.max(0, readyAt + INTERACTIVE_QUIET - net.now()));
     const coldTrace = analyzeTrace(await stopTrace(cdp, warnings, "the cold load"), { origin: agent.origin, zero: "navigation" });
-    await expect.poll(
-      () => page.evaluate(() => ({ id: developState.open?.id ?? null, messages: developState.open?.messages?.length ?? 0 })),
-      { message: "the cold load must open the fixture's Lead session, all its messages", timeout: 10000 },
-    ).toEqual({ id: agent.lead, messages: agent.fixture.lead_messages });
+    expect(await page.evaluate(() => developState.open), "the conversation waits for the Lead tab").toBeNull();
     const timing = await page.evaluate(() => {
       const nav = performance.getEntriesByType("navigation")[0];
       const fcp = performance.getEntriesByName("first-contentful-paint")[0];
@@ -173,7 +182,7 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
       await startTrace(cdp);
       const start = net.now();
       await opening.open(page, agent);
-      await opening.ready(page);
+      await opening.ready(page, agent);
       const shownAt = net.now();
       const quiet = await net.waitForQuiet({ since: start, quiet: 1000, cap: 15000 });
       const trace = analyzeTrace(await stopTrace(cdp, warnings, `opening ${opening.name}`), { origin: agent.origin });

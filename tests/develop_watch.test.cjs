@@ -120,8 +120,8 @@ async function aSecondSessionIsRefusedWithTheAgentsWordsAndAWayToTheOne() {
       body: { sessions: [summary("s1", "Parser questions", "made"), summary("w1", "Keep the boss going", "everything")], watching: "w1" },
     }),
     "GET /api/develop/settings": () => ({ body: settings }),
-    "GET /api/develop/sessions/s1": () => ({ body: view("s1", "Parser questions", made({ watching: "w1" })) }),
-    "GET /api/develop/sessions/w1": () => ({ body: watcher }),
+    "GET /api/develop/sessions/s1?limit=20": () => ({ body: view("s1", "Parser questions", made({ watching: "w1" })) }),
+    "GET /api/develop/sessions/w1?limit=20": () => ({ body: watcher }),
   };
   await D.loadDevelop();
   D.developComposer(true);
@@ -455,7 +455,7 @@ async function theUpkeepToolsAskAsTheOtherChangesDo() {
     asking("a5", "close_issue", { repo: "acme/api", number: 50, pull_requests: [51, "acme/web#9"], note: "Signing in works." }, { state: "approved" }),
   ];
   D.developShow(view("w1", "Keep the boss going", keeping(), { messages }));
-  const [pause, resume, rerun, close] = cards();
+  const [close, rerun, resume, pause] = cards();
   assert.equal(pause.querySelector("h3").textContent, "Approved: Pause a step");
   assert.match(pause.textContent, /As Pause step does: it doesn't start until it is resumed/);
   assert.equal(resume.querySelector("h3").textContent, "Rejected: Resume a step");

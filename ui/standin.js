@@ -53,6 +53,8 @@ const standinState = {
   // /api/standin/digest last answered; and which confidence scores are unfolded, by where they
   // show and the question's ID, so showing the lists again keeps them so.
   queue: null, log: null, logShown: 20, digest: null, scoresOpen: new Set(),
+  queuePath: null, queueTotal: null, queueAll: null, queuePages: new Map(), queueMore: null,
+  digestOpen: false, digestDetail: null, digestRead: null,
   // The log is read by pages (#3182), the server filtering and searching it: the path of the
   // first page `log` answers (the decision picked and the words searched for), the next page's
   // cursor and when the oldest row read was asked, by that path, and how many messages the log
@@ -69,7 +71,7 @@ const standinState = {
   view: null, selected: null, foldsOpen: new Set(), listScroll: 0,
   // The reactions the stand-in suggested for questions that mention you, which wait under
   // Waiting for you until you dismiss them, as /api/standin/queue last answered.
-  reactions: null,
+  reactions: null, reactionPage: null,
   // Where it listens: the listed chats, teams and channels as the tab edits them until they
   // are saved, and what the last search found ({ what, items, channels: team ID → channels });
   // and why questions get only take-a-message replies in each channel listed since the dialog
@@ -3365,8 +3367,8 @@ const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-dra
 /// "digest", "log"), and shows them where they changed. Messages keeps the message picked, and a
 /// button in it or a row of its list that had focus keeps it. Each updates on its collection
 /// event (#3181), which reads only that one: a read asks for what changed since the copy kept,
-/// and a 304 is nothing changed, so nothing is drawn again. The log is read by pages (#3182):
-/// its first page of the decision picked and the words searched for (standinLogPath), and Show
+/// and a 304 is nothing changed, so nothing is drawn again. The log and queue are read by pages:
+/// the first page of the decision picked and the words searched for, and Show
 /// more the next. While the stand-in's card doesn't show (Settings closed, another section of
 /// it, the card scrolled out of view), nothing is read: each part waits until it shows.
 async function loadStandinLog(parts = ["queue", "digest", "log"]) {
@@ -3375,7 +3377,8 @@ async function loadStandinLog(parts = ["queue", "digest", "log"]) {
   }
   if (!parts.length) return;
   const logPath = standinLogPath();
-  const paths = { queue: "/api/standin/queue", digest: "/api/standin/digest", log: logPath };
+  const queuePath = standinQueuePath();
+  const paths = { queue: queuePath, digest: "/api/standin/digest?summary=1", log: logPath };
   const newest = (a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0);
   const read = async (part, error, what, kept) => {
     if (!parts.includes(part)) return null;
@@ -3391,10 +3394,13 @@ async function loadStandinLog(parts = ["queue", "digest", "log"]) {
     }
   };
   const [queue, digest, log] = (await Promise.all([
-    // Waiting for you lists the oldest first; the log the newest first. The reactions that wait
-    // come with the queue, merged by their question's ID.
+    // Waiting for you lists the oldest first; the log the newest first.
     read("queue", "#standin-messages-error", "queue", {
-      list: "queue", order: (a, b) => (a.at_ms ?? 0) - (b.at_ms ?? 0), lists: ["reactions"],
+      list: "queue", order: standinOldestFirst, lists: ["reactions"],
+      whole: (answer) => {
+        standinState.queuePages.set(queuePath, standinQueuePage(answer.queue, answer.next));
+        return answer;
+      },
     }),
     // The digest is no list: a read of it asks only whether it changed (If-None-Match).
     read("digest", "#standin-digest-error", "digest", {}),
@@ -3408,24 +3414,32 @@ async function loadStandinLog(parts = ["queue", "digest", "log"]) {
     }),
   ])).map((done) => (done ? keptLatest(paths[done.part]) : null));
   // A queue read again replaces what an action on it refused.
-  if (queue) $("#standin-queue-error").textContent = "";
-  const queueChanged = queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue);
+  const queueNow = queue && queuePath === standinQueuePath() ? standinQueueRows(queue.queue, queuePath) : null;
+  if (queueNow) $("#standin-queue-error").textContent = "";
+  const queueChanged = queueNow && (queuePath !== standinState.queuePath
+    || queue.total !== standinState.queueTotal || JSON.stringify(queueNow) !== JSON.stringify(standinState.queue));
   // A page of a search or a filter changed since shows nothing: the read of the new one does.
   const logNow = log && logPath === standinLogPath() ? log : null;
   const logChanged = logNow && (logPath !== standinState.logPath || JSON.stringify(logNow) !== JSON.stringify(standinState.log));
-  if (queueChanged) standinState.queue = queue.queue;
+  if (queueChanged) {
+    standinForgetPages("queue", queuePath);
+    standinState.queuePath = queuePath;
+    standinState.queueTotal = queue.total;
+    if (queuePath === STANDIN_QUEUE) standinState.queueAll = queue.total ?? queue.queue.length;
+    standinState.queue = queueNow;
+  }
   if (logChanged) {
     standinState.log = logNow;
     standinState.logPath = logPath;
     if (logPath === standinLogPath("", [])) standinState.logAll = logNow.total ?? logNow.log.length;
-    standinLogForget(logPath);
-    standinDetailsCheck();
+    standinForgetPages("log", logPath);
   }
+  const selected = queueChanged || logChanged ? standinDetailsCheck() : null;
   if (queueChanged) renderStandinQueue();
   else if (logChanged) renderStandinMessages();
   // Show reads… counts what the log holds of each place read.
   if (logChanged && standinState.info && $("#standin-dialog")?.open) renderStandinRead();
-  if (queue && JSON.stringify(queue.reactions ?? []) !== JSON.stringify(standinState.reactions)) {
+  if (queue?.reactions && JSON.stringify(queue.reactions) !== JSON.stringify(standinState.reactions)) {
     const focused = document.activeElement?.closest?.("#standin-reactions li")?.dataset.id;
     standinState.reactions = queue.reactions ?? [];
     renderStandinReactions();
@@ -3433,8 +3447,11 @@ async function loadStandinLog(parts = ["queue", "digest", "log"]) {
   }
   if (digest && JSON.stringify(digest) !== JSON.stringify(standinState.digest)) {
     standinState.digest = digest;
+    standinState.digestDetail = null;
     renderStandinDigest();
+    if (standinState.digestOpen && digest.summary && digest.digest) await standinReadDigest();
   }
+  await selected;
 }
 
 /// The stand-in's card, which shows its Messages, its reactions and its digest: what must show
@@ -3448,10 +3465,48 @@ function standinCard() {
 /// each of `words`, those picked and searched for unless given, the server filtering and
 /// searching the whole log.
 function standinLogPath(kind = standinMessagesFilter().kind, words = standinMessagesFilter().words) {
-  let path = `/api/standin/log?limit=${STANDIN_LOG_PAGE}`;
+  return standinFilteredPath(`/api/standin/log?limit=${STANDIN_LOG_PAGE}`, kind, words);
+}
+
+function standinFilteredPath(path, kind, words) {
   if (kind) path += `&decision=${encodeURIComponent(kind)}`;
   if (words.length) path += `&q=${encodeURIComponent(words.join(" "))}`;
   return path;
+}
+
+const STANDIN_QUEUE = `/api/standin/queue?limit=${STANDIN_LOG_PAGE}`;
+
+function standinQueuePath() {
+  if (standinState.view !== "waiting") return STANDIN_QUEUE;
+  const { kind, words } = standinMessagesFilter();
+  return standinFilteredPath(STANDIN_QUEUE, kind, words);
+}
+
+function standinOldestFirst(a, b) {
+  return (a.at_ms ?? 0) - (b.at_ms ?? 0);
+}
+
+// Like the log's floor, but the queue starts with the oldest. A delta can include rows
+// beyond the page we have reached.
+function standinQueuePage(items, next, before = null) {
+  const ceiling = items.reduce((max, row) => Math.max(max, row.at_ms ?? 0), before?.ceiling ?? 0);
+  return { next, ceiling };
+}
+
+function standinQueueRows(rows, path) {
+  const page = standinState.queuePages.get(path);
+  return page?.next ? rows.filter((row) => (row.at_ms ?? 0) <= page.ceiling) : rows;
+}
+
+function standinQueueCount() {
+  return standinState.queueAll ?? standinState.queue?.length;
+}
+
+// A queue action still returns all the waiting entries, not a page.
+function standinQueueAfter(queue) {
+  standinState.queue = queue;
+  standinState.queueAll = queue.length;
+  standinState.queueTotal = null;
 }
 
 /// What the page `items`, the cursor `next` and the pages before (`before`) say of the pages
@@ -3462,47 +3517,62 @@ function standinLogPage(items, next, before = null) {
   return { next: next ?? null, floor: Math.min(before?.floor ?? Infinity, oldest) };
 }
 
-/// Drops the pages kept of the log's searches and filters but `path`'s (#3182): no event reads
+/// Drops the pages kept of searches and filters but `path`'s (#3182): no event reads
 /// them again, and the next search reads its own.
-function standinLogForget(path) {
+function standinForgetPages(part, path) {
   for (const kept of [...keptReads().keys()]) {
-    if (kept.startsWith("/api/standin/log?") && kept !== path) keptForget(kept);
+    if (kept.startsWith(`/api/standin/${part}?`) && kept !== path && !kept.includes("&list=reactions")) keptForget(kept);
   }
-  for (const kept of [...standinState.logPages.keys()]) if (kept !== path) standinState.logPages.delete(kept);
+  const pages = standinState[`${part}Pages`];
+  for (const kept of [...pages.keys()]) if (kept !== path) pages.delete(kept);
 }
 
-/// Whether more of the log's rows of the search and the filter shown are left to read (#3182).
-function standinLogLeft() {
+/// Whether more rows of the search and the filter shown are left to read.
+function standinPageLeft(view) {
+  if (view === "waiting") {
+    return standinState.queueTotal > (standinState.queue?.length ?? 0)
+      && Boolean(standinState.queuePages.get(standinState.queuePath)?.next);
+  }
   return Boolean(standinState.logPages.get(standinState.logPath)?.next);
 }
 
-/// Reads the log's next page of the search and the filter shown, and adds it to the copy kept,
-/// so the changes the log's events tell of keep applying to it (#3182): whether it read one.
+/// Reads the next page and adds it to the copy kept, so changes keep applying to it.
 /// One read at a time.
-function standinLogMore() {
-  const path = standinState.logPath;
-  const page = standinState.logPages.get(path);
-  if (!page?.next) return Promise.resolve(false);
-  if (standinState.logMore) return standinState.logMore;
-  standinState.logMore = (async () => {
+function standinMore(view) {
+  const waiting = view === "waiting";
+  const part = waiting ? "queue" : "log";
+  const path = standinState[`${part}Path`];
+  const pages = standinState[`${part}Pages`];
+  const page = pages.get(path);
+  if (!standinPageLeft(view)) return Promise.resolve(false);
+  const reading = `${part}More`;
+  if (standinState[reading]) return standinState[reading];
+  const error = $(waiting ? "#standin-messages-error" : "#standin-log-error");
+  standinState[reading] = (async () => {
     try {
       const answer = await keptPage(path, `${path}&cursor=${encodeURIComponent(page.next)}`);
       // Another search, or a first page read whole again, started the pages over.
-      if (standinState.logPath !== path || standinState.logPages.get(path) !== page) return false;
-      const items = answer?.items ?? answer?.log ?? [];
-      const kept = keptAppend(path, "log", items, (a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0));
-      standinState.logPages.set(path, standinLogPage(items, answer?.next, page));
-      if (kept) standinState.log = kept;
-      $("#standin-log-error").textContent = "";
+      if (standinState[`${part}Path`] !== path || pages.get(path) !== page || !standinPageLeft(view)) return false;
+      const items = answer.items ?? answer[part];
+      const kept = keptAppend(path, part, items, waiting ? standinOldestFirst : (a, b) => standinOldestFirst(b, a));
+      if (!kept) return false;
+      if (waiting) {
+        pages.set(path, standinQueuePage(items, answer.next, page));
+        standinState.queue = standinQueueRows(kept.queue, path);
+      } else {
+        pages.set(path, standinLogPage(items, answer.next, page));
+        standinState.log = kept;
+      }
+      error.textContent = "";
       return true;
     } catch (err) {
-      $("#standin-log-error").textContent = `Couldn't read more of the stand-in's log: ${err.message}`;
+      error.textContent = `Couldn't read more of the stand-in's ${part}: ${err.message}`;
       return false;
     } finally {
-      standinState.logMore = null;
+      standinState[reading] = null;
     }
   })();
-  return standinState.logMore;
+  return standinState[reading];
 }
 
 /// The log's rows read so far (#3182): while pages are left to read, none older than the oldest
@@ -3525,12 +3595,24 @@ function standinLogged(id) {
   return (standinState.log?.log ?? []).find((entry) => entry.id === id) ?? null;
 }
 
-/// Reads the message `id` in full (/api/standin/log/{id}) when its row is a summary not yet read
+function standinWaitingRow(id) {
+  const waiting = standinState.queue?.find((row) => row.id === id);
+  if (waiting) return waiting;
+  // All messages can show a waiting question before its queue page is read.
+  const logged = standinLogged(id);
+  return logged?.waits && standinSummary(logged) ? logged : null;
+}
+
+function standinDetailRow(id) {
+  return standinWaitingRow(id) ?? standinLogged(id) ?? standinState.reactions?.find((r) => r.id === id) ?? null;
+}
+
+/// Reads the message `id` in full when its row is a summary not yet read
 /// in full, or once its row changed, and shows it once read if the reading pane still shows it:
 /// the read, or null when nothing is read. Each message is read once, and again only once its
 /// row changes or leaves the rows read (a search, say): then a 404 says it left the log.
 function standinReadDetail(id) {
-  const logged = standinLogged(id);
+  const logged = standinDetailRow(id);
   const kept = standinState.details.get(id);
   if (logged ? !standinSummary(logged) : !kept?.entry) return null;
   const summary = JSON.stringify(logged);
@@ -3538,16 +3620,22 @@ function standinReadDetail(id) {
   if (standinState.detailReads.has(id)) return standinState.detailReads.get(id);
   const read = (async () => {
     try {
-      const entry = await api(`/api/standin/log/${encodeURIComponent(id)}`);
-      standinState.details.set(id, { entry, summary });
+      const part = standinWaits(id) || logged?.reaction?.waits ? "queue" : "log";
+      const entry = await api(`/api/standin/${part}/${encodeURIComponent(id)}`);
+      if (JSON.stringify(standinDetailRow(id)) === summary) standinState.details.set(id, { entry, summary });
     } catch (err) {
-      standinState.details.set(id, err.status === 404
-        ? { error: "This message left the stand-in's log.", summary, gone: true }
-        : { error: `Couldn't read this message: ${err.message}`, summary, retry: true, entry: kept?.entry });
+      if (JSON.stringify(standinDetailRow(id)) === summary) {
+        standinState.details.set(id, err.status === 404
+          ? { error: "This message is no longer in the list.", summary, gone: true }
+          : { error: `Couldn't read this message: ${err.message}`, summary, retry: true, entry: kept?.entry });
+      }
     } finally {
       standinState.detailReads.delete(id);
     }
-    if (standinState.selected === id) renderStandinReader();
+    if (standinState.selected === id) {
+      if (JSON.stringify(standinDetailRow(id)) !== summary) standinReadDetail(id);
+      renderStandinReader();
+    }
   })();
   standinState.detailReads.set(id, read);
   return read;
@@ -3557,7 +3645,7 @@ function standinReadDetail(id) {
 /// row has it when the row is not a summary; null while it isn't read. While a change to its row
 /// reads it again, it shows as it was read before.
 function standinDetail(id) {
-  const logged = standinLogged(id);
+  const logged = standinDetailRow(id);
   if (!logged) return null;
   if (!standinSummary(logged)) return logged;
   return standinState.details.get(id)?.entry ?? null;
@@ -3573,11 +3661,11 @@ function standinDetailError(id) {
 /// the rows read, but the one the reading pane shows, which is read again.
 function standinDetailsCheck() {
   for (const [id, kept] of [...standinState.details]) {
-    const logged = standinLogged(id);
+    const logged = standinDetailRow(id);
     if (logged && JSON.stringify(logged) === kept.summary) continue;
     if (id !== standinState.selected) standinState.details.delete(id);
   }
-  if (standinState.selected) standinReadDetail(standinState.selected);
+  return standinState.selected ? standinReadDetail(standinState.selected) : null;
 }
 
 /// What reads the stand-in's `part` ("queue", "digest" or "log") again on its collection event
@@ -3847,7 +3935,7 @@ function standinKeepQuestionFocus(list, draw) {
 
 /// The queue's count, by the card's title: none when nothing waits.
 function renderStandinCount() {
-  const n = standinState.queue?.length ?? 0;
+  const n = standinQueueCount() ?? 0;
   const words = `${n} ${n === 1 ? "question waits" : "questions wait"} for you`;
   const count = $("#standin-queue-count");
   count.replaceChildren(...(n ? [
@@ -4100,7 +4188,11 @@ function standinMatches(entry, words) {
 function standinMessagesMatched(view = standinState.view) {
   const { kind, words } = standinMessagesFilter();
   const keeps = (entry) => (!kind || entry.decision === kind) && standinMatches(entry, words);
-  if (view === "waiting" || !standinLogServed()) return standinViewEntries(view).filter(keeps);
+  if (view === "waiting") {
+    if (standinState.queueTotal != null && standinState.queuePath === standinQueuePath()) return standinViewEntries(view);
+    return standinViewEntries(view).filter(keeps);
+  }
+  if (!standinLogServed()) return standinViewEntries(view).filter(keeps);
   const logged = new Set(standinState.log.log.map((entry) => entry.id));
   return standinViewEntries(view).filter((entry) => logged.has(entry.id) || keeps(entry));
 }
@@ -4109,7 +4201,8 @@ function standinMessagesMatched(view = standinState.view) {
 /// messages, the log's total the server counted and the others it lists (`matched`, those read
 /// so far), once the server filtered and searched the log for them.
 function standinMatchedTotal(view, matched) {
-  if (view === "waiting" || !standinLogServed()) return matched.length;
+  if (view === "waiting") return standinState.queuePath === standinQueuePath() ? standinState.queueTotal ?? matched.length : matched.length;
+  if (!standinLogServed()) return matched.length;
   const logged = new Set(standinState.log.log.map((entry) => entry.id));
   const others = matched.filter((entry) => !logged.has(entry.id)).length;
   return Math.max(matched.length, (standinState.log.total ?? standinState.log.log.length) + others);
@@ -4131,7 +4224,7 @@ function standinAllTotal() {
 
 /// Whether the question `id` waits for you.
 function standinWaits(id) {
-  return (standinState.queue ?? []).some((entry) => entry.id === id);
+  return Boolean(standinWaitingRow(id));
 }
 
 /// A row's status: what waits for you, or what the stand-in decided; and its badge.
@@ -4209,7 +4302,7 @@ function renderStandinMessages(keep = true) {
   const data = standinState.log;
   if (!standinState.view && queue) standinState.view = queue.length ? "waiting" : "all";
   const view = standinState.view ?? "all";
-  const counts = { waiting: queue?.length, all: queue || data ? standinAllTotal() : undefined };
+  const counts = { waiting: standinQueueCount(), all: queue || data ? standinAllTotal() : undefined };
   for (const [name, label] of Object.entries(STANDIN_VIEWS)) {
     const button = $(`#standin-view-${name}`);
     button.setAttribute("aria-pressed", String(view === name));
@@ -4228,7 +4321,7 @@ function renderStandinMessages(keep = true) {
     renderStandinReader();
     return;
   }
-  const total = view === "waiting" ? standinViewEntries(view).length : standinAllTotal();
+  const total = view === "waiting" ? standinQueueCount() : standinAllTotal();
   const matched = standinMessagesMatched(view);
   const matchedTotal = standinMatchedTotal(view, matched);
   if (keep) {
@@ -4247,8 +4340,8 @@ function renderStandinMessages(keep = true) {
   if (focused) standinRowButtons().find((b) => b.dataset.id === focused)?.focus();
   $("#standin-messages-status").textContent = standinMessagesStatus(view, total, matchedTotal, shown.length, filtered);
   const left = matchedTotal - shown.length;
-  more.hidden = left <= 0;
-  more.textContent = `Show ${Math.min(left, STANDIN_LOG_PAGE)} more`;
+  more.hidden = left <= 0 && !standinPageLeft(view);
+  more.textContent = view === "waiting" ? "Show more" : `Show ${Math.min(left, STANDIN_LOG_PAGE)} more`;
   renderStandinReader();
 }
 
@@ -4257,14 +4350,23 @@ function renderStandinLog() {
   renderStandinMessages();
 }
 
-/// Show N more: the list's next rows, the log's next page read first when the rows read are
-/// all shown (#3182).
+/// Show more: read the next page once all the rows already read are shown.
 async function standinShowMore() {
-  standinState.logShown += STANDIN_LOG_PAGE;
-  if ((standinState.view ?? "all") !== "waiting" && standinMessagesMatched().length < standinState.logShown) {
-    await standinLogMore();
+  const view = standinState.view;
+  const shown = standinState.logShown + STANDIN_LOG_PAGE;
+  if (standinMessagesMatched().length < shown && standinPageLeft(view)) {
+    const more = $("#standin-messages-more");
+    if (buttonBusy(more)) return false;
+    const restore = markBusy(more, "Loading…");
+    try {
+      if (!await standinMore(view) || view !== standinState.view) return false;
+    } finally {
+      restore();
+    }
   }
+  standinState.logShown = shown;
   renderStandinMessages();
+  return true;
 }
 
 /// Whether the card is narrow enough that the reading pane takes the list's place.
@@ -4280,7 +4382,7 @@ function standinSelect(id, focus = false) {
   const workspace = $("#standin-workspace");
   if (!workspace.hasAttribute("data-reading")) standinState.listScroll = $("#standin-messages-pane").scrollTop ?? 0;
   workspace.setAttribute("data-reading", "");
-  const read = standinWaits(id) ? null : standinReadDetail(id);
+  const read = standinReadDetail(id);
   if (standinState.selected !== id) {
     standinState.selected = id;
     standinMarkRows();
@@ -4306,8 +4408,11 @@ function standinBack() {
 async function standinStep(step) {
   let matched = standinMessagesMatched();
   const at = matched.findIndex((entry) => entry.id === standinState.selected);
-  if (at >= 0 && !matched[at + step] && step > 0 && (standinState.view ?? "all") !== "waiting" && (await standinLogMore())) {
+  const { view, selected } = standinState;
+  if (at >= 0 && !matched[at + step] && step > 0 && (await standinMore(view))) {
+    if (view !== standinState.view || selected !== standinState.selected) return;
     matched = standinMessagesMatched();
+    renderStandinMessages();
   }
   const next = matched[at + step];
   if (at < 0 || !next) return;
@@ -4342,12 +4447,13 @@ function renderStandinReader() {
   const { queue } = standinState;
   const data = standinState.log;
   let id = standinState.selected;
-  const waiting = id ? (queue ?? []).find((entry) => entry.id === id) : null;
+  const waiting = id ? standinWaitingRow(id) : null;
   const row = id ? standinLogged(id) : null;
   // A row the log's pages hold only in summary shows once it is read in full, and one read in
   // full that left the rows read (a search) shows as read until a read says it left the log
   // (#3182).
-  const logged = !id ? null : row ? standinDetail(id) : standinState.details.get(id)?.entry ?? null;
+  const partial = standinPageLeft("all") || standinState.logPath !== standinLogPath("", []);
+  const logged = !id ? null : row || waiting ? standinDetail(id) : partial ? standinState.details.get(id)?.entry : null;
   const listed = Boolean(row || logged || (id && standinState.detailReads.has(id)));
   // A message that left the log with a reply to it still being written shows as the reply
   // last knew it, nothing of it sendable, until the reply is discarded.
@@ -4362,7 +4468,7 @@ function renderStandinReader() {
   const at = matched.findIndex((entry) => entry.id === id);
   const view = standinState.view ?? "all";
   // Next message reads the log's next page past the rows read (#3182).
-  const more = view !== "waiting" && standinLogLeft();
+  const more = standinPageLeft(view);
   $("#standin-reader-h").textContent = !id ? "No message picked"
     : at < 0 ? "A message the list doesn't show" : `Message ${at + 1} of ${standinMatchedTotal(view, matched)}`;
   $("#standin-reader-prev").disabled = at <= 0;
@@ -4379,8 +4485,8 @@ function renderStandinReader() {
   const typed = body.querySelector(".standin-compose textarea");
   const typedScroll = typed?.scrollTop ?? 0;
   // The queue's entry is the log's with what waiting adds (where an answer goes, the draft).
-  const entry = waiting ?? logged ?? orphan;
-  const parts = entry ? [standinMessageCard(entry, Boolean(waiting), Boolean(row || logged), data)]
+  const entry = logged ?? orphan;
+  const parts = entry ? [standinMessageCard(entry, Boolean(waiting), Boolean(row || (!waiting && logged)), data)]
     : [el("p", { class: "muted small", text: !id ? "Pick a message in the list to read it here." : standinDetailError(id) ?? "Loading…" })];
   standinKeepQuestionFocus(body, () => body.replaceChildren(...parts));
   body.dataset.id = id ?? "";
@@ -4602,7 +4708,7 @@ async function standinGrade() {
     standinShowError(form, err, "#standin-grade-error", STANDIN_GRADE_FIELDS);
     return;
   }
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   standinLogReplace(answer.graded);
   renderStandinQueue();
   standinGrading.after = standinQueueNext(before, entry.id);
@@ -4638,18 +4744,65 @@ function standinReactionWords(reaction) {
   return `${emoji} (${means}), ${what}; it fits as ${reaction.why}${dismissed}.`;
 }
 
+// The paged queue has a separate list of suggested reactions. Read it only on its jump,
+// then follow its collection events while the card shows.
+async function standinReadReactions(more = false) {
+  if (!readWhenShown("standin-reactions", standinCard(), standinReadReactions, true)) return;
+  const path = `${STANDIN_QUEUE}&list=reactions`;
+  const error = $("#standin-reactions-error");
+  const page = standinState.reactionPage;
+  try {
+    let answer;
+    if (more) {
+      if (!page?.next) return;
+      const next = await keptPage(path, `${path}&cursor=${encodeURIComponent(page.next)}`);
+      if (page !== standinState.reactionPage) return;
+      answer = keptAppend(path, "reactions", next.items, standinOldestFirst);
+      standinState.reactionPage = next;
+    } else {
+      answer = await readKept(path, {
+        list: "reactions", order: standinOldestFirst, reread: standinReadReactions,
+        whole: (first) => {
+          standinState.reactionPage = first;
+          return first;
+        },
+      });
+    }
+    standinState.reactions = answer.reactions;
+    error.textContent = "";
+    renderStandinReactions();
+  } catch (err) {
+    error.textContent = `Couldn't read suggested reactions: ${err.message}`;
+  }
+}
+
 /// The reactions the stand-in suggested for questions that mention you, under Waiting for
 /// you until you dismiss them: who asked, when and where, the question, and the reaction with
 /// what it means and why it fits, or why it wasn't added. Nothing shows while none waits.
 function renderStandinReactions() {
   const suggested = standinState.reactions ?? [];
   const list = $("#standin-reactions");
-  $("#standin-reactions-h").hidden = !suggested.length;
-  list.hidden = !suggested.length;
+  const more = Boolean(standinState.reactionPage?.next);
+  $("#standin-reactions-more").hidden = !more;
+  $("#standin-reactions-h").hidden = !suggested.length && !more;
+  list.hidden = !suggested.length && !more;
   const jump = $("#standin-jump-reactions");
-  jump.hidden = !suggested.length;
-  jump.textContent = `Suggested reactions (${suggested.length})`;
-  standinKeepQuestionFocus(list, () => list.replaceChildren(...suggested.map((entry) => {
+  jump.hidden = list.hidden;
+  jump.textContent = `Suggested reactions (${more ? standinState.reactionPage.total : suggested.length})`;
+  standinKeepQuestionFocus(list, () => list.replaceChildren(...suggested.map((row) => {
+    const entry = standinSummary(row) ? standinDetail(row.id) : row;
+    if (!entry?.reaction?.emoji) {
+      const open = el("button", { type: "button", class: "btn small standin-reaction-open", text: "Show message" });
+      open.addEventListener("click", async () => {
+        await standinBusy(open, "Loading…", () => standinReadDetail(row.id));
+        $("#standin-reactions-error").textContent = standinDetailError(row.id) ?? "";
+        const focus = document.activeElement === open;
+        renderStandinReactions();
+        if (focus) list.querySelector(`[data-id="${CSS.escape(row.id)}"] button`)?.focus();
+      });
+      return el("li", { class: "standin-entry", "data-id": row.id },
+        el("p", { text: `${standinAsker(row)} · ${row.reaction.emoji_shown}: ${row.preview}` }), open);
+    }
     const asked = stamp(entry.at_ms);
     const who = entry.asker.name || entry.asker.id;
     const { emoji, means } = standinEmoji(entry.reaction.emoji);
@@ -4685,6 +4838,7 @@ async function standinDismissReaction(entry, button) {
     return;
   }
   standinState.reactions = answer.reactions;
+  standinState.reactionPage = null;
   standinLogReplace(answer.dismissed);
   renderStandinReactions();
   renderStandinMessages();
@@ -5001,13 +5155,43 @@ async function standinGapSource(gap, button) {
   ($("#standin-source-add").disabled ? $("#standin-topic-about") : $("#standin-source-query")).focus();
 }
 
+async function standinReadDigest() {
+  const summary = standinState.digest;
+  if (standinState.digestRead === summary || standinState.digestDetail) return;
+  standinState.digestRead = summary;
+  $("#standin-digest-error").textContent = "";
+  renderStandinDigest();
+  try {
+    const detail = await api("/api/standin/digest");
+    if (standinState.digest !== summary) return;
+    standinState.digestDetail = detail;
+  } catch (err) {
+    if (standinState.digest !== summary) return;
+    standinState.digestOpen = false;
+    $("#standin-digest-error").textContent = `Couldn't read the stand-in's digest: ${err.message}`;
+  } finally {
+    if (standinState.digestRead === summary) {
+      standinState.digestRead = null;
+      renderStandinDigest();
+    }
+  }
+}
+
+function standinToggleDigest() {
+  if (standinState.digestRead === standinState.digest) return;
+  standinState.digestOpen = !standinState.digestOpen;
+  if (standinState.digestOpen && !standinState.digestDetail) return standinReadDigest();
+  renderStandinDigest();
+}
+
 /// The digest of the owner's time away: counts by decision, how it did in each place, what
 /// was answered, the messages that still wait, the knowledge gaps, failed posts, the times the
 /// agent wasn't running and the days the stand-in's Work IQ budget was spent. Where it goes
 /// shows below it.
 function renderStandinDigest() {
-  const data = standinState.digest;
+  const data = standinState.digestOpen && standinState.digestDetail ? standinState.digestDetail : standinState.digest;
   if (!data) return;
+  const focused = document.activeElement?.id === "standin-digest-toggle";
   const digest = data.digest;
   const parts = [];
   if (!digest) {
@@ -5015,27 +5199,26 @@ function renderStandinDigest() {
   } else {
     const c = digest.counts;
     const clarified = c.clarified ?? 0;
+    const waiting = digest.waiting_count ?? digest.waiting.length;
     const total = c.answered + c.taken + c.skipped + clarified;
     const asked = clarified ? `, ${clarified} ${clarified === 1 ? "clarifying question" : "clarifying questions"} asked` : "";
     parts.push(el("p", { class: "muted small", text: `${STANDIN_DIGEST_PERIOD[data.period] ?? ""}, from ${stamp(digest.from)} to ${stamp(digest.to)}.` }));
     parts.push(el("p", {
       text: total
-        ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped${asked}. ${digest.waiting.length} still ${digest.waiting.length === 1 ? "waits" : "wait"} for you.`
+        ? `${total} ${total === 1 ? "question" : "questions"}: ${c.answered} answered, ${c.taken} ${c.taken === 1 ? "message" : "messages"} taken, ${c.skipped} skipped${asked}. ${waiting} still ${waiting === 1 ? "waits" : "wait"} for you.`
         : "No questions.",
     }));
-    parts.push(...standinDigestList("By place", (digest.places ?? []).map(standinDigestPlace)));
-    parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item, null, true))));
-    parts.push(...standinDigestList("Taken messages that still wait for you", digest.waiting.map((item) => standinDigestItem(item))));
-    parts.push(...standinDigestGaps(digest.gaps ?? []));
-    parts.push(...standinDigestList("Replies whose post failed (never retried)", digest.failed.map((item) =>
-      standinDigestItem(item, `Failed ${stamp(item.failed_at)}: ${item.error}`))));
-    parts.push(...standinDigestList("Reactions to questions that mention you", (digest.reactions ?? []).map((item) =>
-      standinDigestItem(item, `Reaction: ${standinReactionWords(item.reaction)}`))));
-    const stops = digest.not_running.map((gap) => el("li", { text: `${stamp(gap.from)} to ${stamp(gap.to)}` }));
-    if (digest.not_running_since) stops.push(el("li", { text: `Since ${stamp(digest.not_running_since)}: no poll has come since` }));
-    parts.push(...standinDigestList("The agent wasn't running when polls were due (its machine off or asleep), so nothing was answered", stops));
-    parts.push(...standinDigestList("The stand-in's daily Work IQ budget was spent, so polling paused until midnight",
-      digest.budget_spent.map((at) => el("li", { text: stamp(at) }))));
+    if (standinState.digest.summary) {
+      const busy = standinState.digestRead === standinState.digest;
+      const toggle = el("button", {
+        id: "standin-digest-toggle", type: "button", class: "btn small",
+        "aria-expanded": String(standinState.digestOpen), "aria-disabled": String(busy),
+        text: busy ? "Loading…" : standinState.digestOpen ? "Hide details" : "Show details",
+      });
+      toggle.addEventListener("click", standinToggleDigest);
+      parts.push(toggle);
+    }
+    if (!data.summary) standinDigestDetails(digest, parts);
   }
   const goes = data.notices?.to === "mail"
     ? `When you are back, it goes by mail to ${data.notices.address ?? "your own address"}, in full`
@@ -5046,6 +5229,23 @@ function renderStandinDigest() {
   parts.push(el("p", { class: "muted small", text: `${goes}${data.notices && daily ? ", and each morning while you are away" : ""}.` }));
   parts.push(standinDigestDelivery(data));
   $("#standin-digest").replaceChildren(...parts.filter(Boolean));
+  if (focused) $("#standin-digest-toggle")?.focus();
+}
+
+function standinDigestDetails(digest, parts) {
+  parts.push(...standinDigestList("By place", (digest.places ?? []).map(standinDigestPlace)));
+  parts.push(...standinDigestList("Answered", digest.answered.map((item) => standinDigestItem(item, null, true))));
+  parts.push(...standinDigestList("Taken messages that still wait for you", digest.waiting.map((item) => standinDigestItem(item))));
+  parts.push(...standinDigestGaps(digest.gaps ?? []));
+  parts.push(...standinDigestList("Replies whose post failed (never retried)", digest.failed.map((item) =>
+    standinDigestItem(item, `Failed ${stamp(item.failed_at)}: ${item.error}`))));
+  parts.push(...standinDigestList("Reactions to questions that mention you", (digest.reactions ?? []).map((item) =>
+    standinDigestItem(item, `Reaction: ${standinReactionWords(item.reaction)}`))));
+  const stops = digest.not_running.map((gap) => el("li", { text: `${stamp(gap.from)} to ${stamp(gap.to)}` }));
+  if (digest.not_running_since) stops.push(el("li", { text: `Since ${stamp(digest.not_running_since)}: no poll has come since` }));
+  parts.push(...standinDigestList("The agent wasn't running when polls were due (its machine off or asleep), so nothing was answered", stops));
+  parts.push(...standinDigestList("The stand-in's daily Work IQ budget was spent, so polling paused until midnight",
+    digest.budget_spent.map((at) => el("li", { text: stamp(at) }))));
 }
 
 /// A source of an answer: its title, a link only to an http or https address (opening with
@@ -5096,7 +5296,7 @@ async function standinDone(entry, button) {
   }
   // Another message picked meanwhile keeps the pane and focus.
   const shown = standinState.selected === entry.id;
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   standinLogReplace(answer.done);
   renderStandinQueue();
   if (shown) standinQueueNext(before, entry.id, ".standin-done").focus();
@@ -5107,6 +5307,7 @@ async function standinDone(entry, button) {
 /// its ID. The server leaves out what an entry no longer has (a mark taken off...), so the
 /// queue's entry keeps only what the queue adds to it: why the model gives it no draft.
 function standinLogReplace(changed) {
+  standinState.details.delete(changed.id);
   if (standinState.queue?.some((e) => e.id === changed.id)) {
     standinState.queue = standinState.queue.map((e) => (e.id !== changed.id ? e
       : "no_draft" in changed ? changed : { ...changed, no_draft: e.no_draft }));
@@ -5163,11 +5364,12 @@ async function standinMark(where, entry, mark, value, button, error) {
   }
   const marked = answer.marked;
   standinLogReplace(marked);
-  const digest = standinState.digest?.digest;
+  const field = standinState.digest?.summary ? "digestDetail" : "digest";
+  const digest = standinState[field]?.digest;
   if (digest) {
     const withMark = (items) => items.map((item) => (item.id === marked.id ? { ...item, mark: marked.mark ?? null } : item));
-    standinState.digest = {
-      ...standinState.digest,
+    standinState[field] = {
+      ...standinState[field],
       digest: { ...digest, answered: withMark(digest.answered), waiting: withMark(digest.waiting), failed: withMark(digest.failed) },
     };
   }
@@ -6026,7 +6228,7 @@ async function standinComposeReact(state, button) {
   }
   const shown = standinState.selected === state.id;
   if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   standinLogReplace(answer.entry);
   renderStandinQueue();
   if (shown) standinQueueNext(before, state.id, ".standin-done").focus();
@@ -6054,7 +6256,7 @@ async function standinComposeMarkDone(state, button) {
   }
   const shown = standinState.selected === state.id;
   if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   standinLogReplace(answer.done);
   renderStandinQueue();
   if (shown) standinQueueNext(before, state.id, ".standin-done").focus();
@@ -6124,7 +6326,7 @@ async function standinComposeAnswer(state) {
   const before = standinListedIds();
   const shown = standinState.selected === state.id;
   standinComposers.delete(state.id);
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   standinLogReplace(answer.answered);
   renderStandinQueue();
   if (shown) standinQueueNext(before, state.id, ".standin-answer").focus();
@@ -6229,7 +6431,7 @@ async function standinGapAnswer() {
     if (!STANDIN_GAP_FIELDS[err.body?.field]) $("#standin-gap-submit").focus();
     return;
   }
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   for (const entry of answer.answered) standinLogReplace(entry);
   renderStandinQueue();
   // The digest again: the gap's questions no longer wait.
@@ -6255,7 +6457,7 @@ function standinGapAfter() {
 /// Shows the queue and the log as a change to a draft left them (`answer`: `draft`, the
 /// question's entry as changed, and `queue`, the queue now).
 function standinDraftChanged(answer) {
-  standinState.queue = answer.queue;
+  standinQueueAfter(answer.queue);
   standinLogReplace(answer.draft);
   renderStandinQueue();
 }
@@ -6468,18 +6670,19 @@ async function standinToggle() {
   const listFrom = () => {
     standinState.logShown = STANDIN_LOG_PAGE;
     renderStandinMessages(false);
-    // A search or a filter changed reads its first page from the agent (#3182), while the log
-    // shows (Waiting for you filters the queue it has); a log read before pages, which names
-    // no path, is the whole log unfiltered.
+    // Search the entire collection, including pages that have not been opened.
+    if (standinState.view === "waiting") {
+      if (standinState.queuePath && standinState.queuePath !== standinQueuePath()) return loadStandinLog(["queue"]);
+      return undefined;
+    }
     const shown = standinState.logPath ?? standinLogPath("", []);
-    const logShows = (standinState.view ?? "all") !== "waiting";
-    if (logShows && standinState.log && shown !== standinLogPath()) return loadStandinLog(["log"]);
+    if (standinState.log && shown !== standinLogPath()) return loadStandinLog(["log"]);
     return undefined;
   };
   for (const view of Object.keys(STANDIN_VIEWS)) {
     $(`#standin-view-${view}`).addEventListener("click", () => {
       standinState.view = view;
-      listFrom();
+      return listFrom();
     });
   }
   $("#standin-messages-search").addEventListener("input", listFrom);
@@ -6491,19 +6694,28 @@ async function standinToggle() {
   $("#standin-messages-reset").addEventListener("click", () => {
     $("#standin-messages-search").value = "";
     $("#standin-log-kind").value = "";
-    listFrom();
+    const loading = listFrom();
     $("#standin-messages-search").focus();
+    return loading;
   });
   $("#standin-messages-more").addEventListener("click", async () => {
     const from = standinRowButtons().length;
-    await standinShowMore();
-    (standinRowButtons()[from] ?? $("#standin-messages")).focus();
+    if (await standinShowMore()) (standinRowButtons()[from] ?? $("#standin-messages")).focus();
   });
   $("#standin-messages").addEventListener("keydown", standinRowsKey);
   $("#standin-reader-back").addEventListener("click", standinBack);
   $("#standin-reader-prev").addEventListener("click", () => standinStep(-1));
   $("#standin-reader-next").addEventListener("click", () => standinStep(1));
-  $("#standin-jump-reactions").addEventListener("click", () => $("#standin-reactions").focus());
+  $("#standin-jump-reactions").addEventListener("click", async () => {
+    if (!standinState.reactions) await standinBusy($("#standin-jump-reactions"), "Loading…", () => standinReadReactions());
+    if (standinState.reactions?.length) $("#standin-reactions").focus();
+    else if (standinState.reactions) {
+      toast("No suggested reactions.");
+      $("#standin-messages").focus();
+    }
+  });
+  $("#standin-reactions-more").addEventListener("click", (e) =>
+    standinBusy(e.currentTarget, "Loading…", () => standinReadReactions(true)));
   $("#standin-jump-digest").addEventListener("click", () => $("#standin-digest").focus());
   const gapAnswering = $("#standin-gap-dialog");
   $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());

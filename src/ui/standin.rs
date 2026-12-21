@@ -1241,12 +1241,14 @@ pub(super) fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiErr
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     Ok(queue
         .iter()
-        .map(|entry| {
-            let mut value = entry_of(entry, now);
-            value["no_draft"] = json!(drafting::never(&standin, entry));
-            value
-        })
+        .map(|entry| waiting_entry(&standin, entry, now))
         .collect())
+}
+
+fn waiting_entry(standin: &StandIn, entry: &Entry, now: u64) -> Value {
+    let mut value = entry_of(entry, now);
+    value["no_draft"] = json!(drafting::never(standin, entry));
+    value
 }
 
 /// The questions waiting for the owner, as `proofkin standin queue` lists them: the taken
@@ -1281,14 +1283,18 @@ pub(super) async fn queue_entry(
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
-    let waiting = |entry: &Value| entry["id"] == id.as_str();
-    if let Some(entry) = queue_of(&profile, now)?.into_iter().find(waiting) {
-        return Ok(Json(entry));
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let entries = log::entries(&profile, now, standin.retention_secs(), None)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    if let Some(entry) = entries.iter().find(|entry| entry.id == id) {
+        if entry.waits(now) {
+            return Ok(Json(waiting_entry(&standin, entry, now)));
+        }
+        if entry.reaction.as_ref().is_some_and(|r| r.waits()) {
+            return Ok(Json(entry_of(entry, now)));
+        }
     }
-    match suggested_of(&profile, now)?.into_iter().find(waiting) {
-        Some(entry) => Ok(Json(entry)),
-        None => Err(no_question(&id, "waits for you")),
-    }
+    Err(no_question(&id, "waits for you"))
 }
 
 /// Not found: no question `id` that `is` so.
@@ -1860,22 +1866,41 @@ pub(super) async fn log_entry(
 /// [`digest::View`]), a collection of one item with its version (see [`standin_versions`]):
 /// with `?since=` a version, whether it changed since; with `?since=` a time (a number and a
 /// unit, like `7d`), of that time. Answers whether the daily digest is on and where digests go
-/// too: the profile's sign-off notices, or null for the web UI only.
+/// too: the profile's sign-off notices, or null for the web UI only. With `summary=1` the
+/// card gets the period and counts only; omit it to read the details when opened.
 pub(super) async fn digest_view(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let summary = match query.get("summary").map(String::as_str) {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => return Err(refused("summary", "summary must be true or false")),
+    };
     let profile = s.profile_now();
     match standin_versions::asked(query.get("since"))? {
-        Asked::Version(version) => standin_versions::digest(&s, &profile, version, &headers),
-        Asked::Within(secs) => Ok(Json(digest_of(&profile, Some(secs))?).into_response()),
+        Asked::Version(version) => {
+            standin_versions::digest(&s, &profile, version, summary, &headers)
+        }
+        Asked::Within(secs) => {
+            let mut digest = digest_of(&profile, Some(secs), summary)?;
+            if summary {
+                summarize_digest(&mut digest);
+            }
+            Ok(Json(digest).into_response())
+        }
     }
 }
 
 /// The digest of `profile`'s stand-in now, as [`digest_view`] answers it: of the last `since`
-/// seconds, if given; else of the owner's time away.
-pub(super) fn digest_of(profile: &Profile, since: Option<u64>) -> Result<Value, ApiError> {
+/// seconds, if given; else of the owner's time away. Even for a summary, keep the lists until
+/// the collection has checked for changes, but don't render the full text.
+pub(super) fn digest_of(
+    profile: &Profile,
+    since: Option<u64>,
+    summary: bool,
+) -> Result<Value, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let now = chrono::Local::now().timestamp();
     let view = digest::View::of(profile, now, since, &chrono::Local)
@@ -1883,9 +1908,33 @@ pub(super) fn digest_of(profile: &Profile, since: Option<u64>) -> Result<Value, 
     let mut answer = view.to_json();
     answer["daily"] = json!(standin.digest_daily);
     answer["notices"] = crate::workiq::notice::Setting::of(profile).to_json();
-    let owner = owner_name(profile);
-    answer["shown"] = json!(view.describe(&owner, &profile.name, &chrono::Local));
+    if !summary {
+        let owner = owner_name(profile);
+        answer["shown"] = json!(view.describe(&owner, &profile.name, &chrono::Local));
+    }
     Ok(answer)
+}
+
+/// Keep delivery settings and the last delivery, but no question, place or gap details.
+pub(super) fn summarize_digest(answer: &mut Value) {
+    answer["summary"] = json!(true);
+    let digest = &mut answer["digest"];
+    if !digest.is_null() {
+        let count = |field: &str| digest[field].as_array().map_or(0, Vec::len);
+        *digest = json!({
+            "from": digest["from"],
+            "to": digest["to"],
+            "counts": digest["counts"],
+            "waiting_count": count("waiting"),
+            "failed_count": count("failed"),
+            "reaction_count": count("reactions"),
+            "place_count": count("places"),
+            "gap_count": count("gaps"),
+            "not_running_count": count("not_running"),
+            "not_running_since": digest["not_running_since"],
+            "budget_spent_count": count("budget_spent"),
+        });
+    }
 }
 
 #[cfg(test)]

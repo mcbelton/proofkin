@@ -95,8 +95,8 @@ function developFactoryDraftOf(offer) {
   return offer.kind === "draft" ? offer : (offer.draft ?? {});
 }
 
-/** Draws the open session's suggestion card in the conversation `feed`, after the last of its
- * messages (keyed `keys`) said before it was made, drawn again only when it or what the page is
+/** Draws the open session's suggestion card in the conversation `feed`, after any newer
+ * messages (keyed `keys`), drawn again only when it or what the page is
  * doing with it changes. The focus stays on the control it was on. Returns whether it is new. */
 function developFactoryFeed(feed, session, keys) {
   const key = developFactoryKey(session);
@@ -118,10 +118,7 @@ function developFactoryFeed(feed, session, keys) {
   if (node) node.replaceWith(fresh);
   else {
     const messages = session.messages ?? [];
-    let before = -1;
-    messages.forEach((m, i) => {
-      if ((m.at_ms ?? 0) <= suggestion.at_ms) before = i;
-    });
+    const before = messages.findIndex((m) => (m.at_ms ?? 0) > suggestion.at_ms);
     const after = before >= 0 ? [...feed.children].find((c) => c.getAttribute("data-key") === keys[before]) : null;
     if (after) after.after(fresh);
     else if (before >= 0 || !feed.children.length) feed.append(fresh);
