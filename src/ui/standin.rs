@@ -22,6 +22,8 @@ use axum::response::{IntoResponse, Response};
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
+use super::pages::Page;
+use super::standin_pages;
 use super::standin_versions::{self, Asked};
 use super::{ApiError, AppState, bad_request, internal, versioned};
 use crate::plan::timeout_text;
@@ -1251,14 +1253,50 @@ pub(super) fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiErr
 /// messages not marked done, for at most [`log::QUEUE_DAYS`] days, oldest first; and the
 /// reactions the stand-in suggested for questions that mention the owner, which wait until
 /// the owner dismisses them (`reactions`). A collection with its version (see
-/// [`standin_versions`]): with `?since=` a version, what changed since.
+/// [`standin_versions`]): with `?since=` a version, what changed since. With `limit`,
+/// `cursor`, `q`, `decision` or `list`, a page of one of its lists, each question as its row's
+/// summary (#3182, see [`super::standin_pages`]).
 pub(super) async fn queue_list(
     State(s): State<AppState>,
-    Query(since): Query<versioned::Since>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let since = versioned::Since::of(&query).version()?;
     let profile = s.profile_now();
-    standin_versions::queue(&s, &profile, since.version()?, &headers)
+    match Page::asked(&query, &standin_pages::QUEUE_FILTERS, since)? {
+        Some(page) => {
+            let filters = standin_pages::Filters::of(&query)?;
+            standin_versions::queue_page(&s, &profile, since, (&page, &filters), &headers)
+        }
+        None => standin_versions::queue(&s, &profile, since, &headers),
+    }
+}
+
+/// The question `id` waiting for the owner in full, as `GET /api/standin/queue` lists it
+/// whole (#3182): the message waiting, with why the model gives it no draft (`no_draft`), or
+/// else the question whose suggested reaction waits. Not found when neither waits.
+pub(super) async fn queue_entry(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let waiting = |entry: &Value| entry["id"] == id.as_str();
+    if let Some(entry) = queue_of(&profile, now)?.into_iter().find(waiting) {
+        return Ok(Json(entry));
+    }
+    match suggested_of(&profile, now)?.into_iter().find(waiting) {
+        Some(entry) => Ok(Json(entry)),
+        None => Err(no_question(&id, "waits for you")),
+    }
+}
+
+/// Not found: no question `id` that `is` so.
+fn no_question(id: &str, is: &str) -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": format!("no question {id:?} {is}"), "field": "id" })),
+    )
 }
 
 /// Dismisses the reaction the stand-in suggested for the question `id`, as `proofkin standin
@@ -1753,14 +1791,31 @@ pub(super) async fn log_mark(
 /// The stand-in's log, as `proofkin standin log` gives it but newest first, a collection with
 /// its version (see [`standin_versions`]): with `?since=` a version, what changed since; with
 /// `?since=` a time (a number and a unit, like `2d`), only the questions asked within that
-/// time. Answers the retention period and how long a taken message may wait too.
+/// time. Answers the retention period and how long a taken message may wait too. With
+/// `limit`, `cursor`, `q` or `decision`, a page of it, each question as its row's summary
+/// (#3182, see [`super::standin_pages`]); not with `?since=` a time.
 pub(super) async fn log_list(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let profile = s.profile_now();
-    let since = match standin_versions::asked(query.get("since"))? {
+    let asked = standin_versions::asked(query.get("since"))?;
+    let version = match asked {
+        Asked::Version(version) => version,
+        Asked::Within(_) => None,
+    };
+    if let Some(page) = Page::asked(&query, &standin_pages::LOG_FILTERS, version)? {
+        if let Asked::Within(_) = asked {
+            return Err(refused(
+                "since",
+                "a page of the log is asked since a version, a whole number, not a time",
+            ));
+        }
+        let filters = standin_pages::Filters::of(&query)?;
+        return standin_versions::log_page(&s, &profile, version, (&page, &filters), &headers);
+    }
+    let since = match asked {
         Asked::Version(version) => {
             return standin_versions::log(&s, &profile, version, &headers);
         }
@@ -1782,6 +1837,23 @@ pub(super) async fn log_list(
         "queue_days": log::QUEUE_DAYS,
     }))
     .into_response())
+}
+
+/// The question `id` of the stand-in's log in full, as `GET /api/standin/log` lists it whole
+/// (#3182). Not found when the log doesn't keep it.
+pub(super) async fn log_entry(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    let now = crate::runs::unix_now();
+    let entries = log::entries(&profile, now, standin.retention_secs(), None)
+        .map_err(|e| internal(format!("{e:#}")))?;
+    match entries.iter().find(|entry| entry.id == id) {
+        Some(entry) => Ok(Json(entry_of(entry, now))),
+        None => Err(no_question(&id, "is in the stand-in's log")),
+    }
 }
 
 /// The digest of the owner's time away, as `proofkin standin digest` gives it (see

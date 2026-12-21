@@ -60,6 +60,7 @@ mod holds;
 pub(super) mod kept;
 pub(super) mod mentions;
 mod never;
+mod pages;
 mod reads;
 mod release;
 mod remember;
@@ -115,6 +116,7 @@ use changes::{
 };
 use github::{LeadGithub, LiveGithub};
 pub(super) use kept::{list_archived, pin, rename, search, set_archived, undelete};
+pub(super) use pages::{message, read};
 use reads::{get_plan, get_run, get_step, lessons, state};
 pub(super) use routes::find as find_session;
 pub(super) use routes::{

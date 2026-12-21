@@ -14,11 +14,15 @@ pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiE
     drop(listed);
     v["seq"] = json!(seq);
     v["me"] = s.me_json();
-    v["feed"] = {
+    let (feed, pruned) = {
         let mut feed = s.feed.lock().unwrap();
-        listing.prune_ignored_refusals(&mut feed);
-        json!(*feed)
+        let pruned = listing.prune_ignored_refusals(&mut feed, &s.feed_changes);
+        (json!(*feed), pruned)
     };
+    v["feed"] = feed;
+    if let Some(event) = pruned {
+        s.send(event);
+    }
     v["tasks"] = json!(tasks);
     v["approvals"] = approvals_json(&s);
     // The run lists can read every saved run (#3364): off the async workers.

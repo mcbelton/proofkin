@@ -4082,9 +4082,9 @@ async fn runs_stats_answer_what_the_clis_json_prints_with_the_runs_views_access(
 }
 
 /// #3180: with 1,000 kept runs, `GET /api/runs?limit=20` answers the newest 20 within 100 ms,
-/// from the runs' index rather than a read of every record, with the total of them all; and
-/// without a limit it still answers every run, newest first. A run saved after the server
-/// started is listed too.
+/// from the runs' index rather than a read of every record, with the total of them all, as the
+/// rows the list shows (#3182); and without a limit it still answers every run, whole, newest
+/// first. A run saved after the server started is listed too.
 #[tokio::test]
 async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
     use proofkin::plan::{Plan, StepState};
@@ -4133,6 +4133,16 @@ async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
         (first["total"].clone(), first["next"].clone()),
         (json!(1000), json!("run-0981"))
     );
+    // #3182: a page asked for with a limit has the rows the list shows, and the index's version.
+    assert!(first["version"].is_u64(), "{first}");
+    assert_eq!(first["limit"], 20);
+    assert!(first["runs"][0].get("state").is_none(), "{first}");
+    assert!(first.get("run_links").is_none(), "{first}");
+    // `cursor`, as every paged list names it, pages as `before` does.
+    let (by_cursor, _) = get("/api/runs?limit=20&cursor=run-0981").await;
+    let (by_before, _) = get("/api/runs?limit=20&before=run-0981").await;
+    assert_eq!(ids(&by_cursor), ids(&by_before));
+    assert_eq!(ids(&by_cursor)[0], "run-0980");
     // The fastest of a few, so a busy test machine's pause alone doesn't fail it.
     let mut fastest = Duration::MAX;
     for _ in 0..5 {
@@ -4151,6 +4161,9 @@ async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
         ("run-1001", "run-0001")
     );
     assert_eq!(all["next"], Value::Null);
+    // Without a limit, the answer is as it was: whole runs, and the run lists.
+    assert!(all["runs"][0].get("state").is_some(), "{}", all["runs"][0]);
+    assert!(all.get("run_links").is_some());
     agent.shutdown().await;
 }
 
