@@ -123,6 +123,16 @@ async function cases() {
   await fixing;
   assert.equal(scope.stepRetryRequests.size, 0);
   assert.equal(stepRetryChoice(review, null, state.runs).kind, "resumed");
+
+  // A stopped step whose saved run is past the pages of runs read (#3505): the state's
+  // saved_runs has it, so the page knows it once and offers Try again; without it, it doesn't.
+  const older = { plan: 5, step: "ship", status: "failed", run: "older" };
+  scope.state = { runs: [{ id: "new" }], runLinks: [{ id: "new", resumes: "x" }], savedRuns: ["new", "older"] };
+  assert.deepEqual([...scope.runsKnown().map((r) => r.id)], ["new", "new", "older"]);
+  assert.deepEqual(choice(older, null, scope.runsKnown()), { kind: "resume", url: "/api/runs/older/resume", body: {} });
+  scope.state = { runs: [], savedRuns: [] };
+  assert.match(choice(older, null, scope.runsKnown()).reason, /no saved record/);
+  scope.state = state;
   console.log("ok: step retry choices, loading and resumed links follow the run's state");
 }
 cases().catch((err) => {

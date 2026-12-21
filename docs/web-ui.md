@@ -2685,8 +2685,10 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
 ([#3505](https://github.com/mcbelton/proofkin/issues/3505).)
 
 - **`GET /api/state`'s tasks are summaries.** Each task is what its card shows: its id, title,
-  state, times, the peer and folder, and the counts the card displays. A task's **output and
-  prompt** are left out, and are read when the task opens, with `GET /api/tasks/{id}`, which
+  state, times, the peer and folder, and the counts the card displays. A plan step keeps what
+  the plan's graph, table and Timeline draw from its step card (its model and effort, waits,
+  checks, failure and where it was placed). A task's **output and prompt** and a step's
+  activity log are left out, and are read when the task opens, with `GET /api/tasks/{id}`, which
   needs the page's token as the rest of the API does. The page reads it once per opening. With
   500 tasks in the performance fixture, the summaries weigh under 300 KB. On refresh the
   page sends `?since=` and the last `ETag`. It merges added and changed summaries and
@@ -2810,8 +2812,14 @@ messages, 2,000 runs and a 2,000-message Lead conversation). The rules the page 
 - **Evidence runs read one page.** Scrolling the card into view reads `GET /api/runs?limit=20`
   once, without reading all the runs first. The run links still come with `/api/state`.
   When runs change while the card shows, `&lists=true` refreshes the links with the page.
+  Both also say which runs of stopped steps are saved (`saved_runs`), so a failed step's
+  Try again doesn't wait for that run's page. Performance asks
+  `GET /api/runs/stats?saved=true`, whose `saved_runs` gives the title of each saved run it
+  lists or says one resumes, for its evidence links.
 - **Lead and the stand-in read pages and summaries.** A Lead conversation's newest messages
-  come first, in pages of `limit` with `cursor` for the earlier ones. The stand-in's queue
+  come first, in pages of `limit` with `cursor` for the earlier ones. A change's answer
+  (a message sent, a cancel, a new mode) has the whole conversation: the open page keeps its
+  messages and is read again. The stand-in's queue
   comes in pages, and its digest as a summary, each with its details read when opened.
 
 The budget for the first view is **15 requests and 300 KB, at today's volume and at 10

@@ -67,6 +67,11 @@ pub(super) struct StatsQuery {
     /// Only the runs of the plan with this ID.
     #[serde(default)]
     plan: Option<String>,
+    /// Also answer `saved_runs`: of the runs the stats list or say they resume, each saved
+    /// evidence run's title by its ID, which the page opens (#3505). Without it, the answer is
+    /// what the command prints.
+    #[serde(default)]
+    saved: Option<String>,
 }
 
 /// Where this boss's plan runs' time and premium requests went, from their ledgers (#2267):
@@ -76,14 +81,33 @@ pub(super) struct StatsQuery {
 pub(super) async fn runs_stats(
     State(s): State<AppState>,
     Query(query): Query<StatsQuery>,
-) -> Result<Json<crate::run_stats::Stats>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let (since, plan) = (query.since.as_deref(), query.plan.as_deref());
     let filter = crate::run_stats::Filter::of_query(since, plan).map_err(bad_request)?;
     let dir = s.info.profile.runs_dir();
-    tokio::task::spawn_blocking(move || crate::run_stats::gather(&dir, &filter))
-        .await
-        .map(Json)
-        .map_err(internal)
+    let saved = query.saved.is_some();
+    tokio::task::spawn_blocking(move || {
+        let stats = crate::run_stats::gather(&dir, &filter);
+        let mut body = json!(stats);
+        if saved {
+            let wanted: HashSet<&str> = stats
+                .runs
+                .iter()
+                .flat_map(|run| std::iter::once(run.run.as_str()).chain(run.resumes.as_deref()))
+                .collect();
+            let runs = s.runs_index.runs();
+            let titles: BTreeMap<&str, &str> = runs
+                .iter()
+                .filter(|run| wanted.contains(run.id.as_str()))
+                .map(|run| (run.id.as_str(), run.title.as_str()))
+                .collect();
+            body["saved_runs"] = json!(titles);
+        }
+        body
+    })
+    .await
+    .map(Json)
+    .map_err(internal)
 }
 
 #[derive(Serialize)]
@@ -237,13 +261,17 @@ fn listed_runs(
     with_run_lists(s, resuming, body)
 }
 
-/// What the task cards need besides the saved runs. It blocks.
+/// What the task cards need besides the saved runs: with the run lists, which of the stopped
+/// tasks' runs are saved (`saved_runs`), whichever pages of runs the page read. It blocks.
 fn with_run_lists(s: &Shared, resuming: Vec<ResumingRun>, mut body: Value) -> Value {
-    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
+    let profile = s.profile_now();
+    let (links, auto_resumes, superseded) = s.run_lists(&profile);
+    let stopped = Shared::stopped_task_runs(&s.tasks.lock().unwrap());
     body["resuming"] = json!(resuming);
     body["run_links"] = links;
     body["auto_resumes"] = auto_resumes;
     body["run_superseded"] = superseded;
+    body["saved_runs"] = s.saved_runs(&profile, stopped.iter().map(String::as_str));
     body
 }
 

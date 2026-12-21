@@ -1078,6 +1078,9 @@ struct ReadRunLists {
     auto_resumes: Vec<crate::resume::automatic::PendingResume>,
     /// The saved runs a later plan superseded, each with that plan (see [`superseded_list`]).
     superseded: Vec<Value>,
+    /// Every saved run's ID, so a task card can tell its run is saved without the page reading
+    /// every run (see [`Shared::saved_runs`]).
+    saved: HashSet<String>,
 }
 
 /// Each saved run that a later plan superseded, whole or in part, as `found` says (#2785,
@@ -1161,6 +1164,7 @@ impl RunLists {
             links,
             auto_resumes,
             superseded: superseded_list(superseded),
+            saved: named().map(|run| run.summary.id.clone()).collect(),
         });
         let mut kept = self.kept.lock().unwrap();
         if kept.changes == changes {
@@ -1724,6 +1728,28 @@ impl Shared {
             json!(lists.auto_resumes)
         };
         (json!(lists.links), auto_resumes, json!(lists.superseded))
+    }
+
+    /// The saved runs among `runs`, in order and once each, from the runs index as
+    /// [`Shared::run_lists`] reads it. A failed or cancelled step offers Try again only when its
+    /// run is saved, and the page reads the saved runs a page at a time (#3505).
+    fn saved_runs<'a>(&self, profile: &Profile, runs: impl IntoIterator<Item = &'a str>) -> Value {
+        let lists = self.run_lists.now(profile);
+        let saved: BTreeSet<&str> = runs
+            .into_iter()
+            .filter(|id| lists.saved.contains(*id))
+            .collect();
+        json!(saved)
+    }
+
+    /// The runs of the tasks [`Shared::saved_runs`] is asked about: the failed or cancelled
+    /// ones', whose cards offer to resume them.
+    fn stopped_task_runs(tasks: &[TaskView]) -> BTreeSet<String> {
+        tasks
+            .iter()
+            .filter(|t| matches!(t.status, "failed" | "cancelled"))
+            .filter_map(|t| t.run.clone())
+            .collect()
     }
 
     fn publish_peers(&self, changed_only: bool) {

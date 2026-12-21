@@ -2679,7 +2679,9 @@ on the last page) and `limit`, with the log's `retention` and `queue_days`, or t
 the question on one line (`preview`, 200 characters at most), whether it is a practice answer
 (`practice`) not graded yet (`to_grade`), whether the stand-in's draft waits for the owner
 (`held`), its posting's `result` (`posting`), its suggested reaction's `emoji_shown` and
-`waits` (`reaction`), and in the queue `no_draft`. The question, its formatting, the reasons,
+`waits` (`reaction`), its revision (`rev`, which changes with anything in the question's own
+read, such as the answers a draft's questions kept, so the page reads that again), and in the
+queue `no_draft`. The question, its formatting, the reasons,
 the model's use, the drafts and the answers are in `GET /api/standin/log/{id}` (the log's
 entry in full, as the whole log gives it) and `GET /api/standin/queue/{id}` (the question
 waiting for the owner in full, with `no_draft`, or the one whose suggested reaction waits), each

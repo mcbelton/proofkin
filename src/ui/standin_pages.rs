@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::ApiError;
 use super::pages::{Page, filter, keeps, preview};
 use super::standin::refused;
+use super::standin_versions::key;
 
 /// The log's filters.
 pub(super) const LOG_FILTERS: [&str; 1] = ["decision"];
@@ -105,9 +106,10 @@ fn searched(entry: &Value) -> Vec<&str> {
 /// one line (`preview`); whether it is a practice answer (`practice`) and one not graded yet
 /// (`to_grade`); whether a draft of the stand-in's waits for the owner (`held`); its posting's
 /// `result` alone (`posting`); its suggested reaction's emoji and whether it waits
-/// (`reaction`); and in the queue, why the model gives it no draft (`no_draft`). The question
-/// and its formatting, the reasons, the model's use, the drafts and the answers are in the
-/// question's own read.
+/// (`reaction`); its revision (`rev`), which changes with anything in the question's own read, so
+/// a page that kept that read reads it again; and in the queue, why the model gives it no draft
+/// (`no_draft`). The question and its formatting, the reasons, the model's use, the drafts and
+/// the answers are in the question's own read.
 pub(super) fn summary(entry: &Value) -> Value {
     let question = entry["question_shown"]
         .as_str()
@@ -141,9 +143,42 @@ pub(super) fn summary(entry: &Value) -> Value {
         } else {
             json!({ "emoji_shown": reaction["emoji_shown"], "waits": reaction["waits"] })
         },
+        "rev": format!("{:016x}", key(entry)),
     });
     if let Some(no_draft) = entry.get("no_draft") {
         row["no_draft"] = no_draft.clone();
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change to what only a question's own read shows (the questions a draft asks the owner
+    /// and the answers kept) changes its row's revision, so a page that kept that read reads it
+    /// again (#3505); the same entry keeps it.
+    #[test]
+    fn a_rows_revision_follows_what_only_its_own_read_shows() {
+        let entry = json!({
+            "id": "q1", "at_ms": 10, "asker": { "id": "u1", "name": "Ann" },
+            "question": "Can it ship?", "decision": "answer-candidate", "waits": true,
+            "questions": [{ "question": "Which release?", "from": "draft" }],
+            "kept_answers": [],
+        });
+        let mut answered = entry.clone();
+        answered["kept_answers"] = json!([{ "question": "Which release?", "answer": "0.57" }]);
+        let (row, again, changed) = (summary(&entry), summary(&entry.clone()), summary(&answered));
+        assert_eq!(row, again);
+        assert_ne!(row["rev"], changed["rev"]);
+        let without_rev = |mut row: Value| {
+            row.as_object_mut().unwrap().remove("rev");
+            row
+        };
+        assert_eq!(
+            without_rev(row),
+            without_rev(changed),
+            "only the revision says so"
+        );
+    }
 }

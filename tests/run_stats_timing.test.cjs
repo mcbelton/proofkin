@@ -66,4 +66,14 @@ assert.equal(all(bare, "table").length, 0);
 const newer = runStatsTiming({ attempts: 1, model_ms: MIN, kinds: [{ kind: "web_search", calls: 1, ms: 1_000 }] });
 assert.deepEqual(all(newer, "tbody")[0].children.map((row) => text(row.children[0])), ["Web search"]);
 
+// A run the stats say is saved (their saved_runs, #3505) opens in the page with its title,
+// whether or not the runs card read its page; one the page read does too, and a run going
+// or gone doesn't.
+vm.runInContext(statement("const runStats ="), context);
+const saved = vm.runInContext("({ runStats, runStatsSaved, runStatsTitle })", context);
+context.state = { runs: [{ id: "read", title: "Read run", started_unix: 1 }, { id: "going", resumes: "read" }] };
+saved.runStats.shown = { saved_runs: { older: "Older run" } };
+assert.deepEqual(["older", "read", "going", "gone"].map((id) => saved.runStatsSaved(id)), [true, true, false, false]);
+assert.deepEqual(["older", "read"].map((id) => saved.runStatsTitle(id)), ["Older run", "Read run"]);
+
 console.log("ok: run stats timing");

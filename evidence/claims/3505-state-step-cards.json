@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "UI-STATE-STEP-CARDS-3505",
+      "area": "web ui",
+      "claim": "A plan step's summary in GET /api/state keeps what the plan's graph, table and Timeline draw from its step card (its model and effort, waits, failure, not-affected checks and where it was placed); only its activity log is left for the task's detail read (#3505).",
+      "tests": [
+        "lib::ui::live::the_state_keeps_a_steps_plan_view_card_but_not_its_activity_log"
+      ]
+    },
+    {
+      "id": "UI-SAVED-RUNS-3505",
+      "area": "web ui",
+      "claim": "GET /api/state and GET /api/runs?lists=true say which of the stopped steps' runs are saved evidence runs, and GET /api/runs/stats?saved=true gives the saved runs' titles of the runs it lists, so Try again and Performance's evidence links don't depend on which pages of runs were read (#3505).",
+      "tests": [
+        "lib::ui::live::the_state_and_the_stats_say_which_runs_are_saved_beyond_the_pages_read"
+      ]
+    },
+    {
+      "id": "UI-STANDIN-ROW-REV-3505",
+      "area": "web ui",
+      "claim": "A stand-in log or queue row's summary carries a revision that changes with anything only the question's own read shows, such as the answers a draft's questions kept, so a page reads that question again (#3505).",
+      "tests": [
+        "lib::ui::standin_pages::a_rows_revision_follows_what_only_its_own_read_shows"
+      ]
+    }
+  ]
+}

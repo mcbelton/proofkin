@@ -278,6 +278,7 @@ async function loadState() {
       ...(paused ? {} : {
         feed: s.feed, feedNext: s.feed_page?.next ?? null, tasks: s.tasks,
         runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
+        savedRuns: s.saved_runs ?? [],
       }),
       ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],

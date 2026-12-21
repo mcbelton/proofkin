@@ -1233,6 +1233,20 @@ async function pageCases() {
     `${path}?limit=20`, `${path}?limit=20&cursor=a%2Bb`, `${path}/messages/2`,
   ]);
 
+  // A change's answer (a cancel's, say) has the whole conversation: the feed keeps its page
+  // and the message shown whole, then reads the page again.
+  routes[`GET ${path}?limit=20`] = () => ({ body: view({ limit: 20, total: 4, next: null, mode: "ask_first",
+    messages: [owner("Stop", 400, { at: 3 }), latest, lead("Second", 200, { at: 1 }), owner("First", 100, { at: 0 })] }) });
+  const changed = requests.length;
+  const showing = D.developShow(view({ mode: "ask_first",
+    messages: [owner("First", 100), lead("Second", 200), owner("Preview in full", 300), owner("Stop", 400)] }));
+  assert.deepEqual(texts(), ["Preview in full", "Second", "First"], "the page shown, not the whole conversation");
+  assert.equal(D.developState.open.mode, "ask_first");
+  await showing;
+  assert.deepEqual(requests.slice(changed).map((r) => r.path), [`${path}?limit=20`]);
+  assert.deepEqual(texts(), ["Stop", "Preview in full", "Second", "First"]);
+  assert.ok($("#develop-message-3") && $("#develop-message-2").getAttribute("aria-expanded") === "true");
+
   // A live update that cannot fit the earlier pages in the server's limit keeps them
   // and their cursor, even when a new message arrives.
   const messages = Array.from({ length: 125 }, (_, at) => lead(`Message ${at}`, at, { at }));

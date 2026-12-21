@@ -962,9 +962,10 @@ function keepRunLists(runs, res) {
   const links = res ? res.run_links ?? [] : state.runLinks ?? [];
   const pending = res ? res.auto_resumes ?? [] : state.autoResumes ?? [];
   const superseded = res ? res.run_superseded ?? [] : state.runSuperseded ?? [];
-  const changed = JSON.stringify([runs, links, pending, superseded])
-    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? []]);
-  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded });
+  const saved = res ? res.saved_runs ?? [] : state.savedRuns ?? [];
+  const changed = JSON.stringify([runs, links, pending, superseded, saved])
+    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? [], state.savedRuns ?? []]);
+  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded, savedRuns: saved });
   if (changed) renderTasks();
 }
 
@@ -1055,7 +1056,9 @@ async function loadRunStats(filter) {
   const query = new URLSearchParams();
   if (filter.since) query.set("since", filter.since);
   if (filter.plan) query.set("plan", filter.plan);
-  const path = `/api/runs/stats${query.toString() ? `?${query}` : ""}`;
+  // Which of its runs are saved, whether or not the runs card read their page (#3505).
+  query.set("saved", "true");
+  const path = `/api/runs/stats?${query}`;
   const error = $("#run-stats-error");
   error.textContent = "";
   for (const id of ["#run-stats-since", "#run-stats-plan"]) $(id).removeAttribute("aria-invalid");
@@ -1177,9 +1180,17 @@ function runStatsSkipped(skipped) {
     el("ul", {}, ...skipped.map((s) => el("li", {}, "Run ", el("span", { class: "mono whole-word", text: s.run }), ...wholeWords(`: ${s.why}`)))));
 }
 
-/** Whether run `id` is a saved evidence run the page lists, which opens in the page. */
+/** Whether run `id` is a saved evidence run, which opens in the page: one the page read, or one
+ * the shown stats say is saved (their `saved_runs`). */
 function runStatsSaved(id) {
-  return (state.runs ?? []).some((r) => r.id === id && typeof r.started_unix === "number");
+  return Object.hasOwn(runStats.shown?.saved_runs ?? {}, id)
+    || (state.runs ?? []).some((r) => r.id === id && typeof r.started_unix === "number");
+}
+
+/** Saved run `id`'s title, as the shown stats or the runs read have it. */
+function runStatsTitle(id) {
+  const saved = runStats.shown?.saved_runs ?? {};
+  return (Object.hasOwn(saved, id) ? saved[id] : null) || state.runs?.find((r) => r.id === id)?.title || null;
 }
 
 /** Run `run` of the stats, the `i`th: its plan and id, with its evidence run to open when it is
@@ -1188,7 +1199,7 @@ function runStatsSaved(id) {
 function runStatsRunNode(run, i) {
   const id = `run-stats-run-${i}`;
   const saved = runStatsSaved(run.run);
-  const title = saved ? state.runs.find((r) => r.id === run.run)?.title : null;
+  const title = saved ? runStatsTitle(run.run) : null;
   const runId = (text) => el("span", { class: "mono whole-word", text });
   const meta = [];
   if (run.issue) meta.push(...wholeWords(run.issue), " · ");

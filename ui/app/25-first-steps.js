@@ -457,9 +457,12 @@ async function mergeAsOwner(t) {
 
 /** The evidence runs the page knows of: those read, then the run links of GET /api/state, which
  * say which runs resume which while the runs, read as their section comes into view, aren't read
- * yet (#3182). */
+ * yet (#3182), then the stopped tasks' saved runs (`saved_runs`) the pages read don't have
+ * (#3505). */
 function runsKnown() {
-  return [...(state.runs ?? []), ...(state.runLinks ?? [])];
+  const known = [...(state.runs ?? []), ...(state.runLinks ?? [])];
+  const ids = new Set(known.map((r) => r.id));
+  return [...known, ...(state.savedRuns ?? []).filter((id) => !ids.has(id)).map((id) => ({ id }))];
 }
 
 /** What a step can do now, or where its run went on. Active resumptions have a plan card

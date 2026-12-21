@@ -830,13 +830,28 @@ async function developOpen(id) {
   }
 }
 
-/** Shows `session` (as the agent answered with it) as the open session. */
+/** Shows `session` (as the agent answered with it) as the open session. A change's answer has
+ * the whole conversation: over a page of it, the session's state shows at once with the
+ * messages shown, and the page is read again (#3182), keeping Show earlier and the messages'
+ * toggles. */
 function developShow(session) {
-  developState.seq++;
+  const seq = ++developState.seq;
   developState.chosen = true;
-  developState.open = session;
+  const shown = developState.open;
+  const paged = session.limit == null && shown?.id === session.id && shown.limit != null;
+  developState.open = paged
+    ? { ...session, messages: shown.messages, total: shown.total, next: shown.next, limit: shown.limit }
+    : session;
   developRemember(session);
   renderDevelop();
+  if (!paged) return null;
+  return developPage(session.id).then((page) => {
+    if (seq !== developState.seq) return;
+    developState.open = page;
+    renderDevelop();
+  }, (err) => {
+    if (seq === developState.seq && !authLost) $("#develop-error").textContent = err.message;
+  });
 }
 
 /** Puts `session` (as the agent answered with it) in the lists that show it: at hand (where a

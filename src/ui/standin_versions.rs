@@ -122,7 +122,9 @@ impl Snapshot {
     }
 }
 
-fn key(value: &Value) -> u64 {
+/// Whether `value` changed: its key (a hash of its JSON), which a row's summary carries as its
+/// revision too.
+pub(super) fn key(value: &Value) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.to_string().hash(&mut hasher);
     hasher.finish()
