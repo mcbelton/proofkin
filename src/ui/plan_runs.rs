@@ -1328,6 +1328,7 @@ async fn run_plan_here(
         moves: moves.clone(),
         retries: retries.clone(),
         fallback_minute: None,
+        clock_look: None,
         notices: crate::plan::notices(
             &shared.info.profile,
             &match &resuming {

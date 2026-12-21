@@ -1891,6 +1891,9 @@ pub struct RunContext {
     /// How long one minute of `move-after=` lasts (none: a minute); tests shorten it.
     #[doc(hidden)]
     pub fallback_minute: Option<Duration>,
+    /// How often a running step's card refreshes its timeout (tests shorten it).
+    #[doc(hidden)]
+    pub clock_look: Option<Duration>,
     /// Where each `approve @me` sign-off is also told in Microsoft 365, when the profile
     /// turned that on (see [`notices`]).
     pub notices: Option<Arc<Notifier>>,
@@ -1908,7 +1911,7 @@ pub struct RunContext {
     /// again with before each is sent (#3048), when it has no `owner_profile`: a team run's,
     /// its leader's profile's, which prepared its plan.
     pub skills: Option<crate::skills::Skills>,
-    /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
+    /// How the boss waits for CI before merging, including unattended pulls (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,
     /// The images its steps carry (#1401), kept with the plan in the profile (see

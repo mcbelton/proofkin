@@ -25,6 +25,7 @@ file.
   python scripts/evidence.py --ids-only  # only check the claim ids (--claims FILE: another file)
   python scripts/evidence.py --no-gates --test-output FILE  # match saved test output
   python scripts/evidence.py --no-gates --test-output A --test-output B  # parts' results
+  python scripts/evidence.py --no-gates --test-list LIST --test-output A --test-output B  # exact split
   python scripts/evidence.py --no-gates --partition count:1/2  # half the tests, no claims
   python scripts/evidence.py --no-gates --partition time:1/3 --times FILE  # a third, by time
   python scripts/evidence.py --no-gates --test-output A --save-times FILE  # record test times
@@ -58,6 +59,7 @@ With --live and PROOFKIN_LIVE_WORKIQ set (cli or hosted), it also runs the live 
 is set: without VAR it is "not run", like every live check without --live.
 """
 import argparse
+from collections import Counter
 import datetime
 import json
 import os
@@ -204,7 +206,7 @@ def binary_target(binary_id):
     return name or kind
 
 
-def parse_junit(text):
+def parse_junit(text, runs=None):
     """({test id: 'ok' | 'FAILED' | 'ignored'}, {test id: its output lines} for each failed
     test, {test id: seconds}) from nextest's JUnit file, with the ids of `parse_tests`."""
     root = ElementTree.fromstring(text)
@@ -213,7 +215,10 @@ def parse_junit(text):
     for suite in suites:
         for case in suite.findall("testcase"):
             name = case.get("name", "")
-            test_id = f"{binary_target(case.get('classname') or suite.get('name', ''))}::{short_name(name)}"
+            binary = case.get("classname") or suite.get("name", "")
+            if runs is not None and case.find("skipped") is None:
+                runs[binary, name] += 1
+            test_id = f"{binary_target(binary)}::{short_name(name)}"
             failure = case.find("failure")
             if failure is None:
                 failure = case.find("error")
@@ -265,18 +270,20 @@ def merge_results(into, part):
         seconds[test_id] = max(secs, seconds.get(test_id, secs))
 
 
-def read_saved_results(paths):
+def read_saved_results(paths, test_list=None):
     """The results in saved `cargo test` outputs or nextest JUnit files `paths`, as parts of the
     tests: ({test id: result}, {test id: output lines}, {test id: seconds}), the runner the
-    report names, and [{file, why}] for each file that couldn't be read."""
+    report names, and [{file, why}] for unreadable files or a split that doesn't match
+    nextest's listing. Check raw binary and test names before shortening them for claims."""
     tests, sections, seconds, unread = {}, {}, {}, []
+    runs = Counter() if test_list else None
     junits = outputs = 0
     for path in paths:
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 saved = f.read()
             if is_junit(saved):
-                part = parse_junit(saved)
+                part = parse_junit(saved, runs)
                 junits += 1
             else:
                 part = (parse_tests(saved), failed_output(saved), {})
@@ -286,6 +293,20 @@ def read_saved_results(paths):
             unread.append({"file": path, "why": why})
             continue
         merge_results((tests, sections, seconds), part)
+    if test_list:
+        try:
+            with open(test_list, encoding="utf-8") as f:
+                expected = Counter(listed_tests(f.read()))
+        except (OSError, ValueError, AttributeError) as e:
+            unread.append({"file": test_list, "why": str(e)})
+        else:
+            if not expected or outputs:
+                unread.append({"file": test_list, "why": "expected a nonempty nextest list and JUnit results"})
+            for reason, difference in [("missing", expected - runs), ("extra or repeated", runs - expected)]:
+                if difference:
+                    binary, name = next(iter(difference))
+                    unread.append({"file": test_list,
+                                   "why": f"{sum(difference.values())} {reason} test(s), first: {binary}::{name}"})
     runners = []
     if junits:
         runners.append("cargo-nextest (saved JUnit file)" if junits == 1
@@ -569,6 +590,9 @@ def main():
                         help="match the claims against this saved `cargo test` output or nextest JUnit file "
                              "instead of running the tests; repeat it for each part's results, as "
                              "--partition's: a test that failed in any part failed")
+    parser.add_argument("--test-list", metavar="FILE",
+                        help="require the JUnit files passed with --test-output to run each test in "
+                             "this `cargo nextest list --message-format json` file exactly once")
     parser.add_argument("--partition", metavar="SPEC",
                         help="run only this part of the tests with cargo-nextest (its --partition, as "
                              "count:1/2, or time:K/N to split them by --times) and match no claims, as "
@@ -598,6 +622,8 @@ def main():
         parser.error("--times goes with --partition time:K/N")
     if args.save_times and not args.test_output:
         parser.error("--save-times goes with --test-output")
+    if args.test_list and not args.test_output:
+        parser.error("--test-list goes with --test-output")
     elsewhere = {}
     for spec in args.gate:
         name, has_result, result = spec.partition("=")
@@ -645,9 +671,9 @@ def main():
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
     seconds, runner, unread, test_out = {}, "cargo test", [], ""
     if args.test_output:
-        (tests, sections, seconds), runner, unread = read_saved_results(args.test_output)
+        (tests, sections, seconds), runner, unread = read_saved_results(args.test_output, args.test_list)
         tests_ok = not unread and not sections and all(s != "FAILED" for s in tests.values())
-        if args.save_times:
+        if args.save_times and not (args.test_list and unread):
             save_times(args.test_output, args.save_times)
     else:
         nextest = None if args.cargo_test else nextest_version()

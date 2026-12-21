@@ -4519,6 +4519,10 @@ fn timed_out_note(results: &[CheckResult]) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/common/check_slots.rs"]
+mod check_slots;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
@@ -6044,7 +6048,7 @@ mod tests {
             let manifest = "[package]\nname = \"round_timeout\"\nversion = \"0.1.0\"\n\
                             edition = \"2021\"\n\n[workspace]\n";
             std::fs::write(dir.join("Cargo.toml"), manifest)?;
-            std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n")?;
+            std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n/started\n")?;
             std::fs::create_dir_all(dir.join("src"))?;
             let lib = format!(
                 "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn added() {{\n        {}\n    }}\n}}\n",
@@ -6056,17 +6060,24 @@ mod tests {
         }
     }
 
-    /// A review round on thread `PRRT_1` of a new pull request worktree of `repo` at `head`,
-    /// whose model is a [`TestAdder`] of `body` and whose only check is `changed`, in folder
-    /// `share` with checks that time out after `timeout`.
-    async fn changed_round(
-        repo: &Path,
-        root: &Path,
-        head: &str,
-        body: &'static str,
-        share: &Share,
-        timeout: Duration,
-    ) -> Result<VerifiedPullTask> {
+    const HANG: &str = r#"std::fs::write("started", "").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(600));"#;
+
+    /// A review round on `PRRT_1` whose only check is `changed`, running the test it added.
+    async fn changed_round(body: &'static str, ci: &[&str]) -> Result<VerifiedPullTask> {
+        let repo = crate::worktree::tests::repo().await;
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let mut share = ci_share(ci);
+        share.path = repo.path().to_owned();
+        assert_eq!(ci_runs_tests(&share, repo.path(), &[]), !ci.is_empty());
         let mut config = crate::agent::tests::local_peer("w1");
         config.executor = Some(Arc::new(TestAdder { body }));
         let (agent, _events) = crate::agent::Agent::bind(config).await.unwrap();
@@ -6086,26 +6097,45 @@ mod tests {
         let signer = SecretKey::generate().public();
         let mut signed = Evidence::new(EvidenceKind::Task, "w1", signer, signer, 1);
         signed.checks = vec![passed_check(crate::spec::CHANGED, "built-in changed")];
-        let wt = Worktree::for_pull_request(repo, root, "p2p/boss/1", head)
+        let wt = Worktree::for_pull_request(repo.path(), &root, "p2p/boss/1", &head)
             .await
             .unwrap();
-        let done = agent
-            .inner
-            .run_pull_task(
-                &SecretKey::generate().public(),
-                7,
-                Access::Full,
-                share,
-                &wt,
-                PullTask::Reviews(&threads),
-                "review round 1 of 3",
-                &signed,
-                &mut RetryRound::default(),
-                timeout,
-                None,
-            )
-            .await;
-        drop(wt);
+        let timeout = Duration::from_secs(60);
+        let requester = SecretKey::generate().public();
+        let mut retry = RetryRound::default();
+        let round = agent.inner.run_pull_task(
+            &requester,
+            7,
+            Access::Full,
+            &share,
+            &wt,
+            PullTask::Reviews(&threads),
+            "review round 1 of 3",
+            &signed,
+            &mut retry,
+            timeout,
+            None,
+        );
+        tokio::pin!(round);
+        // Give Cargo real time to build. Advance the check's deadline only once the
+        // generated test is actually running, not during the build or the slot wait.
+        let started = wt.path.join("started");
+        let done = tokio::select! {
+            done = &mut round => {
+                assert_ne!(body, HANG, "round ended before the test hung");
+                done
+            }
+            () = async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }, if body == HANG => {
+                tokio::time::pause();
+                tokio::time::advance(timeout).await;
+                tokio::time::resume();
+                round.await
+            }
+        };
         agent.shutdown().await;
         done
     }
@@ -6113,36 +6143,14 @@ mod tests {
     /// Issue #3365: a review round whose check `changed` times out on this worker, on a pull
     /// request whose CI runs the folder's tests, leaves it to that CI, as a step does (#2790):
     /// it keeps its checked work, which it then pushes, and its report and its reply to the
-    /// thread it fixed say "`changed` timed out on this worker; CI decides". A test that fails
-    /// still fails the round there, and without such CI the same timeout stops the round's try
-    /// as before.
+    /// thread it fixed say "`changed` timed out on this worker; CI decides".
     #[tokio::test]
     async fn a_review_rounds_changed_timeout_is_left_to_pull_request_ci_that_runs_the_tests() {
-        let repo = crate::worktree::tests::repo().await;
-        let worktrees = tempfile::tempdir().unwrap();
-        let root = worktrees.path().join("app");
-        let head = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
-        let share = |ci: &[&str]| {
-            let mut share = ci_share(ci);
-            share.path = repo.path().to_owned();
-            share
-        };
-        let (with_ci, without_ci) = (share(&["test"]), share(&[]));
-        assert!(ci_runs_tests(&with_ci, repo.path(), &[]));
-        assert!(!ci_runs_tests(&without_ci, repo.path(), &[]));
-        let slow = "std::thread::sleep(std::time::Duration::from_secs(600));";
-        let short = Duration::from_secs(5);
+        if check_slots::private_home().await.is_none() {
+            return;
+        }
         let note = "`changed` timed out on this worker; CI decides.";
-
-        let left = changed_round(repo.path(), &root, &head, slow, &with_ci, short)
-            .await
-            .unwrap();
+        let left = changed_round(HANG, &["test"]).await.unwrap();
         assert!(left.unverified.is_none());
         assert!(left.details.contains(note), "{}", left.details);
         assert!(
@@ -6150,9 +6158,14 @@ mod tests {
             "the round keeps its fix, for its push"
         );
         assert_eq!(left.answers[0].reply, format!("Added the word. {note}"));
+    }
 
-        let failing = "panic!(\"it fails\");";
-        let failed = changed_round(repo.path(), &root, &head, failing, &with_ci, CHECK_TIMEOUT)
+    #[tokio::test]
+    async fn a_review_rounds_failing_changed_test_is_not_left_to_ci() {
+        if check_slots::private_home().await.is_none() {
+            return;
+        }
+        let failed = changed_round("panic!(\"it fails\");", &["test"])
             .await
             .map(|done| done.details)
             .unwrap_err();
@@ -6160,8 +6173,14 @@ mod tests {
         let failed = format!("{failed:#}");
         assert!(failed.contains("changed"), "{failed}");
         assert!(!failed.contains("CI decides"), "{failed}");
+    }
 
-        let stopped = changed_round(repo.path(), &root, &head, slow, &without_ci, short)
+    #[tokio::test]
+    async fn a_review_rounds_changed_timeout_stops_the_try_without_test_ci() {
+        if check_slots::private_home().await.is_none() {
+            return;
+        }
+        let stopped = changed_round(HANG, &[])
             .await
             .map(|done| done.details)
             .unwrap_err();

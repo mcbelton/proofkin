@@ -21,15 +21,39 @@ concurrency:
     || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
 
 jobs:
-  test:
+  # Linux evidence (#3503): 14.6 to 18.8 min on 2026-12-12, 21.9 to 34.1 min on 12-21
+  # with 5,182 tests, plus one timeout (#3493, 35 min at test 4,394). Keep the 60 min job
+  # and 50 min evidence limits from #3502 as floors, including on a cold dependency cache.
+  # Overlap fmt/clippy (about 3 min) with one nextest build. At an estimated 8 min for
+  # that build, 34.1 - 3 - 8 = 23.1 min of tests: three runners split by main's times
+  # should take about 7.7 min each, saving 15.4 min vs one (11.6 min each with two).
+  # That's 15.7 min before archive transfer and joining, not a measured Linux result.
+  # Sharing the archive avoids two more builds, not another 16 min off the critical path.
+  # Compare test-build's start through test's finish on main for a week (goal <=20 min),
+  # including transfers and queueing. Check PRs for timeouts over the same week.
+  test-build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The Windows measurement found 14,660 MiB combined at four jobs and at least
+    # 13,874 MiB at two. Neither fits 13G. Serialize the library and its unit-test build
+    # (7.4 + 5.9 GB on Linux) rather than pay for #3493's 9 GB of swap. One job wasn't
+    # timed. Line tables preserve file:line and already match the manifest (no extra saving).
+    env: &test-build-env
+      CARGO_BUILD_JOBS: "1"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     permissions:
       contents: read
       # scripts/ci_machine.py posts the machine's latest sample as the `ci / machine` status.
       statuses: write
+    outputs:
+      started: ${{ steps.clock.outputs.started }}
     steps:
+      - name: Start the Linux evidence clock
+        id: clock
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
+        timeout-minutes: 3
       # The runner froze or shut down in the evidence step about one run in ten from 12-17
       # (#3190): no log at all, or "The runner has received a shutdown signal". It came with
       # ubuntu-26.04's image 20261214 (actions/runner-images#15179: a VM out of memory loses
@@ -43,6 +67,7 @@ jobs:
       # 15 s while memory is short, so a run that still loses its runner leaves it on the
       # commit. The evidence step itself runs in a cgroup capped below the machine's memory.
       - name: Make room and watch the machine
+        timeout-minutes: 2
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MACHINE_STATUS_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -69,30 +94,21 @@ jobs:
             > /dev/null 2>&1 &
           echo -1000 | sudo tee "/proc/$!/oom_score_adj" > /dev/null || true
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        timeout-minutes: 4
       # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
       # restored on pull requests (docs/troubleshooting.md, "How long CI takes").
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 6
         with:
+          shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # evidence.py runs the tests with nextest where it's installed: each test in a process
-      # of its own, all binaries in parallel.
       - uses: taiki-e/install-action@v2
+        timeout-minutes: 3
         with:
           tool: cargo-nextest
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      # Proves the release workflow can bundle the web UI's scripts (scripts/bundle-ui.mjs,
-      # docs/develop.md), and fails when a first load of the bundle would send over 1 MB (#3183).
-      # Keep ESBUILD_VERSION as release.yml and ux.yml have it.
-      - name: Bundle the web UI
-        env:
-          ESBUILD_VERSION: "0.25.5"
-        run: node scripts/bundle-ui.mjs target/ui-bundle
       - name: Install Linux build dependencies
-        run: |
+        timeout-minutes: 6
+        run: &linux-deps |
           # Proofkin's builds need only Ubuntu's own packages. Drop only the runner's entries for
           # packages.microsoft.com, which sometimes answer 403: the `deb` lines that name it in
           # .list files, and the stanzas whose URIs name it in deb822 .sources files, never a
@@ -132,37 +148,11 @@ jobs:
           done
           show_sources
           exit 1
-      # The hooks check runs hooks under Bubblewrap, which needs unprivileged user namespaces:
-      # Ubuntu 24.04 restricts them through AppArmor (#3362). Bubblewrap must then start a
-      # sandbox, so the hooks check's sandbox tests run here rather than skip.
-      - name: Allow unprivileged user namespaces
-        run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          if ! bwrap --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc true; then
-            echo "::error::Bubblewrap can't start a sandbox, so the hooks check's sandbox tests would skip"
-            exit 1
-          fi
-      # The runner has no login session, so no runtime folder: make /run/user/$UID as logind
-      # would, a tmpfs of the runner's own that runs programs, in /run, which the hooks'
-      # sandbox hides. The hooks check's Bubblewrap test then listens there and puts its scratch
-      # folder there, and PROOFKIN_TEST_HOOKS_SANDBOX=required on the evidence step fails it
-      # rather than letting it skip either case (#3362).
-      - name: Provide a runtime folder
-        run: |
-          runtime="/run/user/$(id -u)"
-          sudo mkdir -p "$runtime"
-          sudo mount -t tmpfs -o "mode=700,uid=$(id -u),gid=$(id -g)" tmpfs "$runtime"
-          probe="$runtime/probe.sh"
-          printf '#!/bin/sh\n' > "$probe" && chmod +x "$probe" && "$probe" && rm "$probe"
-      # When memory and half the swap run out, earlyoom ends the biggest build or test process
-      # (rustc, the linker, a test binary), so the run fails with a log rather than the machine
-      # stopping (#3190). It leaves the runner's own processes alone by name, and the runner
-      # gives its steps' processes a higher OOM score (500) than its own, so the kernel, too,
-      # ends a build or test first. Without earlyoom the job runs on, unguarded.
+      # If memory and half the swap run out, earlyoom ends a compiler or test first,
+      # leaving the runner (outside the 13 GB evidence cgroup) able to report it (#3190).
       - name: Guard memory
-        run: |
+        timeout-minutes: 2
+        run: &guard-memory |
           if ! sudo apt-get install -y earlyoom > /dev/null 2>&1; then
             echo "::warning::earlyoom didn't install: the job runs without its memory guard"
             exit 0
@@ -172,27 +162,58 @@ jobs:
             --prefer '^(rustc|cc|cc1|ld|ld\.lld|rust-lld|mold|.+-[0-9a-f]{6,})$' \
             --avoid '^(Runner\.Listener|Runner\.Worker|python3|earlyoom|systemd.*|sshd|hosted-compute.*)$' \
             > "$RUNNER_TEMP/earlyoom.log" 2>&1 &
-      # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
-      # It took 14.6 to 18.8 minutes on main on 2026-12-12, and #2407's run hit the old 20.
-      # On 2026-12-21, with 5,182 tests, it took 21.9 to 34.1 minutes, and #3493's run hit the
-      # old 35 at test 4,394.
-      # In a cgroup of its own (#3190, scripts/ci_capped.sh), capped at 13 GB of the machine's
-      # 15.7: past that it swaps, and when memory and swap are both used up, the kernel ends one
-      # of its processes (the test or the compiler that the log then names) while the runner and
-      # the system keep the memory they need to answer GitHub. Where the memory controller isn't
-      # there, it runs unconfined.
-      - name: Evidence (gates, tests, claims)
+      - name: Build the Linux tests once
         timeout-minutes: 50
         shell: bash scripts/ci_capped.sh {0}
-        env:
-          PROOFKIN_TEST_HOOKS_SANDBOX: required
-        run: python3 scripts/evidence.py
-      - name: Show test failures
-        if: failure() || cancelled()
-        run: tail -n 120 target/evidence/logs/test.log || true
-      # The least memory and disk the job left, and any process ended for memory (#3190).
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-tests"
+          cargo nextest archive --locked --archive-file "$RUNNER_TEMP/linux-tests/tests.tar.zst"
+      - name: Restore main's latest Linux test times
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: target/test-times/linux.json
+          key: linux-test-times-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: linux-test-times-
+      # Keep the listing even on a cold cache: the join checks the three JUnit files against
+      # it. List the binaries already built here, without unpacking a second copy of them.
+      - name: Split the tests by time
+        timeout-minutes: 10
+        shell: bash scripts/ci_capped.sh {0}
+        run: |
+          mkdir -p target/evidence
+          cargo nextest list --locked --profile evidence --message-format json > target/evidence/tests.json
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts import evidence
+
+          tests = evidence.listed_tests(Path("target/evidence/tests.json").read_text())
+          times = evidence.read_times("target/test-times/linux.json")
+          split = evidence.split_by_time(tests, times, 3)
+          if split:
+              groups, loads = split
+              config = Path(".config/nextest.toml").read_text()
+              for part, group in enumerate(groups, 1):
+                  print(f"Part {part}: {len(group)} tests, {loads[part - 1]:.0f} test seconds")
+                  path = Path(os.environ["RUNNER_TEMP"]) / "linux-tests" / f"part-{part}.toml"
+                  path.write_text(evidence.part_config(config, group))
+          else:
+              print("No matching times; splitting by count.")
+          PY
+      - name: Share the test archive and split
+        timeout-minutes: 6
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-test-build
+          path: ${{ runner.temp }}/linux-tests/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
       - name: Machine report
         if: always()
+        timeout-minutes: 2
         run: |
           mkdir -p target/evidence
           python3 scripts/ci_machine.py sample --log "$RUNNER_TEMP/machine.log" || true
@@ -207,8 +228,243 @@ jobs:
           fi
           sudo dmesg | grep -iE 'out of memory|oom-kill|killed process' \
             || echo "The kernel ended no process for lack of memory."
+      - name: Upload the test list and machine report
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-results-build
+          path: |
+            target/evidence/machine.*
+            target/evidence/tests.json
+
+  fmt-clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env: *test-build-env
+    outputs:
+      fmt: ${{ steps.fmt.outcome }}
+      clippy: ${{ steps.clippy.outcome }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 4
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 6
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Linux build dependencies
+        timeout-minutes: 6
+        run: *linux-deps
+      - name: fmt
+        id: fmt
+        timeout-minutes: 2
+        shell: bash scripts/ci_capped.sh {0}
+        run: cargo fmt --check
+      - name: clippy
+        id: clippy
+        if: ${{ !cancelled() }}
+        timeout-minutes: 50
+        shell: bash scripts/ci_capped.sh {0}
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - uses: actions/setup-node@v7
+        timeout-minutes: 3
+        with:
+          node-version: 22
+      # Prove the release bundle works and its first load stays below 1 MB (#3183).
+      # Keep ESBUILD_VERSION as release.yml and ux.yml have it.
+      - name: Bundle the web UI
+        timeout-minutes: 3
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs target/ui-bundle
+
+  test-part:
+    name: test (part ${{ matrix.part }})
+    needs: test-build
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+      - uses: taiki-e/install-action@v2
+        timeout-minutes: 3
+        with:
+          tool: cargo-nextest
+      - uses: actions/setup-node@v7
+        timeout-minutes: 3
+        with:
+          node-version: 22
+      - name: Install Linux test dependencies
+        timeout-minutes: 6
+        run: *linux-deps
+      - name: Guard memory
+        timeout-minutes: 2
+        run: *guard-memory
+      # The hooks check runs hooks under Bubblewrap, which needs unprivileged user namespaces:
+      # Ubuntu 24.04 restricts them through AppArmor (#3362). Bubblewrap must then start a
+      # sandbox, so the hooks check's sandbox tests run here rather than skip.
+      - name: Allow unprivileged user namespaces
+        timeout-minutes: 1
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if ! bwrap --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc true; then
+            echo "::error::Bubblewrap can't start a sandbox, so the hooks check's sandbox tests would skip"
+            exit 1
+          fi
+      # The runner has no login session, so no runtime folder: make /run/user/$UID as logind
+      # would, a tmpfs of the runner's own that runs programs, in /run, which the hooks'
+      # sandbox hides. The hooks check's Bubblewrap test then listens there and puts its scratch
+      # folder there, and PROOFKIN_TEST_HOOKS_SANDBOX=required on the evidence step fails it
+      # rather than letting it skip either case (#3362).
+      - name: Provide a runtime folder
+        timeout-minutes: 1
+        run: |
+          runtime="/run/user/$(id -u)"
+          sudo mkdir -p "$runtime"
+          sudo mount -t tmpfs -o "mode=700,uid=$(id -u),gid=$(id -g)" tmpfs "$runtime"
+          probe="$runtime/probe.sh"
+          printf '#!/bin/sh\n' > "$probe" && chmod +x "$probe" && "$probe" && rm "$probe"
+      - name: Download the test archive and split
+        timeout-minutes: 6
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-test-build
+          path: ${{ runner.temp }}/linux-tests
+      # Extract into the checkout: tests use Cargo's build-time paths to target/debug/proofkin
+      # and the fixtures. Keep evidence.py's isolated home and resource settings.
+      - name: Tests (part ${{ matrix.part }} of 3)
+        timeout-minutes: 50
+        shell: bash scripts/ci_capped.sh {0}
+        env:
+          PROOFKIN_RESOURCE_FLOORS: "off"
+          PROOFKIN_TEST_HOOKS_SANDBOX: required
+        run: |
+          set -o pipefail
+          build="$RUNNER_TEMP/linux-tests"
+          split=(--partition count:${{ matrix.part }}/3)
+          # Decide from the shared artifact alone, even if just one part is re-run.
+          if [ -f "$build/part-1.toml" ]; then
+            split=(--config-file "$build/part-${{ matrix.part }}.toml")
+          fi
+          PROOFKIN_HOME=$(mktemp -d)
+          export PROOFKIN_HOME
+          cargo nextest run --archive-file "$build/tests.tar.zst" --extract-to "$GITHUB_WORKSPACE" \
+            --no-fail-fast --profile evidence --color never "${split[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          test -s target/nextest/evidence/junit.xml
+      - name: Keep the part's log with its JUnit file
+        if: always()
+        timeout-minutes: 1
+        run: |
+          mkdir -p target/nextest/evidence
+          mv "$RUNNER_TEMP/test.log" target/nextest/evidence/test.log
+      - name: Upload the part's results
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-results-${{ matrix.part }}
+          path: target/nextest/evidence/
+          if-no-files-found: error
+
+  # As on Windows, keep a check running across both job handoffs. A merge that sees only
+  # the head's check runs mustn't see all green before GitHub adds the required test job.
+  wait-for-test:
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 125
+    steps:
+      - name: Until test is on the run
+        timeout-minutes: 123
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
+          while [ "$SECONDS" -lt 7200 ]; do
+            if timeout 60 gh api "$jobs" --jq '.jobs[].name' | grep -Fx test; then
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::warning::test wasn't on the run after 120 minutes: no longer waiting for it"
+
+  # Never skip the required check on a failed, timed-out, cancelled or skipped dependency.
+  # Name all three files explicitly: a missing upload must not shrink the set being checked.
+  test:
+    needs: [fmt-clippy, test-build, test-part]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+      - name: Download every part's results, the test list and the machine report
+        timeout-minutes: 3
+        uses: actions/download-artifact@v8
+        with:
+          pattern: linux-results-*
+          path: target/results
+      - name: Collect evidence logs
+        timeout-minutes: 1
+        run: |
+          mkdir -p target/evidence/logs
+          for part in 1 2 3; do
+            log="target/results/linux-results-$part/test.log"
+            if [ -f "$log" ]; then cp "$log" "target/evidence/logs/test-$part.log"; fi
+          done
+          if [ -f target/results/linux-results-build/machine.md ]; then
+            cp target/results/linux-results-build/machine.* target/evidence/
+          fi
+      - name: Evidence (gates, tests, claims)
+        if: always()
+        timeout-minutes: 50
+        shell: bash scripts/ci_capped.sh {0}
+        env:
+          FMT: ${{ needs.fmt-clippy.outputs.fmt }}
+          CLIPPY: ${{ needs.fmt-clippy.outputs.clippy }}
+          GATES: ${{ needs.fmt-clippy.result }}
+          BUILD: ${{ needs.test-build.result }}
+          PARTS: ${{ needs.test-part.result }}
+        run: |
+          python3 scripts/evidence.py --no-gates --gate "fmt=$FMT" --gate "clippy=$CLIPPY" \
+            --gate "fmt-clippy=$GATES" --gate "test-build=$BUILD" --gate "test-part=$PARTS" \
+            --test-list target/results/linux-results-build/tests.json \
+            --test-output target/results/linux-results-1/junit.xml \
+            --test-output target/results/linux-results-2/junit.xml \
+            --test-output target/results/linux-results-3/junit.xml \
+            --save-times target/test-times/linux.json
+      - name: Save Linux test times for the next split
+        if: >-
+          success() && github.ref == 'refs/heads/main'
+          && hashFiles('target/test-times/linux.json') != ''
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: target/test-times/linux.json
+          key: linux-test-times-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload evidence report
         if: always()
+        timeout-minutes: 2
         uses: actions/upload-artifact@v7
         with:
           name: evidence-report
@@ -217,6 +473,7 @@ jobs:
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
         if: always()
+        timeout-minutes: 1
         run: |
           summary=target/evidence/summary.md
           test -f "$summary"
@@ -231,6 +488,16 @@ jobs:
             printf '\n\n**This summary was cut at 1000 KB.** The full report is `report.md` in the run'"'"'s `evidence-report` artifact.\n' >> "$cut"
             cat "$cut" >> "$GITHUB_STEP_SUMMARY"
           fi
+      # Count setup, archive transfer and both handoffs, not just the short claims step.
+      # A partial re-run may reuse a build from an earlier attempt.
+      - name: Linux evidence elapsed time
+        if: always() && github.run_attempt == '1' && needs.test-build.outputs.started != ''
+        env:
+          STARTED: ${{ needs.test-build.outputs.started }}
+        run: |
+          elapsed=$(( $(date +%s) - STARTED ))
+          printf 'Linux evidence (build through claims): %d min %02d s (goal: at most 20 min).\n' \
+            "$((elapsed / 60))" "$((elapsed % 60))" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The chat memory's strict latency gate (#2324): a probe's context built in under 150 ms at
   # p95, timed in a release build, alone, so no other test slows it. Only this job asks for it
@@ -298,6 +565,7 @@ jobs:
       - name: Strict latency gate (release build)
         env:
           PROOFKIN_STRICT_LATENCY: "1"
+        shell: bash scripts/ci_capped.sh {0}
         run: cargo test --release --locked --lib chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings -- --exact --nocapture
       # The load budget's tests write their fixture and load the page in node.
       - uses: actions/setup-node@v7
@@ -308,6 +576,7 @@ jobs:
       - name: Strict first-view load budget (release build)
         env:
           PROOFKIN_STRICT_LOAD_BUDGET: "1"
+        shell: bash scripts/ci_capped.sh {0}
         run: cargo test --release --locked --test ui the_first_view_keeps_its_load_budget -- --nocapture --test-threads=1
 
   # Whether the pull request changes what the image is built from.
@@ -394,7 +663,7 @@ jobs:
   # itself may not count as cancelled then. scripts/ci_cancelled.py tells it from a person's
   # cancellation, which is not reported. Main's runs never cancel each other.
   report-failure:
-    needs: [test, image]
+    needs: [fmt-clippy, test-build, test-part, test, image]
     if: >-
       always() && (failure() || contains(needs.*.result, 'cancelled'))
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
@@ -427,8 +696,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TEST_RESULT: ${{ needs.test.result }}
           IMAGE_RESULT: ${{ needs.image.result }}
+          # The aggregate fails for a cancelled part. Count the original jobs, not that
+          # failure, when deciding whether a person simply cancelled the run (#3120).
           CANCELLED_ONLY: >-
-            ${{ !contains(needs.*.result, 'failure') && contains(needs.*.result, 'cancelled') }}
+            ${{ needs.fmt-clippy.result != 'failure' && needs.test-build.result != 'failure'
+            && needs.test-part.result != 'failure' && needs.image.result != 'failure'
+            && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) }}
         run: |
           if ! cancelled=$(python3 scripts/ci_cancelled.py); then
             if [[ "$CANCELLED_ONLY" == true ]]; then

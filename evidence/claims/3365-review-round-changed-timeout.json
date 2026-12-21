@@ -5,7 +5,9 @@
       "area": "pull-requests",
       "claim": "A pull request's review round whose built-in changed check times out on its worker, on a pull request whose CI runs the folder's tests, leaves it to that CI as a step does: the round keeps its checked work for its push, and its report and its reply to each thread it fixed say \"`changed` timed out on this worker; CI decides.\" A changed check that finds a failing test still fails the round there, and without such CI the same timeout stops the round's try as before (issue #3365).",
       "tests": [
-        "lib::agent::pull_rounds::a_review_rounds_changed_timeout_is_left_to_pull_request_ci_that_runs_the_tests"
+        "lib::agent::pull_rounds::a_review_rounds_changed_timeout_is_left_to_pull_request_ci_that_runs_the_tests",
+        "lib::agent::pull_rounds::a_review_rounds_failing_changed_test_is_not_left_to_ci",
+        "lib::agent::pull_rounds::a_review_rounds_changed_timeout_stops_the_try_without_test_ci"
       ]
     }
   ]

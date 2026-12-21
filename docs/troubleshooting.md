@@ -855,8 +855,9 @@ git checkout -- src\lib.rs
 
 Run nothing else on the machine meanwhile, and note its processors and memory with the
 numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
-after it show how much came from the cache. Compare with the `Evidence (gates, tests, claims)`
-step of the pull request's `ci` run for Linux. For a Windows CI comparison, add the `windows`
+after it show how much came from the cache. For Linux, compare with the time from the start
+of `test-build` to the end of `test` in the pull request's `ci` run, not just the final
+claims step. For a Windows CI comparison, add the `windows`
 label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
 manually from Actions: [How long CI takes](#how-long-ci-takes) says when it runs and how it
 splits the tests in three parts, each part's `Tests (part K of 3)` step building all the tests
@@ -904,23 +905,37 @@ each job does to stay short (issue #1120):
   wait 10 ms per second they report (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and
   45 s (40 s for a call), and the test of a worker run by
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
-- **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
+- **One Linux build, three test runners** (#3503). `test-build` builds a nextest archive
+  while `fmt-clippy` runs the gates. `test (part 1)` through `test (part 3)` run that same
+  archive in parallel. The build splits the tests by `main`'s latest Linux times, longest
+  first as on Windows, or by count without times. The required `test` job checks the claims
+  once against all three JUnit files, publishes `evidence-report` and saves the timings
+  on success on `main`. A missing file, a missing or repeated test compared with the build's
+  list, or a failed, cancelled or skipped job fails the check. On pull
+  requests and batch branches `wait-for-test` keeps a check running until `test` appears.
+  The first attempt's run summary shows **Linux evidence** time from the build job's
+  first step through the claims report, including transfers and waiting for runners.
+  The goal is at most 20 minutes, down from 21.9 to 34.1 minutes and one timeout on 12-21.
+- **A machine with room, watched** (#3190). The original `test` job's runner froze or shut down in
   the evidence step about one run in ten from 12-17: no log at all, or "The runner has
   received a shutdown signal". It began with ubuntu-26.04's image 20261214: a VM that runs out
   of memory loses its runner, with no out-of-memory line in the log
   (actions/runner-images#15179). The library's unit-test build (`proofkin` lib test) takes up
   to 10 GB while the library itself takes 6 GB, and the runner has 15.7 GB of memory and 3 GB
-  of swap. So the job first adds 16 GB of swap, on `/mnt` (the runner's temporary disk, so
+  of swap. `test-build` now runs one Cargo job at a time so the two large builds cannot
+  overlap. It keeps line tables for backtraces. As a precaution it adds 16 GB of swap,
+  on `/mnt` (the runner's temporary disk, so
   swapping doesn't hold up the build and the runner's log on `/`; on `/` where `/mnt` isn't a
   disk of its own), and removes the runner's toolchains it doesn't use (Android, .NET, GHC,
-  CodeQL: about 25 GB), in the background. The evidence step runs in a cgroup of its own
-  (`scripts/ci_capped.sh`, its shell) capped at 13 GB of memory: past that it swaps, and when
+  CodeQL: about 25 GB), in the background. Each runner's build and test steps run in a cgroup
+  (`scripts/ci_capped.sh`, its shell) capped at 13 GB of memory. If the runner can't set
+  that cap the step fails before it starts the build or tests. Past the cap it swaps, and when
   memory and swap are both used up the
   kernel ends one of its processes, the test or compiler its log then names, while the runner
   keeps the memory it needs to answer GitHub. When the machine as a whole still runs short,
   [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or test process and
   leaves the runner's own processes alone.
-  `scripts/ci_machine.py` samples the machine every 10 s: available memory, swap, free disk,
+  `scripts/ci_machine.py` samples the build machine every 10 s: available memory, swap, free disk,
   processes, memory and I/O stalls (`/proc/pressure`), the evidence cgroup's memory and the
   processes the kernel ended in it, and the biggest processes. The **Machine report** step
   prints the least memory and disk the job left, the most it stalled, what the cgroup used and
@@ -938,7 +953,7 @@ each job does to stay short (issue #1120):
 - **The strict latency gate in a job of its own** (#2324). The `latency` job builds the
   library's tests in release mode and runs only the chat memory's strict latency gate (a
   context built in under 150 ms at p95), alongside `test`, so the suite never slows it. Its
-  release build has a cache of its own, saved from `main`. In `test` that p95 is report-only.
+  release build has a cache of its own, saved from `main`. In the test parts that p95 is report-only.
 - **One run per push.** Pull requests run the Windows tests inside the `ci` run, as its
   `windows` job (a call of `windows.yml`), only when the pull request has the `windows`
   label; without it the job shows as skipped. Adding the `windows` label starts a

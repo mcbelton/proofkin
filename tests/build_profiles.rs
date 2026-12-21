@@ -151,7 +151,10 @@ fn job_block<'a>(job: &'a str, key: &str) -> Vec<&'a str> {
 
 #[test]
 fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest() {
-    for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows-part")] {
+    for (file, name, run) in [
+        ("ci.yml", "test-build", "cargo nextest archive --locked"),
+        ("windows.yml", "test-windows-part", "scripts/evidence.py"),
+    ] {
         let text = workflow(file);
         // Every job that installs Rust caches what it compiles.
         assert_eq!(
@@ -167,7 +170,7 @@ fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_wit
         let nextest = steps
             .find("tool: cargo-nextest")
             .unwrap_or_else(|| panic!("{file} {name} installs cargo-nextest"));
-        let evidence = steps.find("scripts/evidence.py").unwrap();
+        let evidence = steps.find(run).unwrap();
         assert!(
             toolchain < cache && cache < evidence && nextest < evidence,
             "{steps}"
@@ -180,17 +183,20 @@ fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_wit
     }
     // fmt and clippy's job builds too (#2059): it restores the cache before they run, and saves
     // it from main only.
-    let lint = job(&workflow("windows.yml"), "fmt-clippy").to_owned();
-    let toolchain = lint.find("uses: dtolnay/rust-toolchain@").unwrap();
-    let cache = lint
-        .find("uses: Swatinem/rust-cache@v2")
-        .unwrap_or_else(|| panic!("fmt-clippy caches the build: {lint}"));
-    let fmt = lint.find("run: cargo fmt --check").unwrap();
-    assert!(toolchain < cache && cache < fmt, "{lint}");
-    assert!(
-        lint[cache..fmt].contains("save-if: ${{ github.ref == 'refs/heads/main' }}"),
-        "{lint}"
-    );
+    for file in ["ci.yml", "windows.yml"] {
+        let text = workflow(file);
+        let lint = job(&text, "fmt-clippy");
+        let toolchain = lint.find("uses: dtolnay/rust-toolchain@").unwrap();
+        let cache = lint
+            .find("uses: Swatinem/rust-cache@v2")
+            .unwrap_or_else(|| panic!("fmt-clippy caches the build: {lint}"));
+        let fmt = lint.find("run: cargo fmt --check").unwrap();
+        assert!(toolchain < cache && cache < fmt, "{lint}");
+        assert!(
+            lint[cache..fmt].contains("save-if: ${{ github.ref == 'refs/heads/main' }}"),
+            "{lint}"
+        );
+    }
     // The profile evidence.py runs writes the JUnit file it reads.
     let nextest = repo_file(".config/nextest.toml").replace("\r\n", "\n");
     assert!(
@@ -201,6 +207,70 @@ fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_wit
         nextest.contains("[profile.evidence.junit]\npath = \"junit.xml\"\n"),
         "{nextest}"
     );
+}
+
+#[test]
+fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
+    let ci = workflow("ci.yml");
+    let build = job(&ci, "test-build");
+    let parts = job(&ci, "test-part");
+    let join = job(&ci, "test");
+    assert_eq!(ci.matches("cargo nextest archive ").count(), 1);
+    assert!(build.contains("CARGO_BUILD_JOBS: \"1\""));
+    assert!(build.contains("cargo nextest list --locked --profile evidence"));
+    assert!(build.contains("name: linux-results-build"));
+    assert!(build.contains("target/evidence/tests.json"));
+    assert!(build.contains("evidence.split_by_time(tests, times, 3)"));
+    assert!(parts.contains("needs: test-build"));
+    assert!(parts.contains("fail-fast: false"));
+    assert!(parts.contains("part: [1, 2, 3]"));
+    for steps in [build, parts] {
+        assert!(steps.contains("name: linux-test-build"));
+    }
+    for step in ci.split("\n      - ") {
+        if [
+            "cargo nextest ",
+            "cargo test ",
+            "cargo clippy ",
+            "python3 scripts/evidence.py ",
+        ]
+        .iter()
+        .any(|command| step.contains(command))
+        {
+            assert!(
+                step.contains("shell: bash scripts/ci_capped.sh {0}"),
+                "{step}"
+            );
+        }
+    }
+    assert!(parts.contains("tool: cargo-nextest"));
+    assert!(parts.contains("cargo nextest run --archive-file"));
+    assert!(parts.contains("--config-file \"$build/part-${{ matrix.part }}.toml\""));
+    assert!(parts.contains("--partition count:${{ matrix.part }}/3"));
+    assert!(parts.contains("name: linux-results-${{ matrix.part }}"));
+    assert!(parts.contains("path: target/nextest/evidence/"));
+
+    // Even complete, passing JUnit files can't excuse a cancelled or failed job.
+    assert!(!join.contains("\n    name:"));
+    assert!(join.contains("\n    needs: [fmt-clippy, test-build, test-part]\n    if: always()\n"));
+    assert_eq!(ci.matches("python3 scripts/evidence.py ").count(), 1);
+    assert!(join.contains("python3 scripts/evidence.py --no-gates"));
+    for (name, var) in [
+        ("fmt-clippy", "GATES"),
+        ("test-build", "BUILD"),
+        ("test-part", "PARTS"),
+    ] {
+        assert!(join.contains(&format!("{var}: ${{{{ needs.{name}.result }}}}")));
+        assert!(join.contains(&format!("--gate \"{name}=${var}\"")));
+    }
+    assert!(join.contains("pattern: linux-results-*"));
+    assert!(join.contains("--test-list target/results/linux-results-build/tests.json"));
+    for part in 1..=3 {
+        assert!(join.contains(&format!(
+            "--test-output target/results/linux-results-{part}/junit.xml"
+        )));
+    }
+    assert!(join.contains("--save-times target/test-times/linux.json"));
 }
 
 #[test]
@@ -1940,7 +2010,7 @@ const REPORT_START: [&str; 12] = [
 /// ci.yml, windows.yml and ux.yml runs when a job it needs failed or ended cancelled, whether
 /// or not the run counts as cancelled, and never for a pull request, a batch branch or another
 /// branch. Its CANCELLED_ONLY is true when no job it needs failed and one was cancelled. In
-/// windows.yml and ux.yml, whose test-windows and ux fail when a part or shard was cancelled
+/// all three workflows, whose aggregates fail when a part or shard was cancelled
 /// or skipped, it reads the jobs under them: none failed, and one was cancelled or skipped. It
 /// checks out scripts/ci_cancelled.py alone, without credentials, runs every step whatever the
 /// run ended with, and its script stops before any issue when only a person cancelled; else
@@ -1958,9 +2028,13 @@ fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_canc
     ];
     let results = ["success", "failure", "cancelled", "skipped"];
     // Each workflow's jobs report-failure needs, and the ones a failure of which is its own,
-    // when the others (test-windows, ux) fail for them; none for ci.yml.
+    // when the others (test, test-windows, ux) fail for them.
     let files: [(&str, &[&str], &[&str]); 3] = [
-        ("ci.yml", &["test", "image"], &[]),
+        (
+            "ci.yml",
+            &["fmt-clippy", "test-build", "test-part", "test", "image"],
+            &["fmt-clippy", "test-build", "test-part", "image"],
+        ),
         (
             "windows.yml",
             &["fmt-clippy", "test-windows-part", "test-windows"],
@@ -2349,7 +2423,10 @@ fn a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_clo
 
     // After the tests or the image failed on main, with windows.yml's condition: a pull
     // request's run has its merge ref (refs/pull/<n>/merge), so it never opens the issue.
-    assert!(report.contains("\n    needs: [test, image]\n"), "{report}");
+    assert!(
+        report.contains("\n    needs: [fmt-clippy, test-build, test-part, test, image]\n"),
+        "{report}"
+    );
     assert_eq!(job_block(report, "if"), REPORT_CONDITION, "{report}");
     assert_eq!(
         job_block(windows_report, "if"),
@@ -2573,11 +2650,12 @@ fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
             "{file} sets the flag"
         );
     }
-    let test = job(&ci, "test");
+    let parts = job(&ci, "test-part");
     assert!(
-        test.contains("\n        run: python3 scripts/evidence.py\n"),
-        "{test}"
+        parts.contains("cargo nextest run --archive-file"),
+        "{parts}"
     );
+    assert!(parts.contains("--profile evidence"), "{parts}");
 }
 
 /// Issue #3182: the web UI's strict first-view load budget (a boss just started answers the

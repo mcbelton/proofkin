@@ -12,9 +12,18 @@
     {
       "id": "CI-SPEED-1120-2",
       "area": "evidence",
-      "claim": "Every CI job that installs Rust (ci.yml's test, windows.yml's fmt-clippy and its parts of the tests, test-windows-part) restores the dependency cache (Swatinem/rust-cache, keyed by Cargo.lock and the toolchain) before it builds, saved only from main; the jobs that run the tests (ci.yml's test and windows.yml's parts) install cargo-nextest before they run them through the claims gate, and the gate's nextest profile writes the JUnit file it reads (issues #1120, #2059, #2883).",
+      "claim": "CI caches compiled dependencies with Swatinem/rust-cache, saved only from main. Both fmt-clippy jobs restore the cache before the gates. Linux's test-build and Windows' test-windows-part restore it and install cargo-nextest before building tests. The evidence profile writes the JUnit files the claims gate reads (issues #1120, #2059, #2883, #3503).",
       "tests": [
         "build_profiles::every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest"
+      ]
+    },
+    {
+      "id": "CI-LINUX-3503",
+      "area": "evidence",
+      "claim": "Linux builds one nextest archive with one Cargo job at a time. Three parallel parts run it under the same memory cap as the build, split by recorded times or by count. The required test job runs even after a failed dependency, checks the claims once against all three results, requires every listed test exactly once, records test times and requires success from the gates, build and parts (#3503).",
+      "tests": [
+        "build_profiles::linux_shares_one_test_build_and_requires_every_partition_for_the_claims",
+        "evidence::linux_splits_the_archive_from_the_joined_results_and_rejects_a_cancelled_part"
       ]
     },
     {

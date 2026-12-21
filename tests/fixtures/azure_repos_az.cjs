@@ -235,6 +235,9 @@ function inRepository() {
 
 // The commit branch `branch` of the local repository standing in for Azure Repos is at.
 function tipOf(branch) {
+  // A fresh read on each poll, without a Git process unless the ref is packed.
+  const ref = path.join(state.origin, "refs", "heads", branch);
+  if (fs.existsSync(ref)) return fs.readFileSync(ref, "utf8").trim();
   return execFileSync("git", ["--git-dir", state.origin, "rev-parse", `refs/heads/${branch}`], {
     encoding: "utf8",
   }).trim();
