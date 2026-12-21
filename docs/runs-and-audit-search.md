@@ -34,15 +34,26 @@ isn't a whole number from 1 up gets `400`; one above the most is taken as the mo
 | `verdict` | One or more, comma-separated: `pass`, `fail`, `none` (no claims) or `pr` (passed on its pull requests' checks). |
 | `plan` | The runs of one plan, by its ID, a number such as `12`. |
 | `since`, `until` | Runs that started in that time. |
-| `before` | Runs older than this run id, the `next` of the page before. |
+| `cursor` (or `before`) | Runs older than this run id, the `next` of the page before. `cursor` is the name every paged list of the web UI's API takes (#3182); `before` still works. |
 | `limit` | At most this many runs: 20 if not given, at most 200. |
 
 The answer has `runs` (newest first), `total` (how many runs the search keeps, on every page),
-and `next`, the cursor of the older page (`null` on the last one). It also has `resuming`,
-`run_links` and `auto_resumes`, as before.
+and `next`, the cursor of the older page (`null` on the last one). Without `limit`, it also
+has `resuming`, `run_links` and `auto_resumes`, as before.
+
+With `limit` (#3182), each run is a row: what the run list's card shows of it (`id`, `title`,
+`started_unix`, `passed`, `pull_request_checks_passed` when true, `proven`, `claims`, `steps`,
+`steps_done`, `resumes`, `resumed_by` and `plan`), not its steps' outcomes (`step_outcomes`),
+the resumed run's plan (`resumes_plan`) or its steps' roll-up (`state`), which
+`GET /api/runs/{id}` has. The answer has `runs`, `total`, `next`, `limit` and `version`, the
+version of the runs' index the page is of, which moves each time a run is saved, added or
+removed; it leaves out `resuming`, `run_links`, `auto_resumes` and `run_superseded`, which
+`GET /api/state` has. A page that hasn't changed gets `304 Not Modified` for the `ETag` it
+was given, as every API list does. `since` stays a time here, not a version.
 
 A request without any of these parameters still answers every run, with `total` and a `null`
-`next`, as it did before them. Any of them, `limit` included, makes it a page.
+`next`, as it did before them. Any of them, `limit` included, makes it a page; without
+`limit`, its runs are whole, as before.
 
 The runs come from an index the web UI keeps of them (#3180), not from reading every run's
 `run.json` on each request. The index reads them once when the web UI starts. After that, a

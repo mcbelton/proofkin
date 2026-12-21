@@ -1932,6 +1932,44 @@ the whole Inbox again ([#3181](https://github.com/mcbelton/proofkin/issues/3181)
   the handlers did: their runs and follows (`GET /api/inbox/runs` and `/api/inbox/follows`),
   which the page reads again with the Inbox on that event.
 
+The Inbox also answers in pages, so a long Inbox isn't read whole
+([#3182](https://github.com/mcbelton/proofkin/issues/3182)). `GET /api/inbox` with any of
+these parameters answers a page of the requests, filtered and searched on the agent:
+
+- `limit`: how many requests a page has, 30 when not given, 100 at most. 0 or a value that
+  isn't a whole number gets 400 with field `limit`.
+- `cursor`: the next page, as the last page's `next` gave it. A cursor names the request that
+  ended the page before, so a request added or removed between two pages makes the next page
+  skip none; when that request itself is gone, the next page starts again from the first,
+  repeating requests rather than skipping one. A cursor the agent didn't give, or one with
+  `since`, gets 400 with field `cursor`.
+- `q`: a search. A request has every word, case aside, in its headline, who sent its newest
+  message, that message's text, where it was asked, its references, its repository, or
+  triage's kind, repository, summary and why.
+- Filters, each a comma-separated list of the values to keep: `state` (`new`, `waiting`,
+  `triaged`, `done_elsewhere`, `ignored`), `snoozed` (`true` or `false`), `ask` (`mention`,
+  `review_request`, `direct_message`, `assignment`), `verdict` (`act`, `fyi`, `none`, or
+  `untriaged`), `kind` (a kind triage names) and `repo` (`owner/name`, triage's repository or
+  the one the request came from). An unknown `state`, `snoozed`, `ask` or `verdict` gets 400
+  with that field.
+
+A page answers `items`, its requests in the Inbox's order, with `total` (how many the filters
+and the search keep), `next` (the next page's cursor, null on the last page), `limit`, and
+the other fields (`counts`, `sources` and the rest) as the whole answer has them. Snoozed
+requests are among the items, with their `snoozed`, unless `snoozed=false`. Each item is its
+row's summary: `id`, `state`, `revision`, `asked_ms`, `headline`, `from`, `standing`, `ask`,
+`item_count`, `link`, `account`, `back`, `done_elsewhere`, `snoozed`, the newest place
+(`place`), triage's `verdict`, `kind`, `repo` and `current` (`triage`), the handler holding it
+(`held`: `handler`, `at_ms`), and `hidden`, how many hidden characters (such as text
+direction controls) its newest text holds. Its text, places, references, grades, context and
+triage's reasons are in `GET /api/inbox/requests/{id}`, which gives the request in full, with
+an `ETag` and `304` when it hasn't changed. With `?since=<version>`, a page's query answers
+what was `added`, `changed` and `removed` in the whole filtered list since, as summaries, with
+`total`; a request the filters no longer keep is `removed`. When more than `limit` of the
+requests the filters keep changed, it answers the first page whole (`full: true`) instead. A
+page's `ETag` names its query too, so `If-None-Match` answers `304` only to the same query.
+Without any of these parameters, `GET /api/inbox` answers as before.
+
 ## The Inbox panel
 
 The Inbox panel is in the web UI's **Tasks** pane, and the address `#inbox` brings it into
