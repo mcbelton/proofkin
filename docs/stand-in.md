@@ -2665,7 +2665,8 @@ The log and the queue also answer in pages, so a long log isn't read whole
 `/api/standin/queue` with any of
 `limit` (30 when not given, 100 at most; anything but a whole number above 0 gets 400 with
 field `limit`), `cursor` (the next page, as the last page's `next` gave it, starting right
-after the entry that ended that page; one the agent didn't give, or with `since`, gets 400
+after the entry that ended that page, or from the first again when that entry is gone; one
+the agent didn't give, or with `since`, gets 400
 with field `cursor`), `q` (a search: an entry has every word, case aside, in who asked, their
 ID, where, or its question), `decision` (the decisions to keep, comma-separated: `skip`,
 `take-message`, `answer-candidate`, `answer`, `clarify`) and, for the queue, `list`

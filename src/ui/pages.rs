@@ -16,10 +16,10 @@
 //! - `cursor`: where the page starts, as the last page's `next` said; the first page without
 //!   it. A cursor names the last item the page before ended with, and the next page starts
 //!   right after it, so an item removed or added before it since skips none; when that item
-//!   is gone, the page starts where it was, and may repeat an item rather than skip one. One
-//!   the server
-//!   didn't give: refused naming `cursor`. A `cursor` with `since` is refused too: the changes
-//!   since a version are of the whole filtered list, not of one page.
+//!   is gone, the page starts again from the list's first item, repeating the items already
+//!   seen rather than skipping one (where it was says nothing of what else went before it).
+//!   One the server didn't give: refused naming `cursor`. A `cursor` with `since` is refused
+//!   too: the changes since a version are of the whole filtered list, not of one page.
 //! - `q`: a search, every word of which an item must have (case aside) in the fields the list
 //!   searches.
 //! - The list's filters, each a comma-separated list of the values it keeps: a value the
@@ -68,24 +68,21 @@ pub(super) struct Page {
     shape: String,
 }
 
-/// Where a page starts: after the item `after`, which ended the page before at `offset`.
+/// Where a page starts: after the item `after`, which ended the page before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cursor {
-    offset: usize,
     after: String,
 }
 
 impl Cursor {
-    fn encode(offset: usize, after: &str) -> String {
-        format!("{offset}.{}", BASE64URL_NOPAD.encode(after.as_bytes()))
+    fn encode(after: &str) -> String {
+        BASE64URL_NOPAD.encode(after.as_bytes())
     }
 
     fn decode(text: &str) -> Option<Self> {
-        let (offset, after) = text.split_once('.')?;
-        let offset = offset.parse().ok()?;
-        let after = BASE64URL_NOPAD.decode(after.as_bytes()).ok()?;
+        let after = BASE64URL_NOPAD.decode(text.as_bytes()).ok()?;
         let after = String::from_utf8(after).ok().filter(|id| !id.is_empty())?;
-        Some(Self { offset, after })
+        Some(Self { after })
     }
 }
 
@@ -227,12 +224,12 @@ impl Page {
             Some(cursor) => items
                 .iter()
                 .position(|(id, _)| *id == cursor.after)
-                // Gone: from where it was, one before the offset, repeating rather than
-                // skipping an item when others before it went too.
-                .map_or(cursor.offset.saturating_sub(1).min(total), |at| at + 1),
+                // Gone: from the first item again, as where it was can't say how many others
+                // before it went too; repeating what was seen rather than skipping any.
+                .map_or(0, |at| at + 1),
         };
         let end = (start + self.limit).min(total);
-        let next = (end < total).then(|| Cursor::encode(end, &items[end - 1].0));
+        let next = (end < total).then(|| Cursor::encode(&items[end - 1].0));
         let items = items.into_iter().skip(start).take(end - start).collect();
         Slice { items, total, next }
     }
@@ -400,7 +397,7 @@ mod tests {
             let (status, body) = Page::asked(&query(&q), &filters, None).unwrap_err();
             assert_eq!((status.as_u16(), &body.0["field"]), (400, &json!(field)));
         }
-        let cursor = Cursor::encode(3, "c");
+        let cursor = Cursor::encode("c");
         let (status, body) =
             Page::asked(&query(&[("cursor", &cursor)]), &filters, Some(2)).unwrap_err();
         assert_eq!((status.as_u16(), &body.0["field"]), (400, &json!("cursor")));
@@ -409,7 +406,8 @@ mod tests {
     /// Pages follow each other by `next` to the last, whose `next` is null, each with the
     /// filtered list's `total`. A cursor names the item the page before ended with: when an
     /// item before it is removed between two pages, the next page still starts right after
-    /// it, repeating and skipping none; when that item itself is gone, at its place.
+    /// it, repeating and skipping none; when that item itself is gone, from the first item
+    /// again, repeating rather than skipping, even when others before it went too.
     #[test]
     fn pages_follow_by_their_cursor_and_an_item_removed_between_them_skips_none() {
         let list = Collection::new("list");
@@ -447,7 +445,31 @@ mod tests {
             items(&["a", "c", "d", "e"]),
             same,
         );
-        assert_eq!(ids(&gone["items"]), ["c", "d"], "b gone: from its place");
+        assert_eq!(
+            ids(&gone["items"]),
+            ["a", "c"],
+            "b gone: from the first again"
+        );
+
+        // Its anchor c gone with a before it: d, after where c was, still comes.
+        let three = page(&[("limit", "3")]).body(
+            &list.reading(None),
+            items(&["a", "b", "c", "d", "e", "f"]),
+            same,
+        );
+        assert_eq!(ids(&three["items"]), ["a", "b", "c"]);
+        let after_c = three["next"].as_str().unwrap().to_owned();
+        let left = items(&["b", "d", "e", "f"]);
+        let again = page(&[("limit", "3"), ("cursor", &after_c)]).body(
+            &list.reading(None),
+            left.clone(),
+            same,
+        );
+        assert_eq!(ids(&again["items"]), ["b", "d", "e"]);
+        let rest = again["next"].as_str().unwrap().to_owned();
+        let end = page(&[("limit", "3"), ("cursor", &rest)]).body(&list.reading(None), left, same);
+        assert_eq!(ids(&end["items"]), ["f"]);
+        assert_eq!(end["next"], Value::Null);
     }
 
     /// Asked `since` a version the collection can answer, a paged list answers the changes of

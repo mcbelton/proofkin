@@ -1940,8 +1940,9 @@ these parameters answers a page of the requests, filtered and searched on the ag
   isn't a whole number gets 400 with field `limit`.
 - `cursor`: the next page, as the last page's `next` gave it. A cursor names the request that
   ended the page before, so a request added or removed between two pages makes the next page
-  skip none. A cursor the agent didn't give, or one with `since`, gets 400 with field
-  `cursor`.
+  skip none; when that request itself is gone, the next page starts again from the first,
+  repeating requests rather than skipping one. A cursor the agent didn't give, or one with
+  `since`, gets 400 with field `cursor`.
 - `q`: a search. A request has every word, case aside, in its headline, who sent its newest
   message, that message's text, where it was asked, its references, its repository, or
   triage's kind, repository, summary and why.
