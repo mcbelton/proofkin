@@ -152,7 +152,7 @@ async function everything() {
   answer = () => ({ body: inbox() });
   await S.loadInbox();
   // With the requests, what the handlers did with them: none here.
-  assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
+  assert.deepEqual(requests.splice(0), ["GET /api/inbox?limit=50", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   assert.equal(panel.hidden, false);
   assert.equal(words($("#inbox-h")), "Inbox");
   assert.equal(words($("#inbox-count")), "2 waiting");
@@ -654,7 +654,7 @@ async function everything() {
   await fire($("#inbox-repo-form"), "submit");
   await tick();
   assert.deepEqual(requests.splice(0).map((r) => r.split(" ").slice(0, 2).join(" ")),
-    ["PUT /api/inbox/repos", "GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
+    ["PUT /api/inbox/repos", "GET /api/inbox?limit=50", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   assert.equal(dialog.open, false);
   assert.equal(document.activeElement, settings());
   assert.deepEqual(toasts.splice(0), [{ text: "Saved the Inbox settings of github.com/acme/app", kind: undefined }]);
@@ -861,7 +861,7 @@ async function doneElsewhere() {
   });
   const runs = [signOff("r1", review.id), signOff("r2", merged.id)];
   answer = (call) => ({
-    "GET /api/inbox": { body: inbox({ requests: [review, ...gone, notice, newsletter], counts: { waiting: 1, new: 0, triaged: 1, ignored: 1 } }) },
+    "GET /api/inbox?limit=50": { body: inbox({ requests: [review, ...gone, notice, newsletter], counts: { waiting: 1, new: 0, triaged: 1, ignored: 1 } }) },
     "GET /api/inbox/runs": { body: { runs } },
     "GET /api/inbox/follows": { body: { follows: [] } },
   })[call];
@@ -1040,7 +1040,7 @@ async function groups() {
   const newestFirst = [...ids].reverse();
   let listed = [review, ...many, question];
   const answering = (more = {}) => (call, sent) => {
-    if (call === "GET /api/inbox") return { body: inbox({ requests: listed, counts: {} }) };
+    if (call === "GET /api/inbox?limit=50") return { body: inbox({ requests: listed, counts: {} }) };
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
     if (more[call]) return more[call](sent);
@@ -1265,7 +1265,7 @@ async function selection() {
   let bulk = () => assert.fail("no bulk call was expected");
   const sent = [];
   answer = (call, body) => {
-    if (call === "GET /api/inbox") return { body: inbox({ requests: listed, counts: {} }) };
+    if (call === "GET /api/inbox?limit=50") return { body: inbox({ requests: listed, counts: {} }) };
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
     if (call === "POST /api/inbox/bulk") {
@@ -1457,7 +1457,7 @@ async function paging() {
   const first = asked(120, 0, 100000);
   let listed = first;
   answer = (call) => {
-    if (call === "GET /api/inbox") return { body: inbox({ requests: listed, counts: {} }) };
+    if (call === "GET /api/inbox?limit=50") return { body: inbox({ requests: listed, counts: {} }) };
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
     return assert.fail(`no answer for ${call}`);
@@ -1576,7 +1576,7 @@ async function snoozing() {
   let bulk = () => assert.fail("no bulk call was expected");
   const sent = [];
   answer = (call, body) => {
-    if (call === "GET /api/inbox") {
+    if (call === "GET /api/inbox?limit=50") {
       return { body: inbox({ requests: listed.filter((r) => !r.snoozed), snoozed: listed.filter((r) => r.snoozed), counts: {} }) };
     }
     if (call === "GET /api/inbox/runs") return { body: { runs } };
@@ -1843,7 +1843,7 @@ async function states() {
     error: error ? { error, at_ms: checked ?? 1000, partial } : null,
   });
   answer = (call) => {
-    if (call === "GET /api/inbox") {
+    if (call === "GET /api/inbox?limit=50") {
       return read ? read() : { body: inbox({ requests: listed.filter((r) => !r.snoozed), snoozed: listed.filter((r) => r.snoozed), counts: {}, sources }) };
     }
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
@@ -2009,8 +2009,309 @@ async function states() {
   console.log("ok: the Inbox's loading, empty, no-match and source-error states each look their own: it says it is reading after a second, says nothing waits with when it checked and which sources answered only when every source answered, names a source it couldn't read in an alert with Retry, and offers Clear filters when the filters or the find hide every request");
 }
 
+// ---------- the agent's pages (#3182) ----------
+// An agent that pages its Inbox answers the panel's first read with the first INBOX_PAGE
+// requests' row summaries (no text, places, references or triage's why), how many it has and
+// where the next page starts. Show more reads the next page, by that cursor, once every request
+// read is drawn; opening a row reads its request whole, once, and again only once it changes.
+async function serverPages() {
+  // The Inbox's version, the requests it no longer has, each request's stamp (it moves with
+  // its triage and grades, which its revision doesn't) and its revision as its own read has it.
+  let version = 7;
+  const removed = new Set();
+  const stamps = new Map();
+  const revisions = new Map();
+  const summary = (i) => {
+    const repo = `github.com/acme/r${i}`;
+    return {
+      id: `p${i}`, state: "waiting", revision: 1, asked_ms: 100000 - i, headline: `Request ${i + 1}`, from: "Bob Example",
+      standing: "organization", ask: "mention", item_count: 1, place: place({ where: repo, at_ms: 100000 - i }), link: null,
+      account: repo, triage: { verdict: "act", kind: null, repo, current: true }, held: false, back: null,
+      done_elsewhere: null, snoozed: null, hidden: 0, stamp: stamps.get(`p${i}`) ?? "s1",
+    };
+  };
+  const all = Array.from({ length: 60 }, (_, i) => summary(i));
+  const page = (items, next, at = 7) => ({
+    collection: "inbox", version: at, since: null, full: true, items, total: all.length - removed.size, next, limit: 50,
+    on: true, counts: { waiting: all.length }, tallies: {},
+  });
+  const delta = (since, changed) => ({
+    collection: "inbox", version, since, full: false, added: [], changed, removed: [...removed], total: all.length - removed.size,
+    next: "c50", limit: 50, on: true, counts: { waiting: all.length - removed.size }, tallies: {},
+  });
+  const whole = (i, more = {}) => {
+    const { place: newest, hidden, stamp, ...rest } = summary(i);
+    return {
+      ...rest, revision: revisions.get(`p${i}`) ?? 1, places: [newest], refs: [], text: `What request ${i + 1} says`,
+      triage: triage({ repo: newest.where, why: `Why ${i + 1}${stamp === "s1" ? "" : ` (${stamp})`}` }),
+      graded: null, grades: [], items: [{ id: "m1" }], runs: [], follows: [], ...more,
+    };
+  };
+  const reads = [];
+  let failing = null;
+  // How many times Show more's page was read: the first answer was read before the Inbox's
+  // last change (version 7), the next after it.
+  let paged = 0;
+  let changes = [];
+  answer = (call) => {
+    if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), "c50") };
+    if (call === "GET /api/inbox?limit=50&cursor=c50") {
+      paged += 1;
+      if (paged === 1) return { body: page(all.slice(50), null, 7) };
+      return { body: page(all.slice(50).filter((r) => !removed.has(r.id)), null, version) };
+    }
+    const since = /^GET \/api\/inbox\?limit=50&since=(\d+)$/.exec(call);
+    if (since) return { body: delta(Number(since[1]), changes.map((i) => summary(i))) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    const read = /^GET \/api\/inbox\/requests\/(p\d+)$/.exec(call);
+    if (read) {
+      reads.push(read[1]);
+      if (read[1] === failing) return { status: 500, body: { error: "the store is busy" } };
+      return { body: whole(Number(read[1].slice(1))) };
+    }
+    return assert.fail(`no answer for ${call}`);
+  };
+  const settled = async () => {
+    for (let i = 0; i < 10; i += 1) await tick();
+  };
+  await S.loadInbox();
+  await settled();
+  const drawn = () => rows().map((li) => li.dataset.request);
+  const more = $("#inbox-more-show");
+
+  // The first page draws its 50 rows from their summaries; the agent has more.
+  assert.equal(drawn().length, 50);
+  assert.equal(title(rowOf("p0")), "Request 1");
+  assert.equal($("#inbox-more").hidden, false, "Show more offers the agent's next page");
+  assert.equal(words($("#inbox-more-count")), "Showing 50");
+  assert.equal(words(more), "Show more");
+  assert.deepEqual(reads, [], "no request is read whole until its row opens");
+
+  // The Inbox changes (p55 goes) while Show more reads its next page, whose first answer was read
+  // before the change: it is read again, so the request gone stays gone.
+  version = 8;
+  removed.add("p55");
+  await S.loadInbox();
+  await settled();
+  let from = requests.length;
+  await fire(more, "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&cursor=c50", "GET /api/inbox?limit=50&cursor=c50"],
+    "a page older than the list read is read again");
+  assert.equal(drawn().length, 59);
+  assert.ok(!drawn().includes("p55"), "the request the agent no longer has isn't drawn again");
+  assert.equal($("#inbox-more").hidden, true, "nothing more to read");
+
+  // Opening a row reads its request whole, once, and its pane shows what the summary leaves out.
+  readRow("p3");
+  await settled();
+  assert.deepEqual(reads, ["p3"]);
+  assert.ok(lines(rowOf("p3")).some((line) => line.includes("Why 4")), "the pane shows triage's why");
+  readRow("p4");
+  await settled();
+  readRow("p3");
+  await settled();
+  assert.deepEqual(reads, ["p3", "p4"], "a request read whole isn't read again while it is the same");
+
+  // A read that fails says so on the row, in the agent's words, and isn't read again until the
+  // row opens again.
+  failing = "p5";
+  readRow("p5");
+  await settled();
+  assert.ok(words(rowOf("p5")).includes("What it says can't be read: the store is busy"), words(rowOf("p5")));
+  vm.runInContext("renderInbox()", sandbox);
+  await settled();
+  assert.deepEqual(reads, ["p3", "p4", "p5"], "drawn again, the failed read isn't sent again");
+  failing = null;
+  readRow("p6");
+  await settled();
+  readRow("p5");
+  await settled();
+  assert.deepEqual(reads, ["p3", "p4", "p5", "p6", "p5"], "opened again, it is read again");
+  assert.ok(!words(rowOf("p5")).includes("can't be read"), "and the error goes");
+
+  // Its triage changes, which moves its row's stamp but not its revision: the open request is
+  // read whole again, and shows the new why.
+  readRow("p3");
+  await settled();
+  reads.length = 0;
+  version = 9;
+  stamps.set("p3", "s2");
+  changes = [3];
+  await S.loadInbox();
+  await settled();
+  assert.deepEqual(reads, ["p3"], "a request whose stamp moved is read again");
+  assert.ok(lines(rowOf("p3")).some((line) => line.includes("Why 4 (s2)")), lines(rowOf("p3")).join(" | "));
+
+  // A request read whole newer than its row (its revision moved on, the row's change not read
+  // yet) is read once, not again each time the panel draws.
+  reads.length = 0;
+  revisions.set("p7", 2);
+  readRow("p7");
+  await settled();
+  for (let i = 0; i < 3; i += 1) {
+    vm.runInContext("renderInbox()", sandbox);
+    await settled();
+  }
+  assert.deepEqual(reads, ["p7"], "a read newer than the row isn't read again");
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: an Inbox the agent pages draws its first page's summaries, Show more reads the next page by its cursor, again if it is older than the list read, and opening a row reads its request whole once, again only when opened again after a failure or when its row's stamp moves");
+}
+
+/// Needs you with an Inbox read by pages (#3182): a request whose action waits for a sign-off
+/// is read whole and listed though no page read holds it, once; one the agent no longer has
+/// isn't asked for again; and the waiting requests past the pages read count as one item.
+async function needsYouPaged() {
+  const summary = (i, state = "waiting") => ({
+    id: `p${i}`, state, revision: 1, asked_ms: 100000 - i, headline: `Request ${i + 1}`, from: "Bob Example",
+    standing: "organization", ask: "mention", item_count: 1, place: place({ at_ms: 100000 - i }), link: null,
+    account: null, triage: null, held: null, back: null, done_elsewhere: null, snoozed: null, hidden: 0,
+  });
+  const page = {
+    collection: "inbox", version: 7, since: null, full: true, items: Array.from({ length: 50 }, (_, i) => summary(i)),
+    total: 80, next: "c50", limit: 50, on: true, counts: { waiting: 60 }, tallies: {},
+  };
+  const { place: newest, hidden, ...rest } = summary(70, "triaged");
+  const p70 = { ...rest, headline: "Merge the release branch", places: [newest], refs: [], text: "Merge it", items: [], runs: [], follows: [] };
+  const asking = (id, request) => ({ id, request, proposals: [{ acted: { status: "asking", at: 5 } }] });
+  const reads = [];
+  answer = (call) => {
+    if (call === "GET /api/inbox?limit=50") return { body: page };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [asking("r1", "p70"), asking("r2", "p71")] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    const read = /^GET \/api\/inbox\/requests\/(p\d+)$/.exec(call);
+    if (read) {
+      reads.push(read[1]);
+      return read[1] === "p70" ? { body: p70 } : { status: 404, body: { error: "no such request" } };
+    }
+    return assert.fail(`no answer for ${call}`);
+  };
+  const settled = async () => {
+    for (let i = 0; i < 10; i += 1) await tick();
+  };
+  await S.loadInbox();
+  await settled();
+  assert.deepEqual(reads.sort(), ["p70", "p71"], "the requests whose sign-off waits are read whole");
+  const items = JSON.parse(vm.runInContext("JSON.stringify(needsYouItems([], [], inboxState))", sandbox));
+  const shown = items.map((item) => [item.key, item.what, item.count ?? 1]);
+  assert.deepEqual(shown.filter(([key]) => key === "inbox:p70"), [["inbox:p70", "Merge the release branch", 1]],
+    "a sign-off past the pages read shows in Needs you");
+  assert.deepEqual(shown.filter(([key]) => key === "inbox:more"), [["inbox:more", "10 more Inbox requests", 10]],
+    "the waiting requests past the pages read count as one item");
+  assert.equal(items.filter((item) => item.key.startsWith("inbox:p")).length, 51);
+  assert.ok(rowOf("p70"), "the list draws it too");
+
+  // Read again, neither is asked for again: one is among those read, the other gone.
+  await S.loadInbox();
+  await settled();
+  assert.deepEqual(reads.sort(), ["p70", "p71"]);
+  assert.deepEqual(toasts, []);
+  console.log("ok: Needs you lists the Inbox's sign-offs and counts its waiting requests past the pages read");
+}
+
+/// The find and the toolbar's chips with an Inbox read by pages (#3182): each asks the agent
+/// (GET /api/inbox's q and its filters), so they find a request past the pages read; Show more
+/// follows what they found's `next`, and the toolbar counts it of the agent's total.
+async function serverFind() {
+  sandbox.URLSearchParams = URLSearchParams;
+  for (const file of ["pane-filter.js", "pane-find.js", "pane-sections.js"]) {
+    vm.runInContext(read(file), sandbox, { filename: file });
+  }
+  const win = {
+    location: { hash: "", pathname: "/", search: "" },
+    history: { replaceState: (_, __, url) => { win.location.hash = url.startsWith("#") ? url : ""; } },
+    addEventListener() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+  };
+  const stored = new Map();
+  const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
+  vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
+  const find = (query) => vm.runInContext(`paneFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); } }; renderInbox();`, sandbox);
+
+  // 60 requests from GitHub; two past the first page are from Teams, one of them about the
+  // signing key, and one past it is the only triaged one.
+  const summary = (i) => ({
+    id: `p${i}`, state: i === 57 ? "triaged" : "waiting", revision: 1, asked_ms: 100000 - i,
+    headline: i === 55 ? "Rotate the signing key" : `Request ${i + 1}`, from: "Bob Example",
+    standing: "organization", ask: "mention", item_count: 1,
+    place: place({ source: [52, 55].includes(i) ? "teams" : "github", at_ms: 100000 - i }), link: null,
+    account: null, triage: { verdict: "act", kind: null, repo: null, current: true }, held: null, back: null,
+    done_elsewhere: null, snoozed: null, hidden: 0, stamp: "s1",
+  });
+  const all = Array.from({ length: 60 }, (_, i) => summary(i));
+  const page = (items, total, next) => ({
+    collection: "inbox", version: 7, since: null, full: true, items, total, next, limit: 50,
+    on: true, counts: { waiting: 60 }, tallies: {},
+  });
+  answer = (call) => {
+    if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), 60, "c50") };
+    if (call === "GET /api/inbox?limit=50&q=signing") return { body: page([all[55]], 1, null) };
+    if (call === "GET /api/inbox?limit=50&source=teams") return { body: page([all[52]], 2, "t1") };
+    if (call === "GET /api/inbox?limit=50&source=teams&cursor=t1") return { body: page([all[55]], 2, null) };
+    if (call === "GET /api/inbox?limit=50&state=triaged") return { body: page([all[57]], 1, null) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  const settled = async () => {
+    for (let i = 0; i < 10; i += 1) await tick();
+  };
+  await S.loadInbox();
+  await settled();
+  const drawn = () => rows().map((li) => li.dataset.request);
+  const noMatch = () => !$("#inbox-no-match").hidden;
+  assert.equal(drawn().length, 50);
+  assert.ok(!drawn().includes("p55"), "the first page doesn't hold it");
+
+  // The find asks the agent, and finds the request past the first page.
+  let from = requests.length;
+  find("signing");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&q=signing"]);
+  assert.deepEqual(drawn(), ["p55"]);
+  assert.equal(noMatch(), false, "no No match for a request the agent found");
+  assert.equal($("#inbox-list").getAttribute("data-total"), "1");
+  find("");
+  await settled();
+  assert.equal(drawn().length, 50, "with no find, the first page read as before");
+
+  // A chip asks the agent too: its first page, then Show more by its own next.
+  from = requests.length;
+  await fire($("#inbox-filter-host").querySelector('[data-param="source"][data-chip="teams"]'), "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&source=teams"]);
+  assert.deepEqual(drawn(), ["p52"]);
+  assert.equal(noMatch(), false);
+  assert.equal(words($("#inbox-filter-count")), "1 of 2", "counted of the agent's total");
+  assert.equal($("#inbox-more").hidden, false, "Show more reads what the chip found next");
+  await fire($("#inbox-more-show"), "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&source=teams", "GET /api/inbox?limit=50&source=teams&cursor=t1"]);
+  assert.deepEqual(drawn(), ["p52", "p55"]);
+  assert.equal(noMatch(), false);
+  assert.equal(words($("#inbox-filter-count")), "2");
+  assert.equal($("#inbox-more").hidden, true);
+
+  // A State chip asks the agent too, and finds the triaged request past the first page.
+  await fire($("#inbox-filter-host").querySelector('[data-param="source"][data-chip="teams"]'), "click");
+  await settled();
+  assert.equal(drawn().length, 50, "with no chip, the first page read as before");
+  from = requests.length;
+  await fire($("#inbox-filter-host").querySelector('[data-param="state"][data-chip="triaged"]'), "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&state=triaged"]);
+  assert.deepEqual(drawn(), ["p57"]);
+  assert.equal(noMatch(), false);
+  assert.deepEqual(toasts, []);
+  console.log("ok: the Inbox's find and chips ask the agent, so they find a request past the pages read, Show more follows what they found and the toolbar counts it of the agent's total");
+}
+
 const sections = {
   "done-elsewhere": doneElsewhere, "reading-pane": readingPane, groups, selection, paging, snooze: snoozing, states,
+  "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind,
 };
 (sections[process.argv[2]] ?? everything)().catch((err) => {
   console.error(err);

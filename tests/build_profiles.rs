@@ -2579,3 +2579,65 @@ fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
         "{test}"
     );
 }
+
+/// Issue #3182: the web UI's strict first-view load budget (a boss just started answers the
+/// first view's GETs within 1.5 s in all) runs in ci's `latency` job, after the chat memory's
+/// gate, with node set up: the ui target's two load budget tests, by their shared name, one at
+/// a time, in a release build, with PROOFKIN_STRICT_LOAD_BUDGET set, the flag without which
+/// they hold the time only to a 10 s ceiling. Nothing else sets the flag, neither another job
+/// of any workflow nor the claims gate, its nextest profile or cargo's config, so the test
+/// job's run of the whole suite, a debug build among other tests' processes, never holds them
+/// to the strict budget; their request and byte budgets hold everywhere.
+#[test]
+fn the_strict_load_budget_runs_alone_in_a_release_build_in_the_latency_job() {
+    const FLAG: &str = "PROOFKIN_STRICT_LOAD_BUDGET";
+    let ci = workflow("ci.yml");
+    let latency = job(&ci, "latency");
+    let (before, step) = latency
+        .split_once("      - name: Strict first-view load budget (release build)\n")
+        .unwrap_or_else(|| panic!("the load budget's step: {latency}"));
+    assert!(
+        before.contains("      - name: Strict latency gate (release build)\n"),
+        "{latency}"
+    );
+    assert!(
+        before.contains("      - uses: actions/setup-node@"),
+        "{latency}"
+    );
+    assert!(
+        step.starts_with(&format!("        env:\n          {FLAG}: \"1\"\n")),
+        "{step}"
+    );
+    let run = "\n        run: cargo test --release --locked --test ui \
+               the_first_view_keeps_its_load_budget -- --nocapture --test-threads=1\n";
+    assert!(step.contains(run), "{run:?} in {step}");
+
+    // The tests it names are the load budget's, which hold the strict budget only with the flag.
+    let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
+    for scale in ["todays_volume", "ten_times_todays_volume"] {
+        let name = format!("the_first_view_keeps_its_load_budget_at_{scale}");
+        assert!(
+            ui.contains(&format!("\nasync fn {name}() {{\n")),
+            "tests/ui.rs has no test {name}"
+        );
+    }
+    assert!(ui.contains(&format!("\nconst STRICT_LOAD_BUDGET: &str = \"{FLAG}\";\n")));
+
+    let sets = |text: &str| {
+        text.matches(&format!("{FLAG}:")).count() + text.matches(&format!("{FLAG}=")).count()
+    };
+    assert_eq!(sets(latency), 1, "{latency}");
+    let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    for entry in std::fs::read_dir(workflows).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        let expected = usize::from(file == "ci.yml");
+        assert_eq!(sets(&workflow(&file)), expected, "{file} sets the flag");
+    }
+    for file in [
+        "scripts/evidence.py",
+        ".config/nextest.toml",
+        ".cargo/config.toml",
+    ] {
+        assert!(!repo_file(file).contains(FLAG), "{file} sets the flag");
+    }
+}

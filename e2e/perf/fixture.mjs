@@ -9,7 +9,10 @@
 // each run has the same; only its times follow the clock.
 //
 //   node e2e/perf/fixture.mjs --write DIR   write the files into profile folder DIR, and print
-//                                           how many of each it wrote, as JSON
+//                                           how many of each it wrote, as JSON; with
+//                                           --scale N, at N times a busy live boss's volume
+//                                           (10 unless given; 1 is today's), and with
+//                                           --no-tasks, without tasks.json (#3182)
 //   node e2e/perf/fixture.mjs               start the agent on them, print its link and keep
 //                                           it running (Ctrl+C stops it)
 //
@@ -138,10 +141,10 @@ function planText(steps) {
 }
 
 /** tasks.json: 500 finished tasks, most of them plan steps, the others run on their own. */
-function tasks(r, nowMs) {
+function tasks(r, nowMs, counts) {
   const list = [];
   // After the saved runs' plans (runs()), as the boss numbers plans and tasks alike.
-  let id = FIRST_PLAN + COUNTS.runs + 1;
+  let id = FIRST_PLAN + counts.runs + 1;
   const status = () => r.pick(["done", "done", "done", "done", "done", "failed", "cancelled", "skipped"]);
   const output = (s) => {
     if (s === "failed") return `check test failed: ${r.prose(r.length(400, 6000))}`;
@@ -149,12 +152,12 @@ function tasks(r, nowMs) {
     if (s === "skipped") return "skipped: an earlier step failed";
     return r.prose(r.length(1500, 30000));
   };
-  while (list.length < COUNTS.tasks) {
-    const started = nowMs - (COUNTS.tasks - list.length) * 9 * 60000 - r.int(0, 300000);
+  while (list.length < counts.tasks) {
+    const started = nowMs - (counts.tasks - list.length) * 9 * 60000 - r.int(0, 300000);
     if (r.next() < 0.7) {
       const plan = id++;
       for (const step of planSteps(r, plan)) {
-        if (list.length >= COUNTS.tasks) break;
+        if (list.length >= counts.tasks) break;
         const s = status();
         list.push({
           id: id++, provider: "copilot", model: "gpt-5", prompt: step.prompt, target: step.peer, status: s,
@@ -178,10 +181,10 @@ function tasks(r, nowMs) {
  * they ended: most done, some failed (and the steps after them skipped), a few cancelled. Each
  * has its own plan number, from FIRST_PLAN on. None has the signed evidence that proves a claim,
  * so none shows as passed. */
-function runs(r, nowMs) {
+function runs(r, nowMs, counts) {
   const out = [];
-  for (let n = 0; n < COUNTS.runs; n++) {
-    const started = nowMs - (COUNTS.runs - n) * 43 * 60000 - r.int(0, 60000);
+  for (let n = 0; n < counts.runs; n++) {
+    const started = nowMs - (counts.runs - n) * 43 * 60000 - r.int(0, 60000);
     const plan = FIRST_PLAN + n;
     const steps = planSteps(r, plan);
     const claims = [{ id: "C-1", text: `The ${r.pick(AREAS)} works as the plan says` }];
@@ -216,14 +219,14 @@ function runs(r, nowMs) {
 
 /** The stand-in's log: 500 questions over the last 6 days, 200 of them messages it took that
  * wait in the queue; the others answered, skipped, clarified, or taken and marked done. */
-function standinLog(r, now) {
+function standinLog(r, now, counts) {
   const waiting = new Set();
-  while (waiting.size < COUNTS.standin_waiting) waiting.add(r.int(0, COUNTS.standin - 1));
+  while (waiting.size < counts.standin_waiting) waiting.add(r.int(0, counts.standin - 1));
   const entries = [];
-  for (let i = 0; i < COUNTS.standin; i++) {
+  for (let i = 0; i < counts.standin; i++) {
     const [id, name] = r.pick(PEOPLE);
     const [where, chatName] = r.pick(PLACES);
-    const at = now - (COUNTS.standin - i) * 1000 - r.int(0, 600);
+    const at = now - (counts.standin - i) * 1000 - r.int(0, 600);
     const question = `${r.pick(["Can", "Does", "When will", "Who owns", "Why does"])} the ${r.pick(AREAS)} ${r.prose(r.length(90, 1500))}?`;
     const entry = { id: hex8(i), at, asker: { id, name }, where, chat_name: chatName, question_id: `msg-${i}`, question };
     const posted = (after) => ({ result: "posted", at: at + after, id: `reply-${i}` });
@@ -256,10 +259,10 @@ function standinLog(r, now) {
 /** 1,000 Inbox requests over the last 10 days, each triaged already (so triage leaves them as
  * they are) and none naming a handler's kind (so no handler acts on them): waiting, read or
  * ignored, some gathered from several items about one thing. */
-function inboxRequests(r, now) {
+function inboxRequests(r, now, counts) {
   const requests = [];
-  for (let i = 0; i < COUNTS.inbox; i++) {
-    const at = now - (COUNTS.inbox - i) * 800 - r.int(0, 400);
+  for (let i = 0; i < counts.inbox; i++) {
+    const at = now - (counts.inbox - i) * 800 - r.int(0, 400);
     const items = [];
     for (let k = 0, n = r.next() < 0.15 ? r.int(2, 4) : 1; k < n; k++) {
       const source = r.pick(["mail", "mail", "teams", "github"]);
@@ -292,10 +295,10 @@ function inboxRequests(r, now) {
  * sometimes long, and some call its tools. The live session keeps 200 (MAX_MESSAGES in
  * src/develop.rs); this one is ten times that, as an older or imported one can be. It is the
  * latest changed session (LEAD_AHEAD_MS), so the page opens it as it loads. */
-function leadSession(r, nowMs) {
+function leadSession(r, nowMs, counts) {
   const messages = [];
-  const start = nowMs - COUNTS.lead_messages * 90000;
-  for (let i = 0; i < COUNTS.lead_messages; i++) {
+  const start = nowMs - counts.lead_messages * 90000;
+  for (let i = 0; i < counts.lead_messages; i++) {
     const at_ms = start + i * 90000;
     if (i % 2 === 0) {
       messages.push({ role: "owner", text: `${r.pick(VERBS)} the ${r.pick(AREAS)}: ${r.prose(r.length(150, 2000))}`, at_ms });
@@ -312,25 +315,35 @@ function leadSession(r, nowMs) {
   };
 }
 
+/** How many of each the fixture has at `scale` times a busy live boss's volume (#3182): COUNTS
+ * is 10 times it, and 1 is today's volume, a tenth of each (at least one). */
+export function scaledCounts(scale = 10) {
+  if (!(scale > 0)) throw new Error(`the scale must be a number above 0, not ${scale}`);
+  return Object.fromEntries(Object.entries(COUNTS).map(([kind, n]) => [kind, Math.max(1, Math.round((n * scale) / 10))]));
+}
+
 /** Writes the fixture's files into profile folder `profileDir`, their times counted back from
- * `nowMs`. The Inbox's requests go after any it has already. Returns how many of each it wrote,
- * as COUNTS says. */
-export function prepare(profileDir, nowMs = Date.now()) {
+ * `nowMs`. The Inbox's requests go after any it has already. `scale` picks the volume
+ * (scaledCounts: 10, the default, is COUNTS), and `withTasks` false leaves tasks.json out, so
+ * the boss starts with no finished task. Returns how many of each it wrote. */
+export function prepare(profileDir, nowMs = Date.now(), { scale = 10, withTasks = true } = {}) {
+  const counts = scaledCounts(scale);
   const r = random(3185);
   const now = Math.floor(nowMs / 1000);
-  const taskFile = tasks(r, nowMs);
-  writeJson(path.join(profileDir, "tasks.json"), taskFile);
-  for (const [id, record] of runs(r, nowMs)) {
+  // Made even when left out, so the rest is the same either way.
+  const taskFile = tasks(r, nowMs, counts);
+  if (withTasks) writeJson(path.join(profileDir, "tasks.json"), taskFile);
+  for (const [id, record] of runs(r, nowMs, counts)) {
     writeJson(path.join(profileDir, "runs", id, "run.json"), record);
   }
   fs.mkdirSync(path.join(profileDir, "standin"), { recursive: true });
-  const log = standinLog(r, now).map((e) => `${JSON.stringify(e)}\n`).join("");
+  const log = standinLog(r, now, counts).map((e) => `${JSON.stringify(e)}\n`).join("");
   fs.writeFileSync(path.join(profileDir, "standin", "log.jsonl"), log);
   const requestsFile = path.join(profileDir, "inbox", "requests.json");
   const kept = fs.existsSync(requestsFile) ? JSON.parse(fs.readFileSync(requestsFile, "utf8")).requests ?? [] : [];
-  writeJson(requestsFile, { requests: [...kept, ...inboxRequests(r, now)] });
-  writeJson(path.join(profileDir, "develop", `${LEAD_SESSION}.json`), leadSession(r, nowMs));
-  return { ...COUNTS };
+  writeJson(requestsFile, { requests: [...kept, ...inboxRequests(r, now, counts)] });
+  writeJson(path.join(profileDir, "develop", `${LEAD_SESSION}.json`), leadSession(r, nowMs, counts));
+  return withTasks ? counts : { ...counts, tasks: 0 };
 }
 
 /** The feed's lines, as a busy boss's are: plans starting and stopping, steps done and failed,
@@ -403,7 +416,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (at > 0) {
     const dir = process.argv[at + 1];
     if (!dir) throw new Error("--write needs the profile folder to write into");
-    console.log(JSON.stringify(prepare(path.resolve(dir))));
+    const scaleAt = process.argv.indexOf("--scale");
+    const scale = scaleAt > 0 ? Number(process.argv[scaleAt + 1]) : 10;
+    const withTasks = !process.argv.includes("--no-tasks");
+    console.log(JSON.stringify(prepare(path.resolve(dir), Date.now(), { scale, withTasks })));
   } else {
     const agent = await startPerfAgent({ quiet: false });
     try {

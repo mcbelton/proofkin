@@ -2201,6 +2201,9 @@ function setFeedShow(show) {
 function renderFeed() {
   const feed = $("#feed");
   feed.replaceChildren();
+  // The page has the feed's newest page (#3182): the earlier items come on Show more, or as
+  // the feed is scrolled to its top.
+  if (state.feedNext) feed.append(feedMoreRow());
   for (const item of state.feed) if (feedShows(item)) feed.append(feedNode(item));
   // A new agent's first steps (nobody on its allowlist yet, whatever else happened);
   // else, until something happens beyond this agent's own notices, what will show up
@@ -2225,6 +2228,48 @@ function renderFeed() {
       el("p", { text: "Messages, peers joining and leaving, and tasks from peers show up here." })));
   }
   feed.scrollTop = feed.scrollHeight;
+}
+
+/** The row atop the feed that reads its earlier items: its button, and where a failed read
+ * says why. */
+function feedMoreRow() {
+  const button = el("button", { type: "button", class: "btn small feed-more", text: "Show more" });
+  button.addEventListener("click", () => loadEarlierFeed());
+  return el("div", { class: "feed-more-row" }, button,
+    el("p", { class: "form-error feed-more-error", role: "alert" }));
+}
+
+/** Reads the feed's page before the items it shows (#3182), GET /api/feed with the cursor the
+ * last page gave, and puts them above, keeping the place the owner was reading. Once at a time:
+ * while it reads, the button is busy (#2670) and says so. */
+async function loadEarlierFeed() {
+  const feed = $("#feed");
+  const cursor = state.feedNext;
+  const button = feed.querySelector(".feed-more");
+  if (!cursor || !button || buttonBusy(button)) return;
+  const error = feed.querySelector(".feed-more-error");
+  const restore = markBusy(button, "Loading…");
+  error.textContent = "";
+  try {
+    const page = await api(`/api/feed?limit=30&cursor=${encodeURIComponent(cursor)}`);
+    if (state.feedNext !== cursor) return;
+    const shown = new Set(state.feed.map((item) => item.id));
+    const earlier = (page?.items ?? [])
+      .filter((item) => !shown.has(item.id) && !state.ignored.includes(item.peer))
+      .reverse();
+    state.feed = [...earlier, ...state.feed];
+    state.feedNext = page?.next ?? null;
+    const row = feed.querySelector(".feed-more-row");
+    const below = feed.scrollHeight - feed.scrollTop;
+    const nodes = earlier.filter(feedShows).map(feedNode);
+    if (state.feedNext) row.after(...nodes);
+    else row.replaceWith(...nodes);
+    feed.scrollTop = feed.scrollHeight - below;
+  } catch (err) {
+    error.textContent = `Couldn't read the earlier activity: ${err.message}`;
+  } finally {
+    restore();
+  }
 }
 
 function appendFeed(item) {

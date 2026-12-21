@@ -1945,13 +1945,16 @@ these parameters answers a page of the requests, filtered and searched on the ag
   `since`, gets 400 with field `cursor`.
 - `q`: a search. A request has every word, case aside, in its headline, who sent its newest
   message, that message's text, where it was asked, its references, its repository, or
-  triage's kind, repository, summary and why.
+  triage's kind, repository, model, summary and why.
 - Filters, each a comma-separated list of the values to keep: `state` (`new`, `waiting`,
   `triaged`, `done_elsewhere`, `ignored`), `snoozed` (`true` or `false`), `ask` (`mention`,
   `review_request`, `direct_message`, `assignment`), `verdict` (`act`, `fyi`, `none`, or
-  `untriaged`), `kind` (a kind triage names) and `repo` (`owner/name`, triage's repository or
-  the one the request came from). An unknown `state`, `snoozed`, `ask` or `verdict` gets 400
-  with that field.
+  `untriaged`), `kind` (a kind triage names, or, for a triage that named none, its verdict),
+  `repo` (`owner/name`, triage's repository or the one the request came from), `source`
+  (`teams`, `mail`, `github`, `azure-boards`: any of the places it was asked) and `grade`
+  (`right`, `wrong` or `ungraded`: your grade of its triage now; a request not triaged has
+  none). An unknown `state`, `snoozed`, `ask`, `verdict`, `source` or `grade` gets 400 with
+  that field.
 
 A page answers `items`, its requests in the Inbox's order, with `total` (how many the filters
 and the search keep), `next` (the next page's cursor, null on the last page), `limit`, and
@@ -1959,9 +1962,11 @@ the other fields (`counts`, `sources` and the rest) as the whole answer has them
 requests are among the items, with their `snoozed`, unless `snoozed=false`. Each item is its
 row's summary: `id`, `state`, `revision`, `asked_ms`, `headline`, `from`, `standing`, `ask`,
 `item_count`, `link`, `account`, `back`, `done_elsewhere`, `snoozed`, the newest place
-(`place`), triage's `verdict`, `kind`, `repo` and `current` (`triage`), the handler holding it
-(`held`: `handler`, `at_ms`), and `hidden`, how many hidden characters (such as text
-direction controls) its newest text holds. Its text, places, references, grades, context and
+(`place`), triage's `verdict`, `kind`, `repo`, `model` and `current` (`triage`), the handler holding it
+(`held`: `handler`, `at_ms`), `hidden`, how many hidden characters (such as text
+direction controls) its newest text holds, and `stamp`, which changes whenever anything of
+the request does, its triage and grades too, which don't move its `revision`: the panel reads
+the request in full again when its row's `stamp` changes. Its text, places, references, grades, context and
 triage's reasons are in `GET /api/inbox/requests/{id}`, which gives the request in full, with
 an `ETag` and `304` when it hasn't changed. With `?since=<version>`, a page's query answers
 what was `added`, `changed` and `removed` in the whole filtered list since, as summaries, with
@@ -2062,8 +2067,20 @@ waits for you as below. A dropped event stream shows one "Reconnecting…" banne
 it holds say "Last seen" with the time.
 
 The list shows the first 50 rows or groups, then **Show 50 more**; focus stays on the button
-(or goes to the first new row) as it adds them, and nothing already shown moves. A look that
-finds something new shows "3 new – show" at the top of the list instead of changing it, and an
+(or goes to the first new row) as it adds them, and nothing already shown moves. The panel
+reads the agent's first 50 requests, each as its row's summary
+([#3182](https://github.com/mcbelton/proofkin/issues/3182)). Once it has shown them all and the
+agent has more, **Show more** reads the next 50 ("Reading…" while it does), and opening a
+request reads it whole. While a find or a filter is on, the panel asks the agent for that
+query instead: the find's words as `q`, and the **State**, **Source**, **Kind** and **Grade**
+chips as their filters. The list then shows the requests the agent found across the whole
+Inbox, its count says how many ("12 of 40"), and **Show more** reads that query's next page;
+clearing them reads the first 50 again. What the agent can't search, such as a
+`since:` qualifier or two `repo:` values, is still matched in the panel, among the requests found.
+A request whose action waits for your sign-off or a draft's grade is read and listed even when
+it is past those pages, and **Needs you** counts the waiting requests past them as one item.
+A look that finds something new shows "3 new – show" at the top of the list instead of
+changing it, and an
 update that comes while the pointer or the focus is in the list waits until both have left it:
 the rows under them are never reordered or removed. Paging never takes away the row selected,
 checked or last used.

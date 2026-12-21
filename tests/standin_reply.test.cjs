@@ -204,7 +204,8 @@ function reset(width) {
   agent.log = [m1, m2, m3, m4, m5];
   routes = {
     "GET /api/standin/queue": () => ({ queue: agent.queue, reactions: [] }),
-    "GET /api/standin/log": () => ({ log: agent.log, queue_days: 7 }),
+    // The log's first page (#3182): this fake answers it whole, as an agent before pages did.
+    "GET /api/standin/log?limit=20": () => ({ log: agent.log, queue_days: 7 }),
     "GET /api/standin/digest": () => S.standinState.digest,
   };
   const st = S.standinState;

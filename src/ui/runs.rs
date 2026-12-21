@@ -28,7 +28,8 @@ pub(super) struct AuditQuery {
 /// before #3182) the `next` cursor of the page before (a run's id); and `limit`, 20 runs by
 /// default, at most 200. Asked for none of them, it answers every run, as before them. Asked
 /// for a `limit`, its runs are rows (see [`RunRow`]), with the page's `limit` and the index's
-/// `version`, and no more (#3182).
+/// `version`, and no more (#3182). Asked for the `lists`, it answers them and the runs resuming
+/// now, and no saved run: what the task cards show while the runs' section isn't read (#3182).
 #[derive(Default, Deserialize)]
 pub(super) struct RunsQuery {
     #[serde(default)]
@@ -47,6 +48,8 @@ pub(super) struct RunsQuery {
     before: Option<String>,
     #[serde(default)]
     limit: Option<String>,
+    #[serde(default)]
+    lists: Option<String>,
 }
 
 impl RunsQuery {
@@ -162,6 +165,12 @@ pub(super) async fn list_runs(
     State(s): State<AppState>,
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    if query.lists.is_some() {
+        return tokio::task::spawn_blocking(move || run_lists_only(&s))
+            .await
+            .map(Json)
+            .map_err(internal);
+    }
     let filter = crate::runs::search::Filter::of_query(
         query.q.as_deref(),
         query.verdict.as_deref(),
@@ -213,6 +222,38 @@ fn listed_runs(
     before: Option<&str>,
     limit: Option<usize>,
 ) -> Value {
+    let (resuming, runs) = resuming_runs(s);
+    let page = crate::runs::search::page(runs.iter(), filter, before, limit);
+    // With the links, the pending automatic resumes and the superseded runs `GET /api/state`
+    // has, so the page keeps them as runs change.
+    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
+    json!({
+        "runs": page.runs,
+        "total": page.total,
+        "next": page.next,
+        "resuming": resuming,
+        "run_links": links,
+        "auto_resumes": auto_resumes,
+        "run_superseded": superseded,
+    })
+}
+
+/// What [`list_runs`] answers asked for the `lists`: the runs resuming now and the run lists,
+/// as [`listed_runs`] has them, without the saved runs. It blocks.
+fn run_lists_only(s: &Shared) -> Value {
+    let (resuming, _) = resuming_runs(s);
+    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
+    json!({
+        "resuming": resuming,
+        "run_links": links,
+        "auto_resumes": auto_resumes,
+        "run_superseded": superseded,
+    })
+}
+
+/// The runs resuming another now, from their checkpoints, but those saved since, and the saved
+/// runs, read after the checkpoints. It blocks.
+fn resuming_runs(s: &Shared) -> (Vec<ResumingRun>, Arc<Vec<crate::runs::RunSummary>>) {
     let profile = &s.info.profile;
     // If a checkpoint disappears during the read, its saved run follows.
     let mut resuming: Vec<_> = std::fs::read_dir(profile.runs_in_progress_dir())
@@ -246,19 +287,7 @@ fn listed_runs(
         .collect();
     let runs = s.runs_index.runs();
     resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
-    let page = crate::runs::search::page(runs.iter(), filter, before, limit);
-    // With the links, the pending automatic resumes and the superseded runs `GET /api/state`
-    // has, so the page keeps them as runs change.
-    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
-    json!({
-        "runs": page.runs,
-        "total": page.total,
-        "next": page.next,
-        "resuming": resuming,
-        "run_links": links,
-        "auto_resumes": auto_resumes,
-        "run_superseded": superseded,
-    })
+    (resuming, runs)
 }
 
 /// Each run, saved or still going, that resumes another or is resumed (see

@@ -340,6 +340,13 @@ async function resumedOnceCases() {
   assert.ok(!resumeButtons(20)[0].disabled);
   assert.deepEqual(resumedLinks(10).map((a) => a.textContent), ["Resumed in plan 20"]);
   assert.equal(resumeButtons(10).length, 0);
+
+  // Plan 20's card cleared, and the evidence runs not read yet (they are as their section comes
+  // into view, #3182): the state's run links still say r10 was resumed, so plan 10 offers no
+  // Resume… and its failed step no Try again.
+  show({ tasks: first(), runs: [], runLinks: [{ id: "r20", resumes: "r10" }, { id: "r10", resumed_by: ["r20"] }] });
+  assert.equal(allResume().length, 0, "a run its links say was resumed offers no Resume…");
+  assert.ok(!card(10).querySelectorAll("button").some((b) => b.textContent === "Try again"), "nor Try again");
 }
 
 (async () => {

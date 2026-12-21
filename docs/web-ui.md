@@ -1921,10 +1921,10 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   a task, a running time, or the runs read again) while the event stream brings news, or
   Resume doesn't show what waited (rule 5); or a live part's stamp doesn't say "Live · updated
   …", still says "just now" long after the page last heard from the agent, or, a hidden tab
-  shown again, doesn't read the agent again; when the event stream drops, a part doesn't keep
-  its cards and say "Last seen …" under one "Reconnecting…" banner with the Lost contact
-  status, lost contact shows as Failed, or the banner doesn't clear when the agent is back
-  (rule 11; `e2e/ux/live-data.mjs`, in the `live-data` project below).
+  shown again after the agent changed, doesn't read the agent again; when the event stream
+  drops, a part doesn't keep its cards and say "Last seen …" under one "Reconnecting…" banner
+  with the Lost contact status, lost contact shows as Failed, or the banner doesn't clear when
+  the agent is back (rule 11; `e2e/ux/live-data.mjs`, in the `live-data` project below).
 
 The checks are rules of #2565 ([e2e/ux/rules.mjs](../e2e/ux/rules.mjs)): axe's WCAG 2.2 AA and
 best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, the pause for
@@ -2596,6 +2596,20 @@ Now the live stream says what changed, and the page reads only that.
   these parameters, each answers as before ([Inbox](inbox.md#the-web-uis-api),
   [stand-in](stand-in.md), and [the contract every paged list shares](#long-lists-by-pages)).
 
+- **Each endpoint is read once per load.** ([#3182](https://github.com/mcbelton/proofkin/issues/3182).)
+  As the page opens, and each time it loads again, its parts read what they show together:
+  two parts that need the same endpoint share one request. A change the page makes, or an
+  event that makes it read something again, ends the sharing, so what is read after it is
+  new. The stream's first message, `opened`, gives the number of the last event sent before
+  it (`seq`). A page whose state is as new as that number (the `seq` of `GET /api/state`, or
+  the last event it heard) missed nothing, and reads nothing again as the stream opens, but
+  the private chat's catch-up; a "Reconnecting…" banner and the "Last seen" stamps of a lost
+  stream clear all the same. Otherwise it loads again, once. An agent that restarts numbers
+  its events on from the time it started, so a page always loads again after a restart.
+  `GET /api/state` carries only what the page needs at start: the feed's newest page (above)
+  and no longer each machine's history or the agent's clock, which come with the `peers`
+  event that changes them.
+
 To check it, open the browser's developer tools on a shown tab (**Network**) and leave it
 alone for a minute: there are no requests for `/api/inbox` or `/api/standin/…`. Then
 reconnect: each collection shows one request with `?since=`, and `304` where nothing
@@ -2641,7 +2655,10 @@ same gets `304 Not Modified`, and another page doesn't.
   `feed` event on `/api/events` gives that version with the new item. A refusal notice
   dropped as its peer is ignored moves the version too, and a `collection` event named
   `feed` lists it as removed. The feed is kept in memory, so after a restart a version from
-  before it gets the newest page whole. `GET /api/state` still carries the whole feed.
+  before it gets the newest page whole. `GET /api/state` carries the same newest page, oldest
+  first, with its `feed_page` (`version`, `total`, `next`, `limit`); the page reads the items
+  before it with `GET /api/feed?cursor=` as you click **Show more** at the feed's top, or
+  scroll up to it.
 - **A lead session's conversation.** `GET /api/develop/sessions/{id}` with `limit`, `cursor`
   or `q` (words of a message's text) answers the session with a page of its messages, newest
   first. Each message has its place in the session (`at`), its text cut at 1,000 characters
@@ -2654,6 +2671,140 @@ same gets `304 Not Modified`, and another page doesn't.
 
 A request with none of these parameters to the Inbox, the stand-in log or queue,
 `GET /api/runs` or `GET /api/develop/sessions/{id}` answers as it did before these pages.
+
+### The page reads only what shows
+
+([#3182](https://github.com/mcbelton/proofkin/issues/3182).) The page doesn't read a list
+that is hidden, and reads long lists a page at a time:
+
+- **A hidden list waits.** While the Tasks pane is collapsed (or another pane shows on a
+  phone, or Settings covers it), the page reads none of its Inbox or evidence runs. When the
+  pane opens, it reads each of them once, with the latest. On a phone, which shows one pane at
+  a time, a pane collapsed on a wider screen reads its lists when its tab shows it. The
+  stand-in's card in **Settings › Stand-in** reads its log, queue and digest only while
+  Settings shows it and it is scrolled into view. **Settings › Data and retention**
+  reads the stand-in's settings for its retention row only as it opens, and not at all if
+  the page already read them.
+- **Pages, searched on the agent.** The stand-in's **Messages** list reads its log 20 rows at
+  a time, each row a summary, and shows the log's total. **Show N more** and **Next** past the
+  last row read read its next page. A search or a decision filter asks the agent, which
+  searches the whole log, so what matches counts every message, not only the rows read.
+- **A message is read in full once.** Opening a message in the reading pane reads it whole
+  (`GET /api/standin/log/{id}`) once and keeps it. Opening it again, or going back to it with
+  **Previous**, reads nothing. When an event says its row changed, the page reads it again.
+- **Updates apply to every page read.** The `?since=` changes of the log apply to all the
+  pages already read, not only the first.
+- **The Inbox reads its first 50 requests.** The Inbox panel reads `GET /api/inbox?limit=50`,
+  each request as its row's summary, those waiting first. When it has drawn every request it
+  read and the agent has more, **Show more** reads the next page by its cursor; it says
+  "Reading…" meanwhile, and why it failed under it. Opening a request reads it whole
+  (`GET /api/inbox/requests/{id}`) once, and again only when its row changes. A read that
+  fails says so on the row, in the agent's words, and is tried again when the row is opened
+  again.
+- **Needs you counts the Inbox beyond the rows read.** A request whose Inbox action waits for
+  your sign-off or a practice draft's grade is read whole and added to the list, even when it
+  is past the pages read. Waiting requests past those pages show in **Needs you** as one item,
+  "N more Inbox requests", which goes to the Inbox, and count in its total. While the Tasks
+  pane is collapsed the Inbox isn't read, so the count in the pane's head counts only the
+  tasks and approvals that need you until the pane opens.
+- **Settings' cards wait for Settings.** The GitHub card's Inbox settings for each repository
+  (`GET /api/inbox/repos`) are read only once **Settings** shows the card.
+- **Get started waits for the agent.** An agent just started answers `/api/start` before it
+  has worked its steps out. The page then reads them again when the agent's `start` event says
+  they are ready, or after 5 seconds if that event came before the page's stream opened, not
+  every 300 ms.
+
+To check it, open the browser's developer tools on the tab (**Network**), collapse the Tasks
+pane and reload: there are no requests for `/api/inbox` or `/api/runs` until you open the
+pane. Then open a stand-in message twice: `/api/standin/log/<id>` shows once.
+
+The evidence runs are still read whole when their pane shows, and the stand-in's queue and
+digest are read whole when its card shows.
+
+### Lists and their pages
+
+The lists, what a page of each is, and where its items are read whole:
+
+| List | A page | One item whole | Search and filters |
+| --- | --- | --- | --- |
+| Inbox | `GET /api/inbox?limit=` | `GET /api/inbox/requests/{id}` | `q`; `state`, `snoozed`, `ask`, `verdict`, `kind`, `repo`, `source`, `grade` ([Inbox](inbox.md#the-web-uis-api)) |
+| Stand-in log | `GET /api/standin/log?limit=` | `GET /api/standin/log/{id}` | `q`; `decision` |
+| Stand-in queue | `GET /api/standin/queue?limit=` | `GET /api/standin/queue/{id}` | `q`; `decision`, `list` (`waiting` or `reactions`) |
+| Evidence runs | `GET /api/runs?limit=` | `GET /api/runs/{id}` | `q`; `verdict`, `plan`, `since`, `until`; `cursor` (or `before`) ([runs](runs-and-audit-search.md#get-apiruns)) |
+| Activity feed | `GET /api/feed` | none: an item is already whole | `q`; `kind`, `level` |
+| A lead session's conversation | `GET /api/develop/sessions/{id}?limit=` | `GET /api/develop/sessions/{id}/messages/{at}` | `q` |
+
+A page's item is a **summary**: what its row draws, such as a request's headline, its
+sender and its state, or a stand-in entry's one-line `preview` of at most 200 characters. What
+only a detail view uses is left out: the Inbox request's text, places, references, grades,
+context and triage's reasons; the stand-in question's HTML, its reasons, the model's use and
+the drafts; a run's step outcomes; a conversation's tool calls and events, and the whole text
+of a long message. These are one read away, when the item is opened, in the endpoint under
+**One item whole**; the Inbox and stand-in reads have their own `ETag`, so opening the same
+item again while it is the same gets `304 Not Modified`. A search and the filters run on the
+agent over the whole
+list, not over the page the browser holds, and `total` says how many items they keep.
+
+### Reading only what is on screen
+
+([#3182](https://github.com/mcbelton/proofkin/issues/3182).) The aim is that the page reads
+only what the owner sees, so that a first view takes few requests and little data however long
+the lists grow: at most 15 API requests and 300 KB, interactive within 1.5 s, at today's
+volume and at 10 times it (a boss with 1,000 Inbox requests, 500 stand-in messages, 2,000
+runs and a 2,000-turn lead conversation). The rules the page follows, and where it doesn't
+follow them yet:
+
+- **A part that isn't shown reads nothing.** A collapsed pane, a closed dialog and a card out
+  of view make no request. With the tasks pane collapsed, there is no request for the Inbox,
+  the stand-in's log, queue or digest, or the runs until it is opened. The health, schedules,
+  ideas, skills and evidence runs cards are read as they scroll into view (the schedules also
+  once **Get started** shows, whose **Set up more** says whether any is set up). When a list is
+  opened, it reads its first page with `total`: the Inbox 50 requests, the stand-in's
+  messages 20 and the feed 30 (in `/api/state`), each with a **Show more** that sends the
+  page's `next` as `cursor` (the feed also reads its next page as it is scrolled to its top).
+- **Search and filters go to the agent** for the stand-in's messages and the Inbox: the page
+  sends what the owner typed as `q` and the decision chosen, or the Inbox's **State**,
+  **Source**, **Kind** and **Grade** chips as their filters, and shows the answer's `total`;
+  **Show more** then follows that query's `next`. What the agent can't search, such as an
+  Inbox find's `since:`, is matched in the page among the requests found.
+- **An item is read whole once, when opened.** Opening a stand-in message reads
+  `GET /api/standin/log/{id}` once, and an Inbox request `GET /api/inbox/requests/{id}`.
+- **No endpoint is read twice in one load.** The page shares one read between the parts that
+  need the same answer, such as `/api/skills`, instead of each asking
+  ([above](#changes-drive-the-updates-not-a-timer)).
+- **`/api/state` keeps to what the page draws at start.** It carries the feed's newest page,
+  not the whole feed, and no longer each machine's history, which the `peers` event brings.
+  The live stream (`/api/events`) and `?since=<version>` then keep what is shown current
+  ([above](#changes-drive-the-updates-not-a-timer)).
+
+Not yet: `/api/state` still carries every task the agent keeps (up to 500, each with its
+output), and the run links. The evidence runs card reads `GET /api/runs` whole, then its first
+page, as it comes into view. The stand-in's queue and digest are read whole when its card
+shows, and the **Lead** tab reads its open conversation whole when it is chosen (as the page
+loads, while the tab isn't chosen, it reads only the sessions' list). A request without
+`limit`, `cursor`, `q` or a filter answers as it always did.
+
+Two tests in `tests/ui.rs` hold the first view to this budget,
+`the_first_view_keeps_its_load_budget_at_todays_volume` and
+`the_first_view_keeps_its_load_budget_at_ten_times_todays_volume`. Each writes the performance
+fixture ([e2e/perf/fixture.mjs](../e2e/perf/fixture.mjs) `--scale 1` or `--scale 10`) into a
+new boss and starts its web UI. The fixture has no finished tasks (`--no-tasks`), as the
+issue's test names none. Then it loads the whole page against it as a browser does
+(`tests/load-budget.test.cjs`), with the stream opened as the agent opens it. That page has
+no layout, so no card ever scrolls into view: the cards read only as they scroll into view
+(above) are left out of the measure. The first view
+must send at most 15 requests, whose answers weigh at most 300,000 bytes, each answered, with
+no error shown. Another boss on the same fixture, just started, must then answer the GETs that
+view sent, one after another, within 1.5 s in all. That time is held strictly only in a
+release build of those two tests alone, as CI's `latency` job runs them with
+`PROOFKIN_STRICT_LOAD_BUDGET=1`; in the suite's run, a debug build among other tests, each
+prints the time it measured and fails only above 10 s. The request and byte budgets hold in
+every run. When the budget tests were added, both
+volumes measured 14 requests: about 32.7 KB at today's volume and 33.1 KB at ten times it,
+with 24 KB of that the Inbox's first page. At ten times today's volume, the boss just started
+answered them in about 1.1 s, 0.8 s of it `GET /api/state`. Before the Inbox read pages, the
+first view sent 16 requests and read 1.45 MB at ten times today's volume, almost all of it the
+whole Inbox.
 
 ## Host on a VPS (container image)
 

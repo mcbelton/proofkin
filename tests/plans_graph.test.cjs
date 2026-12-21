@@ -1314,7 +1314,8 @@ function page() {
     toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
     // A menu (ui/menu.js) is placed in the window, measured again in the next frame.
     innerWidth: 1600, innerHeight: 1000, requestAnimationFrame: () => 0,
-    state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [], squads: [], projects: [] },
+    // The settings the cards draw, read already (the page reads them as a card first asks, #3182).
+    state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [], squads: [], projects: [], mergeFreeze: null },
     autoResumeEnabled: true, authLost: false,
     openPlans: new Map(), openResults: new Map(),
     duration: () => "1s", providerLabel: () => "Copilot",

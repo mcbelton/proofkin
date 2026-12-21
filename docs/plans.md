@@ -1174,7 +1174,9 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   for each run that resumes another or is resumed, saved or still going, what it
   `resumes` and the runs it was `resumed_by` (`run_links`). A link of a run the boss resumed
   by itself says which try it was (`automatic`: `try_number` of `tries`); other links have
-  no `automatic`. `GET /api/runs` adds both lists (`auto_resumes`, `run_links`) to its answer.
+  no `automatic`. `GET /api/runs` adds both lists (`auto_resumes`, `run_links`) to its answer;
+  `GET /api/runs?lists=true` answers only them, with the runs resuming now (`resuming`) and no
+  saved run, for the task cards while the runs' section isn't in view.
   The agent keeps both lists and reads the saved runs for them again only once a run starts,
   is saved or ends, or a pending automatic resume is made, taken over or given up: while
   nothing changes, `GET /api/state` reads no saved run.

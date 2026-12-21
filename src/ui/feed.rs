@@ -130,6 +130,32 @@ pub(super) async fn list(
     respond(&feed, &s.feed_changes, &query, &headers)
 }
 
+/// The feed's newest page as `GET /api/state` has it (#3182): its items oldest first, as the
+/// page draws them, and `{total, next, limit, version}`, `next` the cursor `GET /api/feed`
+/// takes for the items before them (null when the page holds the whole feed). Call it with the
+/// feed locked.
+pub(super) fn first_page(
+    feed: &VecDeque<Value>,
+    changes: &Collection,
+) -> Result<(Value, Value), ApiError> {
+    let page = Page::of(&HashMap::new(), &FILTERS, None)?;
+    let newest = feed
+        .iter()
+        .rev()
+        .map(|item| (id_of(item).to_string(), item))
+        .collect();
+    let slice = page.slice(newest);
+    let items: Vec<Value> = slice
+        .items
+        .into_iter()
+        .rev()
+        .map(|(_, item)| item.clone())
+        .collect();
+    let mut about = serde_json::json!({ "version": changes.version() });
+    page.fill(&mut about, slice.total, slice.next);
+    Ok((Value::Array(items), about))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +215,29 @@ mod tests {
 
     fn ids(list: &Value) -> Vec<u64> {
         list.as_array().unwrap().iter().map(id_of).collect()
+    }
+
+    /// The state's feed (#3182) is the newest page, oldest first, and its `next` is the cursor
+    /// `GET /api/feed` takes for the items just before it; a feed of one page has none.
+    #[test]
+    fn the_states_first_page_is_the_newest_oldest_first_with_the_cursor_to_the_earlier() {
+        let (feed, changes) = fed(45);
+        let (items, about) = first_page(&feed, &changes).unwrap();
+        assert_eq!(ids(&items), (16..=45).collect::<Vec<_>>());
+        assert_eq!(
+            (about["total"].clone(), about["limit"].clone()),
+            (json!(45), json!(30))
+        );
+        assert_eq!(about["version"], json!(changes.version()));
+        let cursor = about["next"].as_str().unwrap();
+        let (_, _, earlier) = get(&feed, &changes, &[("cursor", cursor)], None);
+        assert_eq!(ids(&earlier["items"]), (1..=15).rev().collect::<Vec<_>>());
+        assert_eq!(earlier["next"], Value::Null);
+
+        let (short, short_changes) = fed(5);
+        let (items, about) = first_page(&short, &short_changes).unwrap();
+        assert_eq!(ids(&items), (1..=5).collect::<Vec<_>>());
+        assert_eq!(about["next"], Value::Null);
     }
 
     #[test]

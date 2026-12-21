@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "LAZY-LISTS-3182",
+      "area": "web UI",
+      "claim": "The web UI reads a list only while it shows: while the Tasks pane is collapsed, the page's refreshes read none of its Inbox, evidence runs or the stand-in's lists, and opening the pane reads the Inbox and the runs once each; on a phone's width, which shows one pane at a time, a pane collapsed on a wider screen reads its Inbox once it shows; the stand-in's card reads its queue, digest and the log's first page (?limit=20) only once Settings shows it and it is scrolled into view. The stand-in's log comes as row summaries a page at a time: opening a message reads it in full once, kept as other messages are opened and as Previous goes back to it; Next past the rows read reads the next page by its cursor; a log event reads what changed with ?since= onto the pages read, and reads the message shown again only when its row changed (issue #3182).",
+      "tests": [
+        "ui::a_collapsed_tasks_pane_reads_no_inbox_standin_or_runs_until_it_opens",
+        "ui::opening_a_standin_message_reads_its_details_once"
+      ]
+    },
+    {
+      "id": "RUN-LINKS-BEFORE-RUNS-3182",
+      "area": "web UI",
+      "claim": "While the evidence runs aren't read yet (they are read as their section comes into view), a plan card in Tasks learns from GET /api/state's run links which runs were resumed: a stopped plan whose run another run resumed offers no Resume… and its failed step no Try again, even after the resuming plan's card was cleared (issue #3182).",
+      "tests": [
+        "ui::a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume"
+      ]
+    }
+  ]
+}

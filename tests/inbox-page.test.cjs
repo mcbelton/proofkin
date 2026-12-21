@@ -81,6 +81,9 @@ answer("GET /api/github", {
   repos: [{ name: APP, slug: "acme/app", host: "github.com", branch: "main", branches: [] }],
 });
 answer("GET /api/standin", {
+  enabled: false, active: false, inactive: [{ reason: "it is off" }], name: "boss",
+  away: { setting: "auto", setting_shown: "Automatic", away: false }, label: { text: "Stand-in" },
+  polls: { last_ms: null, service: true, read: [], gaps: [] },
   offer: {
     knowledge: [], mcp: [],
     skills: [{ name: "release-notes", description: "Writes a release's notes" }, { name: "bug-triage", description: "Sorts new bugs" }],
@@ -207,11 +210,14 @@ async function openSettings(section) {
   assert.ok(values.has("settingsPage") && values.has("workerState"), "app.js looks for settings.js's and workers.js's state");
   const undefinedValues = [...values].filter((name) => vm.runInContext(`typeof ${name}`, context) === "undefined");
   assert.deepEqual(undefinedValues, [], "every value app.js looks for is on the page");
-  // The page's first read ran each one it guards: the Inbox's, the stand-in's and the owner's name.
+  // The page's first read ran the Inbox's own; the settings it guards (the Inbox's Assigned work,
+  // the stand-in's and the owner's name) wait until a page of them shows (#3182).
   const read = new Set(requests.filter((r) => r.method === "GET").map((r) => r.path.split("?")[0]));
-  for (const path of ["/api/inbox", "/api/inbox/actions", "/api/inbox/assigned-work", "/api/standin", "/api/profile/name"]) {
+  for (const path of ["/api/inbox", "/api/inbox/actions"]) {
     assert.ok(read.has(path), `the page read ${path} as it started`);
   }
+  const SETTINGS_READS = ["/api/inbox/assigned-work", "/api/standin", "/api/profile/name"];
+  for (const path of SETTINGS_READS) assert.ok(!read.has(path), `the page waits to read ${path}`);
 
   // The Inbox's Ignored fold: opened, it stays open when the Inbox is drawn again, and closed,
   // stays closed. The Inbox is read again on its collection events (#3181), never on a timer:
@@ -231,7 +237,7 @@ async function openSettings(section) {
     stream.onmessage({ data: JSON.stringify(setInbox(next)) });
     await settle();
     const reads = inboxReads(from);
-    assert.deepEqual(reads.map((r) => r.path), [`/api/inbox?since=${had}`], "one read of what changed since");
+    assert.deepEqual(reads.map((r) => r.path), [`/api/inbox?limit=50&since=${had}`], "one read of what changed since");
     assert.equal(reads[0].headers["If-None-Match"], `W/"inbox-${had}"`);
   };
   assert.equal($("#inbox-panel").hidden, false, "the Inbox shows");
@@ -259,8 +265,9 @@ async function openSettings(section) {
   stream.onmessage({ data: JSON.stringify({ type: "collection", collection: "inbox", version: inboxVersion, changes: [] }) });
   await settle();
   assert.deepEqual(inboxReads(from), [], "an event the page is up to date with reads nothing");
-  // The stream opens again (a reconnect): the Inbox is read once, with since; nothing changed,
-  // so the agent answers 304 and the list isn't drawn again.
+  // The stream opens again (a reconnect) after an event the page missed (#3182): the Inbox is
+  // read once, with since; nothing changed, so the agent answers 304 and the list isn't drawn
+  // again.
   const draw = win.renderInbox;
   let drawn = 0;
   win.renderInbox = (...args) => {
@@ -268,17 +275,21 @@ async function openSettings(section) {
     return draw(...args);
   };
   from = requests.length;
-  stream.onopen();
+  stream.open();
+  stream.send({ type: "opened", seq: 2 }, "opened");
   await settle();
   win.renderInbox = draw;
   const reconnect = inboxReads(from);
-  assert.deepEqual(reconnect.map((r) => r.path), [`/api/inbox?since=${inboxVersion}`], "a reconnect reads the Inbox once, with since");
+  assert.deepEqual(reconnect.map((r) => r.path), [`/api/inbox?limit=50&since=${inboxVersion}`], "a reconnect reads the Inbox once, with since");
   assert.equal(reconnect[0].headers["If-None-Match"], `W/"inbox-${inboxVersion}"`);
   assert.equal(drawn, 0, "a 304 draws nothing again");
   assert.equal(words(summary), "Ignored (1)");
 
-  // Settings › Inbox, its handlers loaded.
+  // Settings › Inbox, its handlers loaded, and the settings the page waited to read, read.
+  from = requests.length;
   await openSettings("inbox");
+  const opened = new Set(requests.slice(from).filter((r) => r.method === "GET").map((r) => r.path.split("?")[0]));
+  for (const path of SETTINGS_READS) assert.ok(opened.has(path), `Settings showing reads ${path}`);
   const add = $("#inbox-handler-add");
   assert.equal(add.hidden, false, "Add a handler… shows once the handlers are read");
 

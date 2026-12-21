@@ -144,6 +144,12 @@ function startOnEvent(msg) {
   } else if (!START_EVENTS.has(msg?.type)) {
     return;
   }
+  // The agent worked the steps out (#3182): the page load, waiting for them, reads them now.
+  if (msg.type === "start" && startPage.firstTimer !== null && startPage.win) {
+    startPage.win.clearTimeout?.(startPage.firstTimer);
+    startPage.firstTimer = null;
+    startFirstLoad(startPage.win);
+  }
   startSoon();
 }
 
@@ -1079,6 +1085,8 @@ function startApply(hash, focus = true) {
   const page = $("#start");
   const opener = $("#start-open");
   page.hidden = !open;
+  // Set up more draws the agent's settings: they are read as it first shows (#3182).
+  if (open && typeof readsShown === "function") readsShown();
   const main = document.querySelector(".layout");
   if (open && main) main.hidden = true;
   // Settings shows the main page again on its own; leaving for it keeps it hidden.
@@ -1130,7 +1138,9 @@ function initStart(win) {
 /** Loads the steps once the tab is signed in, and opens the page by itself for an agent with no
  * linked repository or shared folder when the address asks for nothing else. Until the agent has
  * worked the steps out it asks again, one try waiting at a time, and none while the tab is
- * hidden: shown again, it asks at once (see startVisibility). */
+ * hidden: shown again, it asks at once (see startVisibility). While the agent works them out, it
+ * asks again as its `start` event says they are (#3182), or after START_RETRY_MS if the event
+ * came before the page's stream opened. */
 async function startFirstLoad(win) {
   if (startPage.firstLoaded) return;
   const answer = await startLoad();
@@ -1141,11 +1151,12 @@ async function startFirstLoad(win) {
       startPage.firstWaiting = true;
       return;
     }
-    // No steps worked out yet: asked again soon. A failed request waits longer.
+    // No steps worked out yet: asked again soon. A failed request, or one the agent's event
+    // will say is worked out, waits longer.
     startPage.firstTimer = win.setTimeout(() => {
       startPage.firstTimer = null;
       startFirstLoad(win);
-    }, answer ? START_SETTLE_MS : START_RETRY_MS);
+    }, answer && !answer.state_refreshing ? START_SETTLE_MS : START_RETRY_MS);
     return;
   }
   startPage.firstLoaded = true;

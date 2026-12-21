@@ -92,6 +92,14 @@ function needsYouInbox(inbox) {
       out.push({ r, rank: 2, since_ms: grades.since_ms ?? asked, why: grades.n === 1 ? "A practice draft waits for your grade" : `${grades.n} practice drafts wait for your grade` });
     }
   }
+  // Read by pages (#3182), the Inbox may hold more waiting requests than those read: the agent
+  // counts them, and they show as one item.
+  const info = inbox?.info;
+  if (Number.isFinite(info?.total) && Number.isFinite(info?.counts?.waiting)) {
+    const read = requests.filter((r) => r.state === "waiting" && !r.snoozed).length;
+    const more = info.counts.waiting - read;
+    if (more > 0) out.push({ r: null, more, rank: 1, since_ms: null, why: more === 1 ? "It waits for your answer" : "They wait for your answer" });
+  }
   return out;
 }
 
@@ -127,7 +135,14 @@ function needsYouItems(tasks, approvals, inbox) {
       go: { kind: "task", id: t.id },
     });
   }
-  for (const { r, rank, why, since_ms } of needsYouInbox(inbox)) {
+  for (const { r, more, rank, why, since_ms } of needsYouInbox(inbox)) {
+    if (!r) {
+      items.push({
+        key: "inbox:more", rank, count: more, what: `${more} more Inbox ${more === 1 ? "request" : "requests"}`,
+        where: "In the Inbox", why, since_ms, go: { kind: "inbox", id: null },
+      });
+      continue;
+    }
     const place = typeof inboxNewestPlace === "function" ? inboxNewestPlace(r) : null;
     items.push({
       key: `inbox:${r.id}`, rank, what: r.headline || "No subject",
@@ -162,6 +177,11 @@ function needsYouGo(go) {
     return;
   }
   needsYouOpenCard("inbox");
+  if (go.id === null) {
+    $("#inbox-h")?.scrollIntoView?.({ block: "nearest" });
+    $("#inbox-h")?.focus();
+    return;
+  }
   if (typeof inboxReveal === "function") inboxReveal(go.id);
   else if (typeof inboxSelect === "function") inboxSelect(go.id);
   const row = $(`#inbox-panel [data-row="${go.id}"]`);
@@ -259,12 +279,14 @@ function renderNeedsYou() {
   }
   if (!changed) return;
   renderNeedsYou.said = said;
+  // An item may stand for several (the Inbox's waiting requests not read, #3182).
+  const total = items.reduce((n, item) => n + (item.count ?? 1), 0);
   strip.hidden = !items.length;
-  $("#needs-you-h").textContent = statusCounted("needs_you", items.length);
+  $("#needs-you-h").textContent = statusCounted("needs_you", total);
   const count = $("#tasks-pane-needs-you");
   if (count) {
     count.hidden = !items.length;
-    $("#tasks-pane-needs-you-count").textContent = statusCounted("needs_you", items.length);
+    $("#tasks-pane-needs-you-count").textContent = statusCounted("needs_you", total);
   }
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset?.needsYouGo : null;
   const first = needsYouShownAtFirst();

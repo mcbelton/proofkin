@@ -131,6 +131,26 @@ const inboxState = {
   page: 50,
   /** The rows or groups the list drew and counts in its page, by their data-row, in its order. */
   pageRows: [],
+  /** How many rows or groups of the requests read the list didn't draw at its last draw. */
+  left: 0,
+  /** Where the agent's next page of requests starts (#3182): its `next` cursor, or null when
+   * every request was read (or the agent answered them whole). */
+  next: null,
+  /** Whether Show more reads the next page now, and why its last read failed. */
+  moreBusy: false,
+  moreError: "",
+  /** While the find or a chip is on and the panel reads the Inbox by pages (#3182), what the
+   * agent found for them (see inboxSyncFound): { key, path, chips, keeps, answer (null until it
+   * answers), pending (a live update of it held), next (where its next page starts), error,
+   * reading, previous (what it found before, drawn meanwhile), timer, whole }; null with
+   * neither on. */
+  found: null,
+  /** The requests read whole for their reading panes (#3182), by id: a page lists each as its
+   * row's summary. */
+  details: new Map(),
+  /** The requests whose whole read runs now, and the revision of each whose read failed. */
+  detailReads: new Set(),
+  detailFailed: new Map(),
   /** The requests the list draws, by id (#2893): those of the first answer, then those the
    * owner showed with "N new – show". Null until the Inbox loads. */
   seen: null,
@@ -297,6 +317,12 @@ const INBOX_BULK_PATH = "/api/inbox/bulk";
  * (#2893). */
 const INBOX_PAGE = 50;
 
+/** The Inbox's list as the panel reads it (#3182): its first page of INBOX_PAGE requests, each
+ * as its row's summary, in the Inbox's order (those waiting first), with the Inbox's counts and
+ * `next`, where the next page starts. Show more reads the next once it has drawn every request
+ * read. */
+const INBOX_LIST_PATH = `/api/inbox?limit=${INBOX_PAGE}`;
+
 /** How long an ignored group's Undo shows where the group was. */
 const INBOX_GROUP_UNDO_MS = 10 * 60_000;
 
@@ -326,6 +352,302 @@ function inboxWithSnoozed(answer) {
   const listed = answer.requests ?? [];
   const ids = new Set(listed.map((r) => r.id));
   return { ...answer, requests: [...listed, ...snoozed.filter((r) => !ids.has(r.id))], snoozed: [] };
+}
+
+/** A full answer of the Inbox's list (#3182): its first page replaces what was read, so Show
+ * more reads on from where it ends (its `next`); the snoozed requests are among the others
+ * (inboxWithSnoozed). */
+function inboxFirstPage(answer) {
+  inboxState.next = typeof answer?.next === "string" ? answer.next : null;
+  return inboxWithSnoozed(answer);
+}
+
+/** Whether the panel holds only some pages of the Inbox's list (#3182): the agent counts its
+ * requests (`total`) then, and the panel keeps its counts. */
+function inboxPaged(info) {
+  return Number.isFinite(info?.total);
+}
+
+/** How long the find's typing settles before the agent is asked what it finds (#3182). */
+const INBOX_FIND_MS = 300;
+
+/** The states the agent filters the Inbox's requests by (GET /api/inbox's `state`). */
+const INBOX_FOUND_STATES = ["new", "waiting", "triaged", "done_elsewhere", "ignored"];
+
+/** The toolbar's chips the agent filters by, each as GET /api/inbox's filter of that name. */
+const INBOX_FOUND_CHIPS = ["state", "source", "kind", "grade"];
+
+/** What the agent is asked for the find and the toolbar's chips that are on (#3182), so they
+ * find every request, not only those read: null with neither on, else { key, path, chips,
+ * keeps, none }. `path` reads the first page of the requests they keep: `q` the find's words
+ * and numbers, each chip as its filter, and the find's is: as `state` too. `none`: no request
+ * can match (an is: no state of the Inbox's, or none the State chips keep), so nothing is
+ * asked. The agent can't filter by the find's other qualifiers (peer:, repo:, model:, plan:,
+ * pr:, issue:, priority:) or by since:, so `keeps` tests each request it found for them here
+ * (null when the find asks none of them); a lone peer:, repo: or model: goes in `q` too, so
+ * the agent sends fewer. */
+function inboxAsk() {
+  const on = (typeof paneSectionState === "function" ? paneSectionState("inbox")?.on : null) ?? {};
+  const query = typeof paneFindQuery === "function" ? paneFindQuery() : "";
+  const parsed = typeof paneFindParse === "function" ? paneFindParse(query) : null;
+  const finding = Boolean(parsed && paneFindActive(parsed));
+  const chips = {};
+  for (const param of INBOX_FOUND_CHIPS) {
+    const values = [...new Set(on[param] ?? [])].sort();
+    if (values.length) chips[param] = values;
+  }
+  if (!finding && !Object.keys(chips).length) return null;
+  const chipsKey = JSON.stringify(chips);
+  const quals = { ...(finding ? parsed.quals : {}) };
+  let none = false;
+  if (quals.is) {
+    const states = [...new Set(quals.is.filter((s) => INBOX_FOUND_STATES.includes(s)))].sort();
+    const both = chips.state ? chips.state.filter((s) => states.includes(s)) : states;
+    if (both.length) chips.state = both;
+    else none = true;
+    delete quals.is;
+  }
+  const words = finding ? [...parsed.words, ...parsed.numbers.map(String)] : [];
+  for (const kind of ["peer", "repo", "model"]) {
+    if (quals[kind]?.length === 1) words.push(...quals[kind][0].split(/\s+/).filter(Boolean));
+  }
+  const params = new URLSearchParams({ limit: String(INBOX_PAGE) });
+  if (words.length) params.set("q", words.join(" "));
+  for (const param of INBOX_FOUND_CHIPS) if (chips[param]) params.set(param, chips[param].join(","));
+  const since = finding ? parsed.since : null;
+  const local = Object.keys(quals).length || since !== null
+    ? { words: [], numbers: [], quals, since, errors: [], empty: false } : null;
+  // A row's summary holds its newest place only, the newest time it was asked at.
+  const keeps = local
+    ? (r) => paneFindMatch(local, "", paneFindInboxRecord({ ...r, places: r.places ?? (r.place ? [r.place] : []) }))
+    : null;
+  const path = `/api/inbox?${params}`;
+  return { key: JSON.stringify([path, finding ? query : "", none]), path, chips: chipsKey, keeps, none };
+}
+
+/** Asks the agent again once the find or the toolbar's chips change (#3182), while the panel
+ * reads the Inbox by pages: what it found for them before is forgotten, and drawn meanwhile.
+ * A find typed is asked once the typing settles (INBOX_FIND_MS), a chip at once. */
+function inboxSyncFound() {
+  const ask = inboxPaged(inboxState.info) ? inboxAsk() : null;
+  const found = inboxState.found;
+  if (found && ask && found.key === ask.key) {
+    found.keeps = ask.keeps;
+    return;
+  }
+  if (!found && !ask) return;
+  if (found?.timer) clearTimeout(found.timer);
+  if (found?.path) keptForget(found.path);
+  if (!ask) {
+    inboxState.found = null;
+    return;
+  }
+  const next = {
+    key: ask.key, path: ask.none ? null : ask.path, chips: ask.chips, keeps: ask.keeps,
+    answer: ask.none ? { requests: [], total: 0 } : null, pending: null, next: null, error: "",
+    reading: !ask.none, previous: found?.answer ?? found?.previous ?? null, timer: null, whole: null,
+  };
+  next.whole = (answer) => {
+    next.next = typeof answer?.next === "string" ? answer.next : null;
+    return inboxWithSnoozed(answer);
+  };
+  inboxState.found = next;
+  if (ask.none) return;
+  const typed = Boolean(found) && found.chips === ask.chips;
+  if (typed && typeof setTimeout === "function") next.timer = setTimeout(() => inboxReadFound(next), INBOX_FIND_MS);
+  else inboxReadFound(next);
+}
+
+/** Reads the first page of what the agent finds for `found` (see inboxSyncFound) and draws it,
+ * unless the find or the chips changed meanwhile. Its copy is kept as the Inbox's is, read again
+ * on its collection's events (inboxReread). */
+async function inboxReadFound(found) {
+  found.timer = null;
+  try {
+    const answer = await readKept(found.path, { list: "requests", whole: found.whole, reread: inboxReread });
+    if (inboxState.found !== found) return;
+    found.answer = inboxWithSnoozed(answer);
+    found.error = "";
+  } catch (err) {
+    if (inboxState.found !== found) return;
+    found.error = `The Inbox can't be searched: ${err.message}`;
+  }
+  found.reading = false;
+  found.previous = null;
+  inboxState.shown = inboxShown();
+  renderInbox();
+}
+
+/** Whether the list draws what the agent found for the find and the chips (#3182): once it
+ * answered (or, while it reads again, what it found before). */
+function inboxFinding() {
+  const found = inboxState.found;
+  return Boolean(found && (found.answer ?? found.previous));
+}
+
+/** What the list draws of what the agent found (#3182): { requests, total }, `requests` those
+ * the find's qualifiers the agent can't filter by keep too, `total` how many match in all
+ * (null when those hide some not read yet); null when the list draws the requests read. */
+function inboxFoundView() {
+  const found = inboxState.found;
+  const answer = found && (found.answer ?? found.previous);
+  if (!answer) return null;
+  const listed = answer.requests ?? [];
+  const requests = found.keeps ? listed.filter(found.keeps) : listed;
+  const said = Number.isFinite(answer.total) ? answer.total : null;
+  const total = !found.keeps ? said ?? requests.length : found.next ? null : requests.length;
+  return { requests, total };
+}
+
+/** Where the next page of what the list draws starts (#3182): what the agent found's, while
+ * it draws that, else the Inbox's. */
+function inboxNextCursor() {
+  return inboxFinding() ? inboxState.found.next : inboxState.next;
+}
+
+/** The requests the panel holds: those read of the Inbox, and those the agent found for the
+ * find and the chips (#3182). */
+function inboxHeldRequests() {
+  const found = inboxState.found;
+  const answer = found && (found.answer ?? found.previous);
+  const held = inboxState.info?.requests ?? [];
+  return answer ? keptMerge(held, { added: answer.requests ?? [] }) : held;
+}
+
+/** Reads the Inbox's next page (#3182), adds its requests to those read and draws them, as the
+ * collection's later changes apply to every page read (keptAppend): of what the agent found for
+ * the find and the chips while the list draws that. Show more says "Reading…" meanwhile; a
+ * failure shows under it, in the agent's words. */
+async function inboxReadMore() {
+  const found = inboxFinding() ? inboxState.found : null;
+  const path = found ? found.path : INBOX_LIST_PATH;
+  const cursor = found ? found.next : inboxState.next;
+  if (!cursor || !path || inboxState.moreBusy) return;
+  inboxState.moreBusy = true;
+  inboxState.moreError = "";
+  inboxDrawMore();
+  try {
+    const page = await keptPage(path, `${path}&cursor=${encodeURIComponent(cursor)}`);
+    const items = Array.isArray(page?.items) ? page.items : [];
+    const next = typeof page?.next === "string" ? page.next : null;
+    if (found) {
+      if (inboxState.found !== found) return;
+      if (found.next === cursor) found.next = next;
+      keptAppend(path, "requests", items);
+      for (const held of [found.answer, found.pending].filter(Boolean)) {
+        held.requests = keptMerge(held.requests, { added: items });
+      }
+      return;
+    }
+    if (inboxState.next === cursor) inboxState.next = next;
+    keptAppend(INBOX_LIST_PATH, "requests", items);
+    for (const held of [inboxState.info, inboxState.pending].filter(Boolean)) {
+      held.requests = keptMerge(held.requests, { added: items });
+    }
+    for (const r of items) inboxState.seen?.add(r.id);
+  } catch (err) {
+    inboxState.moreError = `The next requests can't be read: ${err.message}`;
+  } finally {
+    inboxState.moreBusy = false;
+  }
+}
+
+/** Draws Show more's state: "Reading…" while it reads, and why its last read failed. */
+function inboxDrawMore() {
+  const button = $("#inbox-more-show");
+  if (button) {
+    button.disabled = inboxState.moreBusy;
+    if (inboxState.moreBusy) button.textContent = "Reading…";
+  }
+  inboxSetText($("#inbox-more-error"), inboxState.moreError);
+}
+
+/** Request `r` as its reading pane draws it (#3182): a page lists it as its row's summary, with
+ * no text, places, references or triage's why, so the pane reads it whole once
+ * (GET /api/inbox/requests/{id}) and again only once its summary changes (inboxDetailKey);
+ * meanwhile it draws the summary, its newest place as its places. Its state comes from the
+ * list, newer than the read. */
+function inboxDetailed(r) {
+  if (Array.isArray(r.places)) return r;
+  const key = inboxDetailKey(r);
+  const read = inboxState.details.get(r.id);
+  if (read && read.key === key) {
+    const { state, snoozed, back, done_elsewhere: elsewhere } = r;
+    return { ...read.request, state, snoozed, back, done_elsewhere: elsewhere };
+  }
+  if (inboxState.detailFailed.get(r.id) !== key) inboxReadDetail(r);
+  return { ...r, places: r.place ? [r.place] : [] };
+}
+
+/** What says request `r`'s summary changed, so its whole read is old (#3182): its `stamp`,
+ * which moves with whatever it lists, its triage and grade too, which its `revision` doesn't. */
+function inboxDetailKey(r) {
+  return r.stamp ?? r.revision;
+}
+
+/** Reads request `r` whole for its reading pane (#3182), once at a time, and draws the panel
+ * again with it. The read is kept for the summary it was read for, so one newer than the
+ * summary shown isn't read again until the summary changes. A failure says so on its row, in
+ * the agent's words, and isn't read again until the row is opened again or the request changes. */
+async function inboxReadDetail(r) {
+  if (inboxState.detailReads.has(r.id)) return;
+  inboxState.detailReads.add(r.id);
+  const key = inboxDetailKey(r);
+  try {
+    const answer = await api(`/api/inbox/requests/${encodeURIComponent(r.id)}`);
+    const request = { ...answer };
+    // Its messages, runs and follows: the panel reads the handlers' apart.
+    for (const field of ["items", "runs", "follows"]) delete request[field];
+    inboxState.details.set(r.id, { key, request });
+    inboxState.detailFailed.delete(r.id);
+    if (inboxState.errors.get(r.id)?.startsWith(INBOX_DETAIL_FAILED)) inboxState.errors.delete(r.id);
+  } catch (err) {
+    inboxState.detailFailed.set(r.id, key);
+    inboxState.errors.set(r.id, `${INBOX_DETAIL_FAILED}: ${err.message}`);
+  } finally {
+    inboxState.detailReads.delete(r.id);
+  }
+  renderInbox();
+}
+
+/** What a failed whole read of a request says before the agent's words. */
+const INBOX_DETAIL_FAILED = "What it says can't be read";
+
+/** Reads whole each request that an Inbox action's sign-off or practice draft waits on but that
+ * the pages read don't hold (#3182), and adds it to them, so Needs you and the list show it as
+ * they did when the Inbox came whole: whether it added one. A request the agent no longer has
+ * isn't asked for again. */
+async function inboxReadAsked() {
+  const info = inboxState.pending ?? inboxState.info;
+  if (!inboxPaged(info)) return false;
+  const held = new Set((info.requests ?? []).map((r) => r.id));
+  const gone = (inboxState.askedGone ??= new Set());
+  const wanted = new Set();
+  for (const run of inboxState.runs ?? []) {
+    if (held.has(run.request) || gone.has(run.request)) continue;
+    const waits = (run.proposals ?? []).some((p) => p.acted?.status === "asking"
+      || (p.acted?.status === "practice" && !p.acted.graded));
+    if (waits) wanted.add(run.request);
+  }
+  if (!wanted.size) return false;
+  const read = await Promise.allSettled([...wanted].map((id) => api(`/api/inbox/requests/${encodeURIComponent(id)}`)));
+  const items = [];
+  read.forEach((answer, i) => {
+    if (answer.status === "rejected") {
+      if (answer.reason?.status === 404) gone.add([...wanted][i]);
+      return;
+    }
+    const request = { ...answer.value };
+    for (const field of ["items", "runs", "follows"]) delete request[field];
+    items.push(request);
+  });
+  if (!items.length) return false;
+  keptAppend(INBOX_LIST_PATH, "requests", items);
+  for (const kept of [inboxState.info, inboxState.pending].filter(Boolean)) {
+    kept.requests = keptMerge(kept.requests, { added: items });
+  }
+  for (const r of items) inboxState.seen?.add(r.id);
+  return true;
 }
 
 /** When the snooze dialog's `choice` ends, by `now`'s clock (#2621), each in local time:
@@ -361,7 +683,9 @@ const INBOX_TALLY_KINDS = { act: "Needs action, no kind named", fyi: "For your i
 /** What the panel draws from, as text: the requests, the runs, the follows and why they
  * couldn't be read. */
 function inboxShown() {
-  return JSON.stringify([inboxState.info, inboxState.runs, inboxState.follows, inboxState.handledError]);
+  const found = inboxState.found;
+  return JSON.stringify([inboxState.info, inboxState.runs, inboxState.follows, inboxState.handledError,
+    found?.answer ?? null, found?.error ?? ""]);
 }
 
 /** Loads the Inbox into its panel: the requests, and what the handlers did with them (their
@@ -370,8 +694,14 @@ function inboxShown() {
  * refresh, not the owner's action) changes no row while the pointer or the focus is in the list:
  * its requests wait until both leave it (see inboxCalmEnded). New requests, live or not, wait for
  * "N new – show" (#2893). The first load says the panel is reading once it takes a while
- * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). */
+ * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). While the tasks pane
+ * is hidden, a live update reads nothing: it waits until the pane shows (#3182). */
 async function loadInbox({ live = false, retry = false } = {}) {
+  if (live && typeof readWhenShown === "function" && !readWhenShown("inbox", $("#tasks-pane"), inboxReread)) {
+    // The address #inbox waits for the panel: it shows the tasks pane, which reads it.
+    if (inboxState.showPending) inboxShowFromHash();
+    return;
+  }
   const seq = ++inboxState.seq;
   let timer = null;
   if (retry) {
@@ -384,15 +714,18 @@ async function loadInbox({ live = false, retry = false } = {}) {
       renderInbox();
     }, INBOX_LOADING_AFTER_MS);
   }
-  const [inbox, runs, follows] = await Promise.allSettled([
+  // What the agent found for the find and the chips (#3182) is read again with the Inbox.
+  const found = inboxState.found?.path && inboxState.found.answer ? inboxState.found : null;
+  const [inbox, runs, follows, searched] = await Promise.allSettled([
     // The requests update on their collection events (#3181): each read asks for what changed
     // since the copy kept, and a 304 is nothing changed. The copy keeps the snoozed requests
     // among the others, as a delta lists them. The runs and follows name no collection: the
     // Inbox's events read them with it (what the handlers did moves its version), so nothing
     // reads them, or the Inbox with them, on a timer.
-    readKept("/api/inbox", { list: "requests", whole: inboxWithSnoozed, reread: inboxReread }),
+    readKept(INBOX_LIST_PATH, { list: "requests", whole: inboxFirstPage, reread: inboxReread }),
     readKept("/api/inbox/runs", { list: "runs" }),
     readKept("/api/inbox/follows", { list: "follows" }),
+    found ? readKept(found.path, { list: "requests", whole: found.whole, reread: inboxReread }) : null,
   ]);
   if (timer !== null) clearTimeout(timer);
   if (seq !== inboxState.seq) return;
@@ -411,8 +744,14 @@ async function loadInbox({ live = false, retry = false } = {}) {
     inboxState.available = true;
     inboxState.error = "";
     const answer = inboxWithSnoozed(inbox.value);
-    if (live && inboxState.info && inboxCalmHeld()) inboxState.pending = answer;
+    const held = live && inboxState.info && inboxCalmHeld();
+    if (held) inboxState.pending = answer;
     else inboxApply(answer);
+    if (found && inboxState.found === found && searched.status === "fulfilled" && searched.value) {
+      const again = inboxWithSnoozed(searched.value);
+      if (held) found.pending = again;
+      else Object.assign(found, { answer: again, pending: null });
+    }
     if (runs.status === "fulfilled") {
       inboxState.runs = runs.value.runs ?? [];
       inboxState.runsRead = true;
@@ -423,6 +762,9 @@ async function loadInbox({ live = false, retry = false } = {}) {
     if (JSON.stringify(inboxState.follows) !== followed) renderInboxHandlers();
     const refused = [runs, follows].find((answer) => answer.status === "rejected");
     inboxState.handledError = refused ? `What your handlers did can't be read: ${refused.reason.message}` : "";
+    // A request whose action waits on the owner shows in Needs you, read or not (#3182).
+    if (await inboxReadAsked()) inboxState.shown = null;
+    if (seq !== inboxState.seq) return;
     inboxDrawFresh();
     const was = inboxState.shown;
     inboxState.shown = inboxShown();
@@ -459,8 +801,10 @@ function inboxCalmHeld() {
 /** The pointer or the focus left the list: the live update held meanwhile, if any, is drawn now,
  * once neither is in it. */
 function inboxCalmEnded() {
-  if (!inboxState.pending || inboxCalmHeld()) return;
-  inboxApply(inboxState.pending);
+  const found = inboxState.found;
+  if ((!inboxState.pending && !found?.pending) || inboxCalmHeld()) return;
+  if (inboxState.pending) inboxApply(inboxState.pending);
+  if (found?.pending) Object.assign(found, { answer: found.pending, pending: null });
   inboxState.shown = inboxShown();
   renderInbox();
 }
@@ -500,10 +844,18 @@ function inboxShowNew() {
   else $("#inbox-h").focus();
 }
 
-/** Show N more: the list draws INBOX_PAGE more rows or groups (#2893). Focus stays on the button
- * while more are left; the first row it drew becomes the list's tab stop, and gets the focus
- * once nothing is left and the button goes. */
-function inboxShowMore() {
+/** Show N more: the list draws INBOX_PAGE more rows or groups (#2893), reading the Inbox's next
+ * page first once it drew every request read (#3182). Focus stays on the button while more are
+ * left; the first row it drew becomes the list's tab stop, and gets the focus once nothing is
+ * left and the button goes. */
+async function inboxShowMore() {
+  if (inboxState.left <= 0 && inboxNextCursor()) {
+    await inboxReadMore();
+    if (inboxState.moreError) {
+      inboxDrawMore();
+      return;
+    }
+  }
   const before = inboxState.pageRows.length;
   inboxState.page = before + INBOX_PAGE;
   renderInbox();
@@ -557,8 +909,12 @@ function renderInbox() {
   if (typeof renderNeedsYou === "function") renderNeedsYou();
   const info = inboxState.info;
   const all = info?.requests ?? [];
-  // New requests wait for "N new – show" (#2893); the header counts them already.
-  const requests = inboxState.seen ? all.filter((r) => inboxState.seen.has(r.id)) : all;
+  // While the find or a chip is on, the list draws what the agent found for them (#3182),
+  // which shows whole; else the requests read, new ones waiting for "N new – show" (#2893)
+  // though the header counts them already.
+  inboxSyncFound();
+  const view = inboxFoundView();
+  const requests = view ? view.requests : inboxState.seen ? all.filter((r) => inboxState.seen.has(r.id)) : all;
   panel.hidden = !inboxState.available || (!inboxState.error && !inboxState.loading && (!info || (!info.on && !all.length)));
   const active = document.activeElement;
   const row = panel.contains(active) ? active.closest("[data-request], [data-group], [data-group-undo], [data-snooze-undo]") : null;
@@ -574,14 +930,21 @@ function renderInbox() {
   failedTriage.hidden = !triageError;
   failedTriage.textContent = triageError ? `Triage couldn't run at its last look, ${stamp(triageError.at_ms)}: ${triageError.error}` : "";
   $("#inbox-off").hidden = !info || info.on;
-  // The toolbar (ui/pane-sections.js) filters and sorts them. Snoozed ones fold apart (#2621), and
-  // so do ignored ones, except while its Ignored chip is on: then they are listed with the rest.
-  const sorted = typeof paneSectionShow === "function" ? paneSectionShow("inbox", requests, renderInbox) : inboxSorted(requests);
+  // The toolbar (ui/pane-sections.js) filters and sorts them, or only sorts what the agent found
+  // for its chips. Snoozed ones fold apart (#2621), and so do ignored ones, except while its
+  // Ignored chip is on: then they are listed with the rest.
+  const whole = inboxPaged(info) ? info.total : all.length;
+  const options = view ? { server: true, total: view.total, offered: all, count: whole } : {};
+  const sorted = typeof paneSectionShow === "function" ? paneSectionShow("inbox", requests, renderInbox, options) : inboxSorted(requests);
+  // The toolbar is made by its first draw, with the chips saved on.
+  if (!view && inboxState.found === null) inboxSyncFound();
   const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
   const snoozed = sorted.filter(inboxSnoozed);
   const open = sorted.filter((r) => !inboxSnoozed(r) && (together || r.state !== "ignored"));
   const ignored = together ? [] : sorted.filter((r) => r.state === "ignored");
-  const waiting = all.filter((r) => r.state === "waiting" && !inboxSnoozed(r)).length;
+  // Read by pages (#3182), the panel counts those waiting from the agent's counts.
+  const waiting = inboxPaged(info) ? info.counts?.waiting ?? 0
+    : all.filter((r) => r.state === "waiting" && !inboxSnoozed(r)).length;
   const { signOffs, drafts } = inboxWaitingAnswers();
   $("#inbox-count").textContent = info ? [
     `${waiting} waiting`,
@@ -601,6 +964,16 @@ function renderInbox() {
     return row;
   };
   const items = inboxPage(inboxGroups(open).map((g) => (g.requests.length > 1 ? inboxGroupRow(g, found) : found(g.requests[0]))), kept);
+  // The page's find counts what the agent found as a search's: it hides none of its rows, and
+  // says how many match in all (ui/pane-find.js).
+  if (view) {
+    list.setAttribute("data-found", "server");
+    if (view.total === null) list.removeAttribute("data-total");
+    else list.setAttribute("data-total", String(view.total));
+  } else {
+    list.removeAttribute("data-found");
+    list.removeAttribute("data-total");
+  }
   // An ignored group's Undo shows where the group was, and a snooze's where its rows were.
   const undos = [
     ...[...inboxState.ignoredGroups].map(([key, gone]) => [gone.at, () => inboxIgnoredGroupItem(key, gone)]),
@@ -619,13 +992,15 @@ function renderInbox() {
   $("#inbox-snoozed-summary").textContent = `Snoozed (${snoozed.length})`;
   $("#inbox-snoozed-list").replaceChildren(...snoozed.map((r) => inboxRow(r)));
   // A filter that hides a checked request unchecks it (#2893).
-  inboxState.filteredOut = requests.length - sorted.length;
+  inboxState.filteredOut = view ? Math.max(0, whole - (view.total ?? requests.length)) : requests.length - sorted.length;
   inboxSyncSelection();
   // The filters or the find hide every request the list would show (#2621); its folds may still
-  // hold some.
+  // hold some. What the agent found says so once it answered, the Inbox holding any request.
   const listed = requests.some((r) => !inboxSnoozed(r) && r.state !== "ignored");
   const filtering = sorted.length < requests.length || Boolean(inboxFindTest());
-  inboxState.noMatch = listed && filtering && !inboxListIds().shown.length;
+  const searched = inboxState.found;
+  inboxState.noMatch = view ? Boolean(searched.answer) && !searched.error && whole > 0 && !inboxListIds().shown.length
+    : !searched?.reading && listed && filtering && !inboxListIds().shown.length;
   inboxDrawStates();
   inboxRove();
   inboxSyncReading(scroll);
@@ -714,7 +1089,7 @@ function inboxDrawStates() {
   const failed = sources.filter((s) => s.error);
   inboxSetText($("#inbox-loading"), loading ? (info || inboxState.error ? "Reading the Inbox again…" : "Reading your Inbox…") : "");
   // Cleared while Retry's load runs, so the same error said again is read out again.
-  inboxSetText($("#inbox-error"), loading ? "" : [inboxState.error, inboxState.handledError].filter(Boolean).join(" "));
+  inboxSetText($("#inbox-error"), loading ? "" : [inboxState.error, inboxState.found?.error, inboxState.handledError].filter(Boolean).join(" "));
   inboxSetText($("#inbox-sources-error"), loading || !failed.length ? "" : inboxSourcesErrorWords(failed));
   const retry = $("#inbox-retry-row");
   if (retry) retry.hidden = !inboxState.error && !failed.length;
@@ -787,9 +1162,14 @@ function inboxPage(items, kept) {
   inboxState.page = Math.max(inboxState.page, rows.length);
   inboxState.pageRows = rows;
   const left = total - rows.length;
-  $("#inbox-more").hidden = left <= 0;
-  $("#inbox-more-count").textContent = left > 0 ? `Showing ${rows.length} of ${total}` : "";
+  inboxState.left = left;
+  // The agent has more requests than those read (#3182): Show more reads the next page.
+  const more = Boolean(inboxNextCursor());
+  $("#inbox-more").hidden = left <= 0 && !more;
+  $("#inbox-more-count").textContent = left > 0 && !more ? `Showing ${rows.length} of ${total}`
+    : left > 0 || more ? `Showing ${rows.length}` : "";
   $("#inbox-more-show").textContent = left > 0 ? `Show ${Math.min(INBOX_PAGE, left)} more` : "Show more";
+  inboxDrawMore();
   return drawn;
 }
 
@@ -886,8 +1266,9 @@ function inboxRow(r, pickable = false) {
   ].filter(Boolean).join(" · ");
   const selected = inboxState.selected === r.id;
   const reason = Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
-  // Rule 12 (e2e/ux/untrusted.mjs): the count shows on the row, without opening anything.
-  const hidden = r.text ? mdHiddenCount(r.text) : 0;
+  // Rule 12 (e2e/ux/untrusted.mjs): the count shows on the row, without opening anything. A
+  // page's summary counts them for it (#3182).
+  const hidden = Number.isFinite(r.hidden) ? r.hidden : r.text ? mdHiddenCount(r.text) : 0;
   const open = el("button", {
     type: "button", class: "inbox-row-open", "data-inbox-focus": "row", "data-row": r.id,
     "aria-expanded": selected ? "true" : "false", "aria-controls": selected ? `${id}-reading` : null,
@@ -914,9 +1295,11 @@ function inboxPickBox(row, label) {
   });
 }
 
-/** Where request `r` was asked last: its newest place, or null. */
+/** Where request `r` was asked last: its newest place (a page's summary names only that one,
+ * #3182), or null. */
 function inboxNewestPlace(r) {
-  return (r.places ?? []).reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
+  if (!Array.isArray(r.places)) return r.place ?? null;
+  return r.places.reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
 }
 
 /** Which group of like requests `r` is in (#2893): the same reason, repository (or, with none,
@@ -1421,6 +1804,8 @@ const INBOX_BULK_WORDS = {
 /** What hides a row of the list as the page's find bar (ui/pane-find.js) does, by its text and
  * its record: a test of a row's <li>, or null while the find finds nothing or the page has none. */
 function inboxFindTest() {
+  // What the agent found for the find is searched already (#3182).
+  if (inboxFinding()) return null;
   if (typeof paneFindQuery !== "function" || typeof paneFindParse !== "function") return null;
   const parsed = paneFindParse(paneFindQuery());
   if (!paneFindActive(parsed)) return null;
@@ -1555,7 +1940,7 @@ async function inboxBulkAct(action) {
     ids = ids.filter((id) => still.has(id));
     if (!ids.length) return;
   }
-  const headlines = new Map((inboxState.info?.requests ?? []).map((r) => [r.id, r.headline || "No subject"]));
+  const headlines = new Map(inboxHeldRequests().map((r) => [r.id, r.headline || "No subject"]));
   inboxState.bulkBusy = action;
   inboxState.bulkError = "";
   inboxState.bulkDone = null;
@@ -1644,7 +2029,8 @@ function inboxBulkClose() {
  * Ignore (Stop ignoring once ignored, Undo once the owner stopped ignoring it), Triage again and
  * Grade…, all it offers itself; then what its handlers did with it. Escape in it goes back to
  * its row. */
-function inboxReading(r) {
+function inboxReading(summary) {
+  const r = inboxDetailed(summary);
   const id = `inbox-${r.id}`;
   const busy = inboxState.busy.get(r.id);
   const t = r.triage;
@@ -1812,6 +2198,8 @@ function inboxReveal(id) {
 
 /** A click on a row: selects it, or unselects it when it was selected. */
 function inboxToggleRow(id) {
+  // Opened again, a request whose whole read failed is read again (#3182).
+  if (inboxState.selected !== id) inboxState.detailFailed.delete(id);
   inboxSelect(inboxState.selected === id ? null : id);
 }
 
@@ -1898,9 +2286,17 @@ function inboxKeep(answer) {
   const r = answer.request;
   const listed = { ...r };
   delete listed.items;
+  // What the agent found for the find and the chips holds it too (#3182).
+  const found = inboxState.found;
+  for (const held of [found?.answer, found?.pending].filter(Boolean)) {
+    held.requests = (held.requests ?? []).map((x) => (x.id === r.id ? listed : x));
+  }
   for (const held of [info, inboxState.pending].filter(Boolean)) {
     held.requests = held.requests.map((x) => (x.id === r.id ? listed : x));
     held.tallies = answer.tallies;
+    // Read by pages (#3182), the panel holds only some requests: the agent's counts stay until
+    // its next answer.
+    if (inboxPaged(held)) continue;
     const counts = {};
     for (const state of Object.keys(INBOX_STATES)) {
       // Snoozed is no state of the agent's: a snoozed request counts nowhere (#2621), as one
@@ -2736,7 +3132,7 @@ function inboxProposalButtons(run, p, n, form) {
 function inboxContextChoosable(run, p) {
   const acted = p.acted ?? null;
   return Boolean(p.context?.sources?.length) && (!acted || ["practice", "asking"].includes(acted.status))
-    && Boolean(run.request) && Boolean(inboxState.info?.requests?.some((r) => r.id === run.request));
+    && Boolean(run.request) && inboxHeldRequests().some((r) => r.id === run.request);
 }
 
 /** Opens the Context form of proposal `p`, ticked as its request chose (else as its draft read),
@@ -2747,7 +3143,7 @@ function inboxToggleContext(run, p, n) {
     inboxCloseForm(key, `${key}-context`);
     return;
   }
-  const request = inboxState.info?.requests?.find((r) => r.id === run.request);
+  const request = inboxHeldRequests().find((r) => r.id === run.request);
   inboxState.answerForms.set(key, { kind: "context", pick: draftContextPick(request?.context ?? p.context.choice), busy: false, error: "" });
   inboxState.answerErrors.delete(key);
   renderInbox();
@@ -3270,9 +3666,12 @@ async function loadInboxRepos() {
 }
 
 /** The GitHub card was drawn again (loadGithub): its rows get their Inbox settings at once,
- * as last known, then as the agent has them now. */
+ * as last known, then as the agent has them now, once the card shows: it is in Settings, so
+ * the page's first view doesn't read them (#3182). */
 function inboxRepoRows() {
   renderInboxRepos();
+  const card = $('section[aria-labelledby="github-h"]');
+  if (typeof readWhenShown === "function" && !readWhenShown("inbox-repos", card, loadInboxRepos)) return Promise.resolve();
   return loadInboxRepos();
 }
 
@@ -5266,20 +5665,28 @@ function initInbox() {
 /** The address #inbox brings the panel into view at any width: the tasks pane's tab on a
  * narrow screen, that pane expanded and not behind another maximized one, the panel's card
  * open, and its heading focused. The panel shows once the Inbox loads, so until then the
- * address waits for it. */
+ * address waits for it; an Inbox read put off while the tasks pane doesn't show (#3182) is
+ * read as the address shows that pane. */
 function inboxShowFromHash() {
   if (typeof location === "undefined" || location.hash !== "#inbox") return;
   const panel = $("#inbox-panel");
   inboxState.showPending = !panel || panel.hidden;
-  if (inboxState.showPending) return;
-  if (typeof setLayout === "function") {
-    let next = paneLayout;
-    if (next.tab !== "right") next = layoutTab(next, "right");
-    if (next.right.collapsed) next = layoutToggle(next, "right");
-    if (next.maximized && next.maximized !== "right") next = layoutMaximize(next, next.maximized);
-    if (next.cards.includes("inbox")) next = layoutToggleCard(next, "inbox");
-    if (next !== paneLayout) setLayout(next);
+  if (inboxState.showPending) {
+    if (panel && typeof listReads === "function" && listReads().has("inbox")) inboxShowPane();
+    return;
   }
+  inboxShowPane();
   panel.scrollIntoView?.({ block: "start" });
   $("#inbox-h").focus();
+}
+
+/** Shows the tasks pane and the Inbox's card in it, for the address #inbox. */
+function inboxShowPane() {
+  if (typeof setLayout !== "function") return;
+  let next = paneLayout;
+  if (next.tab !== "right") next = layoutTab(next, "right");
+  if (next.right.collapsed) next = layoutToggle(next, "right");
+  if (next.maximized && next.maximized !== "right") next = layoutMaximize(next, next.maximized);
+  if (next.cards.includes("inbox")) next = layoutToggleCard(next, "inbox");
+  if (next !== paneLayout) setLayout(next);
 }

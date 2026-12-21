@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ROW-STAMP",
+      "area": "inbox",
+      "claim": "Each row summary of an Inbox page carries a stamp of its whole request, which moves when the request's triage or grades change though its revision doesn't, and stays the same while the request does; the panel reads a request in full again when its row's stamp changes.",
+      "tests": [
+        "lib::ui::inbox_pages::a_rows_stamp_moves_with_its_triage_and_grades_though_its_revision_doesnt"
+      ]
+    }
+  ]
+}

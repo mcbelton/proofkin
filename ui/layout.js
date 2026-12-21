@@ -188,6 +188,8 @@ function setLayout(next, keep = true) {
   paneLayout = next;
   if (keep && layoutStorage) layoutWrite(layoutStorage, paneLayout);
   applyLayout();
+  // A list that shows now, in a pane opened or a card expanded, reads what waited (#3182).
+  if (typeof readsShown === "function") readsShown();
 }
 
 /** Shows the layout: the panes' states and sizes, and every control's state. */

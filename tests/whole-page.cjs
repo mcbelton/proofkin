@@ -7,7 +7,8 @@
 // <form method="dialog"> closes its dialog instead), which `navigations` records.
 //
 // The agent is `answer(key, value)`: each request the page sends is in `requests`, with what
-// its answer's body weighs (`bytes`, 0 for a 304) and its status. Its timers run on the real
+// its answer's body weighs (`bytes`, 0 for a 304) and its status. serveFrom() sends the others
+// to a real agent instead, and idle() waits for its answers. Its timers run on the real
 // clock, and its intervals are only recorded in `intervals`, unless the test calls
 // useVirtualClock() before load(): then they all run on a clock that advance() moves.
 "use strict";
@@ -428,6 +429,7 @@ async function answerOf(url, options, record) {
   if (options.signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
   const key = `${method} ${p.split("?")[0]}`;
   const value = answers.get(`${method} ${p}`) ?? answers.get(key);
+  if (value === undefined && agent) return forward(p, options, method);
   if (value === undefined) {
     if (method !== "GET") return response(500, { error: `the test's agent has no answer for ${key}` });
     return response(404, { error: `nothing at ${key}` });
@@ -435,6 +437,47 @@ async function answerOf(url, options, record) {
   const answered = typeof value === "function" ? value(sent, { path: p, headers: options.headers ?? {} }) : value;
   if (answered instanceof Versioned) return response(answered.status, answered.body, answered.etag);
   return response(answered?.status ?? 200, answered?.status ? answered.body : answered);
+}
+
+// ---------- a real agent ----------
+/// The real agent serveFrom() names: its address and its token.
+let agent = null;
+/// How many of the page's requests the real agent hasn't answered yet.
+let forwarding = 0;
+/// Sends each request answer() has no answer for to the real agent at `base` (its address, as
+/// http://127.0.0.1:PORT), signed in with `token` (#3182). Its answers' `bytes` are what their
+/// bodies weigh as read, uncompressed.
+function serveFrom(base, token) {
+  agent = { base, token };
+}
+async function forward(p, options, method) {
+  const headers = new Headers(options.headers ?? {});
+  headers.set("Authorization", `Bearer ${agent.token}`);
+  forwarding += 1;
+  try {
+    const res = await globalThis.fetch(new URL(p, agent.base), { method, headers, body: options.body, signal: options.signal });
+    const text = await res.text();
+    return {
+      ok: res.ok, status: res.status, statusText: res.statusText, headers: res.headers,
+      json: async () => JSON.parse(text),
+      text: async () => text,
+      body: null,
+      bytes: Buffer.byteLength(text),
+    };
+  } finally {
+    forwarding -= 1;
+  }
+}
+/// Waits until the page has sent nothing to the real agent for a few rounds of its timers, and
+/// each request it sent is answered: fails after `limitMs`.
+async function idle(limitMs = 120000) {
+  const until = Date.now() + limitMs;
+  for (let quiet = 0; quiet < 5;) {
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    quiet = forwarding ? 0 : quiet + 1;
+    if (Date.now() > until) throw new Error(`the page's requests didn't end in ${limitMs} ms`);
+  }
 }
 /// An answer of a collection the agent versions (#3181): its status (304 for nothing changed),
 /// its body and its ETag.
@@ -631,7 +674,7 @@ async function load() {
 
 
 module.exports = {
-  $, Element, Event, EventSource, InputEvent, Node, Text, Versioned, answer, body, consts, context, document, index,
-  intervals, load, location, navigate, navigations, pageErrors, requests, scripts, settle, toasts, useVirtualClock,
-  version, win,
+  $, Element, Event, EventSource, InputEvent, Node, Text, Versioned, answer, body, consts, context, document, idle, index,
+  intervals, load, location, navigate, navigations, pageErrors, requests, scripts, serveFrom, settle, toasts,
+  useVirtualClock, version, win,
 };

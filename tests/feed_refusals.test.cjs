@@ -65,6 +65,8 @@ const page = Object.assign(loadApp({}), {
 });
 vm.runInContext([
   slice("function resolvedRefusal(", "// ---------- chat conversations ----------"),
+  // What the stream's events compare their seq with (#3182).
+  slice("let stateRequest = 0;", "/** Reads the page's state"),
   slice("let events = null;", "// ---------- wiring ----------"),
 ].join(";"), page);
 

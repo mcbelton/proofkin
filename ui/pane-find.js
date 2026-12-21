@@ -575,15 +575,19 @@ function paneFind(options = {}) {
       let total = 0;
       let hit = false;
       let matching = null;
+      // A list marked data-found="server" holds what the agent found for the find (the Inbox
+      // read by pages, #3182): it is counted as a server section's is.
+      const server = e.s.server
+        || e.s.lists.some((id) => doc.getElementById(id)?.getAttribute("data-found") === "server");
       for (const id of e.s.lists) {
         const list = doc.getElementById(id);
         if (list) unmark(list);
-        const said = e.s.server ? list?.getAttribute("data-total") : null;
+        const said = server ? list?.getAttribute("data-total") : null;
         if (said !== null && said !== undefined && said !== "") matching = (matching ?? 0) + Number(said);
         for (const card of cards(id)) {
           // A placeholder ("No tasks yet") is no card; one its section hides stays hidden.
           const empty = (card.getAttribute("class") ?? "").split(/\s+/).includes("empty");
-          const miss = active && !empty && !e.s.server && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null);
+          const miss = active && !empty && !server && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null);
           card.classList.toggle("pane-find-miss", miss);
           if (empty || card.hidden) continue;
           // One marked uncounted (an Inbox request done elsewhere, #2892) is found and marked,
@@ -605,7 +609,7 @@ function paneFind(options = {}) {
       if (!visible) continue;
       matches += shown;
       if (shown) sections += 1;
-      const text = !e.s.server ? paneFindCount(shown, total)
+      const text = !server ? paneFindCount(shown, total)
         : matching !== null && shown < matching ? paneFindCount(shown, matching) : String(shown);
       if (e.count.textContent !== text) e.count.textContent = text;
       // A section without a match is named, not linked: there is nothing there to go to.

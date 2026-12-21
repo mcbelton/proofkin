@@ -1,6 +1,7 @@
 // The page's loads (startSession in ui/app.js): a tab with no session loads nothing and says why
-// in its feed alone. Once signed in it loads its panels, and a load that fails says so in a
-// toast, except one the sign-in's end stopped: the banner already says the tab is signed out.
+// in its feed alone. Once signed in it loads what its first view draws (the playbooks and skills
+// wait until they show, #3182), and a load that fails says so in a toast, except one the
+// sign-in's end stopped: the banner already says the tab is signed out.
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, statement, take } = require("./app-loader.cjs");
@@ -36,7 +37,9 @@ function page(token, answer) {
 }
 const reply = (status, body) => ({ status, ok: status < 400, statusText: String(status), json: async () => body });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-const everyLoad = Object.values(LOADS).sort();
+// The playbooks and skills wait until a part of the page that draws them shows (#3182).
+const SHOWN_LATER = ["/api/playbooks", "/api/skills"];
+const everyLoad = Object.values(LOADS).filter((url) => !SHOWN_LATER.includes(url)).sort();
 
 (async () => {
   {

@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "UI-LOAD-BUDGET",
+      "area": "web ui",
+      "claim": "The web UI's first view keeps its load budget on a busy boss, at today's volume and at ten times it (the performance fixture: 1,000 Inbox requests, 500 stand-in messages, 2,000 runs and a Lead session of 2,000 messages, with no finished task): the whole page, loaded against a real agent as a browser loads it with no card scrolled into view, sends at most 15 requests whose answers weigh at most 300,000 bytes, each answered, with no error shown; and a boss just started answers the GETs that view sent, one after another, within 1.5 s in all, in a release build of those tests alone, as CI's latency job runs them (with PROOFKIN_STRICT_LOAD_BUDGET), and within 10 s in the suite's run, which prints the time it measured. The Inbox panel reads its first 50 requests as row summaries, a request whole only as its row opens, and the GitHub card's Inbox settings only once Settings shows it; Get started, on an agent still working its steps out, reads them again when the agent's start event says they are ready, not every 300 ms.",
+      "tests": [
+        "ui::the_first_view_keeps_its_load_budget_at_todays_volume",
+        "ui::the_first_view_keeps_its_load_budget_at_ten_times_todays_volume",
+        "ui::the_inbox_reads_its_list_a_page_at_a_time_and_a_request_whole_as_its_row_opens"
+      ]
+    },
+    {
+      "id": "UI-NEEDS-YOU-PAGED-INBOX",
+      "area": "web ui",
+      "claim": "With the Inbox read by pages, Needs you still lists each request whose Inbox action waits for the owner's sign-off though no page read holds it: the Inbox panel reads it whole once and adds it to its list, and doesn't ask again for one the agent no longer has. The waiting requests past the pages read show in Needs you as one item, \"N more Inbox requests\", which counts them in its total (issue #3182).",
+      "tests": [
+        "ui::needs_you_lists_the_inbox_past_the_pages_read"
+      ]
+    }
+  ]
+}

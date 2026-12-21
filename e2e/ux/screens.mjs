@@ -513,6 +513,8 @@ export const SCREENS = [
       // back with the focus kept on it, and a chip of its toolbar asks the server again.
       await servePages(page);
       await openTasks(page, plans);
+      // The runs are read as their section comes into view (#3182).
+      await page.locator("#runs-h").scrollIntoViewIfNeeded();
       const older = page.locator("#runs-older");
       await expect(page.locator("#runs-count")).toHaveText(`20 of ${PAGED.runs}`);
       await older.click();
@@ -534,6 +536,8 @@ export const SCREENS = [
       // moving to the first entry loaded once nothing older is left.
       await servePages(page);
       await openTasks(page, plans);
+      // The log is read as the evidence runs above it come into view (#3182).
+      await page.locator("#runs-h").scrollIntoViewIfNeeded();
       await expect(page.locator("#audit-panel")).toBeVisible();
       await expect(page.locator("#audit-count")).toHaveText("50");
       await page.locator("#audit-older").click();

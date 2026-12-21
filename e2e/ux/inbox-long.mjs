@@ -2,7 +2,8 @@
 // list folds like ones into groups, pages after 50 rows or groups (Show more) and, with a
 // request selected, shows its reading pane beside the list on a wide panel (1024 px) and under
 // its row on a narrow one. The test agent holds only a handful of requests, so the check routes
-// GET /api/inbox to these, the agent's own answer with its requests swapped for them; what its
+// GET /api/inbox to these, the agent's own answer with its requests swapped for them, and
+// GET /api/inbox/requests/{id} to one of them; what its
 // handlers did (GET /api/inbox/runs and /follows) stays the agent's. The page is open already,
 // its Inbox loaded from the agent, so it loads again once routed. The requests:
 //
@@ -127,14 +128,35 @@ function requests(now) {
   return out;
 }
 
-/** Routes GET /api/inbox on `page` to the agent's answer with the long Inbox's requests. */
+/** How many of `listed` are in each state, as GET /api/inbox's `counts` gives them
+ * (src/inbox/view.rs): those done elsewhere, and those snoozed, left out. */
+function countsOf(listed) {
+  const counts = { waiting: 0, new: 0, triaged: 0, ignored: 0 };
+  for (const r of listed) if (Object.hasOwn(counts, r.state) && !r.snoozed) counts[r.state] += 1;
+  return counts;
+}
+
+/** Routes GET /api/inbox on `page` to the agent's answer with the long Inbox's requests: its
+ * list read by pages (#3182) is these, all on its first page, with their `total` and `counts`
+ * and no next page; and GET /api/inbox/requests/{id} reads one of them whole, the agent's own
+ * no longer being in the Inbox. */
 async function serveLongInbox(page) {
   const listed = requests(Date.now());
   await page.route((url) => url.pathname === "/api/inbox", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     const response = await route.fetch();
+    if (response.status() === 304) return route.fulfill({ response });
     const json = await response.json();
-    return route.fulfill({ response, json: { ...json, on: true, requests: listed } });
+    const answer = { ...json, on: true, requests: listed, total: listed.length, next: null, counts: countsOf(listed) };
+    if (Array.isArray(json.items)) answer.items = listed;
+    return route.fulfill({ response, json: answer });
+  });
+  await page.route((url) => /^\/api\/inbox\/requests\/[^/]+$/.test(url.pathname), async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").pop());
+    const request = listed.find((r) => r.id === id);
+    if (request) return route.fulfill({ json: request });
+    return route.fulfill({ status: 404, json: { error: `the Inbox has no request ${id}` } });
   });
   await page.reload();
   await expect(page.locator("#me-name")).toHaveText("boss");

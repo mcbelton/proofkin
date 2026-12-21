@@ -33,7 +33,7 @@ const sandbox = loadApp({
     removeItem: (k) => stored.delete(k),
   },
 }, statement("const state ="), statement("let heldEvents"), statement("let snapshotSeq"),
-statement("const STATE_EVENTS"), statement("let authLost"));
+statement("const STATE_EVENTS"), statement("const LOAD_KEEPS"), statement("let authLost"));
 mount(index, "a", 'class="btn small" id="start-open"');
 mount(index, "section", 'class="start-page" id="start"');
 vm.runInContext(fs.readFileSync(path.join(ui, "start.js"), "utf8"), sandbox, { filename: "start.js" });
@@ -125,24 +125,29 @@ async function visibility(state) {
 }
 
 async function main() {
-  // The agent hasn't worked the steps out yet: the page load asks again soon, one try waiting at
-  // a time, and none while the tab is hidden; shown again, it asks at once.
-  const SETTLE = vm.runInContext("START_SETTLE_MS", sandbox);
+  // The agent hasn't worked the steps out yet: the page load asks again as the agent's start
+  // event says it has, or after a while if the event came before the stream opened (#3182), one
+  // try waiting at a time, and none while the tab is hidden; shown again, it asks at once.
+  const RETRY = vm.runInContext("START_RETRY_MS", sandbox);
   pending = true;
   S.initStart(win);
   await settle();
   assert.deepEqual(asked, ["/api/start"]);
-  assert.deepEqual(waits(), [SETTLE], "it asks again soon");
+  assert.deepEqual(waits(), [RETRY], "it asks again once the agent says, not every 300 ms");
   await visibility("hidden");
   assert.deepEqual(waits(), [], "a hidden tab doesn't ask again");
   await visibility("visible");
   assert.equal(asked.length, 2, "shown again, it asks at once");
-  assert.deepEqual(waits(), [SETTLE]);
+  assert.deepEqual(waits(), [RETRY]);
+  live({ type: "start" });
+  await settle();
+  assert.equal(asked.length, 3, "the start event reads the steps at once");
+  assert.deepEqual(waits(), [RETRY]);
   pending = false;
-  await run(SETTLE);
-  assert.equal(asked.length, 3);
+  await run(RETRY);
+  assert.equal(asked.length, 4);
   // From here, the reads count from the one that loaded the steps.
-  asked.splice(0, 2);
+  asked.splice(0, 3);
   assert.deepEqual(asked, ["/api/start"], "the page load reads the steps until it has them");
   assert.deepEqual(waits(), [], "off the Start page, nothing reads them later");
 

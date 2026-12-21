@@ -297,7 +297,7 @@ const sections = {
       id: `w${i}`, state: "waiting", ask: "review_request", headline: `Review ${i}`, asked_ms: 1000 + i,
     }));
     Object.assign(answers, {
-      "/api/inbox": { on: true, requests: waiting },
+      "/api/inbox?limit=50": { on: true, requests: waiting },
       "/api/inbox/runs": { runs: [] },
       "/api/inbox/follows": { follows: [] },
     });
@@ -337,7 +337,7 @@ const sections = {
     }));
     sandbox.api = async (url) => {
       if (inboxFails) throw Object.assign(new Error("agent busy"), { status: 500 });
-      if (url === "/api/inbox") return { on: true, requests: waiting };
+      if (url === "/api/inbox?limit=50") return { on: true, requests: waiting };
       if (url === "/api/inbox/runs") return { runs: [] };
       return { follows: [] };
     };
@@ -413,7 +413,7 @@ const sections = {
     const requests = [{ id: "s1", state: "triaged", headline: "Approve the release", asked_ms: 600 }];
     const runs = [{ request: "s1", proposals: [{ acted: { status: "asking", at: 1 } }] }];
     sandbox.api = async (url) => {
-      if (url === "/api/inbox") return { on: true, requests };
+      if (url === "/api/inbox?limit=50") return { on: true, requests };
       if (url === "/api/inbox/runs") {
         if (runsFail) throw Object.assign(new Error("agent busy"), { status: 500 });
         return { runs };

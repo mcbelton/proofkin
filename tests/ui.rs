@@ -243,7 +243,7 @@ async fn next_chat_event(events: &mut Lines<BufReader<TcpStream>>, public: bool)
                     continue;
                 }
                 let event: Value = serde_json::from_str(data).unwrap();
-                if event["type"] == "keepalive" {
+                if event["type"] == "keepalive" || event["type"] == "opened" {
                     continue;
                 }
                 if !public {
@@ -19135,7 +19135,8 @@ fn ask_again_is_offered_on_a_cancelled_chat_question_and_links_the_two_cards() {
 /// resumed, linking to the run that took it up; an earlier run has no Resume…, only one
 /// "Resumed in plan N" link to the run that resumed it, running or done, and only the newest
 /// offers Resume… once it stopped; a pending automatic resume says when,
-/// which try and why, with Resume now, which two quick clicks start once
+/// which try and why, with Resume now, which two quick clicks start once. Before the evidence
+/// runs are read (#3182), the state's run links keep a resumed run from offering Resume…
 /// (tests/plan_family.test.cjs, run in node).
 #[test]
 fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
@@ -19833,6 +19834,14 @@ fn pause_live_updates_holds_the_feed_tasks_and_runs_and_counts_what_waits() {
 #[test]
 fn live_parts_say_how_fresh_they_are_and_a_lost_stream_shows_last_seen_under_one_banner() {
     live_data_cases("stale");
+}
+
+/// A lost stream that opens again having missed nothing (its `opened` no newer than what the
+/// page knows, #3182) reads nothing again, and clears its "Reconnecting…" banner, the parts'
+/// "Last seen" stamps and the pill all the same: the parts say "Live · updated just now".
+#[test]
+fn a_lost_stream_back_with_nothing_missed_clears_its_banner_and_last_seen() {
+    live_data_cases("back");
 }
 
 /// The Needs you strip lists what waits on the owner (#2619): approvals waiting for them,
@@ -40754,6 +40763,66 @@ fn a_long_inbox_pages_by_50_and_live_updates_move_no_row_under_the_pointer_or_fo
     );
 }
 
+/// Issue #3182: the Inbox panel reads its list a page at a time. Its first read asks for 50
+/// requests' row summaries; Show more reads the agent's next page by its cursor; opening a row
+/// reads that request whole once, and after a failure, which the row shows in the agent's
+/// words, only once the row is opened again.
+#[test]
+fn the_inbox_reads_its_list_a_page_at_a_time_and_a_request_whole_as_its_row_opens() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("server-pages")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: an Inbox the agent pages"),
+        "{stdout}"
+    );
+}
+
+/// Issue #3182: with the Inbox read by pages, Needs you still lists a request whose Inbox action
+/// waits for a sign-off though no page read holds it: the panel reads it whole, once, and adds
+/// it to the list; one the agent no longer has isn't asked for again. The waiting requests past
+/// the pages read show as one item that counts them.
+#[test]
+fn needs_you_lists_the_inbox_past_the_pages_read() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("needs-you")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: Needs you lists"), "{stdout}");
+}
+
+/// Issue #3182: with the Inbox read by pages, its find and its toolbar's chips ask the agent
+/// (GET /api/inbox's `q` and filters), so each finds a request past the first page, with no
+/// "No match"; Show more follows what they found's `next`, and the toolbar counts it of the
+/// agent's total ("1 of 2").
+#[test]
+fn the_inbox_find_and_chips_ask_the_agent_and_find_requests_past_the_pages_read() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("server-find")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: the Inbox's find and chips ask the agent"),
+        "{stdout}"
+    );
+}
+
 /// Issue #2621: Snooze in the Inbox. The reading pane's Snooze…, a group's Snooze all N… and the
 /// selection bar's Snooze N requests… open one dialog that asks until when (new activity, in an
 /// hour, tomorrow or Monday at 09:00 local time, or a time picked after now, said under its field
@@ -41084,6 +41153,192 @@ fn an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_ch
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the lists read only while they show and the messages read in full as
+/// they are opened (tests/lazy-lists.test.cjs, #3182) in node: app.js's gates, ui/inbox.js and
+/// ui/standin.js on ui/index.html's Tasks pane and Settings page, on the small fake page of
+/// tests/fake-page.cjs.
+fn lazy_lists_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lazy-lists.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the lazy lists' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3182: the whole page, loaded as a browser loads it, sends each GET once at start,
+/// however many parts ask for it, and shows the feed's newest page from the state without
+/// reading /api/feed. A stream the agent opens again with an `opened` no newer than what the
+/// page heard reads nothing again but the private chat's catch-up; one opened after events
+/// the page missed reads the state again once, and each other endpoint once in that load. The
+/// feed's Show more reads the page before the newest once and puts it above
+/// (tests/load-once.test.cjs, run in node).
+#[test]
+fn the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/load-once.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the web UI's load tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Writes the web UI performance check's fixture (e2e/perf/fixture.mjs) at `scale` times a busy
+/// boss's volume today, with no finished task, into profile `boss` of a new home, and starts
+/// its web UI: the home, its agent, port and access token.
+async fn budget_boss(scale: u32) -> (tempfile::TempDir, Agent, u16, String) {
+    let home = tempfile::tempdir().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = tokio::process::Command::new("node")
+        .arg(root.join("e2e/perf/fixture.mjs"))
+        .arg("--write")
+        .arg(home.path().join("boss"))
+        .arg("--scale")
+        .arg(scale.to_string())
+        .arg("--no-tasks")
+        .output()
+        .await
+        .expect("node must be installed to write the performance fixture");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the fixture: {stderr}");
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    (home, agent, port, token)
+}
+
+/// The first view's GETs' strict budget (#3182): 1.5 s in all for a boss just started, held
+/// only with [`STRICT_LOAD_BUDGET`] set, in a run of its own in a release build, as CI's
+/// `latency` job runs it. In the suite, a debug build timed among the other tests' processes,
+/// the time is printed and fails only above [`LOAD_BUDGET_CEILING`], so a regression still
+/// shows.
+const LOAD_BUDGET: Duration = Duration::from_millis(1500);
+/// What the first view's GETs may take in the suite, however busy the machine is.
+const LOAD_BUDGET_CEILING: Duration = Duration::from_secs(10);
+/// The env flag that asks for the strict [`LOAD_BUDGET`], as CI's `latency` job sets it.
+const STRICT_LOAD_BUDGET: &str = "PROOFKIN_STRICT_LOAD_BUDGET";
+
+/// Holds the first view of a boss on the performance fixture at `scale` to its budget (#3182):
+/// the whole page, loaded against it as a browser loads it (tests/load-budget.test.cjs), sends
+/// at most 15 requests reading at most 300,000 bytes, each answered, and shows no error,
+/// wherever it runs. Then another boss on the same fixture, just started, answers the GETs the
+/// page sent, each in turn, within [`LOAD_BUDGET`] in all with [`STRICT_LOAD_BUDGET`] set, else
+/// within [`LOAD_BUDGET_CEILING`]. Prints what it measured.
+async fn first_view_keeps_its_budget(scale: u32) {
+    let _timed = TIMED.lock().await;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (_home, agent, port, token) = budget_boss(scale).await;
+    let out = tokio::process::Command::new("node")
+        .arg(root.join("tests/load-budget.test.cjs"))
+        .arg(scale.to_string())
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the web UI's load budget test");
+    agent.shutdown().await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    println!("{}", stdout.lines().next().unwrap());
+    let sent: Vec<Value> = serde_json::from_str(stdout.lines().nth(1).unwrap()).unwrap();
+    let gets: Vec<&str> = sent
+        .iter()
+        .filter(|r| r["method"] == "GET")
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        gets.len() > 10,
+        "the first view reads what it shows: {gets:?}"
+    );
+
+    let (_cold_home, cold, port, token) = budget_boss(scale).await;
+    let host = format!("127.0.0.1:{port}");
+    let mut took = Vec::new();
+    let started = std::time::Instant::now();
+    for path in &gets {
+        let asked = std::time::Instant::now();
+        let answer = request(port, "GET", path, &host, Some(&token), None).await;
+        assert_eq!(answer.status, 200, "GET {path}: {}", answer.body);
+        took.push(format!("{path} {} ms", asked.elapsed().as_millis()));
+    }
+    let total = started.elapsed();
+    cold.shutdown().await;
+    let strict = std::env::var_os(STRICT_LOAD_BUDGET).is_some();
+    let budget = if strict {
+        LOAD_BUDGET
+    } else {
+        LOAD_BUDGET_CEILING
+    };
+    println!(
+        "at scale {scale}, a boss just started answered the first view's {} GETs in {} ms \
+         (budget {} ms{}): {}",
+        gets.len(),
+        total.as_millis(),
+        budget.as_millis(),
+        if strict {
+            ""
+        } else {
+            ", the suite's ceiling; the strict budget runs alone in CI's latency job"
+        },
+        took.join(", "),
+    );
+    assert!(
+        total <= budget,
+        "the first view's GETs took {} ms in all, over {} ms: {}",
+        total.as_millis(),
+        budget.as_millis(),
+        took.join(", "),
+    );
+}
+
+/// Issue #3182: at today's volume of a busy boss (a tenth of the performance fixture: 100 Inbox
+/// requests, 50 stand-in messages, 200 runs and a Lead session of 200 messages), the page's
+/// first view sends at most 15 requests reading at most 300,000 bytes, and a boss just started
+/// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_view_keeps_its_load_budget_at_todays_volume() {
+    first_view_keeps_its_budget(1).await;
+}
+
+/// Issue #3182: at ten times today's volume (the performance fixture: 1,000 Inbox requests, 500
+/// stand-in messages, 2,000 runs and a Lead session of 2,000 messages), the page's first view
+/// still sends at most 15 requests reading at most 300,000 bytes, and a boss just started
+/// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
+    first_view_keeps_its_budget(10).await;
+}
+
+/// Issue #3182: while the Tasks pane is collapsed, the page's refreshes read none of its Inbox,
+/// its evidence runs or the stand-in's lists; opening the pane reads the Inbox and the runs once
+/// each. The stand-in's card, in Settings, reads its queue, digest and the log's first page
+/// (?limit=20) only once Settings shows it and it is scrolled into view. On a phone's width,
+/// which shows one pane at a time, a pane collapsed on a wider screen reads its Inbox once it
+/// shows.
+#[test]
+fn a_collapsed_tasks_pane_reads_no_inbox_standin_or_runs_until_it_opens() {
+    lazy_lists_cases("pane");
+}
+
+/// Issue #3182: the stand-in's log comes as row summaries a page at a time; opening a message
+/// reads it in full (GET /api/standin/log/{id}) once, kept as other messages are opened, and
+/// Next reads the log's next page by its cursor. A log event that changes the message's row
+/// reads what changed with ?since= onto the pages read, then the message shown in full again;
+/// a message whose row didn't change is never read again.
+#[test]
+fn opening_a_standin_message_reads_its_details_once() {
+    lazy_lists_cases("detail");
 }
 
 /// Issue #1893: Connect a repository's last stage shows the fit report of

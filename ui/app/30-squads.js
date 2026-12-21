@@ -942,24 +942,20 @@ function approvalItem(a) {
 
 // ---------- evidence runs ----------
 let runsRequest = 0;
+// The reads of the run lists (loadRuns' and loadRunLists'): an answer older than the last begun
+// changes none of them.
+let runListsRequest = 0;
 /** Reads the evidence runs and draws them, unless `hold()`, asked once they are read, says they
  * wait (live updates paused, #2619). */
 async function loadRuns({ hold = null } = {}) {
   const request = ++runsRequest;
+  const lists = ++runListsRequest;
   const res = await api("/api/runs");
   if (request !== runsRequest || hold?.()) return;
   const list = $("#runs-list");
   // Keep active resumptions for their step links, but only list saved evidence runs here.
   const runs = [...res.runs, ...(res.resuming ?? [])];
-  // How runs resume each other, the automatic resumes still to come and the runs later plans
-  // superseded: the plan cards show them.
-  const links = res.run_links ?? [];
-  const pending = res.auto_resumes ?? [];
-  const superseded = res.run_superseded ?? [];
-  const changed = JSON.stringify([runs, links, pending, superseded])
-    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? []]);
-  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded });
-  if (changed) renderTasks();
+  keepRunLists(runs, lists === runListsRequest ? res : null);
   // The section asks for its own page of runs, as its toolbar and the find ask (#2499).
   const pages = typeof panePagesSection === "function" ? panePagesSection("runs") : null;
   if (pages) return pages.reload();
@@ -970,6 +966,34 @@ async function loadRuns({ hold = null } = {}) {
       " with claim: lines and verify= checks to collect evidence."));
   }
   for (const r of res.runs.slice(0, 20)) list.append(runCard(r));
+}
+
+/** Keeps evidence runs `runs` and `res`'s run lists (null: those kept are newer): how runs resume
+ * each other, the automatic resumes still to come and the runs later plans superseded, which the
+ * plan cards show. Draws the tasks again if they changed. */
+function keepRunLists(runs, res) {
+  const links = res ? res.run_links ?? [] : state.runLinks ?? [];
+  const pending = res ? res.auto_resumes ?? [] : state.autoResumes ?? [];
+  const superseded = res ? res.run_superseded ?? [] : state.runSuperseded ?? [];
+  const changed = JSON.stringify([runs, links, pending, superseded])
+    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? []]);
+  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded });
+  if (changed) renderTasks();
+}
+
+/** Reads what the task cards show of the evidence runs while their section isn't read (#3182):
+ * the run lists and the runs resuming now (GET /api/runs?lists=true), not the saved runs. Keeps
+ * them unless `hold()`, asked once they are read, says they wait (live updates paused). */
+async function loadRunLists({ hold = null } = {}) {
+  const request = ++runListsRequest;
+  const res = await api("/api/runs?lists=true");
+  if (request !== runListsRequest || hold?.()) return;
+  const resuming = res.resuming ?? [];
+  const going = new Set(resuming.map((r) => r.id));
+  // The saved runs (each says its `steps_done`) stay as their section read them; the runs
+  // resuming now are these.
+  const saved = (state.runs ?? []).filter((r) => "steps_done" in r && !going.has(r.id));
+  keepRunLists([...saved, ...resuming], res);
 }
 
 /** Evidence run `r`'s card (GET /api/runs), tagged with what the pane's find bar reads of it. */

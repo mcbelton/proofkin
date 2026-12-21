@@ -79,7 +79,7 @@ const inbox = () => ({ on: true, requests: all, counts: {}, tallies: {} });
 const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: {} });
 
 (async () => {
-  answer = (call) => (call === "GET /api/inbox" ? { body: inbox() } : { body: { runs: [], follows: [] } });
+  answer = (call) => (call === "GET /api/inbox?limit=50" ? { body: inbox() } : { body: { runs: [], follows: [] } });
   await S.loadInbox();
   requests.length = 0;
 
@@ -160,7 +160,7 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   answer = () => ({ body: changed(digest, { state: "ignored" }) });
   await fire(control(readRow("r6"), "undo"), "click");
   requests.length = 0;
-  answer = (call) => (call === "GET /api/inbox"
+  answer = (call) => (call === "GET /api/inbox?limit=50"
     ? { body: { ...inbox(), requests: all.map((r) => (r.id === "r6" ? { ...r, state: "waiting", back: back("mention") } : r)) } }
     : { body: { runs: [], follows: [] } });
   await S.loadInbox();
