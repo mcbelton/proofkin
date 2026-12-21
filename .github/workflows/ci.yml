@@ -34,12 +34,11 @@ jobs:
   test-build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # The Windows measurement found 14,660 MiB combined at four jobs and at least
-    # 13,874 MiB at two. Neither fits 13G. Serialize the library and its unit-test build
-    # (7.4 + 5.9 GB on Linux) rather than pay for #3493's 9 GB of swap. One job wasn't
-    # timed. Line tables preserve file:line and already match the manifest (no extra saving).
+    # Build with Cargo's default jobs (the runner's cores). With one job, this pull request's
+    # run 50891389384 was still building at 28 min, no faster than the old build and tests
+    # together. The step's 13 GB cgroup (#3190), the added swap and earlyoom guard memory.
+    # Line tables preserve file:line and already match the manifest (no extra saving).
     env: &test-build-env
-      CARGO_BUILD_JOBS: "1"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     permissions:

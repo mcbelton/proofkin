@@ -216,7 +216,8 @@ fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
     let parts = job(&ci, "test-part");
     let join = job(&ci, "test");
     assert_eq!(ci.matches("cargo nextest archive ").count(), 1);
-    assert!(build.contains("CARGO_BUILD_JOBS: \"1\""));
+    // One Cargo job made the build alone slower than the old build and tests together.
+    assert!(!ci.contains("CARGO_BUILD_JOBS"));
     assert!(build.contains("cargo nextest list --locked --profile evidence"));
     assert!(build.contains("name: linux-results-build"));
     assert!(build.contains("target/evidence/tests.json"));

@@ -922,8 +922,8 @@ each job does to stay short (issue #1120):
   of memory loses its runner, with no out-of-memory line in the log
   (actions/runner-images#15179). The library's unit-test build (`proofkin` lib test) takes up
   to 10 GB while the library itself takes 6 GB, and the runner has 15.7 GB of memory and 3 GB
-  of swap. `test-build` now runs one Cargo job at a time so the two large builds cannot
-  overlap. It keeps line tables for backtraces. As a precaution it adds 16 GB of swap,
+  of swap. `test-build` runs Cargo's default jobs: one job at a time left the build alone
+  still running at 28 minutes (#3503). It keeps line tables for backtraces. It adds 16 GB of swap,
   on `/mnt` (the runner's temporary disk, so
   swapping doesn't hold up the build and the runner's log on `/`; on `/` where `/mnt` isn't a
   disk of its own), and removes the runner's toolchains it doesn't use (Android, .NET, GHC,

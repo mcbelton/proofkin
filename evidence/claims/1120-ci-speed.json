@@ -20,7 +20,7 @@
     {
       "id": "CI-LINUX-3503",
       "area": "evidence",
-      "claim": "Linux builds one nextest archive with one Cargo job at a time. Three parallel parts run it under the same memory cap as the build, split by recorded times or by count. The required test job runs even after a failed dependency, checks the claims once against all three results, requires every listed test exactly once, records test times and requires success from the gates, build and parts (#3503).",
+      "claim": "Linux builds one nextest archive with Cargo's default jobs, not one at a time. Three parallel parts run it under the same memory cap as the build, split by recorded times or by count. The required test job runs even after a failed dependency, checks the claims once against all three results, requires every listed test exactly once, records test times and requires success from the gates, build and parts (#3503).",
       "tests": [
         "build_profiles::linux_shares_one_test_build_and_requires_every_partition_for_the_claims",
         "evidence::linux_splits_the_archive_from_the_joined_results_and_rejects_a_cancelled_part"
