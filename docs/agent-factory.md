@@ -448,7 +448,8 @@ An eval case names the requirement it proves:
   whatever its cases expect: the team plan it hands the work to is known only when it runs,
   so its runs say.
 - The report is signed by the evaluating agent, keeps each run's signed evidence, and keeps
-  outputs for 30 days (hashes after).
+  outputs for 30 days (hashes after). Verification uses the exact rates, durations and scores
+  saved in the report, not the rounded values shown in its summary.
 
 ### 8. Releases and approvals
 

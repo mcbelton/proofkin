@@ -1708,6 +1708,21 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    #[test]
+    fn an_mcp_calls_digest_survives_a_float_round_trip_in_its_arguments() {
+        let call = Act::McpCall {
+            tool: McpRef {
+                folder: "app".into(),
+                server: "metrics".into(),
+                tool: "record".into(),
+            },
+            arguments: Map::from_iter([("rate".into(), json!(25.0 / 27.0))]),
+        };
+        let saved = serde_json::to_vec(&call).unwrap();
+        let kept: Act = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(kept.digest(), call.digest());
+    }
+
     /// A hint a tool doesn't give takes the MCP specification's default: not read-only, and
     /// destructive unless it says otherwise.
     #[test]

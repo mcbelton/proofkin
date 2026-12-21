@@ -147,7 +147,11 @@ fn evaluated(boss: &Profile, key: &SecretKey, n: u32) -> String {
     let bp = from_value(&draft.blueprint).unwrap();
     let build = proofkin::factory::build::build(&bp, &boss.skills()).unwrap();
     store.save_build(&build).unwrap();
-    passed(&store, &bp, &build.hash, key, n).id
+    let mut evaluation = passed(&store, &bp, &build.hash, key, n);
+    evaluation.results[0].pass_rate = 25.0 / 27.0;
+    evaluation.sign("boss", key);
+    store.save_evaluation(&evaluation).unwrap();
+    evaluation.id
 }
 
 #[tokio::test]
@@ -281,6 +285,17 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     .await;
     let releases = "/api/factory/agents/{name}/releases";
     let first = evaluated(&boss, &key, 1);
+    let report = ui
+        .call(
+            "GET",
+            &format!("/api/factory/evaluations/{first}"),
+            "/api/factory/evaluations/{id}",
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["results"][0]["pass_rate"], json!(25.0 / 27.0));
 
     // AC-14: a release of a passed evaluation is signed and waits for the owner's sign-off.
     let made = ui

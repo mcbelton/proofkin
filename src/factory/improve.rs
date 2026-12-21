@@ -1571,6 +1571,22 @@ mod tests {
         crate::factory::refusal_kind(e)
     }
 
+    #[tokio::test]
+    async fn a_proposals_draft_and_build_hashes_survive_a_float_round_trip() {
+        let f = Fixture::new();
+        f.evaluated(|_| {}, true);
+        let mut m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        m.basis.evals.thresholds.pass_rate = Some(25.0 / 27.0);
+        let (proposal, _) = proposed_from(&f, &m).await;
+
+        let draft = f.store.draft("fin-analyst").unwrap().unwrap();
+        assert_eq!(proposal.draft_sha256, Some(draft_sha256(&draft.blueprint)));
+        let skills = crate::skills::Skills::new(f.dir.path().join("skills"));
+        let blueprint = from_value(&draft.blueprint).unwrap();
+        let rebuilt = crate::factory::build::build(&blueprint, &skills).unwrap();
+        assert_eq!(proposal.build, Some(rebuilt.hash));
+    }
+
     /// AC-25: an owner who declines a proposal gets back the draft it replaced, with the
     /// decline (its note redacted) in the proposal and the agent's history; its active
     /// release, versions, deployments and release files stay exactly as they were, and the
