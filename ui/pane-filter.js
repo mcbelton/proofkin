@@ -30,7 +30,9 @@
 // A section the server searches and pages (`server: true`, ui/pane-pages.js, #2499) asks the
 // server for what its chips are on: its chips need no `test`, apply keeps the items as the
 // server sent them, and apply(items, { total }) says how many of the matches the list holds
-// ("20 of 57").
+// ("20 of 57"). A section that filters what it has may hold what the server found for its
+// chips instead (the Inbox read by pages, #3182): apply(items, { server: true, total }) then
+// only sorts them, and counts them as a server section's.
 // A section with only a few items shows only the find bar (#2500): paneFilterWanted says when
 // its toolbar shows. A spec with sorts but no chips is a sort-only toolbar. A spec's
 // `counted(item)`, when it has one, says which items its count and status line count: the
@@ -373,7 +375,7 @@ function paneFilterBar(spec, options = {}) {
     // aria-disabled, not disabled: Clear keeps the focus it had once it has nothing to reset.
     clear.setAttribute("aria-disabled", String(paneFilterIsDefault(spec, state)));
     if (last) {
-      const text = spec.server ? paneFilterServerCount(last.shown, last.total)
+      const text = last.server ? paneFilterServerCount(last.shown, last.total)
         : paneFilterCount(last.shown, last.total, paneFilterActive(state));
       if (count.textContent !== text) count.textContent = text;
     }
@@ -385,7 +387,7 @@ function paneFilterBar(spec, options = {}) {
     const active = paneFilterActive(state);
     const order = state.sort === paneFilterDefaults(spec).sort ? null
       : spec.sorts.find((s) => s.value === state.sort)?.label;
-    const text = spec.server ? paneFilterServerStatus(last.shown, last.total, active)
+    const text = last.server ? paneFilterServerStatus(last.shown, last.total, active)
       : paneFilterStatus(last.shown, last.total, active, order);
     // A live update is said only while it filters, and only once what it shows changed.
     if (!force && (!active || text === said)) return;
@@ -439,13 +441,19 @@ function paneFilterBar(spec, options = {}) {
     },
     /** The items the section shows of `items`, in order; updates the count and, once the
      * list settles, the status line. A server section's are as the server sent them, and
-     * `options.total` is how many match in all (null or left out: the server doesn't say). */
+     * `options.total` is how many match in all (null or left out: the server doesn't say).
+     * With `options.server`, a section that filters what it has holds what the server found
+     * for its chips (the Inbox read by pages, #3182): they are only sorted, and counted as a
+     * server section's are; its open groups offer the values of `options.offered` (the items
+     * it read unfiltered), so a chip on doesn't take the others away. */
     apply(items, options = {}) {
-      const shown = spec.server ? items.slice() : paneFilterApply(spec, state, items);
+      const server = Boolean(spec.server || options.server);
+      const shown = spec.server ? items.slice()
+        : paneFilterApply(spec, options.server ? { on: {}, sort: state.sort } : state, items);
       const counted = spec.counted ?? (() => true);
-      last = spec.server ? { shown: shown.length, total: options.total ?? null }
-        : { shown: shown.filter(counted).length, total: items.filter(counted).length };
-      openChips(items);
+      last = server ? { shown: shown.length, total: options.total ?? null, server }
+        : { shown: shown.filter(counted).length, total: items.filter(counted).length, server };
+      openChips(options.server && options.offered ? [...options.offered, ...items] : items);
       draw();
       schedule();
       return shown;

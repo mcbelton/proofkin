@@ -235,11 +235,14 @@ jobs:
   # The chat memory's strict latency gate (#2324): a probe's context built in under 150 ms at
   # p95, timed in a release build, alone, so no other test slows it. Only this job asks for it
   # (PROOFKIN_STRICT_LATENCY): in the test job's run of the suite the p95 is report-only, and
-  # fails only above 2 s.
+  # fails only above 2 s. The web UI's first view keeps its strict load budget here too
+  # (#3182): its GETs answered within 1.5 s in all, in a release build of those tests alone
+  # (PROOFKIN_STRICT_LOAD_BUDGET); in the suite they fail only above 10 s.
   latency:
     runs-on: ubuntu-latest
-    # A release build from scratch, until main saves its cache, takes longer than the test job's.
-    timeout-minutes: 45
+    # A release build from scratch, until main saves its cache, takes longer than the test job's,
+    # and the load budget's tests build the ui test target in release too.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -296,6 +299,16 @@ jobs:
         env:
           PROOFKIN_STRICT_LATENCY: "1"
         run: cargo test --release --locked --lib chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings -- --exact --nocapture
+      # The load budget's tests write their fixture and load the page in node.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # The first view's strict load budget (#3182), its two tests one at a time, alone; each
+      # prints what it measured.
+      - name: Strict first-view load budget (release build)
+        env:
+          PROOFKIN_STRICT_LOAD_BUDGET: "1"
+        run: cargo test --release --locked --test ui the_first_view_keeps_its_load_budget -- --nocapture --test-threads=1
 
   # Whether the pull request changes what the image is built from.
   changes:

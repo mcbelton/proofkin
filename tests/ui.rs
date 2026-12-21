@@ -40794,6 +40794,27 @@ fn needs_you_lists_the_inbox_past_the_pages_read() {
     assert!(stdout.starts_with("ok: Needs you lists"), "{stdout}");
 }
 
+/// Issue #3182: with the Inbox read by pages, its find and its toolbar's chips ask the agent
+/// (GET /api/inbox's `q` and filters), so each finds a request past the first page, with no
+/// "No match"; Show more follows what they found's `next`, and the toolbar counts it of the
+/// agent's total ("1 of 2").
+#[test]
+fn the_inbox_find_and_chips_ask_the_agent_and_find_requests_past_the_pages_read() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("server-find")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: the Inbox's find and chips ask the agent"),
+        "{stdout}"
+    );
+}
+
 /// Issue #2621: Snooze in the Inbox. The reading pane's Snooze…, a group's Snooze all N… and the
 /// selection bar's Snooze N requests… open one dialog that asks until when (new activity, in an
 /// hour, tomorrow or Monday at 09:00 local time, or a time picked after now, said under its field
@@ -41187,11 +41208,23 @@ async fn budget_boss(scale: u32) -> (tempfile::TempDir, Agent, u16, String) {
     (home, agent, port, token)
 }
 
+/// The first view's GETs' strict budget (#3182): 1.5 s in all for a boss just started, held
+/// only with [`STRICT_LOAD_BUDGET`] set, in a run of its own in a release build, as CI's
+/// `latency` job runs it. In the suite, a debug build timed among the other tests' processes,
+/// the time is printed and fails only above [`LOAD_BUDGET_CEILING`], so a regression still
+/// shows.
+const LOAD_BUDGET: Duration = Duration::from_millis(1500);
+/// What the first view's GETs may take in the suite, however busy the machine is.
+const LOAD_BUDGET_CEILING: Duration = Duration::from_secs(10);
+/// The env flag that asks for the strict [`LOAD_BUDGET`], as CI's `latency` job sets it.
+const STRICT_LOAD_BUDGET: &str = "PROOFKIN_STRICT_LOAD_BUDGET";
+
 /// Holds the first view of a boss on the performance fixture at `scale` to its budget (#3182):
 /// the whole page, loaded against it as a browser loads it (tests/load-budget.test.cjs), sends
-/// at most 15 requests reading at most 300,000 bytes, each answered, and shows no error. Then
-/// another boss on the same fixture, just started, answers the GETs the page sent, each in
-/// turn, within 1.5 s in all. Prints what it measured.
+/// at most 15 requests reading at most 300,000 bytes, each answered, and shows no error,
+/// wherever it runs. Then another boss on the same fixture, just started, answers the GETs the
+/// page sent, each in turn, within [`LOAD_BUDGET`] in all with [`STRICT_LOAD_BUDGET`] set, else
+/// within [`LOAD_BUDGET_CEILING`]. Prints what it measured.
 async fn first_view_keeps_its_budget(scale: u32) {
     let _timed = TIMED.lock().await;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -41233,16 +41266,30 @@ async fn first_view_keeps_its_budget(scale: u32) {
     }
     let total = started.elapsed();
     cold.shutdown().await;
+    let strict = std::env::var_os(STRICT_LOAD_BUDGET).is_some();
+    let budget = if strict {
+        LOAD_BUDGET
+    } else {
+        LOAD_BUDGET_CEILING
+    };
     println!(
-        "at scale {scale}, a boss just started answered the first view's {} GETs in {} ms: {}",
+        "at scale {scale}, a boss just started answered the first view's {} GETs in {} ms \
+         (budget {} ms{}): {}",
         gets.len(),
         total.as_millis(),
+        budget.as_millis(),
+        if strict {
+            ""
+        } else {
+            ", the suite's ceiling; the strict budget runs alone in CI's latency job"
+        },
         took.join(", "),
     );
     assert!(
-        total <= Duration::from_millis(1500),
-        "the first view's GETs took {} ms in all: {}",
+        total <= budget,
+        "the first view's GETs took {} ms in all, over {} ms: {}",
         total.as_millis(),
+        budget.as_millis(),
         took.join(", "),
     );
 }
@@ -41250,7 +41297,7 @@ async fn first_view_keeps_its_budget(scale: u32) {
 /// Issue #3182: at today's volume of a busy boss (a tenth of the performance fixture: 100 Inbox
 /// requests, 50 stand-in messages, 200 runs and a Lead session of 200 messages), the page's
 /// first view sends at most 15 requests reading at most 300,000 bytes, and a boss just started
-/// answers its GETs within 1.5 s in all.
+/// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_view_keeps_its_load_budget_at_todays_volume() {
     first_view_keeps_its_budget(1).await;
@@ -41259,7 +41306,7 @@ async fn the_first_view_keeps_its_load_budget_at_todays_volume() {
 /// Issue #3182: at ten times today's volume (the performance fixture: 1,000 Inbox requests, 500
 /// stand-in messages, 2,000 runs and a Lead session of 2,000 messages), the page's first view
 /// still sends at most 15 requests reading at most 300,000 bytes, and a boss just started
-/// answers its GETs within 1.5 s in all.
+/// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
     first_view_keeps_its_budget(10).await;

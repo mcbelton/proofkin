@@ -283,9 +283,11 @@ function paneSectionState(id) {
 
 /** The items of `items` section `id` shows, in its toolbar's order. The toolbar is made once
  * into #<id>-filter-host, and shows while paneFilterWanted says so, or while it has the focus;
- * `redraw()` draws the section again when a person changes it. Without the host, `items` as
- * they are. */
-function paneSectionShow(id, items, redraw) {
+ * `redraw()` draws the section again when a person changes it. `options` go to the toolbar's
+ * apply: { server: true, total } when `items` are what the server found for its chips (the
+ * Inbox read by pages, #3182), with `count`, how many the section holds in all, for whether
+ * the toolbar shows. Without the host, `items` as they are. */
+function paneSectionShow(id, items, redraw, options = {}) {
   const spec = PANE_SECTION_SPECS[id];
   const host = typeof document === "object" ? document.getElementById(`${id}-filter-host`) : null;
   if (!spec || !host || typeof paneFilterBar !== "function") return items.slice();
@@ -297,10 +299,10 @@ function paneSectionShow(id, items, redraw) {
     paneSectionsBars.set(id, bar);
     host.replaceChildren(bar.node);
   }
-  const shown = bar.apply(items);
+  const shown = bar.apply(items, options);
   // A control with the focus keeps it: Clear with a few items doesn't hide the toolbar under it.
   const focused = host.contains(document.activeElement);
-  host.hidden = !paneFilterWanted(spec, bar.state, items.length) && !focused;
+  host.hidden = !paneFilterWanted(spec, bar.state, options.count ?? items.length) && !focused;
   return shown;
 }
 

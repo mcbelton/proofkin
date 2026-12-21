@@ -2211,9 +2211,95 @@ async function needsYouPaged() {
   console.log("ok: Needs you lists the Inbox's sign-offs and counts its waiting requests past the pages read");
 }
 
+/// The find and the toolbar's chips with an Inbox read by pages (#3182): each asks the agent
+/// (GET /api/inbox's q and its filters), so they find a request past the pages read; Show more
+/// follows what they found's `next`, and the toolbar counts it of the agent's total.
+async function serverFind() {
+  sandbox.URLSearchParams = URLSearchParams;
+  for (const file of ["pane-filter.js", "pane-find.js", "pane-sections.js"]) {
+    vm.runInContext(read(file), sandbox, { filename: file });
+  }
+  const win = {
+    location: { hash: "", pathname: "/", search: "" },
+    history: { replaceState: (_, __, url) => { win.location.hash = url.startsWith("#") ? url : ""; } },
+    addEventListener() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+  };
+  const stored = new Map();
+  const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
+  vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
+  const find = (query) => vm.runInContext(`paneFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); } }; renderInbox();`, sandbox);
+
+  // 60 requests from GitHub; two past the first page are from Teams, one of them about the
+  // signing key.
+  const summary = (i) => ({
+    id: `p${i}`, state: "waiting", revision: 1, asked_ms: 100000 - i,
+    headline: i === 55 ? "Rotate the signing key" : `Request ${i + 1}`, from: "Bob Example",
+    standing: "organization", ask: "mention", item_count: 1,
+    place: place({ source: [52, 55].includes(i) ? "teams" : "github", at_ms: 100000 - i }), link: null,
+    account: null, triage: { verdict: "act", kind: null, repo: null, current: true }, held: null, back: null,
+    done_elsewhere: null, snoozed: null, hidden: 0, stamp: "s1",
+  });
+  const all = Array.from({ length: 60 }, (_, i) => summary(i));
+  const page = (items, total, next) => ({
+    collection: "inbox", version: 7, since: null, full: true, items, total, next, limit: 50,
+    on: true, counts: { waiting: 60 }, tallies: {},
+  });
+  answer = (call) => {
+    if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), 60, "c50") };
+    if (call === "GET /api/inbox?limit=50&q=signing") return { body: page([all[55]], 1, null) };
+    if (call === "GET /api/inbox?limit=50&source=teams") return { body: page([all[52]], 2, "t1") };
+    if (call === "GET /api/inbox?limit=50&source=teams&cursor=t1") return { body: page([all[55]], 2, null) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  const settled = async () => {
+    for (let i = 0; i < 10; i += 1) await tick();
+  };
+  await S.loadInbox();
+  await settled();
+  const drawn = () => rows().map((li) => li.dataset.request);
+  const noMatch = () => !$("#inbox-no-match").hidden;
+  assert.equal(drawn().length, 50);
+  assert.ok(!drawn().includes("p55"), "the first page doesn't hold it");
+
+  // The find asks the agent, and finds the request past the first page.
+  let from = requests.length;
+  find("signing");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&q=signing"]);
+  assert.deepEqual(drawn(), ["p55"]);
+  assert.equal(noMatch(), false, "no No match for a request the agent found");
+  assert.equal($("#inbox-list").getAttribute("data-total"), "1");
+  find("");
+  await settled();
+  assert.equal(drawn().length, 50, "with no find, the first page read as before");
+
+  // A chip asks the agent too: its first page, then Show more by its own next.
+  from = requests.length;
+  await fire($("#inbox-filter-host").querySelector('[data-param="source"][data-chip="teams"]'), "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&source=teams"]);
+  assert.deepEqual(drawn(), ["p52"]);
+  assert.equal(noMatch(), false);
+  assert.equal(words($("#inbox-filter-count")), "1 of 2", "counted of the agent's total");
+  assert.equal($("#inbox-more").hidden, false, "Show more reads what the chip found next");
+  await fire($("#inbox-more-show"), "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&source=teams", "GET /api/inbox?limit=50&source=teams&cursor=t1"]);
+  assert.deepEqual(drawn(), ["p52", "p55"]);
+  assert.equal(noMatch(), false);
+  assert.equal(words($("#inbox-filter-count")), "2");
+  assert.equal($("#inbox-more").hidden, true);
+  assert.deepEqual(toasts, []);
+  console.log("ok: the Inbox's find and chips ask the agent, so they find a request past the pages read, Show more follows what they found and the toolbar counts it of the agent's total");
+}
+
 const sections = {
   "done-elsewhere": doneElsewhere, "reading-pane": readingPane, groups, selection, paging, snooze: snoozing, states,
-  "server-pages": serverPages, "needs-you": needsYouPaged,
+  "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind,
 };
 (sections[process.argv[2]] ?? everything)().catch((err) => {
   console.error(err);

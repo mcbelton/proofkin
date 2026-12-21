@@ -2718,8 +2718,7 @@ pane and reload: there are no requests for `/api/inbox` or `/api/runs` until you
 pane. Then open a stand-in message twice: `/api/standin/log/<id>` shows once.
 
 The evidence runs are still read whole when their pane shows, and the stand-in's queue and
-digest are read whole when its card shows. The Inbox's find bar and filters still work on the
-requests the panel has read, not on the agent.
+digest are read whole when its card shows.
 
 ### Lists and their pages
 
@@ -2727,7 +2726,7 @@ The lists, what a page of each is, and where its items are read whole:
 
 | List | A page | One item whole | Search and filters |
 | --- | --- | --- | --- |
-| Inbox | `GET /api/inbox?limit=` | `GET /api/inbox/requests/{id}` | `q`; `state`, `snoozed`, `ask`, `verdict`, `kind`, `repo` ([Inbox](inbox.md#the-web-uis-api)) |
+| Inbox | `GET /api/inbox?limit=` | `GET /api/inbox/requests/{id}` | `q`; `state`, `snoozed`, `ask`, `verdict`, `kind`, `repo`, `source`, `grade` ([Inbox](inbox.md#the-web-uis-api)) |
 | Stand-in log | `GET /api/standin/log?limit=` | `GET /api/standin/log/{id}` | `q`; `decision` |
 | Stand-in queue | `GET /api/standin/queue?limit=` | `GET /api/standin/queue/{id}` | `q`; `decision`, `list` (`waiting` or `reactions`) |
 | Evidence runs | `GET /api/runs?limit=` | `GET /api/runs/{id}` | `q`; `verdict`, `plan`, `since`, `until`; `cursor` (or `before`) ([runs](runs-and-audit-search.md#get-apiruns)) |
@@ -2761,9 +2760,11 @@ follow them yet:
   opened, it reads its first page with `total`: the Inbox 50 requests, the stand-in's
   messages 20 and the feed 30 (in `/api/state`), each with a **Show more** that sends the
   page's `next` as `cursor` (the feed also reads its next page as it is scrolled to its top).
-- **Search and filters go to the agent** for the stand-in's messages: the page sends what the
-  owner typed as `q` and the decision chosen, and shows the answer's `total`. The Inbox's find
-  bar and filters still look only in the requests the panel has read.
+- **Search and filters go to the agent** for the stand-in's messages and the Inbox: the page
+  sends what the owner typed as `q` and the decision chosen, or the Inbox's **State**,
+  **Source**, **Kind** and **Grade** chips as their filters, and shows the answer's `total`;
+  **Show more** then follows that query's `next`. What the agent can't search, such as an
+  Inbox find's `since:`, is matched in the page among the requests found.
 - **An item is read whole once, when opened.** Opening a stand-in message reads
   `GET /api/standin/log/{id}` once, and an Inbox request `GET /api/inbox/requests/{id}`.
 - **No endpoint is read twice in one load.** The page shares one read between the parts that
@@ -2792,7 +2793,11 @@ no layout, so no card ever scrolls into view: the cards read only as they scroll
 (above) are left out of the measure. The first view
 must send at most 15 requests, whose answers weigh at most 300,000 bytes, each answered, with
 no error shown. Another boss on the same fixture, just started, must then answer the GETs that
-view sent, one after another, within 1.5 s in all. When the budget tests were added, both
+view sent, one after another, within 1.5 s in all. That time is held strictly only in a
+release build of those two tests alone, as CI's `latency` job runs them with
+`PROOFKIN_STRICT_LOAD_BUDGET=1`; in the suite's run, a debug build among other tests, each
+prints the time it measured and fails only above 10 s. The request and byte budgets hold in
+every run. When the budget tests were added, both
 volumes measured 14 requests: about 32.7 KB at today's volume and 33.1 KB at ten times it,
 with 24 KB of that the Inbox's first page. At ten times today's volume, the boss just started
 answered them in about 1.1 s, 0.8 s of it `GET /api/state`. Before the Inbox read pages, the

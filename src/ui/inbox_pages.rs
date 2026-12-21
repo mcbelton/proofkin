@@ -11,13 +11,21 @@
 //! - `ask`: why the request is the owner's: `mention`, `review_request`, `direct_message`,
 //!   `assignment`;
 //! - `verdict`: triage's verdict, `act`, `fyi`, `none`, or `untriaged`, none yet;
-//! - `kind`: the kind triage named, as `kinds` lists them;
+//! - `kind`: the kind triage named, as `kinds` lists them, or, for a triage that named none,
+//!   its verdict (`act`, `fyi`, `none`), as the tallies count it;
 //! - `repo`: the repository (`owner/name`) triage named, or the connected repository it came
-//!   from (`account`), case aside.
+//!   from (`account`), case aside;
+//! - `source`: where it was asked, any of its places: `teams`, `mail`, `github`,
+//!   `azure-boards`;
+//! - `grade`: the owner's grade of its triage now: `right` (its kind and repository), `wrong`
+//!   (either), or `ungraded`; a request not triaged has none.
+//!
+//! The panel's toolbar asks for its chips by these (#3182), so they find every request, not
+//! only those read.
 //!
 //! `q` searches the headline, who sent the newest message and its text, where each message was
-//! asked, the request's references, its repository, and triage's kind, repository, summary and
-//! why, as the page's find looked in them.
+//! asked, the request's references, its repository, and triage's kind, repository, model,
+//! summary and why, as the page's find looked in them.
 
 use std::collections::HashMap;
 
@@ -29,10 +37,14 @@ use super::pages::{Page, filter, keeps};
 use super::versioned::Reading;
 
 /// The Inbox's filters.
-pub(super) const FILTERS: [&str; 6] = ["state", "snoozed", "ask", "verdict", "kind", "repo"];
+pub(super) const FILTERS: [&str; 8] = [
+    "state", "snoozed", "ask", "verdict", "kind", "repo", "source", "grade",
+];
 const STATES: [&str; 5] = ["new", "waiting", "triaged", "done_elsewhere", "ignored"];
 const ASKS: [&str; 4] = ["mention", "review_request", "direct_message", "assignment"];
 const VERDICTS: [&str; 4] = ["act", "fyi", "none", "untriaged"];
+const SOURCES: [&str; 4] = ["teams", "mail", "github", "azure-boards"];
+const GRADES: [&str; 3] = ["right", "wrong", "ungraded"];
 
 /// What the Inbox's filters keep: each `None` keeps every request.
 #[derive(Debug, Default)]
@@ -43,6 +55,8 @@ pub(super) struct Filters {
     verdicts: Option<Vec<String>>,
     kinds: Option<Vec<String>>,
     repos: Option<Vec<String>>,
+    sources: Option<Vec<String>>,
+    grades: Option<Vec<String>>,
 }
 
 impl Filters {
@@ -55,6 +69,8 @@ impl Filters {
             verdicts: filter(query, "verdict", Some(&VERDICTS))?,
             kinds: filter(query, "kind", None)?,
             repos: filter(query, "repo", None)?,
+            sources: filter(query, "source", Some(&SOURCES))?,
+            grades: filter(query, "grade", Some(&GRADES))?,
         })
     }
 
@@ -78,12 +94,36 @@ impl Filters {
                 .filter_map(Value::as_str)
                 .any(|repo| kept.iter().any(|kept| kept.eq_ignore_ascii_case(repo)))
         };
+        let kind = match text(&triage["kind"]) {
+            kind if kind.is_empty() => text(&triage["verdict"]),
+            kind => kind,
+        };
+        let source = |kept: &Vec<String>| {
+            request["places"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|place| place["source"].as_str())
+                .any(|source| kept.iter().any(|kept| kept == source))
+        };
+        let graded = &request["graded"];
+        let grade = if triage.is_null() {
+            ""
+        } else if graded.is_null() {
+            "ungraded"
+        } else if graded["kind_right"] == true && graded["repo_right"] == true {
+            "right"
+        } else {
+            "wrong"
+        };
         keeps(&self.states, &text(&request["state"]))
             && keeps(&self.snoozed, snoozed)
             && keeps(&self.asks, &text(&request["ask"]))
             && keeps(&self.verdicts, &verdict)
-            && keeps(&self.kinds, &text(&triage["kind"]))
+            && keeps(&self.kinds, &kind)
             && self.repos.as_ref().is_none_or(repo)
+            && self.sources.as_ref().is_none_or(source)
+            && keeps(&self.grades, grade)
     }
 }
 
@@ -98,7 +138,7 @@ fn searched(request: &Value) -> Vec<&str> {
     fields.extend(list("refs").filter_map(Value::as_str));
     let triage = &request["triage"];
     fields.extend(
-        ["kind", "repo", "summary", "why"]
+        ["kind", "repo", "model", "summary", "why"]
             .iter()
             .filter_map(|field| triage[field].as_str()),
     );
@@ -109,8 +149,8 @@ fn searched(request: &Value) -> Vec<&str> {
 /// [`crate::inbox::view::request_json`]): its `id`, `state`, `revision`, `asked_ms`,
 /// `headline`, `from`, `standing`, `ask`, `item_count`, `link`, `account`, `back`,
 /// `done_elsewhere` and `snoozed` as they are; its newest place (`place`: `source`,
-/// `source_name`, `where`, `link`, `at_ms`); triage's `verdict`, `kind`, `repo` and whether it
-/// is `current`, without why or the model's; the handler that holds it and since when (`held`,
+/// `source_name`, `where`, `link`, `at_ms`); triage's `verdict`, `kind`, `repo`, `model` and
+/// whether it is `current`, without why; the handler that holds it and since when (`held`,
 /// without why); how many hidden characters its newest text holds (`hidden`, see
 /// [`hidden_count`]), for the row's warning; and a `stamp` of the whole request, which moves
 /// whenever any of it does (its triage, its grades), as its `revision` doesn't, so the page
@@ -144,6 +184,7 @@ pub(super) fn summary(request: &Value) -> Value {
                 "verdict": triage["verdict"],
                 "kind": triage["kind"],
                 "repo": triage["repo"],
+                "model": triage["model"],
                 "current": triage["current"],
             })
         },
@@ -336,6 +377,49 @@ mod tests {
         assert!(found("NAMES the owner"));
         assert!(found("small look"));
         assert!(!found("names the reviewer"));
+    }
+
+    /// The filters the Inbox's toolbar asks for (#3182): `source` keeps a request asked in any
+    /// of those sources; `grade` keeps by the owner's grade of its triage now, and a request not
+    /// triaged by none; `kind` keeps by the kind triage named, or, when it named none, by its
+    /// verdict. A value `source` or `grade` doesn't know is refused naming it.
+    #[test]
+    fn the_inbox_filters_keep_by_source_grade_and_a_kind_or_else_its_verdict() {
+        let request = |source: &str, kind: Value, graded: Value| {
+            json!({
+                "state": "waiting", "places": [{ "source": "mail" }, { "source": source }],
+                "triage": { "verdict": "act", "kind": kind }, "graded": graded,
+            })
+        };
+        let right = json!({ "kind_right": true, "repo_right": true });
+        let wrong = json!({ "kind_right": true, "repo_right": false });
+        let review = request("github", json!("review"), right);
+        let task = request("teams", Value::Null, wrong);
+        let ungraded = request("azure-boards", json!(""), Value::Null);
+        let untriaged =
+            json!({ "state": "new", "places": [{ "source": "github" }], "triage": null });
+        let all = [&review, &task, &ungraded, &untriaged];
+        let kept = |pairs: &[(&str, &str)]| -> Vec<usize> {
+            let query = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let filters = Filters::of(&query).unwrap();
+            (0..all.len()).filter(|&i| filters.keep(all[i])).collect()
+        };
+        assert_eq!(kept(&[("source", "github")]), [0, 3]);
+        assert_eq!(kept(&[("source", "teams,azure-boards")]), [1, 2]);
+        assert_eq!(kept(&[("source", "mail")]), [0, 1, 2]);
+        assert_eq!(kept(&[("grade", "right")]), [0]);
+        assert_eq!(kept(&[("grade", "wrong,ungraded")]), [1, 2]);
+        assert_eq!(kept(&[("kind", "review")]), [0]);
+        assert_eq!(kept(&[("kind", "act")]), [1, 2]);
+        assert_eq!(kept(&[("kind", "review,act"), ("source", "github")]), [0]);
+        for (filter, value) in [("source", "slack"), ("grade", "maybe")] {
+            let query = HashMap::from([(filter.to_owned(), value.to_owned())]);
+            let (status, body) = Filters::of(&query).unwrap_err();
+            assert_eq!((status.as_u16(), &body.0["field"]), (400, &json!(filter)));
+        }
     }
 
     /// A row's stamp moves when its request's triage or grades change, which don't move its
