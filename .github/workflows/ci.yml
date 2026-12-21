@@ -23,7 +23,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       # scripts/ci_machine.py posts the machine's latest sample as the `ci / machine` status.
@@ -174,13 +174,15 @@ jobs:
             > "$RUNNER_TEMP/earlyoom.log" 2>&1 &
       # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
       # It took 14.6 to 18.8 minutes on main on 2026-12-12, and #2407's run hit the old 20.
+      # On 2026-12-21, with 5,182 tests, it took 21.9 to 34.1 minutes, and #3493's run hit the
+      # old 35 at test 4,394.
       # In a cgroup of its own (#3190, scripts/ci_capped.sh), capped at 13 GB of the machine's
       # 15.7: past that it swaps, and when memory and swap are both used up, the kernel ends one
       # of its processes (the test or the compiler that the log then names) while the runner and
       # the system keep the memory they need to answer GitHub. Where the memory controller isn't
       # there, it runs unconfined.
       - name: Evidence (gates, tests, claims)
-        timeout-minutes: 35
+        timeout-minutes: 50
         shell: bash scripts/ci_capped.sh {0}
         env:
           PROOFKIN_TEST_HOOKS_SANDBOX: required
