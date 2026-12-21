@@ -1988,22 +1988,26 @@ impl Fixture {
         self.run_merge_plan(&lines, ctx)
     }
 
+    /// Step `impl` done by the worker: the signed work its plan's pull request step opens.
+    fn signed_impl(&self) -> StepState {
+        StepState::Done {
+            peer: "worker".into(),
+            output: "Signed work".into(),
+            evidence: Some(self.signed_work.clone()),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        }
+    }
+
     fn run_merge_plan(&self, lines: &[&str], mut ctx: RunContext) -> MergePlan {
         let plan = Plan::parse(&lines.join("\n")).unwrap();
-        ctx.resume.finished.insert(
-            "impl".into(),
-            StepState::Done {
-                peer: "worker".into(),
-                output: "Signed work".into(),
-                evidence: Some(self.signed_work.clone()),
-                verified: true,
-                patch: None,
-                model: None,
-                note: None,
-                pull: None,
-                built_on: None,
-            },
-        );
+        ctx.resume
+            .finished
+            .insert("impl".into(), self.signed_impl());
         let updates = Arc::new(Mutex::new(Vec::new()));
         let (report, agent) = (updates.clone(), self.boss.clone());
         let task = tokio::spawn(async move {
@@ -15768,6 +15772,332 @@ fn an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_st
             assert_eq!(f.head(), f.signed, "its branch stays as it was");
             assert!(f.calls("MergeAttempt").is_empty());
             f.boss.shutdown().await;
+        },
+    );
+}
+
+/// What the worker's review round changed in the README and hadn't committed when its step
+/// moved (#2898).
+const KEPT_README: &str = "valid kept by worker";
+
+/// The worker's model in a review round: it fixes the README, then works on without
+/// finishing, saying so every second, until its round stops.
+#[derive(Default)]
+struct UnfinishedRound {
+    started: Notify,
+}
+
+#[async_trait]
+impl Executor for UnfinishedRound {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        self.execute_with_activity(task, ctx, None).await
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> Result<Ran> {
+        assert!(
+            task.prompt.contains("GitHub pull request review threads"),
+            "{}",
+            task.prompt
+        );
+        fs::write(ctx.workspace.join("README.md"), format!("{KEPT_README}\n"))?;
+        self.started.notify_one();
+        loop {
+            if let Some(activity) = activity {
+                activity.record(None, |summary| summary.tool_calls += 1);
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// The squad member's model in the review round it takes over: it notes the README it starts
+/// from, and fixes thread `fix`.
+#[derive(Default)]
+struct HandedRound {
+    readmes: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Executor for HandedRound {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        assert!(
+            task.prompt.contains("GitHub pull request review threads"),
+            "{}",
+            task.prompt
+        );
+        let readme = fs::read_to_string(ctx.workspace.join("README.md"))?;
+        self.readmes
+            .lock()
+            .unwrap()
+            .push(readme.trim_end().to_owned());
+        fs::write(
+            ctx.workspace.join("README.md"),
+            "valid reviewed by member\n",
+        )?;
+        let answers =
+            json!([{"thread_id": "fix", "answer": "fixed", "reply": "Fixed the README."}]);
+        Ok(Ran::new(answers.to_string(), Some("fake-model".into())))
+    }
+}
+
+/// GitHub as the member's agent checks its folder's repository with the account the
+/// repository's pushes take: it can push there (#2898).
+struct PushesWithRepoAccount;
+
+#[async_trait]
+impl proofkin::github_policy::GithubPolicy for PushesWithRepoAccount {
+    async fn check(&self, repo: &Repo) -> proofkin::github_policy::RepoCheck {
+        proofkin::github_policy::RepoCheck {
+            ok: true,
+            said: format!("member can push to {}", repo.slug),
+            repo_account: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Issue #2898: a pull request step on a squad whose peer has waited past the round drain time
+/// to upgrade goes, in the middle of a review round, to another member of the squad that pushes
+/// with the repository's own account. The boss's run stops the round on the peer, which hands
+/// on what the round changed and hadn't committed; the member takes the pull request over and
+/// its round goes on from that work, its card saying why the step moved; and the peer, its
+/// round gone, upgrades.
+#[test]
+fn a_drained_peers_round_goes_with_its_kept_work_to_a_squad_member_and_the_peer_upgrades() {
+    with_fake_gh(
+        "a_drained_peers_round_goes_with_its_kept_work_to_a_squad_member_and_the_peer_upgrades",
+        async |gh| {
+            let model = Arc::new(UnfinishedRound::default());
+            let updater = Arc::new(NewRelease::default());
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::build(gh, Mode::Replies, threads, None, None, None, {
+                let (model, updater) = (model.clone(), updater.clone());
+                move |worker, boss| {
+                    worker.executor = Some(model);
+                    worker.updater = Some(updater);
+                    let mut allowed = worker.trust.get(&boss).unwrap().clone();
+                    allowed.can_upgrade = true;
+                    worker.trust.allow(allowed);
+                }
+            })
+            .await;
+            // The boss runs a newer release, and trusts the member as it does the worker.
+            let member_key = SecretKey::generate();
+            let id = f.boss.id();
+            f.boss.shutdown().await;
+            wait_for("the worker sees the old boss gone", || {
+                f.worker.peers().iter().all(|peer| peer.id != id)
+            })
+            .await;
+            let mut config = boss_config(f.boss_key.clone(), f.worker.id(), None);
+            config.version = "999.0.0".into();
+            let mut allowed = config.trust.get(&f.worker.id()).unwrap().clone();
+            allowed.id = member_key.public();
+            allowed.name = "member".into();
+            config.trust.allow(allowed);
+            f.rebind_boss_config(config).await;
+            wait_for("the worker to let the boss upgrade it", || {
+                f.boss.peer_can_upgrade(f.worker.id())
+            })
+            .await;
+
+            // The step goes to the worker, which holds its branch, on squad #devboxes; its
+            // other member isn't up yet.
+            let mut squads = SquadStore::default();
+            squads
+                .set("devboxes", vec!["worker".into(), "member".into()])
+                .unwrap();
+            let owner = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            owner.save().unwrap();
+            let mut ctx = RunContext {
+                owner_profile: Some(owner),
+                run_id: Some("boss-round-drain-test".into()),
+                ..RunContext::default()
+            };
+            ctx.resume.finished.insert("impl".into(), f.signed_impl());
+            let plan = Plan::parse(
+                &[
+                    "track: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr #devboxes:app update=off ci=off",
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let cards = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let (seen, boss) = (cards.clone(), f.boss.clone());
+            let run = tokio::spawn(async move {
+                run_plan_with(&boss, &squads, &plan, &ctx, |step, state| {
+                    if step == "ship"
+                        && let StepState::Running {
+                            peer,
+                            progress: Some(progress),
+                        } = state
+                    {
+                        eprintln!("{peer}: {}", progress.text);
+                        seen.lock()
+                            .unwrap()
+                            .push((peer.clone(), progress.text.clone()));
+                    }
+                })
+                .await
+            });
+            let said = |peer: &str, texts: &[&str]| {
+                cards
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(on, text)| on == peer && texts.iter().all(|t| text.contains(t)))
+            };
+            // The worker's review round fixes the README and works on.
+            timeout(TEST_WAIT, model.started.notified())
+                .await
+                .expect("the worker's review round didn't start");
+
+            // The member: its own clone of the repository, which it pushes to with the
+            // repository's own account.
+            let root = f.dir.path().to_owned();
+            let clone = root.join("member-clone");
+            let origin = f.reviewer.origin.to_str().unwrap();
+            git(&root, &["clone", "-q", origin, clone.to_str().unwrap()]);
+            git(&clone, &["config", "core.autocrlf", "false"]);
+            let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "member").unwrap();
+            profile.config.github = Some(GithubAuth::Gh {
+                user: "member".into(),
+                host: "github.com".into(),
+            });
+            profile.save().unwrap();
+            let mut config = AgentConfig::new("member", member_key);
+            config.network = Network::Local;
+            config.repos_path = Some(profile.repos_path());
+            config.worktrees_dir = profile.worktrees_dir();
+            let check = f.signed_work.checks[0].command.clone();
+            let share = config
+                .shares
+                .add_with(
+                    "app",
+                    &clone,
+                    Access::Full,
+                    [(CHECK.to_owned(), check)].into(),
+                    true,
+                )
+                .unwrap();
+            RepoStore {
+                repos: vec![Repo {
+                    name: share.name.clone(),
+                    slug: "acme/app".into(),
+                    host: "github.com".into(),
+                    path: share.path.clone(),
+                    branch: "main".into(),
+                }],
+            }
+            .save(&profile.repos_path())
+            .unwrap();
+            config.shares.set_pull_requests("app", true, true).unwrap();
+            config
+                .shares
+                .set_review_from("app", &["writer".into(), "maintainer".into()])
+                .unwrap();
+            config.pulls = Some(Arc::new(FastPulls(
+                ProfilePulls::new(profile),
+                f.mode,
+                Mutex::new(None),
+                f.checks_start_wait.clone(),
+                f.approvals.clone(),
+                f.actions.clone(),
+            )));
+            let member_model = Arc::new(HandedRound::default());
+            config.executor = Some(member_model.clone());
+            config.github_policy = Some(Arc::new(PushesWithRepoAccount));
+            let mut allowed = f.worker.trusted().get(&f.boss.id()).unwrap().clone();
+            allowed.can_upgrade = false;
+            config.trust.allow(allowed);
+            let (member, _member_events) = Box::pin(Agent::bind(config)).await.unwrap();
+            f.boss.connect(member.addr()).await.unwrap();
+            wait_for("the boss to see the member can push to acme/app", || {
+                f.boss.peers().iter().any(|peer| {
+                    peer.name == "member"
+                        && peer.shares.iter().any(|share| {
+                            share.name == "app"
+                                && share
+                                    .github_check
+                                    .as_ref()
+                                    .is_some_and(|check| check.ok && check.repo_account)
+                        })
+                })
+            })
+            .await;
+
+            // The worker waits to upgrade past the round drain time.
+            f.boss.set_upgrade_round_drain(Some(Duration::ZERO));
+            f.boss.request_peer_upgrade("worker").unwrap();
+            wait_for("the worker to wait past the round drain time", || {
+                f.boss
+                    .upgrade_waits_by_name()
+                    .get("worker")
+                    .is_some_and(|wait| wait.rounds)
+            })
+            .await;
+            assert_eq!(updater.installs.load(Ordering::SeqCst), 0);
+
+            // The step moves to the member, its card says why, and the member's round goes
+            // on from what the worker's round kept.
+            let moved = [
+                "moved to member: worker has waited ",
+                " to upgrade to v999.0.0",
+            ];
+            wait_for("the step's card to say why it moved to the member", || {
+                said("member", &moved)
+            })
+            .await;
+            let kept = "applied what worker's round changed and hadn't committed before the \
+                        step moved here; its model goes on from them";
+            wait_for("the member's round to apply the worker's kept work", || {
+                said("member", &[kept])
+            })
+            .await;
+            wait_for("the member to reply to thread fix", || {
+                f.calls("ReplyToReviewThread")
+                    .iter()
+                    .any(|call| call["id"] == "fix")
+            })
+            .await;
+            assert_eq!(*member_model.readmes.lock().unwrap(), [KEPT_README]);
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+            let readme = format!("{BRANCH}:README.md");
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", &readme]).trim(),
+                "valid reviewed by member"
+            );
+
+            // Its round gone, the worker upgrades.
+            timeout(TEST_WAIT, f.worker.wait_restarting())
+                .await
+                .expect("the worker didn't upgrade once its round moved");
+            assert_eq!(updater.installs.load(Ordering::SeqCst), 1);
+
+            f.state["state"] = json!("MERGED");
+            f.save();
+            let states = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            let StepState::Done { peer, .. } = &states["ship"] else {
+                panic!("ship didn't finish: {:?}", states["ship"]);
+            };
+            assert_eq!(peer, "member");
+            member.shutdown().await;
+            f.shutdown().await;
         },
     );
 }
