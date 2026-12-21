@@ -2241,15 +2241,14 @@ function feedMoreRow() {
 
 /** Reads the feed's page before the items it shows (#3182), GET /api/feed with the cursor the
  * last page gave, and puts them above, keeping the place the owner was reading. Once at a time:
- * while it reads, the button is disabled and says so. */
+ * while it reads, the button is busy (#2670) and says so. */
 async function loadEarlierFeed() {
   const feed = $("#feed");
   const cursor = state.feedNext;
   const button = feed.querySelector(".feed-more");
-  if (!cursor || !button || button.disabled) return;
+  if (!cursor || !button || buttonBusy(button)) return;
   const error = feed.querySelector(".feed-more-error");
-  button.disabled = true;
-  button.textContent = "Loading…";
+  const restore = markBusy(button, "Loading…");
   error.textContent = "";
   try {
     const page = await api(`/api/feed?limit=30&cursor=${encodeURIComponent(cursor)}`);
@@ -2269,8 +2268,7 @@ async function loadEarlierFeed() {
   } catch (err) {
     error.textContent = `Couldn't read the earlier activity: ${err.message}`;
   } finally {
-    button.disabled = false;
-    button.textContent = "Show more";
+    restore();
   }
 }
 
