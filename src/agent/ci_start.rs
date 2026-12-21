@@ -8,7 +8,8 @@
 //!
 //! The count outlives a restart of the agent, such as an upgrade's (#2898): the step, sent
 //! again, reads its empty commits back from the pull request's branch, and the queues it
-//! noted in the folder's clone, so it doesn't start CI again on its own as often again.
+//! noted in the folder's clone for its pull request, so it doesn't start CI again on its own
+//! as often again. Until it reads them back, it starts none on its own.
 
 use iroh::EndpointId;
 
@@ -50,16 +51,24 @@ impl CiRestarts {
     }
 
     /// Reads back how many it pushed or queued in a row up to `head` of `branch` in folder
-    /// `share`, when it doesn't know `head` (#2898): a restart of this agent, such as an
-    /// upgrade's, forgot them. What it can't read counts as none, as before, and is read again
-    /// at its next look.
-    async fn read_back(&mut self, pulls: &dyn PullRequests, share: &str, branch: &str, head: &str) {
+    /// `share`, for pull request `number`, when it doesn't know `head` (#2898): a restart of
+    /// this agent, such as an upgrade's, forgot them. Why it couldn't read them, if it
+    /// couldn't: it reads them again at its next look, and until then starts no CI on its
+    /// own.
+    async fn read_back(
+        &mut self,
+        pulls: &dyn PullRequests,
+        share: &str,
+        branch: &str,
+        head: &str,
+        number: u64,
+    ) -> Option<String> {
         if self.last.as_ref().is_some_and(|(commit, _)| commit == head) {
-            return;
+            return None;
         }
         let read = async {
             let (repo, creds) = pulls.merge_repository(share).await?;
-            if let Some(queued) = creds.ci_queued(&repo, head).await? {
+            if let Some(queued) = creds.ci_queued(&repo, head, number).await? {
                 return anyhow::Ok((queued, true));
             }
             let pushed = creds
@@ -67,9 +76,13 @@ impl CiRestarts {
                 .await?;
             Ok((pushed, false))
         };
-        if let Ok((times, queued)) = read.await {
-            self.last = Some((head.to_owned(), times));
-            self.queued = queued;
+        match read.await {
+            Ok((times, queued)) => {
+                self.last = Some((head.to_owned(), times));
+                self.queued = queued;
+                None
+            }
+            Err(error) => Some(format!("{error:#}")),
         }
     }
 }
@@ -106,8 +119,8 @@ impl Inner {
         restarts: &mut CiRestarts,
     ) -> CiStart {
         let redact = |text: &str| crate::redact::redact(text).0;
-        restarts
-            .read_back(pulls, &share.name, &ask.branch, &tip.commit)
+        let unread = restarts
+            .read_back(pulls, &share.name, &ask.branch, &tip.commit, opened.number)
             .await;
         let pushes = restarts.on(&tip.commit);
         let status = pulls.actions_status(&share.name).await;
@@ -128,7 +141,7 @@ impl Inner {
         let operational = status
             .as_ref()
             .is_ok_and(|status| status.as_ref().is_none_or(ActionsStatus::operational));
-        if asked || (pushes < CI_RESTARTS && operational) {
+        if asked || (pushes < CI_RESTARTS && operational && unread.is_none()) {
             let n = pushes + 1;
             let short: String = tip.commit.chars().take(7).collect();
             // A host that queues its CI again (Azure DevOps) needs no commit.
@@ -144,7 +157,9 @@ impl Inner {
                     let mut note = format!("{queued} on `{short}` to start CI: {why}");
                     let recorded = async {
                         let (repo, creds) = pulls.merge_repository(&share.name).await?;
-                        creds.record_ci_queued(&repo, &tip.commit, n).await
+                        creds
+                            .record_ci_queued(&repo, &tip.commit, opened.number, n)
+                            .await
                     };
                     if let Err(error) = recorded.await {
                         note += &format!(" (couldn't record it in the folder's clone: {error:#})");
@@ -232,6 +247,14 @@ impl Inner {
             (
                 format!("{restarted}: waiting for you to run CI again or push a commit"),
                 Waiting::Person,
+            )
+        } else if let Some(error) = unread {
+            (
+                format!(
+                    "couldn't read back how many times it started CI again on this head \
+                     ({error}): it reads it again at its next look, or run CI again"
+                ),
+                Waiting::Github,
             )
         } else {
             match &status {

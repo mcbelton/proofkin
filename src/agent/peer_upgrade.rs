@@ -362,6 +362,29 @@ pub enum HeldBy {
     },
 }
 
+impl HeldBy {
+    /// What it holds by, whatever its round: its step, or its pull request.
+    fn of(&self) -> String {
+        match self {
+            Self::Step { plan, step } => step_key(*plan, step),
+            Self::Round { url, .. } => format!("pull:{url}"),
+        }
+    }
+}
+
+fn step_key(plan: Option<u64>, step: &str) -> String {
+    format!("step:{plan:?}:{step}")
+}
+
+/// What holds a peer's upgrade off now, as this boss sees it (#2898): `live`, and what it
+/// knows of the steps and pull requests it sees the peer run, holding or not (`known`, see
+/// [`HeldBy::of`]).
+#[derive(Debug, Default)]
+struct PeerHolds {
+    live: Vec<HeldBy>,
+    known: HashSet<String>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Attempts {
     asked: HashMap<String, Asked>,
@@ -431,15 +454,18 @@ struct Asked {
 }
 
 impl Asked {
-    /// Takes in what holds the peer's upgrade off now, `live`, as this boss sees it: the holds
+    /// Takes in what holds the peer's upgrade off now, `now`, as this boss sees it: the holds
     /// it saw end are let go, and those kept from before its restart stay until it sees them
-    /// end, or until the peer says it runs none of this boss's tasks (`idle`) (#2898). Whether
-    /// the holds changed.
-    fn hold(&mut self, live: &[HeldBy], idle: bool) -> bool {
+    /// end, or what they hold by say more now (its step or pull request, rejoined, runs
+    /// another round or none), or until the peer says it runs none of this boss's tasks
+    /// (`idle`) (#2898). Whether the holds changed.
+    fn hold(&mut self, now: &PeerHolds, idle: bool) -> bool {
+        let live = now.live.as_slice();
         let before = self.holds.len();
         let seen = &self.seen;
-        self.holds
-            .retain(|held| live.contains(held) || !(idle || seen.contains(held)));
+        self.holds.retain(|held| {
+            live.contains(held) || !(idle || seen.contains(held) || now.known.contains(&held.of()))
+        });
         let mut changed = self.holds.len() != before;
         for held in live {
             if !self.holds.contains(held) {
@@ -1201,9 +1227,10 @@ impl Inner {
 
     /// What holds each peer's upgrade off, as this boss sees it (#2898): its plan steps the
     /// peer runs, but of a pull request step only its round in progress, as between its
-    /// looks it holds no work there (#2782).
-    fn upgrade_holds(&self) -> HashMap<EndpointId, Vec<HeldBy>> {
-        let mut holds: HashMap<EndpointId, Vec<HeldBy>> = HashMap::new();
+    /// looks it holds no work there (#2782); and what it knows of each step and pull request
+    /// it sees there, holding or not.
+    fn upgrade_holds(&self) -> HashMap<EndpointId, PeerHolds> {
+        let mut holds: HashMap<EndpointId, PeerHolds> = HashMap::new();
         for task in self.pending.lock().unwrap().values() {
             let Some(Message::TaskRequest {
                 origin: Some(origin),
@@ -1215,6 +1242,11 @@ impl Inner {
             let Some(step) = &origin.step else {
                 continue;
             };
+            let peer = holds.entry(task.peer).or_default();
+            peer.known.insert(step_key(origin.plan, step));
+            if let Some(pull) = &task.pull.pull {
+                peer.known.insert(format!("pull:{}", pull.url));
+            }
             // A round handed on to another member holds it off no more (#2898).
             if task.pull.handed {
                 continue;
@@ -1231,13 +1263,12 @@ impl Inner {
                     step: step.clone(),
                 },
             };
-            let peer = holds.entry(task.peer).or_default();
-            if !peer.contains(&held) {
-                peer.push(held);
+            if !peer.live.contains(&held) {
+                peer.live.push(held);
             }
         }
         for peer in holds.values_mut() {
-            peer.sort();
+            peer.live.sort();
         }
         holds
     }
@@ -1270,7 +1301,7 @@ impl Inner {
             };
             let asked = attempts.asked.get_mut(&endpoint).expect("asked");
             let idle = peer.load.is_some_and(|load| load.yours == 0);
-            held |= asked.hold(live.get(id).map_or(&[], Vec::as_slice), idle);
+            held |= asked.hold(live.get(id).unwrap_or(&PeerHolds::default()), idle);
             let since = asked.since.unwrap_or(asked.at);
             let waited = now.saturating_sub(since);
             let drains = drain.is_some_and(|after| waited >= after.as_secs());
@@ -2542,6 +2573,139 @@ mod tests {
             (since, Vec::new()),
             "it runs none of the boss's"
         );
+        boss.shutdown().await;
+    }
+
+    /// Issue #2898: after the boss restarts, a hold kept from before goes once the step or
+    /// pull request it holds by is seen again and doesn't hold by it: its pull request runs
+    /// another round, or waits between rounds, though another task of the boss's keeps the
+    /// peer busy.
+    #[test]
+    fn a_kept_hold_goes_once_its_rejoined_step_says_it_ended() {
+        let url = "https://github.com/o/r/pull/42".to_string();
+        let round = |name: &str| HeldBy::Round {
+            pull_request: 42,
+            url: url.clone(),
+            round: name.into(),
+        };
+        let other = HeldBy::Step {
+            plan: Some(2558),
+            step: "other".into(),
+        };
+        let mut asked = Asked {
+            request_id: 1,
+            observed: "0.39.0".parse().unwrap(),
+            requested: "0.40.0".parse().unwrap(),
+            at: 0,
+            phase: None,
+            since: None,
+            now: false,
+            drain_noted: false,
+            round_drain_noted: false,
+            holds: vec![other.clone(), round("review round 1 of 3")],
+            seen: HashSet::new(),
+            retry: 0,
+        };
+        let known = |pull: bool| {
+            let mut known = HashSet::from([step_key(Some(2558), "other")]);
+            known.insert(step_key(Some(2558), "ship"));
+            if pull {
+                known.insert(format!("pull:{url}"));
+            }
+            known
+        };
+        // Rejoined, but its peer hasn't named its pull request yet: the kept round stays.
+        let now = PeerHolds {
+            live: vec![
+                other.clone(),
+                HeldBy::Step {
+                    plan: Some(2558),
+                    step: "ship".into(),
+                },
+            ],
+            known: known(false),
+        };
+        asked.hold(&now, false);
+        assert!(asked.holds.contains(&round("review round 1 of 3")));
+        // It runs round 2: round 1 goes.
+        let now = PeerHolds {
+            live: vec![other.clone(), round("review round 2 of 3")],
+            known: known(true),
+        };
+        assert!(asked.hold(&now, false));
+        assert_eq!(asked.holds, [other.clone(), round("review round 2 of 3")]);
+        // A fresh boss sees it wait between rounds: the kept round goes.
+        asked.holds = vec![other.clone(), round("review round 1 of 3")];
+        asked.seen.clear();
+        let now = PeerHolds {
+            live: vec![other.clone()],
+            known: known(true),
+        };
+        assert!(asked.hold(&now, false));
+        assert_eq!(asked.holds, [other]);
+    }
+
+    /// Issue #2898: a pull request step's round starting or ending on a peer tells the boss's
+    /// pages at once, so the peer's card and Settings say what holds its upgrade off without
+    /// waiting for another change to the peer; the same report again tells them nothing.
+    #[tokio::test]
+    async fn a_round_starting_or_ending_on_a_peer_refreshes_what_holds_its_upgrade() {
+        use crate::llm::{LlmTask, Provider};
+        use crate::protocol::{Origin, Phase, Progress, Waiting};
+        use crate::pulls::retry::PullRef;
+        use crate::step_activity::RoundLog;
+
+        let (boss, mut events) = Agent::bind(crate::agent::tests::local_peer("boss"))
+            .await
+            .unwrap();
+        let worker = SecretKey::generate().public();
+        let _sent = crate::agent::connections::tests::connected_peer(&boss, worker, 1);
+        let origin = Origin {
+            run: Some("20261209-run".into()),
+            plan: Some(2558),
+            step: Some("ship".into()),
+            task: None,
+            repair: None,
+        };
+        let ship = boss
+            .send_task(
+                worker,
+                LlmTask::new(Provider::Copilot, "ship"),
+                Some(origin),
+            )
+            .unwrap();
+        let round = |name: Option<&str>, waiting: Option<Waiting>| {
+            let mut progress = Progress::new(Phase::PullRequest, "following its pull request");
+            progress.pull = Some(PullRef {
+                number: 42,
+                url: "https://github.com/o/r/pull/42".into(),
+            });
+            progress.waiting = waiting;
+            progress.log = Some(Box::new(RoundLog {
+                round: name.map(Into::into),
+                ..Default::default()
+            }));
+            progress
+        };
+        let mut refreshed = || {
+            let mut times = 0;
+            while let Ok(event) = events.try_recv() {
+                if matches!(event, Event::PeerBusy { id } if id == worker) {
+                    times += 1;
+                }
+            }
+            times
+        };
+        refreshed();
+
+        let working = || round(Some("review round 1 of 3"), None);
+        boss.inner.progress_from(worker, ship.task_id(), working());
+        assert_eq!(refreshed(), 1, "the round started");
+        boss.inner.progress_from(worker, ship.task_id(), working());
+        assert_eq!(refreshed(), 0, "nothing changed");
+        let between = round(Some("review round 1 of 3"), Some(Waiting::Github));
+        boss.inner.progress_from(worker, ship.task_id(), between);
+        assert_eq!(refreshed(), 1, "the round ended");
         boss.shutdown().await;
     }
 

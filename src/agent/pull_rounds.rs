@@ -2313,6 +2313,10 @@ impl Inner {
         let mut merge_failures: Vec<String> = Vec::new();
         let result = async {
             let _slot = self.take_round_slot(id, task_id, &share.name, &round).await;
+            // What it reports from now on names this round, as a model's attempt names its
+            // own: a clean update that only merges and checks holds its peer's upgrade off by
+            // it (#2898), and its checks are logged under it.
+            self.start_log(id, task_id, Some(&round), None);
             let (access, active) = self.pull_update_access(id, share)?;
             let mut wt = Worktree::for_pull_request(
                 &repo.path,

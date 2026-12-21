@@ -57,7 +57,8 @@ use super::routing::{
 use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::{StepClock, TimeoutResumes};
 use super::upgrade_rounds::{
-    ROUND_DRAIN_LOOK, RoundDrains, cant_hand_on, drained, hand_on, left_out, waited,
+    ROUND_DRAIN_LOOK, RoundDrains, cant_hand_on, drain_left_out, drained, hand_on, left_out,
+    unnoted, waited,
 };
 use super::{
     AvailabilityStep, DEFAULT_CHANGE_ROUNDS, Fallback, KeptWork, Plan, Recipients, RunContext,
@@ -424,6 +425,7 @@ fn retry_on_member(
         routes.entry(step.id.clone()).or_default().member = Some(RoundMember {
             squad: squad.clone(),
             peer,
+            drained_from: None,
         });
     }
 }
@@ -2209,6 +2211,30 @@ pub(crate) async fn run_plan_reporting(
                     {
                         continue;
                     }
+                    // Handed on from a peer waiting to upgrade (#2898), it goes to none of the
+                    // members its rounds may not go to, as they are now, whether to the member
+                    // picked or, once that one can't take it, as its target places it.
+                    let drain_blocked =
+                        match routes.get(&step.id).and_then(|route| route.member.as_ref()) {
+                            Some(member) if member.drained_from.is_some() => {
+                                let peers: Vec<PeerInfo> = agent
+                                    .peers()
+                                    .into_iter()
+                                    .filter(|p| agent.departure(&p.name).is_none())
+                                    .collect();
+                                let waits = agent.upgrade_waits_by_name();
+                                drain_left_out(member, step, &peers, squads, &waits)
+                            }
+                            _ => Vec::new(),
+                        };
+                    let drain_tried: Vec<String> = match routes.get_mut(&step.id) {
+                        Some(route) => drain_blocked
+                            .iter()
+                            .filter(|name| route.tried.insert((*name).clone()))
+                            .cloned()
+                            .collect(),
+                        None => Vec::new(),
+                    };
                     let route = routes.get(&step.id);
                     // Moved for a round its peer couldn't start (#1670), or, queued on its member,
                     // to one that can start it now (#1714), it goes to the member the boss picked
@@ -2217,11 +2243,18 @@ pub(crate) async fn run_plan_reporting(
                     // otherwise be part of the run's future, across the awaits below (#1532).
                     let picked = route
                         .and_then(|route| route.member.as_ref())
+                        .filter(|member| !drain_blocked.contains(&member.peer))
                         .and_then(|member| member.step(step))
                         .map(|to_member| pick_for_step(&to_member, &states, route, &history))
                         .filter(Result::is_ok)
                         .unwrap_or_else(|| pick_for_step(step, &states, route, &history))
                         .map(Box::new);
+                    if let Some(route) = routes.get_mut(&step.id) {
+                        for name in &drain_tried {
+                            route.tried.remove(name);
+                        }
+                    }
+                    let route = routes.get(&step.id);
                     // A pull request step whose branch's member is away, or installs or
                     // restarts onto an upgrade, waits for it rather than fail at once (#2111): up
                     // to the grace a running step's peer has to come back, then it fails as
@@ -3443,6 +3476,7 @@ pub(crate) async fn run_plan_reporting(
                 routes.entry(id.clone()).or_default().member = Some(RoundMember {
                     squad: squad.clone(),
                     peer: choice.peer.name.clone(),
+                    drained_from: None,
                 });
             }
         }
@@ -3542,6 +3576,7 @@ pub(crate) async fn run_plan_reporting(
                                 routes.entry(id.clone()).or_default().member = Some(RoundMember {
                                     squad: squad.clone(),
                                     peer: member,
+                                    drained_from: None,
                                 });
                                 moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                 round_waits.moved_off(&id, &peer, now);
@@ -3570,7 +3605,19 @@ pub(crate) async fn run_plan_reporting(
         // upgrade between rounds (#2898).
         if round_drains.due(now) {
             let waits = agent.upgrade_waits_by_name();
-            for drained in drained(plan, &states, &targets, &waits) {
+            let due = drained(plan, &states, &targets, &waits);
+            // A step whose rounds stayed but no longer go: its card stops saying why.
+            for (id, note) in round_drains.lapsed(&due) {
+                if let Some(StepState::Running {
+                    progress: Some(progress),
+                    ..
+                }) = states.get_mut(&id)
+                {
+                    progress.text = unnoted(&progress.text, &note);
+                    on_update(&id, &states[&id], None);
+                }
+            }
+            for drained in due {
                 let id = drained.id;
                 if moving.contains_key(&id) || ctx.moves.after_of(&id).is_some() {
                     continue;
@@ -3640,6 +3687,7 @@ pub(crate) async fn run_plan_reporting(
                                         Some(RoundMember {
                                             squad: squad.clone(),
                                             peer: member,
+                                            drained_from: Some(peer.clone()),
                                         });
                                     moving.insert(id.clone(), (Target::Squad(squad), why, false));
                                     round_drains.moved(&id);
@@ -3825,6 +3873,7 @@ pub(crate) async fn run_plan_reporting(
                 // What its peer said of it before its task ended, still on its way, comes after
                 // this: none of it is what the step's next task says (#1670).
                 round_waits.ended(&id, progress_rx.len());
+                round_drains.moved(&id);
                 let clock = clocks.remove(&id);
                 stops.remove(&id);
                 // What its attempt did, kept if its timeout cut it short (#2962).
@@ -4539,6 +4588,12 @@ pub(crate) async fn run_plan_reporting(
                     }
                     // Why no other member of its squad can start the round that waits (#1670).
                     if let Some(note) = round_waits.stays(&id)
+                        && !progress.text.contains(note)
+                    {
+                        progress.text = format!("{}; {note}", progress.text);
+                    }
+                    // Why its rounds stay on its peer, though it waited to upgrade (#2898).
+                    if let Some(note) = round_drains.stays(&id)
                         && !progress.text.contains(note)
                     {
                         progress.text = format!("{}; {note}", progress.text);

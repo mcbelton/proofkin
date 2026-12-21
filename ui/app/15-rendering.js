@@ -493,15 +493,34 @@ function peerUpgradeWaitText(p, nowMs = Date.now()) {
   return `waiting ${waited} to upgrade to v${wait.version}${by || " when idle"}`;
 }
 
-/** Settings › Peers: how long a connected peer has waited to upgrade, and what holds it (#2898). */
+/** Settings › Peers: how long a connected peer has waited to upgrade, and what holds it (#2898).
+ * The page's timers move the time on each second (see `upgradeWaitTick`). */
 function trustUpgradeWait(t) {
   const peer = t.connected ? state.peers.find((p) => p.id === t.id) : null;
   const text = peer ? peerUpgradeWaitText(peer) : null;
   if (!text) return null;
   return el("span", {
     class: peer.upgrade_wait.draining ? "trust-upgrade-wait warn-text" : "trust-upgrade-wait",
-    text: `${text[0].toUpperCase()}${text.slice(1)}`,
+    "data-upgrade-wait": peer.id,
+    text: upgradeWaitWords(text, true),
   });
+}
+
+/** A peer's upgrade wait (see `peerUpgradeWaitText`) as Settings › Peers says it (`settings`,
+ * capitalized), or as its card goes on after its owner. */
+function upgradeWaitWords(text, settings) {
+  return settings ? `${text[0].toUpperCase()}${text.slice(1)}` : ` · ${text}`;
+}
+
+/** The time a peer's upgrade wait says in `span` (a card's or Settings' with
+ * `data-upgrade-wait`), moved on to `nowMs`: the rest changes only with the peer's state. */
+function upgradeWaitTick(span, nowMs) {
+  const peer = state.peers.find((p) => p.id === span.dataset.upgradeWait);
+  const text = peer ? peerUpgradeWaitText(peer, nowMs) : null;
+  if (!text) return;
+  const settings = (span.getAttribute("class") ?? "").split(" ").includes("trust-upgrade-wait");
+  const words = upgradeWaitWords(text, settings);
+  if (span.textContent !== words) span.textContent = words;
 }
 
 const peerPausePending = new Set();
@@ -734,7 +753,8 @@ function drawPeerList() {
             title: p.upgrade_wait.draining
               ? "No new squad, #any or fallback steps go to it until it upgrades; steps named for it and the work it has go on"
               : null,
-            text: ` · ${upgradeWait}`,
+            "data-upgrade-wait": p.id,
+            text: upgradeWaitWords(upgradeWait, false),
           }) : null,
           p.availability?.service ? el("span", {
             title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",

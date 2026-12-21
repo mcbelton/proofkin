@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::placement::{Choice, pause_wait};
-use super::round_moves::{RoundMove, round_squad};
+use super::round_moves::{RoundMember, RoundMove, round_squad};
 use super::running::SHIFT_LOOK;
-use super::{Plan, Step, StepState, Target};
+use super::{Plan, SquadStore, Step, StepState, Target};
 use crate::agent::{PeerGone, PeerInfo, UpgradeWait};
 
 /// How often the run looks again for a running pull request step whose peer waited past the
@@ -61,6 +61,35 @@ impl RoundDrains {
     pub(super) fn moved(&mut self, id: &str) -> Option<String> {
         self.stays.remove(id)
     }
+
+    /// Why step `id`'s rounds stay on its peer, as its card says it: each new word from its
+    /// peer says it again.
+    pub(super) fn stays(&self, id: &str) -> Option<&str> {
+        self.stays.get(id).map(String::as_str)
+    }
+
+    /// The steps whose rounds stayed but are no longer to hand on (`due`, see [`drained`]),
+    /// each with what its card said: their peer upgraded or no longer waits, or the step ended
+    /// or merges its base.
+    pub(super) fn lapsed(&mut self, due: &[Drained]) -> Vec<(String, String)> {
+        let gone: Vec<String> = self
+            .stays
+            .keys()
+            .filter(|id| !due.iter().any(|drained| drained.id == **id))
+            .cloned()
+            .collect();
+        gone.into_iter()
+            .filter_map(|id| {
+                let note = self.stays.remove(&id)?;
+                Some((id, note))
+            })
+            .collect()
+    }
+}
+
+/// `text` without `note`, as [`super::round_moves::noted`] added it.
+pub(super) fn unnoted(text: &str, note: &str) -> String {
+    text.replace(&format!("; {note}"), "")
 }
 
 /// A running pull request step to hand on: its ID, its squad, its peer and that peer's wait.
@@ -74,7 +103,9 @@ pub(super) struct Drained {
 
 /// The running pull request steps of `plan`, in `states`, whose peer waited past the round
 /// drain time (`waits`, by peer name): those on a squad, as the run routes them now
-/// (`targets`, see [`round_squad`]).
+/// (`targets`, see [`round_squad`]). A step whose round merges its base branch in or resolves
+/// the conflicts it brought (`merging`) finishes it first: only review and CI-fix rounds hand
+/// on what they kept and replied (#1600, #1677).
 pub(super) fn drained(
     plan: &Plan,
     states: &BTreeMap<String, StepState>,
@@ -84,9 +115,12 @@ pub(super) fn drained(
     plan.steps
         .iter()
         .filter_map(|step| {
-            let Some(StepState::Running { peer, .. }) = states.get(&step.id) else {
+            let Some(StepState::Running { peer, progress }) = states.get(&step.id) else {
                 return None;
             };
+            if progress.as_ref().is_some_and(|progress| progress.merging) {
+                return None;
+            }
             let wait = waits.get(peer).filter(|wait| wait.rounds)?;
             let squad = round_squad(step, targets.get(&step.id))?;
             Some(Drained {
@@ -147,6 +181,28 @@ pub(super) fn left_out(
         .iter()
         .filter(|member| member.name != holder)
         .filter_map(|member| Some((member.name.clone(), refusal(step, member, waits)?)))
+        .collect()
+}
+
+/// The members pull request step `step`, handed on to `member` from a peer waiting to upgrade
+/// (#2898), goes to none of as it is placed, whether to `member` or, once `member` can't take
+/// it, to another member of its squad: those of the squad online among `peers` its rounds
+/// don't go to now (see [`left_out`]), as `waits` (by name) say. None for a step not handed on
+/// so.
+pub(super) fn drain_left_out(
+    member: &RoundMember,
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    waits: &HashMap<String, UpgradeWait>,
+) -> Vec<String> {
+    let Some(holder) = &member.drained_from else {
+        return Vec::new();
+    };
+    let members = squads.online(&member.squad, peers).unwrap_or_default();
+    left_out(step, &members, holder, waits)
+        .into_iter()
+        .map(|(name, _)| name)
         .collect()
 }
 
@@ -412,6 +468,95 @@ mod tests {
                 ),
             );
         }
+    }
+
+    /// Issue #2898: a round merging its pull request's base branch in, or resolving the
+    /// conflicts that brought, keeps no work a member could resume: its step isn't handed on
+    /// until that round ends, and is once its peer is back to review or CI-fix rounds.
+    #[test]
+    fn a_round_merging_its_base_finishes_before_its_step_is_handed_on() {
+        use crate::protocol::{Phase, Progress};
+
+        let plan = Plan::parse(PLAN).unwrap();
+        let progress = |merging: bool| StepState::Running {
+            peer: "w1".into(),
+            progress: Some(Progress {
+                merging,
+                ..Progress::new(Phase::PullRequest, "pull request #7: resolving conflicts")
+            }),
+        };
+        let mut states = BTreeMap::from([
+            ("ship-a".to_owned(), progress(true)),
+            ("ship-b".to_owned(), running("w1")),
+        ]);
+        let waits = HashMap::from([("w1".to_owned(), wait(1_800_000_000 - 3 * 3600, true))]);
+        let ids = |states: &BTreeMap<String, StepState>| -> Vec<String> {
+            drained(&plan, states, &BTreeMap::new(), &waits)
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
+        };
+        assert_eq!(ids(&states), ["ship-b"]);
+        states.insert("ship-a".into(), progress(false));
+        assert_eq!(ids(&states), ["ship-a", "ship-b"]);
+    }
+
+    /// Issue #2898: why a step's rounds stay on its peer is said again with each new word from
+    /// its peer, and once the step is no longer to hand on, the card stops saying it.
+    #[test]
+    fn why_rounds_stay_is_kept_on_the_card_until_the_step_is_no_longer_handed_on() {
+        let mut drains = RoundDrains::default();
+        let note = "its rounds stay on w1, though w1 has waited 3 h to upgrade to v0.40.0: no \
+                    other member of #devboxes is online";
+        assert_eq!(drains.stay("ship-a", note.into()), Some(None));
+        assert_eq!(drains.stay("ship-a", note.into()), None, "unchanged");
+        assert_eq!(drains.stays("ship-a"), Some(note));
+        let due = |id: &str| Drained {
+            id: id.into(),
+            squad: "devboxes".into(),
+            peer: "w1".into(),
+            wait: wait(0, true),
+        };
+        assert!(drains.lapsed(&[due("ship-a")]).is_empty());
+        assert_eq!(drains.stays("ship-a"), Some(note));
+        let lapsed = drains.lapsed(&[due("ship-b")]);
+        assert_eq!(lapsed, [("ship-a".to_owned(), note.to_owned())]);
+        assert_eq!(drains.stays("ship-a"), None);
+        let card = format!("pull request #7: waiting for review; {note}");
+        assert_eq!(unnoted(&card, note), "pull request #7: waiting for review");
+    }
+
+    /// Issue #2898: a step handed on from a peer waiting to upgrade, placed again (its member
+    /// went away while it was handed on), goes to none of the members its rounds may not go
+    /// to: one that can't push with the repository's own account, or that waits to upgrade
+    /// too. A step moved for another reason keeps no such limit.
+    #[test]
+    fn a_step_handed_on_from_a_waiting_peer_keeps_its_limits_when_placed_again() {
+        let plan = Plan::parse(PLAN).unwrap();
+        let step = plan.steps.iter().find(|s| s.id == "ship-a").unwrap();
+        let (peers, squads) = devboxes(&[
+            ("w1", Some(check(true, true))),
+            ("w2", Some(check(true, true))),
+            ("w3", Some(check(true, false))),
+            ("w4", Some(check(true, true))),
+            ("w5", Some(check(true, true))),
+        ]);
+        let now = 1_800_000_000;
+        let waits = HashMap::from([
+            ("w1".to_owned(), wait(now - 3 * 3600, true)),
+            ("w4".to_owned(), wait(now - 60, false)),
+        ]);
+        let online: Vec<PeerInfo> = peers.into_iter().filter(|p| p.name != "w2").collect();
+        let member = |drained_from: Option<&str>| RoundMember {
+            squad: "devboxes".into(),
+            peer: "w2".into(),
+            drained_from: drained_from.map(Into::into),
+        };
+        assert_eq!(
+            drain_left_out(&member(Some("w1")), step, &online, &squads, &waits),
+            ["w3", "w4"]
+        );
+        assert!(drain_left_out(&member(None), step, &online, &squads, &waits).is_empty());
     }
 
     /// Issue #2898: placement reads the members again, so it can pick one that came online only

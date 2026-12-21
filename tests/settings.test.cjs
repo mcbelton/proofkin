@@ -3644,6 +3644,10 @@ async function upgradesCases() {
   assert.ok(marked(line(1)), "a draining peer's wait is marked");
   assert.equal(line(2), null, "an offline peer says nothing of a wait");
 
+  // The page's timers move the time it waited on, each second, without drawing the list again.
+  sandbox.upgradeWaitTick(line(0), Date.now() + 60 * 60 * 1000);
+  assert.equal(words(line(0)), "Waiting 4 h 5 min to upgrade to v0.56.24: step review of plan 2558 runs on it");
+
   // Its wait ended: the line goes once the list is drawn again.
   sandbox.state.peers[0].upgrade_wait = null;
   sandbox.drawTrustList();

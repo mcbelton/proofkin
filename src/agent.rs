@@ -982,7 +982,10 @@ struct PullSeen {
 }
 
 impl PullSeen {
-    fn saw(&mut self, progress: &Progress) {
+    /// Takes in what `progress` says; whether the pull request or its round in progress
+    /// changed, which changes what holds its peer's upgrade off.
+    fn saw(&mut self, progress: &Progress) -> bool {
+        let before = (self.pull.clone(), self.round.clone());
         if let Some(pull) = &progress.pull {
             self.pull = Some(pull.clone());
         }
@@ -996,6 +999,7 @@ impl PullSeen {
             .as_ref()
             .and_then(|log| log.round.clone())
             .filter(|_| working && progress.pull.is_some());
+        before != (self.pull.clone(), self.round.clone())
     }
 }
 
