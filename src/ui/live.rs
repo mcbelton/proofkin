@@ -17,6 +17,16 @@ impl TaskView {
         row["folder"] = json!(folder);
         row["title"] = json!(crate::llm::title_of(&self.prompt));
         row["has_output"] = json!(self.output.is_some());
+        // Why a step failed or was cancelled, for the plan's card and graph before its output
+        // is read: its output's first line, as the page's planGraph cuts it.
+        if matches!(self.status, "failed" | "cancelled")
+            && let Some(line) = self
+                .output
+                .as_deref()
+                .and_then(|out| out.lines().map(str::trim).find(|l| !l.is_empty()))
+        {
+            row["reason"] = json!(crate::team::clip(line, 200));
+        }
         row["counts"] = json!({
             "images": self.images.len(),
             "attachments": self.attachments.len(),
@@ -437,6 +447,91 @@ mod tests {
             assert_eq!(&row["card"][field], value, "{field}: {row}");
         }
         assert!(row["card"].get("activity").is_none(), "{row}");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A failed or cancelled step's summary in `GET /api/state` says why it stopped (`reason`):
+    /// its output's first line, cut at 200 characters, without its output (#3505). From those
+    /// summaries alone the plan graph's card draws why a step failed, its model and its waits,
+    /// and a plan whose work goes on elsewhere says "Earlier, work was cancelled by you at …"
+    /// (tests/state_summaries.test.cjs, run in node).
+    #[tokio::test]
+    async fn the_plan_view_draws_why_a_step_stopped_from_the_states_summaries() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let plan = |text: &str| {
+            let body = PlanBody {
+                text: format!("retro: off\n{text}"),
+                images: Default::default(),
+            };
+            create_plan(State(s.clone()), Json(body))
+        };
+        let Json(stopped) = plan("work approve @me Do it").await.unwrap();
+        cancel_at_signoff(&s, &stopped["steps"]["work"]).await;
+        let Json(broken) = plan("build approve @me Build it").await.unwrap();
+        let failed = broken["steps"]["build"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while s.agent.approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("an open sign-off");
+        let why = format!("check test failed: {}", "the parser panicked ".repeat(15));
+        s.update_task(failed, |t| {
+            t.status = "failed";
+            t.finished_ms = Some(t.started_ms + 1000);
+            t.output = Some(format!("\n  {why}\nThe model had changed two files."));
+            let mut card = serde_json::to_value(&t.card).unwrap();
+            card["model"] = json!({ "name": "gpt-5", "from": "step", "default": false });
+            card["waits"] = json!([{ "kind": "ci", "since_ms": 5, "until_ms": 9 }]);
+            t.card = serde_json::from_value(card).unwrap();
+        });
+
+        let now = snapshot(&s).unwrap();
+        let row = |id: &Value| {
+            let id = id.as_u64().unwrap().to_string();
+            now.tasks.iter().find(|(t, _)| *t == id).unwrap().1.clone()
+        };
+        let (failed, cancelled) = (
+            row(&broken["steps"]["build"]),
+            row(&stopped["steps"]["work"]),
+        );
+        let reason = failed["reason"].as_str().unwrap();
+        assert_eq!(reason.chars().count(), 200, "{failed}");
+        assert_eq!(
+            reason,
+            format!("{}…", why.trim().chars().take(199).collect::<String>())
+        );
+        assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+        assert!(
+            cancelled["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("Cancelled by ")),
+            "{cancelled}"
+        );
+
+        let cases =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/state_summaries.test.cjs");
+        let mut node = std::process::Command::new("node")
+            .arg(&cases)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node must be installed to draw the plan view");
+        let rows = json!({ "failed": failed, "cancelled": cancelled }).to_string();
+        std::io::Write::write_all(&mut node.stdin.take().unwrap(), rows.as_bytes()).unwrap();
+        let out = node.wait_with_output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert_eq!(said.trim(), "ok");
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

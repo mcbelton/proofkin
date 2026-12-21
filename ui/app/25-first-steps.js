@@ -1864,7 +1864,8 @@ function planNode(planId, steps, plans = null) {
           : chip;
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
-  const stopStep = active ? null : steps.find((s) => s.status === "cancelled" && s.output);
+  // A step's summary says why it stopped (`reason`) before its output is read.
+  const stopStep = active ? null : steps.find((s) => s.status === "cancelled" && (s.reason ?? s.output));
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
@@ -1920,7 +1921,7 @@ function planNode(planId, steps, plans = null) {
     goesOn ? planGoesOnLine(goesOn) : null,
     el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     resumeParts.basis ?? null,
-    stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.output) : null,
+    stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.reason ?? stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,

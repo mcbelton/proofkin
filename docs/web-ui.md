@@ -2687,7 +2687,9 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
 - **`GET /api/state`'s tasks are summaries.** Each task is what its card shows: its id, title,
   state, times, the peer and folder, and the counts the card displays. A plan step keeps what
   the plan's graph, table and Timeline draw from its step card (its model and effort, waits,
-  checks, failure and where it was placed). A task's **output and prompt** and a step's
+  checks, failure and where it was placed). A failed or cancelled task says why it stopped in
+  `reason`, its output's first line cut at 200 characters, which the plan's graph and its
+  "Cancelled by …" or "Earlier, … was cancelled by …" line use. A task's **output and prompt** and a step's
   activity log are left out, and are read when the task opens, with `GET /api/tasks/{id}`, which
   needs the page's token as the rest of the API does. The page reads it once per opening. With
   500 tasks in the performance fixture, the summaries weigh under 300 KB. On refresh the
