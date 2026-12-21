@@ -119,6 +119,7 @@ mod step_clock;
 pub(crate) mod superseded;
 #[cfg(test)]
 mod testing;
+mod upgrade_rounds;
 pub mod waits;
 
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};

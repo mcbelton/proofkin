@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "UPG-HOLDS-KEPT-END-2898",
+      "area": "network",
+      "claim": "After the boss restarts, a hold on a peer's upgrade kept from before goes once the boss rejoins its step and sees it run another round of its pull request, or wait between rounds, though another of the boss's tasks keeps the peer busy; while the step hasn't named its pull request again the kept round stays.",
+      "tests": [
+        "lib::agent::peer_upgrade::a_kept_hold_goes_once_its_rejoined_step_says_it_ended"
+      ]
+    },
+    {
+      "id": "UPG-HOLDS-REFRESH-2898",
+      "area": "network",
+      "claim": "A pull request step's round starting or ending on a peer refreshes the peer's card and Settings at once, so what holds its upgrade off is current without another change to the peer; the same progress again refreshes nothing.",
+      "tests": [
+        "lib::agent::peer_upgrade::a_round_starting_or_ending_on_a_peer_refreshes_what_holds_its_upgrade"
+      ]
+    },
+    {
+      "id": "CI-QUEUED-PER-PULL-2898",
+      "area": "github",
+      "claim": "The note that counts how many times a pull request step queued its host's CI again on a head keeps a count per pull request, so two pull requests with the same head don't share their two automatic starts.",
+      "tests": [
+        "lib::github::git::each_pull_request_keeps_its_own_ci_queue_count_on_a_shared_head"
+      ]
+    },
+    {
+      "id": "UPG-ROUND-DRAIN-LIMITS-2898",
+      "area": "network",
+      "claim": "A round that merges its base into its branch finishes on its peer before its step is handed on; a step that stays says why on its card until it is no longer handed on; and a step handed on from a peer waiting to upgrade, placed again, still goes only to a member that pushes with the repository's own account and doesn't wait to upgrade.",
+      "tests": [
+        "lib::plan::upgrade_rounds::a_round_merging_its_base_finishes_before_its_step_is_handed_on",
+        "lib::plan::upgrade_rounds::why_rounds_stay_is_kept_on_the_card_until_the_step_is_no_longer_handed_on",
+        "lib::plan::upgrade_rounds::a_step_handed_on_from_a_waiting_peer_keeps_its_limits_when_placed_again"
+      ]
+    },
+    {
+      "id": "AZURE-REPO-CHECK-2898",
+      "area": "github",
+      "claim": "A folder linked to a repository on Azure Repos is checked through the Azure CLI with the account it was connected to, as its pushes take, so a pull request round of a peer waiting to upgrade can go to its agent; one connected to no account says so and passes no check.",
+      "tests": [
+        "lib::github_policy::an_azure_repository_is_checked_with_its_connected_account_through_az"
+      ]
+    }
+  ]
+}

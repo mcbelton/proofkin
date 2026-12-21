@@ -161,8 +161,14 @@ one release, not two, and the feeds say **worker will upgrade to v0.53.0 when id
 of v0.52.0)**. If another boss had asked for v0.52.0, its feed says its request was
 replaced. A request for the same or an older release is refused as before (**this agent
 already has an upgrade request**). The boss's request keeps the time of the first one, and
-the peer's card says how long it has waited (**upgrading to v0.53.0 when idle · waited
-1 h 5 min**).
+the peer's card says how long it has waited (**waiting 1 h 5 min to upgrade to v0.53.0 when
+idle**). That start time survives the boss's restart (#2898): the wait doesn't begin again
+from zero, so the drain time below counts from the first request.
+
+The peer's card, and **Settings › Peers**, also say what holds the upgrade, for example
+**waiting 3 h to upgrade to v0.56.24: step `review` of plan 2558 runs on it**. What can
+still hold it is a step's own run, or a pull request round in progress; a pull request step
+between its looks doesn't.
 
 <a id="upgrade-waits-for-results"></a>
 
@@ -201,6 +207,39 @@ the feed says so once, and a squad whose only members drain waits, saying why. T
 ends when the peer upgrades or its request ends. Change the time with
 `proofkin plans upgrade-drain <minutes> --profile boss`, or turn draining off with
 `proofkin plans upgrade-drain off --profile boss`.
+
+The boss keeps each wait in `peer-upgrades.json` in its profile, so a restart of the boss
+neither resets how long the peer has waited nor starts its drain hour again. It also keeps
+what holds the upgrade off (#2898): each of its plan steps the peer runs (plan and step),
+and each of its pull request steps' rounds in progress there (the pull request and the
+round, such as "review round 1 of 3"); a pull request step between its looks holds nothing.
+A hold kept from before the restart stays until the boss sees it end, sees its step or pull
+request again holding by something else (another round, or none between its looks), or
+until the peer says it runs none of the boss's tasks. The page's peer state shows them as the
+`upgrade_wait`'s `since` (Unix seconds) and `holds`, and the peer's card and its row in
+Settings › Peers say them in words: **waiting 3 h to upgrade to v0.56.24: step review of
+plan 2558 runs on it**. A round names its pull request (**review round 1 of 3 of pull
+request #42**), and several holds are all listed (**… and step build run on it**).
+
+A peer whose pull requests' rounds come one after another may never be between rounds.
+Once its request has waited 3 hours (from the wait's `since`), the boss hands each of its
+squad pull request steps to another member of the step's squad, round and all (#2898): the
+peer stops the round in progress and hands on what it changed and hadn't committed, and
+its model's answer, as when its owner moves the step (#1670), and the member it goes to
+goes on from there. The round leaves the peer's `holds` as the boss asks it to stop, so
+once its rounds are gone it upgrades. The boss gives a round only to a member that pushed
+to the step's folder's repository with that repository's own account (see
+[Repository accounts](repository-accounts.md); on Azure Repos its agent checks the account the
+repository was connected to through the Azure CLI); a member that can't push, hasn't said, or
+checked with another account (an older release) never gets one, and nor does a member that
+waits to upgrade too. With no such member online, the rounds stay on the peer and the step's
+card says why. Steps named for the peer (`@worker`) stay. A round that merges the pull
+request's base branch in, or resolves the conflicts that merge brought, finishes on the peer
+first, and the step moves once it is back between rounds or in a review or CI-fix round. The feed
+says once that the peer's rounds go to other members, and the page's `upgrade_wait` shows
+`rounds_drain`.
+Change the time with `proofkin plans upgrade-round-drain <minutes> --profile boss`, or
+turn it off with `proofkin plans upgrade-round-drain off --profile boss`.
 
 **Upgrade now** on the card, offered when the peer lets this boss control it, does what
 `proofkin --upgrade` does on the peer, after asking: the peer stops the tasks it runs for

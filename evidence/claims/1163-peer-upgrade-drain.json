@@ -23,7 +23,7 @@
     {
       "id": "PEER-UPGRADE-NOW-1163",
       "area": "peer upgrades",
-      "claim": "A peer card says how long an upgrade request has waited and, while the peer drains, \"draining to upgrade to vX · N steps left\". Upgrade now, offered only for a peer that lets the boss control it, asks first, then asks the peer to stop its tasks for peers and install the boss's release at once; the boss can't ask without control permission, and the peer installs without waiting for an idle moment.",
+      "claim": "A peer card says how long an upgrade request has waited, what holds it (#2898: \"waiting 3 h to upgrade to vX: step review of plan 2558 runs on it\", each pull request round by its pull request, all of them listed) and, while the peer drains, \"draining to upgrade to vX · N steps left\". Upgrade now, offered only for a peer that lets the boss control it, asks first, then asks the peer to stop its tasks for peers and install the boss's release at once; the boss can't ask without control permission, and the peer installs without waiting for an idle moment.",
       "tests": [
         "ui::peer_cards_say_how_long_an_upgrade_waited_and_offer_upgrade_now_with_control",
         "upgrade::upgrade_now_needs_control_permission_and_installs_at_once"

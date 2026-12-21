@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "UPG-WAIT-KEPT-2898",
+      "area": "network",
+      "claim": "A boss keeps a peer's upgrade wait across its own restart: the wait keeps its start time, and what holds the upgrade off (each of the boss's plan steps the peer runs, by plan and step, and each of its pull request steps' rounds in progress there, by pull request and round) stays until the boss sees it end or the peer says it runs none of the boss's tasks. A pull request step between its looks holds nothing, and a round the boss sees end is let go. The peer state's upgrade_wait shows them as since and holds.",
+      "tests": [
+        "lib::agent::peer_upgrade::an_upgrade_wait_keeps_its_start_and_what_holds_it_across_the_boss_restart"
+      ]
+    },
+    {
+      "id": "UPG-WAIT-SHOWN-2898",
+      "area": "network",
+      "claim": "The peer's card and Settings › Peers say, while a peer waits to upgrade, how long it has waited and what holds it, in plain words: each plan step by its plan (\"step review of plan 2558 runs on it\") and each pull request round by its round and pull request, all of them listed, with no raw upgrade_wait fields. A draining peer's wait is marked, and an offline peer or one whose wait ended has no such line.",
+      "tests": [
+        "ui::peer_cards_say_how_long_an_upgrade_waited_and_offer_upgrade_now_with_control",
+        "ui::settings_peers_say_how_long_a_peer_waited_to_upgrade_and_what_holds_it"
+      ]
+    }
+  ]
+}

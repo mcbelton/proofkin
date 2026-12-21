@@ -23999,6 +23999,15 @@ fn settings_show_each_settings_last_change_and_restore_its_previous_value() {
     settings_cases("history");
 }
 
+/// Issue #2898: Settings › Peers says, for each connected peer waiting to upgrade, how long it
+/// has waited and what holds it: each step by its plan and each pull request round by its pull
+/// request, all listed in words, a draining peer's wait marked; an offline peer, or one whose
+/// wait ended, has no such line (tests/settings.test.cjs upgrades).
+#[test]
+fn settings_peers_say_how_long_a_peer_waited_to_upgrade_and_what_holds_it() {
+    settings_cases("upgrades");
+}
+
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on
 /// ui/app.js's own functions.
 fn peer_approval_ui_cases(part: &str) {

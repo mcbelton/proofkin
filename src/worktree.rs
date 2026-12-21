@@ -36,6 +36,10 @@ pub const NOTES_REF: &str = "proofkin";
 // Local bookkeeping for resuming a PR step. Not part of its signed proof or pushed notes.
 pub(crate) const PR_UPDATES_REF: &str = "proofkin-pr-updates";
 
+// Local bookkeeping too: how many times in a row a PR step queued its host's CI again on a
+// head (#2898), which leaves no commit to read back after a restart.
+pub(crate) const CI_QUEUED_REF: &str = "proofkin-ci-queued";
+
 type GitLock = Mutex<()>;
 
 /// Worktree creation and notes share a lock only when they use the same Git directory.

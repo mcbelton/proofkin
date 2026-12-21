@@ -574,6 +574,106 @@ impl GithubCredentials {
         Ok((commit, recorded.err().map(|error| format!("{error:#}"))))
     }
 
+    /// How many empty commits that start CI again (#1367) end task branch `branch` at `head`
+    /// in a row: each has its parent's tree, one parent, and `subject` as its message's first
+    /// line. A pull request step reads back those it pushed before its agent restarted
+    /// (#2898). The branch is fetched first when the clone doesn't have `head`.
+    pub(crate) async fn ci_restart_commits(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        subject: &str,
+    ) -> Result<u32> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let dir = Some(repo.path.as_path());
+        let object = format!("{head}^{{commit}}");
+        if self.git(dir, &["cat-file", "-e", &object]).await.is_err() {
+            self.fetch_pr_branch(repo, branch).await?;
+        }
+        // An owner's Run CI again adds to the step's own two: twenty is plenty to count.
+        let log = self
+            .git(
+                dir,
+                &[
+                    "log",
+                    "--first-parent",
+                    "-n",
+                    "21",
+                    "--format=%H%x1f%T%x1f%P%x1f%s",
+                    head,
+                ],
+            )
+            .await?;
+        let commits: Vec<Vec<&str>> = log
+            .lines()
+            .map(|line| line.split('\x1f').collect())
+            .collect();
+        let mut pushed = 0;
+        for pair in commits.windows(2) {
+            let (commit, parent) = (&pair[0], &pair[1]);
+            let empty = commit.len() == 4
+                && commit[3] == subject
+                && Some(&commit[2]) == parent.first()
+                && commit.get(1) == parent.get(1);
+            if !empty {
+                break;
+            }
+            pushed += 1;
+        }
+        Ok(pushed)
+    }
+
+    /// Notes in the clone that a pull request step queued its host's CI again on `head` for
+    /// pull request `number` `times` times in a row (#1396): that leaves no commit, so a step
+    /// whose agent restarted reads it back with [`Self::ci_queued`] (#2898). The note keeps a
+    /// count for each pull request with this head, as its host queues each one's CI apart.
+    pub(crate) async fn record_ci_queued(
+        &self,
+        repo: &Repo,
+        head: &str,
+        number: u64,
+        times: u32,
+    ) -> Result<()> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let before =
+            crate::worktree::read_note_under(&repo.path, crate::worktree::CI_QUEUED_REF, head)
+                .await?;
+        let note = ci_queued_note(before.as_deref().unwrap_or(""), number, times);
+        let name = format!("user.name={}", self.user);
+        let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
+        let notes = format!("--ref={}", crate::worktree::CI_QUEUED_REF);
+        self.git(
+            Some(repo.path.as_path()),
+            &[
+                "-c", &name, "-c", &email, "notes", &notes, "add", "-f", "-m", &note, head,
+            ],
+        )
+        .await
+        .map(drop)
+    }
+
+    /// How many times in a row a pull request step queued its host's CI again on `head` for
+    /// pull request `number`, as [`Self::record_ci_queued`] noted it; none if it noted none.
+    pub(crate) async fn ci_queued(
+        &self,
+        repo: &Repo,
+        head: &str,
+        number: u64,
+    ) -> Result<Option<u32>> {
+        if !full_commit_id(head) {
+            bail!("the pull request's head isn't a full commit ID");
+        }
+        let note =
+            crate::worktree::read_note_under(&repo.path, crate::worktree::CI_QUEUED_REF, head)
+                .await?;
+        Ok(note.and_then(|note| ci_queued_of(&note, number)))
+    }
+
     /// Deletes task branch `branch`: on GitHub first (if it was pushed), then in the
     /// clone, so a failure leaves it listed to try again.
     pub async fn delete_branch(&self, repo: &Repo, branch: &str) -> Result<()> {
@@ -823,9 +923,51 @@ pub(crate) fn first_line(e: &anyhow::Error) -> String {
     cut
 }
 
+/// A head's CI-queues note (#2898): one `<pull request> <times>` line for each pull request
+/// whose CI a step queued again on it.
+fn ci_queued_lines(note: &str) -> impl Iterator<Item = (u64, u32)> + '_ {
+    note.lines().filter_map(|line| {
+        let (number, times) = line.trim().split_once(' ')?;
+        Some((number.parse().ok()?, times.trim().parse().ok()?))
+    })
+}
+
+/// `note` with pull request `number`'s count set to `times`, the others' kept.
+fn ci_queued_note(note: &str, number: u64, times: u32) -> String {
+    let mut counts: Vec<(u64, u32)> = ci_queued_lines(note)
+        .filter(|(pull, _)| *pull != number)
+        .collect();
+    counts.push((number, times));
+    counts.sort();
+    counts
+        .iter()
+        .map(|(pull, times)| format!("{pull} {times}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Pull request `number`'s count in `note`, if it has one.
+fn ci_queued_of(note: &str, number: u64) -> Option<u32> {
+    ci_queued_lines(note).find_map(|(pull, times)| (pull == number).then_some(times))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2898: two pull requests with the same head, such as two onto different base
+    /// branches, each keep their own count of CI queued again in the head's note.
+    #[test]
+    fn each_pull_request_keeps_its_own_ci_queue_count_on_a_shared_head() {
+        let note = ci_queued_note("", 7, 2);
+        let note = ci_queued_note(&note, 9, 1);
+        assert_eq!(ci_queued_of(&note, 7), Some(2));
+        assert_eq!(ci_queued_of(&note, 9), Some(1));
+        assert_eq!(ci_queued_of(&note, 8), None);
+        let note = ci_queued_note(&note, 9, 2);
+        assert_eq!(note, "7 2\n9 2");
+        assert_eq!(ci_queued_of("2\n", 7), None, "a count with no pull request");
+    }
 
     /// Issue #2523: git run with an account's token (a clone's fast-forward, a push) runs none
     /// of the clone's hooks, where plain git in the same clone runs them.

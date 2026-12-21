@@ -676,6 +676,7 @@ impl Inner {
     /// What `peer` says of task `task_id`, which this agent gave it: for the task's
     /// [`super::Delegation`], and whether it waits in `peer`'s queue (#1839).
     pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, mut progress: Progress) {
+        let mut holds_changed = false;
         if let Some(task) = self.pending.lock().unwrap().get_mut(&task_id)
             && task.peer == peer
             && let Some(tx) = &task.progress
@@ -683,6 +684,8 @@ impl Inner {
             // A step sent to it again reached it (#3219).
             task.outages.reached = true;
             task.queued = progress.phase == Phase::Queued;
+            // What holds its peer's upgrade off: its pull request's round in progress (#2898).
+            holds_changed = task.pull.saw(&progress);
             // Only a question's answer reports its tool calls (#2757), and only as counts.
             let question = matches!(
                 &task.request,
@@ -693,6 +696,11 @@ impl Inner {
                 .filter(|_| question)
                 .map(crate::tool_progress::ToolSummary::checked);
             let _ = tx.send(progress);
+        }
+        // Its peer's card and Settings show what holds its upgrade off now, without waiting
+        // for an unrelated change to the peer (#2898).
+        if holds_changed {
+            let _ = self.events.send(Event::PeerBusy { id: peer });
         }
     }
 

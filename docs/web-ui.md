@@ -171,7 +171,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   what the peer is doing stays in the badge beside its name. It says e.g. "going offline
   when idle · 1 step left" while draining, and "offline at your request" afterward (or
   "offline (standby)" otherwise). **Offline now…** asks before stopping the named
-  steps. The feed reports requests' outcomes and pauses or resumes that peers announce.
+  steps. A peer waiting to upgrade says how long it has waited and what holds it (**waiting
+  3 h to upgrade to v0.56.24: step `review` of plan 2558 runs on it**), on its card and in
+  **Settings › Peers**. The feed reports requests' outcomes and pauses or resumes that peers announce.
   The machine line names the peers that share the peer's machine and the tasks and checks
   running there, or waiting for a slot, with every count in its tooltip. A long description
   shows two lines, with **More**.

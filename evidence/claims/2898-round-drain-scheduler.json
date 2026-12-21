@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UPG-ROUND-DRAIN-SCHEDULER-2898",
+      "area": "network",
+      "claim": "In a running plan, a squad pull request step whose peer has waited past the round drain time to upgrade, in the middle of a review round, moves to another member of its squad that pushes with the repository's own account: the step's card says it moved to that member because its peer has waited to upgrade, the member's round goes on from what the peer's round changed and hadn't committed and replies to the review thread, and the peer, its round gone, upgrades.",
+      "tests": [
+        "pull_reviews::a_drained_peers_round_goes_with_its_kept_work_to_a_squad_member_and_the_peer_upgrades"
+      ]
+    }
+  ]
+}

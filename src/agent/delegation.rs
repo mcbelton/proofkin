@@ -182,6 +182,14 @@ impl CancelOnDrop {
             .get(&self.peer)
             .is_some_and(|peer| peer.tx.send(message).is_ok())
     }
+
+    /// Its requester stopped it to hand it on (#1600): it holds its peer's upgrade off no more
+    /// (#2898).
+    fn handing_on(&self) {
+        if let Some(task) = self.inner.pending.lock().unwrap().get_mut(&self.task_id) {
+            task.pull.handed = true;
+        }
+    }
 }
 
 impl Drop for CancelOnDrop {
@@ -494,6 +502,7 @@ impl Delegation {
                     if !self.guard.send_to_peer(cancel) {
                         break Ok(Err("its peer isn't connected".to_owned()));
                     }
+                    self.guard.handing_on();
                     pause = None;
                     handing = Some(Box::pin(tokio::time::sleep(HANDOVER_WAIT)));
                 }
@@ -734,6 +743,7 @@ impl Agent {
                 rejoining: false,
                 queued: false,
                 outages: Default::default(),
+                pull: Default::default(),
             },
         );
         if handle.tx.send(request).is_err() {
@@ -849,6 +859,7 @@ impl Agent {
                 rejoining,
                 queued: false,
                 outages: Default::default(),
+                pull: Default::default(),
             },
         );
         if let Some(handle) = handle {

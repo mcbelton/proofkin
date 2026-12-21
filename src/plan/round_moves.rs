@@ -285,6 +285,10 @@ impl RoundWaits {
 pub(super) struct RoundMember {
     pub(super) squad: String,
     pub(super) peer: String,
+    /// The peer waiting to upgrade the step was handed on from (#2898): placed, it goes to
+    /// none of the members its rounds may not go to (see
+    /// [`super::upgrade_rounds::drain_left_out`]), whether to this member or another.
+    pub(super) drained_from: Option<String>,
 }
 
 impl RoundMember {
@@ -1068,6 +1072,7 @@ mod tests {
         let member = RoundMember {
             squad: "devboxes".into(),
             peer: "w3".into(),
+            drained_from: None,
         };
         let step = ship();
         let to = member.step(&step).map(|step| step.target);

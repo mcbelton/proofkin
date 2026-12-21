@@ -268,6 +268,9 @@ pub(super) struct Upgrades {
     pending: Arc<Mutex<Option<Pending>>>,
     /// How long a peer's upgrade request waits before this boss drains the peer.
     drain_after: Mutex<Option<Duration>>,
+    /// How long a peer's upgrade request waits, from its first ask, before this boss hands the
+    /// peer's pull request rounds to other members of their squads (#2898).
+    round_drain_after: Mutex<Option<Duration>>,
     attempts: Mutex<Attempts>,
     runtime: Handle,
     pub(super) restarting: watch::Sender<bool>,
@@ -325,10 +328,61 @@ pub struct UpgradeWait {
     pub since: u64,
     /// It waited past the drain time: no new squad, `#any` or fallback step goes to it.
     pub draining: bool,
+    /// It waited past the round drain time (#2898): its pull request rounds go to other
+    /// members of their squads that can push with their repositories' own accounts.
+    pub rounds: bool,
     /// It stops its tasks to upgrade now.
     pub now: bool,
     /// It is idle and installing the release.
     pub installing: bool,
+    /// What holds it off, as this boss sees it (#2898): its steps on the peer, and its pull
+    /// request steps' rounds in progress there. Kept with the wait across this boss's
+    /// restart.
+    pub holds: Vec<HeldBy>,
+}
+
+/// What holds a peer's upgrade off, as the boss that asked for it sees it (#2898).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeldBy {
+    /// A plan step of this boss's that runs on the peer.
+    Step {
+        /// Its run's plan ID (none: a run without one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<u64>,
+        step: String,
+    },
+    /// A maintenance round in progress of a pull request step of this boss's: between its
+    /// looks at its pull request, the step holds nothing (#2782).
+    Round {
+        pull_request: u64,
+        url: String,
+        /// The round, as the peer names it ("review round 1 of 3").
+        round: String,
+    },
+}
+
+impl HeldBy {
+    /// What it holds by, whatever its round: its step, or its pull request.
+    fn of(&self) -> String {
+        match self {
+            Self::Step { plan, step } => step_key(*plan, step),
+            Self::Round { url, .. } => format!("pull:{url}"),
+        }
+    }
+}
+
+fn step_key(plan: Option<u64>, step: &str) -> String {
+    format!("step:{plan:?}:{step}")
+}
+
+/// What holds a peer's upgrade off now, as this boss sees it (#2898): `live`, and what it
+/// knows of the steps and pull requests it sees the peer run, holding or not (`known`, see
+/// [`HeldBy::of`]).
+#[derive(Debug, Default)]
+struct PeerHolds {
+    live: Vec<HeldBy>,
+    known: HashSet<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -384,9 +438,44 @@ struct Asked {
     /// The feed said the peer drains.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     drain_noted: bool,
+    /// The feed said its pull request rounds go to other members (#2898).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    round_drain_noted: bool,
+    /// What holds it off (#2898), kept across this boss's restart: one held before it stays
+    /// until this boss sees it end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holds: Vec<HeldBy>,
+    /// The holds this boss saw itself since it started: once one of them ends, it is let go.
+    #[serde(skip)]
+    seen: HashSet<HeldBy>,
     /// Which time this boss asks again after "try again" refusals (none: the first ask).
     #[serde(skip)]
     retry: u32,
+}
+
+impl Asked {
+    /// Takes in what holds the peer's upgrade off now, `now`, as this boss sees it: the holds
+    /// it saw end are let go, and those kept from before its restart stay until it sees them
+    /// end, or what they hold by say more now (its step or pull request, rejoined, runs
+    /// another round or none), or until the peer says it runs none of this boss's tasks
+    /// (`idle`) (#2898). Whether the holds changed.
+    fn hold(&mut self, now: &PeerHolds, idle: bool) -> bool {
+        let live = now.live.as_slice();
+        let before = self.holds.len();
+        let seen = &self.seen;
+        self.holds.retain(|held| {
+            live.contains(held) || !(idle || seen.contains(held) || now.known.contains(&held.of()))
+        });
+        let mut changed = self.holds.len() != before;
+        for held in live {
+            if !self.holds.contains(held) {
+                self.holds.push(held.clone());
+                changed = true;
+            }
+            self.seen.insert(held.clone());
+        }
+        changed
+    }
 }
 
 impl Attempts {
@@ -440,6 +529,10 @@ impl Upgrades {
             .map_or(Some(crate::profile::DEFAULT_UPGRADE_DRAIN), |profile| {
                 profile.config.upgrade_drain()
             });
+        let round_drain_after = profile.as_ref().map_or(
+            Some(crate::profile::DEFAULT_UPGRADE_ROUND_DRAIN),
+            |profile| profile.config.upgrade_round_drain(),
+        );
         Self {
             version,
             profile,
@@ -448,6 +541,7 @@ impl Upgrades {
             active: Arc::default(),
             pending: Arc::default(),
             drain_after: Mutex::new(drain_after),
+            round_drain_after: Mutex::new(round_drain_after),
             attempts: Mutex::new(attempts),
             runtime: Handle::current(),
             restarting: watch::Sender::new(false),
@@ -649,6 +743,25 @@ impl Agent {
     /// profile's setting says otherwise.
     pub fn set_upgrade_drain(&self, after: Option<Duration>) {
         *self.inner.upgrades.drain_after.lock().unwrap() = after;
+    }
+
+    /// [`Agent::upgrade_waits`], by peer name (#2898): those whose wait is past the round drain
+    /// time ([`UpgradeWait::rounds`]) hand their pull request rounds to other members of their
+    /// squads, and no round goes to one that waits.
+    pub fn upgrade_waits_by_name(&self) -> HashMap<String, UpgradeWait> {
+        let waits = self.inner.upgrade_waits();
+        let peers = self.inner.peers.lock().unwrap();
+        waits
+            .into_iter()
+            .filter_map(|(id, wait)| Some((peers.get(&id)?.name.clone(), wait)))
+            .collect()
+    }
+
+    /// Hands the pull request rounds of a peer whose upgrade request waited `after` to other
+    /// members of their squads (never with `None`), until its profile's setting says otherwise
+    /// (#2898).
+    pub fn set_upgrade_round_drain(&self, after: Option<Duration>) {
+        *self.inner.upgrades.round_drain_after.lock().unwrap() = after;
     }
 
     /// Ask through the running profile's connections, including without a web UI.
@@ -904,6 +1017,12 @@ impl Inner {
         if attempts.history.len() > HISTORY_LIMIT {
             attempts.history.pop_front();
         }
+        self.save_attempts(attempts);
+        let _ = self.events.send(Event::PeerUpgrade(activity));
+    }
+
+    /// Keeps `attempts` in the profile, for this agent's restart.
+    fn save_attempts(&self, attempts: &Attempts) {
         if let Some(profile) = &self.upgrades.profile {
             let saved = serde_json::to_vec(attempts)
                 .map_err(anyhow::Error::from)
@@ -914,7 +1033,6 @@ impl Inner {
                 eprintln!("could not keep the peer upgrade feed: {error:#}");
             }
         }
-        let _ = self.events.send(Event::PeerUpgrade(activity));
     }
 
     pub(super) fn allows_peer_upgrade(&self, id: &EndpointId) -> bool {
@@ -1037,10 +1155,16 @@ impl Inner {
             }
             return Ok(());
         }
-        // A request the peer is waiting on: a newer one replaces it there and keeps its wait.
+        // A request the peer is waiting on: a newer one replaces it there and keeps its wait,
+        // and what holds it (#2898).
         let waiting = earlier
             .filter(|a| a.phase.is_some())
             .map(|a| (a.requested, a.since.unwrap_or(a.at), a.drain_noted));
+        let (holds, seen) = earlier
+            .filter(|a| a.phase.is_some())
+            .map(|a| (a.holds.clone(), a.seen.clone()))
+            .unwrap_or_default();
+        let round_drain_noted = earlier.is_some_and(|a| a.phase.is_some() && a.round_drain_noted);
         let request_id = uuid::Uuid::new_v4().as_u64_pair().0;
         let message = if now {
             Message::UpgradeNow {
@@ -1070,6 +1194,9 @@ impl Inner {
                 since: Some(waiting.map_or(at, |(_, since, _)| since)),
                 now,
                 drain_noted: waiting.is_some_and(|(_, _, noted)| noted),
+                round_drain_noted,
+                holds,
+                seen,
                 retry,
             },
         );
@@ -1098,13 +1225,65 @@ impl Inner {
         Ok(())
     }
 
+    /// What holds each peer's upgrade off, as this boss sees it (#2898): its plan steps the
+    /// peer runs, but of a pull request step only its round in progress, as between its
+    /// looks it holds no work there (#2782); and what it knows of each step and pull request
+    /// it sees there, holding or not.
+    fn upgrade_holds(&self) -> HashMap<EndpointId, PeerHolds> {
+        let mut holds: HashMap<EndpointId, PeerHolds> = HashMap::new();
+        for task in self.pending.lock().unwrap().values() {
+            let Some(Message::TaskRequest {
+                origin: Some(origin),
+                ..
+            }) = &task.request
+            else {
+                continue;
+            };
+            let Some(step) = &origin.step else {
+                continue;
+            };
+            let peer = holds.entry(task.peer).or_default();
+            peer.known.insert(step_key(origin.plan, step));
+            if let Some(pull) = &task.pull.pull {
+                peer.known.insert(format!("pull:{}", pull.url));
+            }
+            // A round handed on to another member holds it off no more (#2898).
+            if task.pull.handed {
+                continue;
+            }
+            let held = match (&task.pull.pull, &task.pull.round) {
+                (Some(pull), Some(round)) => HeldBy::Round {
+                    pull_request: pull.number,
+                    url: pull.url.clone(),
+                    round: round.clone(),
+                },
+                (Some(_), None) => continue,
+                (None, _) => HeldBy::Step {
+                    plan: origin.plan,
+                    step: step.clone(),
+                },
+            };
+            if !peer.live.contains(&held) {
+                peer.live.push(held);
+            }
+        }
+        for peer in holds.values_mut() {
+            peer.live.sort();
+        }
+        holds
+    }
+
     fn upgrade_waits(&self) -> HashMap<EndpointId, UpgradeWait> {
         let drain = *self.upgrades.drain_after.lock().unwrap();
+        let round_drain = *self.upgrades.round_drain_after.lock().unwrap();
+        let live = self.upgrade_holds();
         let peers = self.peers.lock().unwrap();
         let mut attempts = self.upgrades.attempts.lock().unwrap();
         let now = crate::runs::unix_now();
         let mut waits = HashMap::new();
         let mut draining = Vec::new();
+        let mut round_draining = Vec::new();
+        let mut held = false;
         for (id, peer) in peers.iter() {
             let Some(observed) = peer.version.as_deref().and_then(version) else {
                 continue;
@@ -1115,16 +1294,23 @@ impl Inner {
             };
             let Some(phase) = asked
                 .phase
-                .as_ref()
+                .clone()
                 .filter(|_| asked.observed == observed && attempts.pending(*id, asked))
             else {
                 continue;
             };
+            let asked = attempts.asked.get_mut(&endpoint).expect("asked");
+            let idle = peer.load.is_some_and(|load| load.yours == 0);
+            held |= asked.hold(live.get(id).unwrap_or(&PeerHolds::default()), idle);
             let since = asked.since.unwrap_or(asked.at);
             let waited = now.saturating_sub(since);
             let drains = drain.is_some_and(|after| waited >= after.as_secs());
             if drains && !asked.drain_noted {
-                draining.push((endpoint, peer.name.clone(), asked.requested, waited));
+                draining.push((endpoint.clone(), peer.name.clone(), asked.requested, waited));
+            }
+            let rounds = round_drain.is_some_and(|after| waited >= after.as_secs());
+            if rounds && !asked.round_drain_noted {
+                round_draining.push((endpoint, peer.name.clone(), asked.requested, waited));
             }
             waits.insert(
                 *id,
@@ -1132,10 +1318,15 @@ impl Inner {
                     version: asked.requested.to_string(),
                     since,
                     draining: drains,
+                    rounds,
                     now: matches!(phase, UpgradeStatus::Waiting { now: true, .. }),
                     installing: !matches!(phase, UpgradeStatus::Waiting { .. }),
+                    holds: asked.holds.clone(),
                 },
             );
+        }
+        if held && draining.is_empty() && round_draining.is_empty() {
+            self.save_attempts(&attempts);
         }
         for (endpoint, name, requested, waited) in draining {
             if let Some(asked) = attempts.asked.get_mut(&endpoint) {
@@ -1146,6 +1337,21 @@ impl Inner {
                 false,
                 format!(
                     "{name} has waited {} to upgrade to v{requested} when idle, so it drains: no new squad, #any or fallback steps go to it until it upgrades",
+                    waited_text(waited)
+                ),
+            );
+        }
+        for (endpoint, name, requested, waited) in round_draining {
+            if let Some(asked) = attempts.asked.get_mut(&endpoint) {
+                asked.round_drain_noted = true;
+            }
+            self.note_upgrade(
+                &mut attempts,
+                false,
+                format!(
+                    "{name} has waited {} to upgrade to v{requested}, so its pull request rounds \
+                     go to other members of their squads that can push with the repository's \
+                     own account",
                     waited_text(waited)
                 ),
             );
@@ -1851,6 +2057,8 @@ impl Inner {
             let automatic = config.as_ref().is_ok_and(|p| p.config.upgrade_peers);
             if let Ok(saved) = &config {
                 *self.upgrades.drain_after.lock().unwrap() = saved.config.upgrade_drain();
+                *self.upgrades.round_drain_after.lock().unwrap() =
+                    saved.config.upgrade_round_drain();
                 if saved.config.plan_model_refusal_minutes.is_some() {
                     *self.model_refusal_wait.lock().unwrap() = saved.config.model_refusal_wait();
                 }
@@ -1947,7 +2155,9 @@ fn order(status: &UpgradeStatus) -> u8 {
 }
 
 /// How long an upgrade request has waited, in the feed's words.
-fn waited_text(secs: u64) -> String {
+/// How long something waited, as the feed and a step's card say it: "less than a minute",
+/// "25 min", "3 h", "3 h 10 min".
+pub(crate) fn waited_text(secs: u64) -> String {
     let minutes = secs / 60;
     match (minutes / 60, minutes % 60) {
         (0, 0) => "less than a minute".into(),
@@ -2224,6 +2434,454 @@ mod tests {
             feed.last().map(|note| note.text.as_str()),
             Some("worker will upgrade to v0.40.0 when idle"),
         );
+        boss.shutdown().await;
+    }
+
+    /// Issue #2898: a peer waits to upgrade, held by the boss's plan step on it and by a pull
+    /// request step's review round in progress there. The boss restarts: the wait keeps its
+    /// start and both holds, though the new boss has rejoined none of its tasks yet. A round
+    /// the boss sees end is let go; holds from before the restart go once the peer says it
+    /// runs none of the boss's tasks.
+    #[tokio::test]
+    async fn an_upgrade_wait_keeps_its_start_and_what_holds_it_across_the_boss_restart() {
+        use crate::llm::{LlmTask, Provider};
+        use crate::protocol::{Origin, Phase, Progress, Waiting};
+        use crate::pulls::retry::PullRef;
+        use crate::step_activity::RoundLog;
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let boss_config = || {
+            let mut config = crate::agent::tests::local_peer("boss");
+            config.version = "0.40.0".into();
+            config.upgrade_profile = Some(profile.clone());
+            config
+        };
+        let worker = SecretKey::generate().public();
+        let connect = |boss: &Agent| {
+            let sent = crate::agent::connections::tests::connected_peer(boss, worker, 1);
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&worker).unwrap();
+            handle.name = "worker".into();
+            handle.version = Some("0.39.0".into());
+            handle.can_upgrade = true;
+            sent
+        };
+        let origin = |step: &str| Origin {
+            run: Some("20261209-run".into()),
+            plan: Some(2558),
+            step: Some(step.into()),
+            task: None,
+            repair: None,
+        };
+        let pull = PullRef {
+            number: 42,
+            url: "https://github.com/o/r/pull/42".into(),
+        };
+        let round = |name: Option<&str>, waiting: Option<Waiting>| {
+            let mut progress = Progress::new(Phase::PullRequest, "following its pull request");
+            progress.pull = Some(pull.clone());
+            progress.waiting = waiting;
+            progress.log = Some(Box::new(RoundLog {
+                round: name.map(Into::into),
+                ..Default::default()
+            }));
+            progress
+        };
+        let step = HeldBy::Step {
+            plan: Some(2558),
+            step: "review".into(),
+        };
+        let held_round = |name: &str| HeldBy::Round {
+            pull_request: 42,
+            url: pull.url.clone(),
+            round: name.into(),
+        };
+
+        let (boss, _events) = Agent::bind(boss_config()).await.unwrap();
+        let mut sent = connect(&boss);
+        let task = |step: &str| LlmTask::new(Provider::Copilot, step);
+        let _review = boss
+            .send_task(worker, task("review"), Some(origin("review")))
+            .unwrap();
+        let ship = boss
+            .send_task(worker, task("ship"), Some(origin("ship")))
+            .unwrap();
+        boss.request_peer_upgrade("worker").unwrap();
+        let request_id = loop {
+            if let Message::UpgradeRequest { request_id, .. } = sent.recv().await.unwrap() {
+                break request_id;
+            }
+        };
+        boss.inner.upgrade_status(
+            worker,
+            request_id,
+            UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
+        );
+        let since = crate::runs::unix_now() - 3 * 3600;
+        boss.inner
+            .upgrades
+            .attempts
+            .lock()
+            .unwrap()
+            .asked
+            .get_mut(&worker.to_string())
+            .unwrap()
+            .since = Some(since);
+        let holds = |boss: &Agent| {
+            let wait = boss.inner.upgrade_waits().remove(&worker).unwrap();
+            (wait.since, wait.holds)
+        };
+        // Between its looks, the pull request step holds nothing.
+        let between = round(Some("review round 1 of 3"), Some(Waiting::Github));
+        boss.inner.progress_from(worker, ship.task_id(), between);
+        assert_eq!(holds(&boss), (since, vec![step.clone()]));
+        let working = round(Some("review round 1 of 3"), None);
+        boss.inner.progress_from(worker, ship.task_id(), working);
+        let both = vec![step.clone(), held_round("review round 1 of 3")];
+        assert_eq!(holds(&boss), (since, both));
+        boss.inner
+            .progress_from(worker, ship.task_id(), round(None, Some(Waiting::Github)));
+        assert_eq!(holds(&boss), (since, vec![step.clone()]), "the round ended");
+        let working = round(Some("CI fix 1 of 2"), None);
+        boss.inner.progress_from(worker, ship.task_id(), working);
+        let both = vec![step.clone(), held_round("CI fix 1 of 2")];
+        assert_eq!(holds(&boss), (since, both.clone()));
+        boss.shutdown().await;
+        drop(boss);
+
+        let (boss, _events) = Agent::bind(boss_config()).await.unwrap();
+        let _sent = connect(&boss);
+        assert!(boss.inner.pending.lock().unwrap().is_empty());
+        assert_eq!(holds(&boss), (since, both), "kept across the restart");
+        boss.inner
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&worker)
+            .unwrap()
+            .load = Some(crate::agent::PeerLoad {
+            running: 1,
+            yours: 0,
+            ..Default::default()
+        });
+        assert_eq!(
+            holds(&boss),
+            (since, Vec::new()),
+            "it runs none of the boss's"
+        );
+        boss.shutdown().await;
+    }
+
+    /// Issue #2898: after the boss restarts, a hold kept from before goes once the step or
+    /// pull request it holds by is seen again and doesn't hold by it: its pull request runs
+    /// another round, or waits between rounds, though another task of the boss's keeps the
+    /// peer busy.
+    #[test]
+    fn a_kept_hold_goes_once_its_rejoined_step_says_it_ended() {
+        let url = "https://github.com/o/r/pull/42".to_string();
+        let round = |name: &str| HeldBy::Round {
+            pull_request: 42,
+            url: url.clone(),
+            round: name.into(),
+        };
+        let other = HeldBy::Step {
+            plan: Some(2558),
+            step: "other".into(),
+        };
+        let mut asked = Asked {
+            request_id: 1,
+            observed: "0.39.0".parse().unwrap(),
+            requested: "0.40.0".parse().unwrap(),
+            at: 0,
+            phase: None,
+            since: None,
+            now: false,
+            drain_noted: false,
+            round_drain_noted: false,
+            holds: vec![other.clone(), round("review round 1 of 3")],
+            seen: HashSet::new(),
+            retry: 0,
+        };
+        let known = |pull: bool| {
+            let mut known = HashSet::from([step_key(Some(2558), "other")]);
+            known.insert(step_key(Some(2558), "ship"));
+            if pull {
+                known.insert(format!("pull:{url}"));
+            }
+            known
+        };
+        // Rejoined, but its peer hasn't named its pull request yet: the kept round stays.
+        let now = PeerHolds {
+            live: vec![
+                other.clone(),
+                HeldBy::Step {
+                    plan: Some(2558),
+                    step: "ship".into(),
+                },
+            ],
+            known: known(false),
+        };
+        asked.hold(&now, false);
+        assert!(asked.holds.contains(&round("review round 1 of 3")));
+        // It runs round 2: round 1 goes.
+        let now = PeerHolds {
+            live: vec![other.clone(), round("review round 2 of 3")],
+            known: known(true),
+        };
+        assert!(asked.hold(&now, false));
+        assert_eq!(asked.holds, [other.clone(), round("review round 2 of 3")]);
+        // A fresh boss sees it wait between rounds: the kept round goes.
+        asked.holds = vec![other.clone(), round("review round 1 of 3")];
+        asked.seen.clear();
+        let now = PeerHolds {
+            live: vec![other.clone()],
+            known: known(true),
+        };
+        assert!(asked.hold(&now, false));
+        assert_eq!(asked.holds, [other]);
+    }
+
+    /// Issue #2898: a pull request step's round starting or ending on a peer tells the boss's
+    /// pages at once, so the peer's card and Settings say what holds its upgrade off without
+    /// waiting for another change to the peer; the same report again tells them nothing.
+    #[tokio::test]
+    async fn a_round_starting_or_ending_on_a_peer_refreshes_what_holds_its_upgrade() {
+        use crate::llm::{LlmTask, Provider};
+        use crate::protocol::{Origin, Phase, Progress, Waiting};
+        use crate::pulls::retry::PullRef;
+        use crate::step_activity::RoundLog;
+
+        let (boss, mut events) = Agent::bind(crate::agent::tests::local_peer("boss"))
+            .await
+            .unwrap();
+        let worker = SecretKey::generate().public();
+        let _sent = crate::agent::connections::tests::connected_peer(&boss, worker, 1);
+        let origin = Origin {
+            run: Some("20261209-run".into()),
+            plan: Some(2558),
+            step: Some("ship".into()),
+            task: None,
+            repair: None,
+        };
+        let ship = boss
+            .send_task(
+                worker,
+                LlmTask::new(Provider::Copilot, "ship"),
+                Some(origin),
+            )
+            .unwrap();
+        let round = |name: Option<&str>, waiting: Option<Waiting>| {
+            let mut progress = Progress::new(Phase::PullRequest, "following its pull request");
+            progress.pull = Some(PullRef {
+                number: 42,
+                url: "https://github.com/o/r/pull/42".into(),
+            });
+            progress.waiting = waiting;
+            progress.log = Some(Box::new(RoundLog {
+                round: name.map(Into::into),
+                ..Default::default()
+            }));
+            progress
+        };
+        let mut refreshed = || {
+            let mut times = 0;
+            while let Ok(event) = events.try_recv() {
+                if matches!(event, Event::PeerBusy { id } if id == worker) {
+                    times += 1;
+                }
+            }
+            times
+        };
+        refreshed();
+
+        let working = || round(Some("review round 1 of 3"), None);
+        boss.inner.progress_from(worker, ship.task_id(), working());
+        assert_eq!(refreshed(), 1, "the round started");
+        boss.inner.progress_from(worker, ship.task_id(), working());
+        assert_eq!(refreshed(), 0, "nothing changed");
+        let between = round(Some("review round 1 of 3"), Some(Waiting::Github));
+        boss.inner.progress_from(worker, ship.task_id(), between);
+        assert_eq!(refreshed(), 1, "the round ended");
+        boss.shutdown().await;
+    }
+
+    /// Issue #2898: a peer follows two pull requests whose rounds come one after another, so
+    /// its upgrade waits with a round always in progress. The wait passes the round drain time,
+    /// 3 hours from when it was first asked by default, not a minute before, and the feed says
+    /// once that its rounds go to other members. As the boss hands each round on, the peer is
+    /// told to stop it, the round leaves its holds at once, and the round's kept work and its
+    /// model's answer come back for the member it goes to. Once both went, nothing of the
+    /// boss's holds its upgrade off.
+    #[tokio::test]
+    async fn rounds_past_the_round_drain_go_with_their_kept_work_and_leave_the_holds() {
+        use crate::agent::Delivered;
+        use crate::llm::{LlmTask, Provider};
+        use crate::protocol::{Origin, Phase, Progress};
+        use crate::pulls::MovedRound;
+        use crate::pulls::retry::PullRef;
+        use crate::step_activity::RoundLog;
+        use tokio::sync::oneshot;
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let mut config = crate::agent::tests::local_peer("boss");
+        config.version = "0.40.0".into();
+        config.upgrade_profile = Some(profile);
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let worker = SecretKey::generate().public();
+        let mut sent = crate::agent::connections::tests::connected_peer(&boss, worker, 1);
+        {
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&worker).unwrap();
+            handle.name = "worker".into();
+            handle.version = Some("0.39.0".into());
+            handle.can_upgrade = true;
+        }
+        let origin = |step: &str| Origin {
+            run: Some("20261209-run".into()),
+            plan: Some(2898),
+            step: Some(step.into()),
+            task: None,
+            repair: None,
+        };
+        let pull = |number: u64| PullRef {
+            number,
+            url: format!("https://github.com/acme/app/pull/{number}"),
+        };
+        let round = |number: u64, name: &str| {
+            let mut progress = Progress::new(Phase::PullRequest, "following its pull request");
+            progress.pull = Some(pull(number));
+            progress.log = Some(Box::new(RoundLog {
+                round: Some(name.into()),
+                ..Default::default()
+            }));
+            progress
+        };
+        let held = |number: u64, name: &str| HeldBy::Round {
+            pull_request: number,
+            url: pull(number).url,
+            round: name.into(),
+        };
+        let moved = |head: &str, answer: &str| MovedRound {
+            head: head.into(),
+            check: None,
+            threads: vec!["c1".into()],
+            patch: format!("diff --git a/{head} b/{head}\n"),
+            answer: Some(answer.into()),
+            model: None,
+            provider: None,
+        };
+        let task = |step: &str| LlmTask::new(Provider::Copilot, step);
+
+        let (hand_a, handing_a) = oneshot::channel();
+        let ship_a = boss
+            .send_task(worker, task("ship-a"), Some(origin("ship-a")))
+            .unwrap()
+            .handing_over(handing_a);
+        let (hand_b, handing_b) = oneshot::channel();
+        let ship_b = boss
+            .send_task(worker, task("ship-b"), Some(origin("ship-b")))
+            .unwrap()
+            .handing_over(handing_b);
+        let (a, b) = (ship_a.task_id(), ship_b.task_id());
+        boss.request_peer_upgrade("worker").unwrap();
+        let request_id = loop {
+            if let Message::UpgradeRequest { request_id, .. } = sent.recv().await.unwrap() {
+                break request_id;
+            }
+        };
+        boss.inner.upgrade_status(
+            worker,
+            request_id,
+            UpgradeStatus::Waiting {
+                instead_of: None,
+                now: false,
+            },
+        );
+        let waited = |secs: u64| {
+            boss.inner
+                .upgrades
+                .attempts
+                .lock()
+                .unwrap()
+                .asked
+                .get_mut(&worker.to_string())
+                .unwrap()
+                .since = Some(crate::runs::unix_now() - secs);
+        };
+        // A's review round ends as B's CI fix starts, and A's next round starts before B's ends.
+        boss.inner
+            .progress_from(worker, a, round(1, "review round 1 of 3"));
+        boss.inner
+            .progress_from(worker, b, round(2, "CI fix 1 of 2"));
+        boss.inner
+            .progress_from(worker, a, round(1, "review round 2 of 3"));
+        waited(3 * 3600 - 60);
+        let wait = boss.upgrade_waits_by_name().remove("worker").unwrap();
+        assert!(!wait.rounds, "not before 3 hours");
+        assert_eq!(
+            wait.holds,
+            [held(1, "review round 2 of 3"), held(2, "CI fix 1 of 2")]
+        );
+        waited(3 * 3600);
+        assert!(boss.upgrade_waits_by_name()["worker"].rounds);
+        boss.upgrade_waits_by_name();
+        let note = "worker has waited 3 h to upgrade to v0.40.0, so its pull request rounds go \
+                    to other members of their squads that can push with the repository's own \
+                    account";
+        let notes = boss.upgrade_activity();
+        assert_eq!(
+            notes.iter().filter(|n| n.text == note).count(),
+            1,
+            "{notes:?}"
+        );
+
+        for (hand, ship, id, rest, kept) in [
+            (
+                hand_a,
+                ship_a,
+                a,
+                vec![held(2, "CI fix 1 of 2")],
+                moved("aaa111", "Answered the review"),
+            ),
+            (
+                hand_b,
+                ship_b,
+                b,
+                Vec::new(),
+                moved("bbb222", "Fixed the build"),
+            ),
+        ] {
+            let finished = tokio::spawn(ship.finish(|_| {}));
+            hand.send(()).unwrap();
+            loop {
+                if let Message::TaskCancel { task_id } = sent.recv().await.unwrap() {
+                    assert_eq!(task_id, id);
+                    break;
+                }
+            }
+            let wait = boss.upgrade_waits_by_name().remove("worker").unwrap();
+            assert_eq!(
+                wait.holds, rest,
+                "it left the holds before its peer answered"
+            );
+            boss.inner.complete_pending(
+                &worker,
+                id,
+                Ok(Delivered {
+                    output: "stopped to move the step".into(),
+                    round: Some(Box::new(kept.clone())),
+                    ..Delivered::default()
+                }),
+            );
+            let delivered = finished.await.unwrap().unwrap();
+            assert_eq!(delivered.round.as_deref(), Some(&kept));
+        }
+        assert!(boss.upgrade_waits_by_name()["worker"].holds.is_empty());
         boss.shutdown().await;
     }
 

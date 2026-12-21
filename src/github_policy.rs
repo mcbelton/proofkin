@@ -195,6 +195,11 @@ pub struct RepoCheck {
     /// or failed for what a person has to mend (signing in, a permission, a policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again_at_ms: Option<u64>,
+    /// It was checked with the account the repository's pushes and pull requests take
+    /// ([`crate::repo_account::github_for`]): a pull request round of a peer waiting to upgrade
+    /// goes only to a member whose check passed with it (#2898). Older agents don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repo_account: bool,
 }
 
 impl RepoCheck {
@@ -383,22 +388,70 @@ pub trait GithubPolicy: Send + Sync {
     async fn check(&self, repo: &Repo) -> RepoCheck;
 }
 
-/// [`GithubPolicy`] with a profile's account through the GitHub CLI.
+/// [`GithubPolicy`] with the account each repository's pushes take, through the GitHub CLI:
+/// the one it was connected to, else the profile's ([`crate::repo_account::github_for`]). A
+/// repository on Azure Repos is checked through the Azure CLI with the account it was
+/// connected to (see [`azure_check`]).
 pub struct ProfilePolicy(pub crate::profile::Profile);
 
 #[async_trait]
 impl GithubPolicy for ProfilePolicy {
     async fn check(&self, repo: &Repo) -> RepoCheck {
-        // Fetching the token runs the GitHub CLI and waits for it.
-        let profile = self.0.clone();
-        match tokio::task::spawn_blocking(move || profile.github()).await {
-            Ok(Ok(creds)) => {
-                let user = creds.user.clone();
-                check_repo(&GhProbe(creds), &user, repo).await
-            }
-            Ok(Err(error)) => RepoCheck::problem(format!("{error:#}")),
-            Err(error) => RepoCheck::problem(format!("couldn't fetch the GitHub token: {error}")),
+        use crate::repo_account::{Cli, OsCredentialStore, RepoHost};
+
+        if RepoHost::of_host(&repo.host) == RepoHost::AzureRepos {
+            return match self.0.account_profile() {
+                Ok(owner) => {
+                    let store = OsCredentialStore::new(owner.clone());
+                    azure_check(&owner.dir, repo, &store, &Cli::az()).await
+                }
+                Err(error) => RepoCheck::problem(format!("{error:#}")),
+            };
         }
+        let cli = Cli::gh();
+        match crate::repo_account::github_for(&self.0, &repo.host, &repo.slug, &cli).await {
+            Ok(creds) => {
+                let user = creds.user.clone();
+                RepoCheck {
+                    repo_account: true,
+                    ..check_repo(&GhProbe(creds), &user, repo).await
+                }
+            }
+            Err(error) => RepoCheck::problem(format!("{error:#}")),
+        }
+    }
+}
+
+/// Checks `repo`, on Azure Repos, with the account it was connected to in the profile in
+/// `profile_dir` (its token in `store`), through the Azure CLI (`cli`): the account its pushes
+/// and pull requests take, so a pull request round of a peer waiting to upgrade may go to its
+/// agent (#2898). Azure DevOps doesn't say whether an account may push: one that sees the
+/// repository counts as one that does, as a push it refuses says so.
+pub(crate) async fn azure_check(
+    profile_dir: &std::path::Path,
+    repo: &Repo,
+    store: &dyn crate::repo_account::CredentialStore,
+    cli: &crate::repo_account::Cli,
+) -> RepoCheck {
+    use crate::repo_access::RepoPermission;
+
+    let linked = crate::repo_account::RepoRef {
+        host: repo.host.clone(),
+        slug: repo.slug.clone(),
+    };
+    let checked = match crate::repo_account::account_for(profile_dir, &linked, store, cli).await {
+        Ok(checked) => checked,
+        Err(error) => return RepoCheck::problem(format!("{error:#}")),
+    };
+    let login = checked.account.login();
+    let check = if checked.reach.permission == RepoPermission::Write {
+        RepoCheck::ok(format!("{login} can push to {} (Azure Repos)", repo.slug))
+    } else {
+        RepoCheck::problem(format!("{login} can't push to {} (Azure Repos)", repo.slug))
+    };
+    RepoCheck {
+        repo_account: true,
+        ..check
     }
 }
 
@@ -715,6 +768,76 @@ pub(crate) mod tests {
             reply.errors[0]
                 .message
                 .contains("requires SAML single sign-on")
+        );
+    }
+
+    /// #2898: a repository on Azure Repos is checked with the account it was connected to,
+    /// through az, not GitHub's API: its pushes' account, so a drained round may go there.
+    #[tokio::test]
+    async fn an_azure_repository_is_checked_with_its_connected_account_through_az() {
+        #[derive(Default)]
+        struct Store(std::sync::Mutex<BTreeMap<String, String>>);
+        impl crate::repo_account::CredentialStore for Store {
+            fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+                Ok(self.0.lock().unwrap().get(key).cloned())
+            }
+            fn set(&self, key: &str, secret: &str) -> anyhow::Result<()> {
+                self.0.lock().unwrap().insert(key.into(), secret.into());
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> anyhow::Result<()> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let profile =
+            crate::profile::Profile::open_in(&tmp.path().join("profiles"), "agent").unwrap();
+        profile.save().unwrap();
+        let dir = tmp.path().join("az");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-az.cjs");
+        std::fs::write(
+            &script,
+            include_str!("../tests/fixtures/azure_repos_az.cjs"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"prs":[]}"#).unwrap();
+        let az =
+            crate::repo_account::Cli::az_with_program("node", vec![script.display().to_string()]);
+        let store = Store::default();
+        let linked = Repo {
+            host: "dev.azure.com".into(),
+            ..repo("acme/app/app")
+        };
+
+        // Not connected yet: it says so, and it passes no repository-account check.
+        let unconnected = azure_check(&profile.dir, &linked, &store, &az).await;
+        assert!(!unconnected.ok, "{unconnected:?}");
+        assert!(
+            unconnected.said.contains("connect it first"),
+            "{unconnected:?}"
+        );
+
+        let remote =
+            crate::repo_account::RepoRef::from_remote("https://dev.azure.com/acme/app/_git/app")
+                .unwrap();
+        crate::repo_account::connect(
+            &profile.dir,
+            &remote,
+            crate::repo_account::RepoAccount::AzureToken,
+            Some("azure_pat_fixture"),
+            &store,
+            &az,
+        )
+        .await
+        .unwrap();
+        let check = azure_check(&profile.dir, &linked, &store, &az).await;
+        assert!(check.ok, "{check:?}");
+        assert!(check.repo_account, "{check:?}");
+        assert!(
+            check.said.contains("acme/app/app (Azure Repos)"),
+            "{check:?}"
         );
     }
 }

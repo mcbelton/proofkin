@@ -1055,6 +1055,10 @@ function tickTimers(now = Date.now()) {
   for (const span of document.querySelectorAll(".progress-time[data-since]")) {
     if (!held(span)) progressTimeTick(span, now);
   }
+  // How long each peer has waited to upgrade, on its card and in Settings › Peers (#2898).
+  for (const span of document.querySelectorAll("[data-upgrade-wait]")) {
+    upgradeWaitTick(span, now);
+  }
   renderLive(now);
 }
 
