@@ -21,7 +21,7 @@
 //! follows through, are shown and changed here too (see [`assigned_work`]). While the web UI
 //! runs, it drafts and starts the plans the handlers propose (see [`serve_plans`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use axum::Json;
@@ -33,6 +33,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::inbox_changes::Listing;
+use super::inbox_pages;
+use super::pages::Page;
 use super::standin::{list, object, only, refused, text};
 use super::versioned::Since;
 use super::{ApiError, AppState, Shared, internal};
@@ -101,22 +103,36 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 /// removed since, with the other fields as they are now, and `If-None-Match` with the answer's
 /// `ETag` answers `304 Not Modified` while nothing changed. Each change also tells the open
 /// pages on `/api/events`, in an event of type `collection` named `inbox`.
+///
+/// With `limit`, `cursor`, `q` or a filter, a page of the requests the filters and the search
+/// keep, each as its row's summary (#3182, see [`super::inbox_pages`] and [`super::pages`]).
 pub(super) async fn list_requests(
     State(s): State<AppState>,
-    Query(query): Query<Since>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let since = query.version()?;
+    let since = Since::of(&query).version()?;
+    let paged = match Page::asked(&query, &inbox_pages::FILTERS, since)? {
+        Some(page) => Some((page, inbox_pages::Filters::of(&query)?)),
+        None => None,
+    };
     let turn = s.inbox_changes.turn();
     let profile = owners(&s)?;
-    let answer = s.inbox_changes.sync(turn, listing(&profile)?, since);
+    let mut answer = s.inbox_changes.sync(turn, listing(&profile)?, since);
     if let Some(event) = answer.event.clone() {
         s.send(event);
+    }
+    if let Some((page, _)) = &paged {
+        page.shape(&mut answer.reading);
     }
     if let Some(res) = answer.reading.not_modified(&headers) {
         return Ok(res);
     }
-    Ok(answer.reading.respond(answer.body()))
+    let body = match &paged {
+        Some((page, filters)) => inbox_pages::body(page, filters, &answer.reading, &answer.listing),
+        None => answer.body(),
+    };
+    Ok(answer.reading.respond(body))
 }
 
 /// Reads the Inbox now and tells the open pages what changed since its last read (see
@@ -1733,6 +1749,7 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pages::http_get;
     use super::super::{UiInfo, start};
     use super::*;
     use crate::agent::{Agent, AgentConfig, Network};
@@ -1963,8 +1980,23 @@ mod tests {
         since: Option<u64>,
         etag: Option<&str>,
     ) -> (StatusCode, String, Value, usize) {
-        let query: Since =
-            serde_json::from_value(json!({ "since": since.map(|v| v.to_string()) })).unwrap();
+        read_inbox_with(s, since, &[], etag).await
+    }
+
+    /// [`read_inbox`] with the query's other parameters `more`.
+    async fn read_inbox_with(
+        s: &AppState,
+        since: Option<u64>,
+        more: &[(&str, &str)],
+        etag: Option<&str>,
+    ) -> (StatusCode, String, Value, usize) {
+        let mut query: HashMap<String, String> = more
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        if let Some(since) = since {
+            query.insert("since".to_owned(), since.to_string());
+        }
         let mut headers = HeaderMap::new();
         if let Some(etag) = etag {
             headers.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
@@ -2093,6 +2125,150 @@ mod tests {
         assert_eq!(
             (ids(&both["added"]), ids(&both["removed"])),
             (vec![new.as_str()], vec![first[3].as_str()])
+        );
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    /// #3182: with `limit`, `GET /api/inbox` answers a page of row summaries, with the total
+    /// and the next page's cursor, which reach every request once and in the whole answer's
+    /// order; a filter and a search narrow it on the server, and a filter's unknown value is
+    /// refused naming it. A summary leaves out the text, places, references and triage's why;
+    /// one request's read gives them, with a 304 for its ETag. A page's `ETag` names its
+    /// query, and asked `since` a version, a paged answer gives the changes of the filtered
+    /// list. With no paging parameter, the answer is as before.
+    #[tokio::test]
+    async fn the_inbox_answers_pages_of_row_summaries_filtered_and_searched_on_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let made: Vec<String> = (0..45).map(|n| arrive(&profile, n)).collect();
+        Requests::update(&profile, |requests| {
+            let request = requests.requests.iter_mut().find(|r| r.id == made[44]);
+            request.unwrap().state = inbox::State::Ignored;
+            Ok(())
+        })
+        .unwrap();
+        let (server, agent) = serve(home.path(), profile.clone()).await;
+        let s = server.shared.clone();
+
+        let (_, whole_tag, whole, whole_len) = read_inbox(&s, None, None).await;
+        assert_eq!(whole["requests"].as_array().unwrap().len(), 45);
+        assert_eq!((whole.get("items"), whole.get("total")), (None, None));
+        let version = whole["version"].as_u64().unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut first_len = 0;
+        loop {
+            let mut more = vec![("limit", "20")];
+            if let Some(cursor) = &cursor {
+                more.push(("cursor", cursor));
+            }
+            let (status, _, page, len) = read_inbox_with(&s, None, &more, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                (&page["total"], &page["limit"], &page["full"]),
+                (&json!(45), &json!(20), &json!(true))
+            );
+            assert_eq!(page["counts"]["new"], 44, "with the Inbox's other fields");
+            for row in page["items"].as_array().unwrap() {
+                for left_out in ["text", "places", "refs", "grades", "context"] {
+                    assert_eq!(row.get(left_out), None, "{left_out}");
+                }
+                assert_eq!(row["hidden"], 0);
+                assert!(row["place"]["where"].is_string(), "{row}");
+                assert!(row["headline"].is_string(), "{row}");
+            }
+            if cursor.is_none() {
+                first_len = len;
+            }
+            seen.extend(ids(&page["items"]).into_iter().map(str::to_owned));
+            match page["next"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            ids(&whole["requests"]),
+            "every request once, in order"
+        );
+        assert!(
+            first_len * 4 < whole_len,
+            "a page of summaries: {first_len} of {whole_len} bytes"
+        );
+
+        let (_, _, ignored, _) = read_inbox_with(&s, None, &[("state", "ignored")], None).await;
+        assert_eq!(
+            (ids(&ignored["items"]), &ignored["total"]),
+            (vec![made[44].as_str()], &json!(1))
+        );
+        let (_, _, found, _) = read_inbox_with(
+            &s,
+            None,
+            &[("state", "new,waiting"), ("q", "PART 42")],
+            None,
+        )
+        .await;
+        assert_eq!(ids(&found["items"]), [made[42].as_str()]);
+        let (_, _, none, _) =
+            read_inbox_with(&s, None, &[("verdict", "act"), ("snoozed", "false")], None).await;
+        assert_eq!(none["total"], 0, "none triaged yet");
+        let bad: HashMap<String, String> = [("state".to_owned(), "open".to_owned())].into();
+        let (status, body) = list_requests(State(s.clone()), Query(bad), HeaderMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (status, &body.0["field"]),
+            (StatusCode::BAD_REQUEST, &json!("state"))
+        );
+
+        let (_, page_tag, _, _) = read_inbox_with(&s, None, &[("limit", "5")], None).await;
+        assert!(
+            page_tag.starts_with(&format!("W/\"inbox-{version}-")),
+            "{page_tag}"
+        );
+        assert_ne!(page_tag, whole_tag);
+        let (status, _, _, _) = read_inbox_with(&s, None, &[("limit", "5")], Some(&page_tag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, _, _, _) = read_inbox_with(&s, None, &[("limit", "6")], Some(&page_tag)).await;
+        assert_eq!(status, StatusCode::OK, "another query: another page");
+
+        let (status, detail_tag, detail) =
+            http_get(&s, &format!("/api/inbox/requests/{}", made[42]), None).await;
+        assert_eq!(status, 200);
+        assert!(detail["text"].as_str().unwrap().contains("widget part 42"));
+        assert!(detail["places"].is_array() && detail["items"].is_array());
+        let (status, _, _) = http_get(
+            &s,
+            &format!("/api/inbox/requests/{}", made[42]),
+            Some(&detail_tag),
+        )
+        .await;
+        assert_eq!(status, 304);
+
+        let new = arrive(&profile, 45);
+        let (_, _, delta, _) =
+            read_inbox_with(&s, Some(version), &[("state", "new"), ("limit", "5")], None).await;
+        assert_eq!(delta["full"], false);
+        assert_eq!(ids(&delta["added"]), [new.as_str()]);
+        assert_eq!(delta["added"][0].get("text"), None, "a summary");
+        assert_eq!(
+            (&delta["total"], &delta["next"]),
+            (&json!(45), &Value::Null)
+        );
+        let since_and_cursor: HashMap<String, String> = [
+            ("since".to_owned(), version.to_string()),
+            ("cursor".to_owned(), "20.YQ".to_owned()),
+        ]
+        .into();
+        let (status, body) =
+            list_requests(State(s.clone()), Query(since_and_cursor), HeaderMap::new())
+                .await
+                .unwrap_err();
+        assert_eq!(
+            (status, &body.0["field"]),
+            (StatusCode::BAD_REQUEST, &json!("cursor"))
         );
         drop(server);
         agent.shutdown().await;

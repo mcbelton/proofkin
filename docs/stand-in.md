@@ -2660,6 +2660,37 @@ the stand-in's held draft that still waits, if any, as `held_draft` (`text`, `to
 `sources`), why the question gets no draft, if it gets none, as `no_draft`, and the questions
 drafts asked the owner as `questions` (still open) and `kept_answers` (answered).
 
+The log and the queue also answer in pages, so a long log isn't read whole
+([#3182](https://github.com/mcbelton/proofkin/issues/3182)): `GET /api/standin/log` or
+`/api/standin/queue` with any of
+`limit` (30 when not given, 100 at most; anything but a whole number above 0 gets 400 with
+field `limit`), `cursor` (the next page, as the last page's `next` gave it, starting right
+after the entry that ended that page, or from the first again when that entry is gone; one
+the agent didn't give, or with `since`, gets 400
+with field `cursor`), `q` (a search: an entry has every word, case aside, in who asked, their
+ID, where, or its question), `decision` (the decisions to keep, comma-separated: `skip`,
+`take-message`, `answer-candidate`, `answer`, `clarify`) and, for the queue, `list`
+(`waiting`, when not given, or `reactions`, the suggested reactions that wait) answers a page:
+`items` in the list's order, `total` (how many the filters and the search keep), `next` (null
+on the last page) and `limit`, with the log's `retention` and `queue_days`, or the queue's
+`list`. An unknown `decision` or `list` gets 400 with that field, and a page of the log asked
+`?since=` a time gets 400 with field `since`. Each item is its row's summary: `id`, `at_ms`,
+`asker`, `where`, `chat_name`, `decision`, `topic`, `waits`, `done_ms`, `mark`, the start of
+the question on one line (`preview`, 200 characters at most), whether it is a practice answer
+(`practice`) not graded yet (`to_grade`), whether the stand-in's draft waits for the owner
+(`held`), its posting's `result` (`posting`), its suggested reaction's `emoji_shown` and
+`waits` (`reaction`), and in the queue `no_draft`. The question, its formatting, the reasons,
+the model's use, the drafts and the answers are in `GET /api/standin/log/{id}` (the log's
+entry in full, as the whole log gives it) and `GET /api/standin/queue/{id}` (the question
+waiting for the owner in full, with `no_draft`, or the one whose suggested reaction waits), each
+with an `ETag` and `304` when it hasn't changed, and 404 with field `id` for a question they
+don't have. With `?since=<version>`, a page's query answers what was `added`, `changed` and
+`removed` in the whole filtered list since, as summaries, with `total` (the queue's reactions
+`removed` by their question's ID), or the first page whole (`full: true`) when more than
+`limit` of the entries the filters keep changed; a page's `ETag` names its query, so
+`If-None-Match` answers `304` only to the same query. Without any of these parameters, both
+answer as before.
+
 ## Components and data flow
 
 The owner's agent runs the stand-in as a background service on an always-on machine (for the

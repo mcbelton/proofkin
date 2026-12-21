@@ -24,9 +24,11 @@ pub(super) struct AuditQuery {
 }
 
 /// What `GET /api/runs` takes (#2499): `q` words, `verdict` a list, `plan`, `since` and `until`,
-/// as [`crate::runs::search::Filter::of_query`] reads them; `before` the `next` cursor of the
-/// page before (a run's id); and `limit`, 20 runs by default, at most 200. Asked for none of
-/// them, it answers every run, as before them.
+/// as [`crate::runs::search::Filter::of_query`] reads them; `cursor` (or `before`, its name
+/// before #3182) the `next` cursor of the page before (a run's id); and `limit`, 20 runs by
+/// default, at most 200. Asked for none of them, it answers every run, as before them. Asked
+/// for a `limit`, its runs are rows (see [`RunRow`]), with the page's `limit` and the index's
+/// `version`, and no more (#3182).
 #[derive(Default, Deserialize)]
 pub(super) struct RunsQuery {
     #[serde(default)]
@@ -40,9 +42,18 @@ pub(super) struct RunsQuery {
     #[serde(default)]
     until: Option<String>,
     #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
     before: Option<String>,
     #[serde(default)]
     limit: Option<String>,
+}
+
+impl RunsQuery {
+    /// The page's cursor: `cursor`, as every paged list names it, or `before`.
+    fn cursor(&self) -> Option<&str> {
+        self.cursor.as_deref().or(self.before.as_deref())
+    }
 }
 
 #[derive(Deserialize)]
@@ -80,10 +91,73 @@ struct ResumingRun {
     step_outcomes: BTreeMap<String, String>,
 }
 
+/// A run as the run list's row shows it (#3182): a page asked for with `limit` has these, not
+/// its steps' outcomes or roll-up, which the run's own read (`GET /api/runs/{id}`) has.
+#[derive(Debug, Serialize)]
+struct RunRow<'a> {
+    id: &'a str,
+    title: &'a str,
+    started_unix: u64,
+    passed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pull_request_checks_passed: bool,
+    proven: usize,
+    claims: usize,
+    steps: usize,
+    steps_done: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumes: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    resumed_by: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<u64>,
+}
+
+impl<'a> RunRow<'a> {
+    fn of(run: &'a crate::runs::RunSummary) -> Self {
+        Self {
+            id: &run.id,
+            title: &run.title,
+            started_unix: run.started_unix,
+            passed: run.passed,
+            pull_request_checks_passed: run.pull_request_checks_passed,
+            proven: run.proven,
+            claims: run.claims,
+            steps: run.steps,
+            steps_done: run.steps_done,
+            resumes: run.resumes.as_deref(),
+            resumed_by: &run.resumed_by,
+            plan: run.plan,
+        }
+    }
+}
+
+/// The page of `runs` (newest first) that `filter`, `before` and `limit` ask for, as rows
+/// (see [`RunRow`]), with how many `filter` keeps in all (`total`), the cursor of the older
+/// page (`next`), the page's `limit` and the index's `version` the runs are of.
+fn run_rows(
+    runs: &[crate::runs::RunSummary],
+    version: u64,
+    filter: &crate::runs::search::Filter,
+    before: Option<&str>,
+    limit: usize,
+) -> Value {
+    let page = crate::runs::search::page(runs, filter, before, Some(limit));
+    let rows: Vec<RunRow> = page.runs.iter().map(RunRow::of).collect();
+    json!({
+        "runs": rows,
+        "total": page.total,
+        "next": page.next,
+        "limit": limit,
+        "version": version,
+    })
+}
+
 /// Saved evidence runs, newest first, a page of them that a search keeps (see [`RunsQuery`]),
 /// with how many it keeps in all (`total`) and the cursor of the older page (`next`); and the
-/// runs resuming them now. The runs come from the profile's index of them (#3180), not a read
-/// of each record, and the answer is made off the server's workers.
+/// runs resuming them now. Asked for a `limit`, the page's rows alone (see [`run_rows`]). The
+/// runs come from the profile's index of them (#3180), not a read of each record, and the
+/// answer is made off the server's workers.
 pub(super) async fn list_runs(
     State(s): State<AppState>,
     Query(query): Query<RunsQuery>,
@@ -103,6 +177,7 @@ pub(super) async fn list_runs(
         &query.plan,
         &query.since,
         &query.until,
+        &query.cursor,
         &query.before,
         &query.limit,
     ]
@@ -113,7 +188,19 @@ pub(super) async fn list_runs(
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || listed_runs(&s, &filter, query.before.as_deref(), limit))
+    if let (Some(limit), Some(_)) = (limit, &query.limit) {
+        // Rows only: no read of the runs resuming now, nor of the run lists (#3182).
+        return tokio::task::spawn_blocking(move || {
+            // The version first: the runs read after it are as new as it says, or newer.
+            let version = s.runs_index.version();
+            let runs = s.runs_index.runs();
+            run_rows(&runs, version, &filter, query.cursor(), limit)
+        })
+        .await
+        .map(Json)
+        .map_err(internal);
+    }
+    tokio::task::spawn_blocking(move || listed_runs(&s, &filter, query.cursor(), limit))
         .await
         .map(Json)
         .map_err(internal)
@@ -754,4 +841,91 @@ pub(super) async fn audit(
     Ok(Json(
         json!({ "enabled": true, "entries": entries, "next": page.next }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runs::RunSummary;
+
+    fn summary(n: u64) -> RunSummary {
+        RunSummary {
+            id: format!("run-{n:03}"),
+            title: format!("Run {n}"),
+            started_unix: n,
+            passed: n.is_multiple_of(2),
+            pull_request_checks_passed: false,
+            proven: 1,
+            claims: 2,
+            steps: 3,
+            steps_done: 3,
+            step_outcomes: BTreeMap::from([("work".to_owned(), "done".to_owned())]),
+            resumes: (n > 1).then(|| format!("run-{:03}", n - 1)),
+            resumed_by: vec![format!("run-{:03}", n + 1)],
+            plan: Some(n),
+            resumes_plan: Some(n.saturating_sub(1)),
+            state: crate::status::roll_up([crate::status::Status::Done]),
+        }
+    }
+
+    fn filter(q: Option<&str>, verdict: Option<&str>) -> crate::runs::search::Filter {
+        crate::runs::search::Filter::of_query(q, verdict, None, None, None, chrono::Utc::now())
+            .unwrap()
+    }
+
+    /// #3182: a page's runs are the rows the list shows: what a run card draws, without the
+    /// steps' outcomes, the resumed run's plan or the roll-up; its cursor walks every run the
+    /// filter keeps once, and it says the index's version.
+    #[test]
+    fn a_runs_page_has_the_rows_the_list_shows_and_its_cursor_walks_each_run_once() {
+        let runs: Vec<RunSummary> = (1..=45).rev().map(summary).collect();
+        let first = run_rows(&runs, 7, &filter(None, None), None, 20);
+        assert_eq!(
+            (&first["version"], &first["limit"]),
+            (&json!(7), &json!(20))
+        );
+        assert_eq!(
+            (first["total"].clone(), first["next"].clone()),
+            (json!(45), json!("run-026"))
+        );
+        assert_eq!(
+            first["runs"][0],
+            json!({
+                "id": "run-045", "title": "Run 45", "started_unix": 45, "passed": false,
+                "proven": 1, "claims": 2, "steps": 3, "steps_done": 3,
+                "resumes": "run-044", "resumed_by": ["run-046"], "plan": 45,
+            })
+        );
+
+        let passed = filter(None, Some("pass"));
+        let mut seen = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let page = run_rows(&runs, 7, &passed, before.as_deref(), 10);
+            assert_eq!(page["total"], 22);
+            for row in page["runs"].as_array().unwrap() {
+                seen.push(row["id"].as_str().unwrap().to_owned());
+            }
+            match page["next"].as_str() {
+                Some(next) => before = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        let expected: Vec<String> = (1..=45u64)
+            .rev()
+            .filter(|n| n.is_multiple_of(2))
+            .map(|n| format!("run-{n:03}"))
+            .collect();
+        assert_eq!(seen, expected);
+
+        let found = run_rows(&runs, 7, &filter(Some("run 44"), None), None, 20);
+        let ids: Vec<&str> = found["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        // Run 45 resumes run 44: the words are looked for in the run it resumes too.
+        assert_eq!(ids, ["run-045", "run-044"]);
+    }
 }

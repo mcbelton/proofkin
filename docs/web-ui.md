@@ -2584,10 +2584,74 @@ Now the live stream says what changed, and the page reads only that.
   not lost: once that read ends, the page reads the changes since its answer. A read an event
   makes that fails is tried again a few times, after longer each time.
 
+- **Long lists come in pages.** ([#3182](https://github.com/mcbelton/proofkin/issues/3182).)
+  The Inbox, the stand-in log and its queue also answer a page at a time, filtered and
+  searched on the agent: `limit` (30 by default, 100 at most), `cursor` (the last page's
+  `next`), `q` and each list's filters. Each item is its row's summary, and one item's read
+  (`GET /api/inbox/requests/{id}`, `/api/standin/log/{id}`, `/api/standin/queue/{id}`) gives
+  the rest. A page's `ETag` names its query, and `?since=` with a page's query answers the
+  filtered list's changes, or its first page when more changed than a page holds. Without
+  these parameters, each answers as before ([Inbox](inbox.md#the-web-uis-api),
+  [stand-in](stand-in.md), and [the contract every paged list shares](#long-lists-by-pages)).
+
 To check it, open the browser's developer tools on a shown tab (**Network**) and leave it
 alone for a minute: there are no requests for `/api/inbox` or `/api/standin/…`. Then
 reconnect: each collection shows one request with `?since=`, and `304` where nothing
 changed.
+
+### Long lists by pages
+
+([#3182](https://github.com/mcbelton/proofkin/issues/3182).) The server answers the long
+lists a page at a time, newest first, searched and filtered on the server, each item a
+summary of what the list draws, with a separate read for an item whole. Every paged list
+takes the same parameters and answers the same fields:
+
+- `limit`: how many items a page has, 30 if not given, at most 100 (the evidence runs: 20
+  and 200, as before). 0 or a value that isn't a whole number gets `400`.
+- `cursor`: the next page, as the last page's `next` gave it. A cursor the agent didn't give
+  gets `400`. The evidence runs also take it as `before`, its name before these pages.
+- `q`: a search. An item has every word, case aside, in the fields its list searches.
+- The list's filters, each a comma-separated list of the values to keep. An unknown value
+  gets `400`.
+
+A page answers its items with `total` (how many the filters and the search keep), `next`
+(`null` on the last page) and `limit`. A refused parameter gets `400` with
+`{"error": ..., "field": ...}` naming it (the evidence runs' gets only `error`, as before).
+For a list that is a collection (the Inbox, the stand-in log and queue, and the feed), the
+page is its `items`, with `full: true`. Asked `?since=<version>` with a page's query, it
+answers what was `added`, `changed` and `removed` in the whole filtered list since then, with
+`total`. If more than `limit` of the items the filters keep changed, or the agent no longer
+knows that version, it answers the first page whole (`full: true`). `since` and `cursor`
+together get `400`. A page's `ETag` names the version and the query
+(`W/"<collection>-<version>-<query>"`), so the same page asked again while the list is the
+same gets `304 Not Modified`, and another page doesn't.
+
+- **Evidence runs.** `GET /api/runs?limit=N` answers rows of what a run's card shows, with
+  `total`, `next`, `limit` and the runs index's `version`
+  (see [`GET /api/runs`](runs-and-audit-search.md#get-apiruns)). `GET /api/runs/{id}` reads
+  a run whole.
+- **Activity feed.** `GET /api/feed` answers the feed's newest items, newest first. `q` looks
+  in an item's text and sender. The filters are `kind` (`system` or `chat`) and `level`
+  (`info`, `warn`, `error`, `task`, `join` or `leave`). Asked for none of the parameters, it
+  answers its first page: it has no whole answer. The answer also has `version`. The feed is
+  a collection, as the Inbox is ([above](#changes-drive-the-updates-not-a-timer)). An item
+  added moves its version, and so does an item dropped as the feed keeps its newest 500. The
+  `feed` event on `/api/events` gives that version with the new item. A refusal notice
+  dropped as its peer is ignored moves the version too, and a `collection` event named
+  `feed` lists it as removed. The feed is kept in memory, so after a restart a version from
+  before it gets the newest page whole. `GET /api/state` still carries the whole feed.
+- **A lead session's conversation.** `GET /api/develop/sessions/{id}` with `limit`, `cursor`
+  or `q` (words of a message's text) answers the session with a page of its messages, newest
+  first. Each message has its place in the session (`at`), its text cut at 1,000 characters
+  (`cut: true` when it was), its tool calls and events counted (`tool_calls`,
+  `failed_tool_calls`, `event_count`) rather than listed, and a request for approval without
+  its `arguments` unless it waits for you (`arguments_left_out: true`). Its time, model,
+  usage, cost, images and attachments are as they are.
+  `GET /api/develop/sessions/{id}/messages/{at}` answers message `at` whole, as the whole
+  session has it, or `404`.
+
+A request with none of these parameters to the Inbox, the stand-in log or queue,
+`GET /api/runs` or `GET /api/develop/sessions/{id}` answers as it did before these pages.
 
 ## Host on a VPS (container image)
 

@@ -64,6 +64,7 @@ mod develop;
 mod documents;
 mod factory;
 mod factory_work;
+mod feed;
 mod fix_main;
 mod folder_defaults;
 mod github;
@@ -76,6 +77,7 @@ mod idempotency;
 mod images;
 mod inbox;
 mod inbox_changes;
+mod inbox_pages;
 mod invites;
 mod kept_tasks;
 mod knowledge_shares;
@@ -84,6 +86,7 @@ mod models;
 mod ops;
 #[cfg(test)]
 mod page_load;
+mod pages;
 mod peer_names;
 mod peers;
 #[cfg(any(test, feature = "test-peers"))]
@@ -119,6 +122,7 @@ mod standin;
 mod standin_choices;
 mod standin_learning;
 mod standin_listening;
+mod standin_pages;
 mod standin_setup;
 mod standin_sources;
 mod standin_versions;
@@ -775,15 +779,23 @@ struct PeerListing {
 }
 
 impl PeerListing {
-    fn prune_ignored_refusals(&self, feed: &mut VecDeque<Value>) {
-        if !self.ignored.is_empty() {
-            // Only refusal notices have a `peer` field.
-            feed.retain(|item| {
-                item["peer"]
-                    .as_str()
-                    .is_none_or(|id| !self.ignored.contains(id))
-            });
+    /// Drops from `feed` the refusal notices of the peers ignored, recording them in `changes`:
+    /// the event to send the open pages once the feed is unlocked, if any was dropped.
+    #[must_use = "the open pages hear of the notices dropped by the event"]
+    fn prune_ignored_refusals(
+        &self,
+        feed: &mut VecDeque<Value>,
+        changes: &versioned::Collection,
+    ) -> Option<Value> {
+        if self.ignored.is_empty() {
+            return None;
         }
+        // Only refusal notices have a `peer` field.
+        feed::retain(feed, changes, |item| {
+            item["peer"]
+                .as_str()
+                .is_none_or(|id| !self.ignored.contains(id))
+        })
     }
 }
 
@@ -815,6 +827,9 @@ struct Shared {
     port: AtomicU16,
     feed: Mutex<VecDeque<Value>>,
     next_feed_id: AtomicU64,
+    /// The feed's version and its recent changes, which `GET /api/feed?since=` answers from
+    /// (#3182, see [`feed`]). It changes with the feed locked.
+    feed_changes: versioned::Collection,
     /// The names the owner shows peers by, real name → shown-as name, as the profile keeps
     /// them (#1890, see [`peer_names`]).
     peer_names: Mutex<std::collections::BTreeMap<String, String>>,
@@ -1242,14 +1257,11 @@ impl Shared {
     fn push_feed_at(&self, mut item: Value, at: u128) {
         item["id"] = json!(self.next_feed_id.fetch_add(1, Ordering::Relaxed));
         item["ts"] = json!(at);
-        {
+        let version = {
             let mut feed = self.feed.lock().unwrap();
-            feed.push_back(item.clone());
-            while feed.len() > FEED_LIMIT {
-                feed.pop_front();
-            }
-        }
-        self.send(json!({ "type": "feed", "item": item }));
+            feed::push(&mut feed, &self.feed_changes, item.clone())
+        };
+        self.send(json!({ "type": "feed", "item": item, "version": version }));
     }
 
     fn system(&self, level: &str, text: impl Into<String>) {
@@ -1673,7 +1685,11 @@ impl Shared {
         if changed_only && *listed == listing {
             return;
         }
-        listing.prune_ignored_refusals(&mut self.feed.lock().unwrap());
+        let pruned =
+            listing.prune_ignored_refusals(&mut self.feed.lock().unwrap(), &self.feed_changes);
+        if let Some(event) = pruned {
+            self.send(event);
+        }
         let mut msg = self.peers_json(&listing);
         msg["type"] = json!("peers");
         self.send(msg);
@@ -2034,6 +2050,7 @@ async fn start_inner(
         port: AtomicU16::new(0),
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
+        feed_changes: versioned::Collection::new("feed"),
         peer_names,
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
@@ -2459,6 +2476,7 @@ async fn start_inner(
     let attached_limit = || DefaultBodyLimit::max(crate::attachments::MAX_MESSAGE_REQUEST);
     let api = Router::new()
         .route("/api/state", get(state))
+        .route("/api/feed", get(feed::list))
         .route("/api/events", get(events_stream))
         .route("/api/chat", post(chat::public))
         .route("/api/chat/ask", post(chat::ask).layer(attached_limit()))
@@ -3030,6 +3048,7 @@ async fn start_inner(
             post(standin::try_question).layer(message_limit()),
         )
         .route("/api/standin/queue", get(standin::queue_list))
+        .route("/api/standin/queue/{id}", get(standin::queue_entry))
         .route("/api/standin/queue/{id}/done", post(standin::queue_done))
         .route("/api/standin/queue/{id}/react", post(standin::queue_react))
         .route("/api/standin/queue/{id}/draft", post(standin::queue_draft))
@@ -3049,6 +3068,7 @@ async fn start_inner(
         )
         .route("/api/standin/queue/{id}/grade", post(standin::queue_grade))
         .route("/api/standin/log", get(standin::log_list))
+        .route("/api/standin/log/{id}", get(standin::log_entry))
         .route("/api/standin/log/{id}/mark", post(standin::log_mark))
         .route(
             "/api/standin/log/{id}/reaction/dismiss",
@@ -3264,11 +3284,15 @@ async fn start_inner(
         )
         .route(
             "/api/develop/sessions/{id}",
-            get(develop::get).delete(develop::delete),
+            get(develop::read).delete(develop::delete),
         )
         .route(
             "/api/develop/sessions/{id}/messages",
             post(develop::send).layer(attached_limit()),
+        )
+        .route(
+            "/api/develop/sessions/{id}/messages/{message}",
+            get(develop::message),
         )
         .route(
             "/api/develop/sessions/{id}/messages/{message}/images/{at}",

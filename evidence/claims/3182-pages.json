@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "UI-FEED-PAGES",
+      "area": "web ui",
+      "claim": "GET /api/feed answers the activity feed newest first by the paging contract every paged list shares: 30 items unless limit says otherwise (at most 100), with total, limit and a next cursor; cursor=next walks every item once; a bad limit, cursor or kind is refused naming the field. q, kind and level are applied on the server, and total counts what they keep. The feed is a versioned collection (#3181): since=version answers what was added or removed since then among the items that match, or the newest page whole when more came than a page holds or the version is unknown; items trimmed past the feed's limit are recorded as removed, and refusal notices pruned as their peer is ignored are recorded as removed with a collection event naming them. Its ETag names the version and the query, so the same page gets 304 Not Modified until the feed changes.",
+      "tests": [
+        "lib::ui::feed::the_feed_pages_newest_first_30_by_default_and_the_cursor_walks_every_item_once",
+        "lib::ui::feed::the_feed_is_searched_and_filtered_on_the_server",
+        "lib::ui::feed::since_answers_the_newest_pages_changes_and_its_etag_gets_a_304_until_the_feed_changes",
+        "lib::ui::feed::items_trimmed_past_the_feeds_limit_are_recorded_as_removed"
+      ]
+    },
+    {
+      "id": "UI-RUNS-ROWS",
+      "area": "web ui",
+      "claim": "GET /api/runs with limit answers rows with only the fields the run list's card draws, not step outcomes or state, with total, limit, a next cursor that walks every run once, and the runs index's version; it leaves out run_links and the other lists /api/state has. cursor, as every paged list names it, pages as before does. Without limit, the answer is as before: whole runs with their state and run_links.",
+      "tests": [
+        "lib::ui::runs::a_runs_page_has_the_rows_the_list_shows_and_its_cursor_walks_each_run_once",
+        "ui::the_runs_list_answers_20_of_1000_kept_runs_within_100_ms"
+      ]
+    },
+    {
+      "id": "UI-DEVELOP-SESSION-PAGES",
+      "area": "web ui",
+      "claim": "GET /api/develop/sessions/{id} with limit, cursor or q answers a lead session's newest messages first by the paging contract every paged list shares, with total, limit and a next cursor; cursor=next walks every message once, q keeps the messages whose text has every word, and a bad limit or cursor is refused naming the field. Each message is a summary: its text cut at 1,000 characters with cut set, its tool calls and events counted, and an approval's arguments left out unless it waits. GET /api/develop/sessions/{id}/messages/{at} answers that message whole, as the whole session has it, and 404 for one it doesn't have. Without limit, cursor or q, the session answers every message whole as before.",
+      "tests": [
+        "lib::ui::develop::pages::a_sessions_page_has_its_newest_messages_first_and_the_cursor_walks_each_once",
+        "lib::ui::develop::pages::a_pages_message_is_a_summary_with_its_text_cut_and_its_calls_counted",
+        "lib::ui::develop::pages::a_session_is_read_whole_by_pages_and_a_message_whole_by_itself"
+      ]
+    }
+  ]
+}
