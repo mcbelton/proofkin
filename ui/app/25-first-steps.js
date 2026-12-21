@@ -455,6 +455,13 @@ async function mergeAsOwner(t) {
   }
 }
 
+/** The evidence runs the page knows of: those read, then the run links of GET /api/state, which
+ * say which runs resume which while the runs, read as their section comes into view, aren't read
+ * yet (#3182). */
+function runsKnown() {
+  return [...(state.runs ?? []), ...(state.runLinks ?? [])];
+}
+
 /** What a step can do now, or where its run went on. Active resumptions have a plan card
  * but no saved evidence run yet. Saved runs carry the same step names as the stopped run. */
 function stepRetryChoice(task, progress, runs) {
@@ -1326,7 +1333,7 @@ function checksToolGapNode({ why, now }) {
 }
 
 function taskNode(t, planGoing = false) {
-  const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
+  const retry = stepRetryChoice({ ...t, planGoing }, t.progress, runsKnown());
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
   // The model that did the work, after the provider, once its provider (or peer) said.
   const runs = (label) => t.model ? `${label} · ${t.model}` : label;
@@ -1534,6 +1541,10 @@ function taskNode(t, planGoing = false) {
   const mergeOpen = t.pull_request && t.plan && !t.for_peer && !t.finished_ms;
   const mergeHeld = mergeOpen ? t.paused?.merge : null;
   const allHeld = mergeOpen ? state.mergeFreeze : null;
+  // Whether every merge is held is read as an open pull request step's card first asks (#3182).
+  if (mergeOpen && state.mergeFreeze === undefined && typeof settingWanted === "function") {
+    settingWanted("merge-freeze", loadMergeFreezeSetting);
+  }
   const mergeGoing = mergeOpen && planGoing && ["running", "waiting"].includes(t.status);
   if (mergeHeld) {
     const since = `${mergeHeld.by} since ${stamp(mergeHeld.at_ms)}`;
@@ -1781,7 +1792,7 @@ function planNode(planId, steps, plans = null) {
   const priority = typeof planPriorityParts === "function" ? planPriorityParts(planId, steps, Boolean(active && !lead)) : {};
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
   // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
-  const resume = resumeOffer(steps, state.tasks, state.runs);
+  const resume = resumeOffer(steps, state.tasks, runsKnown());
   const resumeParts = planResumeParts(fam ?? { id: planId, steps, children: [] }, plans, resume);
   // A stopped run whose work goes on in another plan leads with that plan, and how it stopped
   // is history under it (#2785).

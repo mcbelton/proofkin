@@ -1032,9 +1032,27 @@ async function logCases() {
   assert.ok(words(item("b2b2b2b2")).includes("Marked done"), "the message picked stays, as the log has it");
 
   // A kind the log has none of says so; a long log shows 20 at a time, and Show 5 more gives
-  // focus to the first row it adds.
+  // focus to the first row it adds. The agent filters and pages the log (#3182): here a long
+  // log's pages come from this stand-in for its route, 20 rows a page, filtered by decision.
   const many = Array.from({ length: 25 }, (_, i) => ({ ...answered, id: `f${String(i).padStart(7, "0")}` }));
-  S.standinState.log = { ...S.standinState.log, log: many };
+  const agentFetch = sandbox.fetch;
+  sandbox.fetch = async (p, options) => {
+    const url = new URL(p, base);
+    if (url.pathname !== "/api/standin/log") return agentFetch(p, options);
+    requests.push({ method: options?.method ?? "GET", path: p });
+    bodies.push(undefined);
+    keys.push(undefined);
+    const kind = url.searchParams.get("decision");
+    const kept = many.filter((entry) => !kind || entry.decision === kind);
+    const at = Number(url.searchParams.get("cursor") ?? 0);
+    const body = {
+      collection: "standin-log", version: Number.MAX_SAFE_INTEGER, full: true,
+      items: kept.slice(at, at + 20), total: kept.length,
+      next: at + 20 < kept.length ? String(at + 20) : null, limit: 20, queue_days: queueDays,
+    };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  await sandbox.loadStandinLog(["log"]);
   await view("all");
   await filter("skip");
   assert.equal(textOf("#standin-messages"), "The stand-in skipped none of the questions in the log.");
@@ -1050,6 +1068,8 @@ async function logCases() {
   assert.equal(rows().length, 25);
   assert.ok(more.hidden);
   assert.equal(document.activeElement, rowOf("f0000020"), "focus goes to the first row added, not a hidden button");
+  assert.ok(requests.some((r) => r.path === "/api/standin/log?limit=20&cursor=20"), "Show 5 more reads the log's next page");
+  sandbox.fetch = agentFetch;
   S.standinState.log = { ...S.standinState.log, log: [] };
   S.renderStandinLog();
   assert.equal(textOf("#standin-messages"), "No questions yet: what the stand-in decides for each question from Teams and peers shows here.");

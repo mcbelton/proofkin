@@ -163,7 +163,7 @@ const done = {
 };
 const agent = { runs: [run], follows: [follow, done] };
 const listing = (call) => {
-  if (call === "GET /api/inbox") return { body: inbox };
+  if (call === "GET /api/inbox?limit=50") return { body: inbox };
   if (call === "GET /api/inbox/runs") return { body: { runs: agent.runs } };
   if (call === "GET /api/inbox/follows") return { body: { follows: agent.follows } };
   return assert.fail(`no answer for ${call}`);
@@ -177,7 +177,7 @@ const kept = (changed, n) => {
 (async () => {
   answer = listing;
   await S.loadInbox();
-  assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
+  assert.deepEqual(requests.splice(0), ["GET /api/inbox?limit=50", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   // What waits for the owner counts in the panel's head.
   assert.equal(words($("#inbox-count")), "2 waiting · 2 to sign off · 1 draft to grade");
   // The request still offers only its own four buttons, in its reading pane (#2893); what its

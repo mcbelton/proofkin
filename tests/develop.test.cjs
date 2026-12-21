@@ -1210,7 +1210,8 @@ function wiringCases() {
   assert.match(take("updateComposer"), /Boolean\(developWhy\)/);
   assert.match(take("submitComposer"), /else if \(developing\) \{\s*await developSend\(text, images, attachments\);/);
   assert.match(app, /msg\.type === "develop" && typeof onDevelopEvent === "function"\) onDevelopEvent\(msg\)/);
-  assert.match(take("loadState"), /loadDevelop\(\)/);
+  assert.match(take("loadState"), /loadDevelop\(\$\("#develop-view"\)\?\.hidden === true\)/,
+    "the page's load reads only the sessions' list while the Lead tab isn't chosen");
   assert.match(take("loadState"), /loadDevelopAfter\(\)/, "Tasks shows the kept plans from the start");
   assert.match(app, /\$\("#plan-editor-run"\)\.addEventListener\("click", runPlanEditor\)/);
   assert.match(take("runPlanEditor"), /if \(developState\.editing\) return developRunEdited\(\);/);

@@ -53,7 +53,7 @@ const sandbox = Object.assign(loadApp({ document, Node }), {
       source = this;
       this.readyState = 0;
     }
-    addEventListener() {}
+    addEventListener(type, listener) { ((this.listeners ??= {})[type] ??= []).push(listener); }
     close() { this.readyState = 2; }
   },
   // The stream's open and silence watches don't fire here (tests/stream_delay.test.cjs).
@@ -101,10 +101,13 @@ vm.runInContext([
 ].join(eol), sandbox);
 const run = (code) => vm.runInContext(code, sandbox);
 
-/** Opens the stream as the page does: its open reads the state. */
+/** Opens the stream as the page does: its open reads the state, as the agent's events moved on
+ * while no stream was open (its `opened`, #3182). */
 async function open() {
   run("connectEvents()");
   source.onopen();
+  const opened = { data: JSON.stringify({ type: "opened", seq: ++agent.seq }) };
+  for (const listener of source.listeners?.opened ?? []) listener(opened);
   await settle();
 }
 const send = (msg) => source.onmessage({ data: JSON.stringify({ seq: ++agent.seq, ...msg }) });

@@ -81,7 +81,9 @@ async function fetch(url, options = {}) {
 
 // ---------- the page ----------
 const drawn = { queue: 0, messages: 0, digest: 0, ops: 0, invites: 0, github: 0, tracker: 0, tunnel: 0 };
+// The sections that show, by ID: the stand-in's card always, so its lists are read (#3182).
 const shown = new Set();
+const standinCard = document.querySelector('[aria-labelledby="standin-h"]');
 const sandbox = Object.assign(loadApp({}), {
   document, Node, HTMLElement: Element, console,
   CSS: { escape: (s) => String(s) },
@@ -99,7 +101,7 @@ Object.assign(sandbox, {
   renderStandinDigest: () => drawn.digest++,
   renderStandinReactions: () => {},
   renderStandinRead: () => {},
-  sectionShows: (node) => shown.has(node?.getAttribute("id")),
+  sectionShows: (node) => node === standinCard || shown.has(node?.getAttribute("id")),
   loadOps: async () => drawn.ops++,
   loadInvites: () => drawn.invites++,
   onGithubEvent: () => drawn.github++,
@@ -131,8 +133,8 @@ const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` I
   await first;
   await settle();
   assert.deepEqual(sent(0), [
-    "/api/standin/queue", "/api/standin/digest", "/api/standin/log",
-    `/api/standin/log?since=${early} If-None-Match: W/"standin-log-${early}"`,
+    "/api/standin/queue", "/api/standin/digest", "/api/standin/log?limit=20",
+    `/api/standin/log?limit=20&since=${early} If-None-Match: W/"standin-log-${early}"`,
   ]);
   assert.deepEqual(ids(S.standinState.log.log), ["b0", "b", "a"], "the change the event told of shows");
   assert.deepEqual(ids(S.standinState.queue), ["q1"]);
@@ -147,7 +149,7 @@ const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` I
   const had = { log: log.version, queue: queue.version };
   S.applyEvent(log.set([entry("c", 3000, "Third?"), entry("b", 2000, "Second, changed?")]));
   await settle();
-  assert.deepEqual(sent(from), [`/api/standin/log?since=${had.log} If-None-Match: W/"standin-log-${had.log}"`]);
+  assert.deepEqual(sent(from), [`/api/standin/log?limit=20&since=${had.log} If-None-Match: W/"standin-log-${had.log}"`]);
   assert.deepEqual(plain(S.standinState.log.log), [entry("c", 3000, "Third?"), entry("b", 2000, "Second, changed?")]);
   assert.deepEqual(plain(S.standinState.log.retention), { days: 30, shown: "30 days" }, "the delta keeps the log's own fields");
   assert.equal(drawn.messages, once.messages + 1, "the log is drawn again once");

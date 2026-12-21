@@ -146,15 +146,18 @@ async function heldBackPastItsLimit() {
 async function slowState() {
   // A busy agent can take over 20 s to answer /api/state: the page's own reads have no limit,
   // so its state still loads, and the page never says the browser waits for a connection.
-  Object.assign(page, { state: {}, stateRequest: 0, heldEvents: [], snapshotSeq: undefined, delayedRefresh: null });
+  Object.assign(page, { state: {}, stateRequest: 0, stateRead: null, heldEvents: [], snapshotSeq: undefined, delayedRefresh: null });
   page.checkUiUpdate = () => false;
   // What loadState draws and loads once it has the state isn't under test here.
   for (const [, name] of take("loadState").matchAll(/\b((?:load|render|sync)\w+)\(/g)) {
     if (name !== "loadState") page[name] = async () => {};
   }
-  // Nor how fresh the live parts say they are, or their runs (#2619).
+  // Nor how fresh the live parts say they are, or their runs (#2619), or the reads put off until
+  // what draws them shows (#3182).
   page.renderLive = () => {};
   page.liveRuns = async () => {};
+  for (const name of ["liveAudit", "liveOps", "liveSchedules", "readSettings", "readShown"]) page[name] = async () => {};
+  page.$ = () => null;
   const busy = lateAnswer();
   answer = busy.answer;
   const loading = page.loadState();

@@ -107,7 +107,7 @@ let run = {
 const actedAs = (from, n, acted) => ({ ...from, proposals: from.proposals.map((p, at) => (at === n - 1 ? { ...p, acted } : p)) });
 const done = (p, digest) => ({ ...p.acted, status: "done", signed_off: { digest, at: 12 }, ended: { at: 12, text: "Done" }, undo: { can: false } });
 const listing = (call) => {
-  if (call === "GET /api/inbox") return { body: inbox };
+  if (call === "GET /api/inbox?limit=50") return { body: inbox };
   if (call === "GET /api/inbox/runs") return { body: { runs: [run] } };
   if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
   return assert.fail(`no answer for ${call}`);

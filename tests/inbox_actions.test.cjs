@@ -867,13 +867,13 @@ const PR_REVIEW = {
   const done = { ...follow, id: "6f7a8b9c", status: "done", why: "what it waited for came", next_ms: null, ended_ms: 3000 };
   const others = { ...follow, id: "7a8b9c0d", handler: "review" };
   answer = (call) => {
-    if (call === "GET /api/inbox") return { body: { on: true, requests: [], counts: { waiting: 0, new: 0, triaged: 0, ignored: 0 }, tallies: {} } };
+    if (call === "GET /api/inbox?limit=50") return { body: { on: true, requests: [], counts: { waiting: 0, new: 0, triaged: 0, ignored: 0 }, tallies: {} } };
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [follow, done, others] } };
     return assert.fail(`no answer for ${call}`);
   };
   await S.loadInbox();
-  assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
+  assert.deepEqual(requests.splice(0), ["GET /api/inbox?limit=50", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   const follows = () => card("pr-review").querySelector(".inbox-handler-follows");
   const followed = () => follows()?.querySelector('[data-follow="5e6f7a8b"]') ?? null;
   const cardControl = (key) => $("#inbox-handlers").querySelector(`[data-inbox-focus="${key}"]`);

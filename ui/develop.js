@@ -38,6 +38,9 @@ const developState = {
   open: null,
   // The page chose the open session already (the latest one, at first).
   chosen: false,
+  // Only the sessions' list was read since, the Lead tab not chosen (#3182): choosing it reads
+  // the rest (developShown).
+  stale: false,
   newMode: "ask_first",
   // Drops answers to requests a later one overtook.
   seq: 0,
@@ -696,10 +699,24 @@ function developSummary(session) {
 
 /** Loads the sessions, how they are kept, the budgets and the open session (at first, the
  * latest one; an archived one stays open), and again the archived sessions and the search
- * while the list shows them. */
-async function loadDevelop() {
+ * while the list shows them. `listOnly`, as the page loads or a session changes while the Lead
+ * tab isn't chosen (#3182), reads only the sessions' list: the settings and the open session,
+ * with all its messages, wait until the tab is (developShown). */
+async function loadDevelop(listOnly = false) {
   const seq = ++developState.seq;
   developState.peersKey = developPeersKey();
+  if (listOnly) {
+    try {
+      const list = await api("/api/develop/sessions");
+      if (seq !== developState.seq) return;
+      developDrawList(list);
+      developState.stale = true;
+      renderDevelop();
+    } catch (err) {
+      if (seq === developState.seq && !authLost) $("#develop-error").textContent = err.message;
+    }
+    return;
+  }
   try {
     const [list, settings] = await Promise.all([api("/api/develop/sessions"), api("/api/develop/settings")]);
     const wanted = developState.chosen ? developState.open?.id : list.sessions[0]?.id;
@@ -711,13 +728,10 @@ async function loadDevelop() {
       })
       : null;
     if (seq !== developState.seq) return;
-    developState.sessions = list.sessions;
-    developState.kept = list.kept ?? null;
-    developState.limits = list.limits;
-    developState.peers = list.peers ?? [];
-    developState.here = list.here ?? null;
+    developDrawList(list);
     developState.settings = settings;
     developState.chosen = true;
+    developState.stale = false;
     developState.open = open;
     renderDevelop();
   } catch (err) {
@@ -728,6 +742,16 @@ async function loadDevelop() {
     developState.shelf ? developLoadShelf(true) : null,
     developState.found ? developSearch(developState.found.query, true) : null,
   ]);
+}
+
+/** Keeps what GET /api/develop/sessions answered (`list`): the sessions, how they are kept, the
+ * budgets and where a lead may run. */
+function developDrawList(list) {
+  developState.sessions = list.sessions;
+  developState.kept = list.kept ?? null;
+  developState.limits = list.limits;
+  developState.peers = list.peers ?? [];
+  developState.here = list.here ?? null;
 }
 
 /** Opens session `id`, or a new one (null). */
@@ -809,7 +833,12 @@ function onDevelopEvent(msg) {
     }
     return;
   }
-  loadDevelop();
+  loadDevelop(developHidden());
+}
+
+/** Whether the Lead tab isn't chosen, so a load reads only the sessions' list (#3182). */
+function developHidden() {
+  return $("#develop-view")?.hidden === true;
 }
 
 // ---------- drawing ----------
@@ -2623,11 +2652,12 @@ function developPeersKey() {
     [p.name, p.capabilities ?? [], (p.shares ?? []).map((s) => [s.name, s.repo ?? null])]));
 }
 
-/** The tab was chosen: draws it with what the page knows now, and loads it if it never did. */
+/** The tab was chosen: draws it with what the page knows now, and loads it if it never did, or
+ * read only the sessions' list while it wasn't chosen. */
 function developShown() {
   developState.leadKey = "";
   renderDevelop();
-  if (!developState.chosen) loadDevelop();
+  if (!developState.chosen || developState.stale) loadDevelop();
 }
 
 function initDevelop() {

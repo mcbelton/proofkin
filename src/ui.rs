@@ -864,6 +864,7 @@ struct Shared {
     next_task_id: AtomicU64,
     squads: Mutex<SquadStore>,
     tx: broadcast::Sender<String>,
+    /// The number of the last event sent to the open pages (see [`Shared::publish`]).
     event_seq: Mutex<u64>,
     previews: crate::preview::Previews,
     scheduler: std::sync::OnceLock<crate::schedule::Scheduler>,
@@ -1203,6 +1204,16 @@ fn restarting(error: &anyhow::Error) -> ApiError {
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({ "error": error.to_string(), "restarting": true })),
     )
+}
+
+/// The number the events of a UI server that starts now count on from: a thousand for each
+/// millisecond since 1970, so an agent that restarts numbers its events past the last one a
+/// page heard from it before, and the page reads its state again as its stream opens (#3182).
+fn first_event_seq() -> u64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    u64::try_from(ms.saturating_mul(1000)).unwrap_or(u64::MAX / 2)
 }
 
 impl Shared {
@@ -1631,9 +1642,6 @@ impl Shared {
             // to…), it shows this name, with the real one in its tooltip.
             "peer_names": names.all(),
             "projects": self.projects_json(&peers),
-            // The last hour of each peer's machine, by machine ID, oldest first.
-            "machine_history": self.agent.machine_history(),
-            "now_ms": crate::check_history::now_ms(),
         })
     }
 
@@ -1698,6 +1706,10 @@ impl Shared {
         }
         let mut msg = self.peers_json(&listing);
         msg["type"] = json!("peers");
+        // The last hour of each peer's machine, by machine ID, oldest first: the page draws it
+        // from these events only, so `GET /api/state` leaves it out (#3182).
+        msg["machine_history"] = json!(self.agent.machine_history());
+        msg["now_ms"] = json!(crate::check_history::now_ms());
         self.send(msg);
         *listed = listing;
     }
@@ -2074,7 +2086,7 @@ async fn start_inner(
         line: crate::plan::Line::default(),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
-        event_seq: Mutex::new(0),
+        event_seq: Mutex::new(first_event_seq()),
         previews: crate::preview::Previews::default(),
         scheduler: std::sync::OnceLock::new(),
         staging: tools::Staging::default(),

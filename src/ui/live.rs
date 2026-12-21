@@ -14,12 +14,15 @@ pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiE
     drop(listed);
     v["seq"] = json!(seq);
     v["me"] = s.me_json();
-    let (feed, pruned) = {
+    // The feed's newest page, oldest first, and how to read the pages before it (#3182).
+    let (feed, page, pruned) = {
         let mut feed = s.feed.lock().unwrap();
         let pruned = listing.prune_ignored_refusals(&mut feed, &s.feed_changes);
-        (json!(*feed), pruned)
+        let (items, page) = super::feed::first_page(&feed, &s.feed_changes)?;
+        (items, page, pruned)
     };
     v["feed"] = feed;
+    v["feed_page"] = page;
     if let Some(event) = pruned {
         s.send(event);
     }
@@ -48,22 +51,34 @@ pub(super) async fn events_stream(
     State(s): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let chat = s.private_chat.lock().unwrap().subscribe();
-    live_events(s.tx.subscribe(), chat)
+    // Events are numbered as they are sent, under this lock (see `Shared::publish`): the
+    // stream gets every event after `seq`, and none before.
+    let (rx, seq) = {
+        let seq = s.event_seq.lock().unwrap();
+        (s.tx.subscribe(), *seq)
+    };
+    live_events(rx, chat, seq)
 }
 
-/// A page's live stream: the messages sent from now on, with the private chat's, until both
-/// channels close or the stream's lifetime is up (see [`page_stream`]). A page too slow to
+/// A page's live stream: `opened`, with the number of the last event sent before it (`seq`),
+/// then the messages sent from now on, with the private chat's, until both channels close or
+/// the stream's lifetime is up (see [`page_stream`]). A page whose state is as new as `seq`
+/// misses nothing, so it reads nothing again as the stream opens (#3182). A page too slow to
 /// keep up, which missed messages, gets the stream's `reopen` at once: it opens the stream again
 /// and reloads what it shows, so it misses no change no timer would read again (#3181).
 fn live_events(
     rx: broadcast::Receiver<String>,
     chat: broadcast::Receiver<chat::Item>,
+    seq: u64,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let opened = SseEvent::default()
+        .event("opened")
+        .data(format!(r#"{{"type":"opened","seq":{seq}}}"#));
     let stream = BroadcastStream::new(rx)
         .map(|msg| msg.ok().map(|msg| SseEvent::default().data(msg)))
         .merge(chat::page_updates(chat).map(|event| event.ok()))
         .map_while(|event| event.map(Ok));
-    page_stream(stream).keep_alive(page_keep_alive())
+    page_stream(tokio_stream::once(Ok(opened)).chain(stream)).keep_alive(page_keep_alive())
 }
 
 /// A page's stream says it is still open every 15 seconds while nothing else is sent, as a
@@ -148,6 +163,70 @@ mod tests {
     use super::super::tests::sent_until_it_ends;
     use super::*;
 
+    /// A UI server of a new profile `boss` in `root`, with its agent and profile.
+    async fn serve(root: &std::path::Path) -> (Agent, UiServer, Profile) {
+        use crate::agent::AgentConfig;
+
+        let profile = Profile::open_in(root, "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        (agent, server, profile)
+    }
+
+    /// `GET /api/state` sends only what the page needs as it starts (#3182): the feed's newest
+    /// page, oldest first, with the cursor `GET /api/feed` takes for the items before it, and
+    /// not the machines' last hour, which the page draws from the `peers` events.
+    #[tokio::test]
+    async fn the_state_sends_the_feeds_newest_page_and_not_the_machines_history() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        for n in 1..=45 {
+            s.system("info", format!("item {n}"));
+        }
+
+        let Json(v) = state(State(s.clone())).await.unwrap();
+        let texts: Vec<&str> = v["feed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["text"].as_str().unwrap())
+            .collect();
+        let newest: Vec<String> = (16..=45).map(|n| format!("item {n}")).collect();
+        assert_eq!(texts, newest, "the newest 30, oldest first");
+        let page = &v["feed_page"];
+        let total = s.feed.lock().unwrap().len();
+        assert!(total >= 45, "{total}");
+        assert_eq!(page["total"], json!(total));
+        assert_eq!(page["limit"], json!(30));
+        assert_eq!(page["version"], json!(s.feed_changes.version()));
+        assert!(v.get("machine_history").is_none(), "{v}");
+        assert!(v.get("now_ms").is_none(), "{v}");
+        assert!(page["next"].is_string(), "a cursor to the earlier items");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
     /// Cancels plan step `task` once a sign-off is open; the id of the run saved.
     async fn cancel_at_signoff(s: &AppState, task: &Value) -> String {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -169,32 +248,8 @@ mod tests {
     /// between calls is in the next call's links, which `GET /api/runs` answers too.
     #[tokio::test]
     async fn the_state_reads_the_runs_once_until_a_run_is_resumed_or_saved() {
-        use crate::agent::AgentConfig;
-
         let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open_in(root.path(), "boss").unwrap();
-        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
-        config.network = Network::Local;
-        config.bind = Some("127.0.0.1:0".parse().unwrap());
-        let (agent, events) = Agent::bind(config).await.unwrap();
-        let server = start(
-            agent.clone(),
-            events,
-            UiInfo {
-                profile: profile.clone(),
-                network: Network::Local,
-                serving: false,
-                access: Access::Full,
-                workspace: root.path().to_path_buf(),
-                providers: Vec::new(),
-                accounts: Vec::new(),
-                workers: None,
-            },
-            None,
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .await
-        .unwrap();
+        let (agent, server, profile) = serve(root.path()).await;
         let s = server.shared.clone();
         let reads = || s.run_lists.reads.load(Ordering::Relaxed);
         let lists = || {
@@ -258,6 +313,7 @@ mod tests {
     #[tokio::test]
     async fn the_live_stream_tells_a_slow_page_to_reopen_and_ends_when_its_channel_closes() {
         let reopen = "event: reopen\ndata: {\"type\":\"reopen\"}\n\n";
+        let opened = "event: opened\ndata: {\"type\":\"opened\",\"seq\":7}\n\n";
         let (tx, rx) = broadcast::channel(2);
         for message in ["one", "two"] {
             tx.send(message.to_owned()).unwrap();
@@ -265,8 +321,8 @@ mod tests {
         drop(tx);
         let chat = broadcast::channel(1).1;
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat)).await,
-            format!(": open\nretry: 3000\n\ndata: one\n\ndata: two\n\n{reopen}")
+            sent_until_it_ends(live_events(rx, chat, 7)).await,
+            format!(": open\nretry: 3000\n\n{opened}data: one\n\ndata: two\n\n{reopen}")
         );
 
         let (tx, rx) = broadcast::channel(2);
@@ -275,8 +331,8 @@ mod tests {
         }
         let chat = broadcast::channel(1);
         assert_eq!(
-            sent_until_it_ends(live_events(rx, chat.1)).await,
-            format!(": open\nretry: 3000\n\n{reopen}"),
+            sent_until_it_ends(live_events(rx, chat.1, 7)).await,
+            format!(": open\nretry: 3000\n\n{opened}{reopen}"),
             "missed one: reopen at once, though the channels are still open"
         );
         drop((tx, chat.0));

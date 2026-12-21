@@ -229,6 +229,8 @@ function updateComposer() {
   const noProviders = task && !availableProviders().length;
   $("#task-opts").hidden = !task;
   $("#playbook-opts").hidden = !plan;
+  // The playbooks and skills a plan's options draw are read as they first show (#3182).
+  if (plan && typeof readsShown === "function") readsShown();
   // The layout follows the mode: in a plan the text box takes the full width.
   $("#composer").dataset.mode = state.mode;
   if (!plan) $("#plan-problems").hidden = true;

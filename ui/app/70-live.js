@@ -133,7 +133,7 @@ function liveRelease(part = null) {
   if (!held.length) return;
   live().held = live().held.filter((op) => part && op.part !== part);
   for (const op of held) {
-    if (op.feed) state.feed = op.feed;
+    if (op.feed) Object.assign(state, { feed: op.feed, feedNext: op.feedNext ?? null });
     else if (op.item && !state.ignored.includes(op.item.peer)) state.feed.push(op.item);
     else if (op.tasks) state.tasks = op.tasks;
     else if (op.task) {
@@ -156,8 +156,11 @@ function liveRelease(part = null) {
 }
 
 /** The evidence runs read again, and their stamp says so. A read that answers once live
- * updates are paused draws nothing: the runs are read again on Resume. */
+ * updates are paused draws nothing: the runs are read again on Resume. While their section
+ * isn't in view (a hidden Tasks pane, or the cards above it filling the pane), nothing is read:
+ * the read waits until it is (#3182). */
 async function liveRuns() {
+  if (typeof readWhenShown === "function" && !readWhenShown("runs", $("#runs-h")?.closest("section"), liveRuns, true)) return;
   await loadRuns({ hold: () => liveHold({ part: "runs", count: 0 }) });
   liveHeard("runs");
 }
@@ -223,68 +226,129 @@ function renderLive(now = Date.now()) {
 }
 
 let stateRequest = 0;
+// What the newest state read begun says its `seq` is, once it answers (null if it failed):
+// the stream's `opened` compares it with its own (#3182).
+let stateRead = null;
+// The `seq` of the newest event the page heard on its stream.
+let heardSeq = null;
+/** Reads the page's state, then what each part shows, as one load (see currentLoad): each
+ * endpoint is read once, however many parts ask for it (#3182). */
 async function loadState() {
+  const load = currentLoad() ?? beginLoad();
   const request = ++stateRequest;
   heldEvents ??= [];
-  const s = await api("/api/state", { cache: "no-store" }).catch((err) => {
+  const asked = api("/api/state", { cache: "no-store" });
+  stateRead = asked.then((s) => (Number.isFinite(s?.seq) ? s.seq : null), () => null);
+  const s = await asked.catch((err) => {
+    endLoad(load);
     if (!authLost && request === stateRequest && state.me) releaseHeldEvents(snapshotSeq);
     throw err;
   });
-  if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
-  // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
-  // changes wait already: it is newer than those.
-  const paused = live().paused;
-  if (paused) {
-    const waits = (part) => live().held.some((h) => h.part === part);
-    const feed = liveChanges(state.feed, s.feed, false);
-    if (feed || waits("feed")) liveHold({ part: "feed", snapshot: true, feed: s.feed, count: feed });
-    const tasks = liveChanges(state.tasks, s.tasks);
-    if (tasks || waits("tasks")) liveHold({ part: "tasks", snapshot: true, tasks: s.tasks, count: tasks });
+  if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return endLoad(load);
+  try {
+    // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
+    // changes wait already: it is newer than those.
+    const paused = live().paused;
+    if (paused) {
+      const waits = (part) => live().held.some((h) => h.part === part);
+      const feed = liveChanges(state.feed, s.feed, false);
+      if (feed || waits("feed")) liveHold({ part: "feed", snapshot: true, feed: s.feed, feedNext: s.feed_page?.next ?? null, count: feed });
+      const tasks = liveChanges(state.tasks, s.tasks);
+      if (tasks || waits("tasks")) liveHold({ part: "tasks", snapshot: true, tasks: s.tasks, count: tasks });
+    }
+    Object.assign(state, {
+      me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads,
+      ...(paused ? {} : {
+        feed: s.feed, feedNext: s.feed_page?.next ?? null, tasks: s.tasks,
+        runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
+      }),
+      ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
+      approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
+    });
+    live().delayed = !!delayedRefresh;
+    setLiveLost(false);
+    renderMe();
+    if (delayedRefresh) showStreamDelayed();
+    renderPlanDraftModels();
+    renderPeers();
+    if (typeof renderProjects === "function") renderProjects();
+    if (typeof startRender === "function") startRender();
+    if (!paused) {
+      renderFeed();
+      renderTasks();
+    }
+    // The Ask conversation's turns follow their tasks, paused or not.
+    syncAskTurns(paused ? s.tasks : undefined);
+    renderApprovals();
+    if (!paused) {
+      live().shown.add("feed");
+      live().shown.add("tasks");
+    }
+    liveHeard();
+    releaseHeldEvents(s.seq);
+    // A new state may or may not have new runs: they are read on Resume, not counted as waiting.
+    const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
+    // The first view reads only what it shows (#3182): the Tasks pane's cards below its Inbox
+    // as they come into view, and the agent's settings once a page of them shows (settingRead).
+    await Promise.all([liveAudit(), runs, liveOps(), liveSchedules(), readSettings(), loadWorkers(),
+      loadChats(), loadChatMemory(),
+      typeof loadDevelop === "function" ? loadDevelop($("#develop-view")?.hidden === true) : null,
+      typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
+      typeof loadIdeas === "function" ? readShown("ideas", $("#ideas-panel"), loadIdeas, true) : null,
+      typeof loadInbox === "function" ? loadInbox({ live: true }) : null,
+      typeof loadInboxHandlers === "function" ? readShown("inbox-handlers", $("#tasks-pane"), loadInboxHandlers) : null]);
+  } finally {
+    endLoad(load);
   }
-  Object.assign(state, {
-    me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads,
-    ...(paused ? {} : {
-      feed: s.feed, tasks: s.tasks,
-      runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
-    }),
-    ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
-    approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
-  });
-  live().delayed = !!delayedRefresh;
-  setLiveLost(false);
-  renderMe();
-  if (delayedRefresh) showStreamDelayed();
-  renderPlanDraftModels();
-  renderPeers();
-  if (typeof renderProjects === "function") renderProjects();
-  if (typeof startRender === "function") startRender();
-  if (!paused) {
-    renderFeed();
-    renderTasks();
-  }
-  // The Ask conversation's turns follow their tasks, paused or not.
-  syncAskTurns(paused ? s.tasks : undefined);
-  renderApprovals();
-  if (!paused) {
-    live().shown.add("feed");
-    live().shown.add("tasks");
-  }
-  liveHeard();
-  releaseHeldEvents(s.seq);
-  // A new state may or may not have new runs: they are read on Resume, not counted as waiting.
-  const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
-  await Promise.all([loadAudit(), runs, loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadLessonsPulls(), loadDepsPulls(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
-    loadChats(), loadChatSettings(), loadChatMemory(),
-    typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
-    typeof loadStandin === "function" ? loadStandin() : null,
-    typeof loadOwnerName === "function" ? loadOwnerName() : null,
-    typeof loadDevelop === "function" ? loadDevelop() : null,
-    typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
-    typeof loadIdeas === "function" ? loadIdeas() : null,
-    typeof loadInbox === "function" ? loadInbox({ live: true }) : null,
-    typeof loadInboxHandlers === "function" ? loadInboxHandlers() : null,
-    typeof loadInboxAssigned === "function" ? loadInboxAssigned() : null,
-    typeof loadTunnel === "function" ? loadTunnel() : null]);
+}
+
+/** The agent's settings, each as settingRead reads it: once a page of them shows (#3182). */
+function readSettings() {
+  const reads = {
+    "auto-resume": loadAutoResume, delegate: loadDelegateSetting, merge: loadMergeSetting,
+    "merge-queue": loadMergeQueueSetting, "merge-freeze": loadMergeFreezeSetting, lessons: loadLessonsPulls,
+    deps: loadDepsPulls, "cancel-ci": loadCancelCiSetting, checks: loadChecksSetting, upgrades: loadUpgradeSettings,
+    "keep-awake": loadKeepAwake, limits: loadAgentLimits, reviews: loadPeerReviews, tools: loadTools,
+    connect: loadConnect, factory: loadFactory, invites: loadInvites, "chat-settings": loadChatSettings,
+  };
+  if (typeof loadFactoryCatalog === "function") reads.catalog = loadFactoryCatalog;
+  if (typeof loadStandin === "function") reads.standin = loadStandin;
+  if (typeof loadOwnerName === "function") reads["owner-name"] = loadOwnerName;
+  if (typeof loadInboxAssigned === "function") reads["inbox-assigned"] = loadInboxAssigned;
+  if (typeof loadTunnel === "function") reads.tunnel = loadTunnel;
+  return Promise.all(Object.entries(reads).map(([key, read]) => settingRead(key, read)));
+}
+
+/** The audit log, read as the evidence runs above it come into view (#3182): its own section
+ * shows only once the log says auditing is on. */
+function liveAudit() {
+  return readShown("audit", $("#runs-h")?.closest("section"), loadAudit, true);
+}
+
+/** The health panel, read while it is in view (#3182). */
+function liveOps() {
+  return readShown("ops", $("#health")?.closest("section"), loadOps, true);
+}
+
+/** The skills and agents (state.skills, state.agents), read once what draws them shows (#3182):
+ * the Skills list in view, the plan composer's options, the plan editor, or Settings (the
+ * factory's agents). Null while the read waits. */
+function liveSkills() {
+  const places = [
+    ["skills", $("#skills-box"), true], ["skills-plan", $("#playbook-opts")],
+    ["skills-editor", $("#plan-editor-page")], ["skills-settings", $("#settings")],
+  ];
+  const read = () => {
+    for (const [key] of places) listReads().delete(key);
+    return loadSkills();
+  };
+  const shows = places.map(([key, node, inView]) => readWhenShown(key, node, read, inView));
+  return shows.some(Boolean) ? read() : null;
+}
+
+/** The schedules, read while they are in view (#3182). */
+function liveSchedules() {
+  return readShown("schedules", $("#schedules-h")?.closest("section"), loadSchedules, true);
 }
 
 let events = null;
@@ -299,7 +363,11 @@ let eventsRetry = null;
 const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed"]);
 let heldEvents = [];
 let snapshotSeq;
+// The events that bring what changed with them: the others make the page read something again,
+// so a load's reads begun before them are not shared after them (#3182).
+const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive"]);
 function receiveEvent(msg) {
+  if (!LOAD_KEEPS.has(msg.type)) loadChanged();
   if (STATE_EVENTS.has(msg.type)) {
     if (heldEvents) {
       heldEvents.push(msg);
@@ -324,25 +392,49 @@ function connectEvents() {
   const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   events = source;
   watchStream(source, delayedRefresh ? STREAM_SILENCE : STREAM_OPEN_WAIT);
-  // Each open (the first, a reconnect after an error, one after the tab was hidden) reads
-  // again what the page shows: changes made while no stream was open show.
-  source.onopen = () => {
-    watchStream(source, STREAM_SILENCE);
-    endStreamDelay();
+  // Reads again what the page shows: changes made while no stream was open show.
+  const reload = () => {
     // A reconnect can be to a restarted agent whose sequence starts over.
     heldEvents = [];
     snapshotSeq = undefined;
-    catchUpPrivateChat(true);
+    beginLoad();
     loadState().catch((err) => toast(err.message, "error"));
-    loadSkills().catch(() => {});
+    Promise.resolve(liveSkills()).catch(() => {});
     // GitHub and Tracker load on their events, which a closed stream (a hidden tab) misses.
     onGithubEvent();
     onTrackerEvent();
   };
+  // A new stream's first open (the first, one after the tab was hidden, the agent's reopen)
+  // waits for its `opened`, which says which event it starts after: the page reads again only
+  // if it missed one (#3182). Another open of the same stream (the browser reconnecting after
+  // an error) reads again at once.
+  source.onopen = () => {
+    watchStream(source, STREAM_SILENCE);
+    endStreamDelay();
+    catchUpPrivateChat(true);
+    source.opens = (source.opens ?? 0) + 1;
+    if (source.opens === 1 && (stateRead || heardSeq !== null)) {
+      source.awaitOpened = true;
+      return;
+    }
+    source.awaitOpened = false;
+    reload();
+  };
+  source.addEventListener("opened", async (e) => {
+    watchStream(source, STREAM_SILENCE);
+    if (!source.awaitOpened || events !== source) return;
+    source.awaitOpened = false;
+    const opened = JSON.parse(e.data).seq;
+    const read = await stateRead;
+    const known = Math.max(read ?? -Infinity, heardSeq ?? -Infinity);
+    if (!(known >= opened) && events === source) reload();
+  });
   source.onmessage = (e) => {
     watchStream(source, STREAM_SILENCE);
     live().heard = Date.now();
-    receiveEvent(JSON.parse(e.data));
+    const msg = JSON.parse(e.data);
+    if (Number.isFinite(msg.seq)) heardSeq = Math.max(heardSeq ?? msg.seq, msg.seq);
+    receiveEvent(msg);
   };
   source.addEventListener("keepalive", () => {
     watchStream(source, STREAM_SILENCE);
@@ -355,6 +447,7 @@ function connectEvents() {
   });
   source.addEventListener("private-chat-refresh", () => {
     watchStream(source, STREAM_SILENCE);
+    loadChanged();
     catchUpPrivateChat();
   });
   // The agent ends each stream after a while (a relay may never say a tab went away): open
@@ -478,11 +571,11 @@ function refreshWhileDelayed() {
  * queue and digest update on their collection events (onCollectionEvent). */
 function refreshSlowPanels() {
   if (!token || authLost || document.hidden) return;
-  if (sectionShows($("#health"))) loadOps().catch(() => {});
+  if (sectionShows($("#health"))) Promise.resolve(liveOps()).catch(() => {});
   if (sectionShows($("#machine-invites"))) loadInvites();
   onGithubEvent();
   onTrackerEvent();
-  if (typeof loadTunnel === "function") loadTunnel();
+  if (typeof loadTunnel === "function") settingRead("tunnel", loadTunnel);
   rereadUnversioned();
 }
 
@@ -513,38 +606,40 @@ function applyEvent(msg) {
       liveHeard("tasks");
     }
   }
-  else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "audit") Promise.resolve(liveAudit()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "runs") {
     if (!liveHold({ part: "runs", count: 1 })) liveRuns().catch((err) => toast(err.message, "error"));
   }
-  else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "schedules") Promise.resolve(liveSchedules()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
-  else if (msg.type === "limits") loadAgentLimits();
+  // The settings follow their events once read (settingRead): before, they wait for a page of
+  // them to show (#3182).
+  else if (msg.type === "limits") settingRead("limits", loadAgentLimits);
   else if (msg.type === "plan-settings") {
-    loadAutoResume();
+    settingRead("auto-resume", loadAutoResume);
     // Pending automatic resumes follow the owner's setting.
     if (!liveHold({ part: "runs", count: 1 })) liveRuns().catch((err) => toast(err.message, "error"));
-    loadDelegateSetting();
-    loadMergeSetting();
-    loadMergeQueueSetting();
-    loadMergeFreezeSetting();
-    loadLessonsPulls();
-    loadCancelCiSetting();
-    loadChecksSetting();
-    loadUpgradeSettings();
+    settingRead("delegate", loadDelegateSetting);
+    settingRead("merge", loadMergeSetting);
+    settingRead("merge-queue", loadMergeQueueSetting);
+    settingRead("merge-freeze", loadMergeFreezeSetting);
+    settingRead("lessons", loadLessonsPulls);
+    settingRead("cancel-ci", loadCancelCiSetting);
+    settingRead("checks", loadChecksSetting);
+    settingRead("upgrades", loadUpgradeSettings);
   }
   else if (msg.type === "tools") {
-    loadTools().catch((err) => toast(err.message, "error"));
+    Promise.resolve(settingRead("tools", loadTools)).catch((err) => toast(err.message, "error"));
     // A folder or the reviews this agent does for peers changed (#1127).
-    loadPeerReviews();
+    settingRead("reviews", loadPeerReviews);
     // Skills and agents changed: a plan naming them is checked again.
-    loadSkills().then(schedulePlanCheck).catch(() => {});
+    Promise.resolve(liveSkills()).then((read) => read !== null && schedulePlanCheck()).catch(() => {});
   }
-  else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
-  else if (msg.type === "lessons") loadLessonsPulls();
-  else if (msg.type === "deps") loadDepsPulls();
+  else if (msg.type === "ops") Promise.resolve(liveOps()).catch((err) => toast(err.message, "error"));
+  else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls);
+  else if (msg.type === "deps") settingRead("deps", loadDepsPulls);
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
-  else if (msg.type === "invites") loadInvites();
+  else if (msg.type === "invites") settingRead("invites", loadInvites);
   else if (msg.type === "factory") onFactoryEvent(msg);
   else if (msg.type === "develop" && typeof onDevelopEvent === "function") onDevelopEvent(msg);
   else if (msg.type === "chats") onChatsEvent(msg);
@@ -645,7 +740,12 @@ async function startSession() {
   if (error) toast(error, "error");
   // A load the sign-in's end stopped adds no toast: the banner says so, once.
   const loadFailed = (err) => { if (!authLost) toast(err.message, "error"); };
-  for (const load of [loadPlaybooks, loadSkills, loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
+  // One load (#3182): what these and the state's loads read twice is read once.
+  beginLoad();
+  for (const load of [loadGithub, loadWorkiq, loadTracker]) load().catch(loadFailed);
+  // The skills and the playbooks only once what draws them shows (#3182).
+  Promise.resolve(liveSkills()).catch(loadFailed);
+  Promise.resolve(readShown("playbooks", $("#playbook-opts"), loadPlaybooks)).catch(loadFailed);
   // The state loads now, not only once the stream opens: a relay may never pass it on (#1080).
   loadState().catch(loadFailed);
   // A tab opened hidden opens its stream once it is shown.
@@ -677,6 +777,10 @@ function init() {
     b.setAttribute("aria-checked", String(b.dataset.feedShow === feedShow));
     b.tabIndex = b.dataset.feedShow === feedShow ? 0 : -1;
   }
+  // Scrolled to its top, the feed reads its earlier items (#3182), as Show more does.
+  $("#feed").addEventListener("scroll", () => {
+    if (state.feedNext && $("#feed").scrollTop < 40) loadEarlierFeed();
+  }, { passive: true });
 
   $("#composer").addEventListener("submit", submitComposer);
   window.addEventListener("pagehide", () => {

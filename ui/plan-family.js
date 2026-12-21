@@ -367,6 +367,10 @@ function planGoesOnLine(g) {
  * `basis`, the line naming the runs whose work it builds on, or null (#2534). Resume… asks
  * first while a plan that builds on the run's work goes on. */
 function planResumeParts(p, plans, offer) {
+  // Whether automatic resumes are on is read as a stopped plan's card first asks (#3182).
+  if (offer.offer && autoResumeEnabled === undefined && typeof settingWanted === "function") {
+    settingWanted("auto-resume", loadAutoResume);
+  }
   const st = planFamilyResume(p, plans, offer, state.autoResumes ?? [], autoResumeEnabled);
   const [planId, runId] = [p.id, offer.runId];
   const actions = [];

@@ -60,7 +60,8 @@ const context = Object.assign(loadApp({}), {
   },
   CSS: { escape: (s) => String(s) },
   $: (selector) => (page[selector] ??= new Node("div")),
-  state: { tasks: [], runs: [], projects: [] },
+  // Whether every merge is held, read already (the page reads it as a card first asks, #3182).
+  state: { tasks: [], runs: [], projects: [], mergeFreeze: null },
   openPlans: new Map(),
   stamp: (ms) => `at ${ms}`, duration: () => "1 h", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", ICONS: {}, icon: () => null,

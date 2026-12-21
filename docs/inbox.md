@@ -2062,8 +2062,15 @@ waits for you as below. A dropped event stream shows one "Reconnecting…" banne
 it holds say "Last seen" with the time.
 
 The list shows the first 50 rows or groups, then **Show 50 more**; focus stays on the button
-(or goes to the first new row) as it adds them, and nothing already shown moves. A look that
-finds something new shows "3 new – show" at the top of the list instead of changing it, and an
+(or goes to the first new row) as it adds them, and nothing already shown moves. The panel
+reads the agent's first 50 requests, each as its row's summary
+([#3182](https://github.com/mcbelton/proofkin/issues/3182)). Once it has shown them all and the
+agent has more, **Show more** reads the next 50 ("Reading…" while it does), and opening a
+request reads it whole. The find bar and the filters look only in the requests read so far.
+A request whose action waits for your sign-off or a draft's grade is read and listed even when
+it is past those pages, and **Needs you** counts the waiting requests past them as one item.
+A look that finds something new shows "3 new – show" at the top of the list instead of
+changing it, and an
 update that comes while the pointer or the focus is in the list waits until both have left it:
 the rows under them are never reordered or removed. Paging never takes away the row selected,
 checked or last used.

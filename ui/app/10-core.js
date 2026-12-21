@@ -724,6 +724,123 @@ function drawPutOff(node, force = false) {
   return true;
 }
 
+// ---------- lists read while they show (#3182) ----------
+// A long list the page keeps (the Inbox, the evidence runs, the stand-in's messages, queue and
+// digest) isn't read while what shows it is hidden: a collapsed pane, the other panes on a phone,
+// the page under Settings, a Settings section not open, and for a card, while it is scrolled out
+// of view. Its read waits, the last one asked for each list, and runs once the list shows: a
+// ResizeObserver sees it get a box, an IntersectionObserver sees it scroll into view, and a change
+// of the layout or of the Settings page asks (readsShown).
+
+/** The reads put off while their list doesn't show, by key: { node, read, inView }. */
+function listReads() {
+  listReads.all ??= new Map();
+  return listReads.all;
+}
+
+/** Whether list `node` shows now (#3182): sectionShows, and neither it nor what holds it is
+ * hidden or a collapsed pane (which keeps only its head); with `inView`, also in view as an
+ * IntersectionObserver last saw it, and not before one first said so. A page without the node
+ * can't tell: its list reads as before. */
+function listShows(node, inView = false) {
+  if (!node) return true;
+  if (!sectionShows(node)) return false;
+  if (node.closest?.("[hidden]")) return false;
+  // A phone shows one pane at a time, whole, whatever was collapsed on a wider screen.
+  if (node.closest?.(".pane[data-collapsed]") && !phoneLayout()) return false;
+  if (!inView || typeof IntersectionObserver !== "function") return true;
+  return node.listInView === true;
+}
+
+/** Whether the page has a phone's layout (the width at most 760 px), which shows one pane at a
+ * time and no collapsed pane (see ui/app.css). */
+function phoneLayout() {
+  return typeof matchMedia === "function" && matchMedia("(max-width: 760px)")?.matches === true;
+}
+
+/** Whether the list `key`, shown in `node`, may be read now (#3182): it shows (listShows, in
+ * view too with `inView`). Else `read` waits, in place of any read of the list put off before,
+ * and runs once it shows. */
+function readWhenShown(key, node, read, inView = false) {
+  if (listShows(node, inView)) {
+    listReads().delete(key);
+    return true;
+  }
+  listReads().set(key, { node, read, inView });
+  listWatch(node, inView);
+  return false;
+}
+
+/** Watches list `node` for showing (#3182): its box (ResizeObserver) and, with `inView`,
+ * whether it is in view (IntersectionObserver), each change running the reads put off that it
+ * lets run. */
+function listWatch(node, inView = false) {
+  if (!node) return;
+  node.listWatch ??= new Map();
+  const seen = (entries) => {
+    for (const entry of entries ?? []) {
+      if (entry?.target === node && typeof entry.isIntersecting === "boolean") node.listInView = entry.isIntersecting;
+    }
+    readsShown();
+  };
+  const watches = [["resize", globalThis.ResizeObserver]];
+  if (inView) watches.push(["view", globalThis.IntersectionObserver]);
+  for (const [kind, Watch] of watches) {
+    if (typeof Watch !== "function" || node.listWatch.has(kind)) continue;
+    const watch = new Watch(seen);
+    watch.observe(node);
+    node.listWatch.set(kind, watch);
+  }
+}
+
+/** Runs each read put off whose list shows now (#3182), as a pane opened, a Settings section
+ * shown or a card scrolled into view lets it: resolves once they are read. A read that fails
+ * says so in a toast, as the page's refresh does. */
+function readsShown() {
+  const due = [];
+  for (const [key, { node, read, inView }] of [...listReads()]) {
+    if (!listShows(node, inView)) continue;
+    listReads().delete(key);
+    due.push(Promise.resolve().then(read).catch((err) => {
+      if (typeof toast === "function") toast(err.message, "error");
+    }));
+  }
+  return Promise.all(due);
+}
+
+/** Reads list `key` with `read` now if `node` shows (readWhenShown, in view too with `inView`),
+ * answering what `read` does; else null, and `read` runs once it shows (#3182). */
+function readShown(key, node, read, inView = false) {
+  return readWhenShown(key, node, read, inView) ? read() : null;
+}
+
+/** Reads setting `key` with `read` (#3182): now if it was read before or a page that draws the
+ * settings shows (Settings, or Get started with its Set up more), answering what `read` does;
+ * else null, and `read` runs once one of them shows. Once read, a setting follows its events
+ * whatever shows. */
+function settingRead(key, read) {
+  const known = (settingRead.known ??= new Set());
+  const pages = ["#settings", "#start"].map((sel) => $(sel)).filter(Boolean);
+  const again = () => settingRead(key, read);
+  const keyOf = (page) => `setting:${key}:${page.id}`;
+  if (!known.has(key) && pages.length && !pages.map((page) => readWhenShown(keyOf(page), page, again)).some(Boolean)) {
+    return null;
+  }
+  for (const page of pages) listReads().delete(keyOf(page));
+  known.add(key);
+  return read();
+}
+
+/** Reads setting `key` with `read` once, soon, for a card that draws it (a task's) while no page
+ * of settings shows, unless it was read already (#3182). */
+function settingWanted(key, read) {
+  const known = (settingRead.known ??= new Set());
+  if (known.has(key)) return;
+  known.add(key);
+  for (const id of ["settings", "start"]) listReads().delete(`setting:${key}:${id}`);
+  Promise.resolve().then(read).catch(() => {});
+}
+
 /** Makes `old`, an element that holds only its words (a count's badge), say what `fresh`, drawn
  * from the latest, says: its attributes and words change in place, the element stays. */
 function sayInPlace(old, fresh) {
@@ -1041,6 +1158,49 @@ async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   }
 }
 
+/** The page's load under way, if any (#3182): from the first read of a load (startSession, or
+ * the stream opening again with the page's state behind) until its state read settles. While it
+ * lasts, the GETs that read the same path share one read (api, readKept), so each endpoint is
+ * read once per load however many parts of the page ask for it. `reads` holds the reads begun,
+ * by path. */
+function currentLoad() {
+  return currentLoad.load ?? null;
+}
+
+/** Begins a load (see currentLoad): the reads made from now on share theirs until endLoad. */
+function beginLoad() {
+  currentLoad.load = { reads: new Map() };
+  return currentLoad.load;
+}
+
+/** Ends `load`, if it is still the load under way: later reads go out again. */
+function endLoad(load) {
+  if (currentLoad.load === load) currentLoad.load = null;
+}
+
+/** Something changed while a load is under way (the page sent a change, or an event said one
+ * happened): reads from now on go out again rather than share one begun before it. */
+function loadChanged() {
+  if (currentLoad.load) currentLoad.load.reads = new Map();
+}
+
+/** The read of `key` in `load`: the one begun, else `start()`'s. A read that failed stays shared
+ * too: the parts that ask for it in the same load get its error, and the next load reads again. */
+function loadRead(load, key, start) {
+  let read = load.reads.get(key);
+  if (!read) {
+    read = start();
+    load.reads.set(key, read);
+  }
+  return read;
+}
+
+/** A copy of a shared answer, so no part of the page changes what another reads. */
+function loadCopy(answer) {
+  if (answer === null || typeof answer !== "object") return answer;
+  return typeof structuredClone === "function" ? structuredClone(answer) : JSON.parse(JSON.stringify(answer));
+}
+
 async function api(path, options = {}) {
   await signIn;
   // Once the session has ended nothing more goes out: the agent refuses the token.
@@ -1052,6 +1212,11 @@ async function api(path, options = {}) {
   // Only a change, which a button sends, has a limit (#2020). The page's own reads, such as
   // /api/state, wait as long as a busy agent takes to answer them, as they always did.
   const read = (sent.method ?? "GET").toUpperCase() === "GET";
+  if (!read) loadChanged();
+  // While the page loads, the parts that read the same path share one read (#3182): each gets
+  // its own copy of the answer.
+  const load = read && !answered && Object.keys(sent).every((key) => key === "cache") ? currentLoad() : null;
+  if (load) return loadCopy(await loadRead(load, path, () => api(path, { ...sent, answered: {} })));
   const res = await limitedFetch(path, {
     ...sent,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(sent.headers || {}) },
@@ -1130,7 +1295,18 @@ function keptAnswer(entry, normalize) {
  * changed since the copy's is read. An answer with no version is kept as it is, and read whole
  * next time. `normalize`, if given, makes what resolves (the copy keeps the agent's), and
  * `reread` reads it again when a collection event says it changed (onCollectionEvent). */
-async function readKept(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null } = {}) {
+async function readKept(path, options = {}) {
+  const load = currentLoad();
+  if (!load) return readKeptNow(path, options);
+  // In a load (#3182), the parts that read the same collection share one read.
+  await loadRead(load, `kept ${path}`, () => readKeptNow(path, options));
+  const entry = keptReads().get(path);
+  if (entry && options.reread) entry.reread = options.reread;
+  return keptLatest(path, options.normalize ?? null);
+}
+
+/** readKept's read, which no load shares. */
+async function readKeptNow(path, { list = null, order = null, lists = [], whole = null, normalize = null, reread = null } = {}) {
   const all = keptReads();
   const entry = all.get(path) ?? { answer: null, version: null, etag: null, name: null, reread: null, wanted: null };
   if (reread) entry.reread = reread;
@@ -1167,7 +1343,7 @@ async function readKept(path, { list = null, order = null, lists = [], whole = n
   // into it: the copy is as new, or what changed since its version is read.
   if (delta && entry.version !== asked) {
     if (entry.version !== null && answer.version <= entry.version) return keptCaughtUp(entry, normalize);
-    return readKept(path, { list, order, lists, whole, normalize, reread });
+    return readKeptNow(path, { list, order, lists, whole, normalize, reread });
   }
   let merged;
   if (delta) {
@@ -1191,6 +1367,23 @@ async function readKept(path, { list = null, order = null, lists = [], whole = n
 function keptLatest(path, normalize = null) {
   const entry = keptReads().get(path);
   return entry && entry.answer !== null ? keptAnswer(entry, normalize) : null;
+}
+
+/** Adds `items`, a later page of the paged collection kept at `path` (#3182), to its copy's
+ * `list` by id (keptMerge, in `order` if given), so the changes since its version, which are of
+ * the whole list, keep applying to every page read: what the copy keeps now, or null when it
+ * keeps none. */
+function keptAppend(path, list, items, order = null) {
+  const entry = keptReads().get(path);
+  if (!entry || entry.answer === null) return null;
+  entry.answer = { ...entry.answer, [list]: keptMerge(entry.answer[list], { added: items }, order) };
+  return keptAnswer(entry);
+}
+
+/** Drops the copy kept of the collection at `path` (#3182): a page of a search or a filter no
+ * longer shown, which no event reads again. */
+function keptForget(path) {
+  keptReads().delete(path);
 }
 
 /** The newest version an event told of, by collection (#3181), whether or not the page kept a
@@ -1261,7 +1454,9 @@ function rereadKept(reread) {
             // Tried again below while a copy it reads is behind.
           }
         } while (run.again && behind());
-        if (tries >= retries || !behind() || authLost) break;
+        // A read put off while its list is hidden (#3182) runs once the list shows: no retry.
+        const putOff = [...listReads().values()].some((due) => due.read === reread);
+        if (putOff || tries >= retries || !behind() || authLost) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs * 2 ** tries, retryMaxMs)));
       }
     } finally {

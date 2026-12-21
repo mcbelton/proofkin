@@ -131,6 +131,20 @@ const inboxState = {
   page: 50,
   /** The rows or groups the list drew and counts in its page, by their data-row, in its order. */
   pageRows: [],
+  /** How many rows or groups of the requests read the list didn't draw at its last draw. */
+  left: 0,
+  /** Where the agent's next page of requests starts (#3182): its `next` cursor, or null when
+   * every request was read (or the agent answered them whole). */
+  next: null,
+  /** Whether Show more reads the next page now, and why its last read failed. */
+  moreBusy: false,
+  moreError: "",
+  /** The requests read whole for their reading panes (#3182), by id: a page lists each as its
+   * row's summary. */
+  details: new Map(),
+  /** The requests whose whole read runs now, and the revision of each whose read failed. */
+  detailReads: new Set(),
+  detailFailed: new Map(),
   /** The requests the list draws, by id (#2893): those of the first answer, then those the
    * owner showed with "N new – show". Null until the Inbox loads. */
   seen: null,
@@ -297,6 +311,12 @@ const INBOX_BULK_PATH = "/api/inbox/bulk";
  * (#2893). */
 const INBOX_PAGE = 50;
 
+/** The Inbox's list as the panel reads it (#3182): its first page of INBOX_PAGE requests, each
+ * as its row's summary, in the Inbox's order (those waiting first), with the Inbox's counts and
+ * `next`, where the next page starts. Show more reads the next once it has drawn every request
+ * read. */
+const INBOX_LIST_PATH = `/api/inbox?limit=${INBOX_PAGE}`;
+
 /** How long an ignored group's Undo shows where the group was. */
 const INBOX_GROUP_UNDO_MS = 10 * 60_000;
 
@@ -326,6 +346,133 @@ function inboxWithSnoozed(answer) {
   const listed = answer.requests ?? [];
   const ids = new Set(listed.map((r) => r.id));
   return { ...answer, requests: [...listed, ...snoozed.filter((r) => !ids.has(r.id))], snoozed: [] };
+}
+
+/** A full answer of the Inbox's list (#3182): its first page replaces what was read, so Show
+ * more reads on from where it ends (its `next`); the snoozed requests are among the others
+ * (inboxWithSnoozed). */
+function inboxFirstPage(answer) {
+  inboxState.next = typeof answer?.next === "string" ? answer.next : null;
+  return inboxWithSnoozed(answer);
+}
+
+/** Whether the panel holds only some pages of the Inbox's list (#3182): the agent counts its
+ * requests (`total`) then, and the panel keeps its counts. */
+function inboxPaged(info) {
+  return Number.isFinite(info?.total);
+}
+
+/** Reads the Inbox's next page (#3182), adds its requests to those read and draws them, as the
+ * collection's later changes apply to every page read (keptAppend). Show more says "Reading…"
+ * meanwhile; a failure shows under it, in the agent's words. */
+async function inboxReadMore() {
+  const cursor = inboxState.next;
+  if (!cursor || inboxState.moreBusy) return;
+  inboxState.moreBusy = true;
+  inboxState.moreError = "";
+  inboxDrawMore();
+  try {
+    const page = await api(`${INBOX_LIST_PATH}&cursor=${encodeURIComponent(cursor)}`);
+    const items = Array.isArray(page?.items) ? page.items : [];
+    if (inboxState.next === cursor) inboxState.next = typeof page?.next === "string" ? page.next : null;
+    keptAppend(INBOX_LIST_PATH, "requests", items);
+    for (const held of [inboxState.info, inboxState.pending].filter(Boolean)) {
+      held.requests = keptMerge(held.requests, { added: items });
+    }
+    for (const r of items) inboxState.seen?.add(r.id);
+  } catch (err) {
+    inboxState.moreError = `The next requests can't be read: ${err.message}`;
+  } finally {
+    inboxState.moreBusy = false;
+  }
+}
+
+/** Draws Show more's state: "Reading…" while it reads, and why its last read failed. */
+function inboxDrawMore() {
+  const button = $("#inbox-more-show");
+  if (button) {
+    button.disabled = inboxState.moreBusy;
+    if (inboxState.moreBusy) button.textContent = "Reading…";
+  }
+  inboxSetText($("#inbox-more-error"), inboxState.moreError);
+}
+
+/** Request `r` as its reading pane draws it (#3182): a page lists it as its row's summary, with
+ * no text, places, references or triage's why, so the pane reads it whole once
+ * (GET /api/inbox/requests/{id}) and again only once its revision moves; meanwhile it draws the
+ * summary, its newest place as its places. Its state comes from the list, newer than the read. */
+function inboxDetailed(r) {
+  if (Array.isArray(r.places)) return r;
+  const read = inboxState.details.get(r.id);
+  if (read && read.revision === r.revision) {
+    const { state, snoozed, back, done_elsewhere: elsewhere } = r;
+    return { ...read, state, snoozed, back, done_elsewhere: elsewhere };
+  }
+  if (inboxState.detailFailed.get(r.id) !== r.revision) inboxReadDetail(r);
+  return { ...r, places: r.place ? [r.place] : [] };
+}
+
+/** Reads request `r` whole for its reading pane (#3182), once at a time, and draws the panel
+ * again with it. A failure says so on its row, in the agent's words, and isn't read again until
+ * the row is opened again or the request changes. */
+async function inboxReadDetail(r) {
+  if (inboxState.detailReads.has(r.id)) return;
+  inboxState.detailReads.add(r.id);
+  try {
+    const answer = await api(`/api/inbox/requests/${encodeURIComponent(r.id)}`);
+    const request = { ...answer };
+    // Its messages, runs and follows: the panel reads the handlers' apart.
+    for (const field of ["items", "runs", "follows"]) delete request[field];
+    inboxState.details.set(r.id, request);
+    inboxState.detailFailed.delete(r.id);
+    if (inboxState.errors.get(r.id)?.startsWith(INBOX_DETAIL_FAILED)) inboxState.errors.delete(r.id);
+  } catch (err) {
+    inboxState.detailFailed.set(r.id, r.revision);
+    inboxState.errors.set(r.id, `${INBOX_DETAIL_FAILED}: ${err.message}`);
+  } finally {
+    inboxState.detailReads.delete(r.id);
+  }
+  renderInbox();
+}
+
+/** What a failed whole read of a request says before the agent's words. */
+const INBOX_DETAIL_FAILED = "What it says can't be read";
+
+/** Reads whole each request that an Inbox action's sign-off or practice draft waits on but that
+ * the pages read don't hold (#3182), and adds it to them, so Needs you and the list show it as
+ * they did when the Inbox came whole: whether it added one. A request the agent no longer has
+ * isn't asked for again. */
+async function inboxReadAsked() {
+  const info = inboxState.pending ?? inboxState.info;
+  if (!inboxPaged(info)) return false;
+  const held = new Set((info.requests ?? []).map((r) => r.id));
+  const gone = (inboxState.askedGone ??= new Set());
+  const wanted = new Set();
+  for (const run of inboxState.runs ?? []) {
+    if (held.has(run.request) || gone.has(run.request)) continue;
+    const waits = (run.proposals ?? []).some((p) => p.acted?.status === "asking"
+      || (p.acted?.status === "practice" && !p.acted.graded));
+    if (waits) wanted.add(run.request);
+  }
+  if (!wanted.size) return false;
+  const read = await Promise.allSettled([...wanted].map((id) => api(`/api/inbox/requests/${encodeURIComponent(id)}`)));
+  const items = [];
+  read.forEach((answer, i) => {
+    if (answer.status === "rejected") {
+      if (answer.reason?.status === 404) gone.add([...wanted][i]);
+      return;
+    }
+    const request = { ...answer.value };
+    for (const field of ["items", "runs", "follows"]) delete request[field];
+    items.push(request);
+  });
+  if (!items.length) return false;
+  keptAppend(INBOX_LIST_PATH, "requests", items);
+  for (const kept of [inboxState.info, inboxState.pending].filter(Boolean)) {
+    kept.requests = keptMerge(kept.requests, { added: items });
+  }
+  for (const r of items) inboxState.seen?.add(r.id);
+  return true;
 }
 
 /** When the snooze dialog's `choice` ends, by `now`'s clock (#2621), each in local time:
@@ -370,8 +517,10 @@ function inboxShown() {
  * refresh, not the owner's action) changes no row while the pointer or the focus is in the list:
  * its requests wait until both leave it (see inboxCalmEnded). New requests, live or not, wait for
  * "N new – show" (#2893). The first load says the panel is reading once it takes a while
- * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). */
+ * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). While the tasks pane
+ * is hidden, a live update reads nothing: it waits until the pane shows (#3182). */
 async function loadInbox({ live = false, retry = false } = {}) {
+  if (live && typeof readWhenShown === "function" && !readWhenShown("inbox", $("#tasks-pane"), inboxReread)) return;
   const seq = ++inboxState.seq;
   let timer = null;
   if (retry) {
@@ -390,7 +539,7 @@ async function loadInbox({ live = false, retry = false } = {}) {
     // among the others, as a delta lists them. The runs and follows name no collection: the
     // Inbox's events read them with it (what the handlers did moves its version), so nothing
     // reads them, or the Inbox with them, on a timer.
-    readKept("/api/inbox", { list: "requests", whole: inboxWithSnoozed, reread: inboxReread }),
+    readKept(INBOX_LIST_PATH, { list: "requests", whole: inboxFirstPage, reread: inboxReread }),
     readKept("/api/inbox/runs", { list: "runs" }),
     readKept("/api/inbox/follows", { list: "follows" }),
   ]);
@@ -423,6 +572,9 @@ async function loadInbox({ live = false, retry = false } = {}) {
     if (JSON.stringify(inboxState.follows) !== followed) renderInboxHandlers();
     const refused = [runs, follows].find((answer) => answer.status === "rejected");
     inboxState.handledError = refused ? `What your handlers did can't be read: ${refused.reason.message}` : "";
+    // A request whose action waits on the owner shows in Needs you, read or not (#3182).
+    if (await inboxReadAsked()) inboxState.shown = null;
+    if (seq !== inboxState.seq) return;
     inboxDrawFresh();
     const was = inboxState.shown;
     inboxState.shown = inboxShown();
@@ -500,10 +652,18 @@ function inboxShowNew() {
   else $("#inbox-h").focus();
 }
 
-/** Show N more: the list draws INBOX_PAGE more rows or groups (#2893). Focus stays on the button
- * while more are left; the first row it drew becomes the list's tab stop, and gets the focus
- * once nothing is left and the button goes. */
-function inboxShowMore() {
+/** Show N more: the list draws INBOX_PAGE more rows or groups (#2893), reading the Inbox's next
+ * page first once it drew every request read (#3182). Focus stays on the button while more are
+ * left; the first row it drew becomes the list's tab stop, and gets the focus once nothing is
+ * left and the button goes. */
+async function inboxShowMore() {
+  if (inboxState.left <= 0 && inboxState.next) {
+    await inboxReadMore();
+    if (inboxState.moreError) {
+      inboxDrawMore();
+      return;
+    }
+  }
   const before = inboxState.pageRows.length;
   inboxState.page = before + INBOX_PAGE;
   renderInbox();
@@ -581,7 +741,9 @@ function renderInbox() {
   const snoozed = sorted.filter(inboxSnoozed);
   const open = sorted.filter((r) => !inboxSnoozed(r) && (together || r.state !== "ignored"));
   const ignored = together ? [] : sorted.filter((r) => r.state === "ignored");
-  const waiting = all.filter((r) => r.state === "waiting" && !inboxSnoozed(r)).length;
+  // Read by pages (#3182), the panel counts those waiting from the agent's counts.
+  const waiting = inboxPaged(info) ? info.counts?.waiting ?? 0
+    : all.filter((r) => r.state === "waiting" && !inboxSnoozed(r)).length;
   const { signOffs, drafts } = inboxWaitingAnswers();
   $("#inbox-count").textContent = info ? [
     `${waiting} waiting`,
@@ -787,9 +949,14 @@ function inboxPage(items, kept) {
   inboxState.page = Math.max(inboxState.page, rows.length);
   inboxState.pageRows = rows;
   const left = total - rows.length;
-  $("#inbox-more").hidden = left <= 0;
-  $("#inbox-more-count").textContent = left > 0 ? `Showing ${rows.length} of ${total}` : "";
+  inboxState.left = left;
+  // The agent has more requests than those read (#3182): Show more reads the next page.
+  const more = Boolean(inboxState.next);
+  $("#inbox-more").hidden = left <= 0 && !more;
+  $("#inbox-more-count").textContent = left > 0 && !more ? `Showing ${rows.length} of ${total}`
+    : left > 0 || more ? `Showing ${rows.length}` : "";
   $("#inbox-more-show").textContent = left > 0 ? `Show ${Math.min(INBOX_PAGE, left)} more` : "Show more";
+  inboxDrawMore();
   return drawn;
 }
 
@@ -886,8 +1053,9 @@ function inboxRow(r, pickable = false) {
   ].filter(Boolean).join(" · ");
   const selected = inboxState.selected === r.id;
   const reason = Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
-  // Rule 12 (e2e/ux/untrusted.mjs): the count shows on the row, without opening anything.
-  const hidden = r.text ? mdHiddenCount(r.text) : 0;
+  // Rule 12 (e2e/ux/untrusted.mjs): the count shows on the row, without opening anything. A
+  // page's summary counts them for it (#3182).
+  const hidden = Number.isFinite(r.hidden) ? r.hidden : r.text ? mdHiddenCount(r.text) : 0;
   const open = el("button", {
     type: "button", class: "inbox-row-open", "data-inbox-focus": "row", "data-row": r.id,
     "aria-expanded": selected ? "true" : "false", "aria-controls": selected ? `${id}-reading` : null,
@@ -914,9 +1082,11 @@ function inboxPickBox(row, label) {
   });
 }
 
-/** Where request `r` was asked last: its newest place, or null. */
+/** Where request `r` was asked last: its newest place (a page's summary names only that one,
+ * #3182), or null. */
 function inboxNewestPlace(r) {
-  return (r.places ?? []).reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
+  if (!Array.isArray(r.places)) return r.place ?? null;
+  return r.places.reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
 }
 
 /** Which group of like requests `r` is in (#2893): the same reason, repository (or, with none,
@@ -1644,7 +1814,8 @@ function inboxBulkClose() {
  * Ignore (Stop ignoring once ignored, Undo once the owner stopped ignoring it), Triage again and
  * Grade…, all it offers itself; then what its handlers did with it. Escape in it goes back to
  * its row. */
-function inboxReading(r) {
+function inboxReading(summary) {
+  const r = inboxDetailed(summary);
   const id = `inbox-${r.id}`;
   const busy = inboxState.busy.get(r.id);
   const t = r.triage;
@@ -1812,6 +1983,8 @@ function inboxReveal(id) {
 
 /** A click on a row: selects it, or unselects it when it was selected. */
 function inboxToggleRow(id) {
+  // Opened again, a request whose whole read failed is read again (#3182).
+  if (inboxState.selected !== id) inboxState.detailFailed.delete(id);
   inboxSelect(inboxState.selected === id ? null : id);
 }
 
@@ -1901,6 +2074,9 @@ function inboxKeep(answer) {
   for (const held of [info, inboxState.pending].filter(Boolean)) {
     held.requests = held.requests.map((x) => (x.id === r.id ? listed : x));
     held.tallies = answer.tallies;
+    // Read by pages (#3182), the panel holds only some requests: the agent's counts stay until
+    // its next answer.
+    if (inboxPaged(held)) continue;
     const counts = {};
     for (const state of Object.keys(INBOX_STATES)) {
       // Snoozed is no state of the agent's: a snoozed request counts nowhere (#2621), as one
@@ -3270,9 +3446,12 @@ async function loadInboxRepos() {
 }
 
 /** The GitHub card was drawn again (loadGithub): its rows get their Inbox settings at once,
- * as last known, then as the agent has them now. */
+ * as last known, then as the agent has them now, once the card shows: it is in Settings, so
+ * the page's first view doesn't read them (#3182). */
 function inboxRepoRows() {
   renderInboxRepos();
+  const card = $('section[aria-labelledby="github-h"]');
+  if (typeof readWhenShown === "function" && !readWhenShown("inbox-repos", card, loadInboxRepos)) return Promise.resolve();
   return loadInboxRepos();
 }
 

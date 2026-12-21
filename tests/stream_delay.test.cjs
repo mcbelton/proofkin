@@ -75,6 +75,9 @@ function page({ hidden = false } = {}) {
     addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener); }
     close() { this.readyState = EventSource.CLOSED; }
     open() { this.readyState = EventSource.OPEN; this.onopen(); }
+    // The agent's opened event (#3182): the stream starts after event `seq`, by default one the
+    // page has missed, so it reads its state again.
+    opened(seq = 1e9) { this.emit("opened", JSON.stringify({ type: "opened", seq })); }
     emit(type, data = "{}") { for (const listener of this.listeners[type] ?? []) listener({ data }); }
   }
   const noop = () => {};
@@ -171,6 +174,7 @@ async function neverOpens() {
 
   // A stream opens: the refreshing stops and the pill is live again.
   tab.streams().at(-1).open();
+  tab.streams().at(-1).opened();
   await tab.clock.advance(0);
   const loaded = tab.seen.state;
   assert.equal(loaded, 6, "the opened stream reloads the state");
@@ -215,6 +219,7 @@ async function reopen() {
   const tab = page();
   await tab.start();
   tab.streams()[0].open();
+  tab.streams()[0].opened();
   await tab.clock.advance(0);
   assert.equal(tab.seen.state, 2);
   assert.equal(tab.seen.chat, 1);
@@ -226,6 +231,7 @@ async function reopen() {
   assert.equal(tab.streams().length, 2, "the page opens the stream again at once");
   assert.equal(tab.sources.length, 2, "and no stream of the private chat's own");
   tab.streams()[1].open();
+  tab.streams()[1].opened();
   await tab.clock.advance(0);
   assert.equal(tab.seen.state, 3, "the reopened stream reloads the state");
   assert.equal(tab.seen.chat, 2, "and the private chat catches up");
@@ -236,6 +242,16 @@ async function reopen() {
   // A reopen from a stream already replaced does nothing.
   tab.streams()[0].emit("reopen");
   assert.equal(tab.streams().length, 2);
+
+  // Reopened with nothing missed (#3182): the stream starts after the event the state was read
+  // at, so the page reads nothing again but the private chat, which has a channel of its own.
+  tab.streams()[1].emit("reopen");
+  tab.streams()[2].open();
+  tab.streams()[2].opened(3);
+  await tab.clock.advance(0);
+  assert.equal(tab.seen.state, 3, "nothing missed: the state isn't read again");
+  assert.equal(tab.seen.chat, 3);
+  assert.equal(tab.label.textContent, "Online");
 }
 
 /** A hidden tab holds no stream (#2020): it closes it as it is hidden, opens no other while
@@ -248,6 +264,7 @@ async function hiddenTab() {
   const tab = page();
   await tab.start();
   tab.streams()[0].open();
+  tab.streams()[0].opened();
   await tab.clock.advance(0);
   assert.deepEqual([tab.seen.state, tab.seen.chat, tab.seen.chatShown], [2, 1, 1]);
   const skills = tab.seen.skills;
@@ -275,6 +292,7 @@ async function hiddenTab() {
   assert.equal(tab.streams().length, 2, "shown again, the tab opens its stream");
   assert.equal(tab.open().length, 1);
   tab.streams()[1].open();
+  tab.streams()[1].opened();
   await tab.clock.advance(0);
   assert.equal(tab.seen.state, 3);
   assert.deepEqual(tab.seen.feed, ["first", "made while the tab was hidden"]);

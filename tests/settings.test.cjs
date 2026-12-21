@@ -1986,9 +1986,10 @@ async function lessonsCases() {
   assert.equal(words($("#lessons-pulls-h")), "Lessons pull requests");
   assert.match($("#lessons-pulls-hint").className, /\bmuted\b.*\bsmall\b/);
   assert.equal($("#lessons-pulls-error").getAttribute("role"), "alert");
-  // The page loads them with the card's settings, and again when the agent says they changed.
-  assert.ok(app.includes("loadMergeFreezeSetting(), loadLessonsPulls(),"), "app.js loads them");
-  assert.ok(app.includes('msg.type === "lessons") loadLessonsPulls();'), "and again when they change");
+  // The page loads them with the card's settings, once a page of them shows (#3182), and again
+  // when the agent says they changed.
+  assert.ok(app.includes('"merge-freeze": loadMergeFreezeSetting, lessons: loadLessonsPulls,'), "app.js loads them");
+  assert.ok(app.includes('msg.type === "lessons") settingRead("lessons", loadLessonsPulls);'), "and again when they change");
 
   // None open.
   answer("GET /api/lessons/pulls", { pulls: [] });
@@ -2514,10 +2515,10 @@ async function depsCases() {
   assert.match(words($("#deps-repos-hint")), /^Off by default, for each linked GitHub repository\./);
   assert.match(words($("#deps-repos-hint")), /A major version update waits for you: Take over… starts its plan now\.$/);
   assert.equal($("#deps-repos-error").getAttribute("role"), "alert");
-  // The page loads them with the card's settings, again when the agent says they changed, and
-  // draws them again when the linked repositories change.
-  assert.ok(app.includes("loadLessonsPulls(), loadDepsPulls(),"), "app.js loads them");
-  assert.ok(app.includes('msg.type === "deps") loadDepsPulls();'), "and again when they change");
+  // The page loads them with the card's settings, once a page of them shows (#3182), again when
+  // the agent says they changed, and draws them again when the linked repositories change.
+  assert.match(app, /lessons: loadLessonsPulls,\s*deps: loadDepsPulls,/, "app.js loads them");
+  assert.ok(app.includes('msg.type === "deps") settingRead("deps", loadDepsPulls);'), "and again when they change");
   assert.match(functions.get("loadGithub"), /github = answer;\s*\/\/[^\n]*\n\s*renderDepsRepos\(\);/);
   // Settings' search finds the card by the bots' names.
   assert.deepEqual(plain(S.settingsFind("dependabot")), ["merge"]);
