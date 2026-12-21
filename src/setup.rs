@@ -131,6 +131,30 @@ pub fn model_linking_line(
     (ok, report_line(ok, "model linking (Rust)", &detail))
 }
 
+fn toolchain_home_lines(links: crate::llm::policy::ToolchainLinks) -> Vec<String> {
+    let mut settings = Vec::new();
+    if let Some(rustup) = links.resolved.rustup_home {
+        settings.push(format!("RUSTUP_HOME={}", rustup.display()));
+    }
+    if let Some(cargo) = links.resolved.cargo_home {
+        settings.push(format!("CARGO_HOME={}", cargo.display()));
+        settings.push(format!("{} first on PATH", cargo.join("bin").display()));
+    }
+    let settings = settings.join(", ");
+    let mut lines = Vec::new();
+    for (var, home) in links.reachable {
+        let detail = format!(
+            "{var} ({}) is a link; the Copilot CLI starts with {settings}",
+            home.display()
+        );
+        lines.push(report_line(true, "toolchain home", &detail));
+    }
+    for home in links.unreachable {
+        lines.push(report_line(false, "toolchain home", &home.warning()));
+    }
+    lines
+}
+
 /// Doctor's lines for GitHub's answers about each of `repos` with `user`'s account: its
 /// access, and a refusal for SAML single sign-on (with the authorization link), an IP allow
 /// list or conditional access, or the enterprise boundary, each saying what to do (#1205).
@@ -1648,8 +1672,8 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     }
     // Whether Cargo can start in a model's sandboxed shell where a toolchain home is a link,
     // such as a junction into a Dev Drive (#3343). Only Rust steps need it.
-    for home in crate::llm::policy::RustToolchain::unreachable_from_env() {
-        report(false, "toolchain home", home.warning());
+    for line in toolchain_home_lines(crate::llm::policy::RustToolchain::links_from_env()) {
+        println!("{line}");
     }
     // The built-in MCP servers: Azure Data Explorer's npx, the Azure sign-in, and the installs
     // of the Dev Box server (#886).
@@ -1826,6 +1850,91 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::policy::{RustToolchain, tests::link_dir};
+
+    #[test]
+    fn doctor_shows_the_copilot_environment_for_each_linked_toolchain_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::work_folders::plain(&dir.path().canonicalize().unwrap());
+        let cargo = root.join("cargo");
+        let rustup = root.join("rustup");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir(&rustup).unwrap();
+        let default = root.join(".cargo");
+        let configured = root.join("custom-rustup");
+        link_dir(&cargo, &default);
+        link_dir(&rustup, &configured);
+        let lines = toolchain_home_lines(RustToolchain::home_links(
+            None,
+            Some(configured.as_os_str()),
+            Some(&root),
+            &[],
+        ));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, link) in lines.iter().zip([default, configured]) {
+            assert!(line.trim_start().starts_with("OK"), "{line}");
+            assert!(line.contains("toolchain home"), "{line}");
+            assert!(line.contains("Copilot CLI starts with"), "{line}");
+            for text in [
+                format!("({}) is a link", link.display()),
+                format!("CARGO_HOME={}", cargo.display()),
+                format!("RUSTUP_HOME={}", rustup.display()),
+                format!("{} first on PATH", cargo.join("bin").display()),
+            ] {
+                assert!(line.contains(&text), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_warns_of_a_missing_toolchain_target_instead_of_reporting_a_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("gone");
+        std::fs::create_dir(&target).unwrap();
+        link_dir(&target, &dir.path().join(".rustup"));
+        std::fs::remove_dir(target).unwrap();
+        let links = RustToolchain::home_links(None, None, Some(dir.path()), &[]);
+        let lines = toolchain_home_lines(links);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("MISS toolchain home"), "{line}");
+        for text in [".rustup", "gone", "missing", "RUSTUP_HOME"] {
+            assert!(line.contains(text), "{line}");
+        }
+        assert!(!line.contains("Copilot CLI starts"), "{line}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_distinguishes_an_unreadable_toolchain_link_from_a_missing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(".cargo");
+        link_dir(&link, &link);
+        let links = RustToolchain::home_links(None, None, Some(dir.path()), &[]);
+        let lines = toolchain_home_lines(links);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert!(line.contains("MISS toolchain home"), "{line}");
+        assert!(line.contains("can't be read"), "{line}");
+        assert!(line.contains("sandbox can't reach"), "{line}");
+        assert!(!line.contains("missing"), "{line}");
+    }
+
+    #[test]
+    fn doctor_omits_unlinked_toolchain_homes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cargo = root.join("custom-cargo");
+        std::fs::create_dir(&cargo).unwrap();
+        std::fs::create_dir(root.join(".rustup")).unwrap();
+        let lines = toolchain_home_lines(RustToolchain::home_links(
+            Some(cargo.as_os_str()),
+            None,
+            Some(&root),
+            &[],
+        ));
+        assert!(lines.is_empty(), "{lines:?}");
+    }
 
     /// #2522: `proofkin doctor --profile` has a row for each linked repository's GitHub event
     /// subscription, and each other one the running agent holds. OK while it listens, with

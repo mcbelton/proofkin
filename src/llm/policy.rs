@@ -184,22 +184,64 @@ impl RustToolchain {
         }
     }
 
-    /// What a sandboxed shell must read of this toolchain to run Cargo that the Copilot CLI
-    /// doesn't grant by itself (it grants Cargo's `bin`, registry and git store, not the rest
-    /// of Cargo's home): Cargo's config files, and Rustup's home, whose settings and
+    /// The homes to give the Copilot CLI when at least one is linked. The CLI discovers
+    /// toolchains from its own environment, and even with both paths granted Rustup may
+    /// not see a junction as a folder in the sandbox (#3343). Keep using the original
+    /// toolchain for grants and denials so they cover both paths.
+    pub(super) fn resolved_homes(&self, denied: &[PathBuf]) -> Option<Self> {
+        let cargo = self.cargo_homes();
+        let rustup = self.rustup_homes();
+        // Only a linked home has a second path, its target.
+        if cargo.len() < 2 && rustup.len() < 2 {
+            return None;
+        }
+        let reachable = |homes: &[PathBuf]| {
+            let target = match homes {
+                [_, real] => real.clone(),
+                // Don't fall back to the link itself if only the other home resolved.
+                [home] if link_on_way(home).is_none() => plain_home(home.clone())?,
+                _ => return None,
+            };
+            std::fs::read_dir(&target).ok().map(|_| target)
+        };
+        // Cargo's home isn't itself a grant. Its own credential files are denied inside
+        // it, but neither name of the home may be inside a credential store.
+        let cargo_denied = denied
+            .iter()
+            .flat_map(|path| named_and_real(path))
+            .any(|secret| cargo.iter().any(|home| is_within(home, &secret)));
+        let cargo_home = reachable(&cargo).filter(|_| !cargo_denied);
+        let rustup = self.granted(rustup, denied);
+        let rustup_home = reachable(&rustup);
+        let redirect = (cargo.len() == 2 && cargo_home.is_some())
+            || (rustup.len() == 2 && rustup_home.is_some());
+        redirect.then_some(Self {
+            cargo_home,
+            rustup_home,
+        })
+    }
+
+    /// What Proofkin adds to the Copilot CLI's own toolchain grants for a sandboxed shell
+    /// to run Cargo: Cargo's config files, and Rustup's home, whose settings and
     /// toolchains the Rustup proxies in Cargo's `bin` read. And, whatever the CLI grants, the
     /// sources of the crates Cargo downloaded ([`Self::cargo_sources`]), so a model can read
     /// its project's dependencies. Each both in its home as named and in the folder that home
     /// leads to where it is a link ([`Self::cargo_homes`], [`Self::rustup_homes`]), by both
-    /// paths or by neither: Windows' sandbox checks access on a junction's target, not on the
-    /// junction (#3343). Never a path that is or holds Cargo's home, by either path, so Cargo's
-    /// credential files are never granted, nor one that is, holds or lies in a `denied` path,
+    /// paths or by neither (#3343). Never a path that is or holds Cargo's home, by either path,
+    /// so Cargo's credential files are never granted, nor one that meets a `denied` path,
     /// links followed: no grant relies on a sandbox letting a denial inside it win, or opens a
     /// credential where the sandbox can't deny paths.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
+        self.readable_with(denied, Vec::new())
+    }
+
+    /// Check the other build tools' grants too: one of their folders could lead to or
+    /// contain Cargo's home under a different name.
+    pub(super) fn readable_with(&self, denied: &[PathBuf], tools: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut paths = self.cargo_configs();
         paths.extend(self.cargo_sources());
         paths.extend(self.rustup_homes());
+        paths.extend(tools);
         self.granted(paths, denied)
     }
 
@@ -364,9 +406,14 @@ fn with_real_home(home: Option<&Path>) -> Vec<PathBuf> {
 /// Unicode that a sandbox policy can name, not a verbatim one (`\\?\Volume{…}\`).
 fn real_home(home: &Path) -> Option<PathBuf> {
     link_on_way(home)?;
-    let real = without_verbatim(std::fs::canonicalize(home).ok()?);
-    let verbatim = real.to_string_lossy().starts_with(r"\\?\");
-    (!verbatim && !same_folder(&real, home) && nameable_folder(&real)).then_some(real)
+    let real = plain_home(std::fs::canonicalize(home).ok()?)?;
+    (real != home && nameable_folder(&real)).then_some(real)
+}
+
+/// A drive path, never a verbatim Windows path, for both policy and environment.
+fn plain_home(path: PathBuf) -> Option<PathBuf> {
+    let path = without_verbatim(path);
+    (!path.to_string_lossy().starts_with(r"\\?\")).then_some(path)
 }
 
 /// The last folder on the way to `path`, or `path` itself, that is a link (a junction or
@@ -375,6 +422,14 @@ fn real_home(home: &Path) -> Option<PathBuf> {
 fn link_on_way(path: &Path) -> Option<&Path> {
     path.ancestors()
         .find(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
+/// Doctor reports each link alongside the environment the Copilot CLI gets. An agent
+/// only needs the warnings.
+pub(crate) struct ToolchainLinks {
+    pub resolved: RustToolchain,
+    pub reachable: Vec<(&'static str, PathBuf)>,
+    pub unreachable: Vec<UnreachableHome>,
 }
 
 /// A toolchain home that is a link (a junction or symbolic link) whose target a model's
@@ -396,6 +451,8 @@ pub struct UnreachableHome {
 pub enum Unreachable {
     /// The target is missing, or isn't a folder.
     Missing,
+    /// The link can't be followed or the target folder can't be read.
+    Unreadable,
     /// The target has no path a sandbox policy can name: one on a volume without a drive
     /// letter (`\\?\Volume{…}\`), or not in Unicode.
     Unnameable,
@@ -416,7 +473,7 @@ impl UnreachableHome {
             "Rustup's"
         };
         let target = self.target.as_ref().map_or_else(
-            || "a target that can't be read".to_owned(),
+            || "an unknown target".to_owned(),
             |target| target.display().to_string(),
         );
         const SANDBOXED: &str = "so Cargo can't start in a model's sandboxed shell";
@@ -427,6 +484,14 @@ impl UnreachableHome {
                 format!(
                     "mount the drive it is on, or link it to the folder the toolchain is in, or \
                      set {} to that folder",
+                    self.var
+                ),
+            ),
+            Unreachable::Unreadable => (
+                "which can't be read",
+                "so the sandbox can't reach it",
+                format!(
+                    "check the link and the folder's permissions, or set {} to a readable folder",
                     self.var
                 ),
             ),
@@ -468,9 +533,13 @@ impl RustToolchain {
     /// a model's sandbox denies: the home folder's credential stores and Cargo's credential
     /// files.
     pub fn unreachable_from_env() -> Vec<UnreachableHome> {
+        Self::links_from_env().unreachable
+    }
+
+    pub(crate) fn links_from_env() -> ToolchainLinks {
         let mut denied = home_secret_paths();
         denied.extend(Self::from_env().cargo_credentials());
-        Self::unreachable_homes(
+        Self::home_links(
             std::env::var_os("CARGO_HOME").as_deref(),
             std::env::var_os("RUSTUP_HOME").as_deref(),
             std::env::home_dir().as_deref(),
@@ -480,47 +549,48 @@ impl RustToolchain {
 
     /// The toolchain homes, for these values of `CARGO_HOME` and `RUSTUP_HOME` and this home
     /// folder ([`Self::locate`]), that are links, or lie behind one ([`link_on_way`]), whose
-    /// targets a model's sandbox can't reach with these `denied` paths: the target is missing,
-    /// or it resolves to no folder the sandbox grants ([`real_home`], [`Self::readable`]), or
-    /// Cargo's home is or lies in a denied path, which the sandbox then denies all of. A home
-    /// with no link on its way has none, nor one that isn't there behind a link that leads
-    /// somewhere.
+    /// targets a model's sandbox can't reach with these `denied` paths: the target is missing
+    /// or unreadable, or it resolves to no folder the sandbox grants ([`real_home`],
+    /// [`Self::readable`]), or Cargo's home is or lies in a denied path, which the sandbox
+    /// then denies all of. A home with no link on its way has none, nor one that isn't there
+    /// behind a link that leads somewhere.
     pub fn unreachable_homes(
         cargo_home: Option<&OsStr>,
         rustup_home: Option<&OsStr>,
         home: Option<&Path>,
         denied: &[PathBuf],
     ) -> Vec<UnreachableHome> {
+        Self::home_links(cargo_home, rustup_home, home, denied).unreachable
+    }
+
+    pub(crate) fn home_links(
+        cargo_home: Option<&OsStr>,
+        rustup_home: Option<&OsStr>,
+        home: Option<&Path>,
+        denied: &[PathBuf],
+    ) -> ToolchainLinks {
         let rust = Self::locate(cargo_home, rustup_home, home);
-        let readable = rust.readable(denied);
-        let secrets: Vec<PathBuf> = denied
-            .iter()
-            .flat_map(|path| named_and_real(path))
-            .collect();
-        let reached = |var: &str, named: &Path, real: &Path| match var {
-            "RUSTUP_HOME" => readable.iter().any(|path| path == real),
-            _ => !secrets
-                .iter()
-                .any(|secret| is_within(named, secret) || is_within(real, secret)),
-        };
-        [
-            ("CARGO_HOME", cargo_home, ".cargo"),
-            ("RUSTUP_HOME", rustup_home, ".rustup"),
-        ]
-        .into_iter()
-        .filter_map(|(var, value, default)| {
-            let named = named_home(value, home, default)?;
-            let link = link_on_way(&named)?;
-            let resolved = std::fs::canonicalize(&named)
-                .ok()
-                .map(without_verbatim)
-                .filter(|real| real.is_dir());
-            let (target, why) = match (resolved, real_home(&named)) {
-                // A home that isn't there behind a link that leads somewhere: no toolchain.
-                (None, _) if link != named.as_path() && std::fs::canonicalize(link).is_ok() => {
-                    return None;
-                }
-                (None, _) => {
+        let resolved = rust.resolved_homes(denied).unwrap_or_default();
+        let mut reachable = Vec::new();
+        let mut unreachable = Vec::new();
+        for (var, value, default, reached) in [
+            ("CARGO_HOME", cargo_home, ".cargo", &resolved.cargo_home),
+            ("RUSTUP_HOME", rustup_home, ".rustup", &resolved.rustup_home),
+        ] {
+            let Some(named) = named_home(value, home, default) else {
+                continue;
+            };
+            let Some(link) = link_on_way(&named) else {
+                continue;
+            };
+            let target = std::fs::canonicalize(&named).map(without_verbatim);
+            let (target, why) = match target {
+                Err(error) => {
+                    let missing = error.kind() == std::io::ErrorKind::NotFound;
+                    // A missing home below a working link isn't a broken link.
+                    if missing && link != named.as_path() && std::fs::canonicalize(link).is_ok() {
+                        continue;
+                    }
                     let rest = named.strip_prefix(link).unwrap_or(Path::new(""));
                     let target = std::fs::read_link(link).ok().map(|target| {
                         let target = without_verbatim(target);
@@ -530,22 +600,40 @@ impl RustToolchain {
                             target.join(rest)
                         }
                     });
-                    (target, Unreachable::Missing)
+                    let why = if missing {
+                        Unreachable::Missing
+                    } else {
+                        Unreachable::Unreadable
+                    };
+                    (target, why)
                 }
-                (Some(real), None) => (Some(real), Unreachable::Unnameable),
-                (_, Some(real)) if !reached(var, &named, &real) => {
-                    (Some(real), Unreachable::NotGranted)
+                Ok(real) if reached.as_ref() == Some(&real) => {
+                    reachable.push((var, named));
+                    continue;
                 }
-                (_, Some(_)) => return None,
+                Ok(real) => {
+                    let why = match std::fs::metadata(&real) {
+                        Err(_) => Unreachable::Unreadable,
+                        Ok(meta) if !meta.is_dir() => Unreachable::Missing,
+                        Ok(_) if real_home(&named).is_none() => Unreachable::Unnameable,
+                        Ok(_) if std::fs::read_dir(&real).is_err() => Unreachable::Unreadable,
+                        Ok(_) => Unreachable::NotGranted,
+                    };
+                    (Some(real), why)
+                }
             };
-            Some(UnreachableHome {
+            unreachable.push(UnreachableHome {
                 var,
                 home: named,
                 target,
                 why,
-            })
-        })
-        .collect()
+            });
+        }
+        ToolchainLinks {
+            resolved,
+            reachable,
+            unreachable,
+        }
     }
 }
 
@@ -963,8 +1051,9 @@ fn without_verbatim(path: PathBuf) -> PathBuf {
 }
 
 /// A toolchain home: the variable's value unless it is empty, else `default` in the home
-/// folder. Kept only if it is an existing folder at an absolute path in Unicode, which a
-/// sandbox policy can name: Cargo resolves a relative one against each command's folder.
+/// folder. Keep its name even for a link: grants and denials need it as well as the target
+/// the CLI uses ([`RustToolchain::resolved_homes`]). Only an existing folder at an absolute
+/// path in Unicode: Cargo resolves a relative one against each command's folder.
 fn toolchain_home(var: Option<&OsStr>, home: Option<&Path>, default: &str) -> Option<PathBuf> {
     named_home(var, home, default).filter(|path| path.is_dir())
 }
@@ -2595,19 +2684,11 @@ pub(crate) mod tests {
     }
 
     /// Links folder `link` to `target` (on Windows a junction, which needs no privileges).
-    fn link_dir(target: &Path, link: &Path) {
+    pub(crate) fn link_dir(target: &Path, link: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
-        {
-            let made = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output()
-                .unwrap();
-            assert!(made.status.success(), "{made:?}");
-        }
+        crate::work_drive::copy::junction(target, link).unwrap();
     }
 
     /// #3343: on a Windows worker whose `~\.rustup` and `~\.cargo` are junctions to a Dev
