@@ -2232,9 +2232,9 @@ async function serverFind() {
   const find = (query) => vm.runInContext(`paneFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); } }; renderInbox();`, sandbox);
 
   // 60 requests from GitHub; two past the first page are from Teams, one of them about the
-  // signing key.
+  // signing key, and one past it is the only triaged one.
   const summary = (i) => ({
-    id: `p${i}`, state: "waiting", revision: 1, asked_ms: 100000 - i,
+    id: `p${i}`, state: i === 57 ? "triaged" : "waiting", revision: 1, asked_ms: 100000 - i,
     headline: i === 55 ? "Rotate the signing key" : `Request ${i + 1}`, from: "Bob Example",
     standing: "organization", ask: "mention", item_count: 1,
     place: place({ source: [52, 55].includes(i) ? "teams" : "github", at_ms: 100000 - i }), link: null,
@@ -2251,6 +2251,7 @@ async function serverFind() {
     if (call === "GET /api/inbox?limit=50&q=signing") return { body: page([all[55]], 1, null) };
     if (call === "GET /api/inbox?limit=50&source=teams") return { body: page([all[52]], 2, "t1") };
     if (call === "GET /api/inbox?limit=50&source=teams&cursor=t1") return { body: page([all[55]], 2, null) };
+    if (call === "GET /api/inbox?limit=50&state=triaged") return { body: page([all[57]], 1, null) };
     if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
     return assert.fail(`no answer for ${call}`);
@@ -2293,6 +2294,17 @@ async function serverFind() {
   assert.equal(noMatch(), false);
   assert.equal(words($("#inbox-filter-count")), "2");
   assert.equal($("#inbox-more").hidden, true);
+
+  // A State chip asks the agent too, and finds the triaged request past the first page.
+  await fire($("#inbox-filter-host").querySelector('[data-param="source"][data-chip="teams"]'), "click");
+  await settled();
+  assert.equal(drawn().length, 50, "with no chip, the first page read as before");
+  from = requests.length;
+  await fire($("#inbox-filter-host").querySelector('[data-param="state"][data-chip="triaged"]'), "click");
+  await settled();
+  assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&state=triaged"]);
+  assert.deepEqual(drawn(), ["p57"]);
+  assert.equal(noMatch(), false);
   assert.deepEqual(toasts, []);
   console.log("ok: the Inbox's find and chips ask the agent, so they find a request past the pages read, Show more follows what they found and the toolbar counts it of the agent's total");
 }
