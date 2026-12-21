@@ -225,11 +225,10 @@ impl SandboxSupport {
 /// Linux Bubblewrap or macOS Seatbelt. Commands may write only in the workspace
 /// (plus temp and tool caches), have no network, can't ask to run outside it, and
 /// (where the backend enforces it) can't read the home folder's credential stores or
-/// Cargo's credential files. Of the Rust toolchain they may read what the CLI grants
-/// toolchains it finds (Cargo's `bin`, registry and git store), Cargo's config files, the
-/// sources of the crates Cargo downloaded and Rustup's home, but not Cargo's home itself: each
-/// in its home as named and, where the home is a link (a junction to a Dev Drive, #3343), in
-/// the folder it leads to, whose path Windows' sandbox checks. On
+/// Cargo's credential files. In addition to the CLI's own toolchain grants, Proofkin grants
+/// Cargo's config files, the sources of the crates Cargo downloaded and Rustup's home, but not
+/// Cargo's home itself: each in its home as named and, where the home is a link (a junction to
+/// a Dev Drive, #3343), in the folder it leads to. On
 /// Windows they may also read and run, not write, the folders in Visual Studio and Windows Kits
 /// of the MSVC linker and C compiler, and those the MSVC environment of a developer prompt that
 /// the Copilot CLI starts with names (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`),
@@ -267,8 +266,7 @@ fn sandbox_policy(
     tools: &BuildTools,
 ) -> SandboxConfig {
     let denied = denied_paths(secrets, rust);
-    let mut readable = rust.readable(&denied);
-    readable.extend(tools.readable(&denied));
+    let readable = rust.readable_with(&denied, tools.readable(&denied));
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
         filesystem.insert("readonlyPaths".to_owned(), json!(readable));
@@ -348,9 +346,14 @@ impl CopilotBackend {
         if creds.host != DEFAULT_GITHUB_HOST {
             env.push(("COPILOT_GH_HOST".to_owned(), creds.host.clone().into()));
         }
-        // The model's shell gets the CLI's environment: a developer prompt's MSVC environment,
-        // and the Node.js this agent's `node` runs, not a shim of it.
-        env.extend(shell_env(&BuildTools::from_env(), std::env::var_os("PATH")).await);
+        env.extend(
+            shell_env(
+                &BuildTools::from_env(),
+                &RustToolchain::from_env(),
+                std::env::var_os("PATH"),
+            )
+            .await?,
+        );
         let started =
             start_client(|program| client_options(program, &env, Some(&creds.token))).await?;
         if let Some(note) = &started.note {
@@ -2429,14 +2432,14 @@ mod tests {
         }
     }
 
-    /// #3343: on a Windows worker whose `~\.cargo` and `~\.rustup` are junctions into a Dev
-    /// Drive, with `CARGO_HOME` and `RUSTUP_HOME` unset, the sandbox reads the toolchain by the
-    /// junctions' targets too, which it checks access on, and never Cargo's home; Cargo's
+    /// #3343: with `CARGO_HOME` and `RUSTUP_HOME` unset and `~/.cargo` and `~/.rustup` linked,
+    /// the sandbox grants the toolchain by the targets too, and never Cargo's home; Cargo's
     /// credentials are denied by both paths. A shell command may run a toolchain's program by
     /// its full path, by either path, but not name the homes.
-    #[cfg(windows)]
     #[test]
     fn toolchain_homes_that_are_junctions_are_read_by_their_targets_and_their_programs_run() {
+        use crate::llm::policy::tests::link_dir;
+
         let (home, drive, dir) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -2444,37 +2447,43 @@ mod tests {
         );
         let (cargo_target, rustup_target) =
             (drive.path().join("cargo"), drive.path().join("rustup"));
-        let toolchain_bin = Path::new(r"toolchains\stable-x86_64-pc-windows-msvc\bin");
-        for folder in [cargo_target.join("bin"), rustup_target.join(toolchain_bin)] {
+        let toolchain_bin = Path::new("toolchains").join("stable").join("bin");
+        for folder in [cargo_target.join("bin"), rustup_target.join(&toolchain_bin)] {
             std::fs::create_dir_all(folder).unwrap();
         }
         for file in [
-            cargo_target.join(r"bin\cargo.exe"),
+            cargo_target.join("bin").join("cargo.exe"),
             cargo_target.join("config.toml"),
+            cargo_target.join("credentials"),
             cargo_target.join("credentials.toml"),
-            rustup_target.join(toolchain_bin).join("rustfmt.exe"),
+            rustup_target.join(&toolchain_bin).join("rustfmt.exe"),
         ] {
-            std::fs::write(file, "").unwrap();
+            std::fs::write(&file, "").unwrap();
+            #[cfg(unix)]
+            if file.extension().is_some_and(|ext| ext == "exe") {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         let (cargo, rustup) = (home.path().join(".cargo"), home.path().join(".rustup"));
-        crate::work_drive::copy::junction(&cargo_target, &cargo).unwrap();
-        crate::work_drive::copy::junction(&rustup_target, &rustup).unwrap();
-        let real = |path: &Path| {
-            let real = std::fs::canonicalize(path).unwrap();
-            PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"))
-        };
+        link_dir(&cargo_target, &cargo);
+        link_dir(&rustup_target, &rustup);
+        let real = |path: &Path| crate::work_folders::plain(&path.canonicalize().unwrap());
         let (real_cargo, real_rustup) = (real(&cargo_target), real(&rustup_target));
         let ssh = home.path().join(".ssh");
 
         let rust = RustToolchain::locate(None, None, Some(home.path()));
+        // A build tool reached by another link must not grant the whole drive folder.
+        let tools = home.path().join("tools");
+        link_dir(drive.path(), &tools);
+        let build = BuildTools {
+            msvc_folders: vec![tools],
+            ..BuildTools::default()
+        };
         for deny_secrets in [true, false] {
-            let config = sandbox_policy(
-                deny_secrets,
-                vec![ssh.clone()],
-                &rust,
-                &BuildTools::default(),
-            );
+            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], &rust, &build);
             let config = serde_json::to_value(config).unwrap();
+            assert!(policy_paths(&config, "readwritePaths").is_empty());
             assert_eq!(
                 policy_paths(&config, "readonlyPaths"),
                 [
@@ -2493,6 +2502,8 @@ mod tests {
                         ssh.clone(),
                         cargo.join("credentials.toml"),
                         real_cargo.join("credentials.toml"),
+                        cargo.join("credentials"),
+                        real_cargo.join("credentials"),
                     ]
                 ),
                 false => assert!(denied.is_empty()),
@@ -2504,22 +2515,26 @@ mod tests {
             let path = path.to_string_lossy().into_owned();
             json!({
                 "kind": "shell",
-                "fullCommandText": format!("{path} {args}"),
+                "fullCommandText": if cfg!(windows) {
+                    format!("& '{path}' {args}")
+                } else {
+                    format!("'{path}' {args}")
+                },
                 "possiblePaths": [&path],
                 "possibleUrls": [],
             })
         };
         for rustfmt in
-            [&rustup, &real_rustup].map(|root| root.join(toolchain_bin).join("rustfmt.exe"))
+            [&rustup, &real_rustup].map(|root| root.join(&toolchain_bin).join("rustfmt.exe"))
         {
-            let run = shell(&rustfmt, r"--edition 2024 --check src\lib.rs");
+            let run = shell(&rustfmt, "--edition 2024 --check src/lib.rs");
             assert_eq!(
                 refusal(Access::Full, &ws, Some(&Shell), &run),
                 None,
                 "{run}"
             );
         }
-        for cargo_exe in [&cargo, &real_cargo].map(|root| root.join(r"bin\cargo.exe")) {
+        for cargo_exe in [&cargo, &real_cargo].map(|root| root.join("bin").join("cargo.exe")) {
             let run = shell(&cargo_exe, "--version");
             assert_eq!(
                 refusal(Access::Full, &ws, Some(&Shell), &run),
@@ -2534,6 +2549,8 @@ mod tests {
             real_rustup.clone(),
             cargo.join("credentials.toml"),
             real_cargo.join("credentials.toml"),
+            cargo.join("credentials"),
+            real_cargo.join("credentials"),
             rustup.join(toolchain_bin),
         ] {
             let run = shell(Path::new("dir"), &path.to_string_lossy());
@@ -2696,7 +2713,9 @@ mod tests {
         let msvc = FakeMsvc::new(root.path());
         let tools = BuildTools::locate(Some(msvc.found()), None);
         assert_eq!(tools.compiler, Some(msvc.bin.join("cl.exe")));
-        let env = shell_env(&tools, std::env::var_os("PATH")).await;
+        let env = shell_env(&tools, &RustToolchain::default(), std::env::var_os("PATH"))
+            .await
+            .unwrap();
         let options = client_options(Path::new("copilot"), &env, None);
         let Some(copilot_sdk::RuntimeConnection::SpawnedStdio(process)) = &options.runtime else {
             panic!("the CLI runs as a child process");

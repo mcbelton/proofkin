@@ -72,8 +72,15 @@ pub(super) async fn path_with_real_node(path: &OsStr) -> Option<OsString> {
     if found.parent() == Some(dir) {
         return None;
     }
-    let rest = std::env::split_paths(path).filter(|d| d != dir);
-    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)).ok()
+    prepend_path(dir, std::env::split_paths(path)).ok()
+}
+
+fn prepend_path(
+    dir: &Path,
+    path: impl Iterator<Item = PathBuf>,
+) -> Result<OsString, std::env::JoinPathsError> {
+    let rest = path.filter(|d| d != dir);
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest))
 }
 
 /// That a Copilot CLI didn't start because it speaks another protocol than this build: the
@@ -319,26 +326,50 @@ fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
 /// which gets the CLI's environment: the MSVC environment a Visual Studio developer prompt has
 /// for the toolset `tools` found (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`,
 /// #1524), and a `PATH` (the developer prompt's, else `path`) with the Node.js its `node`
-/// really runs first (#17). They reach the shell only through the CLI's environment
+/// really runs first (#17). Where a Rust home is linked, use the targets for the CLI's
+/// toolchain discovery and put Cargo's real `bin` ahead of the link (#3343).
+/// They reach the shell only through the CLI's environment
 /// ([`env_with_overrides`]), never through a prefix of its commands: the CLI would take every
 /// folder a `$env:PATH = …` names for a path the command uses, which the shell check refuses
 /// (#1507).
 pub(super) async fn shell_env(
     tools: &BuildTools,
+    rust: &RustToolchain,
     path: Option<OsString>,
-) -> Vec<(String, OsString)> {
+) -> Result<Vec<(String, OsString)>> {
     let mut env = tools.developer_env();
     let developer = env.iter().position(|(name, _)| name == "PATH");
     let path = developer.map(|at| env[at].1.clone()).or(path);
-    if let Some(path) = path
-        && let Some(real) = path_with_real_node(&path).await
-    {
+    let mut updated = match &path {
+        Some(path) => path_with_real_node(path).await,
+        None => None,
+    };
+    let denied = denied_paths(home_secret_paths(), rust);
+    if let Some(resolved) = rust.resolved_homes(&denied) {
+        if let Some(cargo) = resolved.cargo_home {
+            let rest = updated
+                .as_deref()
+                .or(path.as_deref())
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .map(|dir| crate::work_folders::plain(&dir));
+            updated = Some(
+                prepend_path(&cargo.join("bin"), rest)
+                    .context("adding the resolved Cargo bin to the Copilot CLI's PATH")?,
+            );
+            env.push(("CARGO_HOME".to_owned(), cargo.into_os_string()));
+        }
+        if let Some(rustup) = resolved.rustup_home {
+            env.push(("RUSTUP_HOME".to_owned(), rustup.into_os_string()));
+        }
+    }
+    if let Some(real) = updated {
         match developer {
             Some(at) => env[at].1 = real,
             None => env.push(("PATH".to_owned(), real)),
         }
     }
-    env
+    Ok(env)
 }
 
 /// The environment the Copilot CLI starts with: `inherited`, this process's, with `overrides`
@@ -888,5 +919,108 @@ mod tests {
         }
         expected.extend([var("PATH", "child path"), var("COPILOT_HOME", "child home")]);
         assert_eq!(env_with_overrides(inherited, &overrides), expected);
+    }
+
+    #[tokio::test]
+    async fn the_cli_uses_the_targets_of_linked_default_and_configured_rust_homes() {
+        use crate::llm::policy::tests::link_dir;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        let root = crate::work_folders::plain(&real);
+        let drive = root.join("drive");
+        let (cargo, rustup) = (drive.join("cargo"), drive.join("rustup"));
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir(&rustup).unwrap();
+        let (cargo_link, rustup_link) = (root.join(".cargo"), root.join(".rustup"));
+        link_dir(&cargo, &cargo_link);
+        link_dir(&rustup, &rustup_link);
+
+        let other = root.join("other");
+        let configured = root.join("my tools");
+        link_dir(&drive, &configured);
+        let custom_cargo = configured.join("cargo");
+        let custom_rustup = configured.join("rustup");
+        let (cargo_var, rustup_var) = (Some(cargo_link.as_os_str()), Some(rustup_link.as_os_str()));
+        for (home, cargo_home, rustup_home) in [
+            (&root, None, None),
+            (&other, cargo_var, rustup_var),
+            (&root, cargo_var, Some(rustup.as_os_str())),
+            (&root, Some(cargo.as_os_str()), rustup_var),
+            (
+                &other,
+                Some(custom_cargo.as_os_str()),
+                Some(custom_rustup.as_os_str()),
+            ),
+        ] {
+            let rust = RustToolchain::locate(cargo_home, rustup_home, Some(home));
+            let bin = cargo_link.join("bin");
+            let canonical_bin = cargo.join("bin").canonicalize().unwrap();
+            let path = std::env::join_paths([&bin, &canonical_bin, &other]).unwrap();
+            let env = shell_env(&BuildTools::default(), &rust, Some(path))
+                .await
+                .unwrap();
+            let options = client_options(Path::new("copilot"), &env, None);
+            let Some(RuntimeConnection::SpawnedStdio(process)) = &options.runtime else {
+                panic!("the CLI runs as a child process");
+            };
+            let child = process.env.as_ref().unwrap();
+            let values = |name: &str| {
+                child
+                    .iter()
+                    .filter(|(key, _)| same_env_name(key, OsStr::new(name)))
+                    .map(|(_, value)| value.as_os_str())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values("CARGO_HOME"), [cargo.as_os_str()]);
+            assert_eq!(values("RUSTUP_HOME"), [rustup.as_os_str()]);
+            let expected = std::env::join_paths([cargo.join("bin"), bin, other.clone()]).unwrap();
+            assert_eq!(values("PATH"), [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_cargo_precedes_the_developer_path_without_redirecting_a_denied_rustup() {
+        use crate::llm::policy::tests::{FakeMsvc, link_dir};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::work_folders::plain(&dir.path().canonicalize().unwrap());
+        let cargo = home.join("cargo tools");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::write(cargo.join("credentials.toml"), "").unwrap();
+        link_dir(&cargo, &home.join(".cargo"));
+        link_dir(&cargo, &home.join(".rustup"));
+        let rust = RustToolchain::locate(None, None, Some(&home));
+        let msvc = FakeMsvc::new(&home);
+        let tools = BuildTools::locate(Some(msvc.found()), None);
+        let env = shell_env(&tools, &rust, None).await.unwrap();
+        assert!(!env.iter().any(|(name, _)| name == "RUSTUP_HOME"));
+        assert!(env.contains(&("CARGO_HOME".to_owned(), cargo.clone().into_os_string())));
+        let paths: Vec<_> = env.iter().filter(|(name, _)| name == "PATH").collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            std::env::split_paths(&paths[0].1).collect::<Vec<_>>(),
+            [
+                cargo.join("bin"),
+                msvc.bin,
+                msvc.sdk_bin,
+                msvc.elsewhere[0].clone()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unlinked_rust_homes_leave_the_cli_environment_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let cargo = home.join(".cargo");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir(home.join(".rustup")).unwrap();
+        let rust = RustToolchain::locate(None, None, Some(&home));
+        let path = std::env::join_paths([home.join("other"), cargo.join("bin")]).unwrap();
+        let env = shell_env(&BuildTools::default(), &rust, Some(path))
+            .await
+            .unwrap();
+        assert!(env.is_empty(), "no overrides: {env:?}");
     }
 }

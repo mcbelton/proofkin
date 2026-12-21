@@ -3,12 +3,33 @@
     {
       "id": "SEC-JUNCTIONED-TOOLCHAIN-3343",
       "area": "security",
-      "claim": "On a worker whose toolchain homes (CARGO_HOME and RUSTUP_HOME, else ~/.cargo and ~/.rustup) are links, such as a Windows worker's junctions into a Dev Drive (issue #3343), the sandbox grants what it grants in each home both by the path as named and by the folder the link leads to, links followed, and by both paths or by neither: Cargo's config files, the sources of its crates and Rustup's home, and nothing more in either. Cargo's home itself is never granted, by either path, nor a Rustup home that leads into it or holds it, nor one that is, holds or lies in a credential store by either path, links on the way to the store followed too; Cargo's credential files are denied by both paths. A model's shell command may name a program right in Cargo's bin, or in a toolchain's bin in a Rustup home the sandbox grants, by its full path, by either path, to run it (rustfmt.exe, cargo.exe): only programs, on Windows files ending in .com, .exe, .bat or .cmd, named with or without the extension, elsewhere files with an execute permission. The homes themselves, their other files and folders, a link in a bin to a program elsewhere, the programs of a Rustup home the sandbox doesn't grant, and Cargo's credentials stay refused.",
+      "claim": "On a worker whose toolchain homes (CARGO_HOME and RUSTUP_HOME, else ~/.cargo and ~/.rustup) are links, such as a Windows worker's junctions into a Dev Drive (issue #3343), Proofkin adds sandbox grants both by the path as named and by the folder the link leads to, links followed, and by both paths or by neither: Cargo's config files, the sources of its crates and Rustup's home, and nothing more in either. No grant Proofkin adds is or holds Cargo's home, even through a build tool's link, nor is a Rustup home granted that is, holds or lies in a credential store by either path, links on the way to the store followed too. Where the sandbox supports denied paths, Cargo's existing credential files are denied by both paths. A model's shell command may name a program right in Cargo's bin, or in a toolchain's bin in a Rustup home the sandbox grants, by its full path, by either path, to run it (rustfmt.exe, cargo.exe): only programs, on Windows files ending in .com, .exe, .bat or .cmd, named with or without the extension, elsewhere files with an execute permission. The homes themselves, their other files and folders, a link in a bin to a program elsewhere, the programs of a Rustup home the sandbox doesn't grant, and Cargo's credentials stay refused.",
       "tests": [
         {"test": "lib::llm::policy::toolchain_homes_that_are_junctions_are_granted_by_their_targets_too", "os": "windows"},
-        {"test": "lib::llm::copilot::toolchain_homes_that_are_junctions_are_read_by_their_targets_and_their_programs_run", "os": "windows"},
+        {"test": "lib::llm::copilot::toolchain_homes_that_are_junctions_are_read_by_their_targets_and_their_programs_run"},
         {"test": "lib::llm::policy::of_a_toolchains_bin_a_command_may_name_only_its_programs"},
         {"test": "lib::llm::policy::a_linked_rustup_home_that_holds_a_linked_credential_store_is_granted_by_neither_path"}
+      ]
+    },
+    {
+      "id": "OPS-COPILOT-TOOLCHAIN-ENV-3343",
+      "area": "setup",
+      "claim": "When a default or configured Rust toolchain home is linked, directly or through a parent, Proofkin starts the Copilot CLI with the reachable homes as plain resolved paths in CARGO_HOME and RUSTUP_HOME, and puts the resolved Cargo bin first on PATH, including a developer prompt's PATH. It skips denied targets. With neither home linked it adds no Rust environment overrides (issue #3343).",
+      "tests": [
+        {"test": "lib::llm::copilot::cli::the_cli_uses_the_targets_of_linked_default_and_configured_rust_homes"},
+        {"test": "lib::llm::copilot::cli::resolved_cargo_precedes_the_developer_path_without_redirecting_a_denied_rustup"},
+        {"test": "lib::llm::copilot::cli::unlinked_rust_homes_leave_the_cli_environment_unchanged"}
+      ]
+    },
+    {
+      "id": "OPS-DOCTOR-TOOLCHAIN-LINKS-3343",
+      "area": "setup",
+      "claim": "For each linked Rust home in use (CARGO_HOME or ~/.cargo, RUSTUP_HOME or ~/.rustup), proofkin doctor shows the named path and, when reachable, the resolved home variables and Cargo bin first on PATH that the Copilot CLI starts with. A missing or unreadable target gets a MISS with the reason instead. Unlinked homes get no toolchain home line (issue #3343).",
+      "tests": [
+        {"test": "lib::setup::doctor_shows_the_copilot_environment_for_each_linked_toolchain_home"},
+        {"test": "lib::setup::doctor_warns_of_a_missing_toolchain_target_instead_of_reporting_a_redirect"},
+        {"test": "lib::setup::doctor_distinguishes_an_unreadable_toolchain_link_from_a_missing_target", "os": "unix"},
+        {"test": "lib::setup::doctor_omits_unlinked_toolchain_homes"}
       ]
     },
     {

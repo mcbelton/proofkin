@@ -1041,24 +1041,29 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   `~/.proofkin`, ...): for Copilot wherever the sandbox reports the `denied_paths`
   capability (Linux, macOS, and Windows with Copilot CLI 1.0.112+ on a current Windows
   build), and on every platform for Claude.
-- **Only what Cargo needs of the Rust toolchain** (Copilot): of Cargo's home the Copilot CLI
-  itself grants only `bin` (read-only) and the registry, git store and lock files
-  (read-write). Proofkin adds read-only grants for Cargo's config files (`config.toml` and
-  the older `config`, in `CARGO_HOME`, else `~/.cargo`) and for Rustup's home
+- **Rust toolchain access** (Copilot): the Copilot CLI makes its own development tool
+  grants, which can include all of Cargo's home. Proofkin adds read-only grants for
+  Cargo's config files (`config.toml` and the older `config`, in `CARGO_HOME`, else
+  `~/.cargo`) and for Rustup's home
   (`RUSTUP_HOME`, else `~/.rustup`), whose toolchains the Rustup proxies in Cargo's `bin`
   run, each where it exists, so Cargo can build and test code whose dependencies are
-  cached, on Windows too. Cargo's home itself is never granted, so neither are its
-  credential files (`credentials.toml` and `credentials`, which hold registry tokens), and
-  they are also denied wherever the sandbox reports `denied_paths`. Either way, no grant
-  is or holds Cargo's home, or is, holds or lies in a credential folder or file above.
-- **Toolchain homes that are links** (Copilot, issue #3343): where `CARGO_HOME` or
-  `RUSTUP_HOME` (or `~/.cargo`, `~/.rustup`) is a link, or lies behind one (a folder on its
-  way, such as `C:\toolchains`, is a link), such as a Windows worker's junction
-  into a Dev Drive, Proofkin grants the same files and folders both by the path as named and
-  in the folder the link leads to, since Windows' sandbox checks access on a junction's
-  target; nothing more in that folder, and each by both paths or by neither. Cargo's home
-  stays ungranted by either path, and its credential files are denied by both. Neither path
-  is granted where either is, holds or lies in a credential folder or file above, with the
+  cached, on Windows too. Proofkin denies Cargo's existing credential files
+  (`credentials.toml` and `credentials`, which hold registry tokens) wherever the sandbox
+  reports `denied_paths`. No grant Proofkin adds is or holds Cargo's home, or is, holds
+  or lies in a credential folder or file above.
+- **Toolchain homes that are links** (Copilot, issue #3343): granting both paths alone
+  may not let Rustup follow a Windows junction into a Dev Drive. If either toolchain home
+  or a folder on the way to it is a junction or symbolic link, Proofkin starts the Copilot
+  CLI with the reachable homes in `RUSTUP_HOME` and `CARGO_HOME` (for example,
+  `D:\proofkin\rustup` and `D:\proofkin\cargo`) and the resolved Cargo `bin` first on
+  `PATH`. This lets the CLI discover the tools and the model's shell run them without
+  going through the link. With neither home linked, Proofkin leaves the Rust environment
+  alone. `proofkin doctor` shows an `OK` line for each working link with the paths the CLI
+  gets. Only problems produce a warning at agent startup.
+  Proofkin adds the same grants by both paths or by neither: nothing more in the target
+  folder, never Cargo's home itself. Where the sandbox supports `denied_paths`, Proofkin
+  denies Cargo's existing credential files by both paths. Neither path is granted where
+  either is, holds or lies in a credential folder or file above, with the
   links on the way to that folder or file followed too, so a `~\.ssh` that is a junction into
   the Dev Drive folder of Rustup's home keeps that folder ungranted. A shell command may also
   run a program right in Cargo's `bin`, or in a toolchain's `bin` in a Rustup home the sandbox
@@ -1067,13 +1072,12 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   programs: on Windows files ending in `.com`, `.exe`, `.bat` or `.cmd`,
   elsewhere files with an execute permission, and the program the shell runs for the path as
   written, so on Unix a `..` after a link in it leads where the link does. The homes
-  themselves, the toolchain's other
-  files (its DLLs, say) and a link in a `bin` to a program elsewhere stay refused. Where such a
-  link's target is missing, or resolves to no folder the sandbox grants (one with no drive
-  letter, a Rustup home that is or holds Cargo's home or meets a credential store, or a Cargo
-  home that is or lies in a credential store by either path, which leaves the sandbox
-  granting none of it), `proofkin doctor` shows a `toolchain home` line, and an agent that
-  runs models warns when it starts, naming the home, its target and what to do.
+  themselves, the toolchain's other files (its DLLs, say) and a link in a `bin` to a
+  program elsewhere stay refused. If a linked home's target is missing, unreadable or
+  can't be granted (no drive letter, a Rustup home that is or holds Cargo's home or meets
+  a credential store, or a Cargo home that is or lies in a credential store by either
+  path), Proofkin doesn't redirect that home. `proofkin doctor` shows a `MISS toolchain
+  home` line naming the home, its target if known and what to do.
 - **The sources of the project's dependencies, read-only** (Copilot): Proofkin also grants
   read-only the two folders of Cargo's home that hold the sources of the crates Cargo
   downloaded, `registry/src` and `git/checkouts` (in `CARGO_HOME`, else `~/.cargo`), each

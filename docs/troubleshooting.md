@@ -499,10 +499,18 @@ starts: after installing or updating Visual Studio, restart the agent.
 
 **Cargo doesn't start in a model's shell.** When a model reports that Cargo can't create
 `~\.rustup` or `~\.cargo`, the toolchain home may be a junction or symbolic link (into a Dev
-Drive, say) whose target the sandbox can't reach. `proofkin doctor` then shows a
+Drive, say). This also applies to a link in the path set by `RUSTUP_HOME` or `CARGO_HOME`.
+Proofkin starts the Copilot CLI with the reachable homes set to their resolved folders and
+the resolved Cargo `bin` first on `PATH`, so a model's tools can run without going through
+the link. `proofkin doctor` shows an `OK` line for each working toolchain link, naming the
+home and the settings the CLI gets. Unlinked homes get no line. Restart the agent after
+moving a home or changing a link.
+
+If the target is missing, can't be read or can't be reached by the sandbox, doctor shows a
 `MISS toolchain home` line, and the agent warns when it starts. Each names the home, where it
-leads and what to do. Where the target is missing, Cargo can't use it outside the sandbox
-either: mount the drive it is on, link the home to the folder the toolchain is in, or set
+leads if known and what to do. If the target can't be read, check the link and the folder's
+permissions. Where the target is missing, Cargo can't use it outside the sandbox either:
+mount the drive it is on, link the home to the folder the toolchain is in, or set
 `CARGO_HOME` or `RUSTUP_HOME` to that folder by a path with a drive letter. Where Rustup's
 home holds Cargo's home or a credential folder, move it to a folder of its own and set
 `RUSTUP_HOME` to it. Where Cargo's home is or lies in a credential folder, by its name or
