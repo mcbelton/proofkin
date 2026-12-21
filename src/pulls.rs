@@ -1513,7 +1513,31 @@ pub(crate) fn ci_state(rollup: &serde_json::Value) -> Option<String> {
     if rollup_checks(rollup, None).is_none_or(|checks| checks.own.is_none()) {
         return Some(state);
     }
-    // Each check by name, with its best run's rank: passed, then running, then failed.
+    let ci = match ci_ranks(rollup)?.iter().map(|(_, rank)| *rank).max() {
+        Some(2) => "FAILURE",
+        Some(1) => "PENDING",
+        _ => "SUCCESS",
+    };
+    Some(ci.to_owned())
+}
+
+/// Whether a check other than Proofkin's own `proofkin` status still runs on a head, as its
+/// rollup (`statusCheckRollup`) lists them, even while another failed: a check counts by its
+/// best run, as [`ci_state`] counts it, so a failed run another run of it re-runs still runs.
+/// A rollup that doesn't list every check gives GitHub's state.
+pub(crate) fn ci_running(rollup: &serde_json::Value) -> bool {
+    match rollup_checks(rollup, None).and_then(|_| ci_ranks(rollup)) {
+        Some(checks) => checks.iter().any(|(_, rank)| *rank == 1),
+        None => matches!(
+            rollup_state(rollup).as_deref(),
+            Some("PENDING" | "EXPECTED")
+        ),
+    }
+}
+
+/// Each check in a head's rollup but Proofkin's own status, by name, with its best run's rank:
+/// passed (0), then running (1), then failed (2). None when a check's state isn't read.
+fn ci_ranks(rollup: &serde_json::Value) -> Option<Vec<(&str, u8)>> {
     let mut checks: Vec<(&str, u8)> = Vec::new();
     for check in rollup["contexts"]["nodes"].as_array()? {
         let (name, rank) = match check["context"].as_str() {
@@ -1540,12 +1564,7 @@ pub(crate) fn ci_state(rollup: &serde_json::Value) -> Option<String> {
             None => checks.push((name, rank)),
         }
     }
-    let ci = match checks.iter().map(|(_, rank)| *rank).max() {
-        Some(2) => "FAILURE",
-        Some(1) => "PENDING",
-        _ => "SUCCESS",
-    };
-    Some(ci.to_owned())
+    Some(checks)
 }
 
 #[derive(Debug, PartialEq, Eq)]

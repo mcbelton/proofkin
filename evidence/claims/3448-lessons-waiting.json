@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-PULL-WAITING-3448",
+      "area": "repo-lessons",
+      "claim": "A new or replacement lessons pull request waits for GitHub checks from the moment it opens. The API also gives that reason for older ones saved without it. An open review thread is counted and waits for the owner or gets a repair round. Once the repaired head passes its checks, the row asks for approval of that head instead of another repair.",
+      "tests": [
+        "lib::ui::repo_lessons::lessons_pulls_explains_an_older_pull_saved_before_its_first_look",
+        "lib::repo_lessons::repair::a_new_lessons_pull_waits_for_checks_before_the_first_look",
+        "lib::repo_lessons::merge::a_lessons_pull_request_in_conflict_is_updated_and_its_lessons_are_not_rejected",
+        "lib::repo_lessons::repair::an_open_review_thread_waits_for_the_owner_or_goes_to_a_repair_round",
+        "lib::repo_lessons::repair::a_repaired_head_waits_for_checks_then_for_approval_not_another_repair"
+      ]
+    },
+    {
+      "id": "LESSONS-PULL-LOOKS-3448",
+      "area": "repo-lessons",
+      "claim": "The boss checks open lessons pull requests every five minutes by default and sooner on matching GitHub events, once per burst, or when a repair ends. A pull check starts an automatic repair after checks finish and asks for approval of the ready repaired head, without drafting the next batch. The row shows the API's wait reason and next check. Check now joins a running check and a late refresh cannot hide the approval ask.",
+      "tests": [
+        "lib::ui::repo_lessons::open_pulls_shorten_the_wait_without_moving_the_draft_clock",
+        "lib::ui::repo_lessons::a_finished_repair_wakes_its_pull_even_during_a_look_but_not_its_replacement",
+        "lib::ui::repo_lessons::only_matching_check_review_and_push_events_wake_one_look_per_burst",
+        "lib::ui::repo_lessons::lessons_pulls_explains_an_older_pull_saved_before_its_first_look",
+        "lib::ui::repo_lessons::check_now_requires_the_owner_and_joins_an_in_flight_pull_look",
+        "lib::repo_lessons::merge::a_review_during_pending_checks_waits_until_the_checks_finish",
+        "lib::repo_lessons::repair::pull_only_looks_start_one_repair_then_ask_for_the_repaired_head",
+        "lib::repo_lessons::repair::address_now_on_a_closed_pull_request_opens_no_other",
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for"
+      ]
+    }
+  ]
+}

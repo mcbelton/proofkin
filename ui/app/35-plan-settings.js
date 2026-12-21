@@ -417,10 +417,12 @@ async function releaseMergeHold(t, { inline = false } = {}) {
 // Lessons pull requests (#2462): each linked repository's open lessons pull request, as
 // /api/lessons/pulls says (undefined while it loads), with who merges it and why it waits,
 // Approve merge… when the boss asks its owner, and Hold or Release…. What each row's buttons
-// are doing now, by folder: "approve", "hold" or "release".
+// are doing now, by folder: "approve", "hold", "release" or "check".
 let lessonsPulls;
+let lessonsPullsLoad = 0;
 let lessonsPullsError = "";
 const lessonsActing = new Map();
+const lessonsCheckErrors = new Map();
 // How far the boss goes with a repair (#2816), as /api/lessons/pulls says: its most rounds, and
 // its most rounds in a row that leave the head as it was.
 let lessonsRepairLimits = null;
@@ -433,12 +435,16 @@ function lessonsMergeSaid(mode) {
 }
 
 async function loadLessonsPulls() {
+  // A live update can overtake the refresh sent when Check now was accepted.
+  const load = ++lessonsPullsLoad;
   try {
     const { pulls, repair } = await api("/api/lessons/pulls");
+    if (load !== lessonsPullsLoad) return;
     lessonsPulls = pulls ?? [];
     lessonsRepairLimits = repair ?? null;
     lessonsPullsError = "";
   } catch (err) {
+    if (load !== lessonsPullsLoad) return;
     lessonsPullsError = err.message;
   }
   renderLessonsPulls();
@@ -457,7 +463,8 @@ function lessonsCommit(sha) {
  * (#2848), that its worker keeps the round running, waiting for the boss to come back, or that
  * the boss rejoined it. None without a repair. */
 function lessonsRepairNodes(p) {
-  const r = p.pull_request.repair;
+  const pull = p.pull_request;
+  const r = pull.repair;
   if (!r) return [];
   const limits = lessonsRepairLimits;
   const round = `Repair round ${r.round}${limits ? ` of ${limits.rounds}` : ""}`;
@@ -480,7 +487,7 @@ function lessonsRepairNodes(p) {
     : [({
       assigned: `${round}: sent to ${r.worker}, since ${since}`,
       running: `${round}: ${r.worker} repairing it${said}`,
-      ended: `${ended} ended${said} · the boss checks its head when it next looks`,
+      ended: `${ended} ended${said}${pull.asking ? "" : " · the boss checks its head when it next looks"}`,
       waiting: `${ended} ended${said}`,
     }[r.state] ?? `${round} by ${r.worker}: ${r.state}`) + restart];
   const head = ["Verified head ", lessonsCommit(r.head)];
@@ -489,9 +496,9 @@ function lessonsRepairNodes(p) {
     head.push(` · ${r.tries}${most} ${r.tries === 1 && !limits ? "round" : "rounds"} in a row left it as it was`);
   }
   const retry = r.retry_unix * 1000;
-  if (r.state === "waiting" && retry > Date.now()) head.push(` · next round not before ${stamp(retry)}`);
-  else if (r.state === "waiting") head.push(" · next round when the boss next looks");
-  const pull = p.pull_request;
+  if (r.state === "waiting" && !pull.asking) {
+    head.push(retry > Date.now() ? ` · next round not before ${stamp(retry)}` : " · next round when the boss next looks");
+  }
   // Under ask, the head a repair ends on merges only once its owner approves it there.
   const approval = p.merge !== "ask" || blocked ? null
     : pull.asking && pull.asked ? ["Repaired: its merge waits for your approval at commit ", lessonsCommit(pull.asked)]
@@ -513,19 +520,24 @@ function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
   const acting = lessonsActing.get(p.name);
-  const why = [`Merged by ${lessonsMergeSaid(p.merge)}`];
+  const merge = [`Merged by ${lessonsMergeSaid(p.merge)}`];
+  // The commit whose merge the boss asks to approve: the one to review on GitHub.
+  if (pull.asking && pull.asked) merge.push(`at commit ${pull.asked.slice(0, 12)}`);
   // What the boss last said it waits for covers a hold; before it looks, the hold shows.
+  const why = [];
   if (pull.waiting) why.push(pull.waiting);
   else if (pull.held) why.push(`held by ${pull.held}`);
-  // The commit whose merge the boss asks to approve: the one to review on GitHub.
-  if (pull.asking && pull.asked) why.push(`at commit ${pull.asked.slice(0, 12)}`);
+  if (pull.next_look) why.push(`Looks again ${stamp(Date.parse(pull.next_look))}`);
+  const checkWord = acting === "check" ? "Checking…" : "Check now";
+  const error = lessonsCheckErrors.get(pull.url);
   const approving = acting === "approve";
   const holding = acting === "hold" || acting === "release";
   const held = Boolean(pull.held);
   const holdWord = holding ? (held ? "Releasing" : "Holding") : held ? "Release" : "Hold";
   return el("li", { class: "merge-hold" },
     el("p", {}, externalLink(pull.url, `#${pull.number}`, `Lessons pull request ${name}`), ` · ${p.repository}`),
-    el("p", { class: "muted small", text: why.join(" · ") }),
+    el("p", { class: "muted small", text: merge.join(" · ") }),
+    why.length ? el("p", { class: "muted small lessons-wait", text: why.join(" · ") }) : null,
     ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
       lessonsRepairWanted(p) ? el("button", {
@@ -545,53 +557,72 @@ function lessonsPullRow(p) {
         "aria-label": `${holdWord} ${name}`,
         ...drawnBusy(acting),
         onclick: () => holdLessonsPull(p, !held),
-      }, holding ? `${holdWord}…` : held ? "Release…" : "Hold") : null));
+      }, holding ? `${holdWord}…` : held ? "Release…" : "Hold") : null,
+      el("button", {
+        type: "button", class: "btn small", "data-check-lessons": p.name,
+        "aria-label": `${checkWord} lessons pull request ${name}`,
+        ...drawnBusy(acting),
+        onclick: () => checkLessonsPull(p),
+      }, checkWord)),
+    error ? el("p", { class: "form-error", role: "alert", text: error }) : null);
 }
 
 function renderLessonsPulls() {
   const list = $("#lessons-pulls");
   if (!list) return;
   // The button that has focus keeps it when the list is drawn again.
-  const marks = ["data-approve-lessons", "data-hold-lessons", "data-repair-lessons"];
+  const marks = ["data-approve-lessons", "data-hold-lessons", "data-repair-lessons", "data-check-lessons"];
   const focused = document.activeElement?.closest?.(marks.map((m) => `[${m}]`).join(", "));
   const mark = focused && list.contains(focused) ? marks.find((m) => focused.hasAttribute(m)) : null;
   const key = mark ? focused.getAttribute(mark) : null;
   list.replaceChildren(...(lessonsPulls === undefined ? [el("li", { class: "muted small", text: "Loading…" })]
     : lessonsPulls.length ? lessonsPulls.map(lessonsPullRow)
     : [el("li", { class: "muted small", text: "None open." })]));
-  if (key) list.querySelector(`[${mark}="${CSS.escape(key)}"]`)?.focus();
+  if (key) (list.querySelector(`[${mark}="${CSS.escape(key)}"]`) ?? $("#lessons-pulls-h"))?.focus();
   $("#lessons-pulls-error").textContent = lessonsPullsError;
 }
 
-/** Does `act` ("approve", "hold" or "release") on lessons pull request `p` by `request` (its
- * path and options), after `ask` says yes: its button says so meanwhile, `done` goes in a
- * toast, and a refusal shows under the list in the agent's words. Focus goes back to the
- * button `mark` names, or to the list's heading once it is gone. `key` names the request's
- * idempotency key (requestKey), let go once it succeeds. */
+/** Does `act` on lessons pull request `p` by `request` (its path and options), after `ask`
+ * says yes: its button says so meanwhile, `done` goes in a toast, and a refusal shows on
+ * the row for Check now, under the list otherwise. `key` names the request's idempotency
+ * key (requestKey), let go once it succeeds. */
 async function lessonsPullAct(p, act, { ask, request, done, mark, key = null }) {
   if (lessonsActing.has(p.name)) return;
   const button = () => document.querySelector(`[${mark}="${CSS.escape(p.name)}"]`);
   if (ask && !(await ask(() => button() ?? $("#lessons-pulls-h")))) return;
   if (lessonsActing.has(p.name)) return;
   lessonsActing.set(p.name, act);
+  lessonsCheckErrors.delete(p.pull_request.url);
   lessonsPullsError = "";
   renderLessonsPulls();
   let refused = "";
   try {
-    await api(...request);
+    const result = await api(...request);
     if (key) requestKey(key, true);
-    toast(done);
+    toast(done instanceof Function ? done(result) : done);
   } catch (err) {
     refused = err.message;
   } finally {
     lessonsActing.delete(p.name);
     await loadLessonsPulls();
     if (refused) {
-      lessonsPullsError = refused;
+      if (act === "check" && lessonsPulls?.some((row) => row.pull_request.url === p.pull_request.url)) {
+        lessonsCheckErrors.set(p.pull_request.url, refused);
+      } else {
+        lessonsPullsError = refused;
+      }
       renderLessonsPulls();
     }
-    (button() ?? $("#lessons-pulls-h"))?.focus();
+    if (act !== "check") (button() ?? $("#lessons-pulls-h"))?.focus();
   }
+}
+
+function checkLessonsPull(p) {
+  return lessonsPullAct(p, "check", {
+    mark: "data-check-lessons",
+    request: ["/api/lessons/pulls/check", { method: "POST", body: JSON.stringify({ repo: p.repository }) }],
+    done: ({ started }) => `${started ? "Checking" : "Already checking"} lessons pull request #${p.pull_request.number} of ${p.repository}`,
+  });
 }
 
 /** Approves the merge the boss asks for of lessons pull request `p` at the commit its row

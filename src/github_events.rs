@@ -301,6 +301,8 @@ struct Repo {
 /// A subscription, as its repository keeps it.
 struct Entry {
     id: u64,
+    /// Shares deliveries without requesting a forward or a relay (see [`Hub::observe`]).
+    observer: bool,
     /// The event names it wants, each `name` or `name.action`.
     names: Vec<String>,
     subject: Subject,
@@ -409,6 +411,22 @@ impl Hub {
     /// events sent through [`Subscription::relayed`].
     pub fn hold_relayed(&self, repo: &str) -> Hold {
         self.take(repo, None, true)
+    }
+
+    /// Hear the repository's events if another part runs its forward, now or later. Use
+    /// the same non-starting hold as a relay, but don't report a relay to Settings or doctor.
+    pub(crate) fn observe(
+        &self,
+        repo: &str,
+        events: &[&str],
+        subject: Subject,
+        wake: Arc<Notify>,
+    ) -> Subscription {
+        let sub = self
+            .hold_relayed(repo)
+            .subscribe_with(events, subject, wake);
+        sub.with_entry(|entry| entry.observer = true);
+        sub
     }
 
     fn take(&self, repo: &str, runner: Option<Arc<dyn Runner>>, relayed: bool) -> Hold {
@@ -575,7 +593,7 @@ impl Hub {
     pub fn status(&self, repo: &str) -> Option<RepoStatus> {
         let repo = key(repo);
         let inner = self.lock();
-        inner.repos.get(&repo).map(|held| held.shown(&repo))
+        inner.repos.get(&repo).and_then(|held| held.shown(&repo))
     }
 
     /// Each held repository's subscription, by repository.
@@ -584,7 +602,7 @@ impl Hub {
         let mut statuses: Vec<RepoStatus> = inner
             .repos
             .iter()
-            .map(|(repo, held)| held.shown(repo))
+            .filter_map(|(repo, held)| held.shown(repo))
             .collect();
         statuses.sort_by(|a, b| a.repo.cmp(&b.repo));
         statuses
@@ -606,13 +624,16 @@ impl Hub {
 
 impl Repo {
     /// As the web API and doctor show it, for `repo`.
-    fn shown(&self, repo: &str) -> RepoStatus {
-        RepoStatus::new(
-            repo.to_owned(),
-            self.status.clone(),
-            self.holders,
-            self.reconnects,
-        )
+    fn shown(&self, repo: &str) -> Option<RepoStatus> {
+        let holders = self.holders - self.subs.iter().filter(|entry| entry.observer).count();
+        (holders > 0).then(|| {
+            RepoStatus::new(
+                repo.to_owned(),
+                self.status.clone(),
+                holders,
+                self.reconnects,
+            )
+        })
     }
 
     /// Stops saying another agent relays its events, as its own forward starts: until that one
@@ -667,6 +688,7 @@ impl Hold {
             .expect("a held repository is kept");
         held.subs.push(Entry {
             id,
+            observer: false,
             names: events.iter().map(|name| (*name).to_owned()).collect(),
             subject,
             head: None,

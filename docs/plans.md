@@ -1277,8 +1277,9 @@ do under them, and the pull requests held one by one.
   step's card in Tasks.
 - **Lessons pull requests** (#2462): each linked repository's open
   [development lessons](skills.md#the-boss-merges-lessons) pull request, linked, with who
-  merges it (`auto`, `ask` or `off`) and why it waits. **Approve merge…** shows when the boss
-  asks for your approval (the default); **Hold** stops the boss merging it until you
+  merges it (`auto`, `ask` or `off`), why it waits and when the boss looks again. **Check now**
+  asks the boss to check that repository right away and refreshes the list. **Approve merge…**
+  shows when the boss asks for your approval (the default); **Hold** stops it merging until you
   **Release…** it. It is separate from the plan switches above: a lessons pull request needs
   neither **Merge pull requests automatically** nor a plan. When its checks fail or a review
   thread asks for changes, the boss has one of your own peers

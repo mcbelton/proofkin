@@ -36,7 +36,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::merge::Followed;
-use super::proposals::LessonsPull;
+use super::proposals::{LessonsPull, plural};
 use super::{By, Store};
 use crate::Profile;
 use crate::github::Repo;
@@ -166,11 +166,66 @@ pub const NOT_YOURS_DOES: &str = "it pushes to the lessons pull request's branch
 pub(crate) struct Needs {
     /// Its head.
     pub(crate) head: String,
-    /// Why it isn't ready, in words.
-    pub(crate) why: String,
+    /// How many review threads are open, and whether a review asks for changes.
+    pub(crate) threads: usize,
+    pub(crate) changes_requested: bool,
     /// When its CI failed on its head: the names of its failing checks, each on one line (none
     /// when GitHub named none). Its owner is told once per head (#2810).
     pub(crate) failing: Option<Vec<String>>,
+}
+
+impl Needs {
+    fn why(&self) -> String {
+        let mut reasons = Vec::new();
+        if self.threads > 0 {
+            reasons.push(plural(
+                self.threads,
+                "review thread open",
+                "review threads open",
+            ));
+        }
+        if self.changes_requested {
+            reasons.push("a review asks for changes".into());
+        }
+        if self.failing.is_some() || reasons.is_empty() {
+            reasons.push(crate::github::CHECKS_FAILED.into());
+        }
+        reasons.join("; ")
+    }
+
+    /// What the row says before a worker takes the round.
+    fn waiting(&self, mode: RepairMode) -> String {
+        let why = self.why();
+        match mode {
+            RepairMode::Ask => format!(
+                "{why}: the boss repairs it only when you ask (repairs: ask): Address now on its \
+                 row runs a round"
+            ),
+            RepairMode::Off if self.threads > 0 => format!("{why}: waiting for you (repairs off)"),
+            RepairMode::Automatic if self.threads > 0 => {
+                format!("{why}: waiting for a repair round")
+            }
+            _ => why,
+        }
+    }
+
+    /// A look that can't start a new round must still report one already in progress.
+    fn without_assignment(&self, mode: RepairMode, repair: Option<&Repair>) -> String {
+        if let Some(r) = repair {
+            if matches!(r.state, RepairState::Assigned | RepairState::Running) {
+                return format!(
+                    "{}: {} repairs it (round {} of {MAX_ROUNDS})",
+                    self.why(),
+                    r.worker,
+                    r.round
+                );
+            }
+            if let Some(blocker) = &r.blocker {
+                return format!("{}: left to you: {blocker}", self.why());
+            }
+        }
+        self.waiting(mode)
+    }
 }
 
 /// Where a repair assignment is.
@@ -621,6 +676,7 @@ fn decide(
     mode: RepairMode,
     asked: Option<&RepairAsk>,
 ) -> Next {
+    let reason = needs.why();
     if let Some(r) = repair.as_mut() {
         let pushed = r.head != needs.head;
         if r.state == RepairState::Blocked && (pushed || asked.is_some()) && r.round < MAX_ROUNDS {
@@ -638,15 +694,17 @@ fn decide(
         match r.state {
             RepairState::Blocked => {
                 let why = r.blocker.clone().unwrap_or_default();
-                return Next::Wait(format!("left to you: {why}"), Some(why));
+                return Next::Wait(format!("{reason}: left to you: {why}"), Some(why));
             }
             RepairState::Assigned | RepairState::Running if live(r.task) => {
-                let doing = r.progress.as_deref().unwrap_or(&needs.why);
+                let doing = r
+                    .progress
+                    .as_ref()
+                    .map_or(String::new(), |p| format!(": {p}"));
                 let rejoined = if r.rejoined_unix == 0 { "" } else { REJOINED };
                 return Next::Wait(
                     format!(
-                        "{}: {} repairs it (round {} of {MAX_ROUNDS}){rejoined}: {doing}{}",
-                        needs.why,
+                        "{reason}: {} repairs it (round {} of {MAX_ROUNDS}){rejoined}{doing}{}",
                         r.worker,
                         r.round,
                         refusal_note(r)
@@ -670,9 +728,9 @@ fn decide(
                     Kept::Away => {
                         return Next::Wait(
                             format!(
-                                "{}: {} repairs it (round {} of {MAX_ROUNDS}): {WORKER_WAITS}; \
+                                "{reason}: {} repairs it (round {} of {MAX_ROUNDS}): {WORKER_WAITS}; \
                                  waiting for it to connect again",
-                                needs.why, r.worker, r.round
+                                r.worker, r.round
                             ),
                             None,
                         );
@@ -710,8 +768,7 @@ fn decide(
             ))
         } else if r.round >= MAX_ROUNDS {
             Some(format!(
-                "the boss stopped repairing it after {MAX_ROUNDS} rounds ({}): fix it yourself",
-                needs.why
+                "the boss stopped repairing it after {MAX_ROUNDS} rounds ({reason}): fix it yourself"
             ))
         } else {
             None
@@ -720,13 +777,12 @@ fn decide(
             r.state = RepairState::Blocked;
             r.blocker = Some(blocker.clone());
             r.at_unix = now;
-            return Next::Wait(format!("left to you: {blocker}"), Some(blocker));
+            return Next::Wait(format!("{reason}: left to you: {blocker}"), Some(blocker));
         }
         if now < r.retry_unix && asked.is_none() && mode.is_automatic() {
             return Next::Wait(
                 format!(
-                    "{}: the last repair round left it as it was; the boss tries again in {} min",
-                    needs.why,
+                    "{reason}: the last repair round left it as it was; the boss tries again in {} min",
                     (r.retry_unix - now).div_ceil(60)
                 ),
                 None,
@@ -738,20 +794,19 @@ fn decide(
             RepairMode::Automatic => match first_eligible(peers, repair.as_ref()) {
                 Some(worker) => start(repair, worker, needs, now, false, false),
                 None => {
-                    let why = no_worker(&needs.why, &candidates(peers.to_vec(), repair.as_ref()));
+                    let why = no_worker(
+                        &needs.waiting(mode),
+                        &candidates(peers.to_vec(), repair.as_ref()),
+                    );
                     Next::Wait(why.clone(), Some(why))
                 }
             },
             RepairMode::Ask => {
-                let why = format!(
-                    "{}: the boss repairs it only when you ask (repairs: ask): Address now on its \
-                     row runs a round",
-                    needs.why
-                );
+                let why = needs.waiting(mode);
                 Next::Wait(why.clone(), Some(why))
             }
             // Only why it waits, as before #2816.
-            RepairMode::Off => Next::Wait(needs.why.clone(), None),
+            RepairMode::Off => Next::Wait(needs.waiting(mode), None),
         };
     };
     let (worker, confirmed) = match &asked.worker {
@@ -759,7 +814,7 @@ fn decide(
             Some(worker) => (worker, false),
             None => {
                 return Next::refused(no_worker(
-                    &needs.why,
+                    &needs.waiting(mode),
                     &candidates(peers.to_vec(), repair.as_ref()),
                 ));
             }
@@ -878,7 +933,19 @@ fn on_round(
 ) -> Result<()> {
     edit(profile, repo, number, |pull| {
         if let Some(repair) = pull.repair.as_mut().filter(|r| r.round == round) {
+            let before = repair.state;
             change(repair);
+            // A later look may already have found the head ready, held or checking.
+            if before != repair.state && pull.following.needs_repair() {
+                let why = match (repair.state, &repair.blocker) {
+                    (RepairState::Ended, _) => {
+                        "repair round ended: waiting for the boss to check GitHub again".into()
+                    }
+                    (RepairState::Blocked, Some(why)) => format!("left to you: {why}"),
+                    _ => return,
+                };
+                wait(pull, why);
+            }
         }
     })?;
     Ok(())
@@ -899,8 +966,17 @@ pub(super) fn needed(
     now: u64,
 ) -> Result<Followed> {
     let Some(workers) = workers else {
-        edit(profile, repo, pull.number, |open| {
-            wait(open, needs.why.clone());
+        Store::update(&profile.dir, repo, |store| {
+            if let Some(open) = store
+                .pull
+                .as_mut()
+                .filter(|open| open.number == pull.number)
+            {
+                wait(
+                    open,
+                    needs.without_assignment(store.repairs, open.repair.as_ref()),
+                );
+            }
         })?;
         return Ok(Followed {
             answer: asked.map(|_| Answer::refused("this boss has no workers to repair it")),
@@ -936,9 +1012,9 @@ pub(super) fn needed(
         );
         let (send, told, answer) = match next {
             Next::Refused { why, confirm } => {
-                // A refused ask changes nothing: not even a block it would have lifted, which
-                // would let the next look start a round by itself.
+                // Keep the assignment (including any block), but not a stale approval ask.
                 open.repair = before;
+                wait(open, needs.without_assignment(mode, open.repair.as_ref()));
                 (None, None, Some(Answer::Refused { why, confirm }))
             }
             Next::Wait(why, say) => {
@@ -963,7 +1039,7 @@ pub(super) fn needed(
                     open,
                     format!(
                         "{}: {} repairs it (round {round} of {MAX_ROUNDS}){}{told_why}",
-                        needs.why,
+                        needs.why(),
                         worker.name,
                         if task.is_some() { REJOINED } else { "" }
                     ),
@@ -984,7 +1060,7 @@ pub(super) fn needed(
                          (round {round} of {MAX_ROUNDS}){told_why}",
                         open.url,
                         repo.slug,
-                        needs.why,
+                        needs.why(),
                         worker.name,
                         if asked.is_some() {
                             ", as you asked"
@@ -1314,6 +1390,14 @@ pub(super) fn closed(pull: &LessonsPull, workers: Option<&dyn Workers>) {
     }
 }
 
+impl Repair {
+    pub(crate) fn waited(&self, now: u64) -> bool {
+        matches!(self.state, RepairState::Assigned | RepairState::Running)
+            && self.task != 0
+            && (self.away_unix == 0 || now < self.away_unix + AWAY)
+    }
+}
+
 /// The repair rounds the lessons pull requests of the repositories linked to `profile` still
 /// wait for at `now` (#2848), by their worker's endpoint id: each sent before this process
 /// started, and not yet past [`AWAY`] without its worker. The boss names them to their worker
@@ -1326,11 +1410,7 @@ pub fn waited(profile: &Profile, now: u64) -> Vec<(String, u64)> {
         .repos
         .iter()
         .filter_map(|repo| Store::read(&profile.dir, repo).ok()?.pull?.repair)
-        .filter(|r| {
-            matches!(r.state, RepairState::Assigned | RepairState::Running)
-                && r.task != 0
-                && (r.away_unix == 0 || now < r.away_unix + AWAY)
-        })
+        .filter(|r| r.waited(now))
         .map(|r| (r.worker_id, r.task))
         .collect()
 }
@@ -1341,7 +1421,9 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::merge::{GRACE, MergeMode, approve, hold};
-    use super::super::proposals::{By, REMOVED, TENDING, commit_file, repair_now_with, tend_with};
+    use super::super::proposals::{
+        By, REMOVED, TENDING, Tend, commit_file, repair_now_with, tend_scoped, tend_with,
+    };
     use super::super::tests::{FakeGithub, Gathering, gathering, run_git};
     use super::super::{Cited, Lesson};
     use super::*;
@@ -1549,6 +1631,130 @@ mod tests {
 
     fn repair(g: &Gathering) -> Repair {
         open_pull(g).repair.expect("it has a repair assignment")
+    }
+
+    fn listed(g: &Gathering) -> crate::repo_lessons::OpenPull {
+        crate::repo_lessons::listing(&g.profile, &g.repo)
+            .unwrap()
+            .pull_request
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_lessons_pull_waits_for_checks_before_the_first_look() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        opened(&g, &github, crate::runs::unix_now()).await;
+        let pull = listed(&g);
+        assert_eq!(
+            pull.waiting.as_deref(),
+            Some("waiting for GitHub checks to finish")
+        );
+        assert_eq!(open_pull(&g).following.waiting, pull.waiting);
+        assert!(!pull.repair_needed && pull.repair.is_none() && !pull.asking);
+    }
+
+    #[tokio::test]
+    async fn an_open_review_thread_waits_for_the_owner_or_goes_to_a_repair_round() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        github.ready(31, "threads");
+        for mode in [RepairMode::Off, RepairMode::Ask, RepairMode::Automatic] {
+            set_repairs(&g.profile, &g.repo, mode, &owner(), "the web UI").unwrap();
+            tend(&g, &github, &workers, MergeMode::Ask, now).await;
+            let pull = listed(&g);
+            assert!(pull.repair_needed && !pull.asking);
+            let why = pull.waiting.unwrap();
+            assert!(why.starts_with("1 review thread open: "), "{why}");
+            if mode.is_automatic() {
+                assert!(why.contains("laptop repairs it (round 1 of 5)"), "{why}");
+                assert_eq!(pull.repair.unwrap().state, RepairState::Assigned);
+            } else {
+                let action = if mode == RepairMode::Ask {
+                    "only when you ask"
+                } else {
+                    "waiting for you"
+                };
+                assert!(why.contains(action), "{why}");
+                assert!(pull.repair.is_none() && workers.sent().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_only_looks_start_one_repair_then_ask_for_the_repaired_head() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        let by = boss();
+        let look = |at| {
+            tend_scoped(
+                &github,
+                Some(&workers),
+                &g.profile,
+                &g.repo,
+                &by,
+                Tend::Pull(31),
+                at,
+            )
+        };
+        github.ready(31, "checking");
+        look(now + 1).await.unwrap();
+        assert!(workers.sent().is_empty());
+        github.ready(31, "threads");
+        look(now + 2).await.unwrap();
+        assert_eq!(workers.sent().len(), 1);
+        assert_eq!(repair(&g).state, RepairState::Assigned);
+        assert!(!listed(&g).asking);
+
+        let fixed = push_empty(&g, &github, &branch).await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 3).unwrap();
+        github.ready(31, "checking");
+        look(now + 4).await.unwrap();
+        assert!(!listed(&g).asking);
+        github.ready(31, "ready");
+        let (said, _) = look(now + 5).await.unwrap();
+        assert!(said.iter().any(|s| s.contains("approve its merge")));
+        assert_eq!(listed(&g).asked, Some(fixed));
+        assert!(look(now + 6).await.unwrap().0.is_empty());
+        assert_eq!(workers.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repaired_head_waits_for_checks_then_for_approval_not_another_repair() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        github.ready(31, "threads");
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let fixed = push_empty(&g, &github, &branch).await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now).unwrap();
+        github.ready(31, "checking");
+        tend(&g, &github, &workers, MergeMode::Ask, now + 1).await;
+        let checking = listed(&g);
+        assert_eq!(
+            checking.waiting.as_deref(),
+            Some("repaired head: waiting for GitHub checks to finish")
+        );
+        assert!(!checking.repair_needed && !checking.asking);
+        github.ready(31, "ready");
+        tend(&g, &github, &workers, MergeMode::Ask, now + 2).await;
+        let ready = listed(&g);
+        assert_eq!(
+            ready.waiting.as_deref(),
+            Some("ready: waiting for your approval")
+        );
+        assert!(ready.asking && !ready.repair_needed);
+        assert_eq!(ready.asked, Some(fixed));
+        assert_eq!(ready.repair.unwrap().state, RepairState::Ended);
+        assert_eq!(workers.sent().len(), 1);
     }
 
     /// Someone pushes a commit to `branch` that changes nothing in it: its new head.
@@ -1865,7 +2071,7 @@ mod tests {
         tend(&g, &github, &workers, MergeMode::Ask, now + 60).await;
         assert_eq!(
             open_pull(&g).following.waiting,
-            Some(format!("left to you: {blocker}"))
+            Some(format!("1 review thread open: left to you: {blocker}"))
         );
 
         let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 120).await;
@@ -1889,7 +2095,7 @@ mod tests {
         assert_eq!(
             open_pull(&g).following.waiting,
             Some(format!(
-                "an open review thread needs to be resolved: laptop repairs it (round 2 of 5); \
+                "1 review thread open: laptop repairs it (round 2 of 5); \
                  the last round's change wasn't pushed: {refusal}"
             ))
         );
@@ -2014,7 +2220,10 @@ mod tests {
             [format!("Lessons pull request {URL} of acme/app: {blocker}")]
         );
         let waiting = open_pull(&g).following.waiting.unwrap();
-        assert_eq!(waiting, format!("left to you: {blocker}"));
+        assert_eq!(
+            waiting,
+            format!("1 review thread open: left to you: {blocker}")
+        );
         assert!(
             !waiting.contains("you can ask for another round"),
             "{waiting}"
@@ -2233,7 +2442,7 @@ mod tests {
             vec![missing("belton-devbox", Some("proofkin"), Misses::NotYours)];
         let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
         let why = format!(
-            "an open review thread needs to be resolved; no worker can repair it: belton-devbox \
+            "1 review thread open: waiting for a repair round; no worker can repair it: belton-devbox \
              shares proofkin but isn't yours. To make a peer yours, {MAKE_YOURS}"
         );
         assert_eq!(
@@ -2609,8 +2818,41 @@ mod tests {
         assert_eq!(github.opened().len(), 1, "it opens no other");
         assert!(workers.sent().is_empty());
 
-        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
-        assert_eq!(github.opened().len(), 2, "the next look proposes them");
+        for at in [now + 120, now + 240] {
+            tend_scoped(
+                &github,
+                Some(&workers),
+                &g.profile,
+                &g.repo,
+                &boss(),
+                Tend::Pull(31),
+                at,
+            )
+            .await
+            .unwrap();
+            assert!(open_pull_gone(&g));
+            assert_eq!(
+                github.opened().len(),
+                1,
+                "even a late pull look drafts nothing"
+            );
+        }
+        tend_scoped(
+            &github,
+            Some(&workers),
+            &g.profile,
+            &g.repo,
+            &boss(),
+            Tend::Draft,
+            now + 3600,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            github.opened().len(),
+            2,
+            "only the draft look proposes them"
+        );
     }
 
     /// An ask for a round on a stopped repair that is refused, here because its owner hasn't
@@ -3083,7 +3325,7 @@ mod tests {
         let now = crate::runs::unix_now();
         let branch = opened(&g, &github, now).await;
         let head = github.branch(&branch).unwrap();
-        github.ready(31, "threads");
+        github.ready(31, "two threads");
         let workers = FakeWorkers::with(&["laptop", "desktop"]);
         let (first, second, third) = tokio::join!(
             tend(&g, &github, &workers, MergeMode::Ask, now),
@@ -3094,8 +3336,8 @@ mod tests {
         assert_eq!(
             said,
             [format!(
-                "Lessons pull request {URL} of acme/app: an open review thread needs to be \
-                 resolved: the boss asked laptop to repair it (round 1 of {MAX_ROUNDS})"
+                "Lessons pull request {URL} of acme/app: 2 review threads open: the boss asked \
+                 laptop to repair it (round 1 of {MAX_ROUNDS})"
             )]
         );
         assert_eq!(workers.sent(), [("laptop".into(), 1, None, head)]);
@@ -3153,7 +3395,7 @@ mod tests {
         let github = FakeGithub::new(&g.merged);
         let now = crate::runs::unix_now();
         let branch = opened(&g, &github, now).await;
-        github.ready(31, "threads");
+        github.ready(31, "two threads");
         let workers = FakeWorkers::with(&["laptop"]);
         tend(&g, &github, &workers, MergeMode::Ask, now).await;
         progress(&g.profile, &g.repo, 31, 1, "answering 2 review threads").unwrap();
@@ -3174,7 +3416,7 @@ mod tests {
         assert_eq!(
             open_pull(&g).following.waiting.as_deref(),
             Some(
-                "an open review thread needs to be resolved: laptop repairs it (round 1 of 5): \
+                "2 review threads open: laptop repairs it (round 1 of 5): \
                  answering 2 review threads"
             )
         );
