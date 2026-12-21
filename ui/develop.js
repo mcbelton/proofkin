@@ -1578,6 +1578,14 @@ async function developToggleMessage(session, row, button) {
   if (focus) $(`#develop-message-${row.at}`)?.focus();
 }
 
+/** Whether message `row` of a page of the conversation, a summary, leaves out something its
+ * whole message shows (src/ui/develop/pages.rs): the rest of its text, its tool calls, its
+ * events, its images and attachments or its request's arguments. */
+function developRowLeavesOut(row) {
+  return Boolean(row.cut || row.tool_calls || row.event_count || row.image_count || row.attachment_count
+    || row.approval?.arguments_left_out);
+}
+
 /** The conversation, drawn again only where it changed: a new message is added (and said by
  * the screen reader, the feed being a log); a changed one is replaced in its place. */
 function renderDevelopFeed() {
@@ -1630,7 +1638,7 @@ function renderDevelopFeed() {
       continue;
     }
     const fresh = developMessageNode(m, full);
-    if (row.at != null) {
+    if (row.at != null && (expanded || developRowLeavesOut(row))) {
       const count = (row.attachment_count ?? 0) + (row.image_count ?? 0);
       const files = count ? ` (${count} attachment${count === 1 ? "" : "s"})` : "";
       const toggle = el("button", {

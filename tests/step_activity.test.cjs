@@ -133,6 +133,41 @@ async function dialogCases() {
   await fire(redrawn.querySelector("button[data-activity]"), "click");
   assert.deepEqual(rounds().map((r) => r.open), [true, false]);
   await fire($("#activity-close"), "click");
+
+  // A summary in the state (#3505) keeps only its latest events: its card shows them, and
+  // Activity… reads its task for the whole log, then again as those events change.
+  const reads = [];
+  let detail = step({ status: "running", prompt: "Build it" });
+  sandbox.api = async (url) => {
+    reads.push(url);
+    return detail;
+  };
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  const summed = (activity) => step({ status: "running", title: "Build it", card: { activity } });
+  sandbox.state.tasks = [summed({ latest, rounds: [] })];
+  redrawn.remove();
+  const card = sandbox.taskNode(sandbox.state.tasks[0]);
+  document.body.append(card);
+  assert.deepEqual(texts(card.querySelectorAll(".step-log-latest li")), texts(shown.querySelectorAll("li")));
+  assert.equal(card.querySelector(".task-details .step-log"), null);
+  await fire(card.querySelector("button[data-activity]"), "click");
+  assert.equal(body.textContent, "Loading its activity log…");
+  await settled();
+  assert.deepEqual(reads, ["/api/tasks/7"]);
+  assert.deepEqual(rounds().map((r) => r.querySelector(".activity-round-title").textContent),
+    ["Attempt 2 · on w1 · started T2000", "Attempt 1 · on w1 · started T100"]);
+  // Drawn again with the same latest events, it doesn't read the task again.
+  sandbox.drawActivityDialog();
+  assert.equal(reads.length, 1);
+  const pushed = line(9100, "pushed abc123 to work/build", { kind: "push" });
+  detail = step({ status: "running", prompt: "Build it", card: { activity: { latest, rounds: [older, grown] } } });
+  sandbox.state.tasks = [summed({ latest: [...latest.slice(1), pushed], rounds: [] })];
+  sandbox.drawActivityDialog();
+  await settled();
+  assert.equal(reads.length, 2);
+  assert.equal(rounds()[0].querySelectorAll(".activity-lines").at(-1).querySelectorAll("li").at(-1).textContent,
+    "T9100pushed abc123 to work/build");
+  await fire($("#activity-close"), "click");
 }
 
 dialogCases().then(() => {

@@ -1245,7 +1245,8 @@ async function pageCases() {
   await showing;
   assert.deepEqual(requests.slice(changed).map((r) => r.path), [`${path}?limit=20`]);
   assert.deepEqual(texts(), ["Stop", "Preview in full", "Second", "First"]);
-  assert.ok($("#develop-message-3") && $("#develop-message-2").getAttribute("aria-expanded") === "true");
+  // Shown whole already, "Stop" offers no Show message; the message shown whole stays so.
+  assert.ok(!$("#develop-message-3") && $("#develop-message-2").getAttribute("aria-expanded") === "true");
 
   // A live update that cannot fit the earlier pages in the server's limit keeps them
   // and their cursor, even when a new message arrives.

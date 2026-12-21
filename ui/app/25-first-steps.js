@@ -1160,6 +1160,40 @@ function activityRoundNode(round, newest) {
   ], ...body);
 }
 
+/** What the Activity… dialog `shown` draws of task `t`'s log: as its card has it, or, for a
+ * summary in the state (#3505), which keeps only its latest events, as its detail read has it,
+ * read again as those events change. None while that read is under way or failed. */
+function shownActivity(shown, t) {
+  if (!t || t.prompt != null || t.title == null) {
+    return t?.card?.activity ?? openTaskDetails().get(shown.id)?.task?.card?.activity ?? { latest: [], rounds: [] };
+  }
+  const latest = JSON.stringify(t.card?.activity?.latest ?? []);
+  if (shown.latest !== latest) {
+    shown.latest = latest;
+    readShownActivity(shown);
+  }
+  return shown.task ? shown.task.card?.activity ?? { latest: [], rounds: [] } : null;
+}
+
+/** Reads the task of the Activity… dialog `shown` for its whole log, and draws it once read;
+ * only the newest read counts. */
+async function readShownActivity(shown) {
+  const read = (shown.reads ?? 0) + 1;
+  shown.reads = read;
+  let task = null;
+  let error = null;
+  try {
+    task = await api(`/api/tasks/${shown.id}`, { cache: "no-store" });
+    if (task?.id !== shown.id) throw new Error("The agent didn't return this task.");
+  } catch (err) {
+    error = err.message;
+  }
+  if (activityShown !== shown || shown.reads !== read) return;
+  if (task && !error) shown.task = task;
+  shown.error = error;
+  drawActivityDialog();
+}
+
 /** Draws the Activity… dialog's log again, as its step's card has it now; nothing while it is
  * as drawn. It keeps its folds as you left them, where it scrolled to and the fold you were
  * on. */
@@ -1167,11 +1201,17 @@ function drawActivityDialog() {
   const shown = activityShown;
   if (!shown) return;
   const t = (state.tasks ?? []).find((task) => task.id === shown.id);
-  const activity = t?.card?.activity ?? openTaskDetails().get(shown.id)?.task?.card?.activity ?? { latest: [], rounds: [] };
-  const drawn = JSON.stringify(activity);
+  const activity = shownActivity(shown, t);
+  const drawn = JSON.stringify(activity ?? { error: shown.error ?? null });
   if (drawn === shown.drawn) return;
   shown.drawn = drawn;
   const body = $("#activity-body");
+  if (!activity) {
+    body.replaceChildren(shown.error
+      ? el("p", { class: "form-error", text: shown.error })
+      : el("p", { class: "muted", text: "Loading its activity log…" }));
+    return;
+  }
   const active = document.activeElement;
   const focusKey = active && body.contains(active) ? active.closest("[data-key]")?.dataset.key : null;
   const top = body.scrollTop;
@@ -1371,7 +1411,8 @@ function taskDetailsNode(t, title) {
     } else if (entry.task) {
       const task = entry.task;
       body.replaceChildren(...taskPromptNodes(task).filter(Boolean));
-      appendTaskActivity(body, task);
+      // Its card shows its latest events already.
+      appendTaskActivity(body, task, false);
       // A live warning already shows on the summary, but a past one is in the output.
       const gap = checksToolGap(task);
       if (gap && !gap.now) body.append(checksToolGapNode(gap));
@@ -1515,6 +1556,11 @@ function taskNode(t, planGoing = false) {
     }
   }
   if (!summary) appendTaskActivity(node, t);
+  else {
+    // The state's summary keeps its latest events; its detail, the rest (#3505).
+    const log = stepLogNode(t);
+    if (log) node.append(log);
+  }
   // What became of it when the boss restarted while its run waited for it at a peer (#1991).
   const restart = stepRestartWords(t);
   if (restart) {
@@ -1673,9 +1719,9 @@ function taskNode(t, planGoing = false) {
   return node;
 }
 
-function appendTaskActivity(node, t) {
-  const log = stepLogNode(t);
-  if (log) node.append(log);
+function appendTaskActivity(node, t, log = true) {
+  const latest = log ? stepLogNode(t) : null;
+  if (latest) node.append(latest);
   const placed = stepPlacedText(t);
   if (placed) {
     node.append(el("p", { class: "task-meta step-placed", title: "Why the boss sent it to this peer", text: placed }));

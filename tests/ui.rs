@@ -10870,16 +10870,26 @@ async fn the_plan_card_distinguishes_a_review_redo_from_its_waiting_signoff() {
     })
     .await
     .expect("the worker is on its first attempt of the redo");
+    // The state's tasks are summaries: a card shows its result once its detail is read (#3505).
+    let in_detail = async |tasks: &Value| {
+        let mut detailed = Vec::new();
+        for task in tasks.as_array().unwrap() {
+            detailed.push(task_detail(page.port, &page.token, &task["id"]).await);
+        }
+        Value::Array(detailed)
+    };
+    let while_redoing = in_detail(&while_redoing).await;
     redo.add_permits(1);
     assert_ne!(open_signoff(&page).await, first);
     let asked_again = page.call("GET", "/api/state", None).await.json();
+    let asked_again = in_detail(&asked_again["tasks"]).await;
 
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("review_redo.test.cjs");
     let out = std::process::Command::new("node")
         .arg(cases)
-        .arg(json!([while_redoing, asked_again["tasks"]]).to_string())
+        .arg(json!([while_redoing, asked_again]).to_string())
         .output()
         .expect("node must be installed to run the plan card tests");
     assert!(

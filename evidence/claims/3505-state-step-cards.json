@@ -3,9 +3,9 @@
     {
       "id": "UI-STATE-STEP-CARDS-3505",
       "area": "web ui",
-      "claim": "A plan step's summary in GET /api/state keeps what the plan's graph, table and Timeline draw from its step card (its model and effort, waits, failure, not-affected checks and where it was placed); only its activity log is left for the task's detail read (#3505).",
+      "claim": "A plan step's summary in GET /api/state keeps what the plan's graph, table and Timeline draw from its step card (its model and effort, waits, failure, not-affected checks and where it was placed) and the latest 3 events its card in Tasks shows; only its activity log by round and attempt, which Activity… shows, is left for the task's detail read (#3505).",
       "tests": [
-        "lib::ui::live::the_state_keeps_a_steps_plan_view_card_but_not_its_activity_log"
+        "lib::ui::live::the_state_keeps_a_steps_plan_view_card_and_latest_events_but_not_its_whole_log"
       ]
     },
     {

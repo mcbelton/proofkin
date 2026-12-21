@@ -2689,9 +2689,12 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
   the plan's graph, table and Timeline draw from its step card (its model and effort, waits,
   checks, failure and where it was placed). A failed or cancelled task says why it stopped in
   `reason`, its output's first line cut at 200 characters, which the plan's graph and its
-  "Cancelled by …" or "Earlier, … was cancelled by …" line use. A task's **output and prompt** and a step's
-  activity log are left out, and are read when the task opens, with `GET /api/tasks/{id}`, which
-  needs the page's token as the rest of the API does. The page reads it once per opening. With
+  "Cancelled by …" or "Earlier, … was cancelled by …" line use. A step keeps its activity log's
+  latest 3 events, which its card shows (`card.activity.latest`, with no `rounds`). A task's
+  **output and prompt** and a step's activity log by round and attempt are left out, and are
+  read when the task opens, or its **Activity…** dialog does, with `GET /api/tasks/{id}`, which
+  needs the page's token as the rest of the API does. The page reads it once per opening, and
+  the open dialog again as the latest events change. With
   500 tasks in the performance fixture, the summaries weigh under 300 KB. On refresh the
   page sends `?since=` and the last `ETag`. It merges added and changed summaries and
   removes tasks by numeric ID. An unchanged state answers `304 Not Modified`
@@ -2801,7 +2804,9 @@ messages, 2,000 runs and a 2,000-message Lead conversation). The rules the page 
 - **An item is read whole once, when opened.** Opening a stand-in message reads
   `GET /api/standin/log/{id}` once, a stand-in queue item `GET /api/standin/queue/{id}`, an
   Inbox request `GET /api/inbox/requests/{id}`, a task `GET /api/tasks/{id}` (its output and
-  prompt), and a Lead message `GET /api/develop/sessions/{id}/messages/{at}`.
+  prompt), and a Lead message `GET /api/develop/sessions/{id}/messages/{at}`, offered by its
+  **Show message** only where its summary leaves something out: the rest of its text, its tool
+  calls, events, images or attachments, or its request's arguments.
 - **No endpoint is read twice in one load.** The page shares one read between the parts that
   need the same answer, such as `/api/skills`, instead of each asking
   ([above](#changes-drive-the-updates-not-a-timer)).

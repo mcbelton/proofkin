@@ -37,10 +37,16 @@ impl TaskView {
             progress.remove("last_round");
         }
         if !self.card.is_empty() {
-            // The plan's graph, table and Timeline draw from the card (planGraph.fromTasks):
-            // only its activity log waits for the task's detail read.
+            // The plan's graph, table and Timeline draw from the card (planGraph.fromTasks), and
+            // its card shows its latest events: only its activity log by round and attempt
+            // waits for the task's detail read.
             row["card"] = json!(StepCard {
-                activity: None,
+                activity: self.card.activity.as_ref().map(|log| {
+                    crate::step_activity::ActivityView {
+                        latest: log.latest.clone(),
+                        ..Default::default()
+                    }
+                }),
                 ..self.card.clone()
             });
         }
@@ -401,9 +407,10 @@ mod tests {
 
     /// A step's summary in `GET /api/state` keeps what the plan view draws from its card
     /// (planGraph.fromTasks): its model and effort, waits, failure, not-affected checks and
-    /// where it was placed. Only its activity log waits for the task's detail read (#3505).
+    /// where it was placed, and the latest events its card shows. Only its activity log by
+    /// round and attempt waits for the task's detail read (#3505).
     #[tokio::test]
-    async fn the_state_keeps_a_steps_plan_view_card_but_not_its_activity_log() {
+    async fn the_state_keeps_a_steps_plan_view_card_and_latest_events_but_not_its_whole_log() {
         let root = tempfile::tempdir().unwrap();
         let (agent, server, _profile) = serve(root.path()).await;
         let s = server.shared.clone();
@@ -428,12 +435,17 @@ mod tests {
             "failure": "w1 stopped before it finished the task",
             "placed": "moved to w1",
         });
+        let latest = json!([{ "at_ms": 7, "kind": "edit", "text": "edited src/a.rs (+1/−0)" }]);
+        let rounds = json!([{
+            "attempt": 1, "started_ms": 5, "summary": "1 edit", "left_out": 0,
+            "lines": latest,
+        }]);
         s.update_task(id, |t| {
             let mut card = serde_json::to_value(&t.card).unwrap();
             card.as_object_mut()
                 .unwrap()
                 .extend(shown.as_object().unwrap().clone());
-            card["activity"] = json!({ "latest": [], "rounds": [] });
+            card["activity"] = json!({ "latest": latest, "rounds": rounds, "rounds_left_out": 2 });
             t.card = serde_json::from_value(card).unwrap();
         });
 
@@ -446,7 +458,11 @@ mod tests {
         for (field, value) in shown.as_object().unwrap() {
             assert_eq!(&row["card"][field], value, "{field}: {row}");
         }
-        assert!(row["card"].get("activity").is_none(), "{row}");
+        assert_eq!(
+            row["card"]["activity"],
+            json!({ "latest": latest, "rounds": [] }),
+            "{row}"
+        );
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
