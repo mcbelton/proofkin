@@ -2,7 +2,8 @@
 
 This guide says where to look when a plan step fails, stalls or is slow, and what to do.
 It is for any owner of a boss and its workers. For install, sign-in and connection
-errors, see the [Troubleshooting](#troubleshooting) table at the end of this page.
+errors, see [Install, sign-in and connection errors](#install-sign-in-and-connection-errors) at
+the end of this page.
 
 In the examples, `boss` is the boss's profile, `worker` a worker's profile and `app` a
 folder the worker shares. Use your own names.
@@ -20,6 +21,7 @@ folder the worker shares. Use your own names.
 - [How long CI takes](#how-long-ci-takes)
 - [Commits the boss adds to a pull request](#commits-the-boss-adds-to-a-pull-request)
 - [When GitHub fails during a round](#when-github-fails-during-a-round)
+- [When a round's model times out](#when-a-rounds-model-times-out)
 - [A peer's GitHub warning](#a-peers-github-warning)
 - [A peer whose provider refuses the model](#a-peer-whose-provider-refuses-the-model)
 - [Why is my pull request waiting in the merge queue?](#why-is-my-pull-request-waiting-in-the-merge-queue)
@@ -30,6 +32,8 @@ folder the worker shares. Use your own names.
 - [Plan check messages](#plan-check-messages)
 - [After a deploy or upgrade](#after-a-deploy-or-upgrade)
 - [Reaching the web UI remotely](#reaching-the-web-ui-remotely)
+- [Install, sign-in and connection errors](#install-sign-in-and-connection-errors)
+  - [Getting a stack from a hung agent](#getting-a-stack-from-a-hung-agent)
 
 ## Where to look first
 
@@ -642,34 +646,22 @@ after the model and in CI. In Proofkin these are the tests in `tests/pull_review
 (issue #1940).
 
 **Cause.** A `git clone`, fetch or push over a local path starts Git's MSYS `sh.exe`, which
-creates named objects under `\BaseNamedObjects` as it starts. The model's shell runs in
-[the shell sandbox](security-model.md#the-shell-sandbox-full), which denies that. A sandbox policy
-can't allow it: a policy grants file paths, and a named object isn't one. The test isn't
-broken; it can't run in the model's shell.
+creates named objects under `\BaseNamedObjects`, and the shell sandbox denies them, as
+[a test the sandbox blocked](#a-test-the-sandbox-blocked) says. The test isn't broken; it
+can't run in the model's shell.
 
-**Fix.** Run the test by name, or loop it, through the model's checks tool, `run_check`,
-which runs it outside the sandbox (at `full` access, with Copilot or Claude, and a
-`cargo test` check; [a test the sandbox blocked](#a-test-the-sandbox-blocked) says what else
-it takes):
+**Fix and verify.** Run the test through the model's checks tool, `run_check`, as
+[a test the sandbox blocked](#a-test-the-sandbox-blocked) says, which also says what it takes
+to be offered and that its answer is never evidence. For these tests:
 
-- to see whether it passes, name it as the claims do, `pull_reviews::NAME`,
-  `azure_repos::NAME` or `agents::NAME`. The tool runs it only if its target lists it, and
-  answers how it went and what a failure printed;
-- to see how flaky it is, as a stress step does, give it alone with `repeat` N (at most 100).
-  The tool runs it N times in a row, stopping early at the call's time limit, and answers
-  with the runs it made, how many passed and failed, the slowest run and what the first
-  failure printed.
+- to see whether one passes, name it as the claims do: `pull_reviews::NAME`,
+  `azure_repos::NAME` or `agents::NAME`;
+- to see how flaky it is, as a stress step does, give it alone with `repeat` N.
 
-Each call, a whole loop included, is one of a task's 10 runs and takes at most 30 minutes.
-A step's or round's instructions already tell its model this; the step's text can also name
-the tests to run with `run_check`. On a version of Proofkin without the checks tool, or where
-it isn't offered (Codex), don't run these tests in the model's shell: rely on CI, and on the
-checks after the model, which run outside the sandbox. A version whose tool has no `repeat`
-or `TARGET::NAME` still runs such a test by its full name or its file (`tests/NAME.rs`), but
-can't loop it.
-
-**Verify.** The tool's answer says the test passed, or gives the loop's counts. It isn't
-evidence: the step passes or fails on the checks the runtime runs after the model.
+A version of Proofkin without the checks tool, or where it isn't offered (Codex): don't run
+these tests in the model's shell; rely on CI and on the checks after the model, which run
+outside the sandbox. A version whose tool has no `repeat` or `TARGET::NAME` still runs such a
+test by its full name or its file (`tests/NAME.rs`), but can't loop it.
 
 ## A worker short of disk space
 
@@ -857,34 +849,10 @@ Run nothing else on the machine meanwhile, and note its processors and memory wi
 numbers. With sccache, `sccache --zero-stats` before a cold run and `sccache --show-stats`
 after it show how much came from the cache. Compare with the `Evidence (gates, tests, claims)`
 step of the pull request's `ci` run for Linux. For a Windows CI comparison, add the `windows`
-label to the pull request (ci then runs the Windows tests on each push, see
-[How long CI takes](#how-long-ci-takes)) or run the
-[`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
-pushes to `main` and nightly at 03:00 UTC. It runs the tests in three parts at once, each on a
-runner of its own: each part's `Tests (part 1 of 3)` to `Tests (part 3 of 3)` step builds all
-the tests and runs a third of them, split by `main`'s latest recorded test times, and fmt and
-clippy run in the `fmt-clippy` job. Its
-`report-failure` job, which follows `test-windows`, opens or updates the
-**Windows CI is failing on main** issue for failed runs on `main` or on the schedule, and
-lists their failing tests when `test-windows` left its evidence report
-(`evidence-report-windows`). Its `close-failure-issue` job, which follows `test-windows` too,
-comments on the issue with links to the next run that passes on `main` (a push, the nightly
-run or one by hand) and its commit, and closes it; runs for pull requests and on other
-branches leave it open. A pass on a commit that is no longer `main`'s head, as when runs on
-consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
-The
-`ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
-Both issues, and the UX check's, open labeled `P0`. On `main`, each also reports a job GitHub
-cancelled after it ran past its time limit (a lost runner): the issue gets a line `` Job `test`
-was cancelled after running past its time limit in attempt 1. `` and then `GitHub kept its log:
-yes` or `no`, and `No other job failed.` when none did.
-`scripts/ci_cancelled.py` tells these jobs apart by the annotation GitHub adds to them
-("exceeded the maximum execution time"). A job a person cancelled is not reported. [Fix main
-first](fix-main-first.md#a-job-github-cancelled) re-runs such a job once: if no other job
-failed and it passes, the issue closes with no `flaky` label and no plan, and a plan is drafted
-only if the re-run fails too (#3120). If the script can't read the run's jobs, their
-annotations or, after 3 tries, whether GitHub kept a log, the issue names no such job, and
-when no other job failed `report-failure` fails rather than guess.
+label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
+manually from Actions: [How long CI takes](#how-long-ci-takes) says when it runs and how it
+splits the tests in three parts, each part's `Tests (part K of 3)` step building all the tests
+and running a third of them.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
@@ -1033,6 +1001,29 @@ After: the numbers of this change's pull request run with a warm cache are in it
 description; the **Slowest tests** table of any run's evidence report shows where the test
 time goes now. To compare a run, open its `ci` run in Actions: each job's time is on the
 run's summary page.
+
+### When CI fails on main
+
+The `windows` workflow's `report-failure` job, which follows `test-windows`, opens or updates
+the **Windows CI is failing on main** issue for failed runs on `main` or on the schedule, and
+lists their failing tests when `test-windows` left its evidence report
+(`evidence-report-windows`). Its `close-failure-issue` job, which follows `test-windows` too,
+comments on the issue with links to the next run that passes on `main` (a push, the nightly
+run or one by hand) and its commit, and closes it; runs for pull requests and on other
+branches leave it open. A pass on a commit that is no longer `main`'s head, as when runs on
+consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
+The `ci` workflow does the same for its Linux tests and image with **CI is failing on main**,
+and `ux.yml` with **UX check is failing on main**. All three issues open labeled `P0`. On
+`main`, each also reports a job GitHub cancelled after it ran past its time limit (a lost
+runner): the issue gets a line `` Job `test` was cancelled after running past its time limit in
+attempt 1. `` and then `GitHub kept its log: yes` or `no`, and `No other job failed.` when none
+did. `scripts/ci_cancelled.py` tells these jobs apart by the annotation GitHub adds to them
+("exceeded the maximum execution time"). A job a person cancelled is not reported. [Fix main
+first](fix-main-first.md#a-job-github-cancelled) re-runs such a job once: if no other job
+failed and it passes, the issue closes with no `flaky` label and no plan, and a plan is drafted
+only if the re-run fails too (#3120). If the script can't read the run's jobs, their
+annotations or, after 3 tries, whether GitHub kept a log, the issue names no such job, and
+when no other job failed `report-failure` fails rather than guess.
 
 ## Commits the boss adds to a pull request
 
@@ -1517,7 +1508,8 @@ it with `track: #N`: a run closes only an issue it made. These stay as they are:
 run that failed or was cancelled would keep the issue from closing. So when a run that passed
 ends and its pull requests merged, it also closes as not planned the step issues still open
 that earlier ended runs on its issue (its `track: #N`, or an issue a step names with
-`issue=#N`) made, when those runs didn't pass (#2813). It works per issue (#2975): a plan
+`issue=#N`) made, when those runs didn't pass (#2813): steps that failed, were skipped after
+another step failed, or were superseded by a later run. It works per issue (#2975): a plan
 finished only the issues of its work that are closed as completed once it passed, and a step
 issue closes only once the issue it was made for is finished so, by that plan or an earlier
 one. That issue is the earlier run's `track: #N`; for a run that made its own issue, it is
@@ -1542,9 +1534,11 @@ such step issues open, and issues *In progress* on the board after their plan en
 upgrade cleans them up once: it closes those step issues as not planned, as above, and takes
 each open issue *In progress* that no running plan on this agent works on back to the status it
 had before its last plan (*Ready* if that isn't known), clearing its `Agent` field and, when
-its last plan is known, commenting what it merged and left. One that none of this agent's runs
-worked on but whose `Agent` names someone stays: it may be another agent's plan. It reports
-what it did in the feed
+its last plan is known, commenting what it merged and left. One whose `Agent` names someone
+other than the last of this agent's runs on it left there (its agent on its own issue, a
+step's agent on that step's), or that none of this agent's runs worked on but whose `Agent`
+names someone, stays: it may be another agent's plan, running now. It runs only on a tracker
+sync, never on the running agent's periodic check, and reports what it did in the feed
 (or the command's output). It is recorded in the profile's `tracker-cleanups.json` once it ran
 with no problem; after a problem, such as a run kept for a restart that can't be read (then it
 changes nothing), the next sync tries again. To run it again, remove `"2813"` from that file.
@@ -1559,19 +1553,9 @@ be closed at once.
 These rules keep the tracker true to the plans that ran
 ([#2813](https://github.com/mcbelton/proofkin/issues/2813),
 [#2785](https://github.com/mcbelton/proofkin/issues/2785),
-[#2814](https://github.com/mcbelton/proofkin/issues/2814)).
-
-**A plan that finishes an issue's work closes that issue's leftovers from earlier runs.**
-Earlier runs on the same issue can leave step issues open: a step that failed, one skipped
-after another step failed, or one a later run superseded. They stay "back to do" and would keep
-the parent open for ever. When a plan passes with its pull requests merged and the issue they
-were for is closed as completed, the step issues earlier failed, skipped or superseded runs
-left for that issue are closed **as not planned**: those of runs tracked on it (`track: #N`),
-and those of runs that made their own issue once every issue they worked on is finished. Step
-issues still needed for another issue's work stay open, and a plan that passes but leaves its
-issue open, having done only part of the work, closes none. Each close gets a comment naming
-the plan that did the work, and the parent issue then closes as above
-([#2975](https://github.com/mcbelton/proofkin/issues/2975)).
+[#2814](https://github.com/mcbelton/proofkin/issues/2814)). Closing leftover step issues is
+under **Earlier runs that didn't pass** and **Left over from before the fix** in
+[A tracked run's step issues](#a-tracked-runs-step-issues).
 
 **A resolved incident closes with its stale step issues.** When a *Fix main first* incident is
 resolved and main is green again, its open step issues from failed or skipped runs close the
@@ -1583,14 +1567,6 @@ open, because only part of it merged, the issue goes back to the board status it
 the plan started (*Ready* when that isn't known) and its *Agent* is cleared. A comment says
 what merged and what is left. It no longer shows *In progress* with an agent's name when no
 plan works on it.
-
-**One-time cleanup after an upgrade.** The first tracker sync after upgrading runs a one-time
-cleanup of the issues already stuck this way: leftover step issues of work another plan
-finished, and issues still *In progress* with no plan working on them. It runs on
-`proofkin tracker sync --profile boss` or the **Tracker** card's **Check now**, not on the
-running agent's periodic check. An issue *In progress* that none of this agent's runs worked
-on, but whose *Agent* names someone, stays as it is: on a board several agents share, it may be
-another agent's plan, running now.
 
 **A stopped plan's card leads with where its work is.** When a stopped run goes on in another
 plan, through a resume or a continuation (`base=`), its card's first line says so (*Its work
@@ -1801,14 +1777,11 @@ The plan check runs as you type in the web UI and before a plan starts.
   seconds, up to 3 times (**retry 1 of 3**). If the feed says **Stopped asking**, ask again
   once the other install has finished
   ([more](internet-p2p.md#shared-install-upgrades)).
-- **A pull request step waits for the member that holds its branch.** Only the member that
-  made the branch can open its pull request. If that member isn't connected when the step's
-  turn comes, or installs or restarts onto an upgrade, the step waits for it as a running step
-  waits for its peer, up to 15 minutes (900 s), and its card says what it waits for:
-  `waiting for worker, which has the branch from step review, to finish its upgrade and come
-  back`. If the member stays away longer, the step fails: on a squad, saying how a resume
-  ships it from the work the run kept, on another member
-  ([what the messages mean](#what-the-messages-mean)).
+- **A pull request step waits for the member that holds its branch.** When that member
+  installs or restarts onto an upgrade, the step waits for it, and its card says so (`waiting
+  for worker, which has the branch from step review, to finish its upgrade and come back`).
+  The wait, and what happens when the member stays away, are in
+  [what the messages mean](#what-the-messages-mean).
 - **The boss doesn't restart a member for an upgrade while a step is about to take its
   branch.** While a pull request step of a running plan is about to take a branch a member
   holds (the steps before it are done and it hasn't started), the boss doesn't ask that member
@@ -1843,14 +1816,15 @@ tunnel and allow the tunnel's host name (see
 | `Set up needs first: A GitHub app ...` | The tunnel's host needs the GitHub sign-in, and the profile has no OAuth app for it, or no account that may sign in. | Run the command it gives (`proofkin ui github-app <CLIENT-ID> --profile boss`, or `proofkin ui github-users add <LOGIN> --profile boss`), then **Set up** again. |
 | `Remote access is set up only on this computer ...` | The Remote access actions answer only at `127.0.0.1` with the agent's link, never through an allowed host or a proxy. | Use the card on the agent's computer, or `proofkin ui tunnel … --profile boss` there. |
 | The card says **Running · check failed**, or the feed `the Dev Tunnel ... failed its check` | A part of the end-to-end check failed: each part's line says why (the relay refused the connect token, the tunnel isn't hosted, or the port rewrites the `Host` header). | Fix what the part says, then **Check now**. The host process's output is in `devtunnel-host.log` in the profile's folder. |
-| The card says **Running · live stream wedged**, and the feed `the relay wedged its port (#1080)` | The page, the sign-in and MCP pass through the tunnel, but its live stream gets no answer: the relay wedged the port (below). | **Replace** on the card, or `proofkin ui tunnel replace --yes --profile boss`: a new private tunnel and host replace the old ones, which are deleted. Open the new address it shows. |
+| The card says **Running · live stream wedged**, and the feed `the relay wedged its port (#1080)` | The page, the sign-in and MCP pass through the tunnel, but its live stream gets no answer: the relay wedged the port (see the **Live updates delayed** row). | **Replace** on the card, or `proofkin ui tunnel replace --yes --profile boss`: a new private tunnel and host replace the old ones, which are deleted. Open the new address it shows. |
 | `403` with `forbidden host` | The request names a host that isn't this computer's own address or an allowed host. | `proofkin ui hosts add <HOST> --profile boss`, or **This agent** › **Web UI**. `proofkin ui hosts list --profile boss` shows the allowed hosts. A host is one exact name, with its port only if you gave one. |
 | `The web UI at <host> needs a GitHub sign-in, and profile 'boss' has no GitHub client ID for it yet. ...` | The host needs a GitHub sign-in, and the profile has no OAuth app for it. | Register a GitHub OAuth app with **Enable Device Flow**, then `proofkin ui github-app <CLIENT_ID> --profile boss`. Or add the host with `--no-github-sign-in` to have it take the link alone. |
 | `At <host>, sign in with GitHub: the agent's link alone doesn't open the web UI here.` | The link's token doesn't open a host that needs a GitHub sign-in. | Sign in with GitHub on the page, as an allowed account (`proofkin ui github-users list --profile boss`). |
 | The page stays on **Connecting…**, with **Connected peers** empty and **Plans** on **Loading…** | The page opens once its live stream's headers arrive, and a proxy that holds a response's headers until its first body chunk (a Dev Tunnel's relay does) held them until the first event: up to 15 seconds, or longer when nothing happens. | Upgrade the agent. Every live stream now sends a first message as soon as it opens (the comment `: open` and `retry: 3000`), so the proxy passes the headers on and the page opens at once. |
 | The status pill says **Live updates delayed: refreshing every 10 s** | The live stream hasn't opened within 5 seconds, or sent nothing, not even its keepalive, for 30 seconds. The page reads the state every 10 seconds while the tab is shown and tries a new stream every 30 seconds. Through a Dev Tunnel that keeps saying so, the tunnel's port is likely wedged: its relay stops passing that port's streams on ([microsoft/dev-tunnels#518](https://github.com/microsoft/dev-tunnels/issues/518)), and restarting the host or re-creating the port doesn't help. In the tab's developer tools (**Network**), `GET /api/state` answers but `GET /api/events` stays pending with no response headers. | Make a new tunnel (or a new port), then `proofkin ui hosts add <NEW_HOST> --profile boss` and `proofkin ui hosts remove <OLD_HOST> --profile boss`, and open the new address; for a tunnel set up under **Settings** › **Remote access**, **Replace** does it. Each open tab uses about 5 to 7 KB/s of the tunnel's monthly allowance (5 GB a month per user), so close tabs you don't use; the agent ends each live stream after 10 minutes (`PROOFKIN_UI_STREAM_SECS`) and an open page reopens it, so a closed tab's stream stops within that time. |
-| Through a Dev Tunnel the page says **Connecting…** and never asks for the GitHub sign-in (older versions) | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looked like one on the agent's computer and waited for the link. | On the agent's computer: `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. |
+| Through a Dev Tunnel the page says **Connecting…** and never asks for the GitHub sign-in (older versions) | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looked like one on the agent's computer and waited for the link ([#993](https://github.com/mcbelton/proofkin/issues/993)); this version refuses the page instead (the next row). | On the agent's computer: `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. |
 | `403` page or `{"error": "This tunnel forwards the page as localhost. Run: devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged, then reload."}`, and the feed's `The web UI refused a tab forwarded for <host>: ...` | The same rewrite: a request with a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) whose `Host` isn't the host it was forwarded for. A proxy that names no forwarded host, or several that disagree, is refused the same way. | Run the `devtunnel port update` command the message gives, then reload. New tunnels: create the port with `--protocol http --host-header unchanged --origin-header unchanged` (see [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)). |
+| A button stays busy and then says **The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.** | The browser keeps 6 connections to the agent for all its tabs, and held the request back for a free one ([#2020](https://github.com/mcbelton/proofkin/issues/2020)). Each shown Proofkin tab holds one for its live updates (a hidden tab holds none), as do other pages open on the same address. | Close tabs you don't need, then try again. |
 
 MCP (`/mcp`), A2A (`/a2a`) and the agent card (`/.well-known/agent-card.json`) answer only
 at this computer's own address (`127.0.0.1:<port>` or `localhost:<port>`), never at an
@@ -1860,12 +1834,11 @@ A refused request that sends a body of up to 64 KB has its body read before the 
 proxy that passes the body on after the headers still gets the answer rather than a reset
 connection (#2977).
 
-## Troubleshooting
+## Install, sign-in and connection errors
 
-For plan steps, resumes, pull requests, workers that can't build, slow builds (where a worker's
-work folders are, and the setup of a Windows worker), slow work and plan check messages, see
-[docs/troubleshooting.md](troubleshooting.md). This
-table covers install, sign-in and connection errors.
+This section covers install, upgrade, sign-in and connection errors. For plan steps, resumes,
+pull requests, workers that can't build, slow builds and plan check messages, start at
+[Where to look first](#where-to-look-first).
 
 | Symptom | Fix |
 | --- | --- |
@@ -1876,12 +1849,12 @@ table covers install, sign-in and connection errors.
 | `vX.Y.Z's attestation names owner/name's release workflow, but this proofkin can't check it` | The attestation is from a transparency log, certificate authority or timestamp authority, or in a bundle format, newer than this binary knows, as after Sigstore rotates a key or changes how it logs. Nothing was installed. Install vX.Y.Z on that machine with the installer (`.\install.ps1 -Version vX.Y.Z`, or `PROOFKIN_VERSION=vX.Y.Z sh install.sh`); `proofkin --upgrade` works again after that. See [when Sigstore changes](install.md). |
 | `this agent's owner pinned it to vX.Y.Z or older` | The agent's owner limited the releases a boss may ask it to install. Its owner can raise or remove the pin with `proofkin plans upgrade-pin <version>\|off --profile P`. |
 | `GitHub's limit on requests without a token from this network is used up` | Every machine behind the same public IP address shares GitHub's 60 lookups an hour without a token. Sign in the GitHub CLI (`gh auth login`, with `gh` on `PATH`) as the user that upgrades, or set `GH_TOKEN`, then try again; or wait until the time it gives. See [the upgrade's tokens](install.md). |
-| `... is being upgraded by another proofkin process; try again` | Another proofkin process, such as another agent of the same install, was installing a release there. An agent a boss asked waits up to 2 minutes for it before it says this, and the boss then asks it again after 30 seconds, up to 3 times ([agents that share one install](internet-p2p.md#shared-install-upgrades)). If the feed says **Stopped asking**, or `proofkin --upgrade` said it, ask or run it again once the other install has finished. |
+| `... is being upgraded by another proofkin process; try again` | Another proofkin process, such as another agent of the same install, was installing a release there. A boss's ask is retried as [After a deploy or upgrade](#after-a-deploy-or-upgrade) says. If `proofkin --upgrade` said it, run it again once the other install has finished. |
 | `GitHub refused the GitHub CLI's token` | Its sign-in expired or was revoked: run `gh auth login` again (check with `gh auth status`), or set `GH_TOKEN`. |
 | `can't replace ...` | Make sure you can write to the folder containing the real executable, or use the [installer](install.md) to install into a folder you own. |
 | `cargo` / `rustc` is not recognized | The terminal was opened before Rust was installed. VS Code terminals keep VS Code's old `PATH`, so **fully quit and reopen VS Code** (a new terminal tab is not enough), or use `.\scripts\p2p.ps1`, which reloads `PATH` itself. |
-| `error calling dlltool 'dlltool.exe': program not found` | GNU toolchain without MinGW-w64: do Option A step 3, then open a new terminal. |
-| `linker 'link.exe' not found` | MSVC toolchain without Build Tools: do Option B step 1, or switch with `rustup default stable-x86_64-pc-windows-gnu` and use Option A. |
+| `error calling dlltool 'dlltool.exe': program not found` | GNU toolchain without MinGW-w64: do Option A step 3 of [Rust toolchain](develop.md#option-a-gnu-toolchain--mingw-w64-recommended-no-visual-studio), then open a new terminal. |
+| `linker 'link.exe' not found` | MSVC toolchain without Build Tools: do Option B step 1 of [Rust toolchain](develop.md#option-b-msvc-toolchain), or switch with `rustup default stable-x86_64-pc-windows-gnu` and use Option A. |
 | `copilot-sdk` requires a newer rustc | `rustup update stable` |
 | `Copilot CLI not found` | Install the Copilot CLI and open a new terminal, or set `COPILOT_CLI_PATH`. |
 | `the Copilot CLI ... speaks protocol v5, but this proofkin speaks v4` | The Copilot CLI updated itself past the protocol this proofkin's Copilot SDK speaks. If it kept an earlier version that matches, agents use that one by themselves (`proofkin doctor` says which). Otherwise set `COPILOT_CLI_PATH` to a Copilot CLI that matches (e.g. `npm install -g @github/copilot@<version>`), or update proofkin when a release supports the new protocol. |
@@ -1893,14 +1866,10 @@ table covers install, sign-in and connection errors.
 | `<provider> is not signed in for profile '<p>'` | The agent's profile has no account for that provider; run the printed `auth login` command. Agents never borrow the machine's global sign-in. |
 | `no GitHub CLI token for <user> on <host>` | Sign that account in to gh: `gh auth login --hostname <host>` (or `proofkin github login --new --host <host> --profile <p>`), then check `gh auth status`. |
 | `the GitHub account <user> can't use projects yet` | Its token lacks the `project` scope the tracker's board needs: **Grant access** on the Tracker card, or `proofkin github grant project --profile <p>`. |
-| `<repo> is a work repository (<why>), and this is a personal machine: work repositories stay on managed machines.` (or `a machine not known to be managed`) | `proofkin repo link`, `start`, `join`, `repo create` or Connect refused to clone a work repository (on a GitHub Enterprise host, on Azure Repos, or reached with an account you marked with `proofkin github work`) on a machine that isn't company-managed. Work on it from a member on a managed machine. If this machine is company-managed, run `proofkin agent device managed --profile <p>` and try again ([work repositories](work-repositories.md), [the messages](#what-the-messages-mean)). |
 | `Copilot rejected this profile's token` | The token is invalid, expired, or the account has no Copilot access. Sign in again with `auth login copilot`. |
 | Windows Firewall prompt on first run | Allow it for direct (faster) connections; if blocked, agents still connect through the relays. |
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |
-| Through a Dev Tunnel the web UI says **Connecting…** instead of asking for the GitHub sign-in, or *This tunnel forwards the page as localhost* | The tunnel's port rewrites the `Host` and `Origin` headers to `localhost` (a Dev Tunnel's default), so the tab looks like one on the agent's computer: older versions waited for the link, and this one refuses the page ([#993](https://github.com/mcbelton/proofkin/issues/993)). On the agent's computer run `devtunnel port update <tunnel> -p <port> --host-header unchanged --origin-header unchanged` (`devtunnel list` shows the tunnel; the port is the web UI's, such as 7420), then reload the page. See [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel). |
-| Through a Dev Tunnel the status pill says **Live updates delayed: refreshing every 10 s** | The tunnel isn't passing the page's live stream on, so the page reads the state every 10 seconds while the tab is shown and keeps trying the stream. If it keeps saying so, the tunnel's port is likely wedged: in the tab's developer tools, `GET /api/state` answers but `GET /api/events` never gets response headers ([#1080](https://github.com/mcbelton/proofkin/issues/1080)). Make a new tunnel or port, `proofkin ui hosts add` its host, then `proofkin ui hosts remove` the old one; for a tunnel set up under **Settings** › **Remote access**, its check says the relay wedged the port and **Replace** (`proofkin ui tunnel replace --yes`) does all of that. See [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel). |
-| A button stays busy and then says **The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.** | The browser keeps 6 connections to the agent for all its tabs, and held the request back for a free one ([#2020](https://github.com/mcbelton/proofkin/issues/2020)). Each shown Proofkin tab holds one for its live updates (a hidden tab holds none), as do other pages open on the same address. Close tabs you don't need, then try again. |
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](internet-p2p.md#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Your agent sent the worker more tasks in the last hour than its owner allows you ([the hourly limit](internet-p2p.md#hourly-limit)). Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. A plan step refused this way doesn't fail: it waits for the worker's hour, or goes to a member with room ([members' hourly limits](plans.md#plan-hourly-limit)). |

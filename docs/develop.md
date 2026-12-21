@@ -137,7 +137,7 @@ npm install
 ## Releasing
 
 Proofkin releases itself with its own commands (see **Release notes** and **Publishing a
-release** below).
+release** in [the lifecycle](lifecycle.md#when-a-task-branch-is-done-with)).
 `proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
 release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
@@ -288,7 +288,7 @@ to the claims of every claims file and writes a report. It gives the tests a tem
 Proofkin home so they can
 run their own checks even when the harness holds a check slot, and sets
 `PROOFKIN_RESOURCE_FLOORS=off` so they don't wait on the machine's resources (see
-**Resource floors**). If you run `cargo test`
+[Resource floors](accounts-and-profiles.md#resource-floors)). If you run `cargo test`
 directly as a share check for this repository, give the tests a separate `PROOFKIN_HOME`.
 
 Run the harness with:

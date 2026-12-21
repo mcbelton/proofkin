@@ -233,7 +233,7 @@ The locks live in `check-slots/slot-N.lock` in the Proofkin home (`PROOFKIN_HOME
 The oldest waiting check takes the next free slot. Read-only built-in checks, such as
 `spec:trace`, don't take a slot. The built-in `deps` check runs Cargo like a folder check.
 
-**Resource floors.** A worker also looks at what its machine has left before it starts work.
+<a id="resource-floors"></a>**Resource floors.** A worker also looks at what its machine has left before it starts work.
 A peer's task doesn't start while the machine's available memory is under the memory floor
 (the larger of a tenth of its memory and 2 GiB), or free space is under the disk floor (the
 larger of a tenth of the volume and 10 GiB) on the volume of the Proofkin home or of the
@@ -249,7 +249,7 @@ Set `PROOFKIN_RESOURCE_FLOORS=off` in a worker's environment to start work witho
 The worker measures processor use and memory on Linux and Windows, and free disk space on
 Linux, macOS and Windows; what it can't measure never holds work back.
 
-**A task budget for the machine.** Set `PROOFKIN_MACHINE_TASKS` to the same positive whole
+<a id="machine-task-budget"></a>**A task budget for the machine.** Set `PROOFKIN_MACHINE_TASKS` to the same positive whole
 number in the environment of each worker on a machine to cap the tasks they run at once,
 all together, for example `3`. They share it through `check-slots/task-N.lock` in the
 Proofkin home, as they share check slots. Without it, each worker runs as many tasks as its
@@ -381,8 +381,9 @@ worktree, without `--locked` and with the same network access as the folder's ot
 checks. Cargo updates `Cargo.lock` without building anything and keeps unrelated locked
 versions. The runtime runs `deps` before any other check, even if it is listed later, and
 commits the updated lockfile with the step's work. The model can build its change before
-it finishes: in a step checked with `deps`, its `run_check` tool (**Checks while it
-works**, below) runs `deps` first when a `Cargo.toml` in the workspace changed since `deps`
+it finishes: in a step checked with `deps`, its `run_check` tool (**Checks while it works** in
+[evidence-driven development](evidence-driven-development.md#evidence-driven-development-with-agents))
+runs `deps` first when a `Cargo.toml` in the workspace changed since `deps`
 last passed in the task (or since the task started), so checks that use `--locked` see the
 updated lockfile. The tool's answer then starts with what changed, for example
 `Cargo.lock: added copilot-sdk 2.0.7; removed github-copilot-sdk 1.0.35`. If `deps` fails,

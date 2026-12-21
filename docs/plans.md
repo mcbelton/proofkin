@@ -88,11 +88,14 @@ report after api,tests @helper Write a one-paragraph status report
   (machines within 10 points of each other count as equal, and older agents' as unknown),
   and its
   progress says so (*on worker: its machine has more room than w2's …*). It skips a member
-  whose machine is under its memory or disk floor (see **Resource floors** above) while
+  whose machine is under its memory or disk floor (see
+  [Resource floors](accounts-and-profiles.md#resource-floors) in accounts and profiles) while
   another member can run it, and says
   why: *on w1: belton-devbox2 skipped: 6 GiB free disk, under its 10 GiB floor*. It also
-  skips a member whose machine runs as many tasks as its task budget allows (see **A task
-  budget for the machine** above), and every other member on that machine, while a member on
+  skips a member whose machine runs as many tasks as its task budget allows (see
+  [A task budget for the machine](accounts-and-profiles.md#machine-task-budget) in accounts
+  and profiles), and
+  every other member on that machine, while a member on
   another machine can run it, even when that machine is the least busy: *on devbox: office
   skipped: its machine has no free slot (1 of 1 in use)*. While every member's machine is at
   its budget, this leaves none out, and the step waits for a free slot where it goes.
