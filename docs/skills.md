@@ -331,9 +331,18 @@ to the skill. The model is asked to put code, paths and syntax in code spans its
 lesson whose syntax can't be put in one safely is refused, or left out of the next lessons pull
 request. A waiting lesson that the skill says already, that was rejected before or that an
 earlier one says is dropped first. A repository has one lessons pull request open at a time.
-The boss checks the open one, and opens the next once lessons are due, at the end of each plan
-run and, while its web UI runs, every hour (`PROOFKIN_REPO_LESSONS_SECS` sets how often, in
-seconds; `0` never).
+The boss opens the next once lessons are due, at the end of each plan run and, while its web UI
+runs, every hour (`PROOFKIN_REPO_LESSONS_SECS` sets how often, in seconds; `0` never): that
+pace is for drafting new lessons. It looks at the open one sooner:
+
+- **At once on a GitHub event,** where the repository has GitHub events: a check suite
+  completing, a review submitted or a push to its branch. Events arriving within a second give
+  one check.
+- **When a repair round ends**, even if resolving the last thread didn't need a push.
+- **Every five minutes by default** while a lessons pull request is open, even without
+  events (`PROOFKIN_REPO_LESSONS_PR_SECS` sets the interval in seconds, default 300).
+
+These checks never propose a new batch, even if the pull request has merged or closed.
 
 **No peer approves it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the
@@ -356,9 +365,9 @@ dropped.
 
 ### The boss merges lessons
 
-The boss follows each open lessons pull request when it checks it (after each plan run, and
-hourly) and merges it itself, as it merges a plan's pull request, once all of these hold
-(#2462):
+The boss follows each open lessons pull request when it checks it (after each plan run, on a
+GitHub event, and every few minutes, as above) and merges it itself, as it merges a plan's
+pull request, once all of these hold (#2462):
 
 1. **It's ready.** Its required checks passed on its head, GitHub says it can merge, no review
    asks for changes, you don't hold it, and no merge freeze or
@@ -393,6 +402,13 @@ Who merges it is each repository's merge setting:
 - `ask` (the default): the boss asks you to approve the merge of the ready head.
 - `off`: you merge it, as before.
 
+In **Settings › GitHub and the tracker › Lessons pull requests**, each row says why it
+waits from the moment it opens, starting with *waiting for GitHub checks to finish*
+(#3448). `GET /api/lessons/pulls` gives each `pull_request`'s `waiting` reason and
+`next_look`, the next scheduled check in RFC 3339 format. A GitHub event can bring it forward.
+The row shows how many review threads are open and whether a repair round takes them or
+they wait for you. After a repair, the boss checks the new head before asking for approval.
+
 When the boss merges it, it does so only as the base branch's rules allow, as a plan's pull
 request ([merge rules](merge-rules.md)): where they require GitHub's merge queue, it adds the
 pull request to the queue, and it waits there as *in GitHub's merge queue* until the queue
@@ -410,9 +426,10 @@ their text.
 
 ### The boss has lessons pull requests repaired
 
-When a lessons pull request's checks fail, or a review thread or a review asks for changes,
-and its head still changes only lines the boss proposed, the boss's hourly look gives it one
-repair assignment (#2816), including one already open when the boss upgraded, unless the
+When a lessons pull request's checks fail, or they finish with an open review thread or a
+request for changes, and its head still changes only lines the boss proposed, the boss's next
+look at it (see above) starts one repair assignment (#2816), including one already open when the
+boss upgraded, unless the
 [repair mode](#the-repair-mode-and-address-now) is **Ask me** or **Off**. It goes to one of
 your own connected peers that shares a folder linked to the repository with pull request steps
 on, at v0.56.22 or later; you can also pick another peer for one round, as that section says; it follows the pull request on its branch with its CI-fix and review
@@ -757,7 +774,9 @@ request, the round and the commit) and when each was kept:
 - **Rejected**, with the pull request each was rejected in, and why.
 
 **Settings › GitHub and the tracker › Merging** lists each linked repository's open lessons
-pull request under **Lessons pull requests**, with who merges it and why it waits. **Approve
+pull request under **Lessons pull requests**, with who merges it, why it waits from the moment
+it opens (for example *waiting for GitHub checks to finish*), and when the boss looks again.
+**Check now** starts a check or joins one in progress. The row updates when it finishes. **Approve
 merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. **Hold** stops
 the boss merging one until you **Release…** it, even while it is following it. While a repair
@@ -773,7 +792,9 @@ closes. The page uses
 `off`), `POST /api/repos/{name}/lessons/approve`
 with `{"head": "<the commit asked about>"}`,
 `PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`,
-`GET /api/lessons/pulls`, and `POST /api/lessons/pulls/{number}/repair` with an optional
+`GET /api/lessons/pulls`, `POST /api/lessons/pulls/check` with `{"repo":"owner/name"}` to
+check that repository's open pull request now (202, `started: false` if already checking),
+and `POST /api/lessons/pulls/{number}/repair` with an optional
 `{"worker": "<name or id>", "confirm": true, "repository": "owner/name"}`: it answers 409 with
 `{"error": …, "confirm": true}` for a worker that isn't yours until you confirm it. Both
 `GET /api/lessons/pulls` and the repository's lessons list the open lessons pull request's

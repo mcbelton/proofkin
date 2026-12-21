@@ -2,24 +2,26 @@
 //! for a linked repository and who merges its lessons pull requests (#2462), its lessons with
 //! their evidence and state (waiting, in its open lessons pull request, or rejected), the
 //! owner's approval of a merge the boss asks for, and each linked repository's open lessons
-//! pull request for the Merging card; see [`crate::repo_lessons`]. The web UI also tends each
-//! linked repository's lessons every hour: it follows their open pull request, and proposes
-//! the lessons waiting once they are due.
+//! pull request for the Merging card; see [`crate::repo_lessons`]. The web UI checks open
+//! pulls on GitHub events and a short timer, separately from the hourly look for lessons due.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use super::{ApiError, AppState, Shared, bad_request, factory, internal};
 use crate::Provider;
 use crate::agent::PeerInfo;
 use crate::github::{Repo, RepoStore};
+use crate::github_events::{self, Hub, Subject, Subscription};
 use crate::llm::LlmTask;
 use crate::profile::Profile;
 use crate::repo_lessons::{
@@ -217,13 +219,10 @@ pub(super) async fn approve_lessons(
             repo.slug
         ),
     );
-    let weak = Arc::downgrade(&s);
-    tokio::spawn(async move {
-        if let Some(s) = weak.upgrade() {
-            tend(&s).await;
-            s.send(json!({ "type": "lessons" }));
-        }
-    });
+    s.send(json!({ "type": "lessons" }));
+    if let Some(pull) = repo_lessons::open_pull(&profile, &repo).map_err(internal)? {
+        s.lessons.soon(&repo, &pull);
+    }
     shown(&s, &profile, &repo)
 }
 
@@ -370,9 +369,45 @@ pub(super) async fn repair_lessons_pull(
     }
 }
 
+/// Check now joins an in-flight look rather than queuing a second one.
+pub(super) async fn check_lessons_pull(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let slug = body["repo"]
+        .as_str()
+        .filter(|slug| crate::github::valid_repo_slug(slug))
+        .ok_or_else(|| bad_request("say which repository in repo (owner/name)"))?;
+    let profile = s.profile_now();
+    let repos = RepoStore::load(&profile.repos_path()).map_err(internal)?;
+    let mut found = None;
+    for repo in repos
+        .repos
+        .iter()
+        .filter(|r| r.slug.eq_ignore_ascii_case(slug))
+    {
+        if let Some(pull) = repo_lessons::open_pull(&profile, repo).map_err(internal)? {
+            if found.is_some() {
+                return Err(bad_request("more than one linked repository matches repo"));
+            }
+            found = Some((repo, pull));
+        }
+    }
+    let (repo, pull) = found.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no open lessons pull request for {slug}") })),
+        )
+    })?;
+    let started = s.lessons.track(repo, pull.number, &pull.branch, |look| {
+        look.start(&s, Utc::now())
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "started": started }))))
+}
+
 /// The open lessons pull request of each linked repository, with its merge setting and why it
-/// waits, for the Merging card (#2462), and each connected peer that might repair it, with the
-/// first condition it misses: those that may first (#2854).
+/// waits even before the first look (#3448), and each connected peer that might repair it,
+/// with the first condition it misses: those that may first (#2854).
 pub(super) async fn lessons_pulls(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let repos = RepoStore::load(&profile.repos_path()).map_err(internal)?;
@@ -384,6 +419,11 @@ pub(super) async fn lessons_pulls(State(s): State<AppState>) -> Result<Json<Valu
         if let Some(pull) = listing.pull_request.filter(|_| listing.on) {
             let workers: &AgentWorkers = workers.get_or_insert_with(|| agent_workers(&s));
             let peers = workers_shown(workers, repo, pull.repair.as_ref());
+            let next = s
+                .lessons
+                .track(repo, pull.number, &pull.branch, |look| look.next);
+            let mut pull = json!(pull);
+            pull["next_look"] = json!(next.to_rfc3339());
             pulls.push(json!({
                 "name": repo.name,
                 "repository": listing.repository,
@@ -404,45 +444,265 @@ pub(super) async fn lessons_pulls(State(s): State<AppState>) -> Result<Json<Valu
     })))
 }
 
-/// Every hour (`PROOFKIN_REPO_LESSONS_SECS`; 0: never), tends each linked repository's
-/// development lessons (see [`repo_lessons::tend_all`]), as this agent: what happened goes to
-/// the activity, and what went wrong to the log, as the tracker's settling does.
-pub(super) fn watch(shared: &AppState) {
-    let secs = crate::profile::env_setting("REPO_LESSONS_SECS")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3600);
-    if secs == 0 {
-        return;
+const EVENTS: &[&str] = &[
+    "check_suite.completed",
+    "pull_request_review.submitted",
+    "push",
+];
+const DEBOUNCE: TimeDelta = TimeDelta::seconds(1);
+
+pub(super) struct Schedule {
+    draft: Option<TimeDelta>,
+    pull: TimeDelta,
+    wake: Arc<Notify>,
+    looks: Mutex<HashMap<String, Look>>,
+}
+
+struct Look {
+    repo: Repo,
+    number: u64,
+    events: Subscription,
+    next: DateTime<Utc>,
+    running: bool,
+}
+
+impl Schedule {
+    pub(super) fn new() -> Self {
+        Self::with_settings(|name| crate::profile::env_setting(name)?.parse().ok())
     }
+
+    fn with_settings(seconds: impl Fn(&str) -> Option<u32>) -> Self {
+        let draft = seconds("REPO_LESSONS_SECS").unwrap_or(3600);
+        let pull = seconds("REPO_LESSONS_PR_SECS")
+            .filter(|&n| n > 0)
+            .unwrap_or(300);
+        Self {
+            draft: (draft > 0).then(|| TimeDelta::seconds(draft.into())),
+            pull: TimeDelta::seconds(pull.into()),
+            wake: Arc::new(Notify::new()),
+            looks: Mutex::default(),
+        }
+    }
+
+    fn track<T>(
+        &self,
+        repo: &Repo,
+        number: u64,
+        branch: &str,
+        use_look: impl FnOnce(&mut Look) -> T,
+    ) -> T {
+        let mut looks = self.looks.lock().unwrap();
+        if looks
+            .get(&repo.name)
+            .is_some_and(|l| l.number != number || l.repo != *repo)
+        {
+            looks.remove(&repo.name);
+        }
+        let look = looks.entry(repo.name.clone()).or_insert_with(|| {
+            self.wake.notify_one();
+            Look::new(github_events::hub(), self, repo, number, branch)
+        });
+        use_look(look)
+    }
+
+    /// An approval or a returning repair worker needs a fresh look even if one is running.
+    fn soon(&self, repo: &Repo, pull: &LessonsPull) {
+        self.track(repo, pull.number, &pull.branch, |look| {
+            look.next = Utc::now()
+        });
+        self.wake.notify_one();
+    }
+
+    /// A worker can resolve the last thread after the check suite event, without a push.
+    /// Don't revive a pull that closed or was replaced while the worker ran.
+    fn repair_finished(&self, repo: &Repo, number: u64) {
+        if let Some(look) = self.looks.lock().unwrap().get_mut(&repo.name)
+            && look.repo == *repo
+            && look.number == number
+        {
+            look.next = look.next.min(Utc::now() + DEBOUNCE);
+            self.wake.notify_one();
+        }
+    }
+
+    fn next(&self, draft_at: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        self.looks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|look| !look.running)
+            .map(|look| look.next)
+            .chain(draft_at)
+            .min()
+    }
+}
+
+impl Look {
+    fn new(hub: &Hub, schedule: &Schedule, repo: &Repo, number: u64, branch: &str) -> Self {
+        let events = hub.observe(
+            &linked_name(repo),
+            EVENTS,
+            Subject::PullRequest(number),
+            schedule.wake.clone(),
+        );
+        events.set_branch(Some(branch));
+        Self {
+            repo: repo.clone(),
+            number,
+            events,
+            next: Utc::now() + schedule.pull,
+            running: false,
+        }
+    }
+
+    fn heard(&mut self) -> bool {
+        let again = self.events.reconnected();
+        !self.events.heard().is_empty() || again
+    }
+
+    fn due(&mut self, now: DateTime<Utc>) -> bool {
+        // Bound the burst from its first event: continuous deliveries cannot postpone a look.
+        if self.heard() {
+            self.next = self.next.min(now + DEBOUNCE);
+        }
+        !self.running && self.next <= now
+    }
+
+    fn reserve(&mut self, now: DateTime<Utc>, every: TimeDelta) -> bool {
+        if self.running {
+            return false;
+        }
+        // Check now covers any deliveries already queued for this pull.
+        self.heard();
+        self.running = true;
+        self.next = now + every;
+        true
+    }
+
+    fn start(&mut self, s: &AppState, now: DateTime<Utc>) -> bool {
+        if !self.reserve(now, s.lessons.pull) {
+            return false;
+        }
+        let (s, repo, number) = (s.clone(), self.repo.clone(), self.number);
+        tokio::spawn(async move {
+            tend(&s, &repo, Some(number)).await;
+            let mut looks = s.lessons.looks.lock().unwrap();
+            if let Some(look) = looks.get_mut(&repo.name)
+                && look.number == number
+                && look.repo == repo
+            {
+                look.running = false;
+                s.lessons.wake.notify_one();
+            }
+        });
+        true
+    }
+}
+
+/// Reconcile the subscriptions at startup, when a plan changes the open pulls and on
+/// timed looks. Only the draft clock can propose waiting lessons.
+fn refresh(s: &AppState, draft: bool, first: bool) -> anyhow::Result<()> {
+    let profile = s.profile_now();
+    let repos = RepoStore::load(&profile.repos_path())?;
+    let mut open = HashSet::new();
+    let now = crate::runs::unix_now();
+    for repo in repos.repos {
+        match repo_lessons::scheduled(&profile, &repo, now) {
+            Ok((Some(pull), _)) => {
+                open.insert(repo.name.clone());
+                s.lessons.track(&repo, pull.number, &pull.branch, |look| {
+                    if first {
+                        look.next = Utc::now();
+                    }
+                });
+            }
+            Ok((None, true)) if draft => {
+                let s = s.clone();
+                tokio::spawn(async move { tend(&s, &repo, None).await });
+            }
+            Ok((None, _)) => {}
+            Err(error) => {
+                eprintln!("{}: couldn't read its lessons: {error:#}", repo.slug);
+                open.insert(repo.name);
+            }
+        }
+    }
+    s.lessons
+        .looks
+        .lock()
+        .unwrap()
+        .retain(|name, _| open.contains(name));
+    Ok(())
+}
+
+pub(super) fn watch(shared: &AppState) {
+    let mut changed = repo_lessons::PULLS_CHANGED.subscribe();
     let weak = Arc::downgrade(shared);
+    let wake = shared.lessons.wake.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(secs));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut draft_at = None;
+        let mut first = true;
+        let mut scan_at = Utc::now();
         loop {
-            tick.tick().await;
             let Some(s) = weak.upgrade() else { break };
-            tend(&s).await;
+            let schedule = &s.lessons;
+            let now = Utc::now();
+            let draft = schedule.draft.is_some() && draft_at.is_none_or(|at| at <= now);
+            if now >= scan_at || draft {
+                if let Err(error) = refresh(&s, draft, first) {
+                    eprintln!("Couldn't follow lessons pull requests: {error:#}");
+                }
+                // Also discover pulls opened by a separate process, without asking GitHub.
+                scan_at = now + schedule.pull;
+                first = false;
+                if draft {
+                    draft_at = schedule.draft.map(|every| now + every);
+                }
+            }
+            let now = Utc::now();
+            for look in schedule.looks.lock().unwrap().values_mut() {
+                if look.due(now) {
+                    look.start(&s, now);
+                }
+            }
+            let next = schedule
+                .next(draft_at)
+                .map_or(scan_at, |at| at.min(scan_at));
+            drop(s);
+            let wait = (next - Utc::now()).to_std().unwrap_or_default();
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = wake.notified() => {}
+                _ = changed.changed() => {
+                    scan_at = Utc::now();
+                    if let Some(s) = weak.upgrade() {
+                        s.send(json!({ "type": "lessons" }));
+                    }
+                }
+            }
         }
     });
 }
 
-async fn tend(s: &AppState) {
-    // One tend at a time: two could both rejoin the same repair round (#2848).
-    let _tending = TENDING.lock().await;
+async fn tend(s: &AppState, repo: &Repo, number: Option<u64>) {
     let by = By {
         name: s.agent.name().to_owned(),
         id: s.agent.id().to_string(),
     };
     let profile = s.profile_now();
     let workers = agent_workers(s);
-    repo_lessons::tend_all(
-        &profile,
-        &by,
-        Some(&workers),
-        |line| s.system("info", line),
-        |line| eprintln!("{line}"),
-    )
-    .await;
+    match repo_lessons::tend_scheduled(&profile, repo, &by, &workers, number).await {
+        Ok(said) => {
+            for line in said {
+                s.system("info", line);
+            }
+        }
+        Err(error) => eprintln!(
+            "{}: couldn't tend its development lessons: {}",
+            repo.slug,
+            repo_lessons::error_line(&format!("{error:#}"))
+        ),
+    }
     // The Merging card's lessons pull requests change, their repairs too, even when the boss
     // says nothing of them (a repair's round ended and its next waits).
     s.send(json!({ "type": "lessons" }));
@@ -452,27 +712,35 @@ async fn tend(s: &AppState) {
 /// (#2816): one it doesn't have after a restart is rejoined.
 static REPAIRING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
 
-/// Held while the lessons are tended (see [`tend`]).
-static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Once peer `id` connects, tends the lessons at once if a repair round sent before this
 /// process restarted waits for it (#2848): it rejoins the round its worker kept running, rather
-/// than wait for the next hourly look.
+/// than wait for the next timed look.
 pub(super) fn peer_connected(s: &AppState, id: iroh::EndpointId) {
     let profile = s.profile_now();
     let peer = id.to_string();
-    let waits = repo_lessons::waited_repairs(&profile, crate::runs::unix_now())
-        .into_iter()
-        .any(|(worker, task)| worker == peer && !REPAIRING.lock().unwrap().contains(&task));
-    if !waits {
-        return;
-    }
-    let weak = Arc::downgrade(s);
-    tokio::spawn(async move {
-        if let Some(s) = weak.upgrade() {
-            tend(&s).await;
+    let now = crate::runs::unix_now();
+    let repos = match RepoStore::load(&profile.repos_path()) {
+        Ok(repos) => repos,
+        Err(error) => {
+            eprintln!("Couldn't find lessons repairs to rejoin: {error:#}");
+            return;
         }
-    });
+    };
+    for repo in &repos.repos {
+        match repo_lessons::open_pull(&profile, repo) {
+            Ok(Some(pull))
+                if pull.repair.as_ref().is_some_and(|r| {
+                    r.worker_id == peer
+                        && r.waited(now)
+                        && !REPAIRING.lock().unwrap().contains(&r.task)
+                }) =>
+            {
+                s.lessons.soon(repo, &pull);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("{}: couldn't read its lessons: {error:#}", repo.slug),
+        }
+    }
 }
 
 /// This agent's peers, as the workers that repair its lessons pull requests (#2816).
@@ -690,11 +958,6 @@ impl repo_lessons::Workers for AgentWorkers {
         REPAIRING.lock().unwrap().insert(id);
         let (profile, repo, number) = (profile.clone(), repo.clone(), pull.number);
         let ui = self.ui.clone();
-        let tell = move || {
-            if let Some(s) = ui.upgrade() {
-                s.send(json!({ "type": "lessons" }));
-            }
-        };
         tokio::spawn(async move {
             let (mut said, mut told) = (None::<String>, None::<std::time::Instant>);
             let finished = delegation
@@ -715,23 +978,27 @@ impl repo_lessons::Workers for AgentWorkers {
                     said = Some(progress.text.clone());
                     if told.is_none_or(|at| at.elapsed() >= REPAIR_TOLD) {
                         told = Some(std::time::Instant::now());
-                        tell();
+                        if let Some(s) = ui.upgrade() {
+                            s.send(json!({ "type": "lessons" }));
+                        }
                     }
                 })
                 .await;
-            REPAIRING.lock().unwrap().remove(&id);
             let outcome = match finished {
                 Ok(done) if done.ok => Ok(done.output),
                 Ok(done) => Err(done.stopped.unwrap_or(done.output)),
                 Err(error) => Err(format!("{error:#}")),
             };
             let now = crate::runs::unix_now();
-            if let Err(error) =
-                repo_lessons::repair_ended(&profile, &repo, number, round, outcome, now)
-            {
+            // Until the end is saved, another look must not rejoin this round.
+            let saved = repo_lessons::repair_ended(&profile, &repo, number, round, outcome, now);
+            REPAIRING.lock().unwrap().remove(&id);
+            if let Err(error) = saved {
                 eprintln!("{}: couldn't save its lessons repair: {error:#}", repo.slug);
+            } else if let Some(s) = ui.upgrade() {
+                s.lessons.repair_finished(&repo, number);
+                s.send(json!({ "type": "lessons" }));
             }
-            tell();
         });
         Ok(())
     }
@@ -779,6 +1046,190 @@ mod tests {
             path: std::path::PathBuf::from("app"),
             branch: "main".into(),
         }
+    }
+
+    #[test]
+    fn open_pulls_shorten_the_wait_without_moving_the_draft_clock() {
+        for (settings, draft, pull) in [(None, 3600, 300), (Some(42), 3600, 42)] {
+            let schedule = Schedule::with_settings(|name| match name {
+                "REPO_LESSONS_PR_SECS" => settings,
+                _ => None,
+            });
+            let now = Utc::now();
+            let draft_at = schedule.draft.map(|d| now + d);
+            assert_eq!(
+                schedule.next(draft_at),
+                Some(now + TimeDelta::seconds(draft))
+            );
+            let look = Look::new(&Hub::default(), &schedule, &app(), 31, "proofkin/lessons-1");
+            let after = Utc::now();
+            schedule.looks.lock().unwrap().insert("app".into(), look);
+            let next = schedule.next(draft_at).unwrap();
+            let every = TimeDelta::seconds(pull);
+            assert!((now + every..=after + every).contains(&next));
+            schedule.looks.lock().unwrap().clear();
+            assert_eq!(schedule.next(draft_at), draft_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_repair_wakes_its_pull_even_during_a_look_but_not_its_replacement() {
+        let schedule = Schedule::with_settings(|_| None);
+        let repo = app();
+        let mut look = Look::new(&Hub::default(), &schedule, &repo, 31, "proofkin/lessons-1");
+        assert!(look.reserve(Utc::now(), schedule.pull));
+        let later = look.next;
+        schedule
+            .looks
+            .lock()
+            .unwrap()
+            .insert(repo.name.clone(), look);
+        schedule.repair_finished(&repo, 30);
+        assert_eq!(schedule.looks.lock().unwrap()["app"].next, later);
+        schedule.repair_finished(&repo, 31);
+        tokio::time::timeout(Duration::ZERO, schedule.wake.notified())
+            .await
+            .unwrap();
+        let now = Utc::now() + DEBOUNCE;
+        let mut looks = schedule.looks.lock().unwrap();
+        let look = looks.get_mut("app").unwrap();
+        assert!(!look.due(now), "no concurrent second look");
+        look.running = false;
+        assert!(look.due(now), "recheck without another GitHub event");
+    }
+
+    #[tokio::test]
+    async fn only_matching_check_review_and_push_events_wake_one_look_per_burst() {
+        use crate::github_events::GithubEvent;
+
+        let hub = Hub::default();
+        let schedule = Schedule::with_settings(|_| None);
+        let mut look = Look::new(&hub, &schedule, &app(), 31, "proofkin/lessons-1");
+        assert!(hub.statuses().is_empty(), "no new forward or relay");
+        let forward = hub.hold("acme/app");
+        hub.connected("acme/app", 1);
+        assert_eq!(forward.status().unwrap().holders, 1);
+        assert!(look.events.reconnected());
+        tokio::time::timeout(Duration::ZERO, schedule.wake.notified())
+            .await
+            .unwrap();
+        let event = |name: &str, action: &str, pulls: Vec<u64>, branch: &str| GithubEvent {
+            repo: "acme/app".into(),
+            event: name.into(),
+            action: Some(action.into()),
+            pulls,
+            reference: Some(branch.into()),
+            ..Default::default()
+        };
+        let branch = "refs/heads/proofkin/lessons-1";
+        for ignored in [
+            event("check_suite", "requested", vec![31], branch),
+            event("pull_request_review", "edited", vec![31], branch),
+            event("pull_request_review", "submitted", vec![32], branch),
+            event("push", "", vec![], "refs/heads/main"),
+        ] {
+            assert_eq!(hub.publish(&ignored), 0);
+        }
+        let mut now = Utc::now();
+        for wanted in [
+            event("check_suite", "completed", vec![31], ""),
+            event("check_suite", "completed", vec![], "proofkin/lessons-1"),
+            event("pull_request_review", "submitted", vec![31], ""),
+            event("push", "", vec![], branch),
+        ] {
+            assert_eq!(hub.publish(&wanted), 1);
+            tokio::time::timeout(Duration::ZERO, schedule.wake.notified())
+                .await
+                .unwrap();
+            assert!(!look.due(now));
+            hub.publish(&wanted);
+            tokio::time::timeout(Duration::ZERO, schedule.wake.notified())
+                .await
+                .unwrap();
+            assert!(!look.due(now + TimeDelta::milliseconds(500)));
+            now += TimeDelta::seconds(1);
+            assert!(look.due(now));
+            assert!(look.reserve(now, schedule.pull));
+            look.running = false;
+            now += TimeDelta::seconds(2);
+            assert!(!look.due(now), "no second look for {wanted:?}");
+        }
+        drop(forward);
+        assert!(hub.status("acme/app").is_none());
+    }
+
+    fn save_open(profile: &Profile) {
+        RepoStore { repos: vec![app()] }
+            .save(&profile.repos_path())
+            .unwrap();
+        let saved = json!({
+            "repository": "github.com/acme/app",
+            "pull": {
+                "number": 31, "url": "https://github.com/acme/app/pull/31",
+                "branch": "proofkin/lessons-1", "base": "d4".repeat(20), "at_unix": 1,
+                "file": ".proofkin/skills/app-dev.md", "lessons": []
+            }
+        });
+        crate::store::write_atomic(
+            &profile.dir.join("repo-lessons").join("app.json"),
+            &serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lessons_pulls_explains_an_older_pull_saved_before_its_first_look() {
+        let boss = super::super::images::tests::boss().await;
+        save_open(&boss.server.shared.profile_now());
+        let (status, body) = boss.get("/api/lessons/pulls").await;
+        assert_eq!(status, 200, "{body}");
+        let pull = &body["pulls"][0]["pull_request"];
+        assert_eq!(pull["waiting"], "waiting for GitHub checks to finish");
+        assert_eq!(pull["repair_needed"], false);
+        assert!(pull.get("repair").is_none());
+        let next = DateTime::parse_from_rfc3339(pull["next_look"].as_str().unwrap()).unwrap();
+        let (_, again) = boss.get("/api/lessons/pulls").await;
+        assert_eq!(
+            again["pulls"][0]["pull_request"]["next_look"],
+            next.to_rfc3339()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_now_requires_the_owner_and_joins_an_in_flight_pull_look() {
+        let boss = super::super::images::tests::boss().await;
+        let s = &boss.server.shared;
+        let path = "/api/lessons/pulls/check";
+        let body = json!({"repo": "acme/app"});
+        let url = reqwest::Url::parse(&boss.server.url)
+            .unwrap()
+            .join(path)
+            .unwrap();
+        let reply = crate::workiq::client::http_client_builder(Duration::from_secs(60))
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status().as_u16(), 401);
+        assert_eq!(boss.post(path, json!({"repo": "app"})).await.0, 400);
+        assert_eq!(boss.post(path, body.clone()).await.0, 404);
+        save_open(&s.profile_now());
+        let reserve = |look: &mut Look| look.reserve(Utc::now(), s.lessons.pull);
+        assert!(s.lessons.track(&app(), 31, "proofkin/lessons-1", reserve));
+        let (status, joined) = boss.post(path, body.clone()).await;
+        assert_eq!(status, 202, "{joined}");
+        assert_eq!(joined["started"], false);
+        s.lessons
+            .track(&app(), 31, "proofkin/lessons-1", |l| l.running = false);
+        let (status, started) = boss.post(path, body).await;
+        assert_eq!(status, 202, "{started}");
+        assert_eq!(started["started"], true);
     }
 
     /// A peer that shares a folder for the repair but doesn't serve Copilot, which runs its

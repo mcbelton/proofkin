@@ -55,6 +55,7 @@
 //   linked, with who merges it and why it waits; Approve merge… shows only where the boss asks,
 //   asks first, says "Approving…" meanwhile, and shows a refusal under the list in the agent's
 //   words; Hold holds one at once and Release… asks first; the empty list says none is open.
+//   Check now (#3448) refreshes the reason and next look, with a refusal on that row.
 // lessons-repair: a lessons pull request's Address now… (#2854, #2889), shown only while the boss
 //   found it needs a repair, nothing holds it, no round is sent or running and the boss hasn't
 //   stopped after its most rounds; it opens a worker picker: the workers that may repair it
@@ -1997,7 +1998,7 @@ async function lessonsCases() {
     file: ".proofkin/skills/dev.md", at_unix: 1000, asking: false, ...more,
   });
   let pulls = [
-    { name: "app", repository: "ada/app", merge: "ask", pull_request: open(40, "ada/app", { asking: true, asked: "a1".repeat(20), waiting: "ready: waiting for you to approve its merge" }) },
+    { name: "app", repository: "ada/app", merge: "ask", pull_request: open(40, "ada/app", { asking: true, asked: "a1".repeat(20), waiting: "ready: waiting for your approval" }) },
     { name: "site", repository: "ada/site", merge: "auto", pull_request: open(7, "ada/site", { held: "you" }) },
     { name: "docs", repository: "ada/docs", merge: "off", pull_request: open(3, "ada/docs", { waiting: "left to you: the boss doesn't merge this repository's lessons pull requests (merge off)" }) },
   ];
@@ -2005,9 +2006,9 @@ async function lessonsCases() {
   await S.loadLessonsPulls();
   const rows = () => list.querySelectorAll("li.merge-hold");
   assert.deepEqual(rows().map(words), [
-    "#40 · ada/app Merged by the boss, once you approve · ready: waiting for you to approve its merge · at commit a1a1a1a1a1a1 Approve merge… Hold",
-    "#7 · ada/site Merged by the boss, after an hour ready · held by you Release…",
-    "#3 · ada/docs Merged by you, on GitHub · left to you: the boss doesn't merge this repository's lessons pull requests (merge off)",
+    "#40 · ada/app Merged by the boss, once you approve · at commit a1a1a1a1a1a1 ready: waiting for your approval Approve merge… Hold Check now",
+    "#7 · ada/site Merged by the boss, after an hour ready held by you Release… Check now",
+    "#3 · ada/docs Merged by you, on GitHub left to you: the boss doesn't merge this repository's lessons pull requests (merge off) Check now",
   ]);
   const link = rows()[0].querySelector("a");
   assert.equal(link.getAttribute("href"), "https://github.com/ada/app/pull/40");
@@ -2015,9 +2016,79 @@ async function lessonsCases() {
   const approve = () => list.querySelector('[data-approve-lessons="app"]');
   assert.equal(approve().getAttribute("aria-label"), "Approve merge of #40 of ada/app");
 
+  // A newly opened pull shows the reason on its own line, with the local time of the next look
+  // only when supplied. Check now uses the repository, not its folder name.
+  const saved = pulls;
+  const waiting = "waiting for GitHub checks to finish";
+  pulls = [{ ...saved[0], pull_request: open(40, "ada/app", { waiting, next_look: "2026-12-20T14:05:00-05:00" }) }, saved[1]];
+  await S.loadLessonsPulls();
+  const check = () => list.querySelector('[data-check-lessons="app"]');
+  const line = () => rows()[0].querySelector(".lessons-wait");
+  assert.equal(words(line()), `${waiting} · Looks again 2026-12-20T19:05:00.000Z`);
+  assert.doesNotMatch(words(rows()[1]), /Looks again/);
+  assert.equal(approve(), null);
+  assert.equal(check().getAttribute("aria-label"), "Check now lessons pull request #40 of ada/app");
+  const checkPath = "/api/lessons/pulls/check";
+  answer(`POST ${checkPath}`, () => { throw new Error("GitHub is unavailable"); });
+  check().focus();
+  await fire(check(), "click");
+  const error = rows()[0].querySelector(".form-error");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.equal(words(error), "GitHub is unavailable");
+  assert.equal(rows()[1].querySelector(".form-error"), null);
+  assert.equal(words($("#lessons-pulls-error")), "");
+  assert.equal(document.activeElement, check());
+  assert.equal(words(check()), "Check now");
+
+  // While the retry waits, even a live redraw keeps the focus and blocks a second click.
+  let finish;
+  const checkingGate = new Promise((resolve) => { finish = resolve; });
+  sandbox.api = async (p, options) => {
+    if (p === checkPath) await checkingGate;
+    return api(p, options);
+  };
+  answer(`POST ${checkPath}`, { started: true });
+  const checking = writes(() => fire(check(), "click"));
+  await S.loadLessonsPulls();
+  assert.equal(words(check()), "Checking…");
+  assert.equal(check().getAttribute("aria-disabled"), "true");
+  assert.ok(!check().disabled);
+  assert.equal(document.activeElement, check());
+  assert.ok(!list.querySelector('[data-check-lessons="site"]').hasAttribute("aria-disabled"));
+  const repeat = fire(check(), "click");
+  finish();
+  assert.deepEqual(await checking, [{ method: "POST", path: checkPath, body: { repo: "ada/app" } }]);
+  await repeat;
+  assert.equal(toasts.at(-1).text, "Checking lessons pull request #40 of ada/app");
+  assert.equal(approve(), null, "202 does not mean the check is finished");
+
+  // A slow GET from joining the current check must not hide the later live approval ask.
+  answer(`POST ${checkPath}`, { started: false });
+  let reply;
+  const stale = new Promise((resolve) => { reply = resolve; });
+  sandbox.api = (p, options) => p === "/api/lessons/pulls" ? stale : api(p, options);
+  const pending = pulls;
+  const joined = fire(check(), "click");
+  await tick();
+  assert.equal(toasts.at(-1).text, "Already checking lessons pull request #40 of ada/app");
+  sandbox.api = api;
+  pulls = saved;
+  await S.loadLessonsPulls();
+  reply({ pulls: pending });
+  await joined;
+  assert.equal(words(line()), "ready: waiting for your approval");
+  assert.ok(approve(), "the refreshed row now asks for approval");
+  assert.equal(rows()[0].querySelector(".form-error"), null);
+  assert.equal(words(check()), "Check now");
+  assert.ok(!check().hasAttribute("aria-disabled"));
+  assert.equal(document.activeElement, check());
+  pulls = saved.slice(1);
+  await fire(check(), "click");
+  assert.equal(check(), null);
+  assert.equal(document.activeElement, $("#lessons-pulls-h"), "the checked pull is no longer open");
+
   // A repair (#2816) shows under its row: its worker, round and what the worker last said, the
   // head the boss verified (whole in its tooltip), and its retries and next round.
-  const saved = pulls;
   const head = "b2".repeat(20);
   const at = Date.UTC(2026, 11, 15, 9, 30) / 1000;
   const repaired = (i, repair, more = {}) => [{ ...saved[i], pull_request: { ...saved[i].pull_request, ...more, repair: { worker: "bob", worker_id: "e1", task: 9, head, round: 1, tries: 0, retry_unix: 0, at_unix: at, ...repair } } }];
@@ -2064,7 +2135,7 @@ async function lessonsCases() {
   pulls = repaired(0, { round: 2, state: "waiting", progress: "fixed the skill link" }, { asking: true, asked: "c3".repeat(20) });
   await S.loadLessonsPulls();
   [status, verified, approval] = repairOf("app");
-  assert.equal(words(verified), "Verified head b2b2b2b2b2b2 · next round when the boss next looks");
+  assert.equal(words(verified), "Verified head b2b2b2b2b2b2");
   assert.equal(words(approval), "Repaired: its merge waits for your approval at commit c3c3c3c3c3c3");
   assert.equal(approval.querySelector(".mono").getAttribute("title"), "c3".repeat(20));
   assert.equal(words(list.querySelector('[data-approve-lessons="app"]')), "Approve merge…");
@@ -2090,7 +2161,7 @@ async function lessonsCases() {
   pulls = repaired(0, { round: 0, state: "ended", idle: true, progress: "its head is ready to merge" });
   await S.loadLessonsPulls();
   [status] = repairOf("app");
-  assert.equal(words(status), "bob's round ended: its head is ready to merge · the boss checks its head when it next looks");
+  assert.equal(words(status), "bob's round ended: its head is ready to merge");
   pulls = saved;
   await S.loadLessonsPulls();
   assert.equal(list.querySelector("[data-lessons-repair]"), null, "none without an assignment");
