@@ -1168,6 +1168,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_signed_report_survives_a_float_round_trip_through_the_store() {
+        let f = crate::factory::release::tests::Fixture::new();
+        let mut e = f.evaluated(|v| v["approvers"] = json!(["me"]), false);
+        e.thresholds.requirement_pass_rate = 7.0 / 9.0;
+        e.runs[0].secs = 87.353_123_456_789;
+        let result = &mut e.results[0];
+        result.pass_rate = 25.0 / 27.0;
+        result.requirements.insert("R1".into(), 8.0 / 9.0);
+        result.p95_secs = e.runs[0].secs;
+        result.attempts = 28.0 / 27.0;
+        result.judge_score = Some(4.833333333333333);
+        e.sign("alice", &f.owner);
+        let signed = e.signed_bytes();
+
+        f.store.save_evaluation(&e).unwrap();
+        let kept = f.store.evaluation(&e.id).unwrap().unwrap();
+        kept.verify().unwrap();
+        assert_eq!(kept.signed_bytes(), signed);
+        assert!(kept.markdown().contains("): verified."));
+        f.release(&kept.id, None).unwrap();
+    }
+
+    #[test]
     fn ids_name_their_agent_and_estimates_count_every_call() {
         let when = DateTime::parse_from_rfc3339("2026-11-24T09:15:07Z")
             .unwrap()

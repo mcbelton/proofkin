@@ -3881,6 +3881,25 @@
       ]
     },
     {
+      "id": "FLOAT-1",
+      "area": "agent-factory",
+      "claim": "A passed evaluation with a 25/27 pass rate and a 4.833333333333333 judge score reproduces its exact signed bytes after the store saves and reads it (#3497). The signature verifies, the Markdown report says so, the API returns verified: true for a non-round pass rate, and release accepts the evaluation.",
+      "tests": [
+        "lib::factory::report::a_signed_report_survives_a_float_round_trip_through_the_store",
+        "factory_api::owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_ui"
+      ]
+    },
+    {
+      "id": "FLOAT-2",
+      "area": "integrity",
+      "claim": "Reading saved JSON with non-round decimals preserves a factory proposal's draft and rebuilt blueprint hashes, a Work IQ change's digest and a chat MCP call's argument-bound digest (#3497).",
+      "tests": [
+        "lib::factory::improve::a_proposals_draft_and_build_hashes_survive_a_float_round_trip",
+        "lib::workiq::changes::a_change_digest_survives_a_float_round_trip_in_the_body",
+        "lib::chat_tools::an_mcp_calls_digest_survives_a_float_round_trip_in_its_arguments"
+      ]
+    },
+    {
       "id": "FAC-14",
       "area": "agent-factory",
       "claim": "A case's judge rubric is scored by a model of another family than the model that answered (another provider when a family isn't known), from those the profile allows: read-only in an empty folder with no tools, with the task and the answer inside the external-content envelope after the standing rule, so an answer can't close its envelope or set its score. It scores 3 times and the median counts; a call that gives no score is left out, and with no judge to be had the rubric goes unscored. Scores are reported and never decide whether a run passes: a 5 doesn't pass a run whose deterministic expectation failed (AC-13, TM-4).",

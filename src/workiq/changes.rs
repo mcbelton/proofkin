@@ -811,6 +811,19 @@ mod tests {
     }
 
     #[test]
+    fn a_change_digest_survives_a_float_round_trip_in_the_body() {
+        let changes = [Change {
+            tool: "create_entity".into(),
+            path: "/me/events".into(),
+            body: Some(json!({"location": {"coordinates": {"latitude": 25.0 / 27.0}}})),
+            if_match: None,
+        }];
+        let saved = serde_json::to_vec(&changes).unwrap();
+        let kept: Vec<Change> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(digest(&kept), digest(&changes));
+    }
+
+    #[test]
     fn a_sign_off_shows_a_mails_people_subject_and_first_lines_and_other_changes_bodies() {
         let changes = proposed(&block(&[MAIL, UPDATE])).unwrap().unwrap();
         let text = preview("draft", "send", &changes);
