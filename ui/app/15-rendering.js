@@ -671,129 +671,195 @@ function renderPeers() {
 }
 
 /** The connected peers in the peers pane, each in its machine's column once peers report
- * machines: drawn while the list shows, else once it shows again (#2332). */
+ * machines: drawn while the list shows, else once it shows again (#2332). Each peer's card and
+ * each machine's heading is kept by its key and drawn again only once what it says changed
+ * (#3184): a change to one peer draws no other card, and the focus and the scroll stay. */
 function drawPeerList() {
   const list = $("#peer-list");
   if (deferWhileHidden(list, drawPeerList)) return;
-  list.replaceChildren();
-  if (!state.peers.length) {
-    list.append(el("li", { class: "empty" },
-      state.trusted.length
-        ? "Waiting for allowlisted peers to come online…"
-        : el("span", {}, "No peers yet. ", el("a", { href: "#settings/peers", text: "Add a peer" }), " to the allowlist and share your ticket.")));
-  }
   // This boss's name, once the page's state has it.
   const boss = state.me?.name;
+  const day = stampDay();
+  const items = [];
+  if (!state.peers.length) {
+    const trusted = state.trusted.length > 0;
+    items.push({ key: "empty", says: String(trusted), draw: () => peerListEmpty(trusted) });
+  }
   // Peers go in the list, or in their machine's column once peers report machines.
-  let into = list;
+  let column = null;
   for (const row of peerRows(state.peers, state.machineHistory, state.machineHistoryNow)) {
-    // A machine's column (#1240): its heading row, then the peers on it. In the pane's full
-    // view the columns stand side by side.
-    if (!row.peer) {
-      const mine = row.id && row.id === state.me?.machine ? `Same machine as ${state.me.name} (this agent)` : null;
-      into = el("ul", { class: "list machine-peers", "aria-label": row.title }, machineGroupRow(row, mine));
-      list.append(el("li", { class: "machine-column" }, into));
+    if (row.peer) {
+      const p = row.peer;
+      (column ? column.rows : items).push({ key: `peer:${p.id}`, says: peerCardSays(p, boss, day), draw: () => peerCard(p, boss) });
       continue;
     }
-    const p = row.peer;
-    const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
-    const about = [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null]
-      .filter(Boolean).join(" · ");
-    const actions = [
-      peerAvailabilityMenu(p),
-      p.can_control && p.paused ? peerPauseButton(p, true) : null,
-      p.can_control && p.control_scope?.limits !== false ? peerLimitsButton(p) : null,
-      p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
-      // Its plan steps move elsewhere at once, when its machine must go away (#1309).
-      typeof movePeerStepsButton === "function" ? movePeerStepsButton(p) : null,
-      p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
-        type: "button", class: "btn small",
-        ...drawnBusy(peerUpgradePending.has(p.id)), disabled: !peerUpgradePending.has(p.id) && !!p.upgrade_status,
-        onclick: () => requestPeerUpgrade(p),
-      }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
-      // Upgrade now: what proofkin --upgrade does on it, for a peer that lets this boss
-      // control it.
-      p.older_than_boss && p.upgrade_requests && p.can_control && !p.availability?.standby
-        && !p.upgrade_wait?.installing && !p.upgrade_wait?.now ? el("button", {
-          type: "button", class: "btn small danger",
-          title: "Stop the tasks it runs for peers, install this boss's release and restart it",
-          ...drawnBusy(peerUpgradePending.has(p.id)),
-          onclick: () => requestPeerUpgrade(p, true),
-        }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
-      peerRenameButton(p),
-    ].filter(Boolean);
-    const upgradeWait = peerUpgradeWaitText(p);
-    const modelRefused = peerModelRefused(p);
-    const away = usualAbsencesWords(peerUsualAbsences(p.id));
-    // Compact: its name and what it's doing, then its version and status. What it is, its
-    // machine, its footprint, hints and actions open with Details.
-    const open = peerDetailsOpen.has(p.id);
-    const detailsId = `peer-details-${p.id}`;
-    into.append(el("li", { class: "peer" },
-      avatar({ id: p.id }, !p.availability?.standby),
-      el("div", { class: "who" },
-        el("span", { class: "peer-head" },
-          peerNameNode(p.name, { class: "name", title: p.name }),
-          machineMark(p.machine?.id, sameMachineAs(p.machine?.id, p.id)),
-          loadBadge(p),
-          peerReviewsBadge(p),
-          peerApprovesBadge(p),
-          peerDetailsToggle(p, detailsId, open)),
-        el("span", { class: "peer-meta" },
-          p.version ? `Proofkin v${p.version}` : "Version not reported",
-          p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
-          modelRefused ? el("span", {
-            class: "warn-text peer-model-refused",
-            title: "Details say since when, in its provider's words, and what to check",
-            text: ` · ${modelRefused}`,
-          }) : null,
-          peerOwnerNode(p),
-          upgradeWait ? el("span", {
-            class: p.upgrade_wait.draining ? "warn-text" : null,
-            title: p.upgrade_wait.draining
-              ? "No new squad, #any or fallback steps go to it until it upgrades; steps named for it and the work it has go on"
-              : null,
-            "data-upgrade-wait": p.id,
-            text: upgradeWaitWords(upgradeWait, false),
-          }) : null,
-          p.availability?.service ? el("span", {
-            title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
-            text: " · restarts on its own",
-          }) : null,
-          // When it is usually away, learned from when it connected and went away (#1943).
-          away ? el("span", { class: "peer-absences", title: away.title, text: ` · usually ${away.list}` }) : null),
-        el("div", { class: "peer-details", id: detailsId, hidden: !open },
-          el("span", { class: "peer-id" }, "Endpoint id ",
-            el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
-          el("span", { class: "sub" },
-            p.capabilities.length
-              ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
-              : el("span", { class: "badge neutral", text: "no providers" })),
-          about ? el("span", { class: "peer-about", text: about }) : null,
-          p.role ? peerDescription(p) : null,
-          // Whether its machine is company-managed, and its Dev Box (#2311, #886).
-          peerDeviceNode(p),
-          machineLine(p),
-          peerToolchainWarnings(p),
-          peerGithubWarnings(p),
-          peerModelWarnings(p),
-          peerHousekeeping(p),
-          p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
-            ? "Upgrading when idle" : "Installing upgrade" }) : null,
-          p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
-            p.upgrade_requests
-              ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
-                boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
-                  : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
-                el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
-                boss ? "." : ", with this boss's name for BOSS."]
-              : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
-            : null,
-          actions.length ? el("div", { class: "peer-actions" }, actions) : null,
-          peerControlHint(p, boss)),
-        peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
-          text: peerUpgradeErrors.get(p.id) }) : null)));
+    // A machine's column (#1240): its heading row, then the peers on it. In the pane's full
+    // view the columns stand side by side.
+    const mine = row.id && row.id === state.me?.machine ? `Same machine as ${state.me.name} (this agent)` : null;
+    const says = JSON.stringify([{ ...row, peers: row.peers.map((p) => p.id) }, mine, day]);
+    column = { key: `machine:${row.id ?? ""}`, title: row.title, rows: [{ key: "machine", says, draw: () => machineGroupRow(row, mine) }] };
+    items.push(column);
   }
+  drawPeerItems(list, items);
+}
+
+/** What the connected peers list says while no peer is connected. */
+function peerListEmpty(trusted) {
+  return el("li", { class: "empty" },
+    trusted
+      ? "Waiting for allowlisted peers to come online…"
+      : el("span", {}, "No peers yet. ", el("a", { href: "#settings/peers", text: "Add a peer" }), " to the allowlist and share your ticket."));
+}
+
+/** Draws `items` into list `list` by their keys (reconcileList): each `{ key, says, draw }` is
+ * drawn by `draw()`, and kept while it `says` the same; a machine's column, `{ key, title,
+ * rows }`, holds its own rows, drawn so in turn. */
+function drawPeerItems(list, items) {
+  const draw = (item) => {
+    if (!item.rows) {
+      const node = item.draw();
+      node.rowSays = item.says;
+      return node;
+    }
+    const into = el("ul", { class: "list machine-peers", "aria-label": item.title });
+    drawPeerItems(into, item.rows);
+    return el("li", { class: "machine-column" }, into);
+  };
+  reconcileList(list, items, {
+    key: (item) => item.key,
+    create: draw,
+    update: (old, item) => {
+      if (!item.rows) return old.rowSays === item.says ? old : draw(item);
+      // Only a machine's column has a key of its kind: its list is its first child.
+      const into = old.firstElementChild;
+      if (into.getAttribute("aria-label") !== item.title) into.setAttribute("aria-label", item.title);
+      drawPeerItems(into, item.rows);
+      return old;
+    },
+  });
+}
+
+/** Everything connected peer `p`'s card shows and does (peerCard), as one string: the card is
+ * drawn again once it changes (#3184). Besides the peer's own record, what the page holds of it
+ * (its details or description open, a request it sends, its error), how busy it is with this
+ * agent's tasks, who shares its machine, when it is usually away, its plan steps here, the day
+ * its times are said from (`day`, stampDay) and whether the times its warnings name are past. */
+function peerCardSays(p, boss, day) {
+  const now = Date.now();
+  const control = `peer-control-${p.id}`;
+  const machine = p.machine?.id;
+  const steps = typeof peerSteps === "function" ? peerSteps(p.name).map((t) => [t.id, t.status, stepMovable(t), stepStarted(t)]) : null;
+  return JSON.stringify([
+    p, boss, day, peerShown(p.name), agentMark(p.id), state.me?.machine ?? null,
+    peerDetailsOpen.has(p.id), peerDescriptionsOpen.has(p.id), peerUpgradePending.has(p.id), peerUpgradeErrors.get(p.id) ?? null,
+    peerPausePending.has(p.id), availabilityPending.has(control), availabilityErrors.get(control) ?? null,
+    peerState(p, state.tasks ?? []), sameMachineAs(machine, p.id),
+    machine ? state.peers.filter((o) => o.id !== p.id && o.machine?.id === machine).map((o) => o.name) : [],
+    peerUsualAbsences(p.id), steps,
+    (p.github_warnings ?? []).map((w) => w.again_at_ms != null && w.again_at_ms > now),
+    (p.model_warnings ?? []).map((w) => (w.skipped_until_ms ?? 0) > now),
+  ]);
+}
+
+/** Connected peer `p`'s card in the peers pane, `boss` this boss's name. */
+function peerCard(p, boss) {
+  const canAskForUpgrade = p.upgrade_requests && p.can_upgrade;
+  const about = [p.owner ? `Digital worker of ${p.owner}` : null, p.agent ? `runs ${p.agent}` : null]
+    .filter(Boolean).join(" · ");
+  const actions = [
+    peerAvailabilityMenu(p),
+    p.can_control && p.paused ? peerPauseButton(p, true) : null,
+    p.can_control && p.control_scope?.limits !== false ? peerLimitsButton(p) : null,
+    p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
+    // Its plan steps move elsewhere at once, when its machine must go away (#1309).
+    typeof movePeerStepsButton === "function" ? movePeerStepsButton(p) : null,
+    p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
+      type: "button", class: "btn small",
+      ...drawnBusy(peerUpgradePending.has(p.id)), disabled: !peerUpgradePending.has(p.id) && !!p.upgrade_status,
+      onclick: () => requestPeerUpgrade(p),
+    }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
+    // Upgrade now: what proofkin --upgrade does on it, for a peer that lets this boss
+    // control it.
+    p.older_than_boss && p.upgrade_requests && p.can_control && !p.availability?.standby
+      && !p.upgrade_wait?.installing && !p.upgrade_wait?.now ? el("button", {
+        type: "button", class: "btn small danger",
+        title: "Stop the tasks it runs for peers, install this boss's release and restart it",
+        ...drawnBusy(peerUpgradePending.has(p.id)),
+        onclick: () => requestPeerUpgrade(p, true),
+      }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
+    peerRenameButton(p),
+  ].filter(Boolean);
+  const upgradeWait = peerUpgradeWaitText(p);
+  const modelRefused = peerModelRefused(p);
+  const away = usualAbsencesWords(peerUsualAbsences(p.id));
+  // Compact: its name and what it's doing, then its version and status. What it is, its
+  // machine, its footprint, hints and actions open with Details.
+  const open = peerDetailsOpen.has(p.id);
+  const detailsId = `peer-details-${p.id}`;
+  return el("li", { class: "peer" },
+    avatar({ id: p.id }, !p.availability?.standby),
+    el("div", { class: "who" },
+      el("span", { class: "peer-head" },
+        peerNameNode(p.name, { class: "name", title: p.name }),
+        machineMark(p.machine?.id, sameMachineAs(p.machine?.id, p.id)),
+        loadBadge(p),
+        peerReviewsBadge(p),
+        peerApprovesBadge(p),
+        peerDetailsToggle(p, detailsId, open)),
+      el("span", { class: "peer-meta" },
+        p.version ? `Proofkin v${p.version}` : "Version not reported",
+        p.older_than_boss ? el("span", { class: "warn-text", text: " · older than this boss" }) : null,
+        modelRefused ? el("span", {
+          class: "warn-text peer-model-refused",
+          title: "Details say since when, in its provider's words, and what to check",
+          text: ` · ${modelRefused}`,
+        }) : null,
+        peerOwnerNode(p),
+        upgradeWait ? el("span", {
+          class: p.upgrade_wait.draining ? "warn-text" : null,
+          title: p.upgrade_wait.draining
+            ? "No new squad, #any or fallback steps go to it until it upgrades; steps named for it and the work it has go on"
+            : null,
+          "data-upgrade-wait": p.id,
+          text: upgradeWaitWords(upgradeWait, false),
+        }) : null,
+        p.availability?.service ? el("span", {
+          title: "A sign-in service on its machine restarts its agent after a failure or an upgrade",
+          text: " · restarts on its own",
+        }) : null,
+        // When it is usually away, learned from when it connected and went away (#1943).
+        away ? el("span", { class: "peer-absences", title: away.title, text: ` · usually ${away.list}` }) : null),
+      el("div", { class: "peer-details", id: detailsId, hidden: !open },
+        el("span", { class: "peer-id" }, "Endpoint id ",
+          el("span", { class: "mono", text: p.short, title: `Endpoint id ${p.id}` })),
+        el("span", { class: "sub" },
+          p.capabilities.length
+            ? p.capabilities.map((c) => el("span", { class: "badge", text: providerLabel(c) }))
+            : el("span", { class: "badge neutral", text: "no providers" })),
+        about ? el("span", { class: "peer-about", text: about }) : null,
+        p.role ? peerDescription(p) : null,
+        // Whether its machine is company-managed, and its Dev Box (#2311, #886).
+        peerDeviceNode(p),
+        machineLine(p),
+        peerToolchainWarnings(p),
+        peerGithubWarnings(p),
+        peerModelWarnings(p),
+        peerHousekeeping(p),
+        p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
+          ? "Upgrading when idle" : "Installing upgrade" }) : null,
+        p.older_than_boss && !canAskForUpgrade ? el("span", { class: "peer-about" },
+          p.upgrade_requests
+            ? ["If its web UI has the setting, open Allowlist → Change… for this boss. ",
+              boss ? `Turn on “Let ${boss} upgrade this agent” and save. Or, on its machine, run `
+                : "Turn on the setting that lets this boss upgrade the agent and save. Or, on its machine, run ",
+              el("code", { text: `proofkin peers upgrades ${boss ?? "BOSS"} on` }),
+              boss ? "." : ", with this boss's name for BOSS."]
+            : ["Run ", el("code", { text: "proofkin --upgrade" }), " on this peer, then restart its agent."])
+          : null,
+        actions.length ? el("div", { class: "peer-actions" }, actions) : null,
+        peerControlHint(p, boss)),
+      peerUpgradeErrors.has(p.id) ? el("span", { class: "form-error", role: "alert",
+        text: peerUpgradeErrors.get(p.id) }) : null));
 }
 
 /** Settings' allowlist: each peer that may connect, connected or offline, with what it may do
@@ -2195,42 +2261,93 @@ function setFeedShow(show) {
     b.setAttribute("aria-checked", String(b.dataset.feedShow === show));
     b.tabIndex = b.dataset.feedShow === show ? 0 : -1;
   }
-  renderFeed();
+  renderFeed({ bottom: true });
 }
 
-function renderFeed() {
+/** How many of the feed's items it draws at first, and how many more each Show more draws of
+ * those the page holds already (#3184), before it reads earlier ones from the agent. */
+const FEED_PAGE = 100;
+
+/** What the feed drew (#3184): how many of its newest items it draws (`shown`), and each item's
+ * element by its key, with what it was drawn from (sig, and the names and links of `ctx`), so a
+ * redraw keeps the element of an item that didn't change. */
+function feedView() {
+  feedView.state ??= { shown: FEED_PAGE, rows: new Map() };
+  return feedView.state;
+}
+
+/** An item's key in the feed: its id. */
+function feedKey(item, i) {
+  return item.id == null ? `at:${i}` : `id:${item.id}`;
+}
+
+/** What every item's element depends on beyond the item itself: the peers it offers to
+ * allowlist or ignore, the names it shows, the day (stamp's words change with it), and, with
+ * `chats`, the names and links a message's text shows. */
+function feedContext(chats) {
+  const refs = chats ? chatRefsKey(chatRefs()) : "";
+  return JSON.stringify([refs, state.trusted ?? [], state.ignored ?? [], state.peerNames ?? null, new Date().toDateString()]);
+}
+
+/** Draws the feed (#3184): its newest `shown` items the filter shows, oldest first, each item's
+ * element kept while it is as it was; Show more atop while the page or the agent holds earlier
+ * ones; and below them, the first steps or why it is empty. With `bottom`, or when it was at its
+ * bottom, it scrolls to its bottom; else the owner's place stays put. `keepStart` keeps the first
+ * steps' element as it is. */
+function renderFeed({ bottom = false, keepStart = false } = {}) {
   const feed = $("#feed");
-  feed.replaceChildren();
+  const view = feedView();
+  const atBottom = bottom || !(feed.scrollHeight > feed.scrollTop + feed.clientHeight + 80);
+  const items = state.feed.filter(feedShows);
+  const from = Math.max(0, items.length - view.shown);
+  const ctx = feedContext(items.slice(from).some((item) => item.kind === "chat"));
+  const kept = new Map();
+  const drawn = items.slice(from).map((item, i) => {
+    const key = feedKey(item, from + i);
+    const sig = JSON.stringify(item);
+    const hit = view.rows.get(key);
+    const node = hit && hit.sig === sig && hit.ctx === ctx ? hit.node : feedNode(item);
+    kept.set(key, { sig, ctx, node });
+    return { key, node };
+  });
+  view.rows = kept;
+  const parts = [];
   // The page has the feed's newest page (#3182): the earlier items come on Show more, or as
   // the feed is scrolled to its top.
-  if (state.feedNext) feed.append(feedMoreRow());
-  for (const item of state.feed) if (feedShows(item)) feed.append(feedNode(item));
+  if (from > 0 || state.feedNext) parts.push({ key: "more", node: null, make: feedMoreRow });
+  parts.push(...drawn);
   // A new agent's first steps (nobody on its allowlist yet, whatever else happened);
   // else, until something happens beyond this agent's own notices, what will show up
   // here. Below those notices, never instead of them.
   const start = getStartedNode();
   if (start) {
-    feed.append(start);
+    parts.push({ key: "start", node: start, keep: keepStart });
   } else if (feedShow === "chat" && !state.feed.some((i) => i.kind === "chat")) {
-    feed.append(el("div", { class: "feed-empty" },
+    parts.push({ key: "empty", node: el("div", { class: "feed-empty" },
       icon(ICONS.peers),
       el("h2", { text: "No messages yet" }),
-      el("p", { text: "Messages from you and your peers show up here. All shows the activity too." })));
+      el("p", { text: "Messages from you and your peers show up here. All shows the activity too." })) });
   } else if (feedShow === "activity" && !state.feed.some((i) => i.kind !== "chat")) {
-    feed.append(el("div", { class: "feed-empty" },
+    parts.push({ key: "empty", node: el("div", { class: "feed-empty" },
       icon(ICONS.peers),
       el("h2", { text: "No activity yet" }),
-      el("p", { text: "Peers joining and leaving, plans and their results show up here." })));
+      el("p", { text: "Peers joining and leaving, plans and their results show up here." })) });
   } else if (!state.feed.some((i) => i.kind === "chat" || i.level !== "info")) {
-    feed.append(el("div", { class: "feed-empty" },
+    parts.push({ key: "empty", node: el("div", { class: "feed-empty" },
       icon(ICONS.peers),
       el("h2", { text: "No messages yet" }),
-      el("p", { text: "Messages, peers joining and leaving, and tasks from peers show up here." })));
+      el("p", { text: "Messages, peers joining and leaving, and tasks from peers show up here." })) });
   }
-  feed.scrollTop = feed.scrollHeight;
+  reconcileList(feed, parts, {
+    key: (p) => p.key,
+    create: (p) => p.node ?? p.make(),
+    // Show more keeps its row, busy or saying why its read failed.
+    update: (old, p) => (p.key === "more" || p.keep ? old : p.node),
+  });
+  if (atBottom) feed.scrollTop = feed.scrollHeight;
 }
 
-/** The row atop the feed that reads its earlier items: its button, and where a failed read
+/** The row atop the feed that draws its earlier items: its button, and where a failed read
  * says why. */
 function feedMoreRow() {
   const button = el("button", { type: "button", class: "btn small feed-more", text: "Show more" });
@@ -2239,11 +2356,24 @@ function feedMoreRow() {
     el("p", { class: "form-error feed-more-error", role: "alert" }));
 }
 
-/** Reads the feed's page before the items it shows (#3182), GET /api/feed with the cursor the
- * last page gave, and puts them above, keeping the place the owner was reading. Once at a time:
- * while it reads, the button is busy (#2670) and says so. */
+/** Show more atop the feed: draws FEED_PAGE more of the earlier items the page holds (#3184),
+ * else reads the feed's page before the items it holds (#3182), GET /api/feed with the cursor the
+ * last page gave, and puts them above; either way keeping the place the owner was reading. Once
+ * at a time: while it reads, the button is busy (#2670) and says so. */
 async function loadEarlierFeed() {
   const feed = $("#feed");
+  const view = feedView();
+  const items = state.feed.filter(feedShows);
+  const keepPlace = () => {
+    const below = feed.scrollHeight - feed.scrollTop;
+    renderFeed();
+    feed.scrollTop = feed.scrollHeight - below;
+  };
+  if (items.length > view.shown) {
+    view.shown += FEED_PAGE;
+    keepPlace();
+    return;
+  }
   const cursor = state.feedNext;
   const button = feed.querySelector(".feed-more");
   if (!cursor || !button || buttonBusy(button)) return;
@@ -2259,12 +2389,8 @@ async function loadEarlierFeed() {
       .reverse();
     state.feed = [...earlier, ...state.feed];
     state.feedNext = page?.next ?? null;
-    const row = feed.querySelector(".feed-more-row");
-    const below = feed.scrollHeight - feed.scrollTop;
-    const nodes = earlier.filter(feedShows).map(feedNode);
-    if (state.feedNext) row.after(...nodes);
-    else row.replaceWith(...nodes);
-    feed.scrollTop = feed.scrollHeight - below;
+    view.shown = Math.min(view.shown, items.length) + earlier.filter(feedShows).length;
+    keepPlace();
   } catch (err) {
     error.textContent = `Couldn't read the earlier activity: ${err.message}`;
   } finally {
@@ -2272,19 +2398,16 @@ async function loadEarlierFeed() {
   }
 }
 
+/** A new item at the feed's bottom: shown at once, the feed following it while it was at its
+ * bottom (or it is the owner's own message); else the place the owner reads stays put, and the
+ * items drawn stay drawn. */
 function appendFeed(item) {
   if (state.ignored.includes(item.peer)) return;
   state.feed.push(item);
   if (!feedShows(item)) return;
   const feed = $("#feed");
-  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
-  const placeholder = feed.querySelector(".feed-empty, .get-started");
-  if (placeholder?.classList.contains("feed-empty")) {
-    renderFeed();
-    return;
-  }
-  if (placeholder) feed.insertBefore(feedNode(item), placeholder);
-  else feed.append(feedNode(item));
-  if (nearBottom || item.self) feed.scrollTop = feed.scrollHeight;
+  const nearBottom = !(feed.scrollHeight > feed.scrollTop + feed.clientHeight + 80);
+  if (!nearBottom && !item.self) feedView().shown += 1;
+  renderFeed({ bottom: nearBottom || Boolean(item.self), keepStart: true });
 }
 

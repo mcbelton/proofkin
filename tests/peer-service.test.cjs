@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const { loadApp, slice } = require("./app-loader.cjs");
+const { loadApp, plainReconcile, slice } = require("./app-loader.cjs");
 
 const element = () => ({
   children: [], dataset: {},
@@ -28,6 +28,8 @@ const { renderPeers, renderMe } = vm.runInContext(
     deferWhileMenuOpen: () => false, renderMeAvatar() {}, providerLabel: (p) => p,
     hideResolvedRefusals() {}, renderTaskOptions() {}, syncEditorModels() {},
     peerUpgradeErrors: new Map(), savingPause: false, changeAgentPause() {},
+    peerUpgradePending: new Set(), peerPausePending: new Set(), peerDescriptionsOpen: new Set(),
+    availabilityPending: new Set(), availabilityErrors: new Map(), reconcileList: plainReconcile,
     peerUpgradeWaitText: () => null,
   }),
 );

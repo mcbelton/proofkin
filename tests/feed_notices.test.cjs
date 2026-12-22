@@ -5,16 +5,40 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, slice } = require("./app-loader.cjs");
 
+// The feed and its nodes, with what a keyed list (reconcileList, #3184) moves them by.
+function detach(node) {
+  const at = node.parent ? node.parent.children.indexOf(node) : -1;
+  if (at >= 0) node.parent.children.splice(at, 1);
+  node.parent = null;
+}
+function insert(parent, at, node) {
+  detach(node);
+  node.parent = parent;
+  parent.children.splice(at, 0, node);
+}
 const el = (tag, attrs = {}, ...children) => ({
   tag, attrs, children: children.flat().filter((c) => c != null && c !== false),
   replaceChildren(...nodes) { this.children = nodes; },
   setAttribute(name, value) { this.attrs[name] = value; },
+  getAttribute(name) { return this.attrs[name] ?? null; },
+  addEventListener(type, fn) { this.attrs[`on${type}`] = fn; },
+  remove() { detach(this); },
+  after(node) { insert(this.parent, this.parent.children.indexOf(this) + 1, node); },
+  get nextElementSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; },
 });
 const text = (n) => typeof n === "string" ? n : n.textContent ?? (n.attrs.text ?? "") + n.children.map(text).join("");
 const opened = [];
 const stored = new Map();
 const avatarsDrawn = [];
-const feed = { children: [], append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; }, querySelector: () => null };
+const feed = {
+  children: [],
+  append(...nodes) { for (const node of nodes) insert(this, this.children.length, node); },
+  prepend(node) { insert(this, 0, node); },
+  get firstElementChild() { return this.children[0] ?? null; },
+  contains(node) { return this.children.includes(node); },
+  replaceChildren() { this.children = []; },
+  querySelector: () => null,
+};
 const context = Object.assign(loadApp({}), {
   el, stamp: () => "now", state: { feed: [], ignored: [] },
   externalLink: (href, label, name) => el("a", { href, "aria-label": `${name} (opens a new tab)` }, label),
@@ -25,10 +49,10 @@ const context = Object.assign(loadApp({}), {
   avatar: (who) => { avatarsDrawn.push(JSON.stringify(who)); return null; },
   keepAwakeAction: () => null, resolvedRefusal: () => true, refusalActions: () => null,
   // A message's bubble (tests/chat_markdown.test.cjs renders it for real).
-  markdownShown: { chat: (words) => el("div", { class: "bubble" }, words) }, chatRefs: () => ({}),
+  markdownShown: { chat: (words) => el("div", { class: "bubble" }, words) }, chatRefs: () => ({ mentions: new Map() }),
 });
 const page = vm.runInContext(
-  `${slice("function feedNode(", "// ---------- chat conversations ----------")};({ feedNode, feedParts, shortText, setFeedShow })`,
+  `${slice("function feedNode(", "// ---------- chat conversations ----------")};({ feedNode, feedParts, shortText, setFeedShow, renderFeed, appendFeed, loadEarlierFeed })`,
   context,
 );
 
@@ -105,4 +129,36 @@ assert.equal(sender({ from: "worker3 (boss)", from_id: "key-worker3", private: t
 assert.equal(sender({ from: "worker3" }), "worker3 · now");
 assert.equal(avatarsDrawn.pop(), JSON.stringify({ id: "key-worker3", key: "key-worker3" }));
 
-console.log("ok: feed notices link GitHub and runs, cut long text and filter messages and activity; chat avatars are the sender's");
+// A long feed draws its newest FEED_PAGE items (#3184), Show more atop. Drawn again, an item
+// that didn't change keeps its element, a changed one alone is drawn again, and a new one is
+// added at the bottom; Show more draws the earlier items the page holds, keeping the elements
+// drawn, before it reads any from the agent (the test's page has no api to read with).
+const joins = (from, to) => Array.from({ length: to - from }, (_, i) => ({
+  id: from + i, kind: "system", level: "join", text: `peer-${from + i} connected`, ts: from + i,
+}));
+const keyOf = (node) => node.attrs["data-key"];
+const drawnRows = () => new Map(feed.children.filter((n) => keyOf(n).startsWith("id:")).map((n) => [keyOf(n), n]));
+context.state.feed = joins(1, 151);
+context.state.feedNext = null;
+page.setFeedShow("all");
+assert.equal(keyOf(feed.children[0]), "more");
+let rows = drawnRows();
+assert.deepEqual([rows.size, [...rows.keys()][0], [...rows.keys()].at(-1)], [100, "id:51", "id:150"]);
+page.appendFeed(joins(151, 152)[0]);
+const appended = drawnRows();
+assert.deepEqual([appended.size, [...appended.keys()].at(-1)], [100, "id:151"]);
+assert.ok([...appended].every(([key, node]) => key === "id:151" || rows.get(key) === node), "the rows drawn keep their elements");
+context.state.feed[140] = { ...context.state.feed[140], text: "peer-141 reconnected" };
+page.renderFeed();
+rows = drawnRows();
+assert.deepEqual([...rows].filter(([key, node]) => appended.get(key) !== node).map(([key]) => key), ["id:141"]);
+page.loadEarlierFeed().then(() => {
+  const all = drawnRows();
+  assert.equal(all.size, 151);
+  assert.notEqual(keyOf(feed.children[0]), "more", "nothing earlier is left");
+  assert.ok([...rows].every(([key, node]) => all.get(key) === node), "Show more keeps the rows drawn");
+  console.log("ok: feed notices link GitHub and runs, cut long text and filter messages and activity; chat avatars are the sender's; a long feed draws a page and keeps unchanged rows");
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

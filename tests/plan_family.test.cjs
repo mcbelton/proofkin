@@ -142,6 +142,8 @@ const axeWords = (text) => String(text ?? "").toLowerCase()
 function show(fixture, more = {}) {
   Object.assign(sandbox.state, { autoResumes: [], ...fixture, ...more });
   sandbox.renderTasks();
+  // A closed plan's steps are drawn as its Steps list opens (#3184): these cases read them.
+  for (const steps of list.querySelectorAll("details.plan-steps")) steps.drawSteps?.();
 }
 
 async function cardCases() {

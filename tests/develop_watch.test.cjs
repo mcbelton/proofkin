@@ -416,9 +416,8 @@ async function whatItDidListsEachChangeWithItsLink() {
 
 async function theUpkeepToolsAskAsTheOtherChangesDo() {
   sandbox.state.tasks = [{ id: 31, plan: 7, step: "build", status: "waiting" }];
-  const card = new Element("li");
-  card.setAttribute("data-task", "31");
-  document.body.append(card);
+  // Its card isn't drawn (a closed plan's steps, or past a group's page, #3184): Show it in
+  // Tasks is offered all the same, and draws it.
   const asking = (id, tool, args, more = {}) => ({
     role: "lead", text: "", at_ms: 100, approval: { id, tool, arguments: args, summary: "", state: "waiting", ...more },
   });

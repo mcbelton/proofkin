@@ -148,7 +148,7 @@ function liveRelease(part = null) {
     liveHeard("feed");
   }
   if (parts.has("tasks")) {
-    renderTasks();
+    requestRedraw("tasks", { rows: true });
     syncAskTurns();
     liveHeard("tasks");
   }
@@ -291,13 +291,15 @@ async function loadState() {
     renderMe();
     if (delayedRefresh) showStreamDelayed();
     renderPlanDraftModels();
-    renderPeers();
+    // A whole new state draws at once, with any redraws asked for before it (#3184).
+    requestRedraw("peers");
     if (typeof renderProjects === "function") renderProjects();
     if (typeof startRender === "function") startRender();
     if (!paused) {
       renderFeed();
-      renderTasks();
+      requestRedraw("tasks");
     }
+    flushRedraws();
     // The Ask conversation's turns follow their tasks, paused or not.
     syncAskTurns(paused ? s.tasks : undefined);
     renderApprovals();
@@ -353,6 +355,8 @@ function settingReaders() {
  * Settings address waits for this first state before drawing the section. */
 function readSettings() {
   const reads = settingReaders();
+  // The stand-in's card a refresh reads again is drawn with the others of its frame (#3184).
+  if (reads.standin) reads.standin = () => loadStandinInfo({ live: true });
   const pending = Object.entries(reads).map(([key, read]) => settingRead(key, read));
   if (typeof settingsPage !== "undefined" && settingsPage.route.open) settingsShow();
   return Promise.all(pending);
@@ -645,7 +649,7 @@ function applyEvent(msg) {
   else if (msg.type === "task") {
     if (liveHold({ part: "tasks", task: msg.task, count: 1 })) syncAskTurn(msg.task);
     else {
-      upsertTask(msg.task);
+      upsertTask(msg.task, { live: true });
       liveHeard("tasks");
     }
   }
@@ -655,7 +659,7 @@ function applyEvent(msg) {
       syncAskTurns(msg.tasks);
     } else {
       state.tasks = msg.tasks;
-      renderTasks();
+      requestRedraw("tasks", { rows: true });
       syncAskTurns();
       liveHeard("tasks");
     }
@@ -706,7 +710,7 @@ function applyEvent(msg) {
   else if (msg.type === "collection") {
     if (msg.collection === "inbox" && msg.inbox_counts && msg.version > (keptHeard().get("inbox") ?? -1)) {
       state.inboxCounts = msg.inbox_counts;
-      renderNeedsYou();
+      requestRedraw("needs-you");
     }
     onCollectionEvent(msg);
     // While the Inbox's page is closed, Needs you reads what waits on you itself (#3523).
@@ -760,7 +764,7 @@ function applyEvent(msg) {
     state.machineHistoryNow = msg.now_ms ?? Date.now();
     // This agent's avatar: whether it is a boss, and who shares its machine, go by its peers.
     renderMeAvatar();
-    renderPeers();
+    requestRedraw("peers");
     renderSquads();
     if (typeof renderProjects === "function") renderProjects();
     if (typeof developRenderProjects === "function") developRenderProjects();
@@ -770,7 +774,7 @@ function applyEvent(msg) {
     if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
-    if (JSON.stringify(state.peerNames) !== names) renderTasks();
+    if (JSON.stringify(state.peerNames) !== names) requestRedraw("tasks");
   }
 }
 
@@ -836,9 +840,9 @@ function init() {
     b.setAttribute("aria-checked", String(b.dataset.feedShow === feedShow));
     b.tabIndex = b.dataset.feedShow === feedShow ? 0 : -1;
   }
-  // Scrolled to its top, the feed reads its earlier items (#3182), as Show more does.
+  // Scrolled to its top, the feed draws its earlier items (#3182, #3184), as Show more does.
   $("#feed").addEventListener("scroll", () => {
-    if (state.feedNext && $("#feed").scrollTop < 40) loadEarlierFeed();
+    if ($("#feed").scrollTop < 40 && $("#feed .feed-more")) loadEarlierFeed();
   }, { passive: true });
 
   $("#composer").addEventListener("submit", submitComposer);

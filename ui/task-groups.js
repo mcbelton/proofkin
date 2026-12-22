@@ -7,7 +7,10 @@
 // (queued, or waiting for plans, pull requests or a slot), then Ended (done, cancelled or
 // resumed), whose work that ended before today is in "Ended before today". A group shows its
 // count ("2 of 5" while filters or the find hide some) and collapses; what is collapsed is kept
-// per profile in the browser's storage, and "Ended before today" starts collapsed.
+// per profile in the browser's storage, and "Ended before today" starts collapsed. A group draws
+// a page of its cards, with Show more for the next, and a collapsed one draws none until it
+// expands; a live update draws again only the cards whose tasks changed, the others staying the
+// same elements (#3184).
 //
 // The section's toolbar (ui/pane-filter.js) filters by status, kind, the peers and squads the
 // work runs on, repository, priority, a pull request and a held merge, and sorts within each
@@ -112,6 +115,12 @@ function taskGroupToday(now) {
 function taskGroupItems(tasks, links = [], now = Date.now()) {
   const plans = planFamilies(tasks, links);
   const today = taskGroupToday(now);
+  const superseded = typeof state === "object" && state ? state.runSuperseded : null;
+  // What an item says is worked out again only once its tasks change (#3184): a live update
+  // changes one, and the list is drawn again many times a second.
+  const was = taskGroupItems.made ?? new Map();
+  const made = new Map();
+  const same = (a, b) => a.length === b.length && a.every((s, j) => s === b[j]);
   const items = [];
   const seen = new Set();
   for (let i = tasks.length - 1; i >= 0; i -= 1) {
@@ -128,6 +137,14 @@ function taskGroupItems(tasks, links = [], now = Date.now()) {
         key: `plan:${root}`, kind: "plan", id: root, task: null,
         steps: members.flatMap((id) => plans.get(id).steps), newest: planFamilyNewest(plans, root).steps,
       };
+    }
+    const before = was.get(item.key);
+    if (before && before.today === today && before.superseded === superseded
+      && same(before.item.steps, item.steps) && same(before.item.newest, item.newest)) {
+      item = { ...before.item, order: i };
+      made.set(item.key, { ...before, item });
+      items.push(item);
+      continue;
     }
     item.order = i;
     item.group = taskGroupOf(item.newest);
@@ -147,8 +164,10 @@ function taskGroupItems(tasks, links = [], now = Date.now()) {
     ].filter(Boolean);
     item.total = item.newest.length;
     item.done = item.newest.filter((s) => s.status === "done").length;
+    made.set(item.key, { today, superseded, item });
     items.push(item);
   }
+  taskGroupItems.made = made;
   return items;
 }
 
@@ -284,7 +303,8 @@ function taskGroupsSave(storage, key, saved) {
 }
 
 // ---------- the list ----------
-/** What the section was set up with: { win, storage, profile, now } (tests give their own). */
+/** What the section was set up with: { win, storage, profile, now, page } (tests give their
+ * own; `page` how many cards a group draws at a time, TASK_GROUP_PAGE when not given). */
 let taskGroupsOptions = {};
 /** The toolbar, once made; which groups are collapsed; the keys shown while some are hidden. */
 let taskGroupsToolbar = null;
@@ -294,14 +314,23 @@ let taskGroupsShownKeys = null;
 let taskGroupsDrawn = null;
 /** The card the note over the list says the filters or the find hide, by key, or null. */
 let taskGroupsHiddenKey = null;
+/** Whether the find was on as the list was last drawn: a card then draws what it holds closed. */
+let taskGroupsFinding = false;
 
-/** Sets the section up with `options` (win, storage, profile, now), its toolbar made again. */
+/** Whether the find is on, as the list was last drawn (taskGroupsDraw): a card drawn then draws
+ * what it holds closed (its plan's steps) too, for the find to see and mark. */
+function taskGroupsFindOn() {
+  return taskGroupsFinding;
+}
+
+/** Sets the section up with `options` (win, storage, profile, now, page), its toolbar made again. */
 function taskGroupsInit(options = {}) {
   taskGroupsOptions = options;
   taskGroupsToolbar = null;
   taskGroupsSaved = null;
   taskGroupsShownKeys = null;
   taskGroupsDrawn = null;
+  taskGroupsFinding = false;
   taskGroupsNote(null);
 }
 
@@ -350,28 +379,61 @@ function taskGroupsToggle(id, button, inner) {
   inner.hidden = collapsed;
   taskGroupsSaved[id] = collapsed;
   taskGroupsSave(taskGroupsStorage(), taskGroupsStoreKey(), taskGroupsSaved);
+  // A collapsed group's cards weren't drawn (taskGroupFill): they are as it expands.
+  if (!collapsed && inner.windowOptions) windowList(inner, inner.windowItems, inner.windowOptions);
 }
 
-/** Group `g`'s item in the list: a heading with its toggle and count, then its cards, and a
- * placeholder when none of them is shown (`anyShown`: the find hides the others). */
-function taskGroupNode(g, count, cards, level, extra = null, anyShown = cards.length > 0) {
-  const collapsed = taskGroupCollapsed(taskGroupsSaved, g.id);
+/** Group `g`'s item in the list, empty: a heading (`level`) with its toggle and count, then its
+ * list, which taskGroupFill fills. */
+function taskGroupNode(g, level) {
   const listId = `task-group-${g.id}`;
-  const inner = el("ol", { class: "task-list task-group-list", id: listId }, cards,
-    anyShown || extra ? null : el("li", { class: "empty" }, "None shown: the filters or the find hide them."), extra);
-  inner.hidden = collapsed;
+  const inner = el("ol", { class: "task-list task-group-list", id: listId });
+  const count = el("span", { class: "count" });
   const toggle = el("button", {
-    type: "button", class: "task-group-toggle", "aria-expanded": String(!collapsed), "aria-controls": listId,
+    type: "button", class: "task-group-toggle", "aria-expanded": "true", "aria-controls": listId,
     "data-group-toggle": g.id, onclick: () => taskGroupsToggle(g.id, toggle, inner),
-  }, el("span", { class: "task-group-label", text: g.label }), " ", el("span", { class: "count", text: count }));
-  return el("li", { class: `task-group task-group-${g.id}`, "data-group": g.id, "data-find-group": g.id },
+  }, el("span", { class: "task-group-label", text: g.label }), " ", count);
+  const node = el("li", { class: `task-group task-group-${g.id}`, "data-group": g.id, "data-find-group": g.id },
     el(level, { class: "task-group-head" }, toggle), inner);
+  node.taskGroup = { inner, count, toggle, empty: null, earlier: null };
+  return node;
+}
+
+/** How many cards a group draws at first, and each Show more after: the rest wait (#3184). */
+const TASK_GROUP_PAGE = 4;
+
+/** Fills group `node` (taskGroupNode's) with `items`, drawn a page at a time (windowList), each
+ * card by `cardOf(item)`; all of them while the find is on (`all`), as it counts and marks what
+ * each says. A collapsed group draws none until it expands (taskGroupsToggle), but while the
+ * find is on. Its toggle says `count`; a placeholder says when none is shown (`anyShown`: the
+ * find hides the others), unless `extra` (a group inside it) follows. The cards drawn. */
+function taskGroupFill(node, g, count, items, cardOf, { extra = null, anyShown = items.length > 0, all = false } = {}) {
+  const parts = node.taskGroup;
+  const collapsed = taskGroupCollapsed(taskGroupsSaved, g.id);
+  parts.inner.hidden = collapsed;
+  parts.toggle.setAttribute("aria-expanded", String(!collapsed));
+  if (parts.count.textContent !== count) parts.count.textContent = count;
+  const placeholder = anyShown || extra ? null
+    : (parts.empty ??= el("li", { class: "empty" }, "None shown: the filters or the find hide them."));
+  // Drawn whole while the find was on, the group shows a page again once it is off.
+  if (parts.all && !all) parts.inner.windowShown = 0;
+  parts.all = all;
+  const options = {
+    key: (item) => item.key, create: cardOf, update: (_, item) => cardOf(item),
+    page: all ? Math.max(1, items.length) : taskGroupsOptions.page ?? TASK_GROUP_PAGE, noun: "cards", tail: [placeholder, extra],
+  };
+  if (!collapsed || all) return windowList(parts.inner, items, options);
+  reconcileList(parts.inner, [], options);
+  windowMore(parts.inner, items, options);
+  return [];
 }
 
 /** Draws `tasks` (with `links`, run_links) into `list` by group, each card made by
- * `cardOf(item)`, through the toolbar's filters and sort and the find on top; gives the focus
- * back to group `focused`'s toggle. { cards, shown }: the cards drawn, and the keys shown
- * while some are hidden (else null). */
+ * `cardOf(item)` (which may answer the card it made before), through the toolbar's filters and
+ * sort and the find on top. A group draws its first cards, with Show more for the rest; the
+ * groups and the cards kept stay the same elements, so the focus and the scroll stay where they
+ * are. `focused` is a group whose toggle had the focus, given it back. { cards, shown }: the
+ * cards drawn, and the keys shown while some are hidden (else null). */
 function taskGroupsDraw(list, tasks, links, cardOf, focused = null) {
   const now = taskGroupsOptions.now?.() ?? Date.now();
   if (!taskGroupsSaved) taskGroupsSaved = taskGroupsLoad(taskGroupsStorage(), taskGroupsStoreKey());
@@ -389,38 +451,53 @@ function taskGroupsDraw(list, tasks, links, cardOf, focused = null) {
   const query = typeof paneFindQuery === "function" ? paneFindQuery() : "";
   const parsed = typeof paneFindParse === "function" ? paneFindParse(query, now) : null;
   const finding = Boolean(parsed && paneFindActive(parsed));
-  const cards = [];
+  taskGroupsFinding = finding;
   const shown = new Set();
-  const nodes = new Map();
+  // While the find is on, every card is made, to see if it matches as the find bar marks it, so
+  // the counts below agree with what it shows; else every card the filters keep shows.
+  const made = new Map();
   for (const item of filtered) {
+    if (!finding) {
+      shown.add(item.key);
+      continue;
+    }
     const node = cardOf(item);
-    // As the find bar marks it, so the counts below agree with what it shows.
-    const miss = finding && !paneFindMatch(parsed, node.textContent, node.paneFind ?? null);
+    const miss = !paneFindMatch(parsed, node.textContent, node.paneFind ?? null);
     node.classList.toggle("pane-find-miss", miss);
     if (!miss) shown.add(item.key);
-    cards.push(node);
-    nodes.set(item.key, node);
+    made.set(item.key, node);
   }
+  const card = (item) => {
+    if (made.has(item.key)) return made.get(item.key);
+    const node = cardOf(item);
+    node.classList.toggle("pane-find-miss", false);
+    return node;
+  };
   const all = taskGroupSplit(items);
   const drawn = taskGroupSplit(filtered);
   const count = (ids) => taskGroupCount(
     ids.reduce((n, id) => n + drawn[id].filter((i) => shown.has(i.key)).length, 0),
     ids.reduce((n, id) => n + all[id].length, 0));
-  const groups = [];
-  for (const g of TASK_GROUPS) {
-    const ids = g.id === "ended" ? ["ended", "earlier"] : [g.id];
-    if (!ids.some((id) => all[id].length)) continue;
-    const own = drawn[g.id].map((i) => nodes.get(i.key));
-    const anyShown = (id) => drawn[id].some((i) => shown.has(i.key));
+  const anyShown = (id) => drawn[id].some((i) => shown.has(i.key));
+  const groups = TASK_GROUPS.filter((g) => (g.id === "ended" ? ["ended", "earlier"] : [g.id]).some((id) => all[id].length));
+  const nodes = reconcileList(list, groups, { key: (g) => g.id, create: (g) => taskGroupNode(g, "h3") });
+  const cards = [];
+  groups.forEach((g, i) => {
+    const node = nodes[i];
     // Ended holds what ended today, then the group of what ended before.
-    const earlier = g.id === "ended" && all.earlier.length
-      ? taskGroupNode(TASK_GROUP_EARLIER, count(["earlier"]), drawn.earlier.map((i) => nodes.get(i.key)), "h4", null,
-        anyShown("earlier"))
-      : null;
-    groups.push(taskGroupNode(g, count(ids), own, "h3", earlier, anyShown(g.id)));
+    let earlier = null;
+    if (g.id === "ended" && all.earlier.length) {
+      earlier = node.taskGroup.earlier ??= taskGroupNode(TASK_GROUP_EARLIER, "h4");
+      cards.push(...taskGroupFill(earlier, TASK_GROUP_EARLIER, count(["earlier"]), drawn.earlier, card,
+        { anyShown: anyShown("earlier"), all: finding }));
+    }
+    const ids = g.id === "ended" ? ["ended", "earlier"] : [g.id];
+    cards.push(...taskGroupFill(node, g, count(ids), drawn[g.id], card, { extra: earlier, anyShown: anyShown(g.id), all: finding }));
+  });
+  if (focused) {
+    const toggle = list.querySelector(`[data-group-toggle="${focused}"]`);
+    if (toggle && document.activeElement !== toggle) toggle.focus();
   }
-  list.append(...groups);
-  if (focused) list.querySelector(`[data-group-toggle="${focused}"]`)?.focus();
   const hiding = shown.size < items.length;
   taskGroupsShownKeys = hiding ? shown : null;
   taskGroupsDrawn = { items, shown };
@@ -464,13 +541,24 @@ function taskGroupsClearFor(key) {
   taskGroupsReveal(key);
 }
 
+/** Group `group`'s list drawn on to the card of item `key`, when it is past the cards drawn. */
+function taskGroupsDrawTo(group, key) {
+  const inner = document.getElementById(`task-group-${group}`);
+  const at = inner?.windowItems?.findIndex((item) => item.key === key) ?? -1;
+  if (at < 0 || at < inner.windowShown) return;
+  inner.windowShown = at + 1;
+  windowList(inner, inner.windowItems, inner.windowOptions);
+}
+
 /** Shows card `key` in Tasks, for a link that goes to it: "task:ID" (a task, or a plan's step)
  * or "plan:ID" (a plan, or a run in its family). The groups that hold it expand, and stay so,
  * then it is scrolled into view with the focus. When the filters or the find hide it, a note
  * over the list says so, with the focus on its Clear; when Tasks hasn't it, `onGone()` runs,
  * else a toast says so. The card, or null. */
 function taskGroupsReveal(key, onGone = null) {
-  // A list put off while hidden (#2332) is drawn first, so the card found is its latest.
+  // A redraw asked for (#3184), and a list put off while hidden (#2332), are drawn first, so the
+  // card found is its latest.
+  if (typeof flushRedraws === "function") flushRedraws();
   if (typeof drawPutOff === "function" && typeof document === "object") drawPutOff(document.getElementById("task-list"), true);
   const [kind, id] = String(key).split(":");
   const drawn = taskGroupsDrawn;
@@ -488,6 +576,11 @@ function taskGroupsReveal(key, onGone = null) {
     const inner = document.getElementById(`task-group-${group}`);
     if (button && inner && button.getAttribute("aria-expanded") === "false") taskGroupsToggle(group, button, inner);
   }
+  // A card past the cards its group draws (Show more's) is drawn, with those before it.
+  if (place) taskGroupsDrawTo(place.groups.at(-1), place.item.key);
+  // A plan's steps, drawn as they open (planNode), are drawn to find the step in them.
+  const holder = place ? document.querySelector(`#task-list [data-key="${place.item.key}"]`) : null;
+  for (const steps of holder?.querySelectorAll("details.plan-steps") ?? []) steps.drawSteps?.();
   const card = kind === "plan" ? document.getElementById(`plan-${id}`) : document.querySelector(`[data-task="${id}"]`);
   if (!card) {
     if (onGone) onGone();

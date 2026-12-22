@@ -70,6 +70,26 @@ document.documentElement.prepend(headNode);
 document.head = headNode;
 document.documentElement.setAttribute("lang", "en");
 
+// ---------- an element by its id, found as a browser finds it ----------
+// A browser finds an element by its id at once; the fake page walks the whole page for it, some
+// 5,000 elements, each time. A draw that a test times (tests/task-rows.test.cjs) would measure
+// those walks, not the page's work. The element an id found is kept, and used again while it
+// still has that id and is on the page; else the page is walked as before.
+const walkForId = document.getElementById.bind(document);
+const byId = new Map();
+document.getElementById = (id) => {
+  const kept = byId.get(id);
+  if (kept && kept.getAttribute("id") === id && kept.isConnected) return kept;
+  const found = walkForId(id);
+  if (found) byId.set(id, found);
+  else byId.delete(id);
+  return found;
+};
+const walkForSelector = document.querySelector;
+document.querySelector = (selector) => (/^#[\w-]+$/.test(selector)
+  ? document.getElementById(selector.slice(1))
+  : walkForSelector(selector));
+
 // The parts of the browser's DOM the page uses that the fake page doesn't have.
 class Event {
   constructor(type, init = {}) {
@@ -598,6 +618,9 @@ const settle = async (rounds = 20) => {
     await new Promise((resolve) => setImmediate(resolve));
     if (clock) runDue(clock.now);
   }
+  // The frame that draws what the page's live updates asked to draw (#3184), then what those
+  // draws started, such as a card's read of a setting.
+  if (win.flushRedraws?.()?.length) await settle(rounds);
 };
 
 // ---------- the clock ----------

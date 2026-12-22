@@ -112,7 +112,11 @@ async function open() {
   for (const listener of source.listeners?.opened ?? []) listener(opened);
   await settle();
 }
-const send = (msg) => source.onmessage({ data: JSON.stringify({ seq: ++agent.seq, ...msg }) });
+/** An event, then the frame that draws what it changed (#3184). */
+const send = (msg) => {
+  source.onmessage({ data: JSON.stringify({ seq: ++agent.seq, ...msg }) });
+  run("flushRedraws()");
+};
 /** A value of the page's, as plain JSON: its arrays and objects are the page's own. */
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const text = (sel) => $(sel).textContent;
@@ -172,6 +176,7 @@ const sections = {
     send({ type: "task", task: { id: 8, status: "failed" } });
     await fire(button(), "click");
     await settle();
+    run("flushRedraws()");
     assert.equal(button().getAttribute("aria-pressed"), "false");
     assert.equal($("#live-paused").hidden, true);
     assert.deepEqual(plain(sandbox.state.tasks), [{ id: 7, status: "done" }, { id: 8, status: "failed" }]);

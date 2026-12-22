@@ -95,12 +95,22 @@ function developFactoryDraftOf(offer) {
   return offer.kind === "draft" ? offer : (offer.draft ?? {});
 }
 
-/** Draws the open session's suggestion card in the conversation `feed`, after any newer
- * messages (keyed `keys`), drawn again only when it or what the page is
- * doing with it changes. The focus stays on the control it was on. Returns whether it is new. */
-function developFactoryFeed(feed, session, keys) {
+/** The open session's suggestion card as an item of the conversation's keyed list
+ * (renderDevelopFeed, #3184): its key, and its place among the messages, oldest first: the
+ * index of the first message newer than it (messages.length when none is). Null with no card. */
+function developFactoryPlace(session) {
   const key = developFactoryKey(session);
-  if (!key) return false;
+  if (!key) return null;
+  const messages = session.messages ?? [];
+  const before = messages.findIndex((m) => (m.at_ms ?? 0) > session.factory.suggestion.at_ms);
+  return { key, before: before >= 0 ? before : messages.length };
+}
+
+/** The open session's suggestion card: `old`, the card drawn before, while neither it nor what
+ * the page is doing with it changed; else a new one, which the keyed list puts in its place
+ * and moves the focus into, to the control of the same data-focus. */
+function developFactoryNode(session, old) {
+  const key = developFactoryKey(session);
   const suggestion = session.factory.suggestion;
   const id = suggestion.id;
   const busy = developFactoryState.busy?.id === id ? developFactoryState.busy : null;
@@ -108,25 +118,9 @@ function developFactoryFeed(feed, session, keys) {
   const going = Boolean(developFactoryState.busy);
   const drawnFrom = JSON.stringify([suggestion, busy, going, developFactoryState.errors.get(id) ?? "",
     developFactoryState.results.get(id) ?? null]);
-  const node = [...feed.children].find((c) => c.getAttribute("data-key") === key);
-  if (node && developState.drawn.get(key) === drawnFrom) return false;
-  const active = document.activeElement;
-  const focused = node && active && node.contains(active) ? active.getAttribute?.("data-focus") : null;
-  const fresh = el("div", { class: "develop-factory-item" }, developFactoryCard(suggestion));
-  fresh.setAttribute("data-key", key);
+  if (old && developState.drawn.get(key) === drawnFrom) return old;
   developState.drawn.set(key, drawnFrom);
-  if (node) node.replaceWith(fresh);
-  else {
-    const messages = session.messages ?? [];
-    const before = messages.findIndex((m) => (m.at_ms ?? 0) > suggestion.at_ms);
-    const after = before >= 0 ? [...feed.children].find((c) => c.getAttribute("data-key") === keys[before]) : null;
-    if (after) after.after(fresh);
-    else if (before >= 0 || !feed.children.length) feed.append(fresh);
-    else feed.prepend(fresh);
-  }
-  // querySelectorAll gives a NodeList, which has no find: spread it first.
-  if (focused) [...fresh.querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === focused)?.focus();
-  return !node;
+  return el("div", { class: "develop-factory-item" }, developFactoryCard(suggestion));
 }
 
 /** A fact of a card: its term and what it says. */

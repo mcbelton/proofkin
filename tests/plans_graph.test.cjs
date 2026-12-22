@@ -1362,6 +1362,7 @@ function stateIs(s) {
 /// does live.
 function sends(s, id) {
   for (const task of s.tasks.filter((t) => t.plan === id)) sandbox.applyEvent({ type: "task", task });
+  sandbox.flushRedraws();
 }
 
 /// Presses the Plans button in Tasks from the keyboard's focus on it: the box of the Plans view
@@ -1681,6 +1682,7 @@ async function liveCases() {
   const peers = evening().peers.map((p) => (p.name === "belton-devbox-office" ? { ...p, paused: true, load: { running: 1, queued: 0, slots: 4 } } : p));
   assert.deepEqual([said("peer:belton-devbox-office", "status"), said("peer:belton-devbox-office", "slots")], ["Runs 1 plan step", "4 of 4 slots free"]);
   sandbox.applyEvent({ type: "peers", peers, trusted: [], ignored: [], squads: [], projects: [] });
+  sandbox.flushRedraws();
   assert.deepEqual([said("peer:belton-devbox-office", "status"), said("peer:belton-devbox-office", "slots")], ["Paused · runs 1 plan step", "3 of 4 slots free"]);
   assert.equal(document.activeElement, cardIn(box, "plan:668"));
   // With no request or timer of its own.

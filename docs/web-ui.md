@@ -114,6 +114,38 @@ its connection to the agent, the cards stay, each part says *Last seen* with the
 banner under the top bar says **Lost contact** and *Reconnecting…*; the agent's tasks haven't
 failed. The banner goes once the page has the agent's state again.
 
+**Live updates draw once a frame** ([#3184](https://github.com/mcbelton/proofkin/issues/3184)).
+When many updates come at once, as when a plan starts many steps, Tasks, the connected peers,
+the Inbox, Needs you and the stand-in are each drawn once for the lot, not once for each update.
+A part you can't see isn't drawn until it shows: a collapsed pane, a closed section, or the
+whole page while its tab is in the background. Its counts, such as on a collapsed pane's head,
+still change. When it shows again, it is drawn once, with the latest. In the connected peers,
+Needs you and the stand-in's Messages, a change to one peer, item or message draws only its own
+row: the others stay as they are, and so do the focus and where the list is scrolled. Needs
+you's **N more** draws its items only once you open it, 25 at a time with **Show N more**.
+
+**Tasks draws a page of each group, and only the cards that change.** Each group of Tasks
+(Needs you, Running, Waiting, Ended) shows its first 4 cards, with **Show more** for the
+next 4, so the page stays small however many tasks the agent keeps. A collapsed group draws its
+cards when you expand it, and a plan's **Steps** list when you open it; while the find bar
+searches, every card is drawn, so it finds what the others hold. A running task's progress draws
+its own card again, and only it: the other cards stay as they are, and so do the focus and
+where the list is scrolled.
+
+**A change redraws only its own row** ([#3184](https://github.com/mcbelton/proofkin/issues/3184)).
+The Inbox, the feed and the Lead conversation keep each row's element while what it shows stays
+the same. When one request or message changes, only its row is drawn again; the others, the
+focus and where you have scrolled to stay put. If the focus was in the row that changed, it
+moves to the same control in its new row. Long lists are drawn a page at a time:
+
+- **The Inbox** draws its rows 50 at a time. The Snoozed, Ignored and Archived folds also draw
+  50 at a time, each with its own **Show more**, and they draw 50 more whenever the list's own
+  **Show more** does. A row that is selected, checked or has the focus stays drawn.
+- **The feed** draws its newest 100 items. **Show more** at its top, or scrolling up to it,
+  first draws the next 100 the page already holds, then reads earlier ones from the agent.
+- **The Lead conversation** draws the 20 messages it read, and **Show earlier** reads the
+  next 20.
+
 **A button stays busy, or says the browser is waiting for a free connection**
 ([#2020](https://github.com/mcbelton/proofkin/issues/2020)):
 

@@ -19318,8 +19318,9 @@ fn a_plan_built_on_a_runs_work_shows_on_the_runs_card_linked_both_ways() {
 /// peers' upgrade; the plans the lead drafts in the background, each "Drafting a plan for #N
 /// (started HH:MM)", and their Plan drafted and Plan not drafted events (#2326); Tasks'
 /// Waiting to start with Cancel; an approved run_plan_after card's Show in Tasks, to its plan
-/// waiting to start or to its plan's card; and a message's #N the agent says is a pull request
-/// named and linked as one (#2332) (tests/develop.test.cjs, run in node).
+/// waiting to start or to its plan's card; a message's #N the agent says is a pull request
+/// named and linked as one (#2332); and a changed message drawn again alone, the focus moving
+/// to its new Show message (#3184) (tests/develop.test.cjs, run in node).
 #[test]
 fn the_develop_tab_runs_lead_sessions_and_answers_their_requests() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop.test.cjs");
@@ -19828,6 +19829,108 @@ fn the_peers_and_settings_lists_arent_drawn_while_hidden_and_show_the_latest_onc
 #[test]
 fn the_page_timer_changes_running_times_in_place_without_drawing_tasks_again() {
     hidden_sections_cases("timers");
+}
+
+/// Runs one section of the coalesced redraws' cases (tests/redraws.test.cjs, #3184) in node:
+/// app.js's live updates and draws on ui/index.html's panes, on the small fake page of
+/// tests/fake-page.cjs, with frames on a virtual clock the test moves.
+fn redraws_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/redraws.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the page's redraws tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3184: 50 live events within 100 ms (tasks, peers and the Inbox's counts) draw Tasks,
+/// the connected peers and Needs you once each, at one frame, with the latest; a lone event
+/// draws at the next frame.
+#[test]
+fn a_burst_of_live_events_redraws_each_affected_pane_once() {
+    redraws_cases("coalesce");
+}
+
+/// Issue #3184: the tasks pane collapsed, task events and the Inbox's counts draw nothing in
+/// Tasks' list nor in the Needs you strip while the pane's counts change in place; opened, each
+/// is drawn once, with the latest.
+#[test]
+fn task_events_draw_nothing_in_a_collapsed_tasks_pane() {
+    redraws_cases("collapsed");
+}
+
+/// Issue #3184: while the page is in the background, live events draw nothing and ask for no
+/// frame; shown again, each pane is drawn once, and a section put off meanwhile too.
+#[test]
+fn a_background_page_draws_nothing_until_it_shows_again() {
+    redraws_cases("background");
+}
+
+/// Issue #3184: a section in a closed details waits, and only its last draw runs, once, as it
+/// opens.
+#[test]
+fn a_section_in_a_closed_details_is_drawn_once_it_opens() {
+    redraws_cases("details");
+}
+
+/// Issue #3184: the keyed list helper keeps its rows' elements, moves only what moved, drops
+/// rows gone, and keeps the focus and the scroll.
+#[test]
+fn a_keyed_list_keeps_its_rows_focus_and_scroll() {
+    redraws_cases("reconcile");
+}
+
+/// Issue #3184: the windowed list helper shows a page of rows at a time, each saying where it
+/// is in the whole list; Show more keeps the focus while more are left, then moves it to the
+/// first row it drew; a status says how many show once Show more draws, and a live update
+/// clears it rather than have it read out; a focused row stays drawn.
+#[test]
+fn a_windowed_list_shows_more_a_page_at_a_time_keeping_the_focus() {
+    redraws_cases("window");
+}
+
+/// Issue #3184: a big draw runs in chunks within its time budget, a frame apart, and stops
+/// once cancelled.
+#[test]
+fn a_big_draw_runs_in_chunks_within_its_budget() {
+    redraws_cases("chunks");
+}
+
+/// Issue #3184: a change to one connected peer draws its card alone in the peers pane, every
+/// other card and all in it untouched and the focus kept, as when a peer comes and another
+/// goes; on a new day every card is drawn again, its times read anew.
+#[test]
+fn a_changed_peer_redraws_only_its_own_card() {
+    redraws_cases("peer-rows");
+}
+
+/// Issue #3184: Needs you's folded items are drawn once the fold opens, a page at a time with
+/// Show more; a change to one item draws its row alone, in the first rows or the fold, and the
+/// focus stays, on the new button of its own row if that row changed.
+#[test]
+fn a_changed_needs_you_item_redraws_only_its_row_and_the_fold_shows_a_page_at_a_time() {
+    redraws_cases("needs-you-rows");
+}
+
+/// Issue #3184: a change to one stand-in message draws its row in Messages alone, every other
+/// row and all in it untouched and the focus kept, as when a newer message comes first.
+#[test]
+fn a_changed_standin_message_redraws_only_its_own_row() {
+    redraws_cases("standin-rows");
+}
+
+/// Issue #3184: a Tasks card a live update keeps, as its tasks didn't change, is drawn again
+/// once the clock it shows moves on: each minute while a peer reviews its pull request (its
+/// "reviewing, N min" line), and on a new day for every card, its times read anew.
+#[test]
+fn a_kept_task_card_is_drawn_again_as_the_clock_it_shows_moves_on() {
+    redraws_cases("task-cards");
 }
 
 /// Runs one section of the closed set of statuses' cases (tests/status_set.test.cjs, #2620) in
@@ -21701,7 +21804,9 @@ fn the_feed_removes_ignored_refusals_but_keeps_allowlisted_ones_without_buttons(
 /// short (and link nothing else), keep each step's and peer's name whole on one line (#1395),
 /// cut long text with Show more, and filter messages and
 /// activity; a public message's avatar is its sender's, and a name that isn't the one it was
-/// allowlisted as says so (tests/feed_notices.test.cjs, run in node).
+/// allowlisted as says so. A long feed draws its newest 100 items, an item that didn't change
+/// keeping its element as the feed is drawn again, and Show more draws the earlier items the
+/// page holds (#3184) (tests/feed_notices.test.cjs, run in node).
 #[test]
 fn feed_notices_link_github_and_runs_cut_long_text_and_filter() {
     let cases =
@@ -41537,6 +41642,56 @@ async fn the_first_view_keeps_its_load_budget_at_todays_volume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
     first_view_and_settings_keep_their_budgets(10).await;
+}
+
+/// Issue #3184: on the performance fixture at ten times today's volume (500 finished tasks),
+/// the page holds at most 5,000 elements, each Tasks group drawing a page of its cards with Show
+/// more for the rest, and a progress event of a running task draws its card again and only it:
+/// every other card and element of the list stays the same, with the focus and the scroll, in
+/// at most 5 ms (the median of 15 events; tests/task-rows.test.cjs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume() {
+    let _timed = TIMED.lock().await;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (_home, agent, port, token) = budget_boss(10).await;
+    let out = tokio::process::Command::new("node")
+        .arg(root.join("tests/task-rows.test.cjs"))
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the web UI's task rows test");
+    agent.shutdown().await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    println!("{}", stdout.lines().next().unwrap());
+}
+
+/// Issue #3184: on the performance fixture at ten times today's volume, the Inbox draws a page of
+/// its 1,000 and more requests, not all of them. A request ignored on the agent and read again
+/// as a live update reads it draws only its own row again, every other row keeping its element,
+/// and Show more draws the next page while the rows drawn before keep theirs
+/// (tests/inbox-rows.test.cjs, the whole page in node). The page's clock stands still while it
+/// compares the rows, so the test doesn't depend on the time of day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_changed_inbox_request_redraws_only_its_row_at_ten_times_todays_volume() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (_home, agent, port, token) = budget_boss(10).await;
+    let out = tokio::process::Command::new("node")
+        .arg(root.join("tests/inbox-rows.test.cjs"))
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .output()
+        .await
+        .expect("node must be installed to run the Inbox's rows test");
+    agent.shutdown().await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    println!("{}", stdout.trim());
 }
 
 /// Issue #3182: while the Tasks pane is collapsed, the page's refreshes read none of its Inbox,

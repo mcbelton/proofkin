@@ -2,16 +2,38 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, slice } = require("./app-loader.cjs");
 
+// The feed and its rows, with what a keyed list (reconcileList, #3184) moves them by.
+function detach(node) {
+  const parent = node.parent;
+  if (!parent) return;
+  const at = parent.children.indexOf(node);
+  if (at >= 0) parent.children.splice(at, 1);
+  node.parent = null;
+}
+function insert(parent, at, node) {
+  detach(node);
+  node.removed = false;
+  node.parent = parent;
+  parent.children.splice(at, 0, node);
+}
 const feed = {
   children: [],
-  append(node) { this.children.push(node); },
+  append(node) { insert(this, this.children.length, node); },
+  prepend(node) { insert(this, 0, node); },
+  get firstElementChild() { return this.children[0] ?? null; },
+  contains(node) { return this.children.includes(node); },
   replaceChildren() { this.children = []; },
   querySelector() { return null; },
 };
 const el = (tag, attrs, ...children) => ({
   tag, attrs, children: children.filter(Boolean), dataset: { peer: attrs["data-peer"] },
   textContent: attrs.text ?? children.filter((child) => typeof child === "string").join(""),
-  remove() { this.removed = true; },
+  remove() {
+    this.removed = true;
+    if (this.parent === feed) detach(this);
+  },
+  after(node) { insert(this.parent, this.parent.children.indexOf(this) + 1, node); },
+  get nextElementSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; },
   // What a busy button (markBusy, #2670) uses.
   attributes: new Map(),
   get childNodes() { return this.children; },
@@ -77,7 +99,11 @@ async function check() {
     .flatMap(({ children }) => children.filter(({ tag }) => tag === "button"));
   let seq = 0;
   const update = (msg) => events.onmessage({ data: JSON.stringify({ ...msg, seq: ++seq }) });
-  const peers = (ignored, trusted) => update({ type: "peers", peers: [], squads: [], ignored, trusted });
+  // A peers event, then the frame that draws the cards (#3184).
+  const peers = (ignored, trusted) => {
+    update({ type: "peers", peers: [], squads: [], ignored, trusted });
+    page.flushRedraws();
+  };
   page.renderFeed();
   page.connectEvents();
   page.releaseHeldEvents(seq);

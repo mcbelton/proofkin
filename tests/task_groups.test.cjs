@@ -228,8 +228,14 @@ const shown = () => ["needs", "running", "waiting", "ended", "ended-earlier"]
 /** Tasks opened at address `hash`, with `storage`: its toolbar and find made again. */
 function open(hash = "", storage = fakeStorage(), profile = "work") {
   const win = fakeWindow(hash);
-  G.taskGroupsInit({ win, storage, profile, now: () => NOW });
-  const find = G.paneFind({ win, storage, profile, now: () => NOW, onChange: () => sandbox.renderTasks() });
+  // Pages big enough to draw every card: what these cases check is where each card goes.
+  G.taskGroupsInit({ win, storage, profile, now: () => NOW, page: 100 });
+  // Drawn again, the list is found in again, as the browser's MutationObserver makes the find do:
+  // the cards it draws only while the find is on are counted then (#3184).
+  const find = G.paneFind({ win, storage, profile, now: () => NOW, onChange: () => {
+    sandbox.renderTasks();
+    find.refresh();
+  } });
   G.setFind(find);
   sandbox.state.tasks = TASKS();
   sandbox.renderTasks();
@@ -242,11 +248,13 @@ async function groupCases() {
   assert.ok($("#task-filter-host #tasks-filter"), "the toolbar is the section's");
   assert.deepEqual(groups(), ["needs", "running", "waiting", "ended"], "the groups, in order");
   assert.deepEqual([cards("needs"), cards("running"), cards("waiting"), cards("ended"), cards("ended-earlier")],
-    [NEEDS, RUNNING, WAITING, ENDED, EARLIER], "each status in its group, newest first");
+    [NEEDS, RUNNING, WAITING, ENDED, []], "each status in its group, newest first; a collapsed one draws none (#3184)");
   assert.ok($('#task-group-running [data-plan="10"] .plan-children [data-plan="20"]'), "a family stays one card");
   assert.equal($('[data-group="ended-earlier"]').parentNode, $("#task-group-ended"), "Ended before today is inside Ended");
   assert.deepEqual(["needs", "running", "waiting", "ended", "ended-earlier"].map(countOf), ["6", "2", "2", "4", "1"]);
   assert.match($('[data-task="8"]').textContent, /asked by a lead session/);
+  // An ended plan's steps are drawn as its Steps list opens (#3184).
+  for (const steps of list().querySelectorAll("details.plan-steps")) steps.drawSteps?.();
   assert.match($('[data-plan="10"]').textContent, /started by a schedule/);
   assert.match($('[data-plan="30"]').textContent, /started by the Inbox/);
 
@@ -276,6 +284,7 @@ async function groupCases() {
   assert.equal(document.activeElement, toggle("running"), "and the focus on its toggle");
   await fire(toggle("ended-earlier"), "click");
   assert.ok(!$("#task-group-ended-earlier").hidden);
+  assert.deepEqual(cards("ended-earlier"), EARLIER, "its cards are drawn as it expands");
   assert.deepEqual(JSON.parse(storage.map.get("proofkin-task-groups:work")), { running: true, "ended-earlier": false });
   open("", storage);
   assert.ok($("#task-group-running").hidden, "kept when the page opens again");
@@ -328,8 +337,14 @@ async function filterCases() {
     ["is=needs&kind=task&on=carol", ["task:9"]],
     ["on=nobody", []],
   ];
+  // Ended before today expanded: a collapsed group draws no cards (#3184).
+  const expanded = () => {
+    const storage = fakeStorage();
+    storage.map.set(G.taskGroupsKey("work"), JSON.stringify({ "ended-earlier": false }));
+    return storage;
+  };
   for (const [query, want] of filters) {
-    open(`#tasks?${query}`);
+    open(`#tasks?${query}`, expanded());
     assert.deepEqual(shown(), want, query);
   }
 
@@ -486,7 +501,7 @@ async function revealCases() {
   await fire($("#task-reveal-clear"), "click");
   assert.equal($("#task-reveal").hidden, true);
   assert.equal(filtered.win.location.hash, "#tasks", "the filters gone from the address");
-  assert.equal(shown().length, 14);
+  assert.equal(shown().length, 13, "all but Ended before today's, collapsed and so not drawn (#3184)");
   assert.equal(document.activeElement, $('[data-task="3"]'));
   // The note goes once the card shows by itself.
   open("#tasks?is=needs");

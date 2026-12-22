@@ -140,4 +140,19 @@ function loadApp(sandbox, ...code) {
   return context;
 }
 
-module.exports = { app, functions, loadApp, parts, slice, statement, take };
+/** A stand-in for app.js's reconcileList (ui/app/14-redraws.js), for a test whose page is plain
+ * objects ({ tag, attrs, children }) rather than tests/fake-page.cjs: it draws every item anew
+ * with `create`, in order, into `parent` (through its replaceChildren and append, else as its
+ * children), and answers them. */
+function plainReconcile(parent, items, { create }) {
+  const nodes = items.map((item) => create(item));
+  if (typeof parent.replaceChildren === "function" && typeof parent.append === "function") {
+    parent.replaceChildren();
+    parent.append(...nodes);
+  } else {
+    parent.children = nodes;
+  }
+  return nodes;
+}
+
+module.exports = { app, functions, loadApp, parts, plainReconcile, slice, statement, take };

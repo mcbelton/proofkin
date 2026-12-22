@@ -1900,7 +1900,7 @@ function planNode(planId, steps, plans = null) {
           title: s.approval_wait ? chipText : detail || s.title || s.prompt,
           "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
           onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
-        }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
+        }, el("span", { class: "mono", text: s.step }),
         // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
         " ", el("span", { class: "chip-who", text: s.target }),
         chipText ? [" ", el("span", { class: "chip-review", text: chipText })] : null);
@@ -1951,10 +1951,20 @@ function planNode(planId, steps, plans = null) {
         type: "button", class: "btn small", "aria-label": `Cancel plan ${planId}`, onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
   const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
+  // Closed, its steps are drawn as it opens (#3184), but while the find looks through them.
+  const stepList = () => el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended)));
+  let stepsDrawn = open || (typeof taskGroupsFindOn === "function" && taskGroupsFindOn());
   const details = el("details", { class: "plan-steps", open: open || undefined },
-    el("summary", { text: `Steps (${steps.length})` }),
-    el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended))));
-  details.addEventListener("toggle", () => openPlans.set(planId, details.open));
+    el("summary", { text: `Steps (${steps.length})` }), stepsDrawn ? stepList() : null);
+  details.drawSteps = () => {
+    if (stepsDrawn) return;
+    stepsDrawn = true;
+    details.append(stepList());
+  };
+  details.addEventListener("toggle", () => {
+    openPlans.set(planId, details.open);
+    if (details.open) details.drawSteps();
+  });
   // Its resumes, inside it: a second resume inside the first.
   const children = fam?.children.length ? el("ol", {
     class: "plan-children", "aria-label": `Runs that resume ${child ? `plan ${planId}` : "this plan"}`,
@@ -2689,7 +2699,12 @@ function initMoveDialog() {
   });
 }
 
-function renderTasks() {
+/** Draws Tasks, and what follows its tasks elsewhere on the page. With `rows` (a live update of
+ * some tasks, #3184), only the cards of the items whose tasks changed are made again: the
+ * others stay the same elements. Without it, anything a card shows may have changed, and every
+ * card drawn is made again. */
+function renderTasks(options = {}) {
+  if (options?.rows !== true) taskCards().epoch += 1;
   const opened = openTaskDetails();
   if (opened.size) {
     const kept = new Set(state.tasks.map((t) => t.id));
@@ -2722,49 +2737,111 @@ function renderTasks() {
 }
 
 /** The Tasks list: each plan's card and each task's, through its groups, filters and find, with
- * what is picked to clear. Drawn while it shows, else once it shows again (#2332). */
+ * what is picked to clear. Drawn while it shows, else once it shows again (#2332). A card whose
+ * item didn't change since it was made, nor anything else (taskCards' epoch), is kept: the list
+ * keeps its elements, its focus and its scroll (#3184). */
 function drawTaskList() {
   const list = $("#task-list");
   if (deferWhileHidden(list, drawTaskList)) return;
-  // Its checkbox keeps focus when the list is drawn again (it is, on every update), and so
-  // does a group's toggle.
+  // A group's toggle keeps the focus when the list is drawn again, as a card's checkbox does.
   const focusedPick = taskClearFocused(list);
   const focusedGroup = typeof taskGroupsFocused === "function" ? taskGroupsFocused(list) : null;
-  list.replaceChildren();
   if (!state.tasks.length) {
-    list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
+    list.replaceChildren(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
   }
   // A plan's steps together, and the runs that resume it inside its card, where the family's
   // newest step is (ui/plan-family.js).
   const plans = planFamilies(state.tasks, state.runLinks ?? []);
-  // Each card carries what the pane's find bar (ui/pane-find.js) reads of it.
+  // Each card carries what the pane's find bar (ui/pane-find.js) reads of it, and its checkbox
+  // to clear it once finished (ui/task-clear.js).
+  const clearable = new Map(taskClearItems(state.tasks).map((i) => [i.key, i]));
+  // What was picked and is no longer finished, or gone, is no longer picked.
+  for (const key of [...taskClearPicked]) if (!clearable.has(key)) taskClearPicked.delete(key);
   const found = (node, record) => (typeof paneFindTag === "function" ? paneFindTag(node, record()) : node);
-  const taskCard = (t) => found(taskNode(t), () => paneFindTaskRecord(t));
-  const planCard = (root) => found(planNode(root, plans.get(root).steps, plans), () => paneFindPlanRecord(plans, root));
+  const card = (key, steps, links, make) => {
+    const node = taskCardKept(key, steps, links, make);
+    taskClearMarkCard(node, clearable.get(key), focusedPick);
+    return node;
+  };
+  const taskCard = (t) => card(`task:${t.id}`, [t], "", () => found(taskNode(t), () => paneFindTaskRecord(t)));
+  const planCard = (root, steps = planFamilyMembers(plans, root).flatMap((id) => plans.get(id).steps)) => card(
+    `plan:${root}`, steps, taskCardLinks(plans, root),
+    () => found(planNode(root, plans.get(root).steps, plans), () => paneFindPlanRecord(plans, root)));
   // By status, through the section's filters, sort and the find (ui/task-groups.js).
   const grouped = typeof taskGroupsDraw === "function"
-    ? taskGroupsDraw(list, state.tasks, state.runLinks ?? [], (item) => (item.kind === "task" ? taskCard(item.task) : planCard(item.id)), focusedGroup)
+    ? taskGroupsDraw(list, state.tasks, state.runLinks ?? [], (item) => (item.kind === "task" ? taskCard(item.task) : planCard(item.id, item.steps)), focusedGroup)
     : null;
-  if (!grouped) {
+  if (!grouped && state.tasks.length) {
     // Newest first.
+    const items = [];
     const shown = new Set();
     for (const t of [...state.tasks].reverse()) {
-      if (t.plan == null) list.append(taskCard(t));
+      if (t.plan == null) items.push({ key: `task:${t.id}`, task: t });
       else {
         const root = plans.get(t.plan).root;
         if (shown.has(root)) continue;
         shown.add(root);
-        list.append(planCard(root));
+        items.push({ key: `plan:${root}`, root });
       }
     }
+    const cardOf = (item) => (item.task ? taskCard(item.task) : planCard(item.root));
+    reconcileList(list, items, { key: (item) => item.key, create: cardOf, update: (_, item) => cardOf(item) });
   }
+  taskCardsPrune(state.tasks, plans);
   // Select failed and Clear finished act on the cards shown.
   renderTaskClearHead(state.tasks, grouped?.shown ?? null);
-  // Finished plans and tasks can be picked to clear (ui/task-clear.js).
-  taskClearPrune(taskClearPicked, state.tasks);
-  taskClearMark(grouped?.cards ?? list, state.tasks, focusedPick);
   renderTaskClearBar();
+}
+
+/** The cards Tasks made, by key (task:ID, plan:ID): { epoch, steps, links, node } each, with
+ * the tasks and the links to other plans each was made from; `epoch` changes as renderTasks
+ * draws the whole list again (#3184). */
+function taskCards() {
+  taskCards.state ??= { epoch: 0, byKey: new Map() };
+  return taskCards.state;
+}
+
+/** Card `key`'s node: the one made before while nothing else changed since, its tasks (`steps`)
+ * say the same, the same objects or ones alike, and so does the clock it reads (taskCardClock);
+ * else made by `make()` and kept. */
+function taskCardKept(key, steps, links, make) {
+  const cards = taskCards();
+  const was = cards.byKey.get(key);
+  const clock = taskCardClock(steps);
+  if (was && was.epoch === cards.epoch && was.links === links && was.clock === clock && was.steps.length === steps.length
+    && was.steps.every((s, i) => s === steps[i] || JSON.stringify(s) === JSON.stringify(steps[i]))) {
+    was.steps = steps;
+    return was.node;
+  }
+  const node = make();
+  cards.byKey.set(key, { epoch: cards.epoch, steps, links, clock, node });
+  return node;
+}
+
+/** What of the clock a card of `steps` shows, beyond the times the page's timer changes in place:
+ * the day stamp() says its times from, and, while a peer reviews or approves its pull request,
+ * the minute its "reviewing, 3 min" line counts to. */
+function taskCardClock(steps) {
+  const counting = (list, states) => (list ?? []).some((x) => states.includes(x.state));
+  const ticking = steps.some((s) => s.status === "running" && s.pull_request
+    && (counting(s.progress?.peer_reviews, ["reviewing"]) || counting(s.progress?.peer_approvals, ["reviewing", "waiting_owner"])));
+  return ticking ? `${stampDay()} ${Math.floor(Date.now() / 60000)}` : stampDay();
+}
+
+/** What plan `root`'s card says of the runs that its family builds on or that build on it:
+ * those change with other plans' tasks. */
+function taskCardLinks(plans, root) {
+  return JSON.stringify(planFamilyMembers(plans, root).map((id) => {
+    const p = plans.get(id);
+    return [p.buildsOn, p.continuedIn, p.automatic, p.how];
+  }));
+}
+
+/** Forgets the cards of what `tasks` (with their `plans`) no longer have. */
+function taskCardsPrune(tasks, plans) {
+  const keys = new Set(tasks.map((t) => (t.plan == null ? `task:${t.id}` : `plan:${plans.get(t.plan).root}`)));
+  for (const key of taskCards().byKey.keys()) if (!keys.has(key)) taskCards().byKey.delete(key);
 }
 
 // ---------- a plan's graph (ui/plan-graph.js) ----------

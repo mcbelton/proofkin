@@ -138,6 +138,11 @@ const inboxState = {
   page: 50,
   /** The rows or groups the list drew and counts in its page, by their data-row, in its order. */
   pageRows: [],
+  /** The rows and group rows drawn (#3184), by key (`list:`, `fold:` or `archived:` and a
+   * request's id, or `group:` and a group's): { sig (what drew it), node, live (a group's
+   * latest, which its buttons act on) }. A row whose request didn't change is drawn again as the
+   * same element; the selected request's row, with its reading pane, is drawn anew each time. */
+  rows: new Map(),
   /** How many rows or groups of the requests read the list didn't draw at its last draw. */
   left: 0,
   /** Where the agent's next page of requests starts (#3182): its `next` cursor, or null when
@@ -700,7 +705,8 @@ async function loadInboxAsked() {
   if (!inboxState.available || inboxPageShown()) return;
   const seq = ++inboxState.askedSeq;
   const redraw = () => {
-    if (typeof renderNeedsYou === "function") renderNeedsYou();
+    if (typeof requestRedraw === "function") requestRedraw("needs-you");
+    else if (typeof renderNeedsYou === "function") renderNeedsYou();
   };
   let runs;
   try {
@@ -861,7 +867,10 @@ async function loadInbox({ live = false, retry = false } = {}) {
       return;
     }
   }
-  renderInbox();
+  // A live update draws the panel with the others of its frame (#3184); one that reveals a
+  // request draws it now, to focus its row.
+  if (live && !inboxState.revealPending && typeof requestRedraw === "function") requestRedraw("inbox");
+  else renderInbox();
   inboxRevealDue();
 }
 
@@ -949,6 +958,8 @@ async function inboxShowMore() {
   }
   const before = inboxState.pageRows.length;
   inboxState.page = before + INBOX_PAGE;
+  // The folds draw a page more each too (#3184), as the page just read may hold theirs.
+  for (const [, list] of inboxFolds()) if (list) list.windowShown = Math.max(list.windowShown ?? 0, INBOX_PAGE) + INBOX_PAGE;
   renderInbox();
   const first = inboxState.pageRows[before];
   if (!first) return;
@@ -1066,7 +1077,13 @@ function renderInbox({ restored = [] } = {}) {
     if (r.state === "done_elsewhere") row.setAttribute("data-find-uncounted", "");
     return row;
   };
-  const items = inboxPage(inboxGroups(open).map((g) => (g.requests.length > 1 ? inboxGroupRow(g, found) : found(g.requests[0]))), kept, restored);
+  // A row or group whose request didn't change is drawn again as the same element (#3184), and
+  // only those the list draws are made, unless the find must read them all.
+  const used = new Set();
+  const listRow = (r) => inboxCachedRow(`list:${r.id}`, r, () => found(r), used);
+  const items = inboxPage(inboxGroups(open).map((g) => (g.requests.length > 1
+    ? inboxPageItem(`group:${g.id}`, g.requests, () => inboxCachedGroup(g, listRow, used))
+    : inboxPageItem(g.requests[0].id, g.requests, () => listRow(g.requests[0])))), kept, restored);
   // The page's find counts what the agent found as a search's: it hides none of its rows, and
   // says how many match in all (ui/pane-find.js).
   if (view) {
@@ -1079,23 +1096,24 @@ function renderInbox({ restored = [] } = {}) {
   }
   // An ignored group's Undo shows where the group was, and a snooze's where its rows were.
   const undos = [
-    ...[...inboxState.ignoredGroups].map(([key, gone]) => [gone.at, () => inboxIgnoredGroupItem(key, gone)]),
-    ...[...inboxState.snoozedUndos.values()].map((s) => [s.at, () => inboxSnoozeUndoItem(s)]),
+    ...[...inboxState.ignoredGroups].map(([key, gone]) => [gone.at, `undo-group:${key}`, () => inboxIgnoredGroupItem(key, gone)]),
+    ...[...inboxState.snoozedUndos.values()].map((s) => [s.at, `undo-snooze:${s.id}`, () => inboxSnoozeUndoItem(s)]),
   ].sort((a, b) => a[0] - b[0]);
-  for (const [at, item] of undos) items.splice(Math.min(at, items.length), 0, item());
-  list.replaceChildren(...items);
+  for (const [at, key, item] of undos) items.splice(Math.min(at, items.length), 0, { key, node: item() });
+  reconcileList(list, items, { key: (i) => i.key, create: (i) => i.node, update: (_, i) => i.node });
   const fold = $("#inbox-ignored");
   fold.hidden = !ignored.length;
   fold.open = inboxState.ignoredOpen && ignored.length > 0;
-  $("#inbox-ignored-list").replaceChildren(...ignored.map((r) => inboxRow(r)));
+  inboxDrawFold($("#inbox-ignored-list"), ignored, "fold", used);
   const nap = $("#inbox-snoozed");
   nap.hidden = !snoozed.length;
   nap.open = inboxState.snoozedOpen && snoozed.length > 0;
-  $("#inbox-snoozed-list").replaceChildren(...snoozed.map((r) => inboxRow(r)));
+  inboxDrawFold($("#inbox-snoozed-list"), snoozed, "fold", used);
   const shelf = $("#inbox-archived");
   shelf.hidden = !archived.length;
   shelf.open = inboxState.archivedOpen && archived.length > 0;
-  $("#inbox-archived-list").replaceChildren(...archived.map((r) => inboxRow(r, true)));
+  inboxDrawFold($("#inbox-archived-list"), archived, "archived", used);
+  for (const key of [...inboxState.rows.keys()]) if (!used.has(key)) inboxState.rows.delete(key);
   inboxDrawViewCounts({
     snoozed: snoozed.length,
     ignored: together ? open.filter((r) => r.state === "ignored").length : ignored.length,
@@ -1241,35 +1259,43 @@ function inboxFindHides(li, hides) {
   return [...li.querySelectorAll("li[data-request]")].every(hides);
 }
 
-/** The rows and groups of `items` the list draws (#2893): the first inboxState.page of those the
- * find bar keeps, with those it hides among them, and further as far as the last that holds the
- * selected, focused (`kept`), checked, just restored or keyboard's row, so paging never takes
- * one of those away.
+/** One row or group of the list, for inboxPage: its data-row (`row`), the ids of its requests,
+ * and `make`, which makes (or finds again) its element once, when it is needed. */
+function inboxPageItem(row, requests, make) {
+  let node = null;
+  return { row, ids: requests.map((r) => r.id), make: () => (node ??= make()) };
+}
+
+/** The rows and groups of `items` (see inboxPageItem) the list draws (#2893), each { key, node }:
+ * the first inboxState.page of those the find bar keeps, with those it hides among them, and
+ * further as far as the last that holds the selected, focused (`kept`), checked, just restored
+ * or keyboard's row, so paging never takes one of those away. Only those are made (#3184),
+ * unless the find is on: it reads every one.
  * A group the find hides every row of is hidden too, as the find hides a row; its rows still
  * count in the find's counts. Keeps which it counted in inboxState.pageRows, and draws Show more
  * for the rest. */
 function inboxPage(items, kept, restored) {
   const hides = inboxFindTest();
-  const nested = (li) => [...li.querySelectorAll("li[data-request]")];
-  const keeps = (li) => !hides || !inboxFindHides(li, hides);
-  const rowOf = (li) => (li.hasAttribute("data-group") ? `group:${li.dataset.group}` : li.dataset.request);
   const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked, ...restored].filter(Boolean));
   if (kept?.attr === "data-request") held.add(kept.id);
   if (kept?.attr === "data-group") held.add(`group:${kept.id}`);
   let last = -1;
-  items.forEach((li, i) => {
-    if (held.has(rowOf(li)) || nested(li).some((row) => held.has(row.dataset.request))) last = i;
+  items.forEach((item, i) => {
+    if (held.has(item.row) || item.ids.some((id) => held.has(id))) last = i;
   });
   const drawn = [];
   const rows = [];
   let total = 0;
-  items.forEach((li, i) => {
-    const counted = keeps(li);
-    if (li.hasAttribute("data-find-group")) li.classList.toggle("pane-find-miss", !counted);
+  items.forEach((item, i) => {
+    const li = hides ? item.make() : null;
+    const counted = !li || !inboxFindHides(li, hides);
+    if (li?.hasAttribute("data-find-group")) li.classList.toggle("pane-find-miss", !counted);
     if (counted) total += 1;
     if (rows.length >= inboxState.page && i > last) return;
-    drawn.push(li);
-    if (counted) rows.push(rowOf(li));
+    const node = li ?? item.make();
+    if (!hides && node.hasAttribute("data-find-group")) node.classList.toggle("pane-find-miss", false);
+    drawn.push({ key: item.row, node });
+    if (counted) rows.push(item.row);
   });
   inboxState.page = Math.max(inboxState.page, rows.length);
   inboxState.pageRows = rows;
@@ -1399,6 +1425,78 @@ function inboxRow(r, pickable = false) {
     selected ? inboxReading(r) : null);
 }
 
+/** What a row or a group's head is drawn from (#3184), as text with today's date, since a
+ * time's words (stamp) change with the day. */
+function inboxDrawnFrom(parts) {
+  return JSON.stringify([parts, new Date().toDateString()]);
+}
+
+/** Request `r`'s row by key `key` (see inboxState.rows), noted in `used`: the element drawn for
+ * it before while `r` is as it was, else a new one, by `make`. The selected request's row, with
+ * its reading pane, is always new. */
+function inboxCachedRow(key, r, make, used = null) {
+  used?.add(key);
+  if (inboxState.selected === r.id) {
+    inboxState.rows.delete(key);
+    return make();
+  }
+  const sig = inboxDrawnFrom(r);
+  const hit = inboxState.rows.get(key);
+  if (hit?.sig === sig) return hit.node;
+  const node = make();
+  inboxState.rows.set(key, { sig, node });
+  return node;
+}
+
+/** Group `g`'s row (see inboxGroupRow), its rows by `row`, noted in `used`: the element drawn
+ * for it before while its head says the same, with its rows drawn again in it (#3184); else a
+ * new one. */
+function inboxCachedGroup(g, row, used) {
+  const key = `group:${g.id}`;
+  used.add(key);
+  const first = g.requests[0];
+  const sig = inboxDrawnFrom([
+    inboxGroupWhat(g), inboxGroupOutcome(first), inboxGroupFix(g), inboxState.groupBusy.get(g.key) ?? null,
+    inboxState.groupErrors.get(g.key) ?? "", inboxGroupOpen(g), first.state, inboxStateText(first),
+  ]);
+  const hit = inboxState.rows.get(key);
+  if (hit?.sig === sig) {
+    hit.live.g = g;
+    inboxGroupRowsDraw(hit.node.querySelector(".inbox-group-rows"), g, row);
+    return hit.node;
+  }
+  const live = { g };
+  const node = inboxGroupRow(g, row, live);
+  inboxState.rows.set(key, { sig, node, live });
+  return node;
+}
+
+/** Draws group `g`'s rows into its list `ol`, each by `row`, newest first, keeping each row
+ * drawn before (#3184). */
+function inboxGroupRowsDraw(ol, g, row) {
+  reconcileList(ol, g.requests, { key: (r) => r.id, create: row, update: (_, r) => row(r) });
+}
+
+/** Draws fold list `list` (Snoozed, Ignored or Archived) with `requests`, a page at a time
+ * (#3184): its rows keyed `kind` and each id (see inboxCachedRow), noted in `used`; an Archived
+ * row has a checkbox. The selected, keyboard's and checked requests are drawn however far down
+ * they are. */
+function inboxDrawFold(list, requests, kind, used) {
+  if (!list) return;
+  const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked].filter(Boolean));
+  const last = requests.reduce((at, r, i) => (held.has(r.id) ? i : at), -1);
+  if (last >= (list.windowShown ?? 0)) list.windowShown = last + 1;
+  const make = (r) => inboxCachedRow(`${kind}:${r.id}`, r, () => inboxRow(r, kind === "archived"), used);
+  windowList(list, requests, {
+    key: (r) => r.id, create: make, update: (_, r) => make(r), page: INBOX_PAGE, noun: "requests",
+    focusRow: (li) => inboxFocusRow(li.dataset.request),
+    onShow: () => {
+      inboxRove();
+      inboxSyncSelection();
+    },
+  });
+}
+
 /** The checkbox that checks row `row` (a request's id, or "group:" and a group's) for the bulk
  * actions (#2893), named `label`; inboxSyncSelection sets whether it is checked. */
 function inboxPickBox(row, label) {
@@ -1500,7 +1598,7 @@ function inboxGroupOpen(g) {
  * reason, where, and what triage said of them, with their state chip (a done-elsewhere group's
  * says what became of them, as its rows' do); the fix of its cause, if it has one, and Ignore
  * all; why its last bulk call failed; then its rows, `row` drawing each, newest first. */
-function inboxGroupRow(g, row) {
+function inboxGroupRow(g, row, live = { g }) {
   const id = `inbox-${g.id}`;
   const first = g.requests[0];
   const look = INBOX_STATES[first.state] ?? INBOX_STATES.new;
@@ -1515,10 +1613,12 @@ function inboxGroupRow(g, row) {
   const toggle = el("button", {
     type: "button", class: "inbox-group-toggle", "data-inbox-focus": "toggle", "data-row": `group:${g.id}`,
     "aria-expanded": open ? "true" : "false", "aria-controls": `${id}-rows`,
-    onclick: () => inboxToggleGroup(g),
+    onclick: () => inboxToggleGroup(live.g),
   },
     el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(title)),
     ...inboxStatusParts(look.chip, inboxStateText(first)));
+  const rows = el("ol", { class: "task-list inbox-group-rows", id: `${id}-rows`, "aria-labelledby": `${id}-title`, hidden: !open });
+  inboxGroupRowsDraw(rows, g, row);
   return el("li", { class: "task inbox-group", "data-group": g.id, "data-find-group": "", "aria-labelledby": `${id}-title` },
     el("div", { class: "inbox-group-head" },
       inboxPickBox(`group:${g.id}`, `Select the ${inboxGroupWhat(g)}`),
@@ -1526,19 +1626,18 @@ function inboxGroupRow(g, row) {
       el("div", { class: "task-actions" },
         fix ? button("fix", fix, {
           title: "Opens the handler dialog filled in for this repository: nothing is saved until you save it",
-          onclick: (e) => inboxFixGroup(g, e.currentTarget),
+          onclick: (e) => inboxFixGroup(live.g, e.currentTarget),
         }) : null,
         first.state === "ignored" || first.state === "done_elsewhere" ? null : button("snooze", `Snooze all ${g.requests.length}…`, {
           title: "Put every request of this group away until a time you choose, or until there's new activity: Undo brings them back",
-          onclick: (e) => inboxSnoozeGroup(g, e.currentTarget),
+          onclick: (e) => inboxSnoozeGroup(live.g, e.currentTarget),
         }),
         button("ignore", busy === "ignore" ? "Ignoring…" : `Ignore all ${g.requests.length}`, {
           title: "Ignore every request of this group: each stays ignored until someone asks you directly again or you stop ignoring it",
-          onclick: () => inboxIgnoreGroup(g),
+          onclick: () => inboxIgnoreGroup(live.g),
         }))),
     el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.groupErrors.get(g.key) ?? "" }),
-    el("ol", { class: "task-list inbox-group-rows", id: `${id}-rows`, "aria-labelledby": `${id}-title`, hidden: !open },
-      ...g.requests.map(row)));
+    rows);
 }
 
 /** Folds group `g`, or opens it. Folded, it is no longer read from: its selected request isn't. */

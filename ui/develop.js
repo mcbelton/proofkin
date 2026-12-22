@@ -1586,8 +1586,10 @@ function developRowLeavesOut(row) {
     || row.approval?.arguments_left_out);
 }
 
-/** The conversation, drawn again only where it changed: a new message is added (and said by
- * the screen reader, the feed being a log); a changed one is replaced in its place. */
+/** The conversation, a keyed list (reconcileList, #3184), newest first: a message not changed
+ * since it was drawn keeps its node, a new one is added (and said by the screen reader, the feed
+ * being a log), a changed one is replaced in its place; the focus stays where it was, and so
+ * does what the owner is reading further down. */
 function renderDevelopFeed() {
   const feed = $("#develop-feed");
   const session = developState.open;
@@ -1606,64 +1608,80 @@ function renderDevelopFeed() {
     return;
   }
   const nearTop = feed.scrollTop < 80;
+  const anchor = nearTop ? null : developReadingPlace(feed);
+  const top = feed.firstElementChild;
   const keys = developKeys(messages);
   // The Factory's suggestion for the session's work (ui/develop-factory.js, #3047), among them.
-  const factory = typeof developFactoryKey === "function" ? developFactoryKey(session) : null;
-  const wanted = new Set(factory ? [...keys, factory] : keys);
-  for (const child of [...feed.children]) {
-    const key = child.getAttribute("data-key");
-    if (!key || !wanted.has(key)) {
-      child.remove();
-      developState.drawn.delete(key);
-    }
-  }
-  const nodes = new Map([...feed.children].map((c) => [c.getAttribute("data-key"), c]));
-  let previous = null;
+  const factory = typeof developFactoryPlace === "function" ? developFactoryPlace(session) : null;
   const full = { ...session, messages: messages.map(developFullMessage) };
+  const items = [];
+  const card = { key: factory?.key, draw: (old) => developFactoryNode(session, old) };
   for (let i = messages.length - 1; i >= 0; i--) {
-    const row = messages[i];
-    const detail = developState.messageDetails.get(row.at);
-    const expanded = detail?.open && full.messages[i] !== row;
-    const m = expanded ? full.messages[i] : row;
-    const waiting = session.waiting?.id && m.approval?.id === session.waiting.id;
-    // How the owner approved a request this page answered: its card's Try again sends it again.
-    const approvedAs = developState.approvedAs.has(m.approval?.id) ? JSON.stringify(developState.approvedAs.get(m.approval.id)) : "";
-    // Where an approved run_plan_after's plan is in Tasks, which its card's Show in Tasks goes to;
-    // and the repository its #N are numbers of, which its pull requests are named by.
-    const kept = JSON.stringify(developKeptAt(m.approval, full));
-    const drawnFrom = `${JSON.stringify(m)}|${Boolean(expanded)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}|${approvedAs}|${kept}|${session.mentions_repo ?? ""}`;
-    const node = nodes.get(keys[i]);
-    if (node && developState.drawn.get(keys[i]) === drawnFrom) {
-      previous = node;
-      continue;
-    }
-    const fresh = developMessageNode(m, full);
-    if (row.at != null && (expanded || developRowLeavesOut(row))) {
-      const count = (row.attachment_count ?? 0) + (row.image_count ?? 0);
-      const files = count ? ` (${count} attachment${count === 1 ? "" : "s"})` : "";
-      const toggle = el("button", {
-        type: "button", class: "btn small", id: `develop-message-${row.at}`, "aria-expanded": String(Boolean(expanded)),
-        text: expanded ? "Show summary" : `Show message${files}`,
-      });
-      toggle.addEventListener("click", () => developToggleMessage(session, row, toggle));
-      fresh.querySelector(".msg-body").append(toggle);
-    }
-    fresh.setAttribute("data-key", keys[i]);
-    developState.drawn.set(keys[i], drawnFrom);
-    if (node) node.replaceWith(fresh);
-    else if (previous) previous.after(fresh);
-    else {
-      feed.prepend(fresh);
-      if (nearTop) feed.scrollTop = 0;
-    }
-    previous = fresh;
+    if (factory && i === factory.before - 1) items.push(card);
+    items.push({ key: keys[i], draw: (old) => developMessageDrawn(session, full, i, keys[i], old) });
   }
-  if (factory) developFactoryFeed(feed, session, keys);
+  if (factory?.before === 0) items.push(card);
   if (session.next) {
-    const earlier = el("button", { type: "button", class: "btn small", text: "Show earlier" });
-    earlier.addEventListener("click", () => developEarlier(session, earlier));
-    feed.append(earlier);
+    const earlier = (old) => old ?? developEarlierButton();
+    items.push({ key: "earlier", draw: earlier });
   }
+  const drawn = reconcileList(feed, items, {
+    key: (item) => item.key,
+    create: (item) => item.draw(null),
+    update: (old, item) => item.draw(old),
+  });
+  const kept = new Set(items.map((item) => item.key));
+  for (const key of [...developState.drawn.keys()]) if (!kept.has(key)) developState.drawn.delete(key);
+  if (nearTop && drawn[0] !== top) feed.scrollTop = 0;
+  else if (anchor?.node.isConnected) feed.scrollTop += anchor.node.getBoundingClientRect().top - anchor.top;
+  return drawn;
+}
+
+/** Where the owner reads in the conversation `feed`: its first row in view and how far from the
+ * top of the window it is, so drawing newer messages above it doesn't move it. Null where the
+ * page can't tell. */
+function developReadingPlace(feed) {
+  if (typeof feed.getBoundingClientRect !== "function") return null;
+  const top = feed.getBoundingClientRect().top;
+  const node = [...feed.children].find((c) => c.getBoundingClientRect().bottom > top);
+  return node ? { node, top: node.getBoundingClientRect().top } : null;
+}
+
+/** Show earlier, after the oldest message drawn: reads the session's earlier page. */
+function developEarlierButton() {
+  const earlier = el("button", { type: "button", class: "btn small", text: "Show earlier" });
+  earlier.addEventListener("click", () => developEarlier(developState.open, earlier));
+  return earlier;
+}
+
+/** Message `i` of `session` (`full`, each message as shown in full), keyed `key`: `old`, the
+ * node drawn before, while what it is drawn from is the same; else a new one. */
+function developMessageDrawn(session, full, i, key, old) {
+  const row = session.messages[i];
+  const detail = developState.messageDetails.get(row.at);
+  const expanded = detail?.open && full.messages[i] !== row;
+  const m = expanded ? full.messages[i] : row;
+  const waiting = session.waiting?.id && m.approval?.id === session.waiting.id;
+  // How the owner approved a request this page answered: its card's Try again sends it again.
+  const approvedAs = developState.approvedAs.has(m.approval?.id) ? JSON.stringify(developState.approvedAs.get(m.approval.id)) : "";
+  // Where an approved run_plan_after's plan is in Tasks, which its card's Show in Tasks goes to;
+  // and the repository its #N are numbers of, which its pull requests are named by.
+  const kept = JSON.stringify(developKeptAt(m.approval, full));
+  const drawnFrom = `${JSON.stringify(m)}|${Boolean(expanded)}|${waiting ? "waiting" : ""}|${session.watch?.keeping ? "watch" : ""}|${approvedAs}|${kept}|${session.mentions_repo ?? ""}`;
+  if (old && developState.drawn.get(key) === drawnFrom) return old;
+  const fresh = developMessageNode(m, full);
+  if (row.at != null && (expanded || developRowLeavesOut(row))) {
+    const count = (row.attachment_count ?? 0) + (row.image_count ?? 0);
+    const files = count ? ` (${count} attachment${count === 1 ? "" : "s"})` : "";
+    const toggle = el("button", {
+      type: "button", class: "btn small", id: `develop-message-${row.at}`, "aria-expanded": String(Boolean(expanded)),
+      text: expanded ? "Show summary" : `Show message${files}`,
+    });
+    toggle.addEventListener("click", () => developToggleMessage(session, row, toggle));
+    fresh.querySelector(".msg-body").append(toggle);
+  }
+  developState.drawn.set(key, drawnFrom);
+  return fresh;
 }
 
 /** A turn's cost line: what it used; on Copilot, what a premium request is for its model (see
@@ -1787,7 +1805,8 @@ function developUpkeepNodes(tool, args) {
   if (tool === "move_step" || tool === "pause_step" || tool === "resume_step") {
     const step = String(args.step ?? "");
     const task = (state.tasks ?? []).find((t) => t.plan === args.plan && t.step === step);
-    const shown = task && document.querySelector(`[data-task="${task.id}"]`);
+    // Tasks has its card, drawn or not yet: showStep draws it (#3184).
+    const shown = Boolean(task);
     const stepNodes = [el("span", { class: "mono", text: step }),
       ...(shown ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(task.id) }, "Show it in Tasks")] : [])];
     const nodes = [facts(["Plan", `Plan ${args.plan ?? ""}`], ["Step", stepNodes],
@@ -1932,8 +1951,11 @@ function developApprovalNode(approval, session) {
       what.push(box);
     }
   } else if (approval.tool === "cancel_task") {
+    // Tasks has its card, drawn or not yet: showStep draws it (#3184).
+    const inTasks = (state.tasks ?? []).some((t) => String(t.id) === String(args.task_id))
+      || document.querySelector(`[data-task="${args.task_id}"]`);
     what.push(el("p", {}, `Cancel task ${args.task_id}${args.why ? `: ${args.why}` : ""}`,
-      document.querySelector(`[data-task="${args.task_id}"]`)
+      inTasks
         ? [" · ", el("button", { type: "button", class: "btn link", onclick: () => showStep(args.task_id) }, "Show it in Tasks")] : null));
   } else if (approval.tool === "run_plan_after") {
     what.push(el("p", { text: developAfterWords(args) }));

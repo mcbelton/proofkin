@@ -22,8 +22,22 @@ const planFamilyGoing = (s) => s.status === "running" || s.status === "waiting";
  * root, automatic }. `parent` is the plan whose run it resumes, when that plan is listed;
  * `root` the first run of its family; `automatic` ({ try_number, tries }) when the boss
  * resumed it by itself, as `links` (`run_links`) say, else null; `how` is "automatic",
- * "manual" or, for a resume `links` don't name yet, null. */
+ * "manual" or, for a resume `links` don't name yet, null. Asked again of the same tasks and links
+ * (the same objects, in the same order), it answers the families it found before, which their
+ * callers only read: Tasks asks several times a draw (#3184). */
 function planFamilies(tasks, links = []) {
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  planFamilies.last ??= [];
+  const found = planFamilies.last.find((m) => same(m.tasks, tasks) && same(m.links, links));
+  if (found) return found.plans;
+  const plans = planFamiliesOf(tasks, links);
+  // Tasks asks with and without the links: one of each is kept.
+  planFamilies.last = [{ tasks: [...tasks], links: [...links], plans }, ...planFamilies.last].slice(0, 2);
+  return plans;
+}
+
+/** The families planFamilies finds, worked out. */
+function planFamiliesOf(tasks, links) {
   const plans = new Map();
   for (const t of tasks) {
     if (t.plan == null) continue;
@@ -133,9 +147,21 @@ function planContinuedConfirm(plan, runId) {
   });
 }
 
-/** The plans of the family `root` starts, by id, oldest first. */
+/** The plans of the family `root` starts, by id, oldest first. Each family's are found once for
+ * `plans` (planFamilies'), as Tasks asks for them for every card it draws (#3184). */
 function planFamilyMembers(plans, root) {
-  return [...plans.values()].filter((p) => p.root === root).map((p) => p.id).sort((a, b) => a - b);
+  planFamilyMembers.byPlans ??= new WeakMap();
+  let byRoot = planFamilyMembers.byPlans.get(plans);
+  if (!byRoot) {
+    byRoot = new Map();
+    for (const p of plans.values()) {
+      if (!byRoot.has(p.root)) byRoot.set(p.root, []);
+      byRoot.get(p.root).push(p.id);
+    }
+    for (const ids of byRoot.values()) ids.sort((a, b) => a - b);
+    planFamilyMembers.byPlans.set(plans, byRoot);
+  }
+  return [...(byRoot.get(root) ?? [])];
 }
 
 /** The family's newest run: the one that goes on from all the others. */

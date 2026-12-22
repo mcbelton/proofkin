@@ -56,6 +56,12 @@ vm.runInContext(read("layout.js"), sandbox, { filename: "layout.js" });
 vm.runInContext(read("markdown.js"), sandbox, { filename: "markdown.js" });
 vm.runInContext(read("inbox.js"), sandbox, { filename: "inbox.js" });
 const run = (code) => vm.runInContext(code, sandbox);
+/// What Needs you shows of the Inbox read again, as a live update reads it, and the strip drawn
+/// at the frame that follows (#3184).
+const readAsked = async () => {
+  await run("loadInboxAsked()");
+  run("flushRedraws()");
+};
 const shown = [];
 Object.assign(sandbox, {
   stamp: (ms) => `at ${ms}`,
@@ -328,7 +334,7 @@ const sections = {
     // What the Inbox's handlers did is read after the tasks, the Inbox's page closed: its 116
     // requests waited already, so none is said, and its list isn't read.
     Object.assign(answers, { "/api/inbox/runs": { runs: [] } });
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(run("inboxState.askedRead"), true);
     assert.equal(words($("#needs-you-h")), "117 need you");
     assert.equal(status.textContent, "", "what waited when the page loaded isn't announced");
@@ -370,7 +376,7 @@ const sections = {
       throw new Error(`unexpected request ${url}`);
     };
     // Before GET /api/state, nothing is read: no baseline, though the Inbox failed.
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(status.textContent, "");
     // The tasks and approvals read while the Inbox can't be: that draw sets the baseline.
     run("state").tasks = [tasks[0]];
@@ -384,12 +390,12 @@ const sections = {
     // ...but the Inbox read at last joins it unsaid: its requests waited already.
     inboxFails = false;
     run("state").inboxCounts = { needs_you: 4 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(words($("#needs-you-h")), "6 need you");
     assert.equal(status.textContent, "", "the Inbox's requests read late aren't announced");
     // And a new request after it is.
     run("state").inboxCounts = { needs_you: 5 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(status.textContent, "Needs you now: 5 Inbox requests.");
   },
 
@@ -400,7 +406,7 @@ const sections = {
     };
     // A digital worker's agent has no Inbox: once it says so and the tasks are read, that draw
     // sets the baseline and says nothing.
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(run("inboxState").available, false);
     run("state").tasks = [tasks[0]];
     run("state").approvals = [];
@@ -428,6 +434,7 @@ const sections = {
     assert.equal(status.textContent, "");
     // Resumed, the tasks that waited when the page loaded are drawn, not announced.
     run("setLivePaused(false)");
+    run("flushRedraws()");
     assert.equal(words($("#needs-you-h")), "2 need you");
     assert.equal(status.textContent, "", "what waited before Resume isn't announced as new");
     // What enters after it is.
@@ -456,18 +463,18 @@ const sections = {
     // The handlers' runs can't be read: the request's sign-off isn't known yet.
     run("state").tasks = [tasks[0]];
     run("state").approvals = [];
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(words($("#needs-you-h")), "1 needs you");
     assert.equal(status.textContent, "");
     // The runs read at last: the sign-off waited already, so it joins unsaid, its request read
     // whole though the Inbox's page, closed, reads no list (#3523).
     runsFail = false;
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(words($("#needs-you-h")), "2 need you");
     assert.equal(status.textContent, "", "a sign-off read late with its runs isn't announced");
     // A practice draft new after it is.
     runs.push({ request: "s2", proposals: [{ acted: { status: "practice", at: 2 } }] });
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.equal(status.textContent, "Needs you now: Draft a reply.");
   },
 
@@ -498,31 +505,31 @@ const sections = {
     // The Inbox's page, open before and closed now, still holds both requests' summaries.
     run("inboxState").info = { on: true, requests: [requests.s1, requests.s2] };
     run("state").inboxCounts = { needs_you: 2 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.deepEqual(shown(), ["s1", "s2"]);
     // Deleted elsewhere (#3523): its read finds it gone, and it leaves Needs you, though the
     // page's summary of it stays.
     missing.add("s2");
     run("state").inboxCounts = { needs_you: 1 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.deepEqual(shown(), ["s1"]);
     // Brought back elsewhere: the count moves, it is read again, and shows again.
     missing.delete("s2");
     run("state").inboxCounts = { needs_you: 2 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.deepEqual(shown(), ["s1", "s2"]);
     // A read that fails for another reason is tried again at the next look, though nothing
     // changed; once all are read, none is read again until something changes.
     run("inboxState").info = { on: true, requests: [] };
     busy.add("s1");
     run("state").inboxCounts = { needs_you: 3 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.deepEqual(shown(), ["s2"]);
     busy.delete("s1");
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.deepEqual(shown(), ["s1", "s2"]);
     asked.length = 0;
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.deepEqual(asked, []);
   },
 
@@ -612,7 +619,7 @@ const sections = {
     assert.ok(line.hidden);
     // The agent's count: the line says it, and Needs you counts the same requests in one item.
     run("state").inboxCounts = { needs_you: 3 };
-    await run("loadInboxAsked()");
+    await readAsked();
     assert.ok(!line.hidden);
     assert.equal(words(line), "3 requests wait for you in the Inbox Open the Inbox");
     assert.equal(words($("#needs-you-h")), "3 need you");

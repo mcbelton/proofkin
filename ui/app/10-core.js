@@ -686,6 +686,8 @@ function originsModified(origins) {
 // the page under Settings or Get started, a Settings section not open. It is drawn once it shows
 // again, from the state then, however often that changed meanwhile: a ResizeObserver sees it get
 // a box. The counts it gives elsewhere (a pane's head and rail) change all the same, in place.
+// It waits too while it is in a closed <details>, and while the page is in the background
+// (document.hidden), until the page shows again (#3184).
 
 /** Whether section `node` shows now: it is on the page, and neither it nor what holds it is
  * hidden (checkVisibility). A browser that can't tell shows every section, as before. */
@@ -694,17 +696,53 @@ function sectionShows(node) {
   return typeof node.checkVisibility !== "function" || node.checkVisibility();
 }
 
-/** Puts off `draw`, which draws section `node`, while the section doesn't show: whether it did.
- * Only the last draw put off runs, once the section shows (drawPutOff). A browser without
- * ResizeObserver draws it now. */
-function deferWhileHidden(node, draw) {
-  if (!node || node.drawForced || typeof ResizeObserver !== "function" || sectionShows(node)) {
-    if (node) node.drawDue = null;
+/** Whether the page is in the background (#3184): another tab, or the window minimized. */
+function pageHidden() {
+  return typeof document === "object" && document?.hidden === true;
+}
+
+/** Whether `node` is in a closed <details>, which shows only its summary (#3184). */
+function inClosedDetails(node) {
+  for (let n = node; n?.parentNode; n = n.parentNode) {
+    const p = n.parentNode;
+    if (p.localName === "details" && !p.hasAttribute?.("open") && n.localName !== "summary") return true;
+  }
+  return false;
+}
+
+/** Whether section `node` may be drawn now (#3184): it shows (sectionShows), isn't in a closed
+ * <details>, and the page isn't in the background. */
+function paneShows(node) {
+  return sectionShows(node) && !inClosedDetails(node) && !pageHidden();
+}
+
+/** The sections with a draw put off (deferWhileHidden), drawn as they show again. */
+function putOffDraws() {
+  putOffDraws.all ??= new Set();
+  return putOffDraws.all;
+}
+
+/** Puts off `draw`, which draws section `node`, while the section doesn't show (`shows`, by
+ * default paneShows): whether it did. Only the last draw put off runs, once the section shows
+ * (drawPutOff): a ResizeObserver sees it get a box, the layout changing asks (readsShown), and so
+ * does the page coming back from the background (#3184). A browser without ResizeObserver draws
+ * it now, unless the page is in the background. */
+function deferWhileHidden(node, draw, shows = paneShows) {
+  if (!node || node.drawForced || shows(node) || (typeof ResizeObserver !== "function" && !pageHidden())) {
+    if (node) {
+      node.drawDue = null;
+      putOffDraws().delete(node);
+    }
     return false;
   }
   node.drawDue = draw;
-  node.drawWatch ??= new ResizeObserver(() => drawPutOff(node));
-  node.drawWatch.observe(node);
+  node.drawShows = shows;
+  putOffDraws().add(node);
+  watchPageShown();
+  if (typeof ResizeObserver === "function") {
+    node.drawWatch ??= new ResizeObserver(() => drawPutOff(node));
+    node.drawWatch.observe(node);
+  }
   return true;
 }
 
@@ -712,8 +750,9 @@ function deferWhileHidden(node, draw) {
  * (`force`), for what needs its latest cards (Show in Tasks): whether it drew. */
 function drawPutOff(node, force = false) {
   const draw = node?.drawDue;
-  if (!draw || (!force && !sectionShows(node))) return false;
+  if (!draw || (!force && !(node.drawShows ?? paneShows)(node))) return false;
   node.drawDue = null;
+  putOffDraws().delete(node);
   node.drawWatch?.unobserve(node);
   node.drawForced = force;
   try {
@@ -722,6 +761,28 @@ function drawPutOff(node, force = false) {
     node.drawForced = false;
   }
   return true;
+}
+
+/** Draws each section put off that shows now (#3184): whether any drew. */
+function drawsShown() {
+  let drew = false;
+  for (const node of [...putOffDraws()]) {
+    if (!node.isConnected) putOffDraws().delete(node);
+    else if (drawPutOff(node)) drew = true;
+  }
+  return drew;
+}
+
+/** Once the page comes back from the background (#3184), the redraws asked for meanwhile and
+ * the sections put off are drawn: a ResizeObserver doesn't see a page shown again. Watches once. */
+function watchPageShown() {
+  if (watchPageShown.watching || typeof document !== "object" || typeof document?.addEventListener !== "function") return;
+  watchPageShown.watching = true;
+  document.addEventListener("visibilitychange", () => {
+    if (pageHidden()) return;
+    if (typeof flushRedraws === "function") flushRedraws();
+    drawsShown();
+  });
 }
 
 // ---------- lists read while they show (#3182) ----------
@@ -797,6 +858,8 @@ function listWatch(node, inView = false) {
  * shown or a card scrolled into view lets it: resolves once they are read. A read that fails
  * says so in a toast, as the page's refresh does. */
 function readsShown() {
+  // The sections put off while hidden that show now are drawn too (#3184).
+  drawsShown();
   const due = [];
   for (const [key, { node, read, inView }] of [...listReads()]) {
     if (!listShows(node, inView)) continue;
@@ -1720,7 +1783,9 @@ function providerLabel(p) {
   return { copilot: "Copilot", claude: "Claude", codex: "Codex" }[p] || p;
 }
 function clock(ms) {
-  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  // One formatter for every time: making one per call costs more than drawing a card (#3184).
+  clock.format ??= new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+  return clock.format.format(new Date(ms));
 }
 const dayWords = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 /** When something happened: its time, with its day unless it is today ("Yesterday, 9:25 PM",
@@ -1739,6 +1804,11 @@ function stamp(ms) {
     month: "short", day: "numeric", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
   });
   return `${date}, ${clock(ms)}`;
+}
+/** The day stamp() says its times from: what a row kept as drawn depends on, as its times say
+ * "Yesterday" once the day changes (#3184). */
+function stampDay() {
+  return new Date(Date.now()).toDateString();
 }
 function duration(ms) {
   const s = Math.max(0, Math.round(ms / 1000));

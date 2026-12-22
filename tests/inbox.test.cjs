@@ -1092,10 +1092,14 @@ async function groups() {
   assert.equal(document.activeElement, rowButton(newestFirst[0]));
   await fire(rowButton(newestFirst[0]), "keydown", { key: "ArrowUp" });
   assert.equal(document.activeElement, toggle());
-  // A refresh keeps it open; folded again, focus stays on it.
+  // A refresh keeps it open, and each of its rows the same element (#3184); folded again, focus
+  // stays on it.
+  const drawnRows = groupRows().children;
   await S.loadInbox();
   requests.length = 0;
   assert.equal(groupRows().hidden, false);
+  assert.ok(groupRows().children.every((li, i) => li === drawnRows[i]), "its rows keep their elements");
+  assert.ok(groupRows().children.every((li) => li.getAttribute("data-key") === li.dataset.request), "each row in its keyed list");
   await fire(toggle(), "click");
   assert.equal(groupRows().hidden, true);
   assert.equal(document.activeElement, toggle());
@@ -2360,6 +2364,8 @@ async function inboxPage() {
   opener.focus();
   run("inboxPageApply()");
   for (let i = 0; i < 5; i++) await tick();
+  // The read put off while the page was closed draws at the next frame (#3184).
+  run("flushRedraws()");
   assert.equal(page.hidden, false);
   assert.equal(layout.hidden, true, "the panes are hidden");
   assert.equal(opener.getAttribute("aria-current"), "page");
@@ -2996,6 +3002,8 @@ async function archiveDelete() {
   assert.equal(rowOf(again), null, "a request removed meanwhile isn't put back");
   $("#inbox-h").focus();
   await S.loadInbox({ live: true });
+  // A live read draws at the next frame (#3184).
+  vm.runInContext("flushRedraws()", sandbox);
   assert.equal(rowOf(again), null);
   ignoredCount(121, 121);
   assert.equal(words($("#inbox-error")), "");

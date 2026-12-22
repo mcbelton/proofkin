@@ -35,15 +35,29 @@ function taskClearEnd(tasks) {
  * status, keeps, started_ms, lead, plans } (`status` and `keeps` as taskClearEnd says). A
  * plan and the runs that resume it (see planFamilies) are one item, keyed by its first plan,
  * with all their plans (`plans`): finished once none of them goes on, it ended as its newest
- * run did. Running and waiting ones, and a plan that goes on, can't. */
+ * run did. Running and waiting ones, and a plan that goes on, can't. Asked again of the same
+ * tasks (the same objects, in the same order), it answers what it found before: Tasks asks
+ * several times a draw (#3184). */
 function taskClearItems(tasks) {
+  const last = taskClearItems.last;
+  if (last && last.tasks.length === tasks.length && last.tasks.every((t, i) => t === tasks[i])) return last.items;
+  // How each task and family ended is worked out again only once its steps change: a live
+  // update changes one of them.
+  const ends = (taskClearItems.ends ??= new WeakMap());
+  const endOf = (key, steps) => {
+    const at = ends.get(steps[0]);
+    if (at?.key === key && at.steps.length === steps.length && at.steps.every((s, i) => s === steps[i])) return at.end;
+    const end = taskClearEnd(steps);
+    ends.set(steps[0], { key, steps, end });
+    return end;
+  };
   const families = planFamilies(tasks);
   const items = [];
   const seen = new Set();
   for (const t of tasks) {
     if (t.plan == null) {
       if (!taskClearGoing(t)) {
-        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, ...taskClearEnd([t]), started_ms: t.started_ms, lead: null, plans: [] });
+        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, ...endOf(`task:${t.id}`, [t]), started_ms: t.started_ms, lead: null, plans: [] });
       }
       continue;
     }
@@ -56,10 +70,11 @@ function taskClearItems(tasks) {
     if (taskClearContinuedIn(families, plans) != null) continue;
     const steps = families.get(root).steps;
     items.push({
-      key: `plan:${root}`, kind: "plan", id: root, ...taskClearEnd(planFamilyNewest(families, root).steps),
+      key: `plan:${root}`, kind: "plan", id: root, ...endOf(`plan:${root}`, planFamilyNewest(families, root).steps),
       started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans,
     });
   }
+  taskClearItems.last = { tasks: [...tasks], items };
   return items;
 }
 
@@ -204,19 +219,27 @@ function taskClearName(item) {
   return `Select ${what}${along} (${statusEntry(item.status).word.toLowerCase()}) to clear`;
 }
 
-/** Puts a checkbox on the title line of each finished card in `list` (the list renderTasks
- * drew from `tasks`, or the cards it drew), ticked as picked, and gives focus back to the one
- * that had it before the list was drawn again (`focused`, its key). */
-function taskClearMark(list, tasks, focused = null) {
-  const items = new Map(taskClearItems(tasks).map((i) => [i.key, i]));
-  for (const card of Array.isArray(list) ? list : list.children) {
-    const key = card.hasAttribute("data-plan") ? `plan:${card.getAttribute("data-plan")}`
-      : card.hasAttribute("data-task") ? `task:${card.getAttribute("data-task")}` : null;
-    const item = items.get(key);
-    const top = card.querySelector(".plan-head, .task-top");
-    if (!item || !top) continue;
-    const box = el("input", {
-      type: "checkbox", "data-clear": key, "aria-label": taskClearName(item), checked: taskClearPicked.has(key),
+/** Card `card`'s checkbox, for finished `item` (taskClearItems', or none: no checkbox), on its
+ * title line: put there, or the one it has kept as it is, ticked as picked; it has the focus
+ * again if `focused` is its key. */
+function taskClearMarkCard(card, item, focused = null) {
+  const first = card.firstElementChild;
+  const top = /(^|\s)(plan-head|task-top)(\s|$)/.test(first?.className ?? "") ? first : card.querySelector(".plan-head, .task-top");
+  if (!top) return;
+  const had = top.firstElementChild?.matches?.("label.task-pick") ? top.firstElementChild : null;
+  if (!item) {
+    had?.remove();
+    return;
+  }
+  const key = item.key;
+  // Its name says when the plan started, as stamp() does on the day it is drawn: made again only
+  // once what it says changes (#3184).
+  const said = JSON.stringify([item.kind, item.id, item.lead, item.started_ms, item.plans.length, item.status, new Date().toDateString()]);
+  let box = had?.querySelector("input");
+  if (box?.getAttribute("data-clear") !== key) {
+    had?.remove();
+    box = el("input", {
+      type: "checkbox", "data-clear": key, "aria-label": taskClearName(item),
       onchange: () => {
         if (box.checked) taskClearPicked.add(key);
         else taskClearPicked.delete(key);
@@ -225,8 +248,11 @@ function taskClearMark(list, tasks, focused = null) {
       },
     });
     top.prepend(el("label", { class: "task-pick", title: "Select to clear" }, box));
-    if (key === focused) box.focus();
-  }
+  } else if (box.taskClearSaid !== said) box.setAttribute("aria-label", taskClearName(item));
+  box.taskClearSaid = said;
+  const picked = taskClearPicked.has(key);
+  if (box.checked !== picked) box.checked = picked;
+  if (key === focused && document.activeElement !== box) box.focus();
 }
 
 /** The key of the checkbox in `list` that has focus, if one has. */

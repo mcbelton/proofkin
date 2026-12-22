@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadApp, slice } = require("./app-loader.cjs");
+const { loadApp, plainReconcile, slice } = require("./app-loader.cjs");
 
 const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
 const peerCards = slice("const peerUpgradePending =", "function resolvedRefusal(");
@@ -47,7 +47,7 @@ function earlyPage() {
   let source;
   const noop = () => {};
   const context = {
-    state, authLost: false, token: "test-session",
+    state, authLost: false, token: "test-session", reconcileList: plainReconcile,
     // The chat's Ask conversation (tests/chat_conversations.test.cjs), with no question asked.
     chat: { thread: { id: null, conversation: null, turns: [] } },
     $: (sel) => nodes[sel],
@@ -83,21 +83,27 @@ function earlyPage() {
     loadConnect: noop, loadFactory: noop, loadInvites: noop,
   };
   // Count each draw of the peer cards, with the boss's name the page had then.
-  pageWith(context, `${menu};${peerCards};${taskUpdates};${liveUpdates};
+  const page = Object.assign(loadApp({}), context);
+  vm.runInContext(`${menu};${peerCards};${taskUpdates};${liveUpdates};
     const drawPeers = renderPeers;
     renderPeers = () => { seenRender(); drawPeers(); };
-    connectEvents();`);
+    connectEvents();`, page);
 
   // The tunnel opens the stream with its first events: GET /api/state is still on its way.
   source.onopen();
   assert.equal(typeof seen.answer, "function", "the page asks for its state when the stream opens");
-  const send = (event) => source.onmessage({ data: JSON.stringify(event) });
+  // Each event, then the frame that draws what it changed (#3184).
+  const send = (event) => {
+    source.onmessage({ data: JSON.stringify(event) });
+    page.flushRedraws();
+  };
   const answer = async (seq, tasks = []) => {
     seen.answer({
       seq, me: { name: "release-boss", version }, peers: [], trusted: [], squads: [],
       feed: [], tasks, ignored: [], approvals: [],
     });
     await new Promise((resolve) => setImmediate(resolve));
+    page.flushRedraws();
   };
   return { nodes, state, seen, send, answer };
 }
@@ -136,16 +142,15 @@ async function earlyTasks() {
   assert.deepEqual(seen.taskRenders, [], "the events wait for the snapshot");
 
   await answer(5, [{ id: 1, status: "done" }, { id: 3, status: "running" }]);
-  assert.deepEqual(seen.taskRenders, [
-    ["1:done", "3:running"], ["1:done", "3:running", "2:running"], ["1:done", "3:running", "2:waiting"],
-  ], "only tasks newer than the snapshot are replayed, in order");
+  assert.deepEqual(seen.taskRenders, [["1:done", "3:running"], ["1:done", "3:running", "2:waiting"]],
+    "only tasks newer than the snapshot are replayed, in order, and drawn once together");
 }
 
 function cardsWithoutMe() {
   const nodes = { "#peer-list": list(), "#peer-count": list(), "#trust-list": list() };
   const state = { peers: [olderPeer], trusted: [] };
   const renderPeers = pageWith({
-    state,
+    state, reconcileList: plainReconcile,
     $: (sel) => nodes[sel],
     el: (tag, attrs, ...children) => ({
       tag, attrs, children: children.flat().filter((c) => c != null && c !== false),
