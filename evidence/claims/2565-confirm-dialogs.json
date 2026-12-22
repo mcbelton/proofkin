@@ -12,9 +12,11 @@
     {
       "id": "UI-DISCARD-CHANGED-DIALOG-2565",
       "area": "ui",
-      "claim": "A form dialog whose fields changed since it opened or since its form was last sent, or whose send failed with a .form-error, asks \"Discard <what>?\" (its data-discard, else \"your changes\") before Escape or its Cancel or Close button closes it, with Keep editing, which has the focus, keeps what was typed and goes back to the field, and Discard, which closes it. Unchanged, sent, or a dialog that isn't a form such as the plan editor, it closes at once, and a backdrop click never closes it once something was typed.",
+      "claim": "If any form in a dialog changed since opening or its last submission, or its submission failed with a .form-error, Escape, Cancel and Close ask \"Discard <what>?\" (its data-discard, else \"your changes\"). This includes Stand-in's tab panels and the Agent factory's Configure editors (#3564). Saving one tab leaves the others guarded. Keep editing has focus, keeps what was typed and goes back to the field on its tab. Discard closes the dialog. The topic form's own Cancel asks about and resets only that form. With no outstanding edits or no form, the dialog closes at once. A backdrop click never closes it once something was typed.",
       "tests": [
-        "ui::confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding"
+        "ui::confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast",
+        "ui::the_standin_dialog_sets_where_it_listens_from_the_chats_and_channels_work_iq_lists"
       ]
     }
   ]

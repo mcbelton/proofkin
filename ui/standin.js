@@ -83,6 +83,7 @@ const standinState = {
   mentions: [],
   // The topic form as it was filled (see standinTopicNow), to tell when it has changed.
   topicFilled: null,
+  sourceQueryFilled: "",
   // What a topic's sources keep to (src/standin/sources.rs), as the sources routes last said.
   sourceLimits: { sources: 20, chars: 64000 },
   // What General's Model and Stand-in agent pickers offer, as /api/standin/choices answered
@@ -896,23 +897,20 @@ function standinTopicNow() {
   return JSON.stringify({ name: $("#standin-topic-name").value, ...standinTopicBody() });
 }
 
-/// Says in each form's footer, in words, when the form has changes it hasn't saved: General,
-/// Where it listens and Who and limits against the settings as saved, the topic form against
-/// the topic it was filled with.
+// The footers and guardDialog use the same comparison, including edits made without typing.
+const standinUnsaved = {
+  general: () => Object.keys(standinGeneralChanges()).length > 0,
+  rules: () => Object.keys(standinRulesChanges()).length > 0,
+  listening: () => standinState.listening
+    && JSON.stringify(standinListeningBody()) !== JSON.stringify(standinListeningSaved()),
+  topic: () => standinState.topicFilled !== null && standinTopicNow() !== standinState.topicFilled,
+};
+
 function standinShowUnsaved() {
   if (!standinState.info) return;
-  const say = (id, changed, words) => {
-    $(id).textContent = changed ? words : "";
-  };
-  const tab = "Unsaved changes on this tab";
-  say("#standin-general-unsaved", Object.keys(standinGeneralChanges()).length > 0, tab);
-  say("#standin-rules-unsaved", Object.keys(standinRulesChanges()).length > 0, tab);
-  if (standinState.listening) {
-    say("#standin-listening-unsaved",
-      JSON.stringify(standinListeningBody()) !== JSON.stringify(standinListeningSaved()), tab);
-  }
-  if (standinState.topicFilled !== null) {
-    say("#standin-topic-unsaved", standinTopicNow() !== standinState.topicFilled, "Unsaved changes to this topic");
+  for (const [name, changed] of Object.entries(standinUnsaved)) {
+    const words = name === "topic" ? "Unsaved changes to this topic" : "Unsaved changes on this tab";
+    $(`#standin-${name}-unsaved`).textContent = changed() ? words : "";
   }
 }
 
@@ -1559,6 +1557,7 @@ function standinResetSourceForm() {
   $("#standin-source-list-error").textContent = "";
   standinCheck("standin-source-kind", "file");
   $("#standin-source-link").value = "";
+  standinState.sourceQueryFilled = "";
   $("#standin-source-query").value = "";
   $("#standin-source-from").value = "all";
   $("#standin-source-weekly").checked = false;
@@ -5176,6 +5175,7 @@ async function standinGapSource(gap, button) {
   standinEditTopic(target);
   standinCheck("standin-source-kind", "search");
   standinShowSourceKind();
+  standinState.sourceQueryFilled = gap.subject;
   $("#standin-source-query").value = gap.subject;
   ($("#standin-source-add").disabled ? $("#standin-topic-about") : $("#standin-source-query")).focus();
 }
@@ -6675,6 +6675,14 @@ async function standinToggle() {
   }
   $("#standin-mention-add").addEventListener("click", standinAddMentions);
   // Each form's footer says when it has unsaved changes, as they are typed and picked.
+  for (const [name, changed] of Object.entries(standinUnsaved)) {
+    $(`#standin-${name}-form`).hasUnsavedChanges = () => {
+      if (!standinState.info) return undefined;
+      // Source text is saved separately from the topic. A gap prefills its search.
+      return changed() || (name === "topic" && (Boolean($("#standin-source-link").value)
+        || $("#standin-source-query").value !== standinState.sourceQueryFilled));
+    };
+  }
   for (const type of ["input", "change"]) dialog.addEventListener(type, () => standinShowUnsaved());
   submit("#standin-general-form", standinSaveGeneral);
   submit("#standin-rules-form", standinSaveRules);

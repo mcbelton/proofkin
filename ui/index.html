@@ -2479,7 +2479,7 @@
             <p class="form-error field-error" id="standin-topic-error" role="alert"></p>
             <p class="form-footer-note" id="standin-topic-unsaved" role="status"></p>
             <div class="dialog-actions">
-              <button type="button" class="btn" id="standin-topic-cancel">Cancel</button>
+              <button type="button" class="btn" id="standin-topic-cancel" data-discard-form>Cancel</button>
               <button type="submit" class="btn primary" id="standin-topic-submit" data-icon="add">Add topic</button>
             </div>
           </div>
@@ -3246,13 +3246,13 @@
       <section role="tabpanel" id="fpanel-blueprint" aria-labelledby="ftab-blueprint" class="tab-panel factory-panel" tabindex="0" hidden>
         <div class="factory-edit-head">
           <div class="segmented" role="radiogroup" aria-label="Edit with" id="factory-edit-mode">
-            <button type="button" role="radio" data-mode="form" aria-checked="true">Form</button>
-            <button type="button" role="radio" data-mode="json" aria-checked="false" tabindex="-1">JSON</button>
+            <button type="button" role="radio" data-mode="form" aria-controls="factory-form-box" aria-checked="true">Form</button>
+            <button type="button" role="radio" data-mode="json" aria-controls="factory-json-box" aria-checked="false" tabindex="-1">JSON</button>
           </div>
           <span class="muted small">The form edits its blueprint; JSON edits all of it, its eval suite too.</span>
         </div>
         <div id="factory-form-box" class="factory-edit-box"></div>
-        <div id="factory-json-box" class="factory-edit-box" hidden></div>
+        <form id="factory-json-box" class="factory-edit-box" hidden></form>
       </section>
       <section role="tabpanel" id="fpanel-evaluate" aria-labelledby="ftab-evaluate" class="tab-panel factory-panel" tabindex="0" hidden></section>
       <section role="tabpanel" id="fpanel-reports" aria-labelledby="ftab-reports" class="tab-panel factory-panel" tabindex="0" hidden></section>

@@ -1291,7 +1291,7 @@ textarea { resize: vertical; }
 .factory-badges .badge { margin-left: 0; }
 /* Configure: the blueprint as a form (structured first), or as JSON. */
 .factory-edit-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-.factory-edit-box { display: flex; flex-direction: column; gap: 14px; }
+.factory-edit-box { display: flex; flex-direction: column; gap: 14px; padding: 0; }
 .factory-edit-box[hidden] { display: none; }
 .factory-form { display: flex; flex-direction: column; gap: 16px; padding: 0; }
 .factory-form-section { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border); min-width: 0; }

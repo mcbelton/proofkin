@@ -947,6 +947,8 @@ async function checkFactoryFolders(button, result) {
 function renderFactoryBlueprint() {
   const panel = $("#factory-json-box");
   const draft = factoryState.draft;
+  factoryState.jsonEdited = false;
+  panel.hasUnsavedChanges = () => factoryState.jsonEdited;
   if (!draft) {
     panel.replaceChildren(el("p", { class: "muted", text: "This agent has no draft to edit." }));
     return;
@@ -956,7 +958,6 @@ function renderFactoryBlueprint() {
     "aria-label": `Blueprint of ${factoryState.open} (JSON)`, "aria-describedby": "factory-json-hint",
   });
   area.value = JSON.stringify(draft.blueprint, null, 2);
-  factoryState.jsonEdited = false;
   area.addEventListener("input", () => { factoryState.jsonEdited = true; });
   const status = el("div", { id: "factory-save-result", role: "status" });
   const error = el("p", { class: "form-error", id: "factory-save-error", role: "alert" });
@@ -1242,6 +1243,7 @@ function renderFactoryConfigure() {
     el("div", { class: "factory-actions" }, save),
     el("div", { id: "factory-form-result", role: "status" }));
   const edited = () => { factoryState.formEdited = true; };
+  form.hasUnsavedChanges = () => factoryState.formEdited;
   form.addEventListener("input", edited);
   form.addEventListener("change", edited);
   form.addEventListener("submit", (e) => {

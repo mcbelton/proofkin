@@ -199,33 +199,56 @@ function confirmTyped(typed) {
 /// A dialog closes on a backdrop click only while nothing was typed in it, so a stray click
 /// never discards input. Escape, and its Cancel or ✕ Close button (#<name>-cancel or
 /// #<name>-close for #<name>-dialog, or Cancel among its .dialog-actions), close it at once
-/// while nothing changed (not every browser closes a modal dialog on Escape by itself). A form
-/// dialog (one whose content is a form) whose fields changed since it opened, or since its form
-/// was last sent, or whose send failed (a .form-error says why), asks first: "Discard <what>?"
-/// (the dialog's data-discard, else "your changes"), with Keep editing, which has the focus and
-/// goes back to the field the owner left, and Discard. A dialog whose script sets
+/// while nothing changed (not every browser closes a modal dialog on Escape by itself). If any
+/// form in the dialog changed since it opened or was last sent, or its send failed (a
+/// .form-error says why), it asks first: "Discard <what>?" (the dialog's data-discard,
+/// else "your changes"), with Keep editing, which has the focus and goes back to the
+/// field, and Discard. A dialog whose script sets
 /// `dialog.askToClose` (a function resolving whether to close, as New from an idea's does) has
 /// Escape, the browser's own close request and a backdrop click ask it instead, and its Cancel
 /// and Close buttons close it as they say.
 function guardDialog(dialog) {
-  // Changed since it opened or its form was last sent, and changed at all since it opened.
-  let dirty = false;
+  // Forms in different tabs save independently. Keep them in order of last edit.
+  const edits = new Map();
   let typed = false;
-  // The field last changed, and the dismissing button let through once Discard is chosen.
-  let field = null;
   let passing = null;
   let asking = false;
   const name = () => (dialog.id ?? "").replace(/-dialog$/, "");
-  const isField = (node) => ["input", "select", "textarea"].includes(node?.localName);
-  const isForm = () => [...dialog.children].some((c) => c.localName === "form");
-  const failed = () => typed && [...dialog.querySelectorAll(".form-error")]
-    .some((n) => !n.closest("[hidden]") && n.textContent.trim() !== "");
+  // A top-level form owns the whole dialog, including later stages and errors outside
+  // the form (Connect a repository). Nested forms each own just their part.
+  const scope = (target) => {
+    const form = target.closest("form");
+    if (form) return form.parentNode === dialog ? dialog : form;
+    return [...dialog.children].some((child) => child.localName === "form") ? dialog : null;
+  };
+  // An error in a hidden tab still counts, but not one hidden within the form.
+  const failed = (form) => [...form.querySelectorAll(".form-error")]
+    .some((n) => !form.contains(n.closest("[hidden]")) && n.textContent.trim() !== "");
+  function changed(only) {
+    if (dialog.askToClose || dialog.id === "confirm-dialog") return null;
+    for (const [form, edit] of [...edits].reverse()) {
+      if (!dialog.contains(form) || (only && form !== only)) continue;
+      const unsaved = form.hasUnsavedChanges?.() ?? !edit.sent;
+      if (!unsaved && !failed(form)) continue;
+      if (form.contains(edit.field)) return edit.field;
+      // A form can redraw its fields, for example after a validation error.
+      const replacement = edit.field.id && document.getElementById(edit.field.id);
+      if (replacement && form.contains(replacement)) return replacement;
+      return form.querySelector('[aria-invalid="true"]') ?? form.closest('[role="tabpanel"]') ?? form;
+    }
+    // Removing a chip or a row can change a form without an input event.
+    for (const form of only ? [only] : dialog.querySelectorAll("form")) {
+      if (edits.has(form) || !form.hasUnsavedChanges?.()) continue;
+      if (form.contains(document.activeElement)) return document.activeElement;
+      return form.closest('[role="tabpanel"]') ?? form;
+    }
+    return null;
+  }
   const dismisses = (button) => button.id === `${name()}-cancel` || button.id === `${name()}-close`
     || (button.textContent.trim() === "Cancel" && Boolean(button.closest(".dialog-actions")));
-  async function askDiscard(discard, from) {
+  async function askDiscard(discard, back) {
     if (asking) return;
     asking = true;
-    const back = isField(from) ? from : field;
     let yes = false;
     try {
       yes = await confirmDialog({
@@ -236,11 +259,19 @@ function guardDialog(dialog) {
         danger: true,
         irreversible: true,
       });
+      // A live update may have closed this dialog and its next opening is unrelated.
+      if (!asking || !dialog.open) return;
     } finally {
       asking = false;
     }
     if (yes) discard();
-    else if (back?.isConnected) back.focus();
+    else if (back.isConnected) {
+      const panel = back.closest('[role="tabpanel"]');
+      if (panel?.hidden) dialog.querySelector(`[role="tab"][aria-controls="${panel.id}"]`)?.click();
+      const box = back.closest("[hidden]");
+      if (box?.id) dialog.querySelector(`[role="radio"][aria-controls="${box.id}"]`)?.click();
+      back.focus();
+    }
   }
   const closeAsked = async () => {
     if (asking) return;
@@ -251,57 +282,66 @@ function guardDialog(dialog) {
       asking = false;
     }
   };
-  // A dialog with its own askToClose asks that instead, and its buttons close it as they say.
-  const changed = () => !dialog.askToClose && isForm() && (dirty || failed());
   dialog.addEventListener("input", (e) => {
-    dirty = true;
     typed = true;
-    if (isField(e.target)) field = e.target;
+    const form = scope(e.target);
+    if (!form) return;
+    edits.delete(form);
+    edits.set(form, { field: e.target, sent: false });
   });
   // Sent, what was typed is no longer only here: a dialog that stays open to show the result
   // closes at once, unless its send failed and says so in a .form-error.
   dialog.addEventListener("submit", (e) => {
-    if (e.target?.parentNode === dialog) dirty = false;
+    const edit = edits.get(scope(e.target));
+    if (edit) edit.sent = true;
   });
   dialog.addEventListener("close", () => {
-    dirty = false;
+    edits.clear();
     typed = false;
-    field = null;
+    asking = false;
   });
   // In the capture phase, so the button's own handler doesn't close the dialog first.
   dialog.addEventListener("click", (e) => {
     const button = e.target?.closest?.("button");
-    if (!button || button === passing || !dialog.contains(button) || !dismisses(button) || !changed()) return;
+    if (!button || button === passing || !dialog.contains(button) || !dismisses(button)) return;
+    const only = button.hasAttribute("data-discard-form") ? scope(button) : null;
+    const field = changed(only);
+    if (!field) return;
     e.preventDefault();
     e.stopPropagation();
     askDiscard(() => {
+      // Some Cancel buttons reset just their own form and leave the dialog open.
+      if (only) edits.delete(only);
       passing = button;
       try {
         button.click();
       } finally {
         passing = null;
       }
-    });
+    }, field);
   }, { capture: true });
   dialog.addEventListener("click", (e) => {
     if (e.target !== dialog) return undefined;
     if (dialog.askToClose) return closeAsked();
-    if (!typed) dialog.close();
+    if (!typed && !changed()) dialog.close();
     return undefined;
   });
-  dialog.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || e.defaultPrevented) return undefined;
+  const requestClose = (e) => {
+    if (e.defaultPrevented) return undefined;
     e.preventDefault();
     if (dialog.askToClose) return closeAsked();
-    if (changed()) askDiscard(() => dialog.close(), e.target);
-    else dialog.close();
+    const field = changed();
+    if (field) {
+      // In a single-form dialog Escape returns to the field the owner left.
+      const from = e.target;
+      const back = scope(from) === dialog && ["input", "select", "textarea"].includes(from.localName) ? from : field;
+      askDiscard(() => dialog.close(), back);
+    } else dialog.close();
     return undefined;
-  });
-  dialog.addEventListener("cancel", (e) => {
-    if (!dialog.askToClose) return undefined;
-    e.preventDefault();
-    return closeAsked();
-  });
+  };
+  dialog.addEventListener("keydown", (e) => e.key === "Escape" ? requestClose(e) : undefined);
+  // A file picker's cancel bubbles; it isn't a request to close the dialog.
+  dialog.addEventListener("cancel", (e) => e.target === dialog ? requestClose(e) : undefined);
 }
 
 // Radio groups: click and arrow keys (WAI-ARIA radiogroup pattern).
