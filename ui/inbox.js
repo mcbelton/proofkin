@@ -29,7 +29,7 @@
 // an hour, tomorrow or Monday at 09:00, or a time picked), sends the IDs through the same bulk
 // route and leaves an inline Undo where they were; snoozed requests fold apart under Snoozed,
 // each offering Stop snoozing. Its loading, empty ("Nothing waits for you · checked 09:42 ·
-// Teams, GitHub OK", only when every source answered), no-match (with Clear filters) and
+// Teams, GitHub OK", only while on and every source answered), no-match (with Clear filters) and
 // source-error (an alert naming the source, with Retry) states each look their own (#2621):
 // an error never shows as an empty Inbox. The list shows 50
 // rows or groups at a time, then Show 50 more, which keeps the focus (#2893), and never leaves
@@ -133,25 +133,17 @@ const inboxState = {
   bulkError: "",
   /** What the last bulk call did: { action, results: [{ id, ok, error, headline }] }, or null. */
   bulkDone: null,
-  /** How many rows or groups the list draws (#2893), those the find hides not counted: a page
-   * of INBOX_PAGE, and another each Show more. */
-  page: 50,
-  /** The rows or groups the list drew and counts in its page, by their data-row, in its order. */
-  pageRows: [],
   /** The rows and group rows drawn (#3184), by key (`list:`, `fold:` or `archived:` and a
    * request's id, or `group:` and a group's): { sig (what drew it), node, live (a group's
    * latest, which its buttons act on) }. A row whose request didn't change is drawn again as the
    * same element; the selected request's row, with its reading pane, too while its pane's state
    * didn't change (see inboxReadingFrom). */
   rows: new Map(),
-  /** How many rows or groups of the requests read the list didn't draw at its last draw. */
-  left: 0,
   /** Where the agent's next page of requests starts (#3182): its `next` cursor, or null when
    * every request was read (or the agent answered them whole). */
   next: null,
-  /** Whether Show more reads the next page now, and why its last read failed. */
-  moreBusy: false,
-  moreError: "",
+  /** Each list continues from its own last page, until a full read replaces them all. */
+  cursors: {},
   /** While the find or a chip is on and the panel reads the Inbox by pages (#3182), what the
    * agent found for them (see inboxSyncFound): { key, path, chips, keeps, answer (null until it
    * answers), pending (a live update of it held), next (where its next page starts), error,
@@ -390,8 +382,16 @@ function inboxWithSnoozed(answer) {
 /** A full answer of the Inbox's list (#3182): its first page replaces what was read, so Show
  * more reads on from where it ends (its `next`); the snoozed requests are among the others
  * (inboxWithSnoozed). */
-function inboxFirstPage(answer) {
-  inboxState.next = typeof answer?.next === "string" ? answer.next : null;
+function inboxFirstPage(answer, source = inboxState) {
+  source.next = typeof answer?.next === "string" ? answer.next : null;
+  source.cursors = {};
+  // A cursor names the last request. Only its own list can continue from it; the
+  // others start with their first filtered page, merging any rows already read.
+  const last = answer?.requests?.at(-1);
+  if (source.next && last) {
+    const together = source !== inboxState && inboxIgnoredTogether();
+    source.cursors[inboxViewName(last, together)] = source.next;
+  }
   return inboxWithSnoozed(answer);
 }
 
@@ -412,7 +412,7 @@ const INBOX_FOUND_CHIPS = ["state", "source", "kind", "grade"];
 
 /** What the agent is asked for the find and the toolbar's chips that are on (#3182), so they
  * find every request, not only those read: null with neither on, else { key, path, chips,
- * keeps, none }. `path` reads the first page of the requests they keep: `q` the find's words
+ * finding, keeps, none }. `path` reads the first page of the requests they keep: `q` the find's words
  * and numbers, each chip as its filter, and the find's is: as `state` too. `none`: no request
  * can match (an is: no state of the Inbox's, or none the State chips keep), so nothing is
  * asked. The agent can't filter by the find's other qualifiers (peer:, repo:, model:, plan:,
@@ -445,7 +445,9 @@ function inboxAsk() {
     if (quals[kind]?.length === 1) words.push(...quals[kind][0].split(/\s+/).filter(Boolean));
   }
   const params = new URLSearchParams({ limit: String(INBOX_PAGE) });
-  if (words.length) params.set("q", words.join(" "));
+  // A local-only find still needs its own page and cursors. Reusing INBOX_LIST_PATH
+  // would get a delta or 304 for the unfiltered list instead of a first page.
+  if (words.length || !Object.keys(chips).length) params.set("q", words.join(" "));
   for (const param of INBOX_FOUND_CHIPS) if (chips[param]) params.set(param, chips[param].join(","));
   const since = finding ? parsed.since : null;
   const local = Object.keys(quals).length || since !== null
@@ -455,7 +457,7 @@ function inboxAsk() {
     ? (r) => paneFindMatch(local, "", paneFindInboxRecord({ ...r, places: r.places ?? (r.place ? [r.place] : []) }))
     : null;
   const path = `/api/inbox?${params}`;
-  return { key: JSON.stringify([path, finding ? query : "", none]), path, chips: chipsKey, keeps, none };
+  return { key: JSON.stringify([path, chipsKey, finding ? query : "", none]), path, chips: chipsKey, finding, keeps, none };
 }
 
 /** Asks the agent again once the find or the toolbar's chips change (#3182), while the panel
@@ -476,14 +478,11 @@ function inboxSyncFound() {
     return;
   }
   const next = {
-    key: ask.key, path: ask.none ? null : ask.path, chips: ask.chips, keeps: ask.keeps,
+    key: ask.key, path: ask.none ? null : ask.path, chips: ask.chips, finding: ask.finding, keeps: ask.keeps,
     answer: ask.none ? { requests: [], total: 0 } : null, pending: null, next: null, error: "",
     reading: !ask.none, previous: found?.answer ?? found?.previous ?? null, timer: null, whole: null,
   };
-  next.whole = (answer) => {
-    next.next = typeof answer?.next === "string" ? answer.next : null;
-    return inboxWithSnoozed(answer);
-  };
+  next.whole = (answer) => inboxFirstPage(answer, next);
   inboxState.found = next;
   if (ask.none) return;
   const typed = Boolean(found) && found.chips === ask.chips;
@@ -532,10 +531,42 @@ function inboxFoundView() {
   return { requests, total };
 }
 
-/** Where the next page of what the list draws starts (#3182): what the agent found's, while
- * it draws that, else the Inbox's. */
-function inboxNextCursor() {
-  return inboxFinding() ? inboxState.found.next : inboxState.next;
+function inboxViewName(r, together) {
+  if (inboxSnoozed(r)) return "snoozed";
+  if (r.state === "archived") return "archived";
+  if (r.state === "ignored" && !together) return "ignored";
+  return "main";
+}
+
+function inboxIgnoredTogether() {
+  return typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
+}
+
+/** Count unread requests before local qualifiers and grouping. The Ignored chip puts
+ * those requests in the main list, but is:ignored in Find leaves them in their fold. */
+function inboxPages(sorted, together) {
+  const found = inboxState.found;
+  const source = found ?? inboxState;
+  const answer = found ? found.answer : inboxState.info;
+  const folds = found ? answer?.fold_matches : answer?.views;
+  const page = (name) => ({ name, found, requests: [], read: 0 });
+  const pages = { main: page("main"), ignored: page("ignored"), snoozed: page("snoozed"), archived: page("archived") };
+  for (const r of sorted) pages[inboxViewName(r, together)].requests.push(r);
+  if (!answer || !source.next) return pages;
+  for (const r of answer.requests) pages[inboxViewName(r, together)].read += 1;
+  pages.main.total = answer.total;
+  for (const name of ["ignored", "snoozed", "archived"]) {
+    if (name === "ignored" && together) continue;
+    const only = inboxState.info.views?.[name] === inboxState.info.total;
+    pages[name].total = folds?.[name] ?? (only ? answer.total : pages[name].read);
+    pages.main.total -= pages[name].total;
+  }
+  for (const p of Object.values(pages)) {
+    p.more = source.cursors[p.name] !== null && p.read < p.total;
+    p.mixed = p.total < answer.total;
+    if (found?.keeps) p.total = null;
+  }
+  return pages;
 }
 
 /** The requests the panel holds: those read of the Inbox, and those the agent found for the
@@ -547,44 +578,53 @@ function inboxHeldRequests() {
   return answer ? keptMerge(held, { added: answer.requests ?? [] }) : held;
 }
 
-/** Reads the Inbox's next page (#3182), adds its requests to those read and draws them, as the
- * collection's later changes apply to every page read (keptAppend): of what the agent found for
- * the find and the chips while the list draws that. Show more says "Reading…" meanwhile; a
- * failure shows under it, in the agent's words. */
-async function inboxReadMore() {
-  const found = inboxFinding() ? inboxState.found : null;
-  const path = found ? found.path : INBOX_LIST_PATH;
-  const cursor = found ? found.next : inboxState.next;
-  if (!cursor || !path || inboxState.moreBusy) return;
-  inboxState.moreBusy = true;
-  inboxState.moreError = "";
-  inboxDrawMore();
-  try {
-    const page = await keptPage(path, `${path}&cursor=${encodeURIComponent(cursor)}`);
-    const items = Array.isArray(page?.items) ? page.items : [];
-    const next = typeof page?.next === "string" ? page.next : null;
-    if (found && inboxState.found !== found) return;
-    // A later page can already know of a change the first page's delta hasn't received yet.
-    const kept = keptReads().get(INBOX_LIST_PATH);
-    if (page.views && page.version > kept?.version) inboxKeepCounts(page);
-    const list = found ?? inboxState;
-    if (list.next === cursor) list.next = next;
-    inboxAddRequests(items, found);
-  } catch (err) {
-    inboxState.moreError = `The next requests can't be read: ${err.message}`;
-  } finally {
-    inboxState.moreBusy = false;
-  }
+/** Narrow a mixed query to one list, keeping the find and all its chips. */
+function inboxViewPath(path, name) {
+  const params = new URLSearchParams(path.split("?")[1]);
+  if (name === "main") {
+    const states = params.get("state")?.split(",") ?? INBOX_FOUND_STATES;
+    params.set("state", states.filter((s) => s !== "archived" && (s !== "ignored" || inboxIgnoredTogether())).join(","));
+    params.set("snoozed", "false");
+  } else if (name === "snoozed") params.set("snoozed", "true");
+  else params.set("state", name);
+  return `/api/inbox?${params}`;
 }
 
-/** Draws Show more's state: "Reading…" while it reads, and why its last read failed. */
-function inboxDrawMore() {
-  const button = $("#inbox-more-show");
-  if (button) {
-    button.disabled = inboxState.moreBusy;
-    if (inboxState.moreBusy) button.textContent = "Reading…";
+/** Keep later pages with the original query so its live deltas apply to all of them.
+ * A single fold's total must never replace the whole find's total. */
+async function inboxReadMore({ name, found, mixed }) {
+  const source = found ?? inboxState;
+  const path = found ? found.path : INBOX_LIST_PATH;
+  const ask = mixed ? inboxViewPath(path, name) : path;
+  const cursors = source.cursors;
+  const cursor = cursors[name];
+  const page = await keptPage(path, cursor ? `${ask}&cursor=${encodeURIComponent(cursor)}` : ask);
+  if (inboxState.found !== found || source.cursors !== cursors) return false;
+  const kept = keptReads().get(INBOX_LIST_PATH);
+  if (page.views && page.version > kept?.version) inboxKeepCounts(page);
+  if (!mixed) {
+    if (found) inboxKeepFoundPage(found, page);
+    source.next = page.next;
   }
-  inboxSetText($("#inbox-more-error"), inboxState.moreError);
+  cursors[name] = page.next;
+  inboxAddRequests(page.items, found);
+  if (found && found.answer.requests.length >= found.answer.total) found.next = null;
+  return true;
+}
+
+/** Only this list's rows count. Before all main-list requests are read, we don't
+ * know how many groups they will make. */
+function inboxDrawMore(list, page, shown, loaded) {
+  const host = list.nextElementSibling;
+  const button = host.querySelector("button");
+  const left = loaded - shown;
+  host.hidden = !page.more && left <= 0;
+  const total = !page.more ? loaded : page.name === "main" ? null : page.total;
+  host.querySelector(".muted").textContent = host.hidden || !shown ? ""
+    : total ? `Showing ${shown} of ${total}` : `Showing ${shown}`;
+  if (!buttonBusy(button)) button.textContent = left > 0 ? `Show ${Math.min(INBOX_PAGE, left)} more` : "Show more";
+  if (list.inboxPage?.found !== page.found || host.hidden) inboxSetText(host.querySelector(".form-error"), "");
+  list.inboxPage = { ...page, shown, left };
 }
 
 /** Request `r` as its reading pane draws it (#3182): a page lists it as its row's summary, with
@@ -836,8 +876,11 @@ async function loadInbox({ live = false, retry = false } = {}) {
     // A request the agent lists again was brought back, here or elsewhere (#3523).
     for (const r of answer?.requests ?? []) inboxState.askedGone?.delete(r.id);
     const held = live && inboxState.info && inboxCalmHeld();
-    if (held) inboxState.pending = answer;
-    else inboxApply(answer);
+    if (held) {
+      inboxState.pending = answer;
+      // Only the rows wait for the pointer or focus to leave, not a change to "off".
+      inboxDrawStates();
+    } else inboxApply(answer);
     if (found && inboxState.found === found && searched.status === "fulfilled" && searched.value) {
       const again = inboxWithSnoozed(searched.value);
       if (held) found.pending = again;
@@ -944,28 +987,36 @@ function inboxShowNew() {
   else $("#inbox-h").focus();
 }
 
-/** Show N more: the list draws INBOX_PAGE more rows or groups (#2893), reading the Inbox's next
- * page first once it drew every request read (#3182). Focus stays on the button while more are
- * left; the first row it drew becomes the list's tab stop, and gets the focus once nothing is
- * left and the button goes. */
-async function inboxShowMore() {
-  if (inboxState.left <= 0 && inboxNextCursor()) {
-    await inboxReadMore();
-    if (inboxState.moreError) {
-      inboxDrawMore();
+/** Show another page of this list only. Sorting and grouping can put new rows
+ * before old ones, so find the first new row by its key, not its position. */
+async function inboxShowMore(list, button) {
+  const page = list.inboxPage;
+  if (buttonBusy(button) || !page || (!page.left && !page.more)) return;
+  const before = new Set(inboxListButtons(list).map((b) => b.dataset.row));
+  const active = document.activeElement;
+  if (!page.left) {
+    const error = button.parentNode.querySelector(".form-error");
+    inboxSetText(error, "");
+    try {
+      if (!await busyButton(button, "Reading…", () => inboxReadMore(page))) return;
+    } catch (err) {
+      if (inboxState.found === page.found) inboxSetText(error, `The next requests can't be read: ${err.message}`);
       return;
     }
+    if (inboxState.found !== page.found) return;
   }
-  const before = inboxState.pageRows.length;
-  inboxState.page = before + INBOX_PAGE;
-  // The folds draw a page more each too (#3184), as the page just read may hold theirs.
-  for (const [, list] of inboxFolds()) if (list) list.windowShown = Math.max(list.windowShown ?? 0, INBOX_PAGE) + INBOX_PAGE;
+  const focus = document.activeElement === active && list.closest("details")?.open !== false;
+  list.windowShown = page.shown + INBOX_PAGE;
   renderInbox();
-  const first = inboxState.pageRows[before];
-  if (!first) return;
-  inboxState.cursor = first;
-  inboxRove();
-  if ($("#inbox-more").hidden) inboxFocusRow(first);
+  if (!focus) return;
+  const buttons = inboxListButtons(list);
+  const first = buttons.find((b) => !before.has(b.dataset.row));
+  if (first) inboxFocusRow(first.dataset.row);
+  else if (button.parentNode.hidden) {
+    const fold = list.closest("details");
+    const summary = fold && !fold.hidden ? fold.querySelector("summary") : null;
+    (buttons.at(-1) ?? summary ?? $("#inbox-find-input")).focus();
+  }
 }
 
 /** The requests in the order the agent lists them: those waiting first, then those not triaged
@@ -1041,7 +1092,6 @@ function renderInbox({ restored = [] } = {}) {
   const failedTriage = $("#inbox-triage-error");
   failedTriage.hidden = !triageError;
   failedTriage.textContent = triageError ? `Triage couldn't run at its last look, ${stamp(triageError.at_ms)}: ${triageError.error}` : "";
-  $("#inbox-off").hidden = !info || info.on;
   // The toolbar (ui/pane-sections.js) filters and sorts them, or only sorts what the agent found
   // for its chips. Snoozed ones fold apart (#2621), and so do ignored ones, except while its
   // Ignored chip is on: then they are listed with the rest.
@@ -1050,12 +1100,10 @@ function renderInbox({ restored = [] } = {}) {
   const sorted = typeof paneSectionShow === "function" ? paneSectionShow("inbox", requests, renderInbox, options) : inboxSorted(requests);
   // The toolbar is made by its first draw, with the chips saved on.
   if (!view && inboxState.found === null) inboxSyncFound();
-  const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
-  // Archived ones fold apart too (#3523), under Archived.
-  const archived = sorted.filter((r) => r.state === "archived");
-  const snoozed = sorted.filter(inboxSnoozed);
-  const open = sorted.filter((r) => !inboxSnoozed(r) && r.state !== "archived" && (together || r.state !== "ignored"));
-  const ignored = together ? [] : sorted.filter((r) => r.state === "ignored");
+  const searched = inboxState.found;
+  const together = inboxIgnoredTogether();
+  const pages = inboxPages(sorted, together);
+  const open = pages.main.requests;
   // Read by pages (#3182), the panel counts those waiting from the agent's counts.
   const waiting = inboxPaged(info) ? info.counts?.waiting ?? 0
     : all.filter((r) => r.state === "waiting" && !inboxSnoozed(r)).length;
@@ -1070,7 +1118,7 @@ function renderInbox({ restored = [] } = {}) {
   if (inboxState.selected && !sorted.some((r) => r.id === inboxState.selected)) inboxState.selected = null;
   const scroll = inboxState.selected ? $(`#inbox-${inboxState.selected}-reading`)?.scrollTop : 0;
   // Each row carries what the pane's find bar (ui/pane-find.js) reads of it; a done-elsewhere
-  // one counts in none of its counts (#2892). Like requests fold into a group (#2893), whose
+  // one is excluded from local counts (#2892). Like requests fold into a group (#2893), whose
   // rows the find bar reads as the list's own (data-find-group).
   const found = (r) => {
     const row = typeof paneFindTag === "function" ? paneFindTag(inboxRow(r, true), paneFindInboxRecord(r)) : inboxRow(r, true);
@@ -1085,13 +1133,15 @@ function renderInbox({ restored = [] } = {}) {
   const held = new Set([inboxState.selected, inboxState.cursor, kept?.attr === "data-request" ? kept.id : null, ...restored].filter(Boolean));
   const items = inboxPage(inboxGroups(open).map((g) => (g.requests.length > 1
     ? inboxPageItem(`group:${g.id}`, g.requests, () => inboxCachedGroup(g, listRow, used, held))
-    : inboxPageItem(g.requests[0].id, g.requests, () => listRow(g.requests[0])))), kept, restored);
-  // The page's find counts what the agent found as a search's: it hides none of its rows, and
-  // says how many match in all (ui/pane-find.js).
-  if (view) {
+    : inboxPageItem(g.requests[0].id, g.requests, () => listRow(g.requests[0])))), kept, restored, pages.main);
+  // Don't announce the previous query's total while waiting for this one. With local
+  // qualifiers, count matches on the pages read, but don't claim a miss with pages left.
+  const matches = searched?.answer && !searched.error && view
+    ? view.total ?? (view.requests.length || null) : null;
+  if (searched || !info) {
     list.setAttribute("data-found", "server");
-    if (view.total === null) list.removeAttribute("data-total");
-    else list.setAttribute("data-total", String(view.total));
+    if (matches === null) list.removeAttribute("data-total");
+    else list.setAttribute("data-total", String(matches));
   } else {
     list.removeAttribute("data-found");
     list.removeAttribute("data-total");
@@ -1103,35 +1153,30 @@ function renderInbox({ restored = [] } = {}) {
   ].sort((a, b) => a[0] - b[0]);
   for (const [at, key, item] of undos) items.splice(Math.min(at, items.length), 0, { key, node: item() });
   reconcileList(list, items, { key: (i) => i.key, create: (i) => i.node, update: (_, i) => i.node });
+  // A fold's first match may be on a later page. Only the panel can count matches for
+  // qualifiers the agent doesn't handle.
+  const folds = searched?.finding && searched.answer && !searched.keeps ? searched.answer.fold_matches : null;
   const fold = $("#inbox-ignored");
-  fold.hidden = !ignored.length;
-  fold.open = inboxState.ignoredOpen && ignored.length > 0;
-  inboxDrawFold($("#inbox-ignored-list"), ignored, "fold", used, fold.open);
   const nap = $("#inbox-snoozed");
-  nap.hidden = !snoozed.length;
-  nap.open = inboxState.snoozedOpen && snoozed.length > 0;
-  inboxDrawFold($("#inbox-snoozed-list"), snoozed, "fold", used, nap.open);
   const shelf = $("#inbox-archived");
-  shelf.hidden = !archived.length;
-  shelf.open = inboxState.archivedOpen && archived.length > 0;
-  inboxDrawFold($("#inbox-archived-list"), archived, "archived", used, shelf.open);
+  inboxDrawFold(fold, pages.ignored, used);
+  inboxDrawFold(nap, pages.snoozed, used);
+  inboxDrawFold(shelf, pages.archived, used);
   for (const key of [...inboxState.rows.keys()]) if (!used.has(key)) inboxState.rows.delete(key);
   inboxDrawViewCounts({
-    snoozed: snoozed.length,
-    ignored: together ? open.filter((r) => r.state === "ignored").length : ignored.length,
-    archived: archived.length,
+    snoozed: pages.snoozed.requests.length,
+    ignored: together ? open.filter((r) => r.state === "ignored").length : pages.ignored.requests.length,
+    archived: pages.archived.requests.length,
     done_elsewhere: open.filter((r) => r.state === "done_elsewhere").length,
-  }, together);
+  }, together, folds);
   // A filter that hides a checked request unchecks it (#2893).
   inboxState.filteredOut = view ? Math.max(0, whole - (view.total ?? requests.length)) : requests.length - sorted.length;
   inboxSyncSelection();
-  // The filters or the find hide every request the list would show (#2621); its folds may still
-  // hold some. What the agent found says so once it answered, the Inbox holding any request.
+  // The agent counts matches in the folds and on pages not read yet, unlike inboxListIds.
   const listed = requests.some((r) => !inboxSnoozed(r) && r.state !== "ignored" && r.state !== "archived");
   const filtering = sorted.length < requests.length || Boolean(inboxFindTest());
-  const searched = inboxState.found;
-  inboxState.noMatch = view ? Boolean(searched.answer) && !searched.error && whole > 0 && !inboxListIds().shown.length
-    : !searched?.reading && listed && filtering && !inboxListIds().shown.length;
+  inboxState.noMatch = searched ? !searched.error && searched.answer?.total === 0
+    : listed && filtering && !inboxListIds().shown.length;
   inboxDrawStates();
   inboxRove();
   inboxSyncReading(scroll);
@@ -1159,9 +1204,9 @@ function renderInbox({ restored = [] } = {}) {
 }
 
 /** GET /api/inbox's report of the sources that are on (#2621), each { name, checked (when it
- * last read it, ms, or null), error (why its last read failed, or read only part of it, in the
- * agent's words, or "") }; none when the agent doesn't report them. When the agent couldn't read
- * them (`sources_error`), one that stands for them all, with why. */
+ * last read it, ms, or null), stale (overdue), error (why its last read failed, or read only
+ * part of it, in the agent's words, or "") }; none when the agent doesn't report them.
+ * When the agent couldn't read them (`sources_error`), one that stands for them all, with why. */
 function inboxSources(info) {
   if (info?.sources_error) return [{ name: "The Inbox's sources", checked: null, error: String(info.sources_error) }];
   const sources = Array.isArray(info?.sources) ? info.sources.filter((s) => s.on !== false) : [];
@@ -1171,6 +1216,7 @@ function inboxSources(info) {
     return {
       name: String(s.name ?? s.source ?? "A source"),
       checked: Number.isFinite(s.checked_ms) ? s.checked_ms : null,
+      stale: s.stale === true,
       error: error ? `${partial ? "read only in part, " : ""}${error}` : "",
     };
   });
@@ -1189,12 +1235,14 @@ function inboxEmptyWords(sources) {
   if (!sources.length) {
     return "Nothing waits for you. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.";
   }
-  const read = sources.filter((s) => s.checked !== null);
+  const stale = sources.filter((s) => s.checked !== null && s.stale);
+  const read = sources.filter((s) => s.checked !== null && !s.stale);
   const unread = sources.filter((s) => s.checked === null);
   return [
     unread.length
       ? `Nothing here yet: ${inboxAnd(unread.map((s) => s.name))} ${unread.length === 1 ? "hasn't" : "haven't"} been read yet`
-      : "Nothing waits for you",
+      : stale.length ? null : "Nothing waits for you",
+    ...stale.map((s) => `${s.name} hasn't been read recently (last checked ${stamp(s.checked)})`),
     read.length ? `checked ${stamp(Math.max(...read.map((s) => s.checked)))}` : null,
     read.length ? `${read.map((s) => s.name).join(", ")} OK` : null,
   ].filter(Boolean).join(" · ");
@@ -1215,14 +1263,20 @@ function inboxSetText(node, text) {
 
 /** Draws which of the Inbox's states shows (#2621), each its own: loading (the first load, once
  * it takes a while, or Retry's); the read's error, or the sources whose last read failed, named
- * in an alert, with Retry; empty ("Nothing waits for you · checked …"), only when the Inbox was
- * read and every source answered, so an error never reads as an empty Inbox; and no match, when
+ * in an alert, with Retry; off, with the sources' last looks; empty ("Nothing waits for you ·
+ * checked …"), only while on and every source answered; and no match, when
  * the filters or the find hide every request, with Clear filters. */
 function inboxDrawStates() {
   const info = inboxState.info;
   const loading = inboxState.loading;
-  const sources = inboxSources(info);
+  const latest = inboxState.pending ?? info;
+  const sources = inboxSources(latest);
   const failed = sources.filter((s) => s.error);
+  const off = latest?.on === false;
+  $("#inbox-off").hidden = !off;
+  const checked = off ? sources.filter((s) => s.checked !== null) : [];
+  inboxSetText($("#inbox-last-checked"), checked.length
+    ? `Last checked: ${checked.map((s) => `${s.name} ${stamp(s.checked)}`).join("; ")}.` : "");
   inboxSetText($("#inbox-loading"), loading ? (info || inboxState.error ? "Reading the Inbox again…" : "Reading your Inbox…") : "");
   // Cleared while Retry's load runs, so the same error said again is read out again.
   inboxSetText($("#inbox-error"), loading ? "" : [inboxState.error, inboxState.found?.error, inboxState.handledError].filter(Boolean).join(" "));
@@ -1230,11 +1284,12 @@ function inboxDrawStates() {
   const retry = $("#inbox-retry-row");
   if (retry) retry.hidden = !inboxState.error && !failed.length;
   const requests = (info?.requests ?? []).filter((r) => !inboxState.seen || inboxState.seen.has(r.id));
-  const listed = requests.some((r) => !inboxSnoozed(r) && r.state !== "ignored" && r.state !== "archived");
+  const listed = requests.some((r) => inboxViewName(r, false) === "main")
+    || ["waiting", "new", "triaged", "done_elsewhere"].some((state) => info?.views?.[state] > 0);
   const empty = $("#inbox-empty");
   if (empty) {
-    empty.hidden = !info || loading || Boolean(inboxState.error) || failed.length > 0 || listed;
-    if (!empty.hidden) inboxSetText(empty, inboxEmptyWords(sources));
+    empty.hidden = !info || off || loading || Boolean(inboxState.error) || failed.length > 0 || listed || Boolean(inboxState.found);
+    inboxSetText(empty, empty.hidden ? "" : inboxEmptyWords(sources));
   }
   const none = $("#inbox-no-match");
   if (none) none.hidden = loading || !inboxState.noMatch;
@@ -1274,14 +1329,15 @@ function inboxPageItem(row, requests, make) {
 }
 
 /** The rows and groups of `items` (see inboxPageItem) the list draws (#2893), each { key, node }:
- * the first inboxState.page of those the find bar keeps, with those it hides among them, and
+ * the first list.windowShown of those the find bar keeps, with those it hides among them, and
  * further as far as the last that holds the selected, focused (`kept`), checked, just restored
  * or keyboard's row, so paging never takes one of those away. Only those are made (#3184),
  * unless the find is on: it reads every one.
  * A group the find hides every row of is hidden too, as the find hides a row; its rows still
- * count in the find's counts. Keeps which it counted in inboxState.pageRows, and draws Show more
- * for the rest. */
-function inboxPage(items, kept, restored) {
+ * count in the find's counts. Draws Show more for the rest. */
+function inboxPage(items, kept, restored, page) {
+  const list = $("#inbox-list");
+  list.windowShown ??= INBOX_PAGE;
   const hides = inboxFindTest();
   const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked, ...restored].filter(Boolean));
   if (kept?.attr === "data-request") held.add(kept.id);
@@ -1291,30 +1347,21 @@ function inboxPage(items, kept, restored) {
     if (held.has(item.row) || item.ids.some((id) => held.has(id))) last = i;
   });
   const drawn = [];
-  const rows = [];
+  let shown = 0;
   let total = 0;
   items.forEach((item, i) => {
     const li = hides ? item.make() : null;
     const counted = !li || !inboxFindHides(li, hides);
     if (li?.hasAttribute("data-find-group")) li.classList.toggle("pane-find-miss", !counted);
     if (counted) total += 1;
-    if (rows.length >= inboxState.page && i > last) return;
+    if (shown >= list.windowShown && i > last) return;
     const node = li ?? item.make();
     if (!hides && node.hasAttribute("data-find-group")) node.classList.toggle("pane-find-miss", false);
     drawn.push({ key: item.row, node });
-    if (counted) rows.push(item.row);
+    if (counted) shown += 1;
   });
-  inboxState.page = Math.max(inboxState.page, rows.length);
-  inboxState.pageRows = rows;
-  const left = total - rows.length;
-  inboxState.left = left;
-  // The agent has more requests than those read (#3182): Show more reads the next page.
-  const more = Boolean(inboxNextCursor());
-  $("#inbox-more").hidden = left <= 0 && !more;
-  $("#inbox-more-count").textContent = left > 0 && !more ? `Showing ${rows.length} of ${total}`
-    : left > 0 || more ? `Showing ${rows.length}` : "";
-  $("#inbox-more-show").textContent = left > 0 ? `Show ${Math.min(INBOX_PAGE, left)} more` : "Show more";
-  inboxDrawMore();
+  list.windowShown = Math.max(list.windowShown, shown);
+  inboxDrawMore(list, page, shown, total);
   return drawn;
 }
 
@@ -1518,9 +1565,11 @@ function inboxGroupRowsDraw(ol, { g, row, held }) {
   windowList(ol, g.requests, {
     key: (r) => r.id, create: row, update: (_, r) => row(r), page: INBOX_PAGE, noun: "requests",
     focusRow: (li) => inboxFocusRow(li.dataset.request),
-    onShow: () => {
+    onShow: (rows) => {
       inboxRove();
       inboxSyncSelection();
+      const first = rows[ol.windowShown - INBOX_PAGE];
+      if (first && !ol.windowMoreButton.hidden) inboxFocusRow(first.dataset.request);
     },
   });
 }
@@ -1532,29 +1581,38 @@ function inboxGroupRowsAll(li) {
   return live ? live.g.requests.map(live.row) : [...li.querySelectorAll("li[data-request]")];
 }
 
-/** Draws fold list `list` (Snoozed, Ignored or Archived) with `requests`, a page at a time
- * (#3184), only while its fold is `open`: closed, it draws none, and opened again, its first
+/** Draws `fold` (Snoozed, Ignored or Archived) a page at a time
+ * (#3184), only while open: closed, it draws none, and opened again, its first
  * page. Its rows are keyed `kind` and each id (see inboxCachedRow), noted in `used`; an Archived
  * row has a checkbox. The selected, keyboard's and checked requests are drawn however far down
  * they are. The list keeps the ids of `requests` (inboxIds), drawn or not. */
-function inboxDrawFold(list, requests, kind, used, open) {
-  if (!list) return;
+function inboxDrawFold(fold, page, used) {
+  const { requests } = page;
+  const list = $(`#${fold.id}-list`);
+  const kind = page.name === "archived" ? "archived" : "fold";
+  fold.hidden = !requests.length && !page.more;
+  fold.open = inboxState[`${page.name}Open`] && !fold.hidden;
   list.inboxIds = new Set(requests.map((r) => r.id));
   // Closed, it draws none, and opened again, its first page; emptied, it keeps how far it showed
   // for what comes back (an Undo of Delete all).
-  if (!open && requests.length) list.windowShown = 0;
+  if (!fold.open && requests.length) {
+    list.windowShown = 0;
+    if (list.inboxIds.has(inboxState.cursor)) inboxState.cursor = null;
+  }
   const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked].filter(Boolean));
-  const last = open ? requests.reduce((at, r, i) => (held.has(r.id) ? i : at), -1) : -1;
-  if (last >= (list.windowShown ?? 0)) list.windowShown = last + 1;
+  if (fold.open) {
+    const last = requests.findLastIndex((r) => held.has(r.id));
+    list.windowShown = Math.max(list.windowShown ?? 0, INBOX_PAGE, last + 1);
+  }
   const make = (r) => inboxCachedRow(`${kind}:${r.id}`, r, () => inboxRow(r, kind === "archived"), used);
-  windowList(list, open ? requests : [], {
-    key: (r) => r.id, create: make, update: (_, r) => make(r), page: INBOX_PAGE, noun: "requests",
-    focusRow: (li) => inboxFocusRow(li.dataset.request),
-    onShow: () => {
-      inboxRove();
-      inboxSyncSelection();
-    },
+  const rows = reconcileList(list, fold.open ? requests.slice(0, list.windowShown) : [], {
+    key: (r) => r.id, create: make, update: (_, r) => make(r),
   });
+  rows.forEach((row, i) => {
+    row.setAttribute("aria-posinset", String(i + 1));
+    row.setAttribute("aria-setsize", String(page.more ? page.total ?? -1 : requests.length));
+  });
+  inboxDrawMore(list, page, rows.length, requests.length);
 }
 
 /** The checkbox that checks row `row` (a request's id, or "group:" and a group's) for the bulk
@@ -1815,6 +1873,7 @@ async function inboxIgnoreGroup(g) {
   const host = $(`#inbox-list [data-group-undo="${g.id}"]`);
   offerUndo({
     key: `inbox-group:${g.key}`, host, what: `Ignored ${what}`, ms: inboxUndoMs(),
+    count: inboxState.ignoredGroups.get(g.key).ids.length,
     restore: () => inboxUnignoreGroup(g.key),
     undone: () => {
       inboxState.ignoredGroups.delete(g.key);
@@ -1997,7 +2056,7 @@ async function submitInboxSnooze(e) {
   const host = $(`#inbox-list [data-snooze-undo="${id}"]`);
   if (!host) return;
   offerUndo({
-    key: `inbox-snooze:${id}`, host, what: `Snoozed ${what} ${until}`, ms: inboxUndoMs(),
+    key: `inbox-snooze:${id}`, host, what: `Snoozed ${what} ${until}`, count: snoozed.length, ms: inboxUndoMs(),
     restore: () => inboxUnsnoozeUndo(id),
     undone: () => {
       inboxState.snoozedUndos.delete(id);
@@ -2333,7 +2392,7 @@ async function inboxBulkAct(action) {
     inboxState.bulkError = `${INBOX_BULK_WORDS[action].failed}: ${err.message}`;
   }
   inboxState.bulkBusy = "";
-  const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
+  const together = inboxIgnoredTogether();
   const done = (results ?? []).filter((x) => x.ok).map((x) => x.id);
   for (const id of done) {
     inboxState.checked.delete(id);
@@ -2374,7 +2433,7 @@ function inboxOfferBulkUndo(action, ids) {
   let left = [...ids];
   const n = ids.length;
   offerUndo({
-    key: "inbox-bulk", host: $("#inbox-bulk-undo"),
+    key: "inbox-bulk", host: $("#inbox-bulk-undo"), count: n,
     what: INBOX_BULK_WORDS[action].did(`${n} ${n === 1 ? "request" : "requests"}`),
     ms: inboxUndoMs(),
     restore: async () => {
@@ -2786,7 +2845,7 @@ async function inboxChange(r, what) {
       inboxState.unignored.delete(r.id);
       ignored = true;
       // Folded away with the ignored ones, it is no longer the one read.
-      const together = typeof paneSectionState === "function" && Boolean(paneSectionState("inbox")?.on.state?.includes("ignored"));
+      const together = inboxIgnoredTogether();
       if (!together && inboxState.selected === r.id) inboxState.selected = null;
     } else if (what === "unignore") {
       inboxState.unignored.add(r.id);
@@ -2803,14 +2862,19 @@ async function inboxChange(r, what) {
 /** Moves focus on from request `id`, just ignored or archived, when it left the list: to the row
  * of the first of `after` (the requests listed after it) still listed, else to the summary of
  * the fold it went to (`summary`, the Ignored fold's by default). */
-function inboxFocusAfterIgnore(id, after, summary = "#inbox-ignored-summary") {
-  const list = $("#inbox-list");
-  if (inboxListed(id)) return;
-  const next = after.map((other) => list.querySelector(`[data-request="${other}"]`)).find((row) => row && inboxRowShows(row));
+function inboxFocusAfterIgnore(id, after, summary = "#inbox-ignored-summary", foldList = null) {
+  if (foldList ? foldList.inboxIds.has(id) : inboxListed(id)) return;
+  const list = foldList ?? $("#inbox-list");
+  const next = after.find((other) => {
+    const row = list.querySelector(`[data-request="${other}"]`);
+    return row && inboxRowShows(row);
+  });
   inboxState.refocus = null;
-  if (next) return inboxFocusRow(next.dataset.request);
+  if (next) return inboxFocusRow(next);
   const target = $(summary);
+  const from = foldList?.closest("details");
   if (target && !target.closest("[hidden]")) target.focus();
+  else if (from && !from.hidden) from.querySelector("summary").focus();
   else $("#inbox-h").focus();
 }
 
@@ -2823,7 +2887,8 @@ async function inboxArchiveOne(r, what) {
   if (inboxState.busy.has(r.id)) return;
   inboxState.busy.set(r.id, what);
   inboxState.errors.delete(r.id);
-  const listed = inboxListIds().all;
+  const foldList = inboxFolds().find(([, list]) => list.inboxIds?.has(r.id))?.[1];
+  const listed = foldList ? [...foldList.inboxIds] : inboxListIds().all;
   const after = listed.slice(listed.indexOf(r.id) + 1);
   let archived = false;
   renderInbox();
@@ -2844,7 +2909,7 @@ async function inboxArchiveOne(r, what) {
     inboxState.busy.delete(r.id);
     renderInbox();
   }
-  if (archived && listed.includes(r.id)) inboxFocusAfterIgnore(r.id, after, "#inbox-archived-summary");
+  if (archived && listed.includes(r.id)) inboxFocusAfterIgnore(r.id, after, "#inbox-archived-summary", foldList);
 }
 
 /** Deletes request `r` (#3523), by the bulk route with its one ID, without asking first: Undo
@@ -2949,6 +3014,16 @@ function inboxKeepCounts({ views, counts }) {
   }
 }
 
+/** Keep the query totals together, including for a subsequent 304. An unarchived row
+ * can have stopped matching the filter altogether. */
+function inboxKeepFoundPage(found, page, remove = null) {
+  for (const held of [found.answer, found.pending, keptReads().get(found.path)?.answer].filter(Boolean)) {
+    held.total = page.total;
+    held.fold_matches = page.fold_matches;
+    if (remove?.size) held.requests = held.requests.filter((r) => !remove.has(r.id));
+  }
+}
+
 /** Read only missing rows, or ones that still show as archived after Unarchive. */
 async function inboxRestoreRows(action, ids, failed) {
   const missingFrom = (answer) => {
@@ -3015,13 +3090,7 @@ async function inboxRestorePages(missing, found = null, unmatched = false) {
     const items = unmatched ? [] : page.items.filter((r) => missing.delete(r.id) && !inboxState.askedGone?.has(r.id));
     inboxAddRequests(items, found);
     if (cursor && list.next === cursor && items.length === page.items.length) list.next = page.next;
-    if (found) {
-      for (const held of [found.answer, found.pending, keptReads().get(path)?.answer].filter(Boolean)) {
-        held.total = page.total;
-        // An unarchived row can have stopped matching the filter altogether.
-        if ((unmatched || !page.next) && missing.size) held.requests = held.requests.filter((r) => !missing.has(r.id));
-      }
-    }
+    if (found) inboxKeepFoundPage(found, page, unmatched || !page.next ? missing : null);
     if (unmatched) return;
     cursor = page.next;
   } while (missing.size && cursor && !read.has(cursor));
@@ -3037,7 +3106,7 @@ function inboxOfferDeleteUndo(ids, what, undone = null) {
   let left = [...ids];
   const host = $("#inbox-deleted-undo");
   const offer = offerUndo({
-    key: `inbox-delete:${++inboxState.deleteSeq}`, host, what, ms: inboxUndoMs(),
+    key: `inbox-delete:${++inboxState.deleteSeq}`, host, what, count: ids.length, ms: inboxUndoMs(),
     restore: async () => {
       // The agent takes INBOX_BULK_MAX at most a call: a Delete all can delete more.
       const results = [];
@@ -3072,12 +3141,21 @@ function inboxOfferDeleteUndo(ids, what, undone = null) {
  * the same `views` as GET /api/inbox/counts, even on a delta. Fall back to the rows listed only
  * when the agent gives no count. With the Ignored chip on (`together`), Delete all ignored
  * shows under the list instead of in the fold. */
-function inboxDrawViewCounts(listed, together = false) {
+function inboxDrawViewCounts(listed, together, folds) {
   const views = inboxState.info?.views ?? {};
   const count = (state) => Number.isFinite(views[state]) ? views[state] : listed[state] ?? 0;
-  $("#inbox-snoozed-summary").textContent = `Snoozed (${count("snoozed")})`;
-  $("#inbox-ignored-summary").textContent = `Ignored (${count("ignored")})`;
-  $("#inbox-archived-summary").textContent = `Archived (${count("archived")})`;
+  const found = inboxState.found;
+  for (const label of ["Snoozed", "Ignored", "Archived"]) {
+    const state = label.toLowerCase();
+    let text = `${label} (${count(state)})`;
+    if (found?.finding && found.answer) {
+      const onlyView = !found.keeps && views[state] === inboxState.info.total;
+      const matches = folds?.[state] ?? (onlyView ? found.answer.total : listed[state]);
+      text += ` · ${matches} ${matches === 1 ? "match" : "matches"}`;
+      if (found.next && !folds && !onlyView) text += " so far";
+    }
+    $(`#inbox-${state}-summary`).textContent = text;
+  }
   const words = { ignored: "ignored", archived: "archived", done_elsewhere: "done elsewhere" };
   for (const button of document.querySelectorAll("#inbox-panel [data-delete-state]")) {
     const state = button.dataset.deleteState;
@@ -6382,6 +6460,8 @@ function initInbox() {
     inboxSyncReading();
   });
   for (const [, list] of [[null, $("#inbox-list")], ...inboxFolds()]) {
+    const more = list.nextElementSibling.querySelector("button");
+    more.addEventListener("click", () => inboxShowMore(list, more));
     list.addEventListener("keydown", inboxRowKeys);
     // A row the owner tabbed or clicked to is its list's tab stop from then on.
     list.addEventListener("focusin", (e) => {
@@ -6407,7 +6487,6 @@ function initInbox() {
   $("#inbox-retry").addEventListener("click", inboxRetry);
   $("#inbox-clear-filters").addEventListener("click", inboxClearFilters);
   // Paging, and the live updates that wait while the pointer or the focus is in the list (#2893).
-  $("#inbox-more-show").addEventListener("click", inboxShowMore);
   $("#inbox-fresh-show").addEventListener("click", inboxShowNew);
   const rows = $("#inbox-rows");
   rows.addEventListener("pointerenter", () => {

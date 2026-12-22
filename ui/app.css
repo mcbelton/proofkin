@@ -1648,6 +1648,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
   .inbox-page[data-reading] .inbox-rows > :not(:has(.inbox-reading)),
   .inbox-page[data-reading] :is(#inbox-list, .inbox-group-rows, #inbox-snoozed-list, #inbox-ignored-list, #inbox-archived-list) > li:not(:has(.inbox-reading)),
   .inbox-page[data-reading] :is(.inbox-row-open, .inbox-row-line, .inbox-group-head, .inbox-group > .form-error),
+  .inbox-page[data-reading] .inbox-more,
   .inbox-page[data-reading] :is(#inbox-ignored, #inbox-archived) > .task-actions,
   .inbox-page[data-reading] :is(#inbox-snoozed, #inbox-ignored, #inbox-archived) > summary { display: none; }
 }
@@ -2310,6 +2311,7 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 }
 .pane-find input[aria-invalid="true"] { border-color: var(--danger); }
 .pane-find p { margin: 0; }
+.inbox-find [role="status"] { overflow-wrap: anywhere; }
 .pane-find .form-error:empty { display: none; }
 .pane-find-sections ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
 .pane-find-sections a { display: inline-flex; align-items: center; gap: 4px; }

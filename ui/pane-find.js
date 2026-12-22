@@ -639,6 +639,12 @@ function paneFind(options = {}) {
         }
       }
       const heading = doc.getElementById(e.s.heading);
+      // The Inbox has just one section and no section links. Its query total includes
+      // closed folds and unread pages, even when the main list has no cards (#3563).
+      if (e.s.id === "inbox" && server) {
+        matches = matching;
+        continue;
+      }
       const fold = e.s.fold === false ? null : e.s.fold ? doc.getElementById(e.s.fold) : heading?.closest("section");
       if (fold) folds.push([fold, hit]);
       const visible = active && total > 0 && sectionShown(heading);
@@ -672,7 +678,8 @@ function paneFind(options = {}) {
     if (error.textContent !== words) error.textContent = words;
     if (last.errors.length) input.setAttribute("aria-invalid", "true");
     else input.removeAttribute("aria-invalid");
-    const text = last.active ? paneFindStatus(query, last.matches, last.sections, options.place ?? null) : "";
+    const text = last.active && last.matches !== null
+      ? paneFindStatus(query, last.matches, last.sections, options.place ?? null) : "";
     // A live update is said only once what it finds changed; a person's change always is.
     if (!force && text === said) return;
     force = false;

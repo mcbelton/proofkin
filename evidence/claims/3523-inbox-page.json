@@ -11,8 +11,9 @@
     {
       "id": "UI-INBOX-TASKS-LINE",
       "area": "web ui",
-      "claim": "The Tasks pane keeps one line for the Inbox, \"N requests wait for you in the Inbox\" or \"Nothing in the Inbox waits for you\", with Open the Inbox, counted by the agent (state.inboxCounts), and no Inbox list (#3523). For it the pane reads no Inbox list: only what the Inbox's handlers did, for the sign-offs Needs you lists. An agent with no Inbox shows no line, and an Inbox the agent couldn't count says so.",
+      "claim": "The Tasks pane keeps one line for the Inbox, with Open the Inbox and how many requests wait for you, counted by the agent (state.inboxCounts), and no Inbox list (#3523). When the last repository is turned off, the counts, state and Inbox event summary say so, with the newest check of an enabled source if known. The line says the Inbox is off instead of giving an all clear, links to the repository settings and still counts waiting requests (#3565). An agent with no Inbox shows no line, and an Inbox the agent couldn't count says so.",
       "tests": [
+        "inbox::the_inbox_counts_report_when_the_last_repository_is_turned_off",
         "ui::the_tasks_pane_shows_one_line_for_the_inbox_and_reads_no_inbox_list"
       ]
     },

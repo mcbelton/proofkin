@@ -575,10 +575,10 @@ const undoOffers = new Map();
  * the server's words, and the Undo stays while the window lasts. Focus in the Undo as it goes
  * moves to `focusAfter()`, if given. Returns the offer: { key, node, end() }, end() taking it
  * back early. */
-function offerUndo({ key, host, what, ms, restore, undone, gone, focusAfter }) {
+function offerUndo({ key, host, what, count = 1, ms, restore, undone, gone, focusAfter }) {
   undoOffers.get(key)?.end();
   const id = `undo-${newIdempotencyKey().slice(0, 12)}`;
-  const line = el("span", { id, text: `${what}: Undo brings it back ${undoWindowWords(ms)}.` });
+  const line = el("span", { id, text: `${what}: Undo brings ${count === 1 ? "it" : "them"} back ${undoWindowWords(ms)}.` });
   const error = el("span", { class: "form-error", role: "alert" });
   const button = el("button", { type: "button", class: "btn small", "data-undo": key, "aria-describedby": id }, "Undo");
   const node = el("div", { class: "undo-inline" }, line, button, error);

@@ -217,15 +217,27 @@ fn stamp(request: &Value) -> String {
 }
 
 /// The page `page` of `listing`'s requests the `filters` and the search keep, as `reading`
-/// answers it (see [`super::pages`]), with the Inbox's other fields.
+/// answers it (see [`super::pages`]). Unlike `views`, `fold_matches` counts only the
+/// requests the query kept, including those beyond this page.
 pub(super) fn body(page: &Page, filters: &Filters, reading: &Reading, listing: &Listing) -> Value {
-    let kept = listing
-        .items
-        .iter()
-        .filter(|(_, request)| filters.keep(request) && page.matches(searched(request)))
-        .map(|(id, request)| (id.clone(), request))
-        .collect();
+    let mut kept = Vec::new();
+    let (mut ignored, mut archived, mut snoozed) = (0usize, 0usize, 0usize);
+    for (id, request) in &listing.items {
+        if !filters.keep(request) || !page.matches(searched(request)) {
+            continue;
+        }
+        match request["state"].as_str() {
+            Some("ignored") => ignored += 1,
+            Some("archived") => archived += 1,
+            _ if !request["snoozed"].is_null() => snoozed += 1,
+            _ => {}
+        }
+        kept.push((id.clone(), request));
+    }
     let mut body = page.body(reading, kept, summary);
+    body["fold_matches"] = json!({
+        "ignored": ignored, "archived": archived, "snoozed": snoozed,
+    });
     for (field, value) in &listing.fields {
         body[field] = value.clone();
     }
@@ -384,6 +396,39 @@ mod tests {
         assert!(found("NAMES the owner"));
         assert!(found("small look"));
         assert!(!found("names the reviewer"));
+    }
+
+    #[test]
+    fn a_search_counts_each_folds_matches_even_past_the_first_page() {
+        let query = HashMap::from([
+            ("q".to_owned(), "review".to_owned()),
+            ("limit".to_owned(), "1".to_owned()),
+        ]);
+        let page = Page::asked(&query, &FILTERS, None).unwrap().unwrap();
+        let reading = crate::ui::versioned::Collection::new("inbox").reading(None);
+        let listing = Listing {
+            items: [
+                json!({"state": "waiting", "headline": "Review"}),
+                json!({"state": "ignored", "headline": "Review"}),
+                json!({"state": "ignored", "headline": "Digest"}),
+                json!({"state": "archived", "headline": "Review"}),
+                json!({"state": "new", "headline": "Review", "snoozed": {"until_ms": null}}),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| (i.to_string(), item))
+            .collect(),
+            fields: Default::default(),
+            snooze_ends: None,
+            handled: 0,
+        };
+        let answer = body(&page, &Filters::default(), &reading, &listing);
+        assert_eq!(answer["total"], 4);
+        assert_eq!(answer["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            answer["fold_matches"],
+            json!({"ignored": 1, "archived": 1, "snoozed": 1})
+        );
     }
 
     /// The filters the Inbox's toolbar asks for (#3182): `source` keeps a request asked in any

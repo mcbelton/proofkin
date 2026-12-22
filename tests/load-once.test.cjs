@@ -45,7 +45,7 @@ answer("GET /api/github", { account: { user: "ada", host: "github.com" }, servin
 answer("GET /api/inbox/repos", { repos: [] });
 const snapshot = () => ({
   me, peers: [], trusted: [], squads: [], tasks: [task], ignored: [], projects: [], peer_names: {}, approvals: [],
-  counts: { tasks: 1, approvals: 0, needs_you: needsYou },
+  counts: { tasks: 1, approvals: 0, needs_you: needsYou, inbox: { on: false } },
   builtin_checks: [], seq: SEQ, feed: items(16, 45), feed_page: { version: "v1", total: 45, next: "c15", limit: 30 },
 });
 answer("GET /api/state", () => new Versioned(200, {
@@ -270,6 +270,8 @@ async function settingsReads() {
     "/api/tracker", "/api/workers", "/api/workiq",
   ], `the page reads what its first view shows: ${start.join(", ")}`);
   assert.deepEqual(readTwice(start), [], "each endpoint is read once at start");
+  assert.match($("#inbox-line-text").textContent, /The Inbox is off/);
+  assert.equal($("#inbox-line-enable").hidden, false);
   assert.equal(start.filter((p) => p.startsWith("/api/state")).length, 1);
   assert.ok(!start.some((p) => p.startsWith("/api/feed")), "the feed comes with the state");
   assert.equal(feedTexts().length, 30, "the state's newest page shows");
@@ -364,11 +366,12 @@ async function settingsReads() {
   assert.deepEqual(gets(before).filter((p) => p.startsWith("/api/inbox")), []);
   before = requests.length;
   const inboxChanged = (version, n) => EventSource.last.send({
-    type: "collection", collection: "inbox", seq: SEQ + version, version, inbox_counts: { needs_you: n },
+    type: "collection", collection: "inbox", seq: SEQ + version, version, inbox_counts: { needs_you: n, on: true },
   });
   inboxChanged(7, 0);
   await settle();
   assert.ok($("#tasks-pane-needs-you").hidden);
+  assert.equal($("#inbox-line-enable").hidden, true, "the new Inbox status arrived with the count");
   inboxChanged(9, 1);
   inboxChanged(8, 3);
   await settle();

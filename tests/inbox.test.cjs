@@ -33,7 +33,7 @@ async function api(p, options = {}) {
 
 const toasts = [];
 const sandbox = Object.assign(loadApp({}, statement("let github ="), statement("const undoOffers")), {
-  document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto,
+  document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto, URLSearchParams,
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
   repoSkillLabel: () => "Learn this repository",
@@ -171,6 +171,7 @@ async function everything() {
   const how = $("#inbox-how");
   assert.equal(how.open, false);
   assert.equal(words(how.querySelector("summary")), "How the Inbox works");
+  assert.match(words(how), /Snooze .*Archive .*Delete .*Each has Undo/);
   assert.match(words(how.querySelector("p")), /Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows\. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage\./);
   // No look of triage failed: nothing says so.
   assert.equal($("#inbox-triage-error").hidden, true);
@@ -1275,7 +1276,7 @@ async function groups() {
   assert.ok(rowOf(refusedId));
   const undoItem = $("#inbox-list").children[at];
   assert.ok(undoItem.getAttribute("class").split(" ").includes("inbox-group-undo"));
-  assert.equal(words(undoItem.querySelector(".undo-inline span")), "Ignored 110 review requests in widgets: Undo brings it back for 10 minutes.");
+  assert.equal(words(undoItem.querySelector(".undo-inline span")), "Ignored 110 review requests in widgets: Undo brings them back for 10 minutes.");
   assert.equal(words(undoItem.querySelector(".form-error")), "1 couldn't be ignored: Review pull request 110: it changed meanwhile.");
   const undo = undoItem.querySelector("[data-undo]");
   assert.equal(document.activeElement, undo);
@@ -1458,7 +1459,7 @@ async function selection() {
   assert.equal(document.activeElement, $("#inbox-bulk-ignore"));
   // Undo shows inline in the bar, and stops ignoring those it ignored, in one call.
   const bulkUndo = () => $("#inbox-bulk-undo").querySelector("[data-undo]");
-  assert.equal(words($("#inbox-bulk-undo").querySelector(".undo-inline span")), "Ignored 4 requests: Undo brings it back for 10 minutes.");
+  assert.equal(words($("#inbox-bulk-undo").querySelector(".undo-inline span")), "Ignored 4 requests: Undo brings them back for 10 minutes.");
   bulk = (body) => {
     listed = listed.map((r) => (body.ids.includes(r.id) ? like.find((l) => l.id === r.id) : r));
     return { body: { results: body.ids.map((id) => ({ id, ok: true })) } };
@@ -1562,12 +1563,12 @@ async function paging() {
   await fire(box("p10"), "change");
   assert.equal(words($("#inbox-bulk-count")), "1 of 50 shown selected");
 
-  // Show 50 more keeps the focus on itself, and the first row it drew is the list's tab stop;
+  // Show 50 more focuses the first row it drew, the list's tab stop;
   // what was checked stays checked, and the bar counts the rows it drew.
   more.focus();
   await fire(more, "click");
   assert.deepEqual(drawn(), ids(0, 100));
-  assert.equal(document.activeElement, more, "the focus stays on Show more");
+  assert.equal(document.activeElement, rowButton("p50"), "focus moves even with another page left");
   assert.equal(words(more), "Show 20 more");
   assert.equal(words($("#inbox-more-count")), "Showing 100 of 120");
   assert.equal(rowButton("p50").getAttribute("tabindex"), "0");
@@ -1616,7 +1617,7 @@ async function paging() {
   assert.equal(document.activeElement, rowButton("n1"));
   assert.deepEqual(toasts, []);
 
-  console.log("ok: a long Inbox draws its first 50 rows, and Show 50 more draws 50 more, keeping the focus, with the keyboard and the checked rows working across pages; a live update shows \"N new – show\" and moves or removes no row while the pointer or the focus is in the list, and draws its changes once both leave");
+  console.log("ok: a long Inbox draws its first 50 rows, and Show 50 more focuses the first new row, with the keyboard and the checked rows working across pages; a live update shows \"N new – show\" and moves or removes no row while the pointer or the focus is in the list, and draws its changes once both leave");
 }
 
 // ---------- Snooze (#2621) ----------
@@ -1630,6 +1631,9 @@ async function snoozing() {
   // When each choice ends, in local time, from Monday 6 January 2025 at 15:30.
   const until = (...args) => JSON.parse(JSON.stringify(vm.runInContext("inboxSnoozeUntil", sandbox)(...args)));
   const monday = new Date(2025, 0, 6, 15, 30).getTime();
+  sandbox.Date = class extends Date {
+    static now() { return monday; }
+  };
   const at9 = (day) => new Date(2025, 0, day, 9).getTime();
   assert.deepEqual(until("activity", monday), { until: "activity", ms: null });
   assert.equal(until("hour", monday).ms, monday + 3_600_000);
@@ -1798,17 +1802,16 @@ async function snoozing() {
     listed = listed.map((r) => (body.ids.includes(r.id) ? { ...r, snoozed: snoozedAs(body.until) } : r));
     return ok(body);
   };
-  const before = Date.now();
   await submit();
   const asked = sent.at(-1);
   assert.equal(asked.action, "snooze");
   assert.deepEqual(asked.ids, ["w2", "w1", "w0"]);
-  assert.ok(Number.isInteger(asked.until) && Math.abs(asked.until - before - 3_600_000) < 60_000, asked.until);
+  assert.equal(asked.until, monday + 3_600_000);
   assert.equal(group(), null);
   assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (5)");
   const groupUndo = $("#inbox-list").children[groupAt];
   assert.match(words(groupUndo.querySelector(".undo-inline span")),
-    /^Snoozed 3 review requests in widgets until at \d+: Undo brings it back for 10 minutes\.$/);
+    /^Snoozed 3 review requests in widgets until at \d+: Undo brings them back for 10 minutes\.$/);
   assert.equal(document.activeElement, groupUndo.querySelector("[data-undo]"));
   bulk = (body) => {
     listed = listed.map((r) => (body.ids.includes(r.id) ? like.find((l) => l.id === r.id) : r));
@@ -1841,9 +1844,7 @@ async function snoozing() {
   await submit();
   const tomorrow = sent.at(-1);
   assert.deepEqual([tomorrow.action, tomorrow.ids], ["snooze", [review.id, question.id]]);
-  const nine = new Date(tomorrow.until);
-  assert.deepEqual([nine.getHours(), nine.getMinutes()], [9, 0], "Tomorrow at 09:00, local time");
-  assert.ok(nine.getTime() > Date.now() && nine.getTime() - Date.now() <= 2 * 86_400_000);
+  assert.equal(tomorrow.until, at9(7), "Tomorrow at 09:00, local time");
   assert.deepEqual([...S.inboxState.checked], [question.id]);
   const bulkUndo = panel.querySelector(".inbox-snooze-undo");
   assert.match(words(bulkUndo.querySelector(".undo-inline span")), /^Snoozed 1 of 2 requests until at \d+: Undo brings it back for 10 minutes\.$/);
@@ -1974,10 +1975,31 @@ async function states() {
   assert.equal(shown("#inbox-empty"), true);
   assert.equal(words($("#inbox-empty")), "Nothing waits for you · checked at 42000 · Teams, GitHub OK");
   for (const id of ["#inbox-retry-row", "#inbox-no-match"]) assert.equal(shown(id), false, id);
+  // Turning off the last repository stops even sources whose own switches are on (#3565).
+  read = () => ({ body: inbox({ on: false, requests: [], counts: {}, sources }) });
+  await fire($("#inbox-rows"), "pointerenter");
+  await S.loadInbox({ live: true });
+  assert.equal(shown("#inbox-off"), true);
+  assert.match(words($("#inbox-off")), /The Inbox is off: .*Turn it on for a repository/);
+  assert.equal($("#inbox-off a").getAttribute("href"), "#settings/github");
+  assert.equal(words($("#inbox-last-checked")), "Last checked: Teams at 41000; GitHub at 42000.");
+  assert.equal(shown("#inbox-empty"), false);
+  assert.doesNotMatch(words($("#inbox-empty")), /OK|Nothing waits/);
+  await fire($("#inbox-rows"), "pointerleave");
+  sources = [source("Teams", null)];
+  await S.loadInbox();
+  assert.equal(words($("#inbox-last-checked")), "");
+  assert.equal(shown("#inbox-empty"), false);
+  read = null;
+  sources = [source("Teams", 41000), source("GitHub", 42000)];
   // Snoozed and ignored requests leave it empty all the same.
   listed = [{ ...notice, snoozed: { until_ms: null, at_ms: 1000 } }, newsletter];
   await S.loadInbox();
+  assert.equal(shown("#inbox-off"), false);
   assert.equal(shown("#inbox-empty"), true);
+  sources = [{ ...source("Teams", 41000), stale: true }, source("GitHub", 42000)];
+  await S.loadInbox();
+  assert.equal(words($("#inbox-empty")), "Teams hasn't been read recently (last checked at 41000) · checked at 42000 · GitHub OK");
   // A source on that was never read (checked_ms null) isn't called OK, nor is anything said to
   // wait for no one until every one was read.
   sources = [source("Teams", 41000), source("GitHub", null)];
@@ -2087,8 +2109,7 @@ async function states() {
   assert.equal(vm.runInContext("inboxFindOnPage.query", sandbox), "");
   assert.equal(shown("#inbox-no-match"), false);
   assert.equal(shown("#inbox-empty"), false);
-  // The find folds a panel it finds nothing in to its heading and what it keeps (ui/pane-find.js,
-  // .pane-find-folded): it keeps why the Inbox failed, Retry, and how to clear the find.
+  // Keep the failure, Retry and how to clear the find visible.
   for (const id of ["#inbox-error", "#inbox-sources-error", "#inbox-retry-row", "#inbox-no-match"]) {
     assert.ok($(id).getAttribute("class").split(" ").includes("pane-find-keep"), id);
   }
@@ -2183,8 +2204,10 @@ async function serverPages() {
   await S.loadInbox();
   await settled();
   let from = requests.length;
+  more.focus();
   await fire(more, "click");
   await settled();
+  assert.equal(document.activeElement, rowButton("p50"));
   assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&cursor=c50", "GET /api/inbox?limit=50&cursor=c50"],
     "a page older than the list read is read again");
   assert.equal(drawn().length, 59);
@@ -2307,22 +2330,28 @@ async function serverFind() {
   for (const file of ["pane-filter.js", "pane-find.js", "pane-sections.js"]) {
     vm.runInContext(read(file), sandbox, { filename: file });
   }
+  // Run both the query and announcement debounces on the next tick.
+  sandbox.setTimeout = setImmediate;
+  sandbox.clearTimeout = clearImmediate;
   const win = {
-    location: { hash: "", pathname: "/", search: "" },
+    location: { hash: "#inbox", pathname: "/", search: "" },
     history: { replaceState: (_, __, url) => { win.location.hash = url.startsWith("#") ? url : ""; } },
     addEventListener() {},
-    setTimeout: () => 0,
-    clearTimeout() {},
+    setTimeout: setImmediate,
+    clearTimeout: clearImmediate,
   };
   const stored = new Map();
   const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
-  vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
-  const find = (query) => vm.runInContext(`inboxFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); }, refresh() {} }; renderInbox();`, sandbox);
+  sandbox.findWith = { win, storage, profile: "work" };
+  vm.runInContext("paneSectionsInit(findWith)", sandbox);
+  const find = vm.runInContext(`inboxFindOnPage = paneFind({ ...findWith, prefix: "inbox-find",
+    sections: INBOX_FIND_SECTIONS, pane: "inbox", keyOf: inboxFindKey, place: "the Inbox",
+    onChange: () => renderInbox() })`, sandbox).set;
 
   // 60 requests from GitHub; two past the first page are from Teams, one of them about the
-  // signing key, and one past it is the only triaged one.
+  // signing key, one past it is the only triaged one and the last is ignored.
   const summary = (i) => ({
-    id: `p${i}`, state: i === 57 ? "triaged" : "waiting", revision: 1, asked_ms: 100000 - i,
+    id: `p${i}`, state: i === 59 ? "ignored" : i === 57 ? "triaged" : "waiting", revision: 1, asked_ms: 100000 - i,
     headline: i === 55 ? "Rotate the signing key" : `Request ${i + 1}`, from: "Bob Example",
     standing: "organization", ask: "mention", item_count: 1,
     place: place({ source: [52, 55].includes(i) ? "teams" : "github", at_ms: 100000 - i }), link: null,
@@ -2330,13 +2359,27 @@ async function serverFind() {
     done_elsewhere: null, snoozed: null, hidden: 0, stamp: "s1",
   });
   const all = Array.from({ length: 60 }, (_, i) => summary(i));
+  all[59].asked_ms = Date.UTC(2025, 0, 2);
   const page = (items, total, next) => ({
     collection: "inbox", version: 7, since: null, full: true, items, total, next, limit: 50,
-    on: true, counts: { waiting: 60 }, tallies: {},
+    on: true, counts: { waiting: 58 }, views: { waiting: 58, triaged: 1, ignored: 1 }, tallies: {},
   });
   answer = (call) => {
     if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), 60, "c50") };
     if (call === "GET /api/inbox?limit=50&q=signing") return { body: page([all[55]], 1, null) };
+    if (call === "GET /api/inbox?limit=50&q=unavailable") return { status: 503, body: { error: "Store busy" } };
+    if (call === "GET /api/inbox?limit=50&q=update") {
+      return { body: { ...page(all.slice(0, 50), 51, "c50"), fold_matches: { ignored: 1 } } };
+    }
+    if (call === "GET /api/inbox?limit=50&q=update&state=ignored") {
+      return { body: { ...page([all[59]], 1, null), fold_matches: { ignored: 1 } } };
+    }
+    if (call === "GET /api/inbox?limit=50&q=") {
+      return { body: { ...page(all.slice(0, 50), 60, "c50"), fold_matches: { ignored: 1 } } };
+    }
+    if (call === "GET /api/inbox?limit=50&q=&state=ignored") {
+      return { body: { ...page([all[59]], 1, null), fold_matches: { ignored: 1 } } };
+    }
     if (call === "GET /api/inbox?limit=50&source=teams") return { body: page([all[52]], 2, "t1") };
     if (call === "GET /api/inbox?limit=50&source=teams&cursor=t1") return { body: page([all[55]], 2, null) };
     if (call === "GET /api/inbox?limit=50&state=triaged") return { body: page([all[57]], 1, null) };
@@ -2395,6 +2438,125 @@ async function serverFind() {
   assert.deepEqual(requests.slice(from), ["GET /api/inbox?limit=50&state=triaged"]);
   assert.deepEqual(drawn(), ["p57"]);
   assert.equal(noMatch(), false);
+  await fire($("#inbox-filter-clear"), "click");
+
+  // A fold's first match can be past the page read.
+  const status = () => words($("#inbox-find-status"));
+  assert.equal($("#inbox-find-status").matches(".visually-hidden"), false);
+  assert.equal($("#inbox-find-status").getAttribute("role"), "status");
+  find("update");
+  await settled();
+  assert.equal(status(), "51 matches in the Inbox");
+  assert.equal($("#inbox-ignored").hidden, false);
+  assert.equal(words($("#inbox-ignored-summary")), "Ignored (1) · 1 match");
+  await showFold("inbox-ignored");
+  assert.equal($("#inbox-more").hidden, true, "only the fold still has matches to read");
+  assert.equal($("#inbox-ignored-more").hidden, false);
+  assert.doesNotMatch(words($("#inbox-ignored")), /Showing 0/);
+  await fire($("#inbox-ignored-more-show"), "click");
+  await settled();
+  assert.equal(status(), "51 matches in the Inbox");
+  assert.equal(ignoredRows().length, 1);
+  assert.equal(document.activeElement, rowButton("p59"));
+  await showFold("inbox-ignored", false);
+  // A qualifier matched only on the page must not reuse the plain list's 304 or
+  // lose its cursor. Only the last (ignored) request is recent enough.
+  find("since:2025-01-01");
+  await settled();
+  assert.equal(words($("#inbox-error")), "");
+  assert.equal(noMatch(), false);
+  assert.equal(status(), "");
+  await showFold("inbox-ignored");
+  assert.equal($("#inbox-ignored-more").hidden, false);
+  await fire($("#inbox-ignored-more-show"), "click");
+  await settled();
+  assert.equal(status(), "1 match in the Inbox");
+  assert.equal(noMatch(), false);
+  assert.equal(document.activeElement, rowButton("p59"));
+  await showFold("inbox-ignored", false);
+  find("signing since:2025-01-01");
+  await settled();
+  assert.deepEqual(drawn(), []);
+  assert.equal(noMatch(), false, "a local qualifier is not a zero from the agent");
+  find("unavailable");
+  await settled();
+  assert.match(words($("#inbox-error")), /Store busy/);
+  assert.equal(status(), "", "a read error is not a miss");
+  assert.equal(noMatch(), false);
+  find("");
+
+  // The only matches are in a closed fold. Neither the first page nor the whole view's
+  // Delete all count is the number the agent found (#3563).
+  let version = 7;
+  for (const label of ["Ignored", "Archived", "Snoozed"]) {
+    const fold = label.toLowerCase();
+    const fields = fold === "snoozed" ? { state: "waiting", snoozed: { until_ms: null } } : { state: fold };
+    const items = all.slice(0, 50).map((r) => ({ ...r, ...fields, headline: `Review ${r.id}` }));
+    const totals = {
+      on: false, sources: [{ name: "Teams", on: true, checked_ms: 41000 }],
+      views: { [fold]: 122 }, counts: { waiting: 0 },
+    };
+    answer = (call) => {
+      if (call === `GET /api/inbox?limit=50&since=${version}`) {
+        return { body: { ...page(items, 122, "c50"), ...totals, version: ++version } };
+      }
+      if (call === "GET /api/inbox?limit=50&q=review") {
+        return { body: { ...page(items, 118, "c50"), ...totals, version, fold_matches: { [fold]: 118 } } };
+      }
+      if (call === "GET /api/inbox?limit=50&q=review&cursor=c50") {
+        const next = items.map((r, i) => ({ ...r, id: `p${i + 50}`, asked_ms: r.asked_ms - 50 }));
+        return { body: { ...page(next, 118, "c100"), ...totals, version, fold_matches: { [fold]: 118 } } };
+      }
+      if (call === "GET /api/inbox?limit=50&q=absent") {
+        return { body: { ...page([], 0, null), ...totals, version, fold_matches: {} } };
+      }
+      if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+      if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+      return assert.fail(`no answer for ${call}`);
+    };
+    await S.loadInbox();
+    find("review");
+    await settled();
+    assert.deepEqual(drawn(), []);
+    assert.equal($(`#inbox-${fold}`).hidden, false);
+    assert.equal($(`#inbox-${fold}`).open, false);
+    assert.equal(status(), "118 matches in the Inbox");
+    assert.equal(noMatch(), false);
+    assert.equal($("#inbox-off").hidden, false);
+    assert.equal(words($("#inbox-last-checked")), "Last checked: Teams at 41000.");
+    assert.equal($("#inbox-empty").hidden, true);
+    assert.equal($("#inbox-more").hidden, true);
+    assert.equal(words($("#inbox-more-count")), "");
+    assert.equal(words($(`#inbox-${fold}-summary`)), `${label} (122) · 118 matches`);
+    if (fold !== "snoozed") assert.equal(words($(`#inbox-${fold}-delete`)), `Delete all 122 ${fold}`);
+    await showFold(`inbox-${fold}`);
+    await settled();
+    assert.equal($(`#inbox-${fold}-list`).children.length, 50);
+    const more = $(`#inbox-${fold}-more-show`);
+    assert.ok($(`#inbox-${fold}`).contains(more));
+    assert.equal($(`#inbox-${fold}-more`).hidden, false);
+    assert.equal(words($(`#inbox-${fold}-more-count`)), "Showing 50 of 118");
+    more.focus();
+    await fire(more, "click");
+    assert.equal($(`#inbox-${fold}-list`).children.length, 100);
+    assert.equal(words($(`#inbox-${fold}-more-count`)), "Showing 100 of 118");
+    assert.equal(document.activeElement, rowButton("p50"));
+    assert.equal($("#inbox-more").hidden, true);
+    assert.equal(status(), "118 matches in the Inbox");
+
+    find("absent");
+    await settled();
+    assert.equal(status(), "Nothing in the Inbox matches “absent”. Escape clears the find.");
+    assert.equal(noMatch(), true);
+    assert.equal($("#inbox-off").hidden, false);
+    assert.equal($("#inbox-empty").hidden, true);
+    assert.equal(words($("#inbox-no-match")), "No request matches the filters or the find. Clear filters");
+    await fire($("#inbox-clear-filters"), "click");
+    await settled();
+    assert.equal(noMatch(), false);
+    assert.equal(status(), "");
+    assert.equal(words($(`#inbox-${fold}-summary`)), `${label} (122)`);
+  }
   assert.deepEqual(toasts, []);
   console.log("ok: the Inbox's find and chips ask the agent, so they find a request past the pages read, Show more follows what they found and the toolbar counts it of the agent's total");
 }
@@ -2577,7 +2739,9 @@ async function archiveDelete() {
         bin.delete(id);
       } else {
         const was = [review, question, notice, fresh, newsletter, shipped, shelved].find((r) => r.id === id.split("-")[0]);
-        listed = listed.map((r) => (r.id !== id ? r : { ...r, state: body.action === "archive" ? "archived" : was.state === "archived" ? "triaged" : was.state }));
+        listed = listed.map((r) => (r.id !== id ? r : {
+          ...r, snoozed: null, state: body.action === "archive" ? "archived" : was.state === "archived" ? "triaged" : was.state,
+        }));
       }
     }
     return { body: { results, undo_ms: 600000, ...more } };
@@ -2814,6 +2978,12 @@ async function archiveDelete() {
   assert.equal($("#inbox-ignored-all").hidden, true);
   assert.equal($("#inbox-ignored").hidden, false);
   // Delete all of Ignored, whose Undo lasts as long as the agent says: gone after it.
+  const schedule = sandbox.setTimeout;
+  let expire;
+  sandbox.setTimeout = (fn, ms) => {
+    if (ms !== 20) return schedule(fn, ms);
+    expire = fn;
+  };
   bulk = agent({}, { undo_ms: 20 });
   await yes(fire($("#inbox-ignored-delete"), "click"), "Delete all 1 ignored requests?", "Delete all 1 ignored");
   await tick();
@@ -2821,7 +2991,8 @@ async function archiveDelete() {
   assert.equal($("#inbox-ignored").hidden, true);
   assert.equal(words($("#inbox-deleted-error")), "");
   assert.equal(undoLine("#inbox-deleted-undo"), "Deleted 1 ignored request: Undo brings it back for 1 second.");
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  sandbox.setTimeout = schedule;
+  expire();
   assert.equal(words($("#inbox-deleted-undo")).includes("ignored"), false, "its Undo goes once its time ends");
   assert.equal($("#inbox-deleted-undo").querySelectorAll("[data-undo]").length, 2, "the others' stay");
   assert.ok(document.activeElement.matches(".inbox-row-open"), "focus goes to the list's row");
@@ -2850,6 +3021,31 @@ async function archiveDelete() {
   const copies = (r, count) => Array.from({ length: count }, (_, i) => ({
     ...r, id: `${r.id}-${i}`, asked_ms: r.asked_ms - i, account: `github.com/acme/app-${i}`,
   }));
+  // Archive moves through the fold, not the unrelated main list. Once empty,
+  // the Archived summary is the next stop, even when Archived is closed.
+  bulk = agent();
+  const napping = { ...notice, id: `${notice.id}-fold`, snoozed: { until_ms: null } };
+  listed = [review, fresh, ...copies({ ...newsletter, id: `${newsletter.id}-fold` }, 2), ...copies(napping, 2)];
+  await S.loadInbox();
+  await fire($("#inbox-fresh-show"), "click");
+  await showFold("inbox-archived", false);
+  for (const name of ["ignored", "snoozed"]) {
+    await showFold(`inbox-${name}`);
+    const [first, last] = $(`#inbox-${name}-list`).children.map((row) => row.dataset.request);
+    for (const id of [first, last]) {
+      const archive = control(rowOf(id), "archive");
+      archive.focus();
+      await fire(archive, "click");
+      assert.equal(document.activeElement, id === first ? rowButton(last) : $("#inbox-archived-summary"));
+    }
+  }
+  await check(review.id);
+  await check(fresh.id);
+  await fire($("#inbox-bulk-archive"), "click");
+  assert.equal(undoLine("#inbox-bulk-undo"), "Archived 2 requests: Undo brings them back for 10 minutes.");
+  await fire($("#inbox-bulk-clear"), "click");
+  await showFold("inbox-archived");
+
   listed = [...copies(newsletter, 122), ...copies(shelved, 40)];
   let version = 1;
   const page = (items = listed, cursor) => {
@@ -2878,11 +3074,19 @@ async function archiveDelete() {
   S.inboxState.ignoredOpen = true;
   await S.loadInbox();
   ignoredCount(50, 122);
-  assert.equal($("#inbox-more").hidden, false);
-  await fire($("#inbox-more-show"), "click");
+  assert.equal($("#inbox-more").hidden, true);
+  assert.equal(words($("#inbox-ignored-more-count")), "Showing 50 of 122");
+  await fire($("#inbox-ignored-more-show"), "click");
   ignoredCount(100, 122);
-  await fire($("#inbox-more-show"), "click");
-  assert.equal(archivedRows().length, 28);
+  assert.equal(words($("#inbox-ignored-more-count")), "Showing 100 of 122");
+  assert.equal(archivedRows().length, 0);
+  await fire($("#inbox-archived-more-show"), "click");
+  assert.equal(archivedRows().length, 40);
+  ignoredCount(100, 122);
+  await fire($("#inbox-ignored-more-show"), "click");
+  ignoredCount(122, 122);
+  assert.equal($("#inbox-ignored-more").hidden, true);
+  assert.equal(document.activeElement, rowButton(`${newsletter.id}-100`));
   assert.equal(words($("#inbox-archived-summary")), "Archived (40)");
   assert.equal(words($("#inbox-archived-delete")), "Delete all 40 archived");
 
@@ -2970,6 +3174,7 @@ async function archiveDelete() {
   await check(beforeBulk[2]);
   await yes(fire($("#inbox-bulk-delete"), "click"), "Delete 2 requests?", "Delete 2 requests");
   assert.deepEqual(archivedRows(), beforeBulk.filter((_, i) => i !== 0 && i !== 2));
+  assert.equal(undoLine("#inbox-deleted-undo"), "Deleted 2 requests: Undo brings them back for 10 minutes.");
   assert.equal(words($("#inbox-archived-summary")), "Archived (35)");
   // A live update reaches the page while the first restored row is being read. Focus is on
   // Undo, so live changes would normally wait. Show the newer row, not the late reply.
@@ -3001,9 +3206,10 @@ async function archiveDelete() {
   assert.equal(words($("#inbox-archived-summary")), "Archived (37)");
   assert.equal(words($("#inbox-archived-delete")), "Delete all 37 archived");
 
-  // A later page still has archived requests, but reading it doesn't change their total.
+  // Every archived request has been read; no other list offers to read them again.
   listed.sort(sandbox.inboxTriageOrder);
-  await fire($("#inbox-more-show"), "click");
+  assert.equal($("#inbox-more").hidden, true);
+  assert.equal($("#inbox-archived-more").hidden, true);
   assert.equal(archivedRows().length, 37);
   assert.equal(words($("#inbox-archived-summary")), "Archived (37)");
   assert.equal(words($("#inbox-archived-delete")), "Delete all 37 archived");
@@ -3095,6 +3301,8 @@ async function archiveDelete() {
       version++;
       return { body: page() };
     }
+    const scoped = /^GET \/api\/inbox\?limit=50&(?:state=new%2Cwaiting%2Ctriaged%2Cdone_elsewhere&)?snoozed=(true|false)(?:&cursor=(.+))?$/.exec(call);
+    if (scoped) return { body: page(listed.filter((r) => Boolean(r.snoozed) === (scoped[1] === "true")), scoped[2]) };
     return paged(call, body);
   };
   S.inboxState.snoozedOpen = true;
@@ -3105,11 +3313,15 @@ async function archiveDelete() {
   // The next page knows about a change on the last page before its live event arrives.
   listed.pop();
   version++;
-  await fire($("#inbox-more-show"), "click");
+  await fire($("#inbox-snoozed-more-show"), "click");
   assert.equal($("#inbox-snoozed-list").children.length, 51);
   assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (51)");
-  assert.equal(listRows().length, 49);
+  assert.equal(listRows().length, 0);
+  assert.equal(words($("#inbox-more-count")), "");
   assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 51 done elsewhere");
+  await fire($("#inbox-more-show"), "click");
+  assert.equal(listRows().length, 50);
+  assert.equal(words($("#inbox-more-count")), "Showing 50");
   await fire($("#inbox-more-show"), "click");
   assert.equal(listRows().length, 51);
   assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 51 done elsewhere");
@@ -3173,6 +3385,7 @@ async function closedDrawsNothing() {
   assert.equal(words(groupMore()), "Show 50 more");
   await fire(groupMore(), "click");
   assert.equal(groupRows().length, 100);
+  assert.equal(document.activeElement, rowButton(many[949].id));
   // Folded again, none.
   await fire(toggle(), "click");
   assert.deepEqual(groupRows(), []);
@@ -3185,8 +3398,9 @@ async function closedDrawsNothing() {
   await showFold("inbox-snoozed");
   assert.equal(snoozedList.children.length, 50);
   assert.equal(snoozedList.children[0].dataset.request, napping[0].id);
-  await fire(snoozedList.windowMoreButton, "click");
+  await fire($("#inbox-snoozed-more-show"), "click");
   assert.equal(snoozedList.children.length, 100);
+  assert.equal(document.activeElement, rowButton(napping[50].id));
   // Closed again, none; opened again, its first page.
   await showFold("inbox-snoozed", false);
   assert.deepEqual(snoozedList.children, []);

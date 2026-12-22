@@ -596,6 +596,7 @@ const sections = {
   // and reads none: only what the handlers did, for the sign-offs Needs you lists.
   async line() {
     const line = $("#inbox-line");
+    const visibleLine = () => [...line.children].filter((child) => !child.hidden).map(words).join(" ");
     const pane = $("#tasks-pane");
     const asked = [];
     sandbox.api = async (url) => {
@@ -621,19 +622,31 @@ const sections = {
     run("state").inboxCounts = { needs_you: 3 };
     await readAsked();
     assert.ok(!line.hidden);
-    assert.equal(words(line), "3 requests wait for you in the Inbox Open the Inbox");
+    assert.equal(visibleLine(), "3 requests wait for you in the Inbox Open the Inbox");
     assert.equal(words($("#needs-you-h")), "3 need you");
     assert.deepEqual(asked, ["/api/inbox/runs"], "the pane reads no Inbox list for its line");
     // An Inbox event's counts change it; nothing more is read for it.
     run("state").inboxCounts = { needs_you: 1 };
     run("renderNeedsYou()");
-    assert.equal(words(line), "1 request waits for you in the Inbox Open the Inbox");
-    run("state").inboxCounts = { needs_you: 0 };
+    assert.equal(visibleLine(), "1 request waits for you in the Inbox Open the Inbox");
+    // Off, even when nothing waits, is not an all clear (#3565). Past requests still count.
+    run("state").inboxCounts = { on: false, needs_you: 0, last_checked_ms: 42000 };
     run("renderNeedsYou()");
-    assert.equal(words(line), "Nothing in the Inbox waits for you Open the Inbox");
+    assert.ok(!line.hidden);
+    assert.equal(visibleLine(), "The Inbox is off · Last checked at 42000 Turn it on for a repository Open the Inbox");
+    assert.equal($("#inbox-line-enable").getAttribute("href"), "#settings/github");
+    run("state").inboxCounts = { on: false, needs_you: 1, last_checked_ms: null };
+    run("renderNeedsYou()");
+    assert.equal(visibleLine(), "The Inbox is off · 1 request waits for you in the Inbox Turn it on for a repository Open the Inbox");
+    run("state").inboxCounts = { on: true, needs_you: 0 };
+    run("renderNeedsYou()");
+    assert.equal(visibleLine(), "Nothing in the Inbox waits for you Open the Inbox");
+    run("state").inboxCounts = { needs_you: 0, status_error: "settings unreadable" };
+    run("renderNeedsYou()");
+    assert.equal(visibleLine(), "Couldn't tell whether the Inbox is on: settings unreadable Open the Inbox");
     run("state").inboxCounts = { needs_you: null, inbox_error: "the store is busy" };
     run("renderNeedsYou()");
-    assert.equal(words(line), "The Inbox couldn't be counted: the store is busy Open the Inbox");
+    assert.equal(visibleLine(), "The Inbox couldn't be counted: the store is busy Open the Inbox");
     assert.deepEqual(asked, ["/api/inbox/runs"]);
     // An agent with no Inbox (a digital worker's) shows no line.
     run("state").inboxCounts = { needs_you: 2 };
