@@ -262,17 +262,26 @@ function needsYouShowPane() {
 
 /** The Tasks pane's Inbox line (#inbox-line, #3523): how many of the Inbox's requests wait for
  * the owner, as the agent counts them (state.inboxCounts), never from the Inbox's list, which
- * only its page reads; with a link that opens the page. Hidden for a profile without an Inbox
+ * only its page reads; when off, its last look and where to turn it on. Hidden for a profile without an Inbox
  * (`inbox` null) and until the agent has counted. */
 function needsYouInboxLine(inbox) {
   const line = $("#inbox-line");
   if (!line) return;
   const counts = state.inboxCounts;
   const n = counts?.needs_you;
-  const text = counts?.inbox_error ? `The Inbox couldn't be counted: ${counts.inbox_error}`
-    : !Number.isFinite(n) ? ""
-      : n > 0 ? `${n} ${n === 1 ? "request waits" : "requests wait"} for you in the Inbox`
-        : "Nothing in the Inbox waits for you";
+  const off = counts?.on === false;
+  $("#inbox-line-enable").hidden = !off;
+  const parts = [];
+  if (off) {
+    parts.push("The Inbox is off");
+    if (Number.isFinite(counts.last_checked_ms)) parts.push(`Last checked ${stamp(counts.last_checked_ms)}`);
+  } else if (counts?.status_error) {
+    parts.push(`Couldn't tell whether the Inbox is on: ${counts.status_error}`);
+  }
+  if (counts?.inbox_error) parts.push(`The Inbox couldn't be counted: ${counts.inbox_error}`);
+  else if (n > 0) parts.push(`${n} ${n === 1 ? "request waits" : "requests wait"} for you in the Inbox`);
+  else if (n === 0 && !parts.length) parts.push("Nothing in the Inbox waits for you");
+  const text = parts.join(" · ");
   line.hidden = !inbox || !text;
   const words = $("#inbox-line-text");
   if (words.textContent !== text) words.textContent = text;

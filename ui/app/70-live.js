@@ -282,9 +282,13 @@ async function loadState() {
       }),
       ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
-      inboxCounts: Number.isFinite(s.counts?.needs_you)
-        ? { needs_you: s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null).length }
-        : s.counts,
+      inboxCounts: {
+        ...s.counts?.inbox,
+        needs_you: Number.isFinite(s.counts?.needs_you)
+          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null).length
+          : s.counts?.needs_you,
+        inbox_error: s.counts?.inbox_error,
+      },
     });
     live().delayed = !!delayedRefresh;
     setLiveLost(false);

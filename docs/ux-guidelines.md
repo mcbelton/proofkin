@@ -726,7 +726,7 @@ risk is a queue that hides what matters or looks emptier than it is.
   buttons in them is a list, not an ARIA listbox. Why: acting on rows the owner can't see is
   acting without their knowing.
 - **A long list is paged, and live updates don't move it.** The list shows the first 50 rows
-  or groups, then **Show 50 more**, which keeps the focus. A live update shows "3 new – show"
+  or groups, then **Show 50 more**, which focuses the first new row. A live update shows "3 new – show"
   and never reorders or removes the rows under the pointer or the focus. Why: a row that moves
   as the owner clicks is the wrong row acted on.
 - **Up and Down move between rows while focus is in the list.** **Enter** opens the reading
@@ -738,11 +738,12 @@ risk is a queue that hides what matters or looks emptier than it is.
   `aria-keyshortcuts`. The Tasks find's **/** works anywhere on the page but a text field or
   a dialog, so it needs a switch that turns it off (*to follow*). Why: someone using speech
   input or a sticky key can fire a one-key shortcut by accident.
-- **Four different empty states: loading, empty, nothing found, and a source that failed.**
+- **Distinguish loading, off, empty, nothing found, and a source that failed.**
   An error is never "inbox zero". "Nothing waits for you · checked 09:42 · Teams, GitHub OK"
   is not "Teams couldn't be read: Retry", and the second is an alert that names the source.
-  A filter that finds nothing says so and offers **Clear filters**. Why: an empty list after a
-  failed read says all is well when nothing was checked. The Inbox shows each of the four
+  Never call a source OK when the Inbox is off or its last check is stale. A filter that finds
+  nothing says so and offers **Clear filters**. Why: an empty list after a failed read says
+  all is well when nothing was checked. The Inbox shows each of these states
   ([docs/inbox.md](inbox.md#what-the-panel-says-when-it-lists-nothing)).
 
 ## Forms

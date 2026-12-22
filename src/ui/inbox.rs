@@ -89,7 +89,7 @@ pub(super) fn needs_you(profile: &Profile) -> anyhow::Result<usize> {
     count_waiting(profile, &Requests::load(profile)?, crate::runs::unix_now())
 }
 
-/// The Inbox's counts without its list (#3523): how many requests need the owner
+/// The Inbox's counts without its list (#3523): whether it is reading, how many requests need the owner
 /// (`needs_you`), as the Tasks pane counts them; how many are in each state, as the panel's
 /// head counts them (`counts`, see [`view::counts`]); how many each of its views lists
 /// (`views`, see [`view::views`]), those archived in `archived` only and those deleted in none;
@@ -99,12 +99,12 @@ pub(super) async fn counts(State(s): State<AppState>) -> Result<Json<Value>, Api
     let requests = Requests::load(&profile).map_err(failed)?;
     let now = crate::runs::unix_now();
     let needs_you = count_waiting(&profile, &requests, now).map_err(failed)?;
-    Ok(Json(json!({
-        "needs_you": needs_you,
-        "counts": view::counts(&requests.requests, now),
-        "views": view::views(&requests.requests, now),
-        "undo_ms": inbox::UNDO_MS,
-    })))
+    let mut answer = reading_status(&profile);
+    answer["needs_you"] = json!(needs_you);
+    answer["counts"] = json!(view::counts(&requests.requests, now));
+    answer["views"] = json!(view::views(&requests.requests, now));
+    answer["undo_ms"] = json!(inbox::UNDO_MS);
+    Ok(Json(answer))
 }
 
 fn count_waiting(profile: &Profile, requests: &Requests, now: u64) -> anyhow::Result<usize> {
@@ -124,10 +124,29 @@ fn count_waiting(profile: &Profile, requests: &Requests, now: u64) -> anyhow::Re
 }
 
 /// Whether `profile`'s Inbox is on: a connected repository is on for it.
-fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
-    let repos = InboxRepos::load(profile).map_err(failed)?;
-    let accounts = RepoAccounts::load(&profile.dir).map_err(failed)?;
+fn inbox_on(profile: &Profile) -> anyhow::Result<bool> {
+    let repos = InboxRepos::load(profile)?;
+    let accounts = RepoAccounts::load(&profile.dir)?;
     Ok(!repos.on(&accounts).is_empty())
+}
+
+/// The Tasks line needs the last look only while the Inbox is off (#3565). A settings
+/// error must not hide the count of requests already waiting.
+pub(super) fn reading_status(profile: &Profile) -> Value {
+    match inbox_on(profile) {
+        Ok(true) => json!({ "on": true }),
+        Ok(false) => off_status(&sources_json(profile).0),
+        Err(e) => json!({ "status_error": crate::redact::redact(&format!("{e:#}")).0 }),
+    }
+}
+
+fn off_status(sources: &[Value]) -> Value {
+    let last = sources
+        .iter()
+        .filter(|s| s["on"] == true)
+        .filter_map(|s| s["checked_ms"].as_u64())
+        .max();
+    json!({ "on": false, "last_checked_ms": last })
 }
 
 /// The requests, those waiting for the owner first, each with its newest message's sender and
@@ -217,17 +236,20 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
         .min();
     let counts = view::counts(&requests.requests, now);
     let views = view::views(&requests.requests, now);
+    let (sources, sources_error) = sources_json(profile);
+    let on = inbox_on(profile).map_err(failed)?;
     // A collapsed Tasks pane follows the count on collection events without reading a page,
     // and the Inbox's view tabs their counts.
-    let attention = match count_waiting(profile, &requests, now) {
-        Ok(n) => json!({ "needs_you": n, "views": views }),
-        Err(e) => json!({
-            "inbox_error": crate::redact::redact(&format!("{e:#}")).0,
-            "views": views,
-        }),
+    let mut attention = if on {
+        json!({ "on": true })
+    } else {
+        off_status(&sources)
     };
-    let (sources, sources_error) = sources_json(profile);
-    let on = inbox_on(profile)?;
+    attention["views"] = json!(views);
+    match count_waiting(profile, &requests, now) {
+        Ok(n) => attention["needs_you"] = json!(n),
+        Err(e) => attention["inbox_error"] = json!(crate::redact::redact(&format!("{e:#}")).0),
+    }
     let status = triage::status::TriageStatus::load(profile).map_err(failed)?;
     let triage_error = status
         .failed
@@ -274,7 +296,7 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
 }
 
 /// Each of the Inbox's sources (#2621), in the order they look: `{source, name, on,
-/// checked_ms, error}`, `checked_ms` when it last looked, and `error`, `{error, at_ms,
+/// checked_ms, stale, error}`, `checked_ms` when it last looked, and `error`, `{error, at_ms,
 /// partial}`, why that look failed, or read only part of it (`partial`), until a look reads all
 /// of it (see [`inbox::sources::Failing`]). When their settings or checkpoints can't be read,
 /// none, with why (secrets redacted): never an Inbox that seems to read them all.
@@ -287,10 +309,17 @@ fn sources_json(profile: &Profile) -> (Vec<Value>, Option<String>) {
             return (Vec::new(), Some(crate::redact::redact(&format!("{e:#}")).0));
         }
     };
+    let now = crate::runs::unix_now();
     let listed = SOURCES
         .into_iter()
         .map(|source| {
             let checked = looked.checked(source);
+            let config = settings.get(source);
+            // Allow even a quiet source two of its longest normal intervals.
+            let quiet = inbox::sources::pace(config.every_mins, false, true);
+            let stale = checked
+                .last
+                .is_some_and(|at| now.saturating_sub(at) > 2 * quiet);
             let error = checked.failed.map(|failed| {
                 json!({
                     "error": failed.why,
@@ -301,8 +330,9 @@ fn sources_json(profile: &Profile) -> (Vec<Value>, Option<String>) {
             json!({
                 "source": source,
                 "name": source.name(),
-                "on": settings.get(source).on,
+                "on": config.on,
                 "checked_ms": checked.last.map(|at| at.saturating_mul(1000)),
+                "stale": stale,
                 "error": error,
             })
         })

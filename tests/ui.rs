@@ -41105,7 +41105,7 @@ fn inbox_selection_counts_hidden_rows_unchecks_them_and_bulk_acts_only_on_checke
 }
 
 /// Issue #2893: paging and calm live updates in the Inbox. The list draws its first 50 rows or
-/// groups, then Show 50 more, which keeps the focus and lets the keyboard and the checkboxes
+/// groups, then Show 50 more, which focuses the first new row. The keyboard and checkboxes
 /// work across pages; a live update holds newcomers behind "N new – show" and, while the
 /// pointer or the focus is in the list, moves and removes no row until both have left it.
 #[test]
@@ -41167,7 +41167,8 @@ fn needs_you_lists_the_inbox_past_the_pages_read() {
 /// Issue #3182: with the Inbox read by pages, its find and its toolbar's chips ask the agent
 /// (GET /api/inbox's `q` and filters), so each finds a request past the first page, with no
 /// "No match"; Show more follows what they found's `next`, and the toolbar counts it of the
-/// agent's total ("1 of 2").
+/// agent's total ("1 of 2"). The find counts even closed folds while the Inbox is off and
+/// offers Clear filters only for a zero from the agent (#3563, #3565).
 #[test]
 fn the_inbox_find_and_chips_ask_the_agent_and_find_requests_past_the_pages_read() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
@@ -41209,11 +41210,10 @@ fn inbox_snooze_asks_until_when_folds_the_requests_and_leaves_an_inline_undo() {
     );
 }
 
-/// Issue #2621: the Inbox's four states each look their own. Loading says so after a second (or
-/// at once on Retry); empty says "Nothing waits for you · checked … · Teams, GitHub OK" only
-/// when the Inbox was read and every source answered; a source that couldn't be read is named in
-/// an alert with Retry, and the Inbox's own read error shows with Retry, neither ever as an empty
-/// Inbox; and when the filters or the find hide every request, Clear filters shows them again.
+/// Issues #2621 and #3565: loading says so after a second (at once on Retry). Only a recent
+/// check while the Inbox is on can show a source as OK. An off Inbox links to its settings.
+/// A source or Inbox read error shows with Retry, never as an empty Inbox. When the filters or
+/// the find hide every request, Clear filters shows them again.
 #[test]
 fn the_inbox_loading_empty_no_match_and_source_error_states_are_distinct() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");

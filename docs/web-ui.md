@@ -140,9 +140,9 @@ moves to the same control in its new row. The Inbox's selected request keeps its
 too, with any part of it you opened, until that request or what its pane shows changes. Long
 lists are drawn a page at a time:
 
-- **The Inbox** draws its rows 50 at a time. The Snoozed, Ignored and Archived folds also draw
-  50 at a time, each with its own **Show more**, and they draw 50 more whenever the list's own
-  **Show more** does. A row that is selected, checked or has the focus stays drawn.
+- **The Inbox** draws up to 50 rows at a time. The main list and the Snoozed, Ignored and
+  Archived folds each have their own **Show more**. Paging one doesn't page the others.
+  A row that is selected, checked or has the focus stays drawn.
 - **The feed** draws its newest 100 items. **Show more** at its top, or scrolling up to it,
   first draws the next 100 the page already holds, then reads earlier ones from the agent.
 - **The Lead conversation** draws the 20 messages it read, and **Show earlier** reads the
@@ -1278,8 +1278,9 @@ of its own, like **Settings**, and is no longer a section of the **Tasks** pane.
   [Archiving and deleting requests](inbox.md#archiving-and-deleting-requests).
   **Settings › Inbox** keeps the Inbox's settings.
 - **The Tasks pane's one line.** The pane keeps one line for the Inbox: how many requests wait
-  for you, and **Open the Inbox**. It doesn't read the Inbox's list: it uses the agent's
-  counts (`GET /api/inbox/counts`). **Needs you** still lists each request whose action waits
+  for you, and **Open the Inbox**. When the Inbox is off, the line says so, shows its last
+  check if known and links to [where to turn it on](inbox.md#turn-it-on). It uses the agent's
+  counts, not the Inbox's list. **Needs you** still lists each request whose action waits
   for your sign-off or a practice draft's grade.
 - **Reading.** The page reads the Inbox only while it shows, a page of row summaries at a time
   ([The page reads only what shows](#the-page-reads-only-what-shows)).

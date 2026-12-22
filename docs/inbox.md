@@ -6,9 +6,9 @@ Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox g
 people ask you for in Teams, your mail, GitHub notifications and Azure Boards into
 **requests**, sorts each one with **triage** (Proofkin's rules first, then your model), and
 lists them for you, those that need action first, on the web UI's own [Inbox page](#the-inbox-page)
-and with `proofkin inbox list`. You can ignore a request, archive or delete it, have it triaged
-again, open it where it was asked, and grade its triage. When you set up sign-off notices, it
-also sends you a [daily digest](#the-daily-digest).
+and with `proofkin inbox list`. You can ignore a request, snooze, archive or delete it, have it
+triaged again, open it where it was asked, and grade its triage. When you set up sign-off
+notices, it also sends you a [daily digest](#the-daily-digest).
 
 **Only your handlers act.** A request that needs action waits for you, unless a
 [handler](#actions) you configured for its kind acts on it, by its [policy](#policies), so
@@ -358,6 +358,10 @@ On the Inbox page:
 - **Undo** after a delete and **Unarchive** put each restored request back in its place and
   update the counts right away. You don't need to reload the page or press **Show more**.
   A find or filter still shows only requests that match.
+- **Focus** after **Archive** from a fold goes to the next row in that fold, else to the
+  **Archived** fold's summary, as it does from the main list; it doesn't fall to the page heading.
+- **Undo** lines say what they bring back: "Archived 2 requests: Undo brings them back for 10
+  minutes." for many, and "it" for one.
 - A request the agent refuses stays, with the agent's reason on its row, in the bar's list, or
   under the Undo for a Delete all.
 
@@ -1988,14 +1992,20 @@ panel's head counts them (`counts`), how many each view lists (`views`: `waiting
 `triaged`, `done_elsewhere`, `ignored`, `archived` and `snoozed`), and `undo_ms`. A request
 counts in one view only: an archived one in `archived` alone, a snoozed one in `snoozed`, and a
 deleted one, while its delete can be undone, in none. `GET /api/inbox` answers `views` and
-`undo_ms` too, and its events on `/api/events` carry `views` with `needs_you`.
+`undo_ms` too, and its events on `/api/events` carry `views` with `needs_you`. The counts,
+Inbox events and `GET /api/state`'s `counts.inbox` also report whether the Inbox is `on`.
+While off, `last_checked_ms` is the latest check of an enabled source, or `null` if unknown.
+If the repository settings can't be read, the counts and state return `status_error` instead
+of `on`.
 
 `GET /api/inbox` lists the requests snoozed now apart, under `snoozed`, each with its
 `snoozed`: `{"until_ms", "at_ms"}`, `until_ms` null for until activity. They are left out of
 `requests`, of the counts, and of the [daily digest](#the-daily-digest). The list also says how
 each source stands, so a source that can't be read never looks like an empty Inbox:
 `sources`, one per source in the order they look, `{"source", "name", "on", "checked_ms",
-"error"}`, where `checked_ms` is when it last looked and `error`, `{"error", "at_ms",
+"stale", "error"}`. `checked_ms` is when it last looked, or `null` if it hasn't yet. `stale`
+means more than twice the source's quiet interval has passed since that check.
+`error`, `{"error", "at_ms",
 "partial"}`, is why that look failed (secrets redacted), or read only part of the source, such
 as one account of two (`partial`), until a look reads all of it. When the sources' settings or
 checkpoints can't be read, `sources` is empty and `sources_error` says why.
@@ -2045,8 +2055,9 @@ these parameters answers a page of the requests, filtered and searched on the ag
   that field.
 
 A page answers `items`, its requests in the Inbox's order, with `total` (how many the filters
-and the search keep), `next` (the next page's cursor, null on the last page), `limit`, and
-the other fields (`counts`, `sources` and the rest) as the whole answer has them. Snoozed
+and the search keep), `fold_matches` (how many of those are `snoozed`, `ignored` and `archived`
+across all pages), `next` (the next page's cursor, null on the last page), `limit`, and
+the other fields (`views`, `counts`, `sources` and the rest) as the whole answer has them. Snoozed
 requests are among the items, with their `snoozed`, unless `snoozed=false`. Each item is its
 row's summary: `id`, `state`, `revision`, `asked_ms`, `headline`, `from`, `standing`, `ask`,
 `item_count`, `link`, `account`, `back`, `done_elsewhere`, `snoozed`, the newest place
@@ -2069,7 +2080,9 @@ The Inbox panel is the web UI's **Inbox page**
 ([#3523](https://github.com/mcbelton/proofkin/issues/3523)): a view of its own, like
 **Settings**, and no longer a section of the **Tasks** pane (see
 [The Inbox page](#the-inbox-page)). Its head says in one line what the Inbox is;
-**How the Inbox works**, folded under it, says the rest. Its head counts the requests waiting
+**How the Inbox works**, folded under it, explains **Snooze**, **Archive** and **Delete** and
+how to undo them. Use **Unarchive** to undo archiving a single request
+([#3568](https://github.com/mcbelton/proofkin/issues/3568)). Its head counts the requests waiting
 for you, and the changes that wait for your sign-off and the practice drafts that wait for
 your grade. A long queue is made to be read at a glance
 ([#2893](https://github.com/mcbelton/proofkin/issues/2893)): compact rows, like requests in
@@ -2088,11 +2101,13 @@ groups, bulk actions, paging, and one reading pane for the rest.
   bulk bar, the folds (**Snoozed**, **Ignored** and **Archived**), and **How often
   triage was right**. **Settings › Inbox** keeps the Inbox's settings.
 - **What the Tasks pane keeps.** One line for the Inbox: how many requests wait for you, and
-  **Open the Inbox**. **Needs you** still lists each request whose action waits for your
-  sign-off or a practice draft's grade. The pane reads no Inbox list for that line: it uses the
-  agent's counts (`GET /api/inbox/counts`, see [The web UI's API](#the-web-uis-api)), so a
-  long Inbox, or one that is off with nothing waiting, no longer pushes the pane's plans and
-  tasks down.
+  **Open the Inbox**. While the Inbox is off, the line says so, with when it last looked
+  if known and a way to turn it on, never "Nothing in the Inbox waits for you" (see
+  [When the Inbox is off](#when-the-inbox-is-off)). **Needs you** still lists each request whose
+  action waits for your sign-off or a practice draft's grade. The pane reads no Inbox list for
+  that line: it uses the agent's counts from `GET /api/state` and Inbox events (see
+  [The web UI's API](#the-web-uis-api)), so a long Inbox, or one that is off with nothing
+  waiting, no longer pushes the pane's plans and tasks down.
 - **What it reads.** The page reads the Inbox only while it shows, within the budgets of
   [#3182](https://github.com/mcbelton/proofkin/issues/3182): the first page of rows'
   summaries, **Show more**, and the find and chips on the agent (see
@@ -2124,8 +2139,8 @@ Both chips are words, never only a color. A row carries a checkbox (see
 A request whose pull request, issue or work item was done elsewhere
 ([#2892](https://github.com/mcbelton/proofkin/issues/2892)) is listed after the rest, its
 outcome chip **Done elsewhere** with the reason (see
-[A request done elsewhere](#a-request-done-elsewhere)). It counts in
-none of the panel's badges or counts, in a row or in a group, and offers what any request does
+[A request done elsewhere](#a-request-done-elsewhere)). It counts in the agent's search results
+but not in the panel's waiting counts or badges, and offers what any request does
 but **Snooze…**: **Triage again** brings it back. A request that came back on a new direct ask
 shows its "Back:" line (see [An ignored request coming back](#an-ignored-request-coming-back)).
 
@@ -2163,7 +2178,7 @@ partly selected when only some are. Once any is selected, a bar says what is act
   and shows **Undo** inline in the bar afterwards;
 - **Triage 4 again**;
 - **Archive 4 requests** and, in the **Archived** fold, **Unarchive 4 requests**: each acts at
-  once and asks nothing, because **Unarchive** puts them back;
+  once and asks nothing. After archiving, the bar offers **Undo**;
 - **Delete 4 requests**: asks first when more than one is selected. **Undo** shows inline
   above the list for 10 minutes, whatever the bar does next, and brings the deleted rows back.
   Requests a handler still works on are refused on their own, each with its reason (see
@@ -2189,17 +2204,28 @@ feed, Tasks and the evidence runs ("Paused · 3 updates waiting"), not the Inbox
 waits for you as below. A dropped event stream shows one "Reconnecting…" banner, and the parts
 it holds say "Last seen" with the time.
 
-The list shows the first 50 rows or groups, then **Show 50 more**; focus stays on the button
-(or goes to the first new row) as it adds them, and nothing already shown moves. The panel
-reads the agent's first 50 requests, each as its row's summary
-([#3182](https://github.com/mcbelton/proofkin/issues/3182)). Once it has shown them all and the
-agent has more, **Show more** reads the next 50 ("Reading…" while it does), and opening a
-request reads it whole. While a find or a filter is on, the panel asks the agent for that
+The panel reads the agent's first 50 requests, each as its row's summary
+([#3182](https://github.com/mcbelton/proofkin/issues/3182)). The main list and the **Snoozed**,
+**Ignored** and **Archived** folds each have their own **Show more**. It adds up to 50 rows
+or groups to that list only, says "Reading…" while it reads, and moves focus to the first
+new row. If no new row appears and the button remains, it keeps focus.
+A fold says how many it shows, for example "Showing 50 of 122". Once a list has nothing more
+to show, its count line and button disappear. The line under the main list counts only the main
+list. If the first page holds no rows for a list that has more to read, its button appears
+without a count. An Inbox whose requests are all in folds has no main-list button and never
+shows "Showing 0" ([#3568](https://github.com/mcbelton/proofkin/issues/3568)).
+
+Opening a request reads it whole. While a find or a filter is on, the panel asks the agent for that
 query instead: the find's words as `q`, and the **State**, **Source**, **Kind** and **Grade**
 chips as their filters. The list then shows the requests the agent found across the whole
 Inbox, its count says how many ("12 of 40"), and **Show more** reads that query's next page;
-clearing them reads the first 50 again. What the agent can't search, such as a
-`since:` qualifier or two `repo:` values, is still matched in the panel, among the requests found.
+clearing them returns to the unfiltered list. The find's count is the agent's `total` for the query,
+over every view the page shows, folds included ("118 matches in the Inbox"), so matches that are
+all ignored, snoozed or archived are counted too
+([#3563](https://github.com/mcbelton/proofkin/issues/3563)). Each fold shows both numbers,
+for example "Ignored (122) · 118 matches". **Delete all** still applies to the whole view,
+not just the matches. For qualifiers the agent can't search, such as `since:` or two `repo:`
+values, the panel counts matches among the pages read so far.
 A request whose action waits for your sign-off or a draft's grade is read and listed even when
 it is past those pages, and **Needs you** counts the waiting requests past them as one item.
 A look that finds something new shows "3 new – show" at the top of the list instead of
@@ -2259,7 +2285,8 @@ In its reading pane, a request itself offers only these buttons:
 - **Triage again**;
 - **Grade…**;
 - **Archive**, or **Unarchive** on an archived request: it leaves the lists and counts for
-  **Archived**, or returns;
+  **Archived**, or returns. Archiving from a fold moves focus to the next row in that fold,
+  or to the **Archived** heading if there is no next row;
 - **Delete**: deletes it at once, and **Undo** shows inline where it was for 10 minutes. A
   request a handler still works on says why it can't be deleted, in the pane.
 
@@ -2308,9 +2335,15 @@ Under them, **What your handlers did** with it:
 
 ### When the Inbox is off
 
-When no repository is on, the panel says the Inbox is off and links to its settings. When the
-Inbox is off and has no requests, the panel is hidden. A digital worker's web UI doesn't show
-it.
+When no connected repository is on for the Inbox, nothing new comes in, even from Teams and
+mail. You can still find and act on past requests. The Inbox page and the **Tasks** line both
+say "The Inbox is off" and link to **Settings › GitHub and the tracker**
+([#3565](https://github.com/mcbelton/proofkin/issues/3565)). Choose **Inbox settings** on a
+repository's row and check **Read requests for this repository**.
+
+The page shows the last check of each enabled source if known. The **Tasks** line shows the
+latest of those checks, any requests still waiting for you, **Turn it on for a repository**
+and **Open the Inbox**. A digital worker has no Inbox of its own.
 
 ### Snooze
 
@@ -2332,20 +2365,23 @@ left as it is.
 
 ### What the panel says when it lists nothing
 
-The panel tells apart four cases ([#2621](https://github.com/mcbelton/proofkin/issues/2621)),
-so a failed read never looks like an empty Inbox:
+The panel tells apart these cases ([#2621](https://github.com/mcbelton/proofkin/issues/2621),
+[#3565](https://github.com/mcbelton/proofkin/issues/3565)):
 
 - **Loading**: "Reading your Inbox…", once the first read takes more than a second, and
   "Reading the Inbox again…" while **Retry** reads it;
+- **Off**: no repository is on for the Inbox, so even Teams and mail aren't being read.
+  The panel links to repository settings and shows each enabled source's last check if known.
+  It doesn't call any source OK;
 - **Empty**: "Nothing waits for you · checked 09:42 · Teams, GitHub OK", only when the Inbox
-  was read and every source that is on answered: when it last looked, and the sources it read.
-  Requests that are snoozed or ignored don't count. While a source that is on hasn't been read
+  is on and every enabled source answered recently. Snoozed, ignored and archived requests
+  don't count. While a source that is on hasn't been read
   yet, it says so instead ("Nothing here yet: GitHub hasn't been read yet · checked 09:42 ·
-  Teams OK"), never calling it OK;
-- **No match**: "No request matches the filters or the find.", when the toolbar's filters or
-  the find hide every request the list would show, with **Clear filters**, which turns them
-  off and clears the find. The find, folding a panel it finds nothing in to its heading, keeps
-  this, the errors below and **Retry** showing;
+  Teams OK"). A stale source shows when it was last checked instead of "OK";
+- **No match**: the box "No request matches the filters or the find." appears only when the
+  agent returns `total: 0` for the filters and find. **Clear filters** clears both. A find
+  with no matches says "Nothing in the Inbox matches …". Even a single match in a closed fold
+  counts. The off notice, errors and **Retry** remain visible when applicable;
 - **A source failed**: an alert naming each source whose last read failed, or read only part
   of it, with why ("GitHub couldn't be read at its last look, so the Inbox may miss what it
   holds: …"), and **Retry**. When the agent can't read how its sources stand
