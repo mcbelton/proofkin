@@ -5,10 +5,10 @@ For trust, privacy and compliance in one page, see [Trust, privacy and complianc
 Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox gathers what
 people ask you for in Teams, your mail, GitHub notifications and Azure Boards into
 **requests**, sorts each one with **triage** (Proofkin's rules first, then your model), and
-lists them for you, those that need action first, in the web UI's **Tasks** pane and with
-`proofkin inbox list`. You can ignore a request, have it triaged again, open it where it was
-asked, and grade its triage. When you set up sign-off notices, it also sends you a
-[daily digest](#the-daily-digest).
+lists them for you, those that need action first, on the web UI's own [Inbox page](#the-inbox-page)
+and with `proofkin inbox list`. You can ignore a request, archive or delete it, have it triaged
+again, open it where it was asked, and grade its triage. When you set up sign-off notices, it
+also sends you a [daily digest](#the-daily-digest).
 
 **Only your handlers act.** A request that needs action waits for you, unless a
 [handler](#actions) you configured for its kind acts on it, by its [policy](#policies), so
@@ -227,6 +227,7 @@ A request is in one of these states:
 | `triaged` | Triage says it is for your information or needs nothing |
 | `done_elsewhere` | What it is about was done elsewhere: its pull request merged or closed, or no longer asks for your review, or its issue or work item closed or is no longer assigned to you (see [A request done elsewhere](#a-request-done-elsewhere)). It isn't counted |
 | `ignored` | You ignored it. A later message about it doesn't bring it back, but a new direct ask does (see [Coming back](#an-ignored-request-coming-back)). Retriage and stop ignoring also bring it back |
+| `archived` | You archived it. It keeps everything it has, but isn't counted, triaged or listed with the others until you unarchive it, and a new direct ask brings it back as it does an ignored one (see [Archiving and deleting](#archiving-and-deleting-requests)) |
 
 A request waiting, new or triaged can also be snoozed: it keeps its state, but leaves the list
 and every count until its snooze ends (see [A snoozed request](#a-snoozed-request)).
@@ -326,6 +327,68 @@ shows where its row was and brings the request back at once. Both go through the
 [The web UI's API](#the-web-uis-api)). A request done elsewhere or ignored can't be snoozed:
 the panel offers no **Snooze** for it, and the bulk call refuses it on its own, naming its
 state; ignoring a snoozed request ends its snooze.
+
+### Archiving and deleting requests
+
+You can put requests away for good, one, many, or every request of a state
+([#3523](https://github.com/mcbelton/proofkin/issues/3523)), on the Inbox page, with the
+[commands](#commands) and with the [web UI's API](#the-web-uis-api).
+
+On the Inbox page:
+
+- A request's reading pane offers **Archive** and **Delete**. An archived request moves into the
+  **Archived** fold under the list, which says how many it holds; there its pane offers
+  **Unarchive** and **Delete**, and no Snooze, Ignore or Triage again. The fold's rows are reached
+  with the arrow keys, as the Ignored fold's are.
+- **Delete** asks nothing: the request leaves the list and its counts at once, and an inline
+  **Undo** above the list, focused, says how long the agent keeps it (its `undo_ms`) and brings
+  it back. Each delete keeps its own Undo until its time ends.
+- With requests checked, the bar offers **Archive N requests** and **Delete N requests**; rows of
+  the **Archived** fold have checkboxes too while it is open, and for those checked the bar
+  offers **Unarchive N requests**. Each action counts only the checked requests it applies to.
+  Deleting more than one asks first. Each says what became of each request. Archive and
+  Unarchive offer **Undo** in the bar; a delete's **Undo** shows above the list, as a single
+  delete's does, and lasts its whole time whatever the bar does next.
+- **Delete all N ignored**, **Delete all N archived** and **Delete all N done elsewhere**, by the
+  requests of each state, ask first, then delete every request of that state, counted by the
+  agent. While the **Ignored** filter lists the ignored requests with the rest, so that their
+  fold hides, **Delete all N ignored** shows under the list instead.
+- A request the agent refuses stays, with the agent's reason on its row, in the bar's list, or
+  under the Undo for a Delete all.
+
+- **Archive** puts a request in `archived`. It keeps its items, triage and grades until the
+  stand-in log's retention period ends, as any request does, but leaves every count, the
+  [daily digest](#the-daily-digest) and triage; its snooze ends, it can't be snoozed, and a
+  [follow](#follows) of it stops. **Unarchive** puts it back in the state it had, or `new` when
+  that can't be had again (a request done elsewhere that joined another since). Chatter about
+  it joins it and leaves it archived; a new direct ask brings it back to wait for you, as it
+  does an ignored request (see [Coming back](#an-ignored-request-coming-back)).
+- **Delete** takes a request out of every list and every count at once. For 10 minutes, the
+  Inbox's one **Undo** window, you can **Undo** it, even after the agent restarts: it comes back
+  exactly as it was, with any chatter
+  that joined it meanwhile. Until then it stays in `inbox/requests.json`, marked with when it
+  was deleted. Then it goes for good, with its items, triage and grades, and with what the
+  handlers kept of it: their runs (drafts, sign-offs and grades among them), follows and
+  repository questions' answers. The agent deletes it when its 10 minutes end, or when it
+  starts again if they ended while it was down. A change a handler already made for it stays
+  made, but can no longer be undone from the Inbox; the audit log still names it.
+  Only hashes of what it was about are kept (see
+  [Data handling and retention](#data-handling-and-retention)), so that later chatter about
+  the same pull request, issue or work item, or one of its messages read again, stays out. A
+  new direct ask still comes in, as a new request.
+- **Delete all of a state** deletes every request that is `ignored`, `done_elsewhere` or
+  `archived`, and nothing else: a request that may still need you can be deleted only by name.
+- **Busy requests aren't deleted.** A request is refused, saying why, while a handler still
+  works on it: a [follow](#follows) still follows it (stop the follow first), one of its
+  proposals waits for your sign-off (decline it first) or is being made or undone, or a
+  [pull request review](#pull-request-reviews) or a repository question's answer runs for it.
+  The other requests in the same delete go. A practice draft waiting for your grade doesn't
+  hold a delete: it leaves Needs you with its request, and goes with it once its Undo ends.
+- **Each delete is audited.** The audit log notes each delete and each **Undo**: how many
+  requests, their IDs, the state when you deleted all of one, and whether it came from the web
+  UI or the command line, never what the requests say. `proofkin audit` and the web UI's audit
+  log show them ("Inbox: you deleted all 3 ignored requests from the web UI: …"), and **Inbox
+  deletes** filters them.
 
 ## Triage
 
@@ -1902,6 +1965,26 @@ snoozed is refused on its own. What ends a snooze, and which requests can't be s
 [A snoozed request](#a-snoozed-request). A snooze is kept with the request, so it holds across
 a restart.
 
+`archive` and `unarchive` (#3523) archive the requests and return each to the state it had;
+`delete` deletes them, and `undelete` brings them back while their delete can still be undone
+(see [Archiving and deleting requests](#archiving-and-deleting-requests)). In place of `ids`,
+`delete` takes `"state"`, `ignored`, `done_elsewhere` or `archived`, to delete every request of
+that state (`{"action": "delete", "state": "ignored"}`). A request archived already, not
+archived to unarchive, busy to delete, or whose time to undo ended, is refused on its own, with
+why. `state` with `ids`, with another action, or naming another state, and a `delete` with
+neither, are refused with 400, naming the field. Every answer carries how long a delete can be
+undone, `undo_ms` (ten minutes), and a delete's when its Undo ends, `undo_until_ms`, in
+milliseconds since the Unix epoch. Each delete and undelete is noted in the audit log, by the
+requests' IDs only.
+
+`GET /api/inbox/counts` (#3523) answers the Inbox's counts without its list: how many requests
+need you (`needs_you`, as the Tasks pane counts them), how many are in each state as the
+panel's head counts them (`counts`), how many each view lists (`views`: `waiting`, `new`,
+`triaged`, `done_elsewhere`, `ignored`, `archived` and `snoozed`), and `undo_ms`. A request
+counts in one view only: an archived one in `archived` alone, a snoozed one in `snoozed`, and a
+deleted one, while its delete can be undone, in none. `GET /api/inbox` answers `views` and
+`undo_ms` too, and its events on `/api/events` carry `views` with `needs_you`.
+
 `GET /api/inbox` lists the requests snoozed now apart, under `snoozed`, each with its
 `snoozed`: `{"until_ms", "at_ms"}`, `until_ms` null for until activity. They are left out of
 `requests`, of the counts, and of the [daily digest](#the-daily-digest). The list also says how
@@ -1947,7 +2030,7 @@ these parameters answers a page of the requests, filtered and searched on the ag
   message, that message's text, where it was asked, its references, its repository, or
   triage's kind, repository, model, summary and why.
 - Filters, each a comma-separated list of the values to keep: `state` (`new`, `waiting`,
-  `triaged`, `done_elsewhere`, `ignored`), `snoozed` (`true` or `false`), `ask` (`mention`,
+  `triaged`, `done_elsewhere`, `ignored`, `archived`), `snoozed` (`true` or `false`), `ask` (`mention`,
   `review_request`, `direct_message`, `assignment`), `verdict` (`act`, `fyi`, `none`, or
   `untriaged`), `kind` (a kind triage names, or, for a triage that named none, its verdict),
   `repo` (`owner/name`, triage's repository or the one the request came from), `source`
@@ -1977,19 +2060,45 @@ Without any of these parameters, `GET /api/inbox` answers as before.
 
 ## The Inbox panel
 
-The Inbox panel is in the web UI's **Tasks** pane, and the address `#inbox` brings it into
-view at any width: on a phone it opens the **Tasks** tab (never **Conversation**), and it
-expands the pane and the panel if they are folded. Its head says in one line what the Inbox is;
+The Inbox panel is the web UI's **Inbox page**
+([#3523](https://github.com/mcbelton/proofkin/issues/3523)): a view of its own, like
+**Settings**, and no longer a section of the **Tasks** pane (see
+[The Inbox page](#the-inbox-page)). Its head says in one line what the Inbox is;
 **How the Inbox works**, folded under it, says the rest. Its head counts the requests waiting
 for you, and the changes that wait for your sign-off and the practice drafts that wait for
 your grade. A long queue is made to be read at a glance
 ([#2893](https://github.com/mcbelton/proofkin/issues/2893)): compact rows, like requests in
 groups, bulk actions, paging, and one reading pane for the rest.
 
+### The Inbox page
+
+- **Where it is.** Open it from the pane tabs, from the **Tasks** pane's head, from **Needs
+  you**, or by its address: `#inbox`, and `#inbox/<request id>` for one request, which opens
+  in the [reading pane](#the-reading-pane), opening the fold it is in (**Snoozed**,
+  **Ignored** or **Archived**) if it is in one. On a wide screen the list sits beside the reading
+  pane; on a phone one shows at a time, and going back from a request returns to the list.
+  The [keyboard](#keyboard) works as it always has in the Inbox.
+- **What it holds.** Everything the Inbox had in the **Tasks** pane moved to it: the toolbar
+  (**Source**, **State**, **Sort**, **More filters** and **Clear**), its find and chips, the
+  bulk bar, the folds (**Ignored**, done elsewhere, snoozed and **Archived**), and **How often
+  triage was right**. **Settings › Inbox** keeps the Inbox's settings.
+- **What the Tasks pane keeps.** One line for the Inbox: how many requests wait for you, and
+  **Open the Inbox**. **Needs you** still lists each request whose action waits for your
+  sign-off or a practice draft's grade. The pane reads no Inbox list for that line: it uses the
+  agent's counts (`GET /api/inbox/counts`, see [The web UI's API](#the-web-uis-api)), so a
+  long Inbox, or one that is off with nothing waiting, no longer pushes the pane's plans and
+  tasks down.
+- **What it reads.** The page reads the Inbox only while it shows, within the budgets of
+  [#3182](https://github.com/mcbelton/proofkin/issues/3182): the first page of rows'
+  summaries, **Show more**, and the find and chips on the agent (see
+  [Long lists and live updates](#long-lists-and-live-updates)).
+
 ### The list
 
 It lists the requests waiting for you first, then those not triaged yet, then the rest, each
-newest first. **Snoozed** and **Ignored** are folded below them. Each request is **one row**,
+newest first. **Snoozed**, **Ignored**, done elsewhere and **Archived** are folded below them
+(an archived request is in no other list: see
+[Archiving and deleting requests](#archiving-and-deleting-requests)). Each request is **one row**,
 on one line, or on two at most on a narrow pane:
 
 - its headline;
@@ -2047,6 +2156,15 @@ partly selected when only some are. Once any is selected, a bar says what is act
 - **Ignore 4 requests**, which asks first when more than one is selected, naming the count,
   and shows **Undo** inline in the bar afterwards;
 - **Triage 4 again**;
+- **Archive 4 requests** and, in the **Archived** fold, **Unarchive 4 requests**: each acts at
+  once and asks nothing, because **Unarchive** puts them back;
+- **Delete 4 requests**: at once, with no question asked, because it can be undone. **Undo**
+  shows inline above the list for the 10 minutes it can be, whatever the bar does next, and
+  says how many it brought back.
+  Requests a handler still works on are refused on their own, each with its reason (see
+  [Archiving and deleting requests](#archiving-and-deleting-requests)). In the **Ignored**,
+  done-elsewhere and **Archived** folds, **Delete all** deletes every request of that state
+  the same way, saying how many;
 - "4 of 12 shown selected · 3 hidden by filters", said politely to a screen reader as it
   changes.
 
@@ -2124,7 +2242,7 @@ on a narrow pane, as the stand-in's Messages workspace does
 When triage's last look failed, the panel's head says when and why, until a look runs without
 failing. A practice draft's grade is confirmed as "Graded the draft: small edits".
 
-In its reading pane, a request itself offers only five buttons:
+In its reading pane, a request itself offers only these buttons:
 
 - **Open**: opens it where it was asked, in a new tab. It shows only for https links;
 - **Snooze…**: puts it away until a time you choose (see [Snooze](#snooze)). A snoozed
@@ -2134,7 +2252,11 @@ In its reading pane, a request itself offers only five buttons:
   There the row offers **Stop ignoring**, and once you stop ignoring it, **Undo** shows inline
   on the row in **Ignore**'s place;
 - **Triage again**;
-- **Grade…**.
+- **Grade…**;
+- **Archive**, or **Unarchive** on an archived request: it leaves the lists and counts for
+  **Archived**, or returns;
+- **Delete**: deletes it at once, and **Undo** shows inline where it was for 10 minutes. A
+  request a handler still works on says why it can't be deleted, in the pane.
 
 The buttons, the chips and the groups' fix actions are the panel's own: none is built from
 what a sender wrote.
@@ -2228,11 +2350,15 @@ so a failed read never looks like an empty Inbox:
 
 | Command | What it does |
 | --- | --- |
-| `proofkin inbox list [--state waiting\|new\|triaged\|done-elsewhere\|ignored] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked (a Teams place by its topic or channel's name, as the panel shows it), then what it is about. Ignored requests, and those done elsewhere, are left out unless you add `--all` or `--state ignored` (`--state done-elsewhere`). `--json` adds how often triage was right, per kind |
+| `proofkin inbox list [--state waiting\|new\|triaged\|done-elsewhere\|ignored\|archived] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked (a Teams place by its topic or channel's name, as the panel shows it), then what it is about. Ignored, archived and done-elsewhere requests are left out unless you add `--all` or `--state` with their state. `--json` adds how often triage was right, per kind |
 | `proofkin inbox show <id> [--json] --profile P` | Shows a request: each place it was asked, with its link; what it is about; its triage, with why, how sure and by which model; your grade; who asked you again, how and when, if it came back after you ignored it; what was done elsewhere, and when; and its items |
 | `proofkin inbox ignore <id> --profile P` | Ignores a request, until someone asks you directly again |
 | `proofkin inbox unignore <id> --profile P` | Stops ignoring a request, or brings one back from done elsewhere: it goes back where its triage left it. Refuses a request that is neither |
 | `proofkin inbox retriage <id> --profile P` | Has a request triaged again at the agent's next look, ignored or not |
+| `proofkin inbox archive <id>… --profile P` | Archives requests (see [Archiving and deleting requests](#archiving-and-deleting-requests)) |
+| `proofkin inbox unarchive <id>… --profile P` | Returns archived requests to the state each had |
+| `proofkin inbox delete <id>… --profile P`, or `proofkin inbox delete --state ignored\|done-elsewhere\|archived --profile P` | Deletes requests, or every request of the state, and prints how to undo it within 10 minutes. Audited by the requests' IDs |
+| `proofkin inbox undelete <id>… --profile P` | Undoes a delete within its 10 minutes: each request is back as it was. Audited by the requests' IDs |
 | `proofkin inbox digest [--daily on\|off] [--json] --profile P` | Says where the daily digest goes and where the last one went, and shows what it would hold now; `--daily` turns it on or off |
 | `proofkin inbox repo list [--json] --profile P` | Lists each connected repository's Inbox settings |
 | `proofkin inbox repo set <repo> [options] --profile P` | Changes a connected repository's Inbox settings (see [A repository's Inbox settings](#a-repositorys-inbox-settings)). `<repo>` is the repository as `repo list` shows it (`host/owner/repo`), or its URL |
@@ -2283,29 +2409,41 @@ Kept, on the owner's machine only:
 | Data | Purpose | Where | How long | Who can read it |
 | --- | --- | --- | --- | --- |
 | Items: each item's source and its ID there, when it was asked and when it was kept, its sender's name and ID, where it was asked, a link to it, its subject and text (secrets redacted; the text cut to 4,000 characters), whether it had the owner only on Cc and whether they answered it, its refs, and the account (never a token) of the connected repository that read it | Gathering what people ask the owner for | `inbox/requests.json`: an owner-only file in the owner's profile. Never sent to peers, and never in evidence runs or the audit log. Triage sends the newest 10 items its rules keep to the owner's model, as data in envelopes | The stand-in log's retention period (`proofkin standin retention`, 30 days by default, 1 to 90), counted from when the item was kept. The agent removes older items when it starts and once a day | The owner only |
-| Requests: each request's ID, its revision, its items, and its state (`new`, `waiting`, `triaged`, `done_elsewhere` or `ignored`); for one done elsewhere, why, what it is about and when; for one snoozed, when it was snoozed and until when (a time, or until new activity); and when what it is about was last read, and when it was brought back from done elsewhere, with whether a read since found it open or asking the owner again | Listing what waits for the owner, joining what is asked about one thing, not leaving done work in Waits for you, and putting a request off until later | `inbox/requests.json`, as above | Until the stand-in log's retention period ends, counted from when its newest item was kept; the request goes with its last item. A request done elsewhere stays listed under its state until then, and the owner can bring it back before | The owner only |
+| Requests: each request's ID, its revision, its items, and its state (`new`, `waiting`, `triaged`, `done_elsewhere`, `ignored` or `archived`); for one done elsewhere, why, what it is about and when; for one snoozed, when it was snoozed and until when (a time, or until new activity); for one archived, when and the state it had; and when what it is about was last read, and when it was brought back from done elsewhere, with whether a read since found it open or asking the owner again | Listing what waits for the owner, joining what is asked about one thing, not leaving done work in Waits for you, and putting a request off until later | `inbox/requests.json`, as above | Until the stand-in log's retention period ends, counted from when its newest item was kept; the request goes with its last item. A request done elsewhere or archived stays under its state until then, and the owner can bring it back before | The owner only |
+| Deleted requests: each one the owner deleted, whole, as above, with when they deleted it; then, once its time to undo ended, only the SHA-256 (its first 128 bits, in hexadecimal) of each name of the pull requests, issues and work items it was about and of each of its items' source and ID, with when one of its items was last kept or left out; never its text, IDs, senders or places | Undoing a delete; keeping chatter about a deleted request out | `inbox/requests.json`, as above. A deleted request is in no list and no count, but stays there whole, marked with when it was deleted | Whole for 10 minutes from the delete, even across an agent restart: the agent removes it, with its items, triage and grades, and its handlers' runs, follows and repository questions' answers, when they end, or when it starts if they ended while it was down. Only the hashes stay, for the stand-in log's retention period from when one of its items was last kept or left out, or until a new direct ask about it comes. A pull request review it waited on stays, as it is of the pull request | The owner only |
 | Triage: a request's verdict, kind of action, repository, what's missing, how sure, its summary and why (secrets redacted, each cut to 1,000 characters), when, the provider and model (none for the rules), and the revision it triaged | Sorting requests, and showing why | `inbox/requests.json`, as above. The digest carries a waiting request's triage to the owner | Until it is replaced by the next triage, the owner retriages, an item leaves the request, or the request goes | The owner only |
 | Grades: when, the revision graded, the verdict, kind and repository the triage named, and whether its kind and repository were right | Showing how often triage was right, per kind | `inbox/requests.json`, as above | The stand-in log's retention period, from when the grade was given, or until its request goes | The owner only |
 | Each connected repository's Inbox settings: on or off, its description, its Azure Boards project and area paths or GitHub repository, its Teams channels, keywords, and whether it is a work repository | Which repositories the Inbox reads for, and triage's repositories catalog | `inbox/repos.json`: an owner-only file in the owner's profile. Triage gives the description, keywords, work flag, work items and Teams channels of those on to the owner's model | Until the owner changes them | The owner only |
 | The sources' settings: each one's on or off, how often it looks and its calls a day | How each source looks | `inbox/sources.json`: an owner-only file in the owner's profile | Until the owner changes them | The owner only |
 | Checkpoints: when each source first looked, last looked, last found something and looks next, its failures in a row, why its last look failed or read only part of it (secrets redacted, cut to 500 characters) and when, its calls today, and its checkpoint (see [Checkpoints](#checkpoints)): IDs, times and links, never a message, notification or work item | Reading only what is new, within each source's budget | `inbox/sources-state.json`: an owner-only file in the owner's profile | Until the source is turned off, which forgets its checkpoint | The owner only |
 | GitHub's and Azure Boards' calls: for each call, when, the source, what it called (`gh api notifications`, `gh api graphql` to see what was [done elsewhere](#a-request-done-elsewhere), `az boards query` or `az repos pr list`), where (a GitHub host, or an Azure DevOps project or repository), the account as Proofkin names it (never its token), how it ended (`ok`, `not_modified` or `failed`) and how many items it gave; never what it read | Accountability for what the Inbox read with the owner's accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
+| The owner's deletes: for each delete or undo of a delete, when, how many requests, their IDs in the Inbox, the state when the owner deleted all of one, and whether it came from the web UI or the command line; never what the requests say | Accountability for what the owner deleted | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | Teams' and mail's calls, the handlers' reads of who can read a chat or channel, and the digest's send: one line per Work IQ call with purpose `inbox`: time, tool, the query's SHA-256 and length (never its text), outcome, result counts and duration | Accountability, and the stand-in's daily budget | The Work IQ audit log (`workiq-audit.jsonl`) in the owner's profile | Append-only: Proofkin doesn't remove its lines | The owner |
 | The digest's state: whether the daily digest is on, the day the last one was due, and when the last one was made, how many requests waited and where it went (or the kind of failure); never a digest's text | Sending the digest once a day, and showing the last one | `inbox/digest.json`: an owner-only file in the owner's profile | Until the next digest replaces it | The owner only |
 | Handlers: each one's kind and what it covers, its built-in handler if any, whether it is on, whether it practices or is live, where it takes requests, the owner's instructions, its skills and MCP tools, its actions with their policies, when `auto` acts, its follow, its budget and its built-in's settings | Running the owner's handlers, and triage's actions catalog | `inbox/handlers.json`: an owner-only file in the owner's profile. A run gives the handler's instructions and skills to the owner's model, and triage gives each kind with what it covers | Until the owner changes or removes them | The owner only |
 | Handlers' policy changes: for each change of a handler's actions and their policies or of when `auto` acts, who made it (you, or Proofkin), when, from where (web UI, CLI or automatic), the policies before and after, and the change it restored, if any ([#2622](https://github.com/mcbelton/proofkin/issues/2622); see [Settings history](web-ui.md#settings-history)) | Showing what changed, and Restore previous value | `settings-history.json`: an owner-only file in the owner's profile, with the stand-in's and the allowlist's changes; never sent to peers or a model | The last 20 changes of each handler's policies: each new one past them drops the oldest | The owner only |
 | The assigned-work handler's settings: whether it takes work in work repositories only, the owner's own names on each host, and the members allowed to run the plans of each repository's work | Telling which issues and work items are the owner's work, and where their plans may run ([Work items](#work-items)) | `inbox/assigned-work.json`, in the profile's owner-only `inbox` folder, which the owner writes, or changes with `proofkin inbox assigned-work set` and the web UI. Only the members allowed for a repository go to a model: the owner's own, which drafts a plan there and is told to run its steps on them | Until the owner changes or removes it | The owner only |
-| Handlers' runs: the handler, the request's ID and revision, when it ran and the triage it ran on, how it ended, each proposal (the action, what it acts on, its repository, the policy there, its title and text: secrets redacted, the text cut to 4,000 characters; for one a built-in decided itself, where it acts, with the texts it posts on a pull request's lines: secrets redacted), what was dropped of the model's answer and what the rules left out, each with why, the model's summary and why (each cut to 1,000 characters), the model and the calls it used; each handler's calls and follows' looks today; and the requests a handler's built-in couldn't read, each with its handler, revision and triage, when it last couldn't and how many times in a row | Showing what the handlers proposed, and why; keeping each handler to its daily budget; having a request that can't be read wait, so that it doesn't hold up the others | `inbox/runs.json`: an owner-only file in the owner's profile | The stand-in log's retention period, counted from the run, or from when a request couldn't be read; a run on that request ends its wait. The agent removes older runs when it starts and once a day | The owner only |
+| Handlers' runs: the handler, the request's ID and revision, when it ran and the triage it ran on, how it ended, each proposal (the action, what it acts on, its repository, the policy there, its title and text: secrets redacted, the text cut to 4,000 characters; for one a built-in decided itself, where it acts, with the texts it posts on a pull request's lines: secrets redacted), what was dropped of the model's answer and what the rules left out, each with why, the model's summary and why (each cut to 1,000 characters), the model and the calls it used; each handler's calls and follows' looks today; and the requests a handler's built-in couldn't read, each with its handler, revision and triage, when it last couldn't and how many times in a row | Showing what the handlers proposed, and why; keeping each handler to its daily budget; having a request that can't be read wait, so that it doesn't hold up the others | `inbox/runs.json`: an owner-only file in the owner's profile | The stand-in log's retention period, counted from the run, or from when a request couldn't be read; a run on that request ends its wait. The agent removes older runs when it starts and once a day, and a deleted request's runs when its Undo ends | The owner only |
 | What became of each proposal by its policy: how far it got (`off`, `practice`, `asking`, `declined`, `making`, `done`, `failed`, `uncertain`, `undoing` or `undone`), the policy it went by and why, when; the exact change its action drafted (where it acts, with the AI label and the texts it posts on a pull request's lines, its title and text: secrets redacted, the title cut to 300 characters and the text to 4,000, or a plan's to 64,000); the owner's grade of a practice draft (the grade, when, the text as they edited it, their note); their sign-off (the change's SHA-256, when, and the ID of the [standing approval](#standing-approvals) that signed it off, if one did); how it ended (when, in a line, a link to what it made, and the IDs of what it made, even when it was made only in part: the message, comment, review, vote and thread, issue or work item); and how undoing it ended | Practice drafts to grade, sign-offs of the exact change, making each change once, and undoing it | `inbox/runs.json`, with its run, as above | As its run | The owner only |
-| Follows: each one's ID, its handler and request, what it follows (a pull request, issue or work item by its repository and number; a mail or Teams message by its ID, with its conversation, chat or channel, and when it was asked), until when, how often it looks, how long and how many runs at most, its runs and looks, when it started, last looked, looks next and stops at the latest, where it stands and why (secrets redacted, cut to 500 characters), what its last look saw (facts only, such as states, commit IDs, counts and times, each cut to 100 characters), its failed looks in a row, whether it listens and how many times it connected, your Teams user ID, what showed it was done (the fact, or for a condition of your own, the model's evidence, which may quote what a look read: secrets redacted, cut to 500 characters), and its note's run; for a follow-through of the assigned-work handler, its plan's repository, number and run, and its pull request's number once found; never what a message or a pull request says but that evidence | Following what a request named until it is done, across restarts | `inbox/follows.json`: an owner-only file in the owner's profile | While it follows, then the stand-in log's retention period from when it ended. The agent removes older ones when it starts and once a day | The owner only |
+| Follows: each one's ID, its handler and request, what it follows (a pull request, issue or work item by its repository and number; a mail or Teams message by its ID, with its conversation, chat or channel, and when it was asked), until when, how often it looks, how long and how many runs at most, its runs and looks, when it started, last looked, looks next and stops at the latest, where it stands and why (secrets redacted, cut to 500 characters), what its last look saw (facts only, such as states, commit IDs, counts and times, each cut to 100 characters), its failed looks in a row, whether it listens and how many times it connected, your Teams user ID, what showed it was done (the fact, or for a condition of your own, the model's evidence, which may quote what a look read: secrets redacted, cut to 500 characters), and its note's run; for a follow-through of the assigned-work handler, its plan's repository, number and run, and its pull request's number once found; never what a message or a pull request says but that evidence | Following what a request named until it is done, across restarts | `inbox/follows.json`: an owner-only file in the owner's profile | While it follows, then the stand-in log's retention period from when it ended. The agent removes older ones when it starts and once a day, and a deleted request's when its Undo ends | The owner only |
 | [Pull request reviews](#pull-request-reviews): each review of a pull request at a head (its repository, number and head), the IDs of the requests that wait on it, when it started, where it runs (its squad and folder), its plan and run, the lines its head changes (paths and line numbers), and how it ended: its verdict, its summary (cut to 1,000 characters) and its findings (each a file, a line and what to change, cut to 2,000 characters; 20 at most), with how many it couldn't place, the member and model that reviewed, or why it failed; the handler's own threads still open when it started (where its host has each, its file and line, and what the handler said there) and whether the review found each fixed, with why one still holds; when Proofkin looks at a clean one's required checks next; the pull requests reviewed as many times today as the handler reviews one a day, with the requests that wait on them until midnight; and for each review that failed, its pull request and when it started, which count on that day's reviews | Waiting for a review, reviewing each head once, keeping to the daily limit, and posting what it found | `inbox/reviews.json`: an owner-only file in the owner's profile, 200 reviews at most, and 200 failed ones | The stand-in log's retention period, counted from when the review started; a day's limit until midnight. The agent removes older ones when it starts and once a day | The owner only |
-| Repository questions' answers: each answer to a request at a revision (the request's ID and revision, the repository, when it started, where it runs (its squad and folder), its plan and run, and its own ID), and how it ended: the answer (secrets redacted, cut to 3,000 characters), the files it cites (10 at most), the member and model that answered, and the files of a change it returned that Proofkin refused; or why it failed | Waiting for an answer, starting each once, and replying with it | `inbox/questions.json`: an owner-only file in the owner's profile, 200 answers at most | The stand-in log's retention period, counted from when the answer started. The agent removes older ones when it starts and once a day | The owner only |
+| Repository questions' answers: each answer to a request at a revision (the request's ID and revision, the repository, when it started, where it runs (its squad and folder), its plan and run, and its own ID), and how it ended: the answer (secrets redacted, cut to 3,000 characters), the files it cites (10 at most), the member and model that answered, and the files of a change it returned that Proofkin refused; or why it failed | Waiting for an answer, starting each once, and replying with it | `inbox/questions.json`: an owner-only file in the owner's profile, 200 answers at most | The stand-in log's retention period, counted from when the answer started. The agent removes older ones when it starts and once a day, and a deleted request's when its Undo ends | The owner only |
 | Handlers' runs in the audit log: the handler's kind, the request's and the run's IDs, how it ended, the names of the actions proposed, the model, its model and Work IQ calls, and the repositories whose readers it read with their accounts; never what the request or a proposal says | Accountability for what the handlers did with the owner's model and accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | Handlers' changes in the audit log, each one made, tried or undone, signed off or on its own: the handler's kind, the request's and the run's IDs, the proposal's number, the action and what it acted on (in Proofkin's words, such as a pull request's repository and number), its repository, whether it was made on its own or signed off (by the owner, or by a standing approval, named by its ID), how it ended, the change's SHA-256 and a link to what it made; never what it says | Accountability for what was done in the owner's name | The agent's audit log (`audit.jsonl`), as above | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | [Standing approvals](#standing-approvals): each one's ID, its handler, action and repository, when it was granted and ends, the run and proposal whose sign-off granted it, how many times it signed a change off and when it last did | Making a change the owner always allows, for 30 days, and revoking it | `inbox/standing.json`: an owner-only file in the owner's profile; never sent to peers or a model | Until it ends (30 days after it was granted) or the owner revokes it: the next read or write after that drops it | The owner only |
 
 The `inbox` folder is owner-only (0700 on Unix), and each file in it is written atomically,
 owner-only, under a lock.
+
+What **Delete** removes, and when
+([#3523](https://github.com/mcbelton/proofkin/issues/3523)): a deleted request leaves every
+list and count at once, but stays in `inbox/requests.json`, marked with when it was deleted,
+for its 10 minutes to **Undo**, even across an agent restart. The agent removes it, with its
+items, triage and grades, and its handlers' runs, follows and repository questions' answers,
+when the 10 minutes end, or when it starts if they have ended already. Only the hashed refs
+stay until the retention period ends, so later chatter about the
+same thing doesn't bring it back; a new direct ask still comes in. **Archive** deletes nothing:
+an archived request keeps all it has until the retention period ends, like any other.
 
 Sent to the owner's squad: a [pull request review](#pull-request-reviews)'s plan goes to the
 member that runs it, and is kept with the owner's plans and runs as any plan is. It holds the

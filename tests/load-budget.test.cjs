@@ -117,14 +117,19 @@ async function firstCardReads(first) {
   assert.ok(!first.some((r) => /^\/api\/(runs\b|standin\b|develop\/sessions\/|tasks\/)/.test(r.path)),
     "runs, stand-in, Lead conversation and task details wait until shown");
 
-  // Tasks and Inbox are already in the open pane. Charge their initial reads too, not
-  // just any extra requests made on scrolling.
+  // Needs you's read of what waits on the owner is in the first view; the Inbox's own page
+  // reads its lists only as it opens (#3523).
+  budget("Needs you", first.filter((r) => r.path.startsWith("/api/inbox")), 1, 20_000, ["/api/inbox/runs"]);
   let from = requests.length;
-  await scrollToCard($("#inbox-panel"));
-  budget("Inbox", [...first.filter((r) => r.path.startsWith("/api/inbox")), ...requests.slice(from)],
-    4, 40_000, ["/api/inbox?limit=50"]);
+  navigate("#inbox");
+  await settled();
+  budget("Inbox", requests.slice(from), 4, 40_000, ["/api/inbox?limit=50"]);
   assert.equal(vm.runInContext("inboxState.info.requests.length", context), 50);
   assert.ok($("#inbox-list .inbox-request"));
+  navigate("");
+  // The panes' reads start as the page closes. Advancing another interval would put the
+  // five-second Get started retry in the last detail read.
+  await idle();
 
   from = requests.length;
   await scrollToCard($("#tasks-h").closest("section"));

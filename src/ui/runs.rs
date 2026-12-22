@@ -883,6 +883,9 @@ pub(super) async fn audit(
                 crate::audit::AuditRecord::InboxAct(act) => {
                     Some(("inbox_act_text", act.describe()))
                 }
+                crate::audit::AuditRecord::InboxDelete(delete) => {
+                    Some(("inbox_delete_text", delete.describe()))
+                }
                 _ => None,
             };
             let mut value = serde_json::to_value(&record).unwrap_or(Value::Null);

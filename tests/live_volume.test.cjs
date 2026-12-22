@@ -152,12 +152,13 @@ const INBOX = "/api/inbox?limit=50";
 
 (async () => {
   await load();
-  // The stand-in's card is in Settings › Stand-in, and its lists are read only while it shows,
-  // in view (#3182): this page shows it beside the panes, so every collection is read.
+  // The Inbox reads only while its page shows (#3523), and the stand-in's lists only while
+  // its card is in view (#3182). Show the Inbox beside Settings › Stand-in to read both.
   await settle();
   page("standinCard().listInView = true");
   navigate("#settings/standin");
-  $(".layout").hidden = false;
+  $("#inbox-page").hidden = false;
+  await page("readsShown()");
   await settle();
   let stream = EventSource.last;
   stream.open();

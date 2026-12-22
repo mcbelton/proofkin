@@ -18,7 +18,7 @@ const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
-mount(index, "section", 'id="inbox-panel"');
+mount(index, "section", 'class="inbox-page" id="inbox-page"');
 mount(index, "dialog", 'id="inbox-repo-dialog"');
 mount(index, "dialog", 'id="confirm-dialog"');
 
@@ -188,7 +188,7 @@ const kept = (changed, n) => {
   assert.equal(rowOf("b2c3d4e5").querySelector(".inbox-handled"), null, "nothing for a request no handler did anything with");
   select("a1b2c3d4");
   const row = rowOf("a1b2c3d4");
-  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Snooze…", "Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
   assert.equal(words(row.querySelector(".inbox-handled-h")), "What your handlers did");
 
   // ---------- its follows ----------

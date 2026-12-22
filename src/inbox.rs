@@ -28,7 +28,10 @@
 //! folder: they are never sent to peers, and never go into evidence runs or the audit log. An
 //! item is kept no longer than the stand-in log's retention period (see
 //! [`crate::standin::StandIn::retention`]), and a handler's run too; the agent removes the
-//! rest when it starts and once a day (see [`keep_pruned`]).
+//! rest when it starts and once a day (see [`keep_pruned`]). A request the owner deleted is
+//! kept whole only until its Undo window ends, across restarts; then only hashes of what it
+//! was about are kept, until the retention period ends (see [`requests::Gone`] and
+//! [`keep_deletes_purged`]).
 
 use std::path::Path;
 use std::time::Duration;
@@ -53,8 +56,8 @@ pub mod view;
 pub use refs::Ref;
 pub use repos::{ChannelRef, InboxRepos, RepoChange, RepoSettings, WorkItems};
 pub use requests::{
-    Added, Back, DoneElsewhere, Fact, Grade, Held, Place, Reason, Request, Requests, Snooze, State,
-    Triage, Verdict, Watch,
+    Added, Archived, Back, Deleted, DoneElsewhere, Each, Fact, Gone, Grade, Held, Place, Reason,
+    Request, Requests, Snooze, State, Triage, UNDO_MS, Verdict, Watch,
 };
 
 /// A day, in seconds.
@@ -379,6 +382,37 @@ pub async fn keep_pruned(profile: Profile) {
             Err(e) => eprintln!("warning: could not prune the Inbox: {e:#}"),
         }
         tokio::time::sleep(Duration::from_secs(DAY_SECS)).await;
+    }
+}
+
+/// Deletes for good each of `profile`'s deleted requests once its Undo window ends, for as long
+/// as the agent runs (see [`requests::purge_deleted`]): those whose window ended while it was
+/// down at once, then each when its window ends, woken by a new delete. A failure is reported,
+/// and it tries again within the window's length.
+pub async fn keep_deletes_purged(profile: Profile) {
+    let window = requests::UNDO_MS / 1000;
+    loop {
+        let now = crate::runs::unix_now();
+        let next = match requests::purge_deleted(&profile, now) {
+            Ok((purged, next)) => {
+                if purged > 0 {
+                    println!(
+                        "inbox: deleted {purged} request{} for good, its time to undo ended",
+                        if purged == 1 { "" } else { "s" }
+                    );
+                }
+                next
+            }
+            Err(e) => {
+                eprintln!("warning: could not delete the Inbox's deleted requests: {e:#}");
+                None
+            }
+        };
+        let wait = next.map_or(window, |next| next.saturating_sub(now).clamp(1, window));
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+            _ = requests::PURGE.notified() => {}
+        }
     }
 }
 

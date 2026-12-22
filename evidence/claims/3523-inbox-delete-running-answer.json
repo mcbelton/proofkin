@@ -1,0 +1,76 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-DELETE-REFUSES-RUNNING-ANSWER",
+      "area": "inbox",
+      "claim": "A request a repository question's answer still runs for isn't deleted and says why (#3523), whatever revision the request reached or whether its triage was cleared since the answer started: the check finds any running answer to the request by its ID.",
+      "tests": [
+        "lib::inbox::requests::a_request_an_answer_still_runs_for_is_not_deleted_whatever_its_triage_or_revision"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-REFUSES-RUN-UNDER-WAY",
+      "area": "inbox",
+      "claim": "A handler's run marks its request as it starts, under the requests' lock and only while the request is in the Inbox, and takes the mark back as it ends (#3523): a delete, which looks under the same lock, refuses a request a run is under way on, before the run kept anything, and says why; once the run ends it is deleted, and no run starts on a deleted request. A mark not taken back lasts an hour at most.",
+      "tests": [
+        "lib::inbox::requests::a_request_a_handler_runs_on_now_is_not_deleted_and_none_starts_on_a_deleted_one"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-UNDO-BATCHES",
+      "area": "inbox",
+      "claim": "Undo of a delete of more requests than one bulk call takes (1,000) brings them back in calls of 1,000 at most (#3523); those refused stay in the Undo, named in the agent's words, and Undo again sends only them.",
+      "tests": [
+        "ui::the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-CHATTER-KEEPS-ITS-REFS-OUT",
+      "area": "inbox",
+      "claim": "Chatter left out as a deleted request's (#3523) adds what else it names, hashed, to what the deleted request left: later chatter about only that other thing stays out too, and none of its text is kept.",
+      "tests": [
+        "lib::inbox::requests::chatter_left_out_as_a_deleted_requests_keeps_what_else_it_names_out"
+      ]
+    },
+    {
+      "id": "NEEDS-YOU-DROPS-INBOX-REQUEST-DELETED-ELSEWHERE",
+      "area": "inbox",
+      "claim": "While the Inbox's page is closed, Needs you leaves out a request whose read finds it deleted elsewhere (#3523), though the page's earlier read still holds its summary, and shows it again once it is brought back; a read that fails for another reason is tried again at the next look rather than taken as done.",
+      "tests": [
+        "ui::needs_you_drops_an_inbox_request_deleted_elsewhere_and_reads_again_one_it_couldnt_read"
+      ]
+    },
+    {
+      "id": "INBOX-BULK-DELETE-UNDO-OUTLASTS-THE-BAR",
+      "area": "inbox",
+      "claim": "A bulk delete's Undo (#3523) shows above the list, focused, as a single delete's does, and lasts its whole window: another bulk action, its Undo, or closing the bar leaves it, and it still brings the requests back.",
+      "tests": [
+        "ui::the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo"
+      ]
+    },
+    {
+      "id": "INBOX-BULK-UNARCHIVE",
+      "area": "inbox",
+      "claim": "Rows of the open Archived fold have checkboxes (#3523): for those checked the bulk bar offers Unarchive N requests, whose Undo archives them again, while the list's actions count only the other checked requests and Delete counts all; closing the fold unchecks its rows.",
+      "tests": [
+        "ui::the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-ALL-IGNORED-UNDER-ITS-FILTER",
+      "area": "inbox",
+      "claim": "While the Ignored filter lists the ignored requests with the rest, so that the Ignored fold hides (#3523), Delete all N ignored shows under the list instead, naming how many; with the filter off it is back in the fold.",
+      "tests": [
+        "ui::the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo"
+      ]
+    },
+    {
+      "id": "INBOX-ADDRESS-OPENS-ITS-FOLD",
+      "area": "inbox",
+      "claim": "The address #inbox/<request> of a request in a closed fold (Snoozed, Ignored or Archived, #3523) opens that fold, selects the request, shows its reading pane and focuses its row.",
+      "tests": [
+        "ui::the_inbox_has_a_page_of_its_own_at_its_address_with_the_keyboard_and_a_phones_width"
+      ]
+    }
+  ]
+}

@@ -37,6 +37,7 @@ pub fn state_name(state: State) -> &'static str {
         State::Triaged => "triaged",
         State::DoneElsewhere => "done_elsewhere",
         State::Ignored => "ignored",
+        State::Archived => "archived",
     }
 }
 
@@ -85,12 +86,13 @@ pub fn state_rank(state: State) -> u8 {
         State::Triaged => 2,
         State::DoneElsewhere => 3,
         State::Ignored => 4,
+        State::Archived => 5,
     }
 }
 
 /// `requests` as the Inbox lists them: those waiting for the owner first, then those not
-/// triaged yet, then the rest, then those done elsewhere, then those ignored; each group asked
-/// last first.
+/// triaged yet, then the rest, then those done elsewhere, then those ignored, then those
+/// archived; each group asked last first.
 pub fn sorted(requests: &[Request]) -> Vec<&Request> {
     let mut sorted: Vec<&Request> = requests.iter().collect();
     sorted.sort_by_key(|r| (state_rank(r.state), std::cmp::Reverse(r.last_asked())));
@@ -98,8 +100,8 @@ pub fn sorted(requests: &[Request]) -> Vec<&Request> {
 }
 
 /// How many of `requests` are in each state, by its name, as the panel's head and the Inbox's
-/// badge count them: those done elsewhere (#2892), and those snoozed at `now` (#2621), are left
-/// out.
+/// badge count them: those done elsewhere (#2892), those archived (#3523), and those snoozed at
+/// `now` (#2621), are left out.
 pub fn counts(requests: &[Request], now: u64) -> serde_json::Map<String, Value> {
     [State::Waiting, State::New, State::Triaged, State::Ignored]
         .into_iter()
@@ -110,6 +112,38 @@ pub fn counts(requests: &[Request], now: u64) -> serde_json::Map<String, Value> 
                 .count();
             (state_name(state).to_owned(), json!(count))
         })
+        .collect()
+}
+
+/// How many of `requests` each of the Inbox's views lists at `now` (#3523): one per state by
+/// its name, `done_elsewhere` and `archived` among them, and `snoozed`. Each request counts in
+/// one view only: one snoozed in `snoozed` alone, and one archived in `archived` alone. The
+/// requests deleted, whose delete can still be undone, are no longer among `requests`, and count
+/// in none.
+pub fn views(requests: &[Request], now: u64) -> serde_json::Map<String, Value> {
+    let states = [
+        State::Waiting,
+        State::New,
+        State::Triaged,
+        State::DoneElsewhere,
+        State::Ignored,
+        State::Archived,
+    ];
+    let mut views: Vec<(&str, u64)> = (states.into_iter())
+        .map(|state| (state_name(state), 0))
+        .chain([("snoozed", 0)])
+        .collect();
+    for request in requests {
+        let view = match request.snoozed_at(now) {
+            Some(_) if request.state != State::Archived => "snoozed",
+            _ => state_name(request.state),
+        };
+        if let Some((_, n)) = views.iter_mut().find(|(name, _)| *name == view) {
+            *n += 1;
+        }
+    }
+    (views.into_iter())
+        .map(|(name, n)| (name.to_owned(), json!(n)))
         .collect()
 }
 
@@ -556,12 +590,17 @@ where
         State::Triaged => "triaged, nothing waits",
         State::DoneElsewhere => "done elsewhere",
         State::Ignored => "ignored",
+        State::Archived => "archived",
     };
     let mut text = format!(
         "request {}: {state} (revision {})\n",
         request.id, request.revision
     );
-    if let Some(done) = &request.done_elsewhere {
+    if let Some(done) = request
+        .done_elsewhere
+        .as_ref()
+        .filter(|_| request.state == State::DoneElsewhere)
+    {
         text.push_str(&format!(
             "done elsewhere: {} {} {}; bring it back with proofkin inbox unignore {}\n",
             plain(&done.what, LINE_CHARS),

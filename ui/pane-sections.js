@@ -1,5 +1,6 @@
 // Proofkin web UI: the toolbars (ui/pane-filter.js) of the Tasks pane's sections that filter
-// and sort what the page has (#2500): Waiting for your approval, Waiting to start and From an
+// and sort what the page has (#2500), and of the Inbox's page (#3523): Waiting for your
+// approval, Waiting to start and From an
 // idea sort oldest first (the default) or newest; the Inbox filters by source, kind, triage
 // grade and state (Ignored among them) and sorts by triage (the default), newest or oldest;
 // Health filters its monitors by state, SLO and folder, Knowledge its topics by kind, sharing
@@ -66,9 +67,11 @@ function paneSectionInboxSpec() {
       .map(([value, label]) => ({ param: "grade", value, label, test: (r) => paneSectionInboxGrade(r) === value })),
   ];
   return {
-    id: "inbox", pane: "tasks", prefix: "inbox-", label: "the Inbox", chips,
-    // Done-elsewhere requests show, but count in no count (#2892), and snoozed ones (#2621).
-    counted: (r) => r.state !== "done_elsewhere" && !r.snoozed,
+    // The Inbox is a page of its own (#3523): its toolbar's address is #inbox?….
+    id: "inbox", pane: "inbox", prefix: "inbox-", label: "the Inbox", chips,
+    // Done-elsewhere requests show, but count in no count (#2892), and snoozed ones (#2621), and
+    // archived ones (#3523).
+    counted: (r) => r.state !== "done_elsewhere" && r.state !== "archived" && !r.snoozed,
     groups: [
       { param: "source", label: "Source" },
       { param: "state", label: "State" },

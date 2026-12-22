@@ -98,6 +98,50 @@ impl Ref {
             _ => false,
         }
     }
+
+    /// The names a deleted request keeps it under, hashed (see [`super::requests::Gone`]): a ref
+    /// [`Ref::same`] as it is looked up by one of them (see [`Ref::looked_up_as`]). None for a
+    /// repository, which doesn't join requests.
+    pub(super) fn kept_as(&self) -> Vec<String> {
+        match self {
+            Self::WorkItem { organization, id } => {
+                let org = organization
+                    .as_deref()
+                    .map_or("*".to_owned(), str::to_ascii_lowercase);
+                vec![format!("work-item:{id}"), format!("work-item:{org}:{id}")]
+            }
+            _ => self.looked_up_as(),
+        }
+    }
+
+    /// The names a later item's ref is looked up by among those a deleted request keeps (see
+    /// [`Ref::kept_as`]): a work item named by ID only matches one with that ID in any
+    /// organization, and one with an organization matches one with that organization or none.
+    /// On GitHub an issue and a pull request share their numbers, as [`Ref::same`] says.
+    pub(super) fn looked_up_as(&self) -> Vec<String> {
+        match self {
+            Self::WorkItem {
+                organization: None,
+                id,
+            } => vec![format!("work-item:{id}")],
+            Self::WorkItem {
+                organization: Some(org),
+                id,
+            } => vec![
+                format!("work-item:{}:{id}", org.to_ascii_lowercase()),
+                format!("work-item:*:{id}"),
+            ],
+            Self::Issue { repo, number } | Self::PullRequest { repo, number } => {
+                let kind = match self {
+                    _ if on_github(repo) => "github",
+                    Self::Issue { .. } => "issue",
+                    _ => "pull-request",
+                };
+                vec![format!("{kind}:{}#{number}", repo.to_ascii_lowercase())]
+            }
+            Self::Repository { .. } => Vec::new(),
+        }
+    }
 }
 
 impl fmt::Display for Ref {

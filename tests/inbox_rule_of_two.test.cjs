@@ -17,7 +17,7 @@ const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
 mount(index, "section", 'class="settings-section" id="settings-inbox"');
-mount(index, "section", 'id="inbox-panel"');
+mount(index, "section", 'class="inbox-page" id="inbox-page"');
 mount(index, "dialog", 'id="inbox-repo-dialog"');
 mount(index, "dialog", 'id="inbox-handler-dialog"');
 mount(index, "dialog", 'id="confirm-dialog"');

@@ -444,11 +444,17 @@ section is the source.
 - **Retention settings.** The stand-in's log keeps a question 30 days, or as long as
   `proofkin standin retention` says, 1 to 90 days, and the Inbox's items, grades, runs and
   reviews follow that period ([the stand-in](stand-in.md#stand-in),
-  [the Inbox's data handling and retention](inbox.md#data-handling-and-retention)). Chat
+  [the Inbox's data handling and retention](inbox.md#data-handling-and-retention)). A request
+  the owner deletes leaves every list at once and is removed, with its items, triage, grades
+  and handlers' runs, follows and answers, after its 10 minutes to undo, even across an agent
+  restart; only hashed refs stay
+  until that period ends ([#3523](https://github.com/mcbelton/proofkin/issues/3523);
+  [what Delete removes](inbox.md#archiving-and-deleting-requests)). Chat
   conversation retention is off by default, and **Settings › Data and retention** sets it
   ([chat conversations](web-ui.md#chat-conversations)).
 - **Audit records without content.** The Inbox's audit lines never carry what a request or a
-  proposal says ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)).
+  proposal says, and a delete's line has only how many requests and their IDs
+  ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)).
   A task's audit record keeps the prompt's SHA-256 and length, not the prompt
   ([audit log](commands.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length
   ([Work IQ audit file](commands.md#work-iq-audit-file-and-budgets)); a knowledge share keeps

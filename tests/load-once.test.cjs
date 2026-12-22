@@ -262,10 +262,11 @@ async function settingsReads() {
   await settle(60);
   const start = gets();
   // The first view reads only what it draws (#3182): the settings, the cards below the Inbox
-  // and the Lead tab's session wait until they show.
+  // and the Lead tab's session wait until they show, and the Inbox, on its own page (#3523),
+  // reads only what its handlers did, for what waits on you in Needs you.
   assert.deepEqual([...start].sort(), [
-    "/api/chat/conversations", "/api/develop/sessions", "/api/develop/waiting",     "/api/github",
-        "/api/inbox/actions", "/api/inbox/follows", "/api/inbox/runs", "/api/inbox?limit=50", "/api/private-chat", "/api/start", "/api/state",
+    "/api/chat/conversations", "/api/develop/sessions", "/api/develop/waiting", "/api/github",
+    "/api/inbox/runs", "/api/private-chat", "/api/start", "/api/state",
     "/api/tracker", "/api/workers", "/api/workiq",
   ], `the page reads what its first view shows: ${start.join(", ")}`);
   assert.deepEqual(readTwice(start), [], "each endpoint is read once at start");
@@ -307,7 +308,7 @@ async function settingsReads() {
   assert.equal(refreshed.headers["If-None-Match"], 'W/"state-1"');
   assert.equal(refreshed.status, 304);
   assert.deepEqual(readTwice(again), [], "each endpoint is read once in the load again");
-  assert.ok(again.length > 10 && again.length <= 15, `the load again reads what the page shows: ${again.join(", ")}`);
+  assert.ok(again.length >= 8 && again.length <= 12, `the load again reads what the page shows: ${again.join(", ")}`);
   assert.equal(taskReads(), 1, "an unchanged summary on reconnect keeps the open task's read");
   assert.ok(card().querySelector(".task-details").open);
   assert.match(card().querySelector(".result").textContent, /finished result/);
@@ -370,15 +371,14 @@ async function settingsReads() {
   assert.equal($("#tasks-pane-needs-you-count").textContent, "1 needs you");
   assert.deepEqual(gets(before), [], "live counts need neither a page nor a fresh snapshot");
   assert.equal(taskReads(), 2);
-  answer("GET /api/inbox?limit=50", { on: true, requests: [
-    { id: "r1", state: "waiting", headline: "Review the change", asked_ms: SEQ / 1000, places: [] },
-  ] });
   answer("GET /api/inbox/runs", { runs: [] });
-  answer("GET /api/inbox/follows", { follows: [] });
   $("#tasks-pane-needs-you").click();
   await settle(60);
   assert.equal(document.activeElement, $("#needs-you-h"), "focus reaches the strip once its Inbox item arrives");
-  assert.match($("#needs-you-list").textContent, /Review the change/);
+  // The request waits for an answer, not a sign-off: Needs you counts it, from the state's
+  // counts, and the Inbox's list waits for its page (#3523).
+  assert.match($("#needs-you-list").textContent, /1 Inbox request/);
+  assert.ok(!gets(before).some((p) => p.startsWith("/api/inbox?")), "the Inbox's list isn't read for its count");
 
   const { tasks, ...fields } = snapshot();
   answer(`GET /api/state?since=${revision}`, new Versioned(200, {

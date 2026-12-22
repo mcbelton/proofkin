@@ -162,9 +162,10 @@ async function serveLongInbox(page) {
   await expect(page.locator("#me-name")).toHaveText("boss");
 }
 
-/** Opens the long Inbox in Tasks, by `open` (the Tasks pane's opener): its groups, the first 50
- * rows or groups with Show more, the newest waiting request selected, its reading pane showing,
- * and the one under it checked, so the bulk bar shows. */
+/** Opens the long Inbox on its page, by `open` (the page's opener, #3523): its groups, the first
+ * 50 rows or groups with Show more, the one under the newest waiting request checked, so the bulk
+ * bar shows, and the newest selected, its reading pane showing (on a phone in place of the
+ * list). */
 export async function openLongInbox(page, open) {
   await serveLongInbox(page);
   await open();
@@ -179,10 +180,10 @@ export async function openLongInbox(page, open) {
   await expect(list.locator(":scope > li.inbox-group .inbox-group-toggle[aria-expanded='true']")).toHaveCount(2);
   await expect(page.locator("#inbox-more-count")).toHaveText(`Showing ${LONG_INBOX.page} of ${LONG_INBOX.rows}`);
   await expect(page.locator("#inbox-more-show")).toHaveText(`Show ${LONG_INBOX.rows - LONG_INBOX.page} more`);
+  await list.locator(`[data-pick-row="${LONG_INBOX.checked}"]`).check();
+  await expect(page.locator("#inbox-bulk")).toBeVisible();
   await list.locator(`[data-request="${LONG_INBOX.selected}"] .inbox-row-open`).click();
   await expect(page.locator(`#inbox-${LONG_INBOX.selected}-reading`)).toBeVisible();
   await expect(page.locator("#inbox-workspace")).toHaveAttribute("data-reading", "");
-  await list.locator(`[data-pick-row="${LONG_INBOX.checked}"]`).check();
-  await expect(page.locator("#inbox-bulk")).toBeVisible();
   await panel.scrollIntoViewIfNeeded();
 }

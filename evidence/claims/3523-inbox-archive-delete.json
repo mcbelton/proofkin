@@ -1,0 +1,61 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ARCHIVE-KEEPS-AND-RETURNS",
+      "area": "inbox",
+      "claim": "The Inbox store can archive requests, one or many (#3523): an archived request keeps its items, triage and grades, leaves every count and triage, can't be snoozed or archived twice, and unarchiving returns it exactly to the state it had. Many IDs are each done once, trimmed, in the order given, and an unknown one is refused on its own. Chatter joins an archived request and leaves it archived; a new direct ask brings it back to wait for the owner.",
+      "tests": [
+        "lib::inbox::requests::archived_requests_leave_every_count_until_unarchived_to_the_state_they_had",
+        "lib::inbox::requests::a_new_direct_ask_brings_an_archived_request_back_and_chatter_leaves_it_archived"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-UNDO-WINDOW",
+      "area": "inbox",
+      "claim": "Deleting requests takes them out of every list and count at once (#3523). Within 10 minutes the delete can be undone, also after a restart, from what requests.json kept, and the request comes back exactly as it was; after that undo is refused. The agent deletes a request for good when its window ends, or when it starts if it ended while it was down, and then requests.json keeps none of its text, IDs or places, only hashes, and its handlers' runs, follows and repository questions' answers go with it, while another request's stay.",
+      "tests": [
+        "lib::inbox::requests::deleted_requests_leave_every_list_and_come_back_exactly_on_undo_within_the_window",
+        "lib::inbox::requests::a_delete_survives_a_restart_then_goes_for_good_leaving_only_hashes"
+      ]
+    },
+    {
+      "id": "INBOX-DELETED-CHATTER-STAYS-OUT",
+      "area": "inbox",
+      "claim": "Chatter about a deleted request doesn't bring it back (#3523): during the undo window it joins the deleted request, to come back with it on undo; afterwards an item about the same pull request, issue or work item, or one of its items read again, is left out by the kept hashes, which go after the retention period from when they were last seen. A new direct ask comes in as a new request and clears them.",
+      "tests": [
+        "lib::inbox::requests::chatter_about_a_deleted_request_stays_out_and_a_new_direct_ask_comes_in_new"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-REFUSES-BUSY-AND-LIVE-STATES",
+      "area": "inbox",
+      "claim": "Deleting all of a state deletes only ignored, done-elsewhere or archived requests, and refuses any other state (#3523). A request a handler still works on isn't deleted and says why, such as a follow that still follows it or a proposal waiting for the owner's sign-off, while the others in the same delete go; once the follow stops, it can be deleted.",
+      "tests": [
+        "lib::inbox::requests::deleting_a_whole_state_deletes_only_ignored_done_elsewhere_or_archived_requests",
+        "lib::inbox::requests::a_request_a_handler_still_works_on_is_not_deleted_and_says_why"
+      ]
+    },
+    {
+      "id": "INBOX-ARCHIVE-DELETE-API",
+      "area": "inbox",
+      "claim": "POST /api/inbox/bulk (#3523) takes the actions archive, unarchive, delete and undelete, one ID or many, with a result per ID and each refused one saying why (archived already, not archived, not in the Inbox, not deleted, or its time to undo ended). Archive moves requests to the Archived view and out of every other view and count, needs-you too; unarchive returns each to the state it had. Delete takes requests out of the list and every count at once and answers undo_ms (ten minutes) and undo_until_ms; undelete within that window brings them back as they were, and is refused after it. Delete with state ignored deletes every ignored request and no other; state naming another state, given with ids or with another action, and a delete with neither are refused with 400 naming the field and change nothing. GET /api/inbox/counts answers needs_you, counts and each view's count without the list, an archived request counting only in archived and a deleted one in none, with undo_ms; GET /api/inbox answers views and undo_ms too. Like the Inbox's other routes, the counts route answers only the owner's own session. The proofkin inbox archive, unarchive, delete (by IDs, or --state ignored|done-elsewhere|archived, printing how to undo) and undelete commands do the same, saying each refused ID on stderr and failing.",
+      "tests": [
+        "inbox::a_bulk_archive_moves_requests_to_the_archived_view_until_unarchived",
+        "inbox::a_bulk_delete_is_undone_within_its_window_and_audited_by_ids_only",
+        "inbox::a_bulk_delete_of_all_ignored_requests_deletes_only_those",
+        "inbox::the_inbox_commands_archive_unarchive_delete_and_undo_a_delete",
+        "inbox::the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbox"
+      ]
+    },
+    {
+      "id": "INBOX-DELETE-AUDITED-BY-IDS",
+      "area": "inbox",
+      "claim": "Each Inbox delete and undo of a delete (#3523), from the web UI or the command line, writes one audit record of kind inbox_delete: how many requests, their IDs, the state when all of one were deleted, and where it came from. Only the requests done are noted, and never what they say: the audit log holds none of their senders, subjects or text.",
+      "tests": [
+        "inbox::a_bulk_delete_is_undone_within_its_window_and_audited_by_ids_only",
+        "inbox::a_bulk_delete_of_all_ignored_requests_deletes_only_those",
+        "inbox::the_inbox_commands_archive_unarchive_delete_and_undo_a_delete"
+      ]
+    }
+  ]
+}

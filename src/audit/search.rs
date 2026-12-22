@@ -40,6 +40,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("inbox_call", Kind::InboxCall),
     ("inbox_run", Kind::InboxRun),
     ("inbox_act", Kind::InboxAct),
+    ("inbox_delete", Kind::InboxDelete),
 ];
 
 /// What an entry is about (see [`KINDS`]).
@@ -67,6 +68,7 @@ pub enum Kind {
     InboxCall,
     InboxRun,
     InboxAct,
+    InboxDelete,
 }
 
 impl Kind {
@@ -143,6 +145,7 @@ impl AuditRecord {
             Self::ChatMemory(r) => r.ts_ms,
             Self::InboxRun(r) => r.ts_ms,
             Self::InboxAct(r) => r.ts_ms,
+            Self::InboxDelete(r) => r.ts_ms,
         }
     }
 
@@ -171,6 +174,7 @@ impl AuditRecord {
             Self::ChatMemory(_) => Kind::ChatMemory,
             Self::InboxRun(_) => Kind::InboxRun,
             Self::InboxAct(_) => Kind::InboxAct,
+            Self::InboxDelete(_) => Kind::InboxDelete,
         }
     }
 
@@ -184,6 +188,7 @@ impl AuditRecord {
             Self::PeerReview(_) | Self::PeerApproval(_) | Self::PeerAccount(_) => By::Peer,
             Self::Limits(r) if r.requester.is_some() => By::Peer,
             Self::Pause(_) | Self::Limits(_) | Self::PeerName(_) => By::You,
+            Self::InboxDelete(_) => By::You,
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
             Self::MergeHold(r) => match r.from {
@@ -230,6 +235,10 @@ impl AuditRecord {
                 Some(Source::WebUi)
             }
             Self::PeerName(_) => Some(Source::WebUi),
+            Self::InboxDelete(r) => Some(match r.from {
+                super::InboxFrom::WebUi => Source::WebUi,
+                super::InboxFrom::CommandLine => Source::Cli,
+            }),
             Self::Conversation(_) | Self::PlanPriority(_) | Self::InboxAct(_) => {
                 Some(match self.by() {
                     By::Boss => Source::Schedule,
@@ -288,6 +297,7 @@ impl AuditRecord {
             Self::ChatMemory(r) => r.describe(),
             Self::InboxRun(r) => r.describe(),
             Self::InboxAct(r) => r.describe(),
+            Self::InboxDelete(r) => r.describe(),
         }
     }
 

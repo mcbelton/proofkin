@@ -527,6 +527,19 @@ pub fn waiting(profile: &Profile, request: &Request, now: u64) -> Option<String>
     runs.then(|| format!("{} runs on {}", question.describe(), question.on))
 }
 
+/// Why an answer to request `request`, by its ID, runs at `now`, if one does, as [`waiting`]
+/// says, but at any of its revisions and about any repository, whatever its triage names now.
+pub fn running(profile: &Profile, request: &str, now: u64) -> Option<String> {
+    let questions = Questions::load(profile).ok()?;
+    let question = questions.questions.iter().rev().find(|kept| {
+        kept.request == request
+            && kept.state == State::Running
+            && now.saturating_sub(kept.started) <= MAX_ANSWER_SECS
+            && !run_ended(profile, &kept.run)
+    })?;
+    Some(format!("{} runs on {}", question.describe(), question.on))
+}
+
 /// Removes from `profile`'s answers at `now` those started longer ago than the retention period
 /// of `retention_secs`; with none kept, it makes no file.
 pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result<()> {

@@ -651,7 +651,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   priority, a pull request and a held merge, and sorts within each group; the find bar
   applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
   [Tasks by status](tasks-groups.md).
-  A strip above **Tasks** and the **Inbox**, "2 need you", pins what waits for you (a sign-off,
+  A strip above **Tasks**, "2 need you", pins what waits for you (a sign-off,
   a merge hold, a question): each item says what, where, why and since when, and stays until
   you resolve it. **Pause live updates** (`aria-pressed`) pauses the feed, Tasks and the run
   stats, and reads "Paused · 3 updates waiting" while nothing moves. Each live region says "Live ·
@@ -659,7 +659,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   "Reconnecting…" banner that clears itself, and a part whose peer was lost says **Lost
   contact**, never **Failed** (see [Live data](ux-guidelines.md#live-data)).
   **Waiting for your approval**, **Waiting to start** and **From an idea** sort oldest or
-  newest first, and the **Inbox** filters by source, state (**Ignored** lists the ignored
+  newest first. The [Inbox page](#the-inbox-page) filters by source,
+  state (**Ignored** lists the ignored
   requests with the rest), kind and triage grade and sorts by triage, newest or oldest.
   **Health** filters its monitors by state, SLO and folder and sorts by name, problems or
   availability; **Knowledge** its topics by kind, sharing and TSG status, by name, last
@@ -1219,6 +1220,35 @@ shown. Changing views (each `#settings/...` page, for example) doesn't ask for i
 worked out, never blocking the server while a slow refresh runs. The account checks run
 in the background. The `repo-accounts` event carries the changed snapshot, so even the
 first visit needs no second request when the checks finish.
+
+## The Inbox page
+
+([#3523](https://github.com/mcbelton/proofkin/issues/3523).) The [Inbox](inbox.md) has a page
+of its own, like **Settings**, and is no longer a section of the **Tasks** pane.
+
+- **Addresses.** `#inbox` opens it, and `#inbox/<request id>` opens one request in its
+  reading pane, opening the fold it is in (Snoozed, Ignored or Archived) if it is in one. Reach
+  it from the pane tabs, from the **Tasks** pane's head, or from **Needs
+  you**, where a request's link goes to its address. Both addresses work at any width.
+- **Layout.** On a wide screen the list sits beside the reading pane. On a phone, one shows at
+  a time: a request opens over the list, and going back returns to the list where it was.
+- **Keyboard.** As the Inbox's always was: one tab stop in the list, **Up** and **Down**
+  between rows and groups, **Home** and **End**, **Enter** to open a row and move focus into
+  the reading pane, and **Escape** to go back to the row. These keys work only while focus is
+  in the list (see [The Inbox page](inbox.md#the-inbox-page) and
+  [Keyboard](inbox.md#keyboard)).
+- **What it holds.** The toolbar (**Source**, **State**, **Sort**, **More filters** and
+  **Clear**), the find and chips, the bulk bar, the folds (**Ignored**, done elsewhere,
+  snoozed and **Archived**) and **How often triage was right**. **Archive**, **Unarchive**,
+  **Delete** with its inline **Undo**, and **Delete all** are described under
+  [Archiving and deleting requests](inbox.md#archiving-and-deleting-requests).
+  **Settings › Inbox** keeps the Inbox's settings.
+- **The Tasks pane's one line.** The pane keeps one line for the Inbox: how many requests wait
+  for you, and **Open the Inbox**. It doesn't read the Inbox's list: it uses the agent's
+  counts (`GET /api/inbox/counts`). **Needs you** still lists each request whose action waits
+  for your sign-off or a practice draft's grade.
+- **Reading.** The page reads the Inbox only while it shows, a page of row summaries at a time
+  ([The page reads only what shows](#the-page-reads-only-what-shows)).
 
 ## Plan settings in one read
 
@@ -2752,8 +2782,9 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
 that is hidden, and reads long lists a page at a time:
 
 - **A hidden list waits.** While the Tasks pane is collapsed (or another pane shows on a
-  phone, or Settings covers it), the page reads none of its Inbox or evidence runs. When the
-  pane opens, it reads each of them once, with the latest. On a phone, which shows one pane at
+  phone, or Settings covers it), the page reads none of its evidence runs, and while the
+  Inbox page isn't showing it reads none of the Inbox's lists. When the pane or the Inbox page
+  opens, it reads each of them once, with the latest. On a phone, which shows one pane at
   a time, a pane collapsed on a wider screen reads its lists when its tab shows it. The
   stand-in's card in **Settings › Stand-in** reads its log, queue and digest only while
   Settings shows it and it is scrolled into view. **Settings › Data and retention**
@@ -2768,7 +2799,8 @@ that is hidden, and reads long lists a page at a time:
   **Previous**, reads nothing. When an event says its row changed, the page reads it again.
 - **Updates apply to every page read.** The `?since=` changes of the log apply to all the
   pages already read, not only the first.
-- **The Inbox reads its first 50 requests.** The Inbox panel reads `GET /api/inbox?limit=50`,
+- **The Inbox reads its first 50 requests.** The Inbox page reads `GET /api/inbox?limit=50`
+  only as it opens (`#inbox`, [#3523](https://github.com/mcbelton/proofkin/issues/3523)),
   each request as its row's summary, those waiting first. When it has drawn every request it
   read and the agent has more, **Show more** reads the next page by its cursor; it says
   "Reading…" meanwhile, and why it failed under it. Opening a request reads it whole
@@ -2778,9 +2810,11 @@ that is hidden, and reads long lists a page at a time:
 - **Needs you counts the Inbox beyond the rows read.** A request whose Inbox action waits for
   your sign-off or a practice draft's grade is read whole and added to the list, even when it
   is past the pages read. Waiting requests past those pages show in **Needs you** as one item,
-  "N more Inbox requests", which goes to the Inbox, and count in its total. While the Tasks
-  pane is collapsed the Inbox isn't read: the count in the pane's head is the agent's
-  `counts.needs_you`, which includes the Inbox's requests.
+  "N more Inbox requests", which opens the Inbox page, and count in its total. The Tasks pane's
+  one line for the Inbox, and its head while the pane is collapsed, never read the Inbox: the
+  count is the agent's `counts.needs_you`, which includes the Inbox's requests, or
+  `GET /api/inbox/counts` for the line's own number of requests waiting. Only what the
+  Inbox's handlers did (`GET /api/inbox/runs`) and the requests they wait on are read.
 - **Settings reads one section at a time.** ([#3536](https://github.com/mcbelton/proofkin/issues/3536).)
   `#settings` opens **This agent**. A link such as `#settings/github` opens its section
   directly. When a search shows several sections, each loads as it scrolls into view.
@@ -2800,8 +2834,8 @@ that is hidden, and reads long lists a page at a time:
   every 300 ms.
 
 To check it, open the browser's developer tools on the tab (**Network**), collapse the Tasks
-pane and reload: there are no requests for `/api/inbox` or `/api/runs` until you open the
-pane. Then open a stand-in message twice: `/api/standin/log/<id>` shows once.
+pane and reload: there are no requests for `/api/inbox?limit=50` or `/api/runs` until you open
+the Inbox's page and the pane. Then open a stand-in message twice: `/api/standin/log/<id>` shows once.
 
 ### Lists and their pages
 
@@ -2839,8 +2873,9 @@ volume and at 10 times it (a boss with 500 finished tasks, 1,000 Inbox requests,
 messages, 2,000 runs and a 2,000-message Lead conversation). The rules the page follows:
 
 - **A part that isn't shown reads nothing.** A collapsed pane, a closed dialog and a card out
-  of view make no request. With the tasks pane collapsed, there is no request for the Inbox,
-  the stand-in's log, queue or digest, or the runs until it is opened. The health, schedules,
+  of view make no request. With the tasks pane collapsed, there is no request for the
+  stand-in's log, queue or digest, or the runs until it is opened, and the Inbox's list is
+  read only while the Inbox page shows. The health, schedules,
   ideas, skills and evidence runs cards are read as they scroll into view (the schedules also
   once **Get started** shows, whose **Set up more** says whether any is set up). When a list is
   opened, it reads its first page with `total`: the Inbox 50 requests, the stand-in's
@@ -2892,14 +2927,17 @@ with the stream opened as the agent opens it. It counts uncompressed response bo
 checks for duplicate GETs by path, even with different queries.
 
 After measuring the first view, the test opens the relevant tabs and simulates scrolling
-each card into view by notifying the page's observers. The first reads of Tasks, the
-Inbox and the Lead session list already counted in the first view count toward their
-own limits too. Opening Lead reuses that list.
+each card into view by notifying the page's observers. The first reads of Tasks, Needs you
+and the Lead session list already counted in the first view count toward their own limits
+too. Opening Lead reuses that list. The Inbox's page reads nothing until it opens: the test
+opens `#inbox` and counts what it reads then
+([#3523](https://github.com/mcbelton/proofkin/issues/3523)).
 
 | Card | At most this many requests | At most this many bytes | Included |
 | --- | ---: | ---: | --- |
 | Tasks | 1 | 265,000 | All of `/api/state` |
-| Inbox | 4 | 40,000 | First 50 requests, actions, runs and follows |
+| Needs you | 1 | 20,000 | What the Inbox's handlers did (`/api/inbox/runs`), for the sign-offs it lists |
+| Inbox page | 4 | 40,000 | First 50 requests, actions, runs and follows, as the page opens |
 | Evidence runs | 2 | 30,000 | First 20 runs and the audit log that loads alongside them |
 | Lead | 3 | 30,000 | Sessions, settings and the newest 20 messages |
 | Stand-in | 4 | 40,000 | Settings, first 20 queue and log entries each, and digest summary |

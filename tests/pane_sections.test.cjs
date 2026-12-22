@@ -1,9 +1,10 @@
-// Cases for the toolbars of the Tasks pane's Waiting for your approval, Waiting to start, Inbox
-// and From an idea (ui/pane-sections.js, #2500), run by tests/ui.rs: the Inbox's filters (source,
-// state with Ignored, kind, triage grade) and sorts (by triage, newest, oldest), the other three's
+// Cases for the toolbars of the Tasks pane's Waiting for your approval, Waiting to start and From
+// an idea, and of the Inbox on its own page (ui/pane-sections.js, #2500, #3523): the Inbox's
+// filters (source, state with Ignored, kind, triage grade), sorts (by triage, newest, oldest) and
+// own find bar, the other three's
 // sorts (oldest first, the default, or newest), the toolbar shown only once a section holds more
 // than a few items, and the find bar's matches in each section, by words and by what each card's
-// record says. The Tasks pane loads from ui/index.html on the small fake page of
+// record says. The Tasks pane and the Inbox's page load from ui/index.html on the small fake page of
 // tests/fake-page.cjs, drawn by the page's own renderApprovals, renderDevelopAfter, renderInbox and
 // renderIdeas, in a window whose address and storage the test plays.
 "use strict";
@@ -271,13 +272,19 @@ const sortBy = async (id, value) => {
 };
 const entry = (id) => $(`#pane-find-sections [data-section="${id}"]`);
 
-/** The Tasks pane as index.html has it, with the find bar on it and the sections set up, and
- * the Needs you strip's status line, which the page keeps outside the panes. */
+/** The Tasks pane as index.html has it, with the find bar on it and the sections set up, the
+ * Inbox's page with its own find bar (#3523), and the Needs you strip's status line, which the
+ * page keeps outside the panes. */
 function pane(win, storage) {
   body.replaceChildren();
   mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
+  mount(index, "section", 'class="inbox-page" id="inbox-page"');
+  $("#inbox-page").hidden = !/^#inbox(?:[/?]|$)/.test(win.location.hash);
   mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
   S.paneSectionsInit({ win, storage, profile: "work" });
+  sandbox.findWith = { win, storage, profile: "work", now: () => NOW };
+  vm.runInContext(`inboxFindOnPage = paneFind({ ...findWith, prefix: "inbox-find", sections: INBOX_FIND_SECTIONS,
+    pane: "inbox", keyOf: inboxFindKey, place: "the Inbox", onChange: () => renderInbox() })`, sandbox);
   return S.paneFind({ win, storage, profile: "work", now: () => NOW });
 }
 
@@ -287,7 +294,8 @@ function drawInbox(requests) {
 }
 
 async function inboxCases() {
-  const win = fakeWindow();
+  // The Inbox's sections are on its page (#3523): its address keeps their filters.
+  const win = fakeWindow("#inbox");
   const storage = fakeStorage();
   pane(win, storage);
 
@@ -313,7 +321,7 @@ async function inboxCases() {
   assert.equal(chip("inbox", "source", "teams").getAttribute("aria-pressed"), "true");
   assert.deepEqual(ids("#inbox-list"), ["r1"]);
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);
-  assert.equal(win.location.hash, "#tasks?inbox-source=teams");
+  assert.equal(win.location.hash, "#inbox?inbox-source=teams");
   assert.equal($("#inbox-filter-count").textContent, "2 of 7");
 
   // Ignored: the ignored requests are listed with the rest, and nothing is folded.
@@ -332,14 +340,14 @@ async function inboxCases() {
 
   // Clear, then a kind and the newest first.
   await fire($("#inbox-filter-clear"), "click");
-  assert.equal(win.location.hash, "#tasks");
+  assert.equal(win.location.hash, "#inbox");
   assert.equal($("#inbox-no-match").hidden, true);
   await fire(chip("inbox", "kind", "review"), "click");
   assert.deepEqual(ids("#inbox-list"), ["r1", "r3"]);
   await fire(chip("inbox", "kind", "review"), "click");
   await sortBy("inbox", "newest");
   assert.deepEqual(ids("#inbox-list"), ["r2", "r3", "r4", "r5", "r1", "r7"]);
-  assert.equal(win.location.hash, "#tasks?inbox-sort=newest");
+  assert.equal(win.location.hash, "#inbox?inbox-sort=newest");
   await sortBy("inbox", "oldest");
   assert.deepEqual(ids("#inbox-list"), ["r7", "r1", "r5", "r4", "r3", "r2"]);
 
@@ -358,17 +366,38 @@ async function inboxCases() {
   assert.equal(host("inbox").hidden, true);
 
   // A link with the section's filters sets them.
-  const linked = fakeWindow("#tasks?inbox-grade=wrong");
+  const linked = fakeWindow("#inbox?inbox-grade=wrong");
   pane(linked, fakeStorage());
   drawInbox(REQUESTS);
   assert.deepEqual(ids("#inbox-list"), ["r4"]);
   assert.equal(chip("inbox", "grade", "wrong").getAttribute("aria-pressed"), "true");
+
+  // The Inbox's own find (#3523): the requests by what they show, with the toolbar's filters
+  // under it; its status line names the Inbox.
+  const find = vm.runInContext("inboxFindOnPage", sandbox);
+  const input = $("#inbox-find-input");
+  const type = async (text) => {
+    input.value = text;
+    await fire(input, "input");
+    find.refresh(); // as the page's MutationObserver does
+    linked.flush();
+  };
+  await type("request r4");
+  assert.deepEqual(ids("#inbox-list"), ["r4"]);
+  assert.equal($("#inbox-find-status").textContent, "1 match in the Inbox");
+  await type("request r1");
+  assert.deepEqual(ids("#inbox-list"), []);
+  assert.equal($("#inbox-find-status").textContent, "Nothing in the Inbox matches “request r1”. Escape clears the find.");
+  assert.equal(linked.location.hash, "#inbox?inbox-grade=wrong&q=request+r1", "the address keeps the find too");
+  await type("");
 }
 
 // Requests done elsewhere (#2892) are listed and found, but count in neither the toolbar's count
 // nor the find bar's.
 async function inboxDoneElsewhereCases() {
-  const find = pane(fakeWindow(), fakeStorage());
+  const win = fakeWindow("#inbox");
+  pane(win, fakeStorage());
+  const find = vm.runInContext("inboxFindOnPage", sandbox);
   const done = [1, 2, 3, 4, 5, 6].map((n) => request(`d${n}`, "done_elsewhere", "github", NOW - n * HOUR, {
     done_elsewhere: { reason: "merged", ref: `github.com/acme/app#${n}`, at: "2025-01-31T11:00:00Z" },
   }));
@@ -379,18 +408,20 @@ async function inboxDoneElsewhereCases() {
   assert.equal($("#inbox-list").querySelectorAll("li.inbox-group").length, 1);
   const listed = () => [...ids("#inbox-list").filter(Boolean), ...ids("#inbox-list .inbox-group-rows")];
   assert.equal(listed().length, 7);
-  const input = $("#pane-find-input");
+  const input = $("#inbox-find-input");
+  const status = () => $("#inbox-find-status").textContent;
   input.value = "Request";
   await fire(input, "input");
   find.refresh();
   assert.equal(listed().length, 7);
-  assert.match(entry("inbox").textContent, / 1 of 1$/);
+  win.flush();
+  assert.equal(status(), "1 match in the Inbox", "the requests done elsewhere count in no count");
   input.value = "Request d1";
   await fire(input, "input");
   find.refresh();
   assert.deepEqual(listed(), ["d1"]);
-  assert.match(entry("inbox").textContent, / 0 of 1$/);
-  assert.equal(Boolean(entry("inbox").querySelector("a")), true);
+  win.flush();
+  assert.equal(status(), "Nothing in the Inbox matches “Request d1”. Escape clears the find.");
 }
 
 async function otherSectionsCases() {
@@ -448,7 +479,7 @@ async function otherSectionsCases() {
   assert.equal(entry("approvals").textContent, "Waiting for your approval 1 of 6");
   assert.deepEqual(ids("#ideas-list"), ["idea-3"]);
   assert.equal(entry("ideas").textContent, "From an idea 1 of 6");
-  assert.equal(entry("inbox").textContent, "Inbox 0 of 6");
+  assert.equal(entry("inbox"), null, "the Inbox has a page and a find of its own (#3523)");
   await type("pr:88 repo:acme/app");
   assert.equal(entry("approvals").textContent, "Waiting for your approval 1 of 6");
   await type("is:waiting since:2h");
@@ -459,12 +490,6 @@ async function otherSectionsCases() {
   assert.deepEqual(ids("#ideas-list"), ["idea-5"]);
   await type("is:failed");
   assert.deepEqual(ids("#ideas-list"), ["idea-2"]);
-  // Words: the Inbox's requests by what they show, with the toolbar's filters under the find.
-  await type("request r1");
-  assert.equal(entry("inbox").textContent, "Inbox 1 of 6");
-  await fire(chip("inbox", "source", "mail"), "click");
-  find.refresh(); // as the page's MutationObserver does
-  assert.equal(entry("inbox").textContent, "Inbox 0 of 2");
   await type("");
   assert.equal($("#pane-find-sections").hidden, true);
 }

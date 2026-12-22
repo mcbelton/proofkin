@@ -1,5 +1,5 @@
-// Cases for the Inbox in the web UI (ui/inbox.js, #2192), run by tests/ui.rs. The Tasks pane's
-// Inbox panel, the GitHub card and the Inbox settings dialog load from ui/index.html on the small
+// Cases for the Inbox in the web UI (ui/inbox.js, #2192), run by tests/ui.rs. The Inbox's page
+// (#3523), the GitHub card and the Inbox settings dialog load from ui/index.html on the small
 // fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API
 // that records each request and answers as the agent's GET /api/inbox, POST
 // /api/inbox/requests/{id}/{ignore,retriage,grade}, GET and PUT /api/inbox/repos would.
@@ -16,7 +16,7 @@ const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
-mount(index, "section", 'id="inbox-panel"');
+mount(index, "section", 'class="inbox-page" id="inbox-page"');
 mount(index, "section", 'class="card" aria-labelledby="github-h"');
 mount(index, "dialog", 'id="inbox-repo-dialog"');
 
@@ -121,7 +121,7 @@ const newsletter = {
 const tallies = { fyi: { graded: 1, kind_right: 1, repo_right: 0, right: 0 } };
 const inbox = (more = {}) => ({
   on: true, requests: [review, question, notice, fresh, newsletter],
-  counts: { waiting: 2, new: 1, triaged: 1, ignored: 1 }, tallies, ...more,
+  counts: { waiting: 2, new: 1, triaged: 1, ignored: 1 }, tallies, undo_ms: 600000, ...more,
 });
 const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies });
 
@@ -220,11 +220,12 @@ async function everything() {
   assert.equal(open.getAttribute("target"), "_blank");
   assert.equal(open.getAttribute("rel"), "noopener");
   assert.equal(open.getAttribute("aria-label"), "Open it in GitHub (opens a new tab)");
-  // Nothing acts: Open, Snooze…, Ignore, Triage again and Grade… are all a request offers.
-  assert.deepEqual(actions(first), ["Open", "Snooze…", "Ignore", "Triage again", "Grade…"]);
-  assert.deepEqual(actions(second), ["Snooze…", "Ignore", "Triage again", "Grade…"]);
-  assert.deepEqual(actions(third), ["Snooze…", "Ignore", "Triage again"], "no grade before a triage");
-  assert.deepEqual(actions(ignoredRows()[0]), ["Stop ignoring", "Triage again", "Grade…"]);
+  // Nothing acts: Open, Snooze…, Ignore, Triage again, Archive, Delete and Grade… are all a
+  // request offers.
+  assert.deepEqual(actions(first), ["Open", "Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(second), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(third), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete"], "no grade before a triage");
+  assert.deepEqual(actions(ignoredRows()[0]), ["Stop ignoring", "Triage again", "Archive", "Delete", "Grade…"]);
   for (const li of [...rows(), ...ignoredRows()]) {
     const row = readRow(li.dataset.request);
     for (const button of row.querySelector(".inbox-reading").querySelectorAll("button")) {
@@ -448,52 +449,60 @@ async function everything() {
   assert.equal($("#inbox-empty").hidden, false);
   assert.equal($("#inbox-ignored").hidden, true);
   assert.equal(words($("#inbox-tallies")), "No grades yet. Grade a request's triage to see how often it is right, per kind.");
-  // Off and empty: hidden.
+  // Off and empty: its page says it is off (#3523).
   answer = () => ({ body: inbox({ on: false, requests: [], counts: {}, tallies: {} }) });
   await S.loadInbox();
-  assert.equal(panel.hidden, true);
+  assert.equal(panel.hidden, false);
+  assert.equal($("#inbox-off").hidden, false);
   // A load that fails shows why, in the agent's words.
   answer = () => ({ status: 500, body: { error: "parsing inbox/requests.json: expected value" } });
   await S.loadInbox();
   assert.equal(panel.hidden, false);
   assert.equal(words($("#inbox-error")), "The Inbox can't be read: parsing inbox/requests.json: expected value");
-  // A digital worker has no Inbox: hidden, saying nothing.
+  // A digital worker has no Inbox: its page says so, in place of the panel and the find.
   answer = () => ({ status: 403, body: { error: "'helper' is a digital worker of 'ada': the Inbox is its owner's alone" } });
   await S.loadInbox();
   assert.equal(panel.hidden, true);
+  assert.equal($("#inbox-find").hidden, true);
+  assert.equal($("#inbox-unavailable").hidden, false);
   requests.length = 0;
   assert.deepEqual(toasts, []);
 
   // ---------- the address #inbox ----------
-  // It brings the panel into view on a phone too: the Tasks tab, that pane expanded and not
-  // behind another maximized one, the panel's card open, and its heading focused. The panel
-  // is hidden until the Inbox loads, so the address waits for it.
+  // The Inbox is a page of its own (#3523): #inbox opens it, with its heading focused, and
+  // #inbox/<request> selects that request once the Inbox is read, its row focused.
   const run = (code) => vm.runInContext(code, sandbox);
-  sandbox.location = { hash: "#inbox" };
-  run('paneLayout = { ...layoutDefault(), right: { collapsed: true, width: null }, maximized: "left", cards: ["inbox", "ideas"], tab: "left" };');
-  $("#inbox-tallies-h").focus();
-  run("inboxShowFromHash()");
-  assert.equal(document.activeElement, $("#inbox-tallies-h"), "nothing moves while the panel is hidden");
+  const page = $("#inbox-page");
+  sandbox.location = { hash: "#inbox/b2c3d4e5" };
+  const opener = document.createElement("a");
+  body.append(opener);
+  opener.focus();
+  run("inboxPageApply()");
+  assert.equal(page.hidden, false);
+  assert.equal(document.activeElement, $("#inbox-h"));
   answer = () => ({ body: inbox() });
   await S.loadInbox();
   requests.length = 0;
   assert.equal(panel.hidden, false);
-  assert.deepEqual(JSON.parse(run("JSON.stringify(paneLayout)")), {
-    left: { collapsed: false, width: null }, right: { collapsed: false, width: null },
-    maximized: null, composer: { collapsed: false, height: null }, cards: ["ideas"], tab: "right",
-  });
-  assert.equal(document.activeElement, $("#inbox-h"));
+  assert.equal($("#inbox-unavailable").hidden, true);
+  assert.equal(S.inboxState.selected, "b2c3d4e5");
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  assert.equal(page.hasAttribute("data-reading"), true, "the page knows a request shows, for a phone");
   // Once there, a later load leaves focus where the owner put it.
   control(rowOf("a1b2c3d4"), "grade").focus();
   answer = () => ({ body: inbox({ counts: { waiting: 3 } }) });
   await S.loadInbox();
   requests.length = 0;
   assert.equal(document.activeElement, control(rowOf("a1b2c3d4"), "grade"));
-  // Another address brings nothing.
-  sandbox.location.hash = "#settings/inbox";
-  run("inboxShowFromHash()");
-  assert.equal(document.activeElement, control(rowOf("a1b2c3d4"), "grade"));
+  // Another address closes it, and the focus goes back to what opened it.
   sandbox.location.hash = "";
+  run("inboxPageApply()");
+  assert.equal(page.hidden, true);
+  assert.equal(page.hasAttribute("data-reading"), false);
+  assert.equal(document.activeElement, opener);
+  await tick();
+  requests.length = 0;
+  run("inboxSelect(null)");
 
   // ---------- each connected repository's row ----------
   answer = (call) => (call === "GET /api/github" ? { body: github } : { body: { repos: [appSettings, webSettings, goneSettings] } });
@@ -733,7 +742,7 @@ async function everything() {
   // Drawn as text from outside: its link says where it goes.
   assert.deepEqual(bodyFold.querySelectorAll("a").map(words), ["Merge (evil.example)"]);
   // Its row offers what every request does, and nothing waits for a sign-off.
-  assert.deepEqual(actions(forged), ["Snooze…", "Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(forged), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
   assert.deepEqual(panel.querySelectorAll(".inbox-sign-off, .inbox-answer-buttons"), []);
   assert.equal(words($("#inbox-count")), "1 waiting");
   // A standing the page doesn't know says nothing was checked.
@@ -826,7 +835,7 @@ async function everything() {
   assert.equal(ruleTwelve().length, 1);
   assert.deepEqual(toasts, []);
 
-  console.log("ok: the Inbox panel lists each request with where it was asked, its triage and why, and its state, offers only Open, Ignore, Triage again and Grade…, shows how often triage was right per kind, and each connected repository's row shows and changes its Inbox settings; who sent a request shows apart from what they wrote, with their standing, their name in a box of its own, and what they wrote builds no control, loads nothing, shows each link's host and counts its hidden characters on its fold");
+  console.log("ok: the Inbox panel lists each request with where it was asked, its triage and why, and its state, offers only Open, Snooze…, Ignore, Triage again, Archive, Delete and Grade…, shows how often triage was right per kind, and each connected repository's row shows and changes its Inbox settings; who sent a request shows apart from what they wrote, with their standing, their name in a box of its own, and what they wrote builds no control, loads nothing, shows each link's host and counts its hidden characters on its fold");
 }
 
 // ---------- done elsewhere (#2892) ----------
@@ -908,7 +917,7 @@ async function doneElsewhere() {
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
   // Its actions are any request's but Snooze…, which the agent refuses for it: only its chip and
   // reason line differ.
-  assert.deepEqual(actions(rowOf(merged.id)), ["Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(rowOf(merged.id)), ["Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
 
   // Triage again brings it back: it counts again, and says nothing of where it was.
   const release = deferred();
@@ -1251,7 +1260,7 @@ async function selection() {
   const stored = new Map();
   const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
   vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
-  const find = (query) => vm.runInContext(`paneFindOnPage = ${JSON.stringify(query === null ? null : { query })}; renderInbox();`, sandbox);
+  const find = (query) => vm.runInContext(`inboxFindOnPage = ${JSON.stringify(query === null ? null : { query })}; renderInbox();`, sandbox);
 
   // Six like review requests in widgets (one group, folded), and the five of the other sections.
   const WIDGETS = "github.com/acme/widgets";
@@ -1967,7 +1976,7 @@ async function states() {
     vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
   }
   const win = {
-    location: { hash: "", pathname: "/", search: "" },
+    location: { hash: "#inbox", pathname: "/", search: "" },
     history: { replaceState: (_, __, url) => { win.location.hash = url.startsWith("#") ? url : ""; } },
     addEventListener() {},
     setTimeout: () => 0,
@@ -1986,17 +1995,17 @@ async function states() {
   assert.equal(shown("#inbox-no-match"), true);
   assert.equal(words($("#inbox-no-match-text")), "No request matches the filters or the find.");
   assert.equal(shown("#inbox-empty"), false);
-  // Clear filters shows them all again, focus on the list.
+  // Clear filters shows them all again, focus on the list; the address stays the Inbox's page's.
   await fire($("#inbox-clear-filters"), "click");
-  assert.equal(win.location.hash, "#tasks");
+  assert.equal(win.location.hash, "#inbox");
   assert.equal(shown("#inbox-no-match"), false);
   assert.equal(rows().length, 4);
   assert.equal(document.activeElement, rowButton(review.id));
   // So does the find, which Clear filters clears too.
-  vm.runInContext('paneFindOnPage = { query: "nothing like it", set(q) { this.query = q; renderInbox(); } }; renderInbox();', sandbox);
+  vm.runInContext('inboxFindOnPage = { query: "nothing like it", set(q) { this.query = q; renderInbox(); } }; renderInbox();', sandbox);
   assert.equal(shown("#inbox-no-match"), true);
   await fire($("#inbox-clear-filters"), "click");
-  assert.equal(vm.runInContext("paneFindOnPage.query", sandbox), "");
+  assert.equal(vm.runInContext("inboxFindOnPage.query", sandbox), "");
   assert.equal(shown("#inbox-no-match"), false);
   assert.equal(shown("#inbox-empty"), false);
   // The find folds a panel it finds nothing in to its heading and what it keeps (ui/pane-find.js,
@@ -2162,7 +2171,7 @@ async function serverPages() {
 
 /// Needs you with an Inbox read by pages (#3182): a request whose action waits for a sign-off
 /// is read whole and listed though no page read holds it, once; one the agent no longer has
-/// isn't asked for again; and the waiting requests past the pages read count as one item.
+/// isn't asked for again; and the waiting requests count as one item, listed on the Inbox's page.
 async function needsYouPaged() {
   const summary = (i, state = "waiting") => ({
     id: `p${i}`, state, revision: 1, asked_ms: 100000 - i, headline: `Request ${i + 1}`, from: "Bob Example",
@@ -2198,9 +2207,9 @@ async function needsYouPaged() {
   const shown = items.map((item) => [item.key, item.what, item.count ?? 1]);
   assert.deepEqual(shown.filter(([key]) => key === "inbox:p70"), [["inbox:p70", "Merge the release branch", 1]],
     "a sign-off past the pages read shows in Needs you");
-  assert.deepEqual(shown.filter(([key]) => key === "inbox:more"), [["inbox:more", "10 more Inbox requests", 10]],
-    "the waiting requests past the pages read count as one item");
-  assert.equal(items.filter((item) => item.key.startsWith("inbox:p")).length, 51);
+  assert.deepEqual(shown.filter(([key]) => key === "inbox:waiting"), [["inbox:waiting", "60 Inbox requests", 60]],
+    "the waiting requests count as one item, as the agent counts them (#3523)");
+  assert.equal(items.filter((item) => item.key.startsWith("inbox:p")).length, 1, "only the sign-off is listed for itself");
   assert.ok(rowOf("p70"), "the list draws it too");
 
   // Read again, neither is asked for again: one is among those read, the other gone.
@@ -2229,7 +2238,7 @@ async function serverFind() {
   const stored = new Map();
   const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
   vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
-  const find = (query) => vm.runInContext(`paneFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); } }; renderInbox();`, sandbox);
+  const find = (query) => vm.runInContext(`inboxFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); } }; renderInbox();`, sandbox);
 
   // 60 requests from GitHub; two past the first page are from Teams, one of them about the
   // signing key, and one past it is the only triaged one.
@@ -2309,11 +2318,462 @@ async function serverFind() {
   console.log("ok: the Inbox's find and chips ask the agent, so they find a request past the pages read, Show more follows what they found and the toolbar counts it of the agent's total");
 }
 
+// ---------- the Inbox's page (#3523) ----------
+// The Inbox is a page of its own. Closed, it reads nothing. #inbox opens it in place of the
+// panes, its heading focused and its links marked as the current page, and reads the Inbox's
+// first page; #inbox/<request> selects that request and focuses its row, reading it whole when
+// no page read holds it. The rows' keys work as in the Tasks pane. On a phone's width the
+// request shows in place of the list: its reading pane is focused, and Back to the list or
+// Escape goes back to its row. Another address closes the page, focus back on what opened it.
+async function inboxPage() {
+  const run = (code) => vm.runInContext(code, sandbox);
+  const page = $("#inbox-page");
+  const key = async (node, k) => fire(node, "keydown", { key: k });
+  const layout = document.createElement("div");
+  layout.className = "layout";
+  const opener = document.createElement("a");
+  opener.id = "inbox-tab-open";
+  layout.append(opener);
+  body.append(layout);
+  let phone = false;
+  sandbox.matchMedia = () => ({ matches: phone });
+  // A paged Inbox (#3182): its first page holds all but the notice, which only its own read has.
+  const pageOne = [review, question, fresh, newsletter].map(({ items, ...r }) => r);
+  answer = (call) => {
+    if (call === "GET /api/inbox?limit=50") {
+      return { body: { ...inbox({ requests: pageOne }), collection: "inbox", version: 1, full: true, total: 5, next: "c4", limit: 50 } };
+    }
+    if (call === "GET /api/inbox/requests/c3d4e5f6") return { body: { ...notice, items: [], runs: [], follows: [] } };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`unexpected request ${call}`);
+  };
+
+  // Closed, a live update reads nothing: the read waits for the page.
+  sandbox.location = { hash: "" };
+  page.hidden = true;
+  await S.loadInbox({ live: true });
+  assert.deepEqual(requests, [], "the closed page reads no Inbox");
+
+  // #inbox opens it in place of the panes, reads the first page, and focuses its heading.
+  sandbox.location.hash = "#inbox";
+  opener.focus();
+  run("inboxPageApply()");
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(page.hidden, false);
+  assert.equal(layout.hidden, true, "the panes are hidden");
+  assert.equal(opener.getAttribute("aria-current"), "page");
+  assert.equal(document.activeElement, $("#inbox-h"));
+  assert.deepEqual(requests.filter((r) => r.startsWith("GET /api/inbox?")), ["GET /api/inbox?limit=50"],
+    "the page reads the Inbox's first page as it opens");
+  assert.equal(rows().length, 3);
+  assert.equal(S.inboxState.selected, null);
+
+  // The keyboard: the rows' keys, and Enter opens a request with focus in its pane, Escape
+  // going back to its row.
+  rowButton("a1b2c3d4").focus();
+  await key(rowButton("a1b2c3d4"), "ArrowDown");
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  await key(rowButton("b2c3d4e5"), "Enter");
+  assert.equal(document.activeElement, $("#inbox-b2c3d4e5-reading"));
+  assert.equal(page.hasAttribute("data-reading"), true);
+  await key($("#inbox-b2c3d4e5-reading"), "Escape");
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  assert.equal(S.inboxState.selected, "b2c3d4e5", "on a wide screen the pane stays beside the list");
+  run("inboxSelect(null)");
+
+  // A request's address selects it, read whole when no page read holds it, its row focused.
+  requests.length = 0;
+  sandbox.location.hash = "#inbox/c3d4e5f6";
+  run("inboxPageApply()");
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(requests, ["GET /api/inbox/requests/c3d4e5f6"], "only the request is read");
+  assert.equal(S.inboxState.selected, "c3d4e5f6");
+  assert.ok($("#inbox-c3d4e5f6-reading"));
+  assert.equal(document.activeElement, rowButton("c3d4e5f6"));
+  run("inboxSelect(null)");
+  // One in a closed fold opens it (#3523): its row shows, focused, with its pane.
+  assert.equal($("#inbox-ignored").open, false);
+  sandbox.location.hash = "#inbox/e5f6a7b8";
+  run("inboxPageApply()");
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(S.inboxState.selected, "e5f6a7b8");
+  assert.equal($("#inbox-ignored").open, true, "the Ignored fold opens");
+  assert.ok($("#inbox-ignored-list #inbox-e5f6a7b8-reading"));
+  assert.equal(document.activeElement, $('#inbox-ignored-list [data-row="e5f6a7b8"]'));
+  run("inboxSelect(null)");
+
+  // A phone shows the request in place of the list: its address focuses its reading pane...
+  phone = true;
+  sandbox.location.hash = "#inbox/a1b2c3d4";
+  run("inboxPageApply()");
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(S.inboxState.selected, "a1b2c3d4");
+  assert.equal(page.hasAttribute("data-reading"), true, "the page shows the request alone");
+  assert.equal(document.activeElement, $("#inbox-a1b2c3d4-reading"));
+  // ...Back to the list goes back to its row...
+  const back = $("#inbox-a1b2c3d4-reading").querySelector(".inbox-reading-back");
+  assert.equal(words(back), "Back to the list");
+  await fire(back, "click");
+  assert.equal(S.inboxState.selected, null);
+  assert.equal(page.hasAttribute("data-reading"), false, "the list shows again");
+  assert.equal(document.activeElement, rowButton("a1b2c3d4"));
+  // ...a click on a row shows it with focus in its pane, and so does Enter; Escape goes back.
+  await fire(rowButton("b2c3d4e5"), "click");
+  assert.equal(document.activeElement, $("#inbox-b2c3d4e5-reading"));
+  await key($("#inbox-b2c3d4e5-reading"), "Escape");
+  assert.equal(S.inboxState.selected, null);
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  await key(rowButton("b2c3d4e5"), "Enter");
+  assert.equal(document.activeElement, $("#inbox-b2c3d4e5-reading"));
+  await key($("#inbox-b2c3d4e5-reading"), "Escape");
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  phone = false;
+
+  // Another address closes it: the panes show again, focus back on what opened it.
+  sandbox.location.hash = "";
+  run("inboxPageApply()");
+  await tick();
+  assert.equal(page.hidden, true);
+  assert.equal(layout.hidden, false);
+  assert.equal(opener.getAttribute("aria-current"), null);
+  assert.equal(document.activeElement, opener);
+  // Closed again, a live update reads nothing.
+  requests.length = 0;
+  await S.loadInbox({ live: true });
+  assert.deepEqual(requests.filter((r) => r.startsWith("GET /api/inbox?")), [], "the closed page reads no Inbox");
+  assert.deepEqual(toasts, []);
+  console.log("ok: the Inbox has a page of its own at #inbox, which reads it only while it shows; #inbox/<request> selects the request; the keyboard works on it; and a phone shows the list or the request, with Back to the list");
+}
+
+// Issue #3523: Archive, Unarchive and Delete in the Inbox. A request's pane archives it into the
+// Archived fold and unarchives it from there; Delete takes it out at once, with an inline Undo
+// for as long as the agent's undo_ms; the bar archives and deletes the checked requests, a delete
+// of several asking first; and Delete all empties Ignored, Archived or the done-elsewhere ones,
+// asking first. Each refusal shows in the agent's words, and the keyboard reaches every part.
+async function archiveDelete() {
+  mount(index, "dialog", 'id="confirm-dialog"');
+  vm.runInContext('guardDialog($("#confirm-dialog"));', sandbox);
+  const confirm = $("#confirm-dialog");
+  const shipped = {
+    ...notice, id: "f6a7b8c9", state: "done_elsewhere", asked_ms: 5000, headline: "Merge the theme change",
+    done_elsewhere: { reason: "merged", ref: "github.com/acme/app#9", at: "2026-01-01T00:00:00Z" }, graded: null,
+  };
+  const shelved = { ...notice, id: "a7b8c9d0", state: "archived", asked_ms: 4000, headline: "Old planning thread", graded: null };
+  // The agent: what it lists, what it deleted meanwhile, and the views it counts.
+  let listed = [review, question, notice, fresh, newsletter, shipped, shelved];
+  const bin = new Map();
+  const views = () => Object.fromEntries(["waiting", "new", "triaged", "done_elsewhere", "ignored", "archived"]
+    .map((state) => [state, listed.filter((r) => r.state === state).length]));
+  const runs = [question.id, notice.id].map((request, i) => ({
+    request, at: 1, proposals: [{ action: "draft", acted: { status: "practice", graded: false, at: 10 + i } }],
+  }));
+  let bulk = () => assert.fail("no bulk call was expected");
+  const sent = [];
+  answer = (call, body) => {
+    if (call === "GET /api/inbox?limit=50") return { body: inbox({ requests: listed, counts: {}, views: views() }) };
+    if (call === "GET /api/inbox/runs") return { body: { runs } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    if (call === "POST /api/inbox/bulk") {
+      sent.push(body);
+      return bulk(body);
+    }
+    return assert.fail(`no answer for ${call}`);
+  };
+  // As the agent does each action: those in `refused` are refused with why.
+  const agent = (refused = {}, more = {}) => (body) => {
+    const ids = body.ids ?? listed.filter((r) => r.state === body.state).map((r) => r.id);
+    const results = ids.map((id) => (refused[id] ? { id, ok: false, error: refused[id] } : { id, ok: true }));
+    for (const { id, ok } of results) {
+      if (!ok) continue;
+      if (body.action === "delete") {
+        bin.set(id, listed.find((r) => r.id === id));
+        listed = listed.filter((r) => r.id !== id);
+      } else if (body.action === "undelete") {
+        listed = [...listed, bin.get(id)];
+        bin.delete(id);
+      } else {
+        const was = [review, question, notice, fresh, newsletter, shipped, shelved].find((r) => r.id === id);
+        listed = listed.map((r) => (r.id !== id ? r : { ...r, state: body.action === "archive" ? "archived" : was.state === "archived" ? "triaged" : was.state }));
+      }
+    }
+    return { body: { results, undo_ms: 600000, ...more } };
+  };
+  await S.loadInbox();
+  const fold = $("#inbox-archived");
+  const archivedRows = () => $("#inbox-archived-list").querySelectorAll("li.inbox-request").map((li) => li.dataset.request);
+  const listRows = () => rows().map((li) => li.dataset.request);
+  const error = (id) => words($(`#inbox-${id}-error`));
+  // The newest Undo in `host`: each delete keeps its own while the agent keeps what it deleted.
+  const undoLine = (host) => words($(host).querySelectorAll(".undo-inline").at(-1).querySelector("span"));
+  const undoButton = (host) => $(host).querySelectorAll("[data-undo]").at(-1) ?? null;
+  const yes = async (clicked, title, ok) => {
+    await tick();
+    assert.ok(confirm.open, "a confirmation is asked");
+    assert.equal(words($("#confirm-h")), title);
+    assert.equal(words($("#confirm-ok")), ok);
+    confirm.returnValue = "ok";
+    confirm.close();
+    await clicked;
+  };
+
+  // Archived requests fold apart under Archived, counted in nothing; each view's Delete all
+  // names how many the agent holds in it. Their actions wait on none: no draft to grade.
+  assert.deepEqual(listRows(), [review.id, question.id, fresh.id, notice.id, shipped.id]);
+  assert.equal(fold.hidden, false);
+  assert.equal(fold.open, false);
+  assert.equal(words($("#inbox-archived-summary")), "Archived (1)");
+  assert.deepEqual(archivedRows(), [shelved.id]);
+  assert.equal(words($("#inbox-count")), "2 waiting · 2 drafts to grade");
+  assert.equal(words($("#inbox-ignored-delete")), "Delete all 1 ignored");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 1 archived");
+  assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 1 done elsewhere");
+  assert.equal($("#inbox-done-elsewhere").hidden, false);
+  // Every request offers Archive and Delete.
+  assert.deepEqual(actions(rowOf(question.id)), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+
+  // Archive, from its pane: it says so while it waits, sends its ID in one bulk call, folds the
+  // request under Archived, and focus goes on to the next request's row.
+  let release;
+  bulk = (body) => new Promise((resolve) => { release = () => resolve(agent()(body)); });
+  control(rowOf(question.id), "archive").focus();
+  let clicked = fire(control(rowOf(question.id), "archive"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "archive", ids: [question.id] });
+  assert.equal(words(control(rowOf(question.id), "archive")), "Archiving…");
+  release();
+  await clicked;
+  await tick();
+  assert.deepEqual(listRows(), [review.id, fresh.id, notice.id, shipped.id]);
+  assert.deepEqual(archivedRows(), [question.id, shelved.id]);
+  assert.equal(words($("#inbox-archived-summary")), "Archived (2)");
+  assert.equal(words($("#inbox-count")), "1 waiting · 1 draft to grade");
+  assert.equal(document.activeElement, rowButton(fresh.id));
+
+  // Opened, the fold's rows are reached with the arrow keys; an archived request offers
+  // Unarchive and Delete, not Snooze, Ignore nor Triage again.
+  fold.open = true;
+  await fire(fold, "toggle");
+  await fire(rowButton(review.id), "keydown", { key: "End" });
+  assert.equal(document.activeElement, rowButton(shelved.id));
+  await fire(rowButton(shelved.id), "keydown", { key: "ArrowUp" });
+  assert.equal(document.activeElement, rowButton(question.id));
+  assert.deepEqual(actions(rowOf(question.id)), ["Unarchive", "Delete", "Grade…"]);
+  // Unarchive brings it back where it was, still the one read, focus on its pane's Archive.
+  bulk = agent();
+  control(rowOf(question.id), "unarchive").focus();
+  await fire(control(rowOf(question.id), "unarchive"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "unarchive", ids: [question.id] });
+  assert.deepEqual(listRows(), [review.id, question.id, fresh.id, notice.id, shipped.id]);
+  assert.equal(document.activeElement, control(rowOf(question.id), "archive"));
+  // A refusal shows on its row, in the agent's words, and the request stays.
+  bulk = agent({ [question.id]: `request ${question.id} is archived already` });
+  await fire(control(rowOf(question.id), "archive"), "click");
+  await tick();
+  assert.equal(error(question.id), `request ${question.id} is archived already`);
+  assert.equal($(`#inbox-${question.id}-error`).getAttribute("role"), "alert");
+  assert.ok(listRows().includes(question.id));
+
+  // Delete, from its pane, asks nothing: the request goes at once, from the list and the
+  // counts, and the Undo above the list says for how long the agent keeps it, focused.
+  bulk = agent();
+  control(rowOf(notice.id), "delete").focus();
+  await fire(control(rowOf(notice.id), "delete"), "click");
+  await tick();
+  assert.equal(confirm.open, false);
+  assert.deepEqual(sent.at(-1), { action: "delete", ids: [notice.id] });
+  assert.equal(rowOf(notice.id), null);
+  assert.equal(words($("#inbox-count")), "2 waiting · 1 draft to grade");
+  assert.equal(undoLine("#inbox-deleted-undo"), "Deleted “The release notes are out”: Undo brings it back for 10 minutes.");
+  assert.equal(document.activeElement, undoButton("#inbox-deleted-undo"));
+  // Undo brings it back, in the list at once, with focus on its row.
+  await fire(undoButton("#inbox-deleted-undo"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "undelete", ids: [notice.id] });
+  assert.equal(undoButton("#inbox-deleted-undo"), null);
+  assert.ok(listRows().includes(notice.id));
+  assert.equal(words($("#inbox-count")), "2 waiting · 2 drafts to grade");
+  assert.equal(document.activeElement, rowButton(notice.id));
+  // A request the agent won't delete says why on its row, and stays.
+  bulk = agent({ [fresh.id]: `request ${fresh.id} isn't deleted: a follow still follows it` });
+  await fire(control(rowOf(fresh.id), "delete"), "click");
+  await tick();
+  assert.equal(error(fresh.id), `request ${fresh.id} isn't deleted: a follow still follows it`);
+  assert.ok(listRows().includes(fresh.id));
+  assert.equal(undoButton("#inbox-deleted-undo"), null);
+
+  // The bar archives and deletes the checked requests.
+  const box = (id) => rowOf(id).querySelector(".inbox-pick");
+  const check = async (id) => {
+    box(id).checked = true;
+    await fire(box(id), "change");
+  };
+  await check(review.id);
+  await check(fresh.id);
+  assert.equal(words($("#inbox-bulk-archive")), "Archive 2 requests");
+  assert.equal(words($("#inbox-bulk-delete")), "Delete 2 requests");
+  // Deleting several asks first, naming how many; Cancel sends nothing.
+  const before = sent.length;
+  clicked = fire($("#inbox-bulk-delete"), "click");
+  await tick();
+  assert.equal(words($("#confirm-h")), "Delete 2 requests?");
+  confirm.close();
+  await clicked;
+  assert.equal(sent.length, before);
+  // Confirmed, it deletes them in one call; the one refused stays checked, with why.
+  bulk = agent({ [fresh.id]: `request ${fresh.id} isn't deleted: its proposal waits for your sign-off` });
+  await yes(fire($("#inbox-bulk-delete"), "click"), "Delete 2 requests?", "Delete 2 requests");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "delete", ids: [review.id, fresh.id] });
+  assert.equal(rowOf(review.id), null);
+  assert.deepEqual([...S.inboxState.checked], [fresh.id]);
+  assert.equal(words($("#inbox-bulk-said")), "Deleted 1 of 2 requests; 1 couldn't be.");
+  assert.deepEqual($("#inbox-bulk-list").children.map(words), [
+    "Review the passkey sign-in <b>before</b> Friday: deleted",
+    `No subject: not deleted: request ${fresh.id} isn't deleted: its proposal waits for your sign-off`,
+  ]);
+  // Its Undo is above the list, focused, as each delete's is, and lasts its whole window
+  // whatever the bar does next.
+  assert.equal(undoLine("#inbox-deleted-undo"), "Deleted 1 request: Undo brings it back for 10 minutes.");
+  assert.equal(document.activeElement, undoButton("#inbox-deleted-undo"));
+  assert.equal(undoButton("#inbox-bulk-undo"), null);
+  const deletedUndo = undoButton("#inbox-deleted-undo");
+  // Archive asks nothing; its Undo unarchives them.
+  bulk = agent();
+  await fire($("#inbox-bulk-archive"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "archive", ids: [fresh.id] });
+  assert.ok(archivedRows().includes(fresh.id));
+  assert.equal(undoLine("#inbox-bulk-undo"), "Archived 1 request: Undo brings it back for 10 minutes.");
+  assert.ok(deletedUndo.isConnected, "another bulk action leaves a delete's Undo");
+  await fire(undoButton("#inbox-bulk-undo"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "unarchive", ids: [fresh.id] });
+  assert.ok(listRows().includes(fresh.id));
+  await fire($("#inbox-bulk-clear"), "click");
+  assert.ok(deletedUndo.isConnected, "closing the bar leaves a delete's Undo");
+  await fire(deletedUndo, "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "undelete", ids: [review.id] });
+  assert.ok(listRows().includes(review.id));
+  assert.equal(document.activeElement, rowButton(review.id));
+  assert.equal(deletedUndo.isConnected, false);
+
+  // Archived rows have checkboxes too while their fold is open: the bar's Unarchive acts on the
+  // archived ones checked, the list's actions on the others, and Delete on all; its Undo
+  // archives them again. Closed, the fold's rows are no longer checked.
+  assert.ok(box(shelved.id), "an archived row has a checkbox");
+  assert.equal($("#inbox-bulk-unarchive").hidden, true);
+  await check(shelved.id);
+  await check(review.id);
+  assert.equal(words($("#inbox-bulk-count")), "2 of 6 shown selected");
+  assert.equal(words($("#inbox-bulk-unarchive")), "Unarchive 1 request");
+  assert.equal(words($("#inbox-bulk-archive")), "Archive 1 request");
+  assert.equal(words($("#inbox-bulk-delete")), "Delete 2 requests");
+  bulk = agent();
+  await fire($("#inbox-bulk-unarchive"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "unarchive", ids: [shelved.id] });
+  assert.ok(listRows().includes(shelved.id));
+  assert.deepEqual([...S.inboxState.checked], [review.id]);
+  assert.equal(undoLine("#inbox-bulk-undo"), "Unarchived 1 request: Undo brings it back for 10 minutes.");
+  await fire(undoButton("#inbox-bulk-undo"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "archive", ids: [shelved.id] });
+  assert.ok(archivedRows().includes(shelved.id));
+  await check(shelved.id);
+  fold.open = false;
+  await fire(fold, "toggle");
+  assert.deepEqual([...S.inboxState.checked], [review.id], "a closed fold's rows aren't checked");
+  fold.open = true;
+  await fire(fold, "toggle");
+  await fire($("#inbox-bulk-clear"), "click");
+
+  // Delete all of Archived asks first, naming how many, then sends the state, not IDs; a
+  // request refused stays, and the line under the Undo says why.
+  bulk = agent({ [shelved.id]: `request ${shelved.id} isn't deleted: a follow still follows it` });
+  await check(question.id);
+  await fire($("#inbox-bulk-archive"), "click");
+  await tick();
+  await fire($("#inbox-bulk-clear"), "click");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 2 archived");
+  await yes(fire($("#inbox-archived-delete"), "click"), "Delete all 2 archived requests?", "Delete all 2 archived");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "delete", state: "archived" });
+  assert.deepEqual(archivedRows(), [shelved.id]);
+  assert.equal(words($("#inbox-deleted-error")), `1 couldn't be deleted: Old planning thread: request ${shelved.id} isn't deleted: a follow still follows it.`);
+  assert.equal(undoLine("#inbox-deleted-undo"), "Deleted 1 archived request: Undo brings it back for 10 minutes.");
+  assert.equal(document.activeElement, undoButton("#inbox-deleted-undo"));
+  assert.equal(words($("#inbox-count")), "1 waiting · 1 draft to grade", "the deleted request's draft waits no more");
+  // Delete all done elsewhere: its button shows only while there are some.
+  bulk = agent();
+  await yes(fire($("#inbox-done-elsewhere-delete"), "click"), "Delete all 1 done elsewhere requests?", "Delete all 1 done elsewhere");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "delete", state: "done_elsewhere" });
+  assert.equal(rowOf(shipped.id), null);
+  assert.equal($("#inbox-done-elsewhere").hidden, true);
+  // While the Ignored chip lists the ignored ones with the rest, their fold hides, and Delete all
+  // ignored shows under the list instead.
+  const ignoredChip = (on) => {
+    if (on) sandbox.paneSectionState = () => ({ on: { state: ["ignored"] } });
+    else delete sandbox.paneSectionState;
+    vm.runInContext("renderInbox()", sandbox);
+  };
+  assert.equal($("#inbox-ignored-all").hidden, true);
+  ignoredChip(true);
+  assert.equal($("#inbox-ignored").hidden, true);
+  assert.equal($("#inbox-ignored-all").hidden, false);
+  assert.equal(words($("#inbox-ignored-all-delete")), "Delete all 1 ignored");
+  ignoredChip(false);
+  assert.equal($("#inbox-ignored-all").hidden, true);
+  assert.equal($("#inbox-ignored").hidden, false);
+  // Delete all of Ignored, whose Undo lasts as long as the agent says: gone after it.
+  bulk = agent({}, { undo_ms: 20 });
+  await yes(fire($("#inbox-ignored-delete"), "click"), "Delete all 1 ignored requests?", "Delete all 1 ignored");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "delete", state: "ignored" });
+  assert.equal($("#inbox-ignored").hidden, true);
+  assert.equal(words($("#inbox-deleted-error")), "");
+  assert.equal(undoLine("#inbox-deleted-undo"), "Deleted 1 ignored request: Undo brings it back for 1 second.");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(words($("#inbox-deleted-undo")).includes("ignored"), false, "its Undo goes once its time ends");
+  assert.equal($("#inbox-deleted-undo").querySelectorAll("[data-undo]").length, 2, "the others' stay");
+  assert.ok(document.activeElement.matches(".inbox-row-open"), "focus goes to the list's row");
+  assert.deepEqual(toasts, []);
+  // An Undo of more than one call takes (1,000) brings them back in calls of 1,000 at most; one
+  // refused stays in it, named, and Undo again sends only it.
+  sandbox.manyDeleted = Array.from({ length: 1001 }, (_, i) => `e${String(i).padStart(7, "0")}`);
+  const batches = [];
+  bulk = (body) => {
+    batches.push(body.ids);
+    const results = body.ids.map((id) => (id === "e0001000" && batches.length < 3 ? { id, ok: false, error: "its Undo window ended" } : { id, ok: true }));
+    return { body: { results } };
+  };
+  const many = vm.runInContext('inboxOfferDeleteUndo(manyDeleted, "Deleted 1001 requests")', sandbox);
+  await fire(many, "click");
+  await tick();
+  assert.deepEqual(batches.map((ids) => ids.length), [1000, 1]);
+  assert.deepEqual(batches[1], ["e0001000"]);
+  assert.equal(words(many.parentNode.querySelector(".form-error")), "1 couldn't be brought back: e0001000: its Undo window ended.");
+  await fire(many, "click");
+  await tick();
+  assert.deepEqual(batches.slice(2), [["e0001000"]]);
+  assert.equal(many.isConnected, false, "all back, the Undo goes");
+  // The other Undos' ten minutes would keep node running.
+  vm.runInContext("for (const offer of [...undoOffers.values()]) offer.end();", sandbox);
+  console.log("ok: a request's pane archives it into the Archived fold and unarchives it, and deletes it at once with an inline Undo as long as the agent's undo_ms; the bar archives and deletes the checked requests, asking before deleting several; Delete all empties Ignored, Archived or the done-elsewhere ones after asking; refusals show in the agent's words, and archived or deleted requests count nowhere");
+}
+
 const sections = {
   "done-elsewhere": doneElsewhere, "reading-pane": readingPane, groups, selection, paging, snooze: snoozing, states,
-  "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind,
+  "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind, page: inboxPage,
+  "archive-delete": archiveDelete,
 };
-(sections[process.argv[2]] ?? everything)().catch((err) => {
+const section = sections[process.argv[2]];
+// The Inbox reads only while its page shows (#3182, #3523): each section works on it open.
+if (section) $("#inbox-page").hidden = false;
+(section ?? everything)().catch((err) => {
   console.error(err);
   process.exit(1);
 });

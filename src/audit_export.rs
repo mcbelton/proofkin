@@ -228,6 +228,8 @@ fn asker(record: &AuditRecord) -> Asker<'_> {
         AuditRecord::InboxRun(_) => Asker::Owner,
         // One of the owner's Inbox handlers made a change, signed off or on its own (#2188).
         AuditRecord::InboxAct(_) => Asker::Owner,
+        // The owner deleted requests from their Inbox, or brought them back (#3523).
+        AuditRecord::InboxDelete(_) => Asker::Owner,
         AuditRecord::StandIn(_) => Asker::Nobody,
     }
 }

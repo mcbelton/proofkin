@@ -68,6 +68,60 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Archive requests: each leaves every other list and count, and `proofkin inbox list
+    /// --state archived` lists it, until you unarchive it or someone asks you directly again.
+    #[command(after_help = "\
+examples:
+  proofkin inbox archive 1a2b3c4d --profile alice
+  proofkin inbox archive 1a2b3c4d 5e6f7a8b --profile alice")]
+    Archive {
+        /// The requests' IDs, as `proofkin inbox list` shows them.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Unarchive requests: each goes back to the state it had when you archived it.
+    #[command(after_help = "\
+examples:
+  proofkin inbox unarchive 1a2b3c4d --profile alice")]
+    Unarchive {
+        /// The archived requests' IDs, as `proofkin inbox list --state archived` shows them.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Delete requests, or all the ignored, done-elsewhere or archived ones: each leaves every
+    /// list and count at once, and `proofkin inbox undelete` brings it back until its Undo
+    /// window ends, as the delete prints; after that it is gone for good, with its handlers'
+    /// runs, follows and answers. A request a handler's run or a follow still works on isn't
+    /// deleted, and says why. The audit log notes each delete by the requests' IDs only.
+    #[command(after_help = "\
+examples:
+  proofkin inbox delete 1a2b3c4d 5e6f7a8b --profile alice
+  proofkin inbox delete --state ignored --profile alice")]
+    Delete {
+        /// The requests' IDs, as `proofkin inbox list` shows them.
+        #[arg(required_unless_present = "state", conflicts_with = "state")]
+        ids: Vec<String>,
+        /// Delete all the requests in this state: ignored, done-elsewhere or archived.
+        #[arg(long, value_enum)]
+        state: Option<StateArg>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Undo deleting requests, until the delete's Undo window ends: each is back as it was.
+    #[command(after_help = "\
+examples:
+  proofkin inbox undelete 1a2b3c4d 5e6f7a8b --profile alice")]
+    Undelete {
+        /// The deleted requests' IDs, as `proofkin inbox delete` printed them.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// The Inbox's daily digest: what it would hold now, where it goes and where the last one
     /// went; or turn it on or off. It goes each morning through your sign-off notices
     /// (proofkin workiq notices mail|teams): by mail in full, in Teams only its counts.
@@ -710,6 +764,7 @@ pub(super) enum StateArg {
     Triaged,
     DoneElsewhere,
     Ignored,
+    Archived,
 }
 
 impl StateArg {
@@ -720,8 +775,28 @@ impl StateArg {
             Self::Triaged => State::Triaged,
             Self::DoneElsewhere => State::DoneElsewhere,
             Self::Ignored => State::Ignored,
+            Self::Archived => State::Archived,
         }
     }
+}
+
+/// Prints each of `each` done as `done` says it, and each refused, with why, on stderr; fails
+/// when any was refused.
+fn print_each(each: &inbox::Each, done: impl Fn(&str) -> String) -> Result<()> {
+    let mut refused = 0;
+    for (id, result) in each {
+        match result {
+            Ok(()) => println!("{}", done(id)),
+            Err(e) => {
+                refused += 1;
+                eprintln!("{e:#}");
+            }
+        }
+    }
+    if refused > 0 {
+        bail!("{refused} of {} requests refused", each.len());
+    }
+    Ok(())
 }
 
 /// `name`'s profile, refused if it is a digital worker's: the Inbox is its owner's alone.
@@ -852,6 +927,81 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 id.trim(),
                 inbox::triage::EVERY.as_secs() / 60
             );
+        }
+        InboxCommand::Archive { ids, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let ids: Vec<String> = ids.iter().map(|id| id.trim().to_owned()).collect();
+            let now = proofkin::runs::unix_now();
+            let each = Requests::update(&profile, |requests| Ok(requests.archive(&ids, now)))?;
+            print_each(&each, |id| {
+                format!(
+                    "request {id} is archived; unarchive it with: proofkin inbox unarchive {id} \
+                     --profile {}",
+                    profile.name
+                )
+            })?;
+        }
+        InboxCommand::Unarchive { ids, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let ids: Vec<String> = ids.iter().map(|id| id.trim().to_owned()).collect();
+            let (each, requests) = Requests::update(&profile, |requests| {
+                let each = requests.unarchive(&ids);
+                Ok((each, requests.clone()))
+            })?;
+            print_each(&each, |id| {
+                let state = requests
+                    .get(id)
+                    .map_or("gone", |request| view::state_name(request.state));
+                format!("request {id} is no longer archived: {state}")
+            })?;
+        }
+        InboxCommand::Delete {
+            ids,
+            state,
+            profile,
+        } => {
+            use proofkin::audit::{InboxDeleteEvent, InboxFrom};
+            let profile = owners_profile(&profile.name)?;
+            let now = proofkin::runs::unix_now();
+            let state = state.map(StateArg::state);
+            let each = match state {
+                Some(state) => inbox::requests::delete_in(&profile, state, now)?,
+                None => inbox::requests::delete(&profile, &ids, now)?,
+            };
+            let (deleted, from) = (InboxDeleteEvent::Deleted, InboxFrom::CommandLine);
+            inbox::requests::audit_deletes(&profile, deleted, from, state, &each);
+            if let Some(state) = state
+                && each.is_empty()
+            {
+                println!("no {} requests to delete", view::state_name(state));
+            }
+            let done: Vec<&str> = (each.iter())
+                .filter(|(_, result)| result.is_ok())
+                .map(|(id, _)| id.as_str())
+                .collect();
+            let undo = (!done.is_empty()).then(|| {
+                format!(
+                    "undo within {} minutes with: proofkin inbox undelete {} --profile {}",
+                    inbox::UNDO_MS / 60_000,
+                    done.join(" "),
+                    profile.name
+                )
+            });
+            let printed = print_each(&each, |id| format!("request {id} is deleted"));
+            if let Some(undo) = undo {
+                println!("{undo}");
+            }
+            printed?;
+        }
+        InboxCommand::Undelete { ids, profile } => {
+            use proofkin::audit::{InboxDeleteEvent, InboxFrom};
+            let profile = owners_profile(&profile.name)?;
+            let ids: Vec<String> = ids.iter().map(|id| id.trim().to_owned()).collect();
+            let now = proofkin::runs::unix_now();
+            let each = inbox::requests::undo_delete(&profile, &ids, now)?;
+            let (undone, from) = (InboxDeleteEvent::Undone, InboxFrom::CommandLine);
+            inbox::requests::audit_deletes(&profile, undone, from, None, &each);
+            print_each(&each, |id| format!("request {id} is back"))?;
         }
         InboxCommand::Digest {
             daily,

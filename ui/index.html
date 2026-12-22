@@ -153,10 +153,13 @@
   <aside class="setup-guide" id="setup-guide" aria-labelledby="setup-guide-h" hidden></aside>
 
   <div class="layout">
-    <div class="pane-tabs" id="pane-tabs" role="tablist" aria-label="Show">
-      <button type="button" role="tab" id="main-tab" data-pane="main" aria-controls="main" aria-selected="true">Conversation</button>
-      <button type="button" role="tab" id="tasks-pane-tab" data-pane="right" aria-controls="tasks-pane" aria-selected="false" tabindex="-1">Tasks</button>
-      <button type="button" role="tab" id="peers-pane-tab" data-pane="left" aria-controls="peers-pane" aria-selected="false" tabindex="-1">Peers</button>
+    <div class="pane-tabs-bar">
+      <div class="pane-tabs" id="pane-tabs" role="tablist" aria-label="Show">
+        <button type="button" role="tab" id="main-tab" data-pane="main" aria-controls="main" aria-selected="true">Conversation</button>
+        <button type="button" role="tab" id="tasks-pane-tab" data-pane="right" aria-controls="tasks-pane" aria-selected="false" tabindex="-1">Tasks</button>
+        <button type="button" role="tab" id="peers-pane-tab" data-pane="left" aria-controls="peers-pane" aria-selected="false" tabindex="-1">Peers</button>
+      </div>
+      <a class="pane-tabs-link" id="inbox-tab-open" href="#inbox" title="Open the Inbox, on a page of its own">Inbox</a>
     </div>
     <div class="layout-top">
     <aside class="sidebar pane" id="peers-pane" aria-label="Peers">
@@ -650,6 +653,7 @@
       <div class="pane-head">
         <span class="pane-title">Tasks</span>
         <span class="pane-counts" id="tasks-pane-counts"></span>
+        <a class="pane-inbox" id="tasks-pane-inbox" href="#inbox" title="Open the Inbox, on a page of its own">Inbox</a>
         <button type="button" class="pane-needs-you" id="tasks-pane-needs-you" aria-expanded="false" aria-controls="tasks-pane" title="Expand the tasks pane at what needs you" hidden><span id="tasks-pane-needs-you-count"></span><span class="visually-hidden">: show them</span></button>
         <span class="pane-actions">
           <button type="button" class="pane-btn" id="tasks-pane-max" aria-expanded="false" aria-controls="tasks-pane" aria-label="Maximize the tasks pane">
@@ -694,75 +698,7 @@
         <div class="task-filter-host" id="develop-after-filter-host" hidden></div>
         <ol class="task-list" id="develop-after-list"></ol>
       </section>
-      <section id="inbox-panel" class="inbox-panel" aria-labelledby="inbox-h" hidden>
-        <div class="card-head panel-head">
-          <h2 id="inbox-h" tabindex="-1">Inbox</h2>
-          <span class="count" id="inbox-count"></span>
-        </div>
-        <p class="muted small">What people asked you for, sorted by triage. Only your <a href="#settings/inbox">Inbox actions</a> act on a request.</p>
-        <details class="inbox-how" id="inbox-how">
-          <summary>How the Inbox works</summary>
-          <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
-        </details>
-        <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
-        <p class="muted small" id="inbox-loading" role="status"></p>
-        <p class="form-error pane-find-keep" id="inbox-error" role="alert"></p>
-        <p class="form-error pane-find-keep" id="inbox-sources-error" role="alert"></p>
-        <div class="inbox-retry pane-find-keep" id="inbox-retry-row" hidden>
-          <button type="button" class="btn small" id="inbox-retry" data-icon="refresh" title="Read the Inbox again, with what its sources answered at their last look">Retry</button>
-        </div>
-        <p class="small" id="inbox-triage-error" hidden></p>
-        <p class="muted small" id="inbox-empty" hidden>Nothing waits for you.</p>
-        <div class="task-filter-host" id="inbox-filter-host" hidden></div>
-        <div class="inbox-no-match pane-find-keep" id="inbox-no-match" hidden>
-          <p class="muted small" id="inbox-no-match-text">No request matches the filters or the find.</p>
-          <button type="button" class="btn small" id="inbox-clear-filters" title="Turn off the Inbox's filters and clear the find, to show every request again">Clear filters</button>
-        </div>
-        <div class="inbox-bulk" id="inbox-bulk" role="group" aria-label="Selected requests" hidden>
-          <p class="small inbox-bulk-count" id="inbox-bulk-count" role="status"></p>
-          <div class="task-actions">
-            <button type="button" class="btn small" id="inbox-bulk-snooze" title="Put the checked requests the list shows away until a time you choose, or until there's new activity: Undo brings them back">Snooze…</button>
-            <button type="button" class="btn small" id="inbox-bulk-ignore" title="Ignore the checked requests the list shows: each stays ignored until someone asks you directly again or you stop ignoring it">Ignore</button>
-            <button type="button" class="btn small" id="inbox-bulk-triage" data-icon="refresh" title="Have the checked requests the list shows triaged again at the agent's next look">Triage again</button>
-            <button type="button" class="btn small" id="inbox-bulk-clear">Clear selection</button>
-          </div>
-          <p class="form-error" id="inbox-bulk-error" role="alert"></p>
-          <div class="inbox-bulk-done" id="inbox-bulk-done" hidden>
-            <p class="small" id="inbox-bulk-said" role="status" tabindex="-1"></p>
-            <div id="inbox-bulk-undo"></div>
-            <details class="inbox-bulk-results" id="inbox-bulk-results">
-              <summary>Each request's result</summary>
-              <ul id="inbox-bulk-list"></ul>
-            </details>
-          </div>
-        </div>
-        <div class="inbox-fresh" id="inbox-fresh" role="status">
-          <button type="button" class="btn small" id="inbox-fresh-show" title="Add the requests that came in since the list was drawn, each in its place" hidden></button>
-        </div>
-        <div class="inbox-workspace" id="inbox-workspace">
-          <div class="inbox-rows" id="inbox-rows">
-            <ol class="task-list" id="inbox-list" aria-label="Requests"></ol>
-            <div class="inbox-more" id="inbox-more" hidden>
-              <p class="muted small" id="inbox-more-count"></p>
-              <button type="button" class="btn small" id="inbox-more-show" title="Add the next rows of the list under these">Show more</button>
-              <p class="form-error" id="inbox-more-error" role="alert"></p>
-            </div>
-            <details class="inbox-snoozed" id="inbox-snoozed" hidden>
-              <summary id="inbox-snoozed-summary">Snoozed</summary>
-              <ol class="task-list" id="inbox-snoozed-list" aria-label="Snoozed requests"></ol>
-            </details>
-            <details class="inbox-ignored" id="inbox-ignored" hidden>
-              <summary id="inbox-ignored-summary">Ignored</summary>
-              <ol class="task-list" id="inbox-ignored-list" aria-label="Ignored requests"></ol>
-            </details>
-          </div>
-        </div>
-        <section class="inbox-tallies" aria-labelledby="inbox-tallies-h">
-          <h3 id="inbox-tallies-h">How often triage was right</h3>
-          <p class="muted small">By your grades, per kind of request, for as long as the Inbox keeps them.</p>
-          <ul id="inbox-tallies"></ul>
-        </section>
-      </section>
+      <p class="inbox-line small" id="inbox-line" hidden><span id="inbox-line-text"></span> <a href="#inbox" id="inbox-line-open">Open the Inbox</a></p>
       <section id="ideas-panel" class="ideas-panel" aria-labelledby="ideas-h">
         <div class="card-head panel-head">
           <h2 id="ideas-h">From an idea</h2>
@@ -886,6 +822,114 @@
       </section>
     </section>
   </div>
+
+  <section class="inbox-page" id="inbox-page" aria-labelledby="inbox-h" hidden>
+    <div class="inbox-page-top">
+      <div class="inbox-page-title">
+        <h1 id="inbox-h" tabindex="-1">Inbox</h1>
+        <span class="count" id="inbox-count"></span>
+      </div>
+      <a class="btn small" id="inbox-close" href="#" data-icon="back">Back to the conversation</a>
+    </div>
+    <div class="pane-find inbox-find" id="inbox-find" role="search" aria-label="Find in the Inbox">
+      <label for="inbox-find-input">Find in the Inbox</label>
+      <input type="search" id="inbox-find-input" autocomplete="off" spellcheck="false" aria-keyshortcuts="/" aria-describedby="inbox-find-hint inbox-find-error">
+      <ul class="pane-find-chips" id="inbox-find-chips" aria-label="Qualifiers in the find" hidden></ul>
+      <p class="muted small" id="inbox-find-hint">Words and numbers, and <span class="mono">is:</span>, <span class="mono">peer:</span>, <span class="mono">repo:</span>, <span class="mono">model:</span> or <span class="mono">since:</span> (a day, or 3h, 2d, 1w), such as <span class="mono">is:waiting since:2d</span>. Escape clears it; <kbd>/</kbd> comes back to it.</p>
+      <p class="form-error" id="inbox-find-error" role="alert"></p>
+      <p class="visually-hidden" id="inbox-find-status" role="status"></p>
+    </div>
+    <p class="small" id="inbox-unavailable" hidden>This profile has no Inbox of its own: what people ask comes to its owner.</p>
+    <div id="inbox-panel" class="inbox-panel" hidden>
+      <p class="muted small">What people asked you for, sorted by triage. Only your <a href="#settings/inbox">Inbox actions</a> act on a request.</p>
+      <details class="inbox-how" id="inbox-how">
+        <summary>How the Inbox works</summary>
+        <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
+      </details>
+      <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+      <p class="muted small" id="inbox-loading" role="status"></p>
+      <p class="form-error pane-find-keep" id="inbox-error" role="alert"></p>
+      <p class="form-error pane-find-keep" id="inbox-sources-error" role="alert"></p>
+      <div class="inbox-retry pane-find-keep" id="inbox-retry-row" hidden>
+        <button type="button" class="btn small" id="inbox-retry" data-icon="refresh" title="Read the Inbox again, with what its sources answered at their last look">Retry</button>
+      </div>
+      <p class="small" id="inbox-triage-error" hidden></p>
+      <p class="muted small" id="inbox-empty" hidden>Nothing waits for you.</p>
+      <div class="task-filter-host" id="inbox-filter-host" hidden></div>
+      <div class="inbox-no-match pane-find-keep" id="inbox-no-match" hidden>
+        <p class="muted small" id="inbox-no-match-text">No request matches the filters or the find.</p>
+        <button type="button" class="btn small" id="inbox-clear-filters" title="Turn off the Inbox's filters and clear the find, to show every request again">Clear filters</button>
+      </div>
+      <div class="inbox-bulk" id="inbox-bulk" role="group" aria-label="Selected requests" hidden>
+        <p class="small inbox-bulk-count" id="inbox-bulk-count" role="status"></p>
+        <div class="task-actions">
+          <button type="button" class="btn small" id="inbox-bulk-snooze" title="Put the checked requests the list shows away until a time you choose, or until there's new activity: Undo brings them back">Snooze…</button>
+          <button type="button" class="btn small" id="inbox-bulk-ignore" title="Ignore the checked requests the list shows: each stays ignored until someone asks you directly again or you stop ignoring it">Ignore</button>
+          <button type="button" class="btn small" id="inbox-bulk-triage" data-icon="refresh" title="Have the checked requests the list shows triaged again at the agent's next look">Triage again</button>
+          <button type="button" class="btn small" id="inbox-bulk-archive" title="Put the checked requests the list shows away under Archived, out of every count, until you unarchive them or someone asks you directly again">Archive</button>
+          <button type="button" class="btn small" id="inbox-bulk-unarchive" title="Put the checked archived requests back in the list, each in the state it had" hidden>Unarchive</button>
+          <button type="button" class="btn small" id="inbox-bulk-delete" title="Delete the checked requests the list shows, with what they said: Undo brings them back for a while, then they are gone for good">Delete</button>
+          <button type="button" class="btn small" id="inbox-bulk-clear">Clear selection</button>
+        </div>
+        <p class="form-error" id="inbox-bulk-error" role="alert"></p>
+        <div class="inbox-bulk-done" id="inbox-bulk-done" hidden>
+          <p class="small" id="inbox-bulk-said" role="status" tabindex="-1"></p>
+          <div id="inbox-bulk-undo"></div>
+          <details class="inbox-bulk-results" id="inbox-bulk-results">
+            <summary>Each request's result</summary>
+            <ul id="inbox-bulk-list"></ul>
+          </details>
+        </div>
+      </div>
+      <div class="inbox-fresh" id="inbox-fresh" role="status">
+        <button type="button" class="btn small" id="inbox-fresh-show" title="Add the requests that came in since the list was drawn, each in its place" hidden></button>
+      </div>
+      <h2 class="visually-hidden" id="inbox-requests-h">Requests</h2>
+      <div class="inbox-workspace" id="inbox-workspace">
+        <div class="inbox-rows" id="inbox-rows">
+          <div class="inbox-deleted" id="inbox-deleted">
+            <div id="inbox-deleted-undo"></div>
+            <p class="form-error" id="inbox-deleted-error" role="alert"></p>
+          </div>
+          <ol class="task-list" id="inbox-list" aria-label="Requests"></ol>
+          <div class="inbox-more" id="inbox-more" hidden>
+            <p class="muted small" id="inbox-more-count"></p>
+            <button type="button" class="btn small" id="inbox-more-show" title="Add the next rows of the list under these">Show more</button>
+            <p class="form-error" id="inbox-more-error" role="alert"></p>
+          </div>
+          <div class="inbox-done-elsewhere task-actions" id="inbox-done-elsewhere" hidden>
+            <button type="button" class="btn small" id="inbox-done-elsewhere-delete" data-delete-state="done_elsewhere" title="Delete every request done elsewhere, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all done elsewhere</button>
+          </div>
+          <div class="inbox-ignored-all task-actions" id="inbox-ignored-all" hidden>
+            <button type="button" class="btn small" id="inbox-ignored-all-delete" data-delete-state="ignored" title="Delete every ignored request, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all ignored</button>
+          </div>
+          <details class="inbox-snoozed" id="inbox-snoozed" hidden>
+            <summary id="inbox-snoozed-summary">Snoozed</summary>
+            <ol class="task-list" id="inbox-snoozed-list" aria-label="Snoozed requests"></ol>
+          </details>
+          <details class="inbox-ignored" id="inbox-ignored" hidden>
+            <summary id="inbox-ignored-summary">Ignored</summary>
+            <ol class="task-list" id="inbox-ignored-list" aria-label="Ignored requests"></ol>
+            <div class="task-actions">
+              <button type="button" class="btn small" id="inbox-ignored-delete" data-delete-state="ignored" title="Delete every ignored request, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all ignored</button>
+            </div>
+          </details>
+          <details class="inbox-archived" id="inbox-archived" hidden>
+            <summary id="inbox-archived-summary">Archived</summary>
+            <ol class="task-list" id="inbox-archived-list" aria-label="Archived requests"></ol>
+            <div class="task-actions">
+              <button type="button" class="btn small" id="inbox-archived-delete" data-delete-state="archived" title="Delete every archived request, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all archived</button>
+            </div>
+          </details>
+        </div>
+      </div>
+      <section class="inbox-tallies" aria-labelledby="inbox-tallies-h">
+        <h2 id="inbox-tallies-h">How often triage was right</h2>
+        <p class="muted small">By your grades, per kind of request, for as long as the Inbox keeps them.</p>
+        <ul id="inbox-tallies"></ul>
+      </section>
+    </div>
+  </section>
 
   <section class="settings-page" id="settings" aria-labelledby="settings-title" hidden>
     <div class="settings-top">

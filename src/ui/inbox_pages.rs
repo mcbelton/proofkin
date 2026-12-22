@@ -5,7 +5,7 @@
 //!
 //! The filters, each a comma-separated list of the values it keeps:
 //!
-//! - `state`: `new`, `waiting`, `triaged`, `done_elsewhere`, `ignored`;
+//! - `state`: `new`, `waiting`, `triaged`, `done_elsewhere`, `ignored`, `archived`;
 //! - `snoozed`: `true`, the requests snoozed now, or `false`, the others (the whole answer
 //!   lists them apart);
 //! - `ask`: why the request is the owner's: `mention`, `review_request`, `direct_message`,
@@ -40,7 +40,14 @@ use super::versioned::Reading;
 pub(super) const FILTERS: [&str; 8] = [
     "state", "snoozed", "ask", "verdict", "kind", "repo", "source", "grade",
 ];
-const STATES: [&str; 5] = ["new", "waiting", "triaged", "done_elsewhere", "ignored"];
+const STATES: [&str; 6] = [
+    "new",
+    "waiting",
+    "triaged",
+    "done_elsewhere",
+    "ignored",
+    "archived",
+];
 const ASKS: [&str; 4] = ["mention", "review_request", "direct_message", "assignment"];
 const VERDICTS: [&str; 4] = ["act", "fyi", "none", "untriaged"];
 const SOURCES: [&str; 4] = ["teams", "mail", "github", "azure-boards"];

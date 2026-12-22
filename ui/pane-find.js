@@ -43,7 +43,6 @@ const PANE_FIND_PRIORITIES = ["urgent", "high", "normal", "low"];
 const PANE_FIND_SECTIONS = [
   { id: "approvals", heading: "approvals-h", lists: ["approvals-list"], label: "Waiting for your approval" },
   { id: "develop-after", heading: "develop-after-h", lists: ["develop-after-list"], label: "Waiting to start" },
-  { id: "inbox", heading: "inbox-h", lists: ["inbox-list"], label: "Inbox" },
   { id: "ideas", heading: "ideas-h", lists: ["ideas-list"], label: "From an idea" },
   { id: "tasks", heading: "tasks-h", lists: ["task-list"], label: "Tasks" },
   { id: "health", heading: "health-h", lists: ["monitor-list"], label: "Health" },
@@ -52,6 +51,12 @@ const PANE_FIND_SECTIONS = [
   { id: "schedules", heading: "schedules-h", lists: ["schedule-list"], label: "Schedules" },
   { id: "runs", heading: "runs-h", lists: ["runs-list"], label: "Evidence runs", server: true },
   { id: "audit", heading: "audit-h", lists: ["audit-list"], label: "Audit log", server: true },
+];
+
+/** The Inbox's page's one section (#3523), for its own find bar (#inbox-find): its list never
+ * folds (`fold: false`), as its own "No request matches" says so. */
+const INBOX_FIND_SECTIONS = [
+  { id: "inbox", heading: "inbox-h", lists: ["inbox-list"], label: "Inbox", fold: false },
 ];
 
 /** `value` as a since: time, in ms by `now`'s clock: a day (2025-01-31, from its local
@@ -356,31 +361,36 @@ function paneFindTag(node, record) {
   return node;
 }
 
-/** The find's query as `hash` gives it: null unless `hash` is the Tasks pane's address with q
- * (#tasks?q=…); "" for an empty q. */
-function paneFindFromHash(hash) {
+/** The find's query as `hash` gives it: null unless `hash` is pane `pane`'s address with q
+ * (#tasks?q=…, or the Inbox's page's #inbox?q=…); "" for an empty q. */
+function paneFindFromHash(hash, pane = "tasks") {
   const route = paneFilterRoute(hash);
-  return route && route.pane === "tasks" && route.params.has("q") ? route.params.get("q") : null;
+  return route && route.pane === pane && route.params.has("q") ? route.params.get("q") : null;
 }
 
-/** The address that shows `query`, from `hash`: q set (none for an empty query), every other
- * parameter kept as it was; an in-page link's (#plan-41) is the main page's. Null leaves the
- * address as it is: it is another page's (#settings/…), or it would not change. "" is the main
- * page again. */
-function paneFindHash(hash, query) {
+/** The address that shows `query` in pane `pane`, from `hash`: q set (none for an empty query),
+ * every other parameter kept as it was; an in-page link's (#plan-41) is the main page's. Null
+ * leaves the address as it is: it is another page's (#settings/…), or it would not change. ""
+ * is the main page again. The Inbox's page (#3523) sets only its own address. */
+function paneFindHash(hash, query, pane = "tasks") {
   const here = hash === "#" ? "" : hash ?? "";
-  const route = paneFilterBase(here, "tasks");
+  const route = paneFilterBase(here, pane);
   if (!route) return null;
   if (query.trim()) route.params.set("q", query);
   else route.params.delete("q");
   const params = route.params.toString();
-  const next = params ? `#tasks?${params}` : route.main ? "" : "#tasks";
+  const next = params ? `#${pane}?${params}` : route.main ? "" : `#${pane}`;
   return next === here ? null : next;
 }
 
 /** Where the browser keeps the find's query for `profile`. */
 function paneFindKey(profile) {
   return `proofkin-pane-find:${profile}`;
+}
+
+/** Where the browser keeps the Inbox's page's find query for `profile` (#3523). */
+function inboxFindKey(profile) {
+  return `proofkin-inbox-find:${profile}`;
 }
 
 /** The query kept in `storage` under `key`: "" when none is, or the browser refuses. */
@@ -411,10 +421,11 @@ function paneFindCount(shown, total) {
 }
 
 /** What the status line says of a find: "4 matches in 2 sections", or that nothing matches
- * `query`. */
-function paneFindStatus(query, matches, sections) {
-  if (!matches) return `Nothing in this pane matches “${query.trim()}”. Escape clears the find.`;
+ * `query`. A find of one place (`place`, "the Inbox") says "4 matches in the Inbox". */
+function paneFindStatus(query, matches, sections, place = null) {
+  if (!matches) return `Nothing in ${place ?? "this pane"} matches “${query.trim()}”. Escape clears the find.`;
   const m = `${matches} ${matches === 1 ? "match" : "matches"}`;
+  if (place) return `${m} in ${place}`;
   return `${m} in ${sections} ${sections === 1 ? "section" : "sections"}`;
 }
 
@@ -423,11 +434,16 @@ function paneFindStatus(query, matches, sections) {
  * (else the page's), now() (else Date.now), onChange(query), called after a person changes the
  * query (or the address does). refresh() finds again in every section, as a
  * section drawing its list makes it do by itself where the browser watches it
- * (MutationObserver). */
+ * (MutationObserver). Another page's find bar (the Inbox's, #3523) names its own: `prefix` (its
+ * elements' ids, "inbox-find"), `sections`, `pane` (its address, "inbox"), `keyOf(profile)`
+ * (where the browser keeps its query) and `place` (what its status line names, "the Inbox"). */
 function paneFind(options = {}) {
   const win = options.win ?? window;
   const doc = options.document ?? document;
-  const input = doc.getElementById("pane-find-input");
+  const prefix = options.prefix ?? "pane-find";
+  const sections = options.sections ?? PANE_FIND_SECTIONS;
+  const pane = options.pane ?? "tasks";
+  const input = doc.getElementById(`${prefix}-input`);
   if (!input) return null;
   const now = options.now ?? (() => Date.now());
   let storage = options.storage;
@@ -439,18 +455,18 @@ function paneFind(options = {}) {
       storage = null;
     }
   }
-  const key = paneFindKey(options.profile ?? paneFilterProfile(doc));
-  const error = doc.getElementById("pane-find-error");
-  const status = doc.getElementById("pane-find-status");
-  const nav = doc.getElementById("pane-find-sections");
-  const chips = doc.getElementById("pane-find-chips");
-  const linked = paneFindFromHash(win.location.hash);
+  const key = (options.keyOf ?? paneFindKey)(options.profile ?? paneFilterProfile(doc));
+  const error = doc.getElementById(`${prefix}-error`);
+  const status = doc.getElementById(`${prefix}-status`);
+  const nav = doc.getElementById(`${prefix}-sections`);
+  const chips = doc.getElementById(`${prefix}-chips`);
+  const linked = paneFindFromHash(win.location.hash, pane);
   let query = linked ?? paneFindLoad(storage, key);
   if (linked !== null) paneFindSave(storage, key, query);
   input.value = query;
 
   // One entry per section, made once and changed in place, so a focused link keeps its focus.
-  const entries = PANE_FIND_SECTIONS.map((s) => {
+  const entries = sections.map((s) => {
     const count = doc.createElement("span");
     count.className = "count";
     const link = doc.createElement("a");
@@ -602,7 +618,7 @@ function paneFind(options = {}) {
         }
       }
       const heading = doc.getElementById(e.s.heading);
-      const fold = e.s.fold ? doc.getElementById(e.s.fold) : heading?.closest("section");
+      const fold = e.s.fold === false ? null : e.s.fold ? doc.getElementById(e.s.fold) : heading?.closest("section");
       if (fold) folds.push([fold, hit]);
       const visible = active && total > 0 && sectionShown(heading);
       e.item.hidden = !visible;
@@ -635,7 +651,7 @@ function paneFind(options = {}) {
     if (error.textContent !== words) error.textContent = words;
     if (last.errors.length) input.setAttribute("aria-invalid", "true");
     else input.removeAttribute("aria-invalid");
-    const text = last.active ? paneFindStatus(query, last.matches, last.sections) : "";
+    const text = last.active ? paneFindStatus(query, last.matches, last.sections, options.place ?? null) : "";
     // A live update is said only once what it finds changed; a person's change always is.
     if (!force && text === said) return;
     force = false;
@@ -659,7 +675,7 @@ function paneFind(options = {}) {
 
   function change(next) {
     paneFindSave(storage, key, next);
-    const hash = paneFindHash(win.location.hash, next);
+    const hash = paneFindHash(win.location.hash, next, pane);
     if (hash !== null) {
       win.history.replaceState(null, "", hash === "" ? `${win.location.pathname}${win.location.search}` : hash);
     }
@@ -673,21 +689,22 @@ function paneFind(options = {}) {
     change("");
   });
   // / comes to the field from anywhere on the page, but in a text field (the composer, a form)
-  // or a dialog open over the page, where it is typed as it always is.
+  // or a dialog open over the page, where it is typed as it always is. Of the page's find bars,
+  // it comes to the one that shows (the Inbox's page hides the panes, #3523).
   doc.documentElement?.addEventListener("keydown", (e) => {
     if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
     const t = e.target;
     if (t?.isContentEditable || ["input", "textarea", "select"].includes(t?.localName)) return;
     if (doc.querySelector("dialog[open]")) return;
-    const field = doc.getElementById("pane-find-input");
-    if (!field) return;
+    const field = doc.getElementById(`${prefix}-input`);
+    if (!field || !paneFindShows(field)) return;
     e.preventDefault();
     field.focus();
     field.select?.();
   });
   // A link opened in this tab, or the address edited, sets the query.
   win.addEventListener("hashchange", () => {
-    const given = paneFindFromHash(win.location.hash);
+    const given = paneFindFromHash(win.location.hash, pane);
     if (given === null || given === query) return;
     paneFindSave(storage, key, given);
     show(given);
@@ -695,7 +712,7 @@ function paneFind(options = {}) {
   // A section drawing its list again finds again, so its new cards follow the query.
   if (typeof win.MutationObserver === "function") {
     const watch = new win.MutationObserver(() => find());
-    for (const s of PANE_FIND_SECTIONS) {
+    for (const s of sections) {
       for (const id of s.lists) {
         const list = doc.getElementById(id);
         if (list) watch.observe(list, { childList: true });
@@ -713,6 +730,14 @@ function paneFind(options = {}) {
   };
 }
 
+/** Whether `node` shows: neither it nor an element it is in is hidden. */
+function paneFindShows(node) {
+  for (let n = node; n; n = n.parentElement ?? n.parentNode) {
+    if (n.hidden === true) return false;
+  }
+  return true;
+}
+
 /** The page's find bar, once the page has loaded. */
 let paneFindOnPage = null;
 
@@ -726,6 +751,19 @@ function paneFindClear() {
   if (paneFindOnPage?.query) paneFindOnPage.set("");
 }
 
+/** The Inbox's page's find bar (#inbox-find, #3523), once the page has loaded. */
+let inboxFindOnPage = null;
+
+/** What the Inbox's find bar finds now: "" before it loads, or on a page without one. */
+function inboxFindQuery() {
+  return inboxFindOnPage?.query ?? "";
+}
+
+/** Clears the Inbox's find bar, as Escape does. */
+function inboxFindClear() {
+  if (inboxFindOnPage?.query) inboxFindOnPage.set("");
+}
+
 if (typeof document === "object" && typeof window === "object" && document.addEventListener) {
   document.addEventListener("DOMContentLoaded", () => {
     // Tasks groups its cards by what the find matches too: they are drawn again as it changes.
@@ -735,8 +773,14 @@ if (typeof document === "object" && typeof window === "object" && document.addEv
       onChange: () => {
         if (typeof renderTasks === "function") renderTasks();
         if (typeof panePagesFindChanged === "function") panePagesFindChanged();
-        // The Inbox pages the rows the find keeps, and a find that hides a checked request
-        // unchecks it (#2893).
+      },
+    });
+    // The Inbox pages the rows its find keeps, and a find that hides a checked request unchecks
+    // it (#2893).
+    inboxFindOnPage = paneFind({
+      prefix: "inbox-find", sections: INBOX_FIND_SECTIONS, pane: "inbox", keyOf: inboxFindKey,
+      place: "the Inbox",
+      onChange: () => {
         if (typeof renderInbox === "function") renderInbox();
       },
     });

@@ -179,7 +179,8 @@ test.describe("Stand-in Messages", () => {
         await expect(rows(page).locator(".badge")).toHaveText(skipped.map(() => "Skipped"));
         const answered = MESSAGES.filter((e) => e.decision === "answer").map((e) => e.id);
         await kind.selectOption("answer");
-        expect(await listed(page)).toEqual(answered.slice(0, 20));
+        // The list draws what it holds at once, then the agent's answer for the decision.
+        await expect.poll(() => listed(page)).toEqual(answered.slice(0, 20));
         await search.fill("zeppelin");
         await expect(page.locator("#standin-messages li.empty")).toHaveText("No message matches “zeppelin” with the decision picked.");
 

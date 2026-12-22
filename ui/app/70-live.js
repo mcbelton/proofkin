@@ -309,15 +309,17 @@ async function loadState() {
     releaseHeldEvents(s.seq);
     // A new state may or may not have new runs: they are read on Resume, not counted as waiting.
     const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
-    // The first view reads only what it shows (#3182): the Tasks pane's cards below its Inbox
-    // as they come into view, and the agent's settings once a page of them shows (settingRead).
+    // The first view reads only what it shows (#3182): the Tasks pane's cards as they come into
+    // view, the Inbox once its page shows (#3523), with only what Needs you lists of it before,
+    // and the agent's settings once a page of them shows (settingRead).
     await Promise.all([liveAudit(), runs, liveOps(), liveSchedules(), readSettings(), loadWorkers(),
       loadChats(), loadChatMemory(),
       typeof loadDevelop === "function" ? loadDevelop($("#develop-view")?.hidden === true) : null,
       typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
       typeof loadIdeas === "function" ? readShown("ideas", $("#ideas-panel"), loadIdeas, true) : null,
       typeof loadInbox === "function" ? loadInbox({ live: true }) : null,
-      typeof loadInboxHandlers === "function" ? readShown("inbox-handlers", $("#tasks-pane"), loadInboxHandlers) : null]);
+      typeof loadInboxAsked === "function" ? loadInboxAsked() : null,
+      typeof loadInboxHandlers === "function" ? readShown("inbox-handlers", $("#inbox-page"), loadInboxHandlers) : null]);
   } finally {
     endLoad(load);
   }
@@ -707,6 +709,8 @@ function applyEvent(msg) {
       renderNeedsYou();
     }
     onCollectionEvent(msg);
+    // While the Inbox's page is closed, Needs you reads what waits on you itself (#3523).
+    if (msg.collection === "inbox" && typeof loadInboxAsked === "function") loadInboxAsked();
   }
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
   else if (msg.type === "approvals") {

@@ -1089,8 +1089,9 @@ function startApply(hash, focus = true) {
   if (open && typeof readsShown === "function") readsShown();
   const main = document.querySelector(".layout");
   if (open && main) main.hidden = true;
-  // Settings shows the main page again on its own; leaving for it keeps it hidden.
-  else if (was && main && !hash.startsWith("#settings")) main.hidden = false;
+  // Settings shows the main page again on its own, and the Inbox's page (#3523) hides it:
+  // leaving for either leaves it to them.
+  else if (was && main && !hash.startsWith("#settings") && !/^#inbox(?:[/?]|$)/.test(hash)) main.hidden = false;
   if (open) opener.setAttribute("aria-current", "page");
   else opener.removeAttribute("aria-current");
   // Only the page, shown, reads the steps (startLoad below, then its poll and live events).

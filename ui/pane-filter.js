@@ -119,21 +119,26 @@ function paneFilterRoute(hash) {
 
 /** Whether `hash` is another page's address, which the sections leave alone: Settings
  * (#settings, #settings/<section>), Get started (#start), the plan editor (#plan/edit/<view>),
- * or a sign-in link (#t=…). */
+ * the Inbox (#inbox, #inbox?…, #inbox/<request>, #3523), or a sign-in link (#t=…). */
 function paneFilterElsewhere(hash) {
   const h = hash ?? "";
   return /^#settings(?:\/|$)/.test(h) || h === "#start" || /^#plan\/edit(?:\/|$)/.test(h)
-    || new URLSearchParams(h.slice(1)).has("t");
+    || /^#inbox(?:[/?]|$)/.test(h) || new URLSearchParams(h.slice(1)).has("t");
 }
+
+/** The panes that are pages of their own (#3523): their sections set only their page's address,
+ * never the main page's, which would open the page. */
+const PANE_FILTER_PAGES = new Set(["inbox"]);
 
 /** The address `hash` as pane `pane`'s, to set its parameters in: { pane, params, main }. The
  * main page's ("", "#", or an in-page link's such as #plan-41) is the pane's without any
- * (`main`); null for another page's (paneFilterElsewhere) or another pane's (#runs?a=1). */
+ * (`main`); null for another page's (paneFilterElsewhere) or another pane's (#runs?a=1). A page
+ * with sections of its own (the Inbox's, #inbox?…) is their pane's, and only its address is. */
 function paneFilterBase(hash, pane) {
   const here = hash === "#" ? "" : hash ?? "";
-  if (paneFilterElsewhere(here)) return null;
   const route = paneFilterRoute(here);
   if (route?.pane === pane) return { ...route, main: false };
+  if (paneFilterElsewhere(here) || PANE_FILTER_PAGES.has(pane)) return null;
   return here.includes("?") ? null : { pane, params: new URLSearchParams(), main: true };
 }
 
