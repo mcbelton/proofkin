@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadApp, slice } = require("./app-loader.cjs");
+const { loadApp, plainReconcile, slice } = require("./app-loader.cjs");
 
 const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
 const cards = slice("function availabilityNotice(", "function resolvedRefusal(");
@@ -19,6 +19,7 @@ const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": tr
 const state = { peers: [], trusted: [], tasks: [] };
 const { renderPeers, peerPausePending } = vm.runInContext(`${menu};${cards};({ renderPeers, peerPausePending })`, Object.assign(loadApp({}), {
   state,
+  reconcileList: plainReconcile,
   $: (sel) => elements[sel],
   el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }),
   avatar: () => null,

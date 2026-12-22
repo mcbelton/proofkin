@@ -2661,10 +2661,11 @@ fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
 
 /// Issue #3182: the web UI's strict first-view load budget (a boss just started answers the
 /// first view's GETs within 1.5 s in all) runs in ci's `latency` job, after the chat memory's
-/// gate, with node set up: the ui target's two load budget tests, by their shared name, one at
-/// a time, in a release build, with PROOFKIN_STRICT_LOAD_BUDGET set, the flag without which
-/// they hold the time only to a 10 s ceiling. Nothing else sets the flag, neither another job
-/// of any workflow nor the claims gate, its nextest profile or cargo's config, so the test
+/// gate, with node set up: the ui target's two load budget tests, by their shared name, and a
+/// Tasks progress event's draw (#3184), one at a time, in a release build, with
+/// PROOFKIN_STRICT_LOAD_BUDGET set, the flag without which they hold the time only to a
+/// ceiling. Nothing else sets the flag, neither another job of any workflow nor the claims
+/// gate, its nextest profile or cargo's config, so the test
 /// job's run of the whole suite, a debug build among other tests' processes, never holds them
 /// to the strict budget; their request and byte budgets hold everywhere.
 #[test]
@@ -2687,14 +2688,19 @@ fn the_strict_load_budget_runs_alone_in_a_release_build_in_the_latency_job() {
         step.starts_with(&format!("        env:\n          {FLAG}: \"1\"\n")),
         "{step}"
     );
-    let run = "\n        run: cargo test --release --locked --test ui \
-               the_first_view_keeps_its_load_budget -- --nocapture --test-threads=1\n";
+    let run = "\n        run: cargo test --release --locked --test ui -- \
+               the_first_view_keeps_its_load_budget a_tasks_progress_event_redraws_only_its_card \
+               --nocapture --test-threads=1\n";
     assert!(step.contains(run), "{run:?} in {step}");
 
-    // The tests it names are the load budget's, which hold the strict budget only with the flag.
+    // The tests it names are the load budget's and a Tasks progress event's draw (#3184), which
+    // hold the strict budget only with the flag.
     let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
-    for scale in ["todays_volume", "ten_times_todays_volume"] {
-        let name = format!("the_first_view_keeps_its_load_budget_at_{scale}");
+    let names = ["todays_volume", "ten_times_todays_volume"]
+        .map(|scale| format!("the_first_view_keeps_its_load_budget_at_{scale}"));
+    let draw =
+        "a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume".to_string();
+    for name in names.iter().chain([&draw]) {
         assert!(
             ui.contains(&format!("\nasync fn {name}() {{\n")),
             "tests/ui.rs has no test {name}"

@@ -251,6 +251,8 @@ function needsYouShowPane() {
   if (typeof setLayout === "function" && typeof paneLayout !== "undefined" && paneLayout.right.collapsed) {
     setLayout(layoutToggle(paneLayout, "right"));
   }
+  // The strip put off while the pane was collapsed is drawn now (#3184).
+  if (typeof drawPutOff === "function") drawPutOff($("#needs-you"));
   // If only the unread Inbox needs attention, neither heading is visible yet.
   needsYouShowPane.waiting = $("#needs-you")?.hidden;
   const target = needsYouShowPane.waiting ? $("#tasks-pane-toggle") : $("#needs-you-h");
@@ -323,20 +325,88 @@ function renderNeedsYou() {
   }
   if (!changed) return;
   renderNeedsYou.said = said;
+  // The strip is in the tasks pane: collapsed, or the page in the background, it is drawn once
+  // it shows again, with the latest (#3184), while the count on the pane's head changes above.
+  if (typeof deferWhileHidden === "function") {
+    if (deferWhileHidden(strip, () => needsYouDrawStrip(items, total), needsYouStripShows)) return;
+  }
+  needsYouDrawStrip(items, total);
+}
+
+/** Whether the Needs you strip may be drawn now (#3184): its pane shows, and isn't collapsed
+ * (a phone shows its one pane whole), and the page isn't in the background. Asked of the pane,
+ * as the strip is hidden while nothing waits on the owner. */
+function needsYouStripShows(strip) {
+  const pane = strip.parentNode;
+  if (!pane || !sectionShows(pane) || pageHidden()) return false;
+  return !(pane.matches?.(".pane[data-collapsed]") && !phoneLayout());
+}
+
+/** How many of the folded items the fold draws at a time, with Show more for the next (#3184). */
+function needsYouFoldPage() {
+  return 25;
+}
+
+/** The rows of `items` drawn into list `list` by their keys (#3184): a row whose item says the
+ * same is kept as it is, so a change to one item draws no other row. With `page`, a page at a
+ * time with Show more (windowList). */
+function needsYouRows(list, items, page = 0) {
+  const day = stampDay();
+  const rows = keyedRows(needsYouRow, (item) => JSON.stringify([item, day]));
+  const options = { key: (item) => item.key, ...rows };
+  if (page) windowList(list, items, { ...options, page, noun: "items", focusRow: (row) => row.querySelector("[data-needs-you-go]")?.focus() });
+  else reconcileList(list, items, options);
+}
+
+/** Draws the Needs you strip with `items`, `total` in all (renderNeedsYou). Each row is kept by
+ * its item's key and drawn again only once its item changed (#3184); past five, the rest fold
+ * under "N more", whose list is drawn a page at a time, and only while it is open. A button
+ * that had focus keeps it. */
+function needsYouDrawStrip(items, total) {
+  const strip = $("#needs-you");
   strip.hidden = !items.length;
-  $("#needs-you-h").textContent = statusCounted("needs_you", total);
+  const head = statusCounted("needs_you", total);
+  if ($("#needs-you-h").textContent !== head) $("#needs-you-h").textContent = head;
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset?.needsYouGo : null;
   const first = needsYouShownAtFirst();
   const more = items.slice(first);
-  const fold = more.length ? el("details", {
-    class: "needs-you-more", open: Boolean(renderNeedsYou.moreOpen),
-    ontoggle: (e) => { renderNeedsYou.moreOpen = e.currentTarget.open; },
-  }, el("summary", { text: `${more.length} more` }), el("ol", { class: "needs-you-list" }, ...more.map(needsYouRow))) : null;
-  $("#needs-you-list").replaceChildren(...items.slice(0, first).map(needsYouRow));
-  $("#needs-you-fold").replaceChildren(...(fold ? [fold] : []));
-  if (focused) [...strip.querySelectorAll("[data-needs-you-go]")].find((b) => b.dataset.needsYouGo === focused)?.focus();
+  needsYouRows($("#needs-you-list"), items.slice(0, first));
+  needsYouDrawFold(more);
+  if (focused && !strip.contains(document.activeElement)) {
+    [...strip.querySelectorAll("[data-needs-you-go]")].find((b) => b.dataset.needsYouGo === focused)?.focus();
+  }
   if (needsYouShowPane.waiting && !strip.hidden) {
     needsYouShowPane.waiting = false;
     if (document.activeElement === $("#tasks-pane-toggle")) $("#needs-you-h").focus();
   }
+}
+
+/** The fold under the strip's first items with `more`, the rest: kept from draw to draw, so it
+ * stays open or closed as the owner left it; none while nothing is left to fold. Its list is
+ * drawn while it is open, else once it opens (#3184). */
+function needsYouDrawFold(more) {
+  const holder = $("#needs-you-fold");
+  let fold = holder.querySelector("details.needs-you-more");
+  if (!more.length) {
+    if (fold) holder.replaceChildren();
+    return;
+  }
+  if (!fold) {
+    const list = el("ol", { class: "needs-you-list", id: "needs-you-more-list" });
+    fold = el("details", {
+      class: "needs-you-more", open: Boolean(renderNeedsYou.moreOpen),
+      ontoggle: (e) => {
+        renderNeedsYou.moreOpen = e.currentTarget.open;
+        if (e.currentTarget.open && typeof drawPutOff === "function") drawPutOff(list);
+      },
+    }, el("summary", {}), list);
+    holder.replaceChildren(fold);
+  }
+  const summary = fold.querySelector("summary");
+  const words = `${more.length} more`;
+  if (summary.textContent !== words) summary.textContent = words;
+  const list = fold.querySelector("ol");
+  const draw = () => needsYouRows(list, more, needsYouFoldPage());
+  if (typeof deferWhileHidden === "function" && deferWhileHidden(list, draw)) return;
+  draw();
 }

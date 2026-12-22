@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadApp, slice } = require("./app-loader.cjs");
+const { loadApp, plainReconcile, slice } = require("./app-loader.cjs");
 
 const menu = fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8");
 const cards = slice("const peerUpgradePending =", "function resolvedRefusal(");
@@ -24,6 +24,7 @@ const posted = [];
 let confirmed = false;
 const context = Object.assign(loadApp({}), {
   state,
+  reconcileList: plainReconcile,
   $: (sel) => elements[sel],
   el: (tag, attrs, ...children) => ({
     tag, attrs, children: children.flat().filter((c) => c != null && c !== false),

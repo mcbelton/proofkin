@@ -85,7 +85,7 @@ function promptNode(t) {
   if (!long) return text;
   const open = expandedPrompts.has(t.id);
   text.classList.toggle("clamped", !open);
-  const more = el("button", { type: "button", class: "btn small link", "aria-expanded": String(open) },
+  const more = el("button", { type: "button", class: "btn small link", "aria-expanded": String(open), "data-focus": `prompt:${t.id}` },
     open ? "Show less" : "Show all");
   const setOpen = (on) => {
     text.classList.toggle("clamped", !on);
@@ -1398,7 +1398,7 @@ function taskDetailsNode(t, title) {
     const count = t.counts?.[`${word}s`];
     if (count) parts.push(nOf(count, word));
   }
-  const summary = el("summary", { text: parts.join(" · ") });
+  const summary = el("summary", { text: parts.join(" · "), "data-focus": `details:${t.id}` });
   const body = el("div");
   const details = el("details", { class: "task-details", open: opened.has(t.id) }, summary, body);
   const draw = (entry) => {
@@ -1618,7 +1618,7 @@ function taskNode(t, planGoing = false) {
   if (addressNode) node.append(addressNode);
   if (paused && t.plan && !t.for_peer) {
     node.append(el("button", {
-      "data-icon": "run",
+      "data-icon": "run", "data-focus": `resume:${t.id}`,
       type: "button", class: "btn small", title: "Resume this plan on another peer or squad",
       onclick: (event) => resumeWaitingStep(t, event.currentTarget),
     }, "Resume…"));
@@ -1703,14 +1703,14 @@ function taskNode(t, planGoing = false) {
   // A plan's steps are cancelled, and open their evidence run, from the plan.
   if (!t.plan && t.status === "running") {
     node.append(el("button", {
-      type: "button", class: "btn small", "aria-label": `Cancel task #${t.id}`,
+      type: "button", class: "btn small", "aria-label": `Cancel task #${t.id}`, "data-focus": `cancel:${t.id}`,
       onclick: (e) => cancelTask(t, e.currentTarget),
     }, icon(ICONS.stop), "Cancel"));
   }
   if (!t.plan && t.run) {
     node.append(el("div", { class: "task-actions" },
       el("button", {
-        type: "button", class: "btn small", "aria-label": `Open the evidence run of task #${t.id}`,
+        type: "button", class: "btn small", "aria-label": `Open the evidence run of task #${t.id}`, "data-focus": `run:${t.id}`,
         onclick: () => openRun(t.run),
       }, "Evidence run")));
   }
@@ -1747,14 +1747,15 @@ function appendTaskResult(node, t, title) {
     const open = openResults.has(t.id) ? openResults.get(t.id) : true;
     const heading = t.redo ? "Earlier result" : t.status === "failed" ? "Error" : "Result";
     const details = el("details", { open: open || undefined },
-      el("summary", { text: heading }),
+      el("summary", { text: heading, "data-focus": `result:${t.id}` }),
       resultContent(t, `${heading} of ${title}`),
       el("div", { class: "task-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Open the ${heading.toLowerCase()} of ${title} in a large view`,
+          "data-focus": `result-open:${t.id}`,
           onclick: (e) => openResultView(t, heading, title, e.currentTarget),
         }, icon(ICONS.expand), "Open"),
-        el("button", { type: "button", class: "btn small", onclick: () => copy(t.output, t.redo ? heading : "Result") }, icon(ICONS.copy), "Copy")));
+        el("button", { type: "button", class: "btn small", "data-focus": `result-copy:${t.id}`, onclick: () => copy(t.output, t.redo ? heading : "Result") }, icon(ICONS.copy), "Copy")));
     details.addEventListener("toggle", () => openResults.set(t.id, details.open));
     node.append(details);
   }
@@ -1900,7 +1901,7 @@ function planNode(planId, steps, plans = null) {
           title: s.approval_wait ? chipText : detail || s.title || s.prompt,
           "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
           onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
-        }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
+        }, el("span", { class: "mono", text: s.step }),
         // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
         " ", el("span", { class: "chip-who", text: s.target }),
         chipText ? [" ", el("span", { class: "chip-review", text: chipText })] : null);
@@ -1933,7 +1934,7 @@ function planNode(planId, steps, plans = null) {
     priority.badge ?? null,
     el("span", { class: "head-actions" },
       ...planIssueLinks(steps),
-      runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", onclick: () => openRun(runId) }, "Evidence run") : null,
+      runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", "data-focus": `plan-run:${planId}`, onclick: () => openRun(runId) }, "Evidence run") : null,
       el("button", {
         "data-icon": "plans",
         type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
@@ -1948,13 +1949,23 @@ function planNode(planId, steps, plans = null) {
       active && !lead && typeof stepMovable === "function" && steps.some(stepMovable)
         ? movePlanButton(planId, steps) : null,
       active && !lead ? el("button", {
-        type: "button", class: "btn small", "aria-label": `Cancel plan ${planId}`, onclick: (e) => cancelTask(active, e.currentTarget),
+        type: "button", class: "btn small", "aria-label": `Cancel plan ${planId}`, "data-focus": `plan-cancel:${planId}`, onclick: (e) => cancelTask(active, e.currentTarget),
       }, icon(ICONS.stop), "Cancel plan") : null));
   const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
+  // Closed, its steps are drawn as it opens (#3184), but while the find looks through them.
+  const stepList = () => el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended)));
+  let stepsDrawn = open || (typeof taskGroupsFindOn === "function" && taskGroupsFindOn());
   const details = el("details", { class: "plan-steps", open: open || undefined },
-    el("summary", { text: `Steps (${steps.length})` }),
-    el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended))));
-  details.addEventListener("toggle", () => openPlans.set(planId, details.open));
+    el("summary", { text: `Steps (${steps.length})`, "data-focus": `plan-steps:${planId}` }), stepsDrawn ? stepList() : null);
+  details.drawSteps = () => {
+    if (stepsDrawn) return;
+    stepsDrawn = true;
+    details.append(stepList());
+  };
+  details.addEventListener("toggle", () => {
+    openPlans.set(planId, details.open);
+    if (details.open) details.drawSteps();
+  });
   // Its resumes, inside it: a second resume inside the first.
   const children = fam?.children.length ? el("ol", {
     class: "plan-children", "aria-label": `Runs that resume ${child ? `plan ${planId}` : "this plan"}`,
@@ -2689,7 +2700,16 @@ function initMoveDialog() {
   });
 }
 
-function renderTasks() {
+/** Draws Tasks, and what follows its tasks elsewhere on the page. With `rows` (a live update of
+ * some tasks, #3184), only the cards of the items whose tasks changed are made again: the
+ * others stay the same elements. Without it, anything a card shows may have changed, and every
+ * card drawn is made again. */
+function renderTasks(options = {}) {
+  if (options?.rows !== true) {
+    taskCards().epoch += 1;
+    // A task changed in place (its retry cancelled, say) may change group too (ui/task-groups.js).
+    if (typeof taskGroupItems === "function") taskGroupItems.made = null;
+  }
   const opened = openTaskDetails();
   if (opened.size) {
     const kept = new Set(state.tasks.map((t) => t.id));
@@ -2722,49 +2742,125 @@ function renderTasks() {
 }
 
 /** The Tasks list: each plan's card and each task's, through its groups, filters and find, with
- * what is picked to clear. Drawn while it shows, else once it shows again (#2332). */
+ * what is picked to clear. Drawn while it shows, else once it shows again (#2332). A card whose
+ * item didn't change since it was made, nor anything else (taskCards' epoch), is kept: the list
+ * keeps its elements, its focus and its scroll (#3184). */
 function drawTaskList() {
   const list = $("#task-list");
-  if (deferWhileHidden(list, drawTaskList)) return;
-  // Its checkbox keeps focus when the list is drawn again (it is, on every update), and so
-  // does a group's toggle.
+  // A find with no match among the cards drawn folds Tasks to its heading: drawn, with every
+  // card the find reads, it shows the matches drawn only now (#3184).
+  const shows = (node) => {
+    if (paneShows(node)) return true;
+    const fold = node.closest?.(".pane-find-folded");
+    return Boolean(fold) && paneShows(fold);
+  };
+  if (deferWhileHidden(list, drawTaskList, shows)) return;
+  // A group's toggle keeps the focus when the list is drawn again, as a card's checkbox does.
   const focusedPick = taskClearFocused(list);
   const focusedGroup = typeof taskGroupsFocused === "function" ? taskGroupsFocused(list) : null;
-  list.replaceChildren();
   if (!state.tasks.length) {
-    list.append(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
+    list.replaceChildren(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
   }
   // A plan's steps together, and the runs that resume it inside its card, where the family's
   // newest step is (ui/plan-family.js).
   const plans = planFamilies(state.tasks, state.runLinks ?? []);
-  // Each card carries what the pane's find bar (ui/pane-find.js) reads of it.
+  // Each card carries what the pane's find bar (ui/pane-find.js) reads of it, and its checkbox
+  // to clear it once finished (ui/task-clear.js).
+  const clearable = new Map(taskClearItems(state.tasks).map((i) => [i.key, i]));
+  // What was picked and is no longer finished, or gone, is no longer picked.
+  for (const key of [...taskClearPicked]) if (!clearable.has(key)) taskClearPicked.delete(key);
   const found = (node, record) => (typeof paneFindTag === "function" ? paneFindTag(node, record()) : node);
-  const taskCard = (t) => found(taskNode(t), () => paneFindTaskRecord(t));
-  const planCard = (root) => found(planNode(root, plans.get(root).steps, plans), () => paneFindPlanRecord(plans, root));
+  const card = (key, steps, links, make) => {
+    const node = taskCardKept(key, steps, links, make);
+    taskClearMarkCard(node, clearable.get(key));
+    return node;
+  };
+  const taskCard = (t) => card(`task:${t.id}`, [t], "", () => found(taskNode(t), () => paneFindTaskRecord(t)));
+  const planCard = (root, steps = planFamilyMembers(plans, root).flatMap((id) => plans.get(id).steps)) => card(
+    `plan:${root}`, steps, taskCardLinks(plans, root),
+    () => found(planNode(root, plans.get(root).steps, plans), () => paneFindPlanRecord(plans, root)));
   // By status, through the section's filters, sort and the find (ui/task-groups.js).
   const grouped = typeof taskGroupsDraw === "function"
-    ? taskGroupsDraw(list, state.tasks, state.runLinks ?? [], (item) => (item.kind === "task" ? taskCard(item.task) : planCard(item.id)), focusedGroup)
+    ? taskGroupsDraw(list, state.tasks, state.runLinks ?? [], (item) => (item.kind === "task" ? taskCard(item.task) : planCard(item.id, item.steps)), focusedGroup)
     : null;
-  if (!grouped) {
+  if (!grouped && state.tasks.length) {
     // Newest first.
+    const items = [];
     const shown = new Set();
     for (const t of [...state.tasks].reverse()) {
-      if (t.plan == null) list.append(taskCard(t));
+      if (t.plan == null) items.push({ key: `task:${t.id}`, task: t });
       else {
         const root = plans.get(t.plan).root;
         if (shown.has(root)) continue;
         shown.add(root);
-        list.append(planCard(root));
+        items.push({ key: `plan:${root}`, root });
       }
     }
+    const cardOf = (item) => (item.task ? taskCard(item.task) : planCard(item.root));
+    reconcileList(list, items, { key: (item) => item.key, create: cardOf, update: (_, item) => cardOf(item) });
   }
+  taskCardsPrune(state.tasks, plans);
+  // The checkbox that had the focus has it again, its card now on the page, wherever it moved.
+  taskClearRefocus(list, focusedPick);
   // Select failed and Clear finished act on the cards shown.
   renderTaskClearHead(state.tasks, grouped?.shown ?? null);
-  // Finished plans and tasks can be picked to clear (ui/task-clear.js).
-  taskClearPrune(taskClearPicked, state.tasks);
-  taskClearMark(grouped?.cards ?? list, state.tasks, focusedPick);
   renderTaskClearBar();
+  // The find reads the cards inside the groups, drawn again without a change to the list's own
+  // children (which its watch sees): it finds again, so they follow the query.
+  if (typeof paneFindRefresh === "function") paneFindRefresh();
+}
+
+/** The cards Tasks made, by key (task:ID, plan:ID): { epoch, steps, links, node } each, with
+ * the tasks and the links to other plans each was made from; `epoch` changes as renderTasks
+ * draws the whole list again (#3184). */
+function taskCards() {
+  taskCards.state ??= { epoch: 0, byKey: new Map() };
+  return taskCards.state;
+}
+
+/** Card `key`'s node: the one made before while nothing else changed since, its tasks (`steps`)
+ * say the same, the same objects or ones alike, and so does the clock it reads (taskCardClock);
+ * else made by `make()` and kept. */
+function taskCardKept(key, steps, links, make) {
+  const cards = taskCards();
+  const was = cards.byKey.get(key);
+  const clock = taskCardClock(steps);
+  if (was && was.epoch === cards.epoch && was.links === links && was.clock === clock && was.steps.length === steps.length
+    && was.steps.every((s, i) => s === steps[i] || JSON.stringify(s) === JSON.stringify(steps[i]))) {
+    was.steps = steps;
+    return was.node;
+  }
+  const node = make();
+  cards.byKey.set(key, { epoch: cards.epoch, steps, links, clock, node });
+  return node;
+}
+
+/** What of the clock a card of `steps` shows, beyond the times the page's timer changes in place:
+ * the day stamp() says its times from, and, while a peer reviews or approves its pull request,
+ * the minute its "reviewing, 3 min" line counts to. */
+function taskCardClock(steps) {
+  const counting = (list, states) => (list ?? []).some((x) => states.includes(x.state));
+  const ticking = steps.some((s) => s.status === "running" && s.pull_request
+    && (counting(s.progress?.peer_reviews, ["reviewing"]) || counting(s.progress?.peer_approvals, ["reviewing", "waiting_owner"])));
+  return ticking ? `${stampDay()} ${Math.floor(Date.now() / 60000)}` : stampDay();
+}
+
+/** What plan `root`'s card says of the runs that its family builds on or that build on it, and
+ * of those plans' state ("Continued in plan 91 · running", and whether Resume… asks first):
+ * those change with other plans' tasks. */
+function taskCardLinks(plans, root) {
+  return JSON.stringify(planFamilyMembers(plans, root).map((id) => {
+    const p = plans.get(id);
+    const continued = typeof planFamilyContinued === "function" ? planFamilyContinued(p, plans).map((c) => c.text) : null;
+    return [p.buildsOn, p.continuedIn, continued, p.automatic, p.how];
+  }));
+}
+
+/** Forgets the cards of what `tasks` (with their `plans`) no longer have. */
+function taskCardsPrune(tasks, plans) {
+  const keys = new Set(tasks.map((t) => (t.plan == null ? `task:${t.id}` : `plan:${plans.get(t.plan).root}`)));
+  for (const key of taskCards().byKey.keys()) if (!keys.has(key)) taskCards().byKey.delete(key);
 }
 
 // ---------- a plan's graph (ui/plan-graph.js) ----------

@@ -274,6 +274,9 @@ async function settingsReads() {
   assert.ok(!start.some((p) => p.startsWith("/api/feed")), "the feed comes with the state");
   assert.equal(feedTexts().length, 30, "the state's newest page shows");
   assert.equal(feedTexts()[0], "item 16");
+  // Task 7 ended before today: its group starts collapsed and draws its cards as it opens (#3184).
+  assert.equal($("#task-7"), null);
+  $('[data-group-toggle="ended-earlier"]').click();
   const card = () => $("#task-7");
   const toggle = () => card().querySelector(".task-details summary").click();
   const taskReads = () => gets().filter((path) => path === "/api/tasks/7").length;
@@ -364,6 +367,7 @@ async function settingsReads() {
     type: "collection", collection: "inbox", seq: SEQ + version, version, inbox_counts: { needs_you: n },
   });
   inboxChanged(7, 0);
+  await settle();
   assert.ok($("#tasks-pane-needs-you").hidden);
   inboxChanged(9, 1);
   inboxChanged(8, 3);

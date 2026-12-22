@@ -269,9 +269,13 @@ async function openSettings(section) {
   // A changed request is merged in place of the one with its id; a removed one goes.
   await again([{ ...ignoredRequests[1], headline: "Monthly digest" }]);
   assert.equal(words(summary), "Ignored (1)");
+  assert.equal(fold.open, false, "the fold remembers it was closed");
+  assert.equal(words($("#inbox-ignored-list")), "", "closed, it draws none of its rows (#3184)");
+  await click(summary);
   assert.ok(words($("#inbox-ignored-list")).includes("Monthly digest"), "the changed request shows as changed");
   assert.ok(!words($("#inbox-ignored-list")).includes("Weekly digest"), "the removed request is gone");
-  assert.equal(fold.open, false, "the fold remembers it was closed");
+  await click(summary);
+  assert.equal(fold.open, false);
   // An event for a version the page has already read sends nothing.
   let from = requests.length;
   stream.onmessage({ data: JSON.stringify({ type: "collection", collection: "inbox", version: inboxVersion, changes: [] }) });

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-READING-KEPT-3184",
+      "area": "ui",
+      "claim": "The selected Inbox request's row and reading pane keep their elements while another request changes (#3184): a details the owner opened in the pane (Asked in … places) stays open and the focus stays where it was. A change to the selected request itself, or to its pane's own state (such as a button waiting), draws its row and pane again, the focus moving to the same control in them.",
+      "tests": [
+        "ui::the_selected_inbox_requests_pane_is_kept_while_another_request_changes"
+      ]
+    }
+  ]
+}

@@ -116,8 +116,16 @@ const inside = (node) => node.querySelectorAll("*");
 const same = (a, b) => a.length === b.length && a.every((n, i) => n === b[i]);
 /// The pane `id` collapsed to its rail, or open again (as ui/layout.js's applyLayout marks it).
 const collapse = (id, collapsed) => (collapsed ? $(`#${id}`).setAttribute("data-collapsed", "") : $(`#${id}`).removeAttribute("data-collapsed"));
-/// The agent sends a task as it changes, as it does live.
-const sends = (t) => sandbox.applyEvent({ type: "task", task: t });
+/// The agent sends a task as it changes, as it does live, and the next frame draws (#3184).
+const sends = (t) => {
+  sandbox.applyEvent({ type: "task", task: t });
+  sandbox.flushRedraws();
+};
+/// The agent sends its peers, as it does live, and the next frame draws (#3184).
+const peersSent = (msg) => {
+  sandbox.applyEvent(msg);
+  sandbox.flushRedraws();
+};
 
 function tasksCases() {
   sandbox.state.tasks = [task(1, "running")];
@@ -171,7 +179,7 @@ function peersCases() {
     squads: [{ name: "any", built_in: true, members: [1, 2, 3].map((n) => ({ name: `w${n}`, online: n <= list.length })) }],
     projects: [], peer_names: {}, ...extra,
   });
-  sandbox.applyEvent(peersOf([peer(1, 0)]));
+  peersSent(peersOf([peer(1, 0)]));
   assert.equal($("#peer-list").querySelectorAll("li.peer").length, 1);
   // A peer's load badge on its card says its counts in place as tasks change: the same badge,
   // its words and title moved on.
@@ -197,8 +205,8 @@ function peersCases() {
   // and rail change in place.
   collapse("peers-pane", true);
   const drawn = inside($("#peer-list"));
-  sandbox.applyEvent(peersOf([peer(1, 1), peer(2, 0)]));
-  sandbox.applyEvent(peersOf([peer(1, 2), peer(2, 1)]));
+  peersSent(peersOf([peer(1, 1), peer(2, 0)]));
+  peersSent(peersOf([peer(1, 2), peer(2, 1)]));
   assert.ok(same(inside($("#peer-list")), drawn), "not drawn while its pane is collapsed");
   assert.deepEqual([$("#peer-count").textContent, $("#peer-count").getAttribute("aria-label"), $("#peers-pane-counts").textContent],
     ["2", "2 connected", "2 online"]);
@@ -219,7 +227,7 @@ function peersCases() {
     ["Step ship's pull request · plan 9, step ship"]);
   // Closed again, they wait again; opened, they show the latest.
   $("#settings").hidden = true;
-  sandbox.applyEvent(peersOf([peer(1, 2)]));
+  peersSent(peersOf([peer(1, 2)]));
   assert.equal(online(), "every peer on your allowlist · 2/3 online", "not drawn while Settings is closed");
   $("#settings").hidden = false;
   layOut();

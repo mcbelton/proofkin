@@ -1,0 +1,61 @@
+{
+  "claims": [
+    {
+      "id": "UI-REDRAWS-COALESCED-3184",
+      "area": "ui",
+      "claim": "The web UI's live updates draw each pane at most once a frame (ui/app/14-redraws.js, #3184): an event, released held changes or a state read asks for its pane (requestRedraw), and Tasks, the connected peers, the Inbox, Needs you and the stand-in are drawn once, from the state then, however many asks came. 50 events within 100 ms (tasks, peers and the Inbox's counts) draw Tasks, the peers and Needs you once each, at one frame with the latest, and a lone event draws at the next frame. Frames run on a virtual clock the test moves, so the test doesn't depend on the time of day.",
+      "tests": [
+        "ui::a_burst_of_live_events_redraws_each_affected_pane_once"
+      ]
+    },
+    {
+      "id": "UI-REDRAWS-HIDDEN-3184",
+      "area": "ui",
+      "claim": "What doesn't show isn't drawn (#3184): with the tasks pane collapsed, task events and the Inbox's counts leave every element of Tasks' list and the Needs you strip as it was, while the pane's counts change in place, and opening the pane draws each once with the latest. While the page is in the background (document.hidden), events draw nothing and ask for no frame, and showing the page draws each pane asked for once, and each section put off meanwhile. A section in a closed details waits, and only its last draw runs, once, as it opens.",
+      "tests": [
+        "ui::task_events_draw_nothing_in_a_collapsed_tasks_pane",
+        "ui::a_background_page_draws_nothing_until_it_shows_again",
+        "ui::a_section_in_a_closed_details_is_drawn_once_it_opens"
+      ]
+    },
+    {
+      "id": "UI-LIST-HELPERS-3184",
+      "area": "ui",
+      "claim": "The web UI's shared list helpers (#3184): reconcileList keeps each row's element by its key, moves only rows out of place, drops rows gone, and keeps the focus and the list's scroll even where the browser blurs a moved element; a row its update draws anew replaces the old one, and the focus that was in it moves to the new row's element of the same id or data-focus; windowList draws a page of rows at a time, each with aria-posinset and aria-setsize for the whole list, with a Show N more button that keeps the focus while more are left and then moves it to the first row it drew, a visually hidden status that says how many show once Show more draws and is cleared, not read out, as a live update changes the count, and a focused row kept drawn wherever it moves; drawInChunks splits a big draw into chunks within a time budget, a frame apart, and stops once cancelled.",
+      "tests": [
+        "ui::a_keyed_list_keeps_its_rows_focus_and_scroll",
+        "ui::a_windowed_list_shows_more_a_page_at_a_time_keeping_the_focus",
+        "ui::a_big_draw_runs_in_chunks_within_its_budget"
+      ]
+    },
+    {
+      "id": "UI-TASK-ROWS-3184",
+      "area": "ui",
+      "claim": "Tasks draws a page of each group and only the cards that change (#3184). On the performance fixture at ten times today's volume (500 finished tasks, e2e/perf/fixture.mjs) served by a real agent, the whole page holds at most 5,000 elements: each group draws 4 cards with Show more for the next, a collapsed group draws none until it expands, and a plan's closed Steps list is drawn as it opens (all of them while the find bar searches). A task the agent says is running moves to Running, and each of 15 progress events after that draws its card again and only it: every other card, and every element of the list but that card's, stays the same element, the focus stays on another card and the list keeps its scroll, with the median draw at most 5 ms in CI's latency job (a release build of it alone) and at most 50 ms in the suite. Show more draws the group's next page. The test picks its task from the cards drawn, so it doesn't depend on the time of day. A card a live update keeps is drawn again once the clock it shows moves on: each minute while a peer reviews its pull request, and every card on a new day (on a stubbed clock).",
+      "tests": [
+        "ui::a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume",
+        "ui::a_kept_task_card_is_drawn_again_as_the_clock_it_shows_moves_on"
+      ]
+    },
+    {
+      "id": "UI-KEYED-ROWS-3184",
+      "area": "ui",
+      "claim": "The connected peers, Needs you and the stand-in's Messages draw their rows by key (#3184): each row keeps its element while everything it shows and does is the same, so a change to one peer, Needs you item or stand-in message draws its own row alone, every other row and all in it untouched, with the focus kept where it was (on the new button of a Needs you row that changed); peers coming and going, or a newer message coming first, leave the other rows as they are, and on a new day every peer card is drawn again so its times read anew. Needs you's folded items are drawn only once the fold opens, a page of 25 at a time with Show N more. The tests stub the clock (Date.now and stamp), so they don't depend on the time of day.",
+      "tests": [
+        "ui::a_changed_peer_redraws_only_its_own_card",
+        "ui::a_changed_needs_you_item_redraws_only_its_row_and_the_fold_shows_a_page_at_a_time",
+        "ui::a_changed_standin_message_redraws_only_its_own_row"
+      ]
+    },
+    {
+      "id": "UI-PANES-KEYED-3184",
+      "area": "ui",
+      "claim": "The Inbox, the feed and the Lead conversation draw their rows as keyed lists (#3184): one changed request or message draws only its own row again, every other row keeping its element. On a real agent with the performance fixture at ten times today's volume, the Inbox draws a page of its 1,000 and more requests, a request ignored on the agent and read as a live update reads it draws only its own row again, and Show more draws the next page while the rows drawn before keep theirs; the page's clock stands still while rows are compared, so the test doesn't depend on the time of day. The feed draws its newest 100 items, keeps unchanged rows as items are added or changed, and Show more draws the earlier items the page holds before reading any from the agent. In the Lead conversation, a changed message is drawn again alone, and the focus on its Show message moves to its new button.",
+      "tests": [
+        "ui::one_changed_inbox_request_redraws_only_its_row_at_ten_times_todays_volume",
+        "ui::feed_notices_link_github_and_runs_cut_long_text_and_filter",
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

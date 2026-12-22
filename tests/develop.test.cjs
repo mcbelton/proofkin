@@ -93,7 +93,7 @@ vm.runInContext(fs.readFileSync(path.join(ui, "markdown.js"), "utf8"), sandbox, 
 vm.runInContext(fs.readFileSync(path.join(ui, "task-groups.js"), "utf8"), sandbox, { filename: "task-groups.js" });
 const D = vm.runInContext(`({ developState, developFolders, developProviders, developLead, developTargets, developResult,
   developMade, developPlanStatus, developBlocked, developKeys, developComposer, developShow, developSend, developRunEdited,
-  developOpen, onDevelopEvent, loadDevelop, initDevelop })`, sandbox);
+  developOpen, onDevelopEvent, loadDevelop, initDevelop, renderDevelopFeed })`, sandbox);
 const json = (value) => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -1222,6 +1222,20 @@ async function pageCases() {
   await fire(button(feed, "Show earlier"), "click");
   assert.deepEqual(texts(), ["Preview…", "Second", "First"]);
   assert.equal(button(feed, "Show earlier"), undefined);
+  // One changed message is drawn again alone (#3184): the others keep their nodes, and the
+  // focus, on the changed one's Show message, moves to its new button.
+  const rows = () => feed.querySelectorAll(".develop-msg");
+  const drawn = rows();
+  const toggle = $("#develop-message-2");
+  toggle.focus();
+  D.developState.open.messages[2] = { ...latest, text: "Preview, edited" };
+  D.renderDevelopFeed();
+  assert.deepEqual(texts(), ["Preview, edited…", "Second", "First"]);
+  assert.deepEqual(rows().map((row, i) => row === drawn[i]), [false, true, true]);
+  assert.notEqual($("#develop-message-2"), toggle);
+  assert.equal(sandbox.document.activeElement, $("#develop-message-2"));
+  D.developState.open.messages[2] = latest;
+  D.renderDevelopFeed();
   const open = () => fire($("#develop-message-2"), "click");
   await Promise.all([open(), open()]);
   assert.match(feed.textContent, /notes\.md/);

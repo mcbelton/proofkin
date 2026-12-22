@@ -228,6 +228,7 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = concat!(
     include_str!("../ui/app/10-core.js"),
     include_str!("../ui/app/12-status.js"),
+    include_str!("../ui/app/14-redraws.js"),
     include_str!("../ui/app/15-rendering.js"),
     include_str!("../ui/app/20-chats.js"),
     include_str!("../ui/app/21-chat-context.js"),

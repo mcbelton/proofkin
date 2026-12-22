@@ -1038,6 +1038,7 @@ async function liveCases() {
   const moves = (i, change) => {
     tasks[i] = { ...tasks[i], ...change };
     sandbox.applyEvent({ type: "task", task: tasks[i] });
+    sandbox.flushRedraws();
   };
 
   // impl is done and ship-1 starts: their cards, their segments and their part's progress say
@@ -1085,6 +1086,7 @@ async function liveCases() {
 
   // Another plan's step changing leaves this plan's view as it is.
   sandbox.applyEvent({ type: "task", task: step(8, 30, "other", "running") });
+  sandbox.flushRedraws();
   assert.equal($("#graph-dialog-h").textContent, `Plan 7 · started T${ago(50)}`);
   await fire(viewChoice(box, "Graph"), "click");
   assert.deepEqual([...viewOf(box).cards.keys()], ["design", "impl", "ship-1", "docs", "ship-2"]);

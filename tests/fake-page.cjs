@@ -248,7 +248,17 @@ class Element extends Node {
     return found;
   }
   querySelector(selector) {
-    return this.querySelectorAll(selector)[0] ?? null;
+    // The first match in document order, without looking further, as a browser does.
+    const list = parseSelectors(selector);
+    const walk = (n) => {
+      for (const c of n.children) {
+        if (list.some((parts) => matchesComplex(c, parts))) return c;
+        const found = walk(c);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(this);
   }
   addEventListener(type, fn, options) {
     const capture = options === true || Boolean(options?.capture);
@@ -411,12 +421,14 @@ function matchesCompound(n, c) {
   if (!(n instanceof Element)) return false;
   if (c.tag && n.localName !== c.tag) return false;
   if (c.id && n.getAttribute("id") !== c.id) return false;
-  const classes = n.className.split(/\s+/);
-  if (c.classes.some((k) => !classes.includes(k))) return false;
-  if (c.attrs.some(([k, v, prefix]) => !n.hasAttribute(k)
-    || (v !== null && (prefix ? !n.getAttribute(k).startsWith(v) : n.getAttribute(k) !== v)))) return false;
   if (c.checked && !n.checked) return false;
   if (c.popoverOpen && !n.popoverOpen) return false;
+  if (c.classes.length) {
+    const classes = n.className.split(/\s+/);
+    if (c.classes.some((k) => !classes.includes(k))) return false;
+  }
+  if (c.attrs.some(([k, v, prefix]) => !n.hasAttribute(k)
+    || (v !== null && (prefix ? !n.getAttribute(k).startsWith(v) : n.getAttribute(k) !== v)))) return false;
   return !c.not.some((x) => matchesCompound(n, x));
 }
 

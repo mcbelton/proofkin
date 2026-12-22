@@ -32,7 +32,8 @@ function statusSet() {
 /** The status `key` names ({ key, word, icon, tone, ended }), or null for a key the set
  * doesn't have (a newer release's). */
 function statusEntry(key) {
-  return statusSet().find((s) => s.key === key) ?? null;
+  statusEntry.byKey ??= new Map(statusSet().map((s) => [s.key, s]));
+  return statusEntry.byKey.get(key) ?? null;
 }
 
 /** Each status's word by its key: { failed: "Failed", ... }. */

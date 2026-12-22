@@ -512,6 +512,17 @@ function paneFind(options = {}) {
     return list ? cardsIn(list) : [];
   }
 
+  /** The cards a group of list `node` holds but doesn't draw (the Inbox's groups draw their rows
+   * only while open, a page at a time, #3184): each group's paneFindRest(), if it has one. The
+   * find counts them, but marks none. */
+  function restIn(node) {
+    return [...node.children].filter((c) => c.localName === "li" && c.hasAttribute("data-find-group"))
+      .flatMap((c) => [
+        ...(typeof c.paneFindRest === "function" ? c.paneFindRest() : []),
+        ...[...c.children].filter((n) => n.localName === "ol" || n.localName === "ul").flatMap(restIn),
+      ]);
+  }
+
   function sectionShown(heading) {
     for (let n = heading?.parentNode; n && n.localName; n = n.parentNode) {
       if (n.hidden) return false;
@@ -615,6 +626,16 @@ function paneFind(options = {}) {
           hit = true;
           if (counted) shown += 1;
           if (active && parsed.words.length) mark(card, parsed.words);
+        }
+        for (const card of active && list ? restIn(list) : []) {
+          const empty = (card.getAttribute("class") ?? "").split(/\s+/).includes("empty");
+          if (empty || card.hidden) continue;
+          const uncounted = card.getAttribute("data-find-uncounted");
+          const counted = uncounted === null || uncounted === undefined;
+          if (counted) total += 1;
+          if (!server && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null)) continue;
+          hit = true;
+          if (counted) shown += 1;
         }
       }
       const heading = doc.getElementById(e.s.heading);
@@ -751,12 +772,23 @@ function paneFindClear() {
   if (paneFindOnPage?.query) paneFindOnPage.set("");
 }
 
+/** Finds again with the page's find bar, while it finds something: a draw that kept a list's
+ * own children (its groups) but changed the cards inside them, which its watch doesn't see. */
+function paneFindRefresh() {
+  if (paneFindOnPage?.query) paneFindOnPage.refresh();
+}
+
 /** The Inbox's page's find bar (#inbox-find, #3523), once the page has loaded. */
 let inboxFindOnPage = null;
 
 /** What the Inbox's find bar finds now: "" before it loads, or on a page without one. */
 function inboxFindQuery() {
   return inboxFindOnPage?.query ?? "";
+}
+
+/** Finds again with the Inbox's find bar, while it finds something (as paneFindRefresh). */
+function inboxFindRefresh() {
+  if (inboxFindOnPage?.query) inboxFindOnPage.refresh();
 }
 
 /** Clears the Inbox's find bar, as Escape does. */

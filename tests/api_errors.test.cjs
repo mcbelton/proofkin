@@ -152,6 +152,9 @@ async function slowState() {
   for (const [, name] of take("loadState").matchAll(/\b((?:load|render|sync)\w+)\(/g)) {
     if (name !== "loadState") page[name] = async () => {};
   }
+  // Nor the panes it asks to be drawn (requestRedraw, #3184).
+  page.renderPeers = () => {};
+  page.renderTasks = () => {};
   // Nor how fresh the live parts say they are, or their runs (#2619), or the reads put off until
   // what draws them shows (#3182).
   page.renderLive = () => {};

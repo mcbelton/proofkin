@@ -243,8 +243,9 @@ async function loadStandin() {
 
 /// Reads the stand-in's settings and state (/api/standin) and shows them: whether it could.
 /// Settings › Data and retention reads them this way when nothing read them yet (#3182), and
-/// `infoReading` is the read that runs.
-function loadStandinInfo() {
+/// `infoReading` is the read that runs. A `live` read (the page's refresh) draws the card with
+/// the others of its frame (#3184).
+function loadStandinInfo({ live = false } = {}) {
   const read = (async () => {
     try {
       standinState.info = await api("/api/standin");
@@ -256,7 +257,8 @@ function loadStandinInfo() {
       if (standinState.infoReading === read) standinState.infoReading = null;
     }
     $("#standin-card-error").textContent = "";
-    renderStandin();
+    if (live && typeof requestRedraw === "function") requestRedraw("standin");
+    else renderStandin();
     return true;
   })();
   standinState.infoReading = read;
@@ -4262,6 +4264,29 @@ function standinRow(entry) {
   return el("li", { class: "standin-row", "data-id": entry.id }, open);
 }
 
+/// What `entry`'s row shows, as a string (#3184): its row is drawn again only once this changes.
+function standinRowSays(entry) {
+  return JSON.stringify([
+    entry.id, standinRowStatus(entry, standinWaits(entry.id)), standinComposers.has(entry.id),
+    entry.asker?.name || entry.asker?.id || "Someone", `${standinPlace(entry)} · ${stamp(entry.at_ms)}`,
+    standinPreview(entry),
+  ]);
+}
+
+/// Draws `entries` into Messages' list `list`, each row kept by its message's ID and drawn again
+/// only once what it shows changed, so a change to one message draws no other row (#3184); with
+/// none, the line `none` says instead.
+function standinDrawRows(list, entries, none) {
+  const rows = keyedRows(standinRow, standinRowSays);
+  const items = entries.length ? entries.map((entry) => ({ key: `message:${entry.id}`, entry }))
+    : [{ key: `none:${none}`, none }];
+  reconcileList(list, items, {
+    key: (item) => item.key,
+    create: (item) => (item.entry ? rows.create(item.entry) : el("li", { class: "empty muted small", text: item.none })),
+    update: (old, item) => (item.entry ? rows.update(old, item.entry) : old),
+  });
+}
+
 /// The rows' buttons, as the list shows now.
 function standinRowButtons() {
   return [...document.querySelectorAll("#standin-messages .standin-row-open")];
@@ -4315,7 +4340,7 @@ function renderStandinMessages(keep = true) {
   $("#standin-messages-reset").hidden = !filtered;
   const more = $("#standin-messages-more");
   if (view === "waiting" ? !queue : !data) {
-    list.replaceChildren(el("li", { class: "empty muted small", text: "Loading…" }));
+    standinDrawRows(list, [], "Loading…");
     $("#standin-messages-status").textContent = "";
     more.hidden = true;
     renderStandinReader();
@@ -4335,9 +4360,9 @@ function renderStandinMessages(keep = true) {
   let none = view === "waiting" ? STANDIN_NOTHING_WAITS : STANDIN_LOG_NONE[""];
   if (words.length) none = `No message ${view === "waiting" ? "that waits for you " : ""}matches “${words.join(" ")}”${kind ? " with the decision picked" : ""}.`;
   else if (kind) none = view === "waiting" ? "No message that waits for you has the decision picked." : STANDIN_LOG_NONE[kind] ?? STANDIN_LOG_NONE[""];
-  list.replaceChildren(...(shown.length ? shown.map(standinRow) : [el("li", { class: "empty muted small", text: none })]));
+  standinDrawRows(list, shown, none);
   standinMarkRows();
-  if (focused) standinRowButtons().find((b) => b.dataset.id === focused)?.focus();
+  if (focused && !list.contains(document.activeElement)) standinRowButtons().find((b) => b.dataset.id === focused)?.focus();
   $("#standin-messages-status").textContent = standinMessagesStatus(view, total, matchedTotal, shown.length, filtered);
   const left = matchedTotal - shown.length;
   more.hidden = left <= 0 && !standinPageLeft(view);

@@ -650,12 +650,15 @@ async function removeProject(name) {
   }
 }
 
-function upsertTask(task) {
+function upsertTask(task, { live = false } = {}) {
   const i = state.tasks.findIndex((t) => t.id === task.id);
   const isNew = i < 0;
   if (isNew) state.tasks.push(task);
   else state.tasks[i] = task;
-  renderTasks();
+  // A live update's task is drawn with the others of its frame (#3184), only its own card made
+  // again; the owner's own, now.
+  if (live) requestRedraw("tasks", { rows: true });
+  else renderTasks();
   syncAskTurn(task);
   if (!isNew && !["running", "waiting"].includes(task.status)) {
     const [text, kind] = taskEndedToast(task);

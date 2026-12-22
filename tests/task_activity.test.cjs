@@ -82,6 +82,8 @@ function availabilityStepCardsNameTheActionAndPeer() {
     for (const status of ["waiting", "running", "done"]) {
       const plan = planNode(2, [{ ...step, id: 2, plan: 2, step: "night", target, status,
         availability: { state, now }, progress: null }]);
+      // An ended plan's steps are drawn as its Steps list opens (#3184).
+      findClass(plan, "plan-steps").drawSteps?.();
       const title = findClass(findClass(plan, "task"), "task-title");
       assert.equal(title.textContent, `Step night · ${action} → ${target}`);
       assert.equal(findClass(plan, "chip-who").textContent, target);

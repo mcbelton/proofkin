@@ -591,7 +591,21 @@ section again (#2332). A section the page draws again as its state changes isn't
 hidden (a collapsed pane or card, another tab's pane on a phone, the page under Settings, a
 view not chosen): it puts its drawing off with `deferWhileHidden()` and is drawn once, with the
 latest, as it shows again, or at once (`drawPutOff(node, true)`) for a link that goes to one of
-its cards. The counts it gives elsewhere (a pane's head and rail) change all the same.
+its cards. The counts it gives elsewhere (a pane's head and rail) change all the same. It waits
+too while it is in a closed `<details>`, and while the page is in the background
+(`document.hidden`), until the page shows again (#3184). A live update doesn't draw its pane at
+once: it asks for it with `requestRedraw(pane)` (`ui/app/14-redraws.js`), and the pane is drawn
+once at the next frame, from the state then, however many events asked meanwhile; a burst that
+goes on frame after frame is drawn once it stops, at most about 130 ms later. Tests that check a
+pane right after an event call `flushRedraws()`, the frame. For a long list, use the shared
+helpers there: `reconcileList()` keeps each row's element by its key, its focus and the list's
+scroll; `windowList()` draws a page of rows at a time with **Show N more**, and once it draws,
+says how many show in a visually hidden status (a live update doesn't speak there);
+`drawInChunks()` splits a big first draw into chunks of about 40 ms, a frame apart. To draw a
+row again only once it changed, give `reconcileList()` the `create` and `update` of
+`keyedRows(draw, says)`: `says(item)` is a string of everything the row shows and does,
+including the day its times are said from (`stampDay()`), and a row is drawn again only once it
+differs. The connected peers, Needs you and the stand-in's Messages draw so.
 
 ## Live data
 
