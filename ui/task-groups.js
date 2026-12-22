@@ -121,30 +121,48 @@ function taskGroupItems(tasks, links = [], now = Date.now()) {
   const was = taskGroupItems.made ?? new Map();
   const made = new Map();
   const same = (a, b) => a.length === b.length && a.every((s, j) => s === b[j]);
+  // Whether `steps` are the steps of the plans `ids`, in order, without listing them anew.
+  const sameSteps = (steps, ids) => {
+    let at = 0;
+    for (const id of ids) {
+      for (const s of plans.get(id).steps) if (steps[at++] !== s) return false;
+    }
+    return at === steps.length;
+  };
+  const kept = (before) => before && before.today === today && before.superseded === superseded;
+  // An item kept as it was, at place `order`: the same object while its place is too.
+  const keep = (before, order) => {
+    const item = before.item.order === order ? before.item : { ...before.item, order };
+    made.set(item.key, item === before.item ? before : { ...before, item });
+    return item;
+  };
   const items = [];
   const seen = new Set();
   for (let i = tasks.length - 1; i >= 0; i -= 1) {
     const t = tasks[i];
     let item;
     if (t.plan == null) {
+      const before = was.get(`task:${t.id}`);
+      if (kept(before) && before.item.task === t) {
+        items.push(keep(before, i));
+        continue;
+      }
       item = { key: `task:${t.id}`, kind: "task", id: t.id, task: t, steps: [t], newest: [t] };
     } else {
       const root = plans.get(t.plan).root;
       if (seen.has(root)) continue;
       seen.add(root);
-      const members = planFamilyMembers(plans, root);
+      const before = was.get(`plan:${root}`);
+      const members = planFamilyIds(plans, root);
+      const newest = plans.get(members.at(-1)).steps;
+      if (kept(before) && sameSteps(before.item.steps, members) && same(before.item.newest, newest)) {
+        items.push(keep(before, i));
+        continue;
+      }
       item = {
         key: `plan:${root}`, kind: "plan", id: root, task: null,
-        steps: members.flatMap((id) => plans.get(id).steps), newest: planFamilyNewest(plans, root).steps,
+        steps: members.flatMap((id) => plans.get(id).steps), newest,
       };
-    }
-    const before = was.get(item.key);
-    if (before && before.today === today && before.superseded === superseded
-      && same(before.item.steps, item.steps) && same(before.item.newest, item.newest)) {
-      item = { ...before.item, order: i };
-      made.set(item.key, { ...before, item });
-      items.push(item);
-      continue;
     }
     item.order = i;
     item.group = taskGroupOf(item.newest);

@@ -30,9 +30,40 @@ function planFamilies(tasks, links = []) {
   planFamilies.last ??= [];
   const found = planFamilies.last.find((m) => same(m.tasks, tasks) && same(m.links, links));
   if (found) return found.plans;
-  const plans = planFamiliesOf(tasks, links);
+  const near = planFamilies.last.find((m) => m.tasks.length === tasks.length && same(m.links, links));
+  const plans = (near && planFamiliesPatched(near, tasks)) ?? planFamiliesOf(tasks, links);
   // Tasks asks with and without the links: one of each is kept.
   planFamilies.last = [{ tasks: [...tasks], links: [...links], plans }, ...planFamilies.last].slice(0, 2);
+  return plans;
+}
+
+/** The families of `tasks` from those found before (`was`: { tasks, plans }) of as many tasks,
+ * some of them changed in place, as a live update changes a step's progress (#3184): each
+ * changed one still the same task, of the same plan, with the same run, the same run it
+ * resumes and the same run it builds on, so the families link as they did. Only the plans of
+ * the changed steps are new; null when a step changed more than that. */
+function planFamiliesPatched(was, tasks) {
+  const swapped = new Map();
+  const changed = new Set();
+  for (let i = 0; i < tasks.length; i += 1) {
+    const a = was.tasks[i];
+    const b = tasks[i];
+    if (a === b) continue;
+    if (a.id !== b.id || a.plan !== b.plan || a.run !== b.run || a.resumes !== b.resumes || planBaseRun(a) !== planBaseRun(b)) {
+      return null;
+    }
+    swapped.set(a, b);
+    if (b.plan != null) changed.add(b.plan);
+  }
+  if (!changed.size) return was.plans;
+  const plans = new Map(was.plans);
+  for (const id of changed) {
+    const p = plans.get(id);
+    plans.set(id, { ...p, steps: p.steps.map((s) => swapped.get(s) ?? s) });
+  }
+  // The families are the plans they were.
+  const byRoot = planFamilyMembers.byPlans?.get(was.plans);
+  if (byRoot) planFamilyMembers.byPlans.set(plans, byRoot);
   return plans;
 }
 
@@ -150,6 +181,12 @@ function planContinuedConfirm(plan, runId) {
 /** The plans of the family `root` starts, by id, oldest first. Each family's are found once for
  * `plans` (planFamilies'), as Tasks asks for them for every card it draws (#3184). */
 function planFamilyMembers(plans, root) {
+  return [...planFamilyIds(plans, root)];
+}
+
+/** planFamilyMembers' list itself, not a copy, for its callers that only read it: Tasks reads
+ * it of every family each draw (#3184). */
+function planFamilyIds(plans, root) {
   planFamilyMembers.byPlans ??= new WeakMap();
   let byRoot = planFamilyMembers.byPlans.get(plans);
   if (!byRoot) {
@@ -161,12 +198,12 @@ function planFamilyMembers(plans, root) {
     for (const ids of byRoot.values()) ids.sort((a, b) => a - b);
     planFamilyMembers.byPlans.set(plans, byRoot);
   }
-  return [...(byRoot.get(root) ?? [])];
+  return byRoot.get(root) ?? [];
 }
 
 /** The family's newest run: the one that goes on from all the others. */
 function planFamilyNewest(plans, root) {
-  return plans.get(planFamilyMembers(plans, root).at(-1));
+  return plans.get(planFamilyIds(plans, root).at(-1));
 }
 
 /** A resume's title in its parent's card: how it started, its plan and the plan it resumes. */

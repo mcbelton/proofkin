@@ -1783,9 +1783,13 @@ function providerLabel(p) {
   return { copilot: "Copilot", claude: "Claude", codex: "Codex" }[p] || p;
 }
 function clock(ms) {
+  const d = new Date(ms);
+  // A time not known yet (a request's summary has no triage time) says so, as
+  // toLocaleTimeString does, where the formatter throws.
+  if (Number.isNaN(d.getTime())) return d.toLocaleTimeString();
   // One formatter for every time: making one per call costs more than drawing a card (#3184).
   clock.format ??= new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
-  return clock.format.format(new Date(ms));
+  return clock.format.format(d);
 }
 const dayWords = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 /** When something happened: its time, with its day unless it is today ("Yesterday, 9:25 PM",

@@ -52,6 +52,17 @@ function taskClearItems(tasks) {
     return end;
   };
   const families = planFamilies(tasks);
+  // A family's item is made again only once one of its steps changes: the same step objects,
+  // in the same order, end the same (#3184).
+  const was = taskClearItems.families ?? new Map();
+  const made = new Map();
+  const sameSteps = (steps, ids) => {
+    let at = 0;
+    for (const id of ids) {
+      for (const s of families.get(id).steps) if (steps[at++] !== s) return false;
+    }
+    return at === steps.length;
+  };
   const items = [];
   const seen = new Set();
   for (const t of tasks) {
@@ -64,16 +75,25 @@ function taskClearItems(tasks) {
     const root = families.get(t.plan).root;
     if (seen.has(root)) continue;
     seen.add(root);
-    const plans = planFamilyMembers(families, root);
+    const plans = planFamilyIds(families, root);
     if (plans.some((id) => families.get(id).steps.some(taskClearGoing))) continue;
     // A plan going on that builds on one of its runs' work (base=, #2534) keeps the family.
-    if (taskClearContinuedIn(families, plans) != null) continue;
+    if (plans.some((id) => families.get(id).continuedIn?.length) && taskClearContinuedIn(families, plans) != null) continue;
+    const before = was.get(root);
+    if (before && sameSteps(before.steps, plans)) {
+      made.set(root, before);
+      items.push(before.item);
+      continue;
+    }
     const steps = families.get(root).steps;
-    items.push({
+    const item = {
       key: `plan:${root}`, kind: "plan", id: root, ...endOf(`plan:${root}`, planFamilyNewest(families, root).steps),
-      started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans,
-    });
+      started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans: [...plans],
+    };
+    made.set(root, { steps: plans.flatMap((id) => families.get(id).steps), item });
+    items.push(item);
   }
+  taskClearItems.families = made;
   taskClearItems.last = { tasks: [...tasks], items };
   return items;
 }
@@ -120,8 +140,10 @@ function taskClearContinuedIn(families, plans) {
  * 90: clear it with that run.", "Plan 70 is continued in plan 95: it stays while that plan
  * runs." each. */
 function taskClearKept(tasks) {
-  const resumed = [...taskClearResumed(tasks)].map(([plan, going]) => `Plan ${plan} is resumed in plan ${going}: clear it with that run.`);
   const families = planFamilies(tasks);
+  // Only a family a run resumes, or one a plan builds on, has one: most lists have none (#3184).
+  if (![...families.values()].some((p) => p.children.length || p.continuedIn?.length)) return [];
+  const resumed = [...taskClearResumed(tasks)].map(([plan, going]) => `Plan ${plan} is resumed in plan ${going}: clear it with that run.`);
   const continued = [...families.values()].filter((p) => p.id === p.root).flatMap((p) => {
     const plans = planFamilyMembers(families, p.id);
     if (plans.some((id) => families.get(id).steps.some(taskClearGoing))) return [];
