@@ -5021,6 +5021,54 @@ mod tests {
         assert!(!alice.standin_log_path().exists(), "nothing is kept");
     }
 
+    /// A document sent with a question can't bring it on the place's subject: routing gets the
+    /// document, which names the place's topic, but when it says no topic covers the question,
+    /// the stand-in stays quiet there as it does without one. The answering step is never
+    /// asked, and nothing of the document is in the trial.
+    #[tokio::test]
+    async fn try_it_stays_quiet_off_the_subject_whatever_the_attached_document_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = profile(dir.path(), Some("Alice Smith")).config.workiq;
+        let mut alice = profile_with_topics(dir.path());
+        alice.config.workiq = account;
+        let mut standin = two_topics();
+        let chat = design(Mode::AnyQuestion, Some(&["onboarding"]), "");
+        standin.set_listened_chats(vec![chat]).unwrap();
+        let place = standin
+            .listed_place(&Listed::Chat(DESIGN.to_owned()))
+            .unwrap();
+        let adele = asker_of("Adele Vance <adele@contoso.com>");
+        let question = "When does the payments release ship?";
+        let text = "This is about onboarding: new team members start on 9 March.";
+        let document = AttachedText::new(crate::attachments::Source::Document, "notes.txt", text);
+
+        let model = FakeModel::new(vec![routes_to("none")]);
+        let asking = model.asking();
+        let trial = standin
+            .try_attached(&alice, adele, question, &place, &asking, &[document])
+            .await;
+
+        let asked = model.asked();
+        assert_eq!(asked.len(), 1, "the model isn't asked to answer");
+        let routing = &asked[0].0.prompt;
+        assert!(routing.contains("You route a question"), "{routing}");
+        assert!(routing.contains(ONBOARDING), "{routing}");
+        let wrapped = crate::boundary::wrap("document:notes.txt", text);
+        assert!(routing.contains(&wrapped), "{routing}");
+        let judged = &trial.judgment;
+        assert_eq!(judged.decision, Decision::Skip, "{judged:?}");
+        assert_eq!(judged.off_subject, Some(OffSubject::StayQuiet));
+        assert_eq!((&judged.topic, &judged.answer), (&None, &None));
+        assert!(judged.sources.is_empty(), "{judged:?}");
+        assert_eq!(judged.reply, None);
+        let json = serde_json::to_value(&trial).unwrap();
+        assert_eq!(json["off_subject"], json!("stay-quiet"));
+        let shown = json.to_string();
+        for part in ["9 March", "notes.txt"] {
+            assert!(!shown.contains(part), "{part:?} is in {shown}");
+        }
+    }
+
     /// The owner's brief for a place reaches topic routing and the answer as their
     /// instructions for the place: in a section of its own, each line quoted, after the rules
     /// (the topics and the never-answer subjects for routing; the stand-in's instructions and

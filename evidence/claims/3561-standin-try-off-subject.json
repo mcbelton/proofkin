@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TRY-ATTACHMENTS-OFF-SUBJECT",
+      "area": "stand-in",
+      "claim": "In a listed place that stays quiet off its subject, a question routing finds no topic for still stays quiet when it is sent with a document that names one of the place's topics: the trial says off_subject stay-quiet, the answering step is never asked, and no answer, source or reply comes from the document (#3561).",
+      "tests": [
+        "lib::standin::responding::try_it_stays_quiet_off_the_subject_whatever_the_attached_document_names"
+      ]
+    }
+  ]
+}
