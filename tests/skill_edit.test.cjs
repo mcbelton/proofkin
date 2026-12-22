@@ -191,6 +191,31 @@ async function run() {
   assert.equal(document.activeElement, lineButton("house-style", "Edit"));
   assert.equal(toasts.length, 0, `${toasts}`);
 
+  // What Cancel dropped isn't asked about again as the dialog closes; what is typed after it is.
+  const closeTools = () => fire($("#tools-close"), "click");
+  const keepEditing = async () => {
+    $("#confirm-dialog").returnValue = "";
+    $("#confirm-dialog").close();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await fire(lineButton("house-style", "Edit"), "click");
+  form().text.value = "Use spaces.";
+  await fire(form().text, "input");
+  await closeTools();
+  assert.ok($("#tools-dialog").open && $("#confirm-dialog").open, "an edit under way asks first");
+  await keepEditing();
+  assert.equal(document.activeElement, form().text);
+  await fire(form().cancel, "click");
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(!$("#tools-dialog").open && !$("#confirm-dialog").open, "a cancelled edit leaves nothing to discard");
+  await page.openTools("skills");
+  form().text.value = "A new skill.";
+  await fire(form().text, "input");
+  await closeTools();
+  assert.ok($("#tools-dialog").open && $("#confirm-dialog").open, "typing after Cancel is guarded");
+  await keepEditing();
+  form().text.value = "";
+
   // The skill's dialog has Edit too: it closes the dialog and fills the form.
   await fire(lineButton("house-style", "house-style"), "click");
   assert.ok($("#run-dialog").open);

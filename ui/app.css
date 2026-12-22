@@ -3970,7 +3970,7 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 #lessons-pulls .row-actions { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
 #lessons-pulls :is(.lessons-wait, .lessons-repair-line, .form-error) { flex-basis: 100%; overflow-wrap: anywhere; }
 /* Address now's worker picker (#2854): one worker a line, what it misses beside its name. Its
-   form sits in a wrapper, so that picking a worker isn't a change guardDialog asks to discard. */
+   dialog has data-no-discard-guard: picking a worker isn't a change guardDialog asks to discard. */
 .lessons-repair-workers { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
 .merge-held .btn { margin-left: 8px; }
 /* A linked repository's dependency bots (#2529): its switch, then the bot pull requests the boss

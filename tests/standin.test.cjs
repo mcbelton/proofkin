@@ -1170,6 +1170,24 @@ async function digestCases() {
   assert.equal($("#standin-source-add").textContent, "Add search");
   assert.equal($("#standin-source-query").value, gap.subject);
   assert.equal(document.activeElement, $("#standin-source-query"));
+  // Where to look or Refresh it each week changed alone is an edit; as they were, neither is.
+  const from = $("#standin-source-from");
+  const weekly = $("#standin-source-weekly");
+  for (const [field, change, revert] of [
+    [from, () => { from.value = "email"; }, () => { from.value = "all"; }],
+    [weekly, () => { weekly.checked = true; }, () => { weekly.checked = false; }],
+  ]) {
+    field.focus();
+    change();
+    await fire(field, "input");
+    for (const button of ["#standin-topic-cancel", "#standin-close"]) {
+      await confirming($(button), false, "Discard your changes?");
+      assert.ok(dialog.open, `${field.id}: ${button} asks first`);
+      assert.equal(document.activeElement, field);
+    }
+    revert();
+    await fire(field, "input");
+  }
   await fire($("#standin-close"), "click");
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, sourceButton());

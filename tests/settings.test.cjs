@@ -2346,6 +2346,19 @@ async function lessonsRepairCases() {
   await fire(picker, "keydown", { key: "Escape" });
   assert.ok(!picker.open, "Escape closes it");
   assert.equal(document.activeElement, address());
+  // Picking another worker isn't an edit to discard: both still close it at once.
+  for (const dismiss of [
+    () => fire($("#lessons-repair-cancel"), "click"),
+    () => fire(document.activeElement, "keydown", { key: "Escape" }),
+  ]) {
+    await fire(address(), "click");
+    for (const r of radios()) r.checked = r.value === "devbox";
+    radios()[1].focus();
+    await fire(radios()[1], "input");
+    await dismiss();
+    assert.ok(!picker.open && !$("#confirm-dialog").open, "a picked worker closes without asking");
+    assert.equal(document.activeElement, address());
+  }
 
   // A worker of yours starts a round at once, "Starting…" meanwhile; started, the picker closes
   // and the row follows the round as an automatic one, without Address now….

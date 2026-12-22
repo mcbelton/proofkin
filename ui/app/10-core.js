@@ -206,7 +206,8 @@ function confirmTyped(typed) {
 /// field, and Discard. A dialog whose script sets
 /// `dialog.askToClose` (a function resolving whether to close, as New from an idea's does) has
 /// Escape, the browser's own close request and a backdrop click ask it instead, and its Cancel
-/// and Close buttons close it as they say.
+/// and Close buttons close it as they say. A dialog that only picks what an action runs on, with
+/// nothing to lose (data-no-discard-guard, as Address now's worker picker has), never asks.
 function guardDialog(dialog) {
   // Forms in different tabs save independently. Keep them in order of last edit.
   const edits = new Map();
@@ -225,7 +226,7 @@ function guardDialog(dialog) {
   const failed = (form) => [...form.querySelectorAll(".form-error")]
     .some((n) => !form.contains(n.closest("[hidden]")) && n.textContent.trim() !== "");
   function changed(only) {
-    if (dialog.askToClose || dialog.id === "confirm-dialog") return null;
+    if (dialog.askToClose || dialog.id === "confirm-dialog" || dialog.hasAttribute("data-no-discard-guard")) return null;
     for (const [form, edit] of [...edits].reverse()) {
       if (!dialog.contains(form) || (only && form !== only)) continue;
       const unsaved = form.hasUnsavedChanges?.() ?? !edit.sent;

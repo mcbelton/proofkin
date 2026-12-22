@@ -6678,9 +6678,10 @@ async function standinToggle() {
   for (const [name, changed] of Object.entries(standinUnsaved)) {
     $(`#standin-${name}-form`).hasUnsavedChanges = () => {
       if (!standinState.info) return undefined;
-      // Source text is saved separately from the topic. A gap prefills its search.
+      // A source is saved separately from the topic. A gap prefills its search.
       return changed() || (name === "topic" && (Boolean($("#standin-source-link").value)
-        || $("#standin-source-query").value !== standinState.sourceQueryFilled));
+        || $("#standin-source-query").value !== standinState.sourceQueryFilled
+        || $("#standin-source-from").value !== "all" || $("#standin-source-weekly").checked));
     };
   }
   for (const type of ["input", "change"]) dialog.addEventListener(type, () => standinShowUnsaved());
