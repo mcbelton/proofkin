@@ -2,9 +2,9 @@
 // themselves): one that no answer came back to says the page can't
 // reach the agent, not the browser's "Failed to fetch"; one the page cancelled stays cancelled.
 // One that hasn't answered within its limit (15 s, longer for requests known to be slow) is
-// cancelled, so the browser never sends it later, and says the browser is waiting for a free
-// connection (#2020); one that fails sooner says its own error. Only what a button waits on has
-// a limit: the page's own reads wait as long as a busy agent takes, so its state still loads,
+// cancelled and says what waited and for how long (#2020, #3496); one that fails sooner says
+// its own error. Only what a button waits on has a limit: the page's own reads wait as long
+// as a busy agent takes, so its state still loads,
 // and a resume, which waits for peers to reconnect and checks its plan, has the slow limit, as
 // has answering a request for approval (#2349).
 const assert = require("node:assert/strict");
@@ -38,10 +38,11 @@ const page = loadApp({
     sent.push({ path, options });
     return answer(options);
   },
-}, statement("const SESSION_ENDED"), statement("const UNREACHABLE"), statement("const CONNECTION_WAIT"));
+}, statement("const SESSION_ENDED"), statement("const UNREACHABLE"));
 page.showAuthError = () => {};
 const unreachable = vm.runInContext("UNREACHABLE", page);
-const waiting = "The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.";
+const shortWait = "The request took longer than 15 seconds. Check the result before trying again.";
+const longWait = "The request took longer than 10 minutes. Check the result before trying again.";
 
 /** An answer that never comes, as for a request the browser holds back: it fails once the
  * request is cancelled, as fetch does. */
@@ -64,10 +65,10 @@ function lateAnswer() {
 }
 
 /** Sends a request to `path` the agent never answers; returns how it ended, once `ms` passed. */
-async function holdBack(path, ms) {
+async function holdBack(path, ms, method = "PUT") {
   answer = heldBack;
   let ended = null;
-  page.api(path, { method: "PUT", body: "{}" }).then(() => { ended = "answered"; }, (err) => { ended = err; });
+  page.api(path, { method, body: "{}" }).then(() => { ended = "answered"; }, (err) => { ended = err; });
   await advance(0);
   await advance(ms);
   return { get ended() { return ended; }, signal: sent.at(-1).options.signal };
@@ -93,15 +94,31 @@ async function heldBackPastItsLimit() {
   assert.equal(held.signal.aborted, false);
   await advance(100);
   assert.equal(held.signal.aborted, true, "past its limit the request is cancelled, so it is never sent later");
-  assert.equal(held.ended?.message, waiting);
+  assert.equal(held.ended?.message, shortWait);
   assert.equal(timers.size, 0);
 
+  // The model may still be drafting when the page stops waiting (#3496).
+  for (const path of ["/api/factory/drafts", "/api/plans/draft"]) {
+    held = await holdBack(path, 10 * 60 * 1000 - 1, "POST");
+    assert.equal(held.ended, null, `${path} still waits just before its limit`);
+    await advance(1);
+    assert.equal(held.signal.aborted, true);
+    assert.match(held.ended.message, /^The draft took longer than 10 minutes\b/);
+    assert.doesNotMatch(held.ended.message, /tabs|free connection/i);
+  }
+
   // Requests known to do slow work wait 10 minutes; checks tried once wait as long as they run.
-  for (const path of ["/api/plans/draft", "/api/repos/app/sync", "/api/tracker/items?state=open", "/api/factory/drafts"]) {
+  for (const path of ["/api/repos/app/sync", "/api/tracker/items?state=open"]) {
     held = await holdBack(path, 15000);
     assert.equal(held.ended, null, `${path} waits past 15 s`);
     await advance(10 * 60 * 1000 - 15000);
-    assert.equal(held.ended?.message, waiting, `${path} waits 10 minutes`);
+    assert.equal(held.ended?.message, longWait, `${path} waits 10 minutes`);
+  }
+  for (const what of ["evaluation", "improvement"]) {
+    const path = `/api/factory/agents/a/${what}s`;
+    held = await holdBack(path, 10 * 60 * 1000, "POST");
+    assert.ok(held.signal.aborted);
+    assert.equal(held.ended.message, `The ${what} request took longer than 10 minutes. Check the result before trying again.`);
   }
   held = await holdBack("/api/shares/app/checks/try", 60 * 60 * 1000);
   assert.equal(held.ended, null, "checks tried once keep no limit");
@@ -138,9 +155,9 @@ async function heldBackPastItsLimit() {
   assert.equal(sent.at(-1).path, "/api/runs/run-1/file");
   assert.equal(sent.at(-1).options.signal.aborted, true, "the download is cancelled, so it is never sent later");
   assert.ok(!button.hasAttribute("aria-disabled") && !button.hasAttribute("data-busy"), "the download button comes back");
-  assert.deepEqual(toasts, [{ message: waiting, kind: "error" }]);
+  assert.deepEqual(toasts, [{ message: shortWait, kind: "error" }]);
   assert.equal(timers.size, 0);
-  return "a request held back past its limit is cancelled and says why; one that fails sooner says its own error";
+  return "a request cancelled at its limit names the wait; one that fails sooner says its own error";
 }
 
 async function slowState() {
@@ -240,7 +257,7 @@ async function slowApproval() {
     const held = await holdBack(path, 10 * 60 * 1000 - 100);
     assert.equal(held.ended, null, `${path} waits up to 10 minutes`);
     await advance(100);
-    assert.equal(held.ended?.message, waiting, `${path} is cancelled at 10 minutes`);
+    assert.equal(held.ended?.message, longWait, `${path} is cancelled at 10 minutes`);
     assert.equal(timers.size, 0);
   }
   return "answering a request for approval waits past 15 s for the agent's answer";

@@ -461,6 +461,27 @@ const F = vm.runInContext(
   sandbox,
 );
 
+// Move both the page's request limit and its event batching timer without sleeping.
+function factoryClock() {
+  let now = 0;
+  const timers = new Set();
+  sandbox.setTimeout = (fn, ms) => {
+    const timer = { fn, at: now + ms };
+    timers.add(timer);
+    return timer;
+  };
+  sandbox.clearTimeout = (timer) => timers.delete(timer);
+  return async (ms) => {
+    now += ms;
+    for (const timer of timers) {
+      if (timer.at > now) continue;
+      timers.delete(timer);
+      await timer.fn();
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+}
+
 // ---------- an agent ----------
 const NAME = "ux-triage";
 const AGENT = `/api/factory/agents/${NAME}`;
@@ -702,6 +723,61 @@ async function listCases() {
   assert.ok(group().open);
   assert.strictEqual(document.activeElement, rowOf("failing").querySelector("button"));
 
+  // A confirmed evaluation returns before the first run. The list and dialog follow
+  // its progress and the reason it stopped, even with another event in the same batch.
+  const advance = factoryClock();
+  const evaluation = { id: "ev-5", started: at, build: "abc", state: "running", running: true, done: 0, total: 3 };
+  const evaluating = { ...evaluation, name: NAME, state: "evaluating", cases: [], candidates: [route], runs: [] };
+  const show = (a) => {
+    routes[`GET ${AGENT}`] = a;
+    routes["GET /api/factory/agents"] = { agents: [a] };
+  };
+  show(agentWith({}));
+  routes[`GET /api/factory/drafts/${NAME}`] = { problems: [], blueprint: { deploy: { folders: [] } } };
+  await F.loadFactory();
+  await fire(rowOf(NAME).querySelector("button"), "click");
+  F.selectFactoryTab("evaluate");
+  routes[`POST ${AGENT}/evaluations`] = { runs: 3, cases: 1, adversarial: 0, repetitions: 3, candidates: 1, tasks: 3, minutes: 2, slots: 1, worker: "eval" };
+  await fire($("#factory-estimate-btn"), "click");
+  assert.strictEqual(posts().at(-1).body.confirm, false);
+  show(agentWith({ activity: "evaluating", evaluations: [evaluation] }));
+  routes[`POST ${AGENT}/evaluations`] = evaluating;
+  routes["GET /api/factory/evaluations/ev-5"] = evaluating;
+  const run = $("#factory-run");
+  await fire(run, "click");
+  assert.strictEqual(posts().at(-1).body.confirm, true);
+  assert.ok(!sandbox.buttonBusy(run));
+  await advance(0);
+  assert.match(lineOf(NAME), /Evaluating.*model is still working/);
+  assert.match($("#fpanel-evaluate").textContent, /model is still working/);
+  assert.ok($("#factory-cancel"));
+  assert.match($("#factory-report").textContent, /gate is decided when it ends/);
+  sandbox.applyEvent({ type: "factory", agent: NAME, evaluation: "ev-5", state: "evaluating", done: 2, total: 3 });
+  assert.strictEqual(Number($("#factory-progress").value), 2);
+  const reason = "the evaluation worker stopped";
+  const ended = { ...evaluation, state: "failed", running: false, error: reason, gate: { passed: false, reasons: [] } };
+  show(agentWith({ evaluations: [ended] }));
+  routes["GET /api/factory/evaluations/ev-5"] = { ...evaluating, ...ended, reason };
+  sandbox.applyEvent({ type: "factory", agent: NAME, evaluation: "ev-5", state: "failed", reason });
+  sandbox.applyEvent({ type: "factory", agent: "another" });
+  await advance(250);
+  assert.ok(lineOf(NAME).includes(reason));
+  assert.ok($("#factory-report").textContent.includes(reason));
+  assert.ok($("#factory-last-text").textContent.includes(reason));
+  assert.ok($("#factory-run"));
+
+  // A tab hidden for the duration of a job can miss both events. The list
+  // refresh on reconnect must catch up the open dialog too.
+  show(agentWith({ activity: "evaluating", evaluations: [evaluation] }));
+  routes["GET /api/factory/evaluations/ev-5"] = evaluating;
+  await F.loadFactory();
+  assert.ok($("#factory-cancel"));
+  show(agentWith({ evaluations: [ended] }));
+  routes["GET /api/factory/evaluations/ev-5"] = { ...evaluating, ...ended, reason };
+  await F.loadFactory();
+  assert.ok(!$("#factory-cancel"));
+  assert.ok($("#factory-last-text").textContent.includes(reason));
+
   console.log("ok: the factory card's actions sit under its title, one button opens each agent, its line says what needs attention, and retired agents are collapsed last");
 }
 
@@ -922,13 +998,41 @@ async function improveCases() {
   };
   const ev8 = { id: "ev-8", build: "c0ffee", started: at, finished: at, state: "passed", gate: { passed: true } };
   const improved = agentWith({ watch_status: { ...watching, open: 1 }, monitoring: { ...on, observations: [observations[0], { ...observations[1], proposal: "imp-2" }] },
-    evaluations: [ev8], proposals: [proposal] });
-  routes[`POST ${AGENT}/improvements`] = { proposal: { id: "imp-2" }, evaluation: { id: "ev-8" } };
-  routes[`GET ${AGENT}`] = improved;
+    evaluations: [ev8], proposals: [proposal], improvement: { state: "ready", proposal_id: "imp-2", evaluation_id: "ev-8" } });
+  const advance = factoryClock();
+  $("#factory-agent-dialog").showModal();
+  routes[`POST ${AGENT}/improvements`] = { name: NAME, state: "improving" };
+  const writing = { ...routes[`GET ${AGENT}`], activity: "improving", improvement: { state: "improving" } };
+  routes[`GET ${AGENT}`] = writing;
+  routes["GET /api/factory/agents"] = { agents: [writing] };
   $("#fobs-O1").checked = true;
   await fire($("#fobs-O1"), "change");
   await fire($("#fpanel-improve form"), "submit");
   assert.deepStrictEqual(posts().map((c) => [c.path, c.body]), [[`${AGENT}/improvements`, { cases: [], evaluate: true, observations: ["O1"] }]]);
+  assert.ok(!sandbox.buttonBusy($("#factory-improve-btn")));
+  await advance(0);
+  assert.match($("#factory-list").textContent, /Improving.*model is still working/);
+  assert.match($("#factory-improve-progress").textContent, /Improving.*model is still working/);
+  assert.ok($("#fpanel-improve form").hidden);
+  const failure = { state: "failed", reason: "the model could not write a proposal" };
+  const stopped = { ...writing, activity: null, improvement: failure };
+  routes[`GET ${AGENT}`] = stopped;
+  routes["GET /api/factory/agents"] = { agents: [stopped] };
+  await F.loadFactory(); // Reconnected after missing the failure event.
+  assert.ok($("#factory-list").textContent.includes(failure.reason));
+  assert.ok($("#factory-improve-progress").textContent.includes(failure.reason));
+  assert.ok(!$("#fpanel-improve form").hidden && $("#fobs-O1").checked, "a retry keeps the selected evidence");
+  routes[`GET ${AGENT}`] = writing;
+  routes["GET /api/factory/agents"] = { agents: [writing] };
+  await fire($("#fpanel-improve form"), "submit");
+  await advance(0);
+  routes[`GET ${AGENT}`] = improved;
+  routes["GET /api/factory/agents"] = { agents: [improved] };
+  sandbox.applyEvent({ type: "factory", agent: NAME, improvement: NAME, ...improved.improvement });
+  await advance(250);
+  assert.match($("#factory-list").textContent, /Last proposal: imp-2/);
+  assert.match($("#factory-list").textContent, /Evaluation passed/);
+  assert.ok(!$("#fpanel-improve form").hidden);
   assert.deepStrictEqual([...F.factoryState.observationsPicked], []);
   assert.ok(!$("#fobs-O1").checked);
   const item = $('#factory-proposals [data-proposal="imp-2"]');
@@ -939,7 +1043,7 @@ async function improveCases() {
   assert.match(comparison.textContent, /1\.0\.0, evaluation ev-6: 2 of 3 of its cases passed/);
   assert.deepStrictEqual(comparison.querySelectorAll("tbody tr").map((tr) => tr.children.map((c) => c.textContent)),
     [["E1", "0 of 1", "1 of 1", "Improved"], ["O2-R1", "none", "1 of 1", "Added"]]);
-  await fire($('[data-observation="O1"] .factory-actions button'), "click");
+  await fire($('[data-observation="O1"]').querySelectorAll("button").find((b) => b.textContent === "Proposed in imp-2"), "click");
   assert.strictEqual(document.activeElement, $("#fprop-imp-2"));
 
   // Release it for sign-off picks its evaluation in the release form: nothing is released
@@ -1194,12 +1298,13 @@ async function reuseCases() {
   await fire($("#factory-new-btn"), "click");
   $("#factory-name").value = "ask2";
   pick("researcher");
+  $("#factory-description").value = "Answer with sources";
   calls.length = 0;
   routes["POST /api/factory/drafts"] = exact;
   await fire($("#factory-new-form"), "submit");
   // An agent fits: nothing is drafted, the dialog stays with the offer, and Create draft
   // becomes Create as a variant.
-  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask2", template: "researcher" }]);
+  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask2", template: "researcher", description: "Answer with sources" }]);
   assert.ok(dialog.open);
   assert.strictEqual($("#factory-new-error").textContent, "", "an offer isn't an error");
   assert.strictEqual($("#factory-new-offer").getAttribute("role"), "status");
@@ -1214,15 +1319,50 @@ async function reuseCases() {
   $("#factory-name").value = "ask-strict";
   await fire($("#factory-name"), "input");
   assert.strictEqual(submit.textContent, "Create as a variant");
-  Object.assign(routes, { "POST /api/factory/drafts": { name: "ask-strict", blueprint: { name: "ask-strict" }, problems: [] }, ...opened("ask-strict") });
+  const advance = factoryClock();
+  const toasts = [];
+  sandbox.toast = (text) => toasts.push(text);
+  const path = "/api/factory/drafts";
+  const limit = sandbox.requestLimit(path);
+  assert.ok(limit > 0);
+  let signal;
+  // Use the page's real api and limitedFetch, with only the HTTP answers stubbed.
+  sandbox.api = loadApp({
+    signIn: Promise.resolve(), token: "test", authLost: false,
+    setTimeout: sandbox.setTimeout, clearTimeout: sandbox.clearTimeout,
+    fetch: async (url, options) => {
+      const answer = await api(url, options);
+      if (url === path) signal = options.signal;
+      return { status: url === path && !answer.outcome ? 202 : 200, ok: true, json: async () => answer };
+    },
+  }).api;
+  const pending = { name: "ask-strict", state: "drafting" };
+  routes[`POST ${path}`] = pending;
+  agents.push({ ...pending, has_draft: false });
   calls.length = 0;
   await fire($("#factory-new-form"), "submit");
-  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask-strict", template: "researcher", variant: true }]);
+  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask-strict", template: "researcher", description: "Answer with sources", variant: true }]);
   assert.ok(!dialog.open);
   assert.ok(newBox.hidden);
   assert.strictEqual($("#factory-new-offer").textContent, "");
   assert.strictEqual(submit.textContent, "Create draft");
-  assert.strictEqual(F.factoryState.open, "ask-strict");
+  assert.ok(!sandbox.buttonBusy(submit));
+  assert.ok(!$("#factory-agent-dialog").open);
+  await advance(limit + 1);
+  assert.strictEqual(signal.aborted, false);
+  const row = () => $('#factory-list [data-agent="ask-strict"]');
+  assert.match(row().textContent, /Drafting.*model is still working/);
+  assert.ok(!row().querySelector("button"), "no blueprint to open until it is ready");
+  assert.ok(!calls.some((c) => c.path.endsWith("/ask-strict")));
+  assert.ok(!toasts.some((s) => /connection|other tabs/i.test(s)));
+  agents.pop();
+  Object.assign(routes, opened("ask-strict"));
+  agents.push(routes["GET /api/factory/agents/ask-strict"]);
+  sandbox.applyEvent({ type: "factory", agent: "ask-strict", draft: "ask-strict", state: "ready" });
+  await advance(250);
+  assert.match(row().textContent, /Draft/);
+  await fire(row().querySelector("button"), "click");
+  assert.strictEqual(F.factoryState.draft.blueprint.name, "ask-strict");
   $("#factory-agent-dialog").close();
 
   // Ambiguous: the candidates to choose from; other words ask again, with no variant.
@@ -1254,18 +1394,30 @@ async function reuseCases() {
   $("#factory-agent-dialog").close();
   assert.strictEqual(document.activeElement, $("#factory-new-btn"));
 
-  // Missing: nothing fits, so the draft is made at once, with no offer shown.
+  // Missing: nothing fits. A failure arrives after the form closed, and survives a reload.
   await fire($("#factory-new-btn"), "click");
   $("#factory-name").value = "triage";
   pick("researcher");
   $("#factory-description").value = "";
-  Object.assign(routes, { "POST /api/factory/drafts": { name: "triage", blueprint: { name: "triage" }, problems: [] }, ...opened("triage") });
+  routes[`POST ${path}`] = { name: "triage", state: "drafting" };
+  agents.push({ ...routes[`POST ${path}`], has_draft: false });
   calls.length = 0;
   await fire($("#factory-new-form"), "submit");
   assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "triage", template: "researcher" }]);
   assert.ok(!dialog.open);
-  assert.strictEqual(F.factoryState.open, "triage");
-  $("#factory-agent-dialog").close();
+  await advance(0);
+  const reason = "the model stopped before writing the blueprint";
+  agents.pop();
+  agents.push({ name: "triage", state: "failed", reason, has_draft: false });
+  sandbox.applyEvent({ type: "factory", agent: "triage", draft: "triage", state: "failed", reason });
+  assert.ok(toasts.at(-1).includes(reason));
+  await advance(250);
+  const failure = () => $('#factory-list [data-agent="triage"]');
+  assert.ok(failure().textContent.includes(reason));
+  assert.ok(!failure().querySelector("button"));
+  $("#factory-list").replaceChildren();
+  await F.loadFactory();
+  assert.ok(failure().textContent.includes(reason));
 
   console.log("ok: Find an agent and New agent show the agents that fit a goal with their release, fit, evidence and gaps, tell usable releases from imports that need a sign-off or an evaluation, and a variant stays possible");
 }
@@ -1699,7 +1851,30 @@ async function deleteCases() {
   console.log("ok: an agent never released is deleted at once with Undo in its place, a refusal shows by Delete, and open pages follow a deletion");
 }
 
+// The server test held the model across a disconnect. Use its real event and
+// snapshots to verify that the row becomes an openable draft on the page.
+async function backgroundDraft() {
+  const { elapsed, pending, event, ready, agent, draft } = JSON.parse(fs.readFileSync(0, "utf8"));
+  const advance = factoryClock();
+  assert.ok(elapsed > sandbox.requestLimit("/api/factory/drafts"));
+  routes["GET /api/factory/agents"] = pending;
+  await F.loadFactory();
+  await advance(elapsed);
+  const row = () => $('#factory-list [data-agent="ask"]');
+  assert.match(row().textContent, /Drafting/);
+  assert.ok(!row().querySelector("button"));
+  routes["GET /api/factory/agents"] = ready;
+  routes["GET /api/factory/agents/ask"] = agent;
+  routes["GET /api/factory/drafts/ask"] = draft;
+  sandbox.applyEvent(event);
+  await advance(250);
+  await fire(row().querySelector("button"), "click");
+  assert.ok($("#factory-agent-dialog").open);
+  assert.equal(F.factoryState.draft.blueprint.instructions, "Cite the source of every fact.");
+}
+
 const modes = {
+  "--background": backgroundDraft,
   "--accessibility": () => require("./factory-accessibility.cjs")({
     $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox, workMetrics,
   }),

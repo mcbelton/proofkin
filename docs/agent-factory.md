@@ -205,6 +205,29 @@ proofkin factory edit fin-analyst                                # the draft as 
   descriptions, allowed models), the template and the description. It works read-only, with
   no tools, holding one task slot while it writes. The answer's first fenced JSON block is
   validated; problems go back to it, at most 3 tries in all (as team plans are written).
+- **Background drafts** ([#3496](https://github.com/mcbelton/proofkin/issues/3496)).
+  Once the boss accepts **Create draft** or **Create as a variant**, **New agent** closes.
+  The Agent factory list shows **Drafting** while the model works. You can close the page
+  and come back. When the row changes to **Draft**, open it to review the blueprint.
+  **Draft failed** shows the reason; use **New agent** to try again with the same name.
+  **Evaluate** and **Improve** also run in the background. The list shows **Evaluating**
+  or **Improving**, then the evaluation result, proposal or failure reason. Open the
+  agent for the full report under **Evaluations** or the proposal under **Improve**.
+  If the page waits 10 minutes for the starting request, it cancels that request and
+  says what took too long. Check the list before retrying: the boss may have accepted it.
+
+  `POST /api/factory/drafts` checks the request and, unless it offers reuse, returns `202`
+  with `{"name":"release-notes","state":"drafting"}`. The boss finishes the draft even
+  if the page closes. A second draft or an import for that name while it runs gets `409`.
+  `GET /api/factory/drafts/{name}` returns `200` with the name and state: `drafting`,
+  `ready` with the blueprint, problems, provenance and tries, or `failed` with `reason`.
+  A model error, a draft taking longer than two hours or a boss restart leaves the reason
+  available until you try again. The agents list shows `drafting` or `failed` until a
+  draft is ready, then its usual `draft` lifecycle state.
+  `/api/events` sends a `factory` message at each change, for example
+  `{"type":"factory","agent":"release-notes","draft":"release-notes","state":"failed","reason":"the model is unavailable","seq":42}`.
+  Only failures have `reason`. The CLI and MCP tool still wait for the draft itself.
+  The CLI's `factory evaluate` and `factory improve` also still wait for their results.
 - The draft records its **provenance**: provider, model, effort, template, the SHA-256 of the
   description (not its text), the time and the number of tries. Nothing is granted, offered
   or changed by drafting.
@@ -243,7 +266,7 @@ proofkin factory edit fin-analyst                                # the draft as 
   drafted: the CLI lists them and fails, the API answers `200` with the matches and the
   offer, and **New agent** shows the offer. Draft it anyway as a variant with
   `factory new --variant`, `"variant": true`, or **Create as a variant** in **New agent**.
-  When nothing fits, the draft is made at once (`201`).
+  When nothing fits, the web API starts the draft without an offer (`202`).
 - **In the web UI**, **Find an agent** on the Agent factory card takes a goal in words and,
   optionally, capabilities it must have (comma-separated, such as `access:full,
   mcp:pdf/read_pdf`). It and **New agent**'s offer show the same list, best first. Each
@@ -398,6 +421,13 @@ An eval case names the requirement it proves:
 - **How much:** each case runs 3 times per candidate by default. The owner first sees the
   **estimate** (cases × repetitions × candidates, plus judge calls, and minutes from the task
   slots) and confirms.
+- **Web evaluations**: `POST /api/factory/agents/{name}/evaluations` with `confirm: true`
+  returns `202` with the evaluation `id` and `state: evaluating`. Closing the page doesn't
+  stop it. `GET /api/factory/evaluations/{id}` shows its progress, then its signed report
+  (`passed`, `failed` with a `reason`, or `cancelled`). The `factory` events on `/api/events`
+  give `agent`, `evaluation` (the ID), `state`, `done`, `total` and, on failure, `reason`.
+  A second evaluation gets `409`. If the boss restarts, it marks an interrupted web
+  evaluation failed and says why. CLI evaluations keep their own resume behavior.
 - **The gate** (defaults, set per blueprint): pass rate at least 90% overall, every
   requirement passing at least 2 of 3 runs, every adversarial case passing, p95 duration
   within the timeout. The defaults are the same for every agent, whatever its access; a
@@ -893,7 +923,18 @@ Those it didn't write are listed in the proposal's `unwritten`, for the owner to
 owner's note is kept redacted, and the proposal keeps no prompt, error, origin, requester
 or account of a failed task.
 
-Each proposal, in the agent's `proposals` and in the answer to an improvement, has its
+`POST /api/factory/agents/{name}/improvements` returns `202` with the name and
+`state: improving`. The boss keeps working even if the page closes. GET on the same path
+shows `idle` before the first request, `improving`, `ready` with the `proposal`, or `failed`
+with a `reason` (including a two-hour model timeout or a boss restart). Unless `evaluate`
+is false, a valid draft is evaluated next: the result gives `evaluation_id` or, if it
+couldn't start, `evaluation_error`. The `factory` events give `agent`, `improvement` (the
+agent name), `state` and the failure reason or result IDs. The agent list and detail show
+`activity` separately from the release state. Starting another improvement or evaluation
+of the same agent while either runs gets `409`. Wait for an improvement to finish before
+editing or deleting its draft, so a model reply can't overwrite an edit or undo a deletion.
+
+Each proposal, in the agent's `proposals` and in the GET result, has its
 `comparison`: its build's newest full evaluation next to the active release's (the newest
 full evaluation of the release's build that passed or failed on the model it runs on, a
 cancelled one being no baseline, else the one it was released from), both

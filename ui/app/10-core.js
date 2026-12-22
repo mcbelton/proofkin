@@ -989,8 +989,6 @@ window.addEventListener("hashchange", async () => {
 const SESSION_ENDED = "This tab is signed out";
 // A request no answer came back to: the browser's own words ("Failed to fetch") don't say why.
 const UNREACHABLE = "Can't reach this agent: it may have stopped or be restarting. Try again once it's running.";
-// A request past its limit (requestLimit): the browser most likely never sent it (#2020).
-const CONNECTION_WAIT = "The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.";
 let authLost = false;
 // The page's timers: the health panel's refresh, and the running tasks' elapsed times.
 let opsRefresh = null;
@@ -1209,10 +1207,23 @@ function requestLimit(path) {
   return slow.some((re) => re.test(route)) ? 10 * 60 * 1000 : 15000;
 }
 
+/** fetch can't tell a request still queued in the browser from one the agent is working on
+ * (#3496). Report only what the page waited for and how long. */
+function requestTimeoutMessage(path, limit) {
+  const route = path.split("?")[0];
+  const what = route === "/api/factory/drafts" || route === "/api/plans/draft" ? "The draft"
+    : /^\/api\/factory\/agents\/[^/]+\/evaluations$/.test(route) ? "The evaluation request"
+      : /^\/api\/factory\/agents\/[^/]+\/improvements$/.test(route) ? "The improvement request"
+        : "The request";
+  const wait = limit % 60000 === 0 ? `${limit / 60000} minutes` : `${limit / 1000} seconds`;
+  return `${what} took longer than ${wait}. Check the result before trying again.`;
+}
+
 /** fetch(path, options) for a request a button waits on (#2020): past `limit` (in ms; 0 for
- * none) it is cancelled, so the browser never sends it later, and fails with CONNECTION_WAIT.
- * One no answer came back to fails with UNREACHABLE, and one the page cancelled
- * (options.signal) stays cancelled. */
+ * none) it is cancelled, so the browser never sends it later, and reports what waited and for
+ * how long. A factory job may already be running independently of the request, so the report
+ * never blames a connection (#3496). One no answer came back to fails with UNREACHABLE, and
+ * one the page cancelled (options.signal) stays cancelled. */
 async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   const { signal, ...rest } = options;
   const controller = new AbortController();
@@ -1224,7 +1235,7 @@ async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   try {
     return await fetch(path, { ...rest, signal: controller.signal });
   } catch (err) {
-    if (late) throw new Error(CONNECTION_WAIT);
+    if (late) throw new Error(requestTimeoutMessage(path, limit));
     if (err?.name === "AbortError") throw err;
     throw new Error(UNREACHABLE);
   } finally {

@@ -526,6 +526,7 @@ pub fn import(
         files.insert(path.clone(), bytes);
     }
     // Its name must be free here, or an import of the same publisher's.
+    store.check_not_drafting(&name)?;
     let state = store.state(&name)?;
     let theirs = state
         .as_ref()

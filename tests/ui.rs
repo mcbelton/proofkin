@@ -5287,6 +5287,7 @@ async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store(
         "/api/factory/drafts/{name}",
         "/api/factory/agents",
         "/api/factory/agents/{name}",
+        "/api/factory/agents/{name}/improvements",
         "/api/factory/evaluations/{id}",
         "/api/factory/agents/{name}/releases/{version}",
         "/api/factory/agents/{name}/releases/{version}/work",
@@ -5346,6 +5347,9 @@ async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store(
                         assert_eq!(result["releases"][0]["state"], "released");
                     }
                     "/api/factory/evaluations/{id}" => assert_eq!(result["verified"], true),
+                    "/api/factory/agents/{name}/improvements" => {
+                        assert_eq!(result["state"], "idle")
+                    }
                     "/api/factory/agents/{name}/releases/{version}" => {
                         assert_eq!(result["version"], "1.0.1");
                         assert_eq!(result["state"], "released");
@@ -24714,13 +24718,13 @@ fn the_page_says_when_it_cant_reach_the_agent() {
 }
 
 /// A request that hasn't answered within its limit (15 s; 10 minutes for requests known to do
-/// slow work; none for checks tried once) is cancelled, so the browser never sends it later,
-/// and says the browser is waiting for a free connection to Proofkin (#2020); a download
-/// button that reads the answer itself has the same limit and comes back. One that fails
+/// slow work; none for checks tried once) is cancelled. The page names the wait without
+/// guessing why the request took so long (#2020, #3496). A download button that reads the
+/// answer itself has the same limit and comes back. One that fails
 /// sooner says its own error, an answer clears its limit, and the page's own cancel stays a
 /// cancel (tests/api_errors.test.cjs).
 #[test]
-fn a_request_held_back_past_its_limit_is_cancelled_and_says_the_browser_waits_for_a_connection() {
+fn a_request_cancelled_at_its_limit_says_what_waited_and_for_how_long() {
     api_errors_case("held-back");
 }
 
@@ -31090,23 +31094,27 @@ async fn new_factory_drafts_offer_the_agents_that_already_fit_unless_a_variant_i
     );
     assert!(!drafted("ask-fr"));
 
-    // Nothing here triages support requests: drafted at once.
-    let triage = call(
+    // Nothing here triages support requests: drafting starts at once.
+    let started = call(
         drafts,
         json!({ "template": "support-triage", "name": "triage" }),
-        201,
+        202,
     )
     .await;
+    assert_eq!(started, json!({ "name": "triage", "state": "drafting" }));
+    let triage = ready_factory_draft(port, token, "triage").await;
     assert_eq!(triage["blueprint"]["name"], "triage");
     assert!(drafted("triage"));
 
     // A variant on purpose is drafted even though ask fits.
-    let variant = call(
+    let started = call(
         drafts,
         json!({ "template": "researcher", "name": "ask2", "variant": true }),
-        201,
+        202,
     )
     .await;
+    assert_eq!(started, json!({ "name": "ask2", "state": "drafting" }));
+    let variant = ready_factory_draft(port, token, "ask2").await;
     assert_eq!(variant["blueprint"]["name"], "ask2");
     assert_eq!(variant["provenance"]["template"], "researcher");
     assert!(drafted("ask2"));
@@ -31124,6 +31132,602 @@ async fn event_where(
             return event;
         }
     }
+}
+
+async fn ready_factory_draft(port: u16, token: &str, name: &str) -> Value {
+    let host = format!("127.0.0.1:{port}");
+    let path = format!("/api/factory/drafts/{name}");
+    tokio::time::timeout(wait(), async {
+        loop {
+            let got = request(port, "GET", &path, &host, Some(token), None).await;
+            assert_eq!(got.status, 200, "{}", got.body);
+            let draft = got.json();
+            if draft["state"] != "drafting" {
+                assert_eq!(draft["state"], "ready", "{draft}");
+                return draft;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the factory finished drafting")
+}
+
+struct FactoryWriter {
+    calls: AtomicUsize,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl Executor for FactoryWriter {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if task.prompt.contains("Simulate a model failure") {
+            anyhow::bail!("the model is unavailable");
+        }
+        let _permit = self.release.acquire().await.unwrap();
+        let mut blueprint = proofkin::factory::templates::get("researcher")?;
+        blueprint["model"]["providers"] = json!(["copilot"]);
+        blueprint["instructions"] = json!("Cite the source of every fact.");
+        Ok(Ran::new(blueprint.to_string(), None))
+    }
+}
+
+async fn factory_draft_page(home: &std::path::Path) -> (ChatPage, Arc<FactoryWriter>) {
+    let writer = Arc::new(FactoryWriter {
+        calls: AtomicUsize::new(0),
+        release: Semaphore::new(0),
+    });
+    let (_, agent, port, token) = plan_draft_ui(home, writer.clone()).await;
+    let page = ChatPage {
+        agent,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token,
+    };
+    (page, writer)
+}
+
+const FACTORY_DRAFTS: &str = "/api/factory/drafts";
+const FACTORY_ASK: &str = "/api/factory/drafts/ask";
+
+async fn start_factory_draft(page: &ChatPage, description: &str) {
+    let body = json!({
+        "name": "ask", "description": description, "template": "researcher", "variant": true
+    });
+    let answer = tokio::time::timeout(wait(), page.call("POST", FACTORY_DRAFTS, Some(body)))
+        .await
+        .expect("the POST must not wait for the model");
+    assert_eq!(answer.status, 202, "{}", answer.body);
+    assert_eq!(answer.json(), json!({ "name": "ask", "state": "drafting" }));
+}
+
+async fn draft_event(events: &mut Lines<BufReader<TcpStream>>, state: &str) -> Value {
+    let event = event_where(events, |e| {
+        e["type"] == "factory" && e["draft"] == "ask" && e["state"].is_string()
+    })
+    .await;
+    assert_eq!(event["agent"], "ask");
+    assert_eq!(event["state"], state, "{event}");
+    assert!(event["seq"].is_number());
+    event
+}
+
+#[tokio::test]
+async fn factory_drafting_outlives_the_post_and_reports_ready_to_a_reconnected_page() {
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let (page, writer) = factory_draft_page(home.path()).await;
+    let mut events = page.events("/api/events").await;
+    start_factory_draft(&page, "Research release notes").await;
+    draft_event(&mut events, "drafting").await;
+    // The POST's socket is closed (Connection: close). Even the event stream goes away
+    // for longer than the browser's ten-minute limit before a page comes back.
+    drop(events);
+    wait_until("the model is writing the draft", || {
+        writer.calls.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let elapsed = Duration::from_secs(601);
+    tokio::time::pause();
+    tokio::time::advance(elapsed).await;
+    tokio::time::resume();
+    let mut events = page.events("/api/events").await;
+    let pending = page.call("GET", FACTORY_ASK, None).await;
+    assert_eq!(pending.status, 200);
+    assert_eq!(
+        pending.json(),
+        json!({ "name": "ask", "state": "drafting" })
+    );
+    let list = page.call("GET", "/api/factory/agents", None).await.json();
+    assert_eq!(list["agents"][0]["state"], "drafting");
+    let again = json!({ "name": "ask", "description": "Another draft" });
+    let conflict = page.call("POST", FACTORY_DRAFTS, Some(again)).await;
+    assert_eq!(conflict.status, 409, "{}", conflict.body);
+    assert!(conflict.body.contains("already drafting"));
+    writer.release.add_permits(1);
+    let event = draft_event(&mut events, "ready").await;
+    let draft = page.call("GET", FACTORY_ASK, None).await.json();
+    assert_eq!(draft["state"], "ready");
+    assert_eq!(draft["blueprint"]["name"], "ask");
+    assert_eq!(draft["provenance"]["source"], "model");
+    assert_eq!(writer.calls.load(Ordering::SeqCst), 1);
+    // Replay the actual responses and ready event through the page, not hand-made rows.
+    let input = json!({
+        "elapsed": elapsed.as_millis(),
+        "pending": list,
+        "event": event,
+        "ready": page.call("GET", "/api/factory/agents", None).await.json(),
+        "agent": page.call("GET", "/api/factory/agents/ask", None).await.json(),
+        "draft": draft,
+    });
+    let mut node = std::process::Command::new("node")
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs"))
+        .arg("--background")
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    node.stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_factory_draft_keeps_and_publishes_the_model_error_and_can_be_retried() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, writer) = factory_draft_page(home.path()).await;
+    let mut events = page.events("/api/events").await;
+    start_factory_draft(&page, "Simulate a model failure").await;
+    draft_event(&mut events, "drafting").await;
+    let failed = draft_event(&mut events, "failed").await;
+    assert!(
+        failed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the model is unavailable")
+    );
+    let got = page.call("GET", FACTORY_ASK, None).await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.json()["state"], "failed");
+    assert_eq!(got.json()["reason"], failed["reason"]);
+    let list = page.call("GET", "/api/factory/agents", None).await.json();
+    assert_eq!(list["agents"][0]["reason"], failed["reason"]);
+    start_factory_draft(&page, "Research release notes").await;
+    writer.release.add_permits(1);
+    ready_factory_draft(page.port, &page.token, "ask").await;
+    page.agent.shutdown().await;
+}
+
+#[test]
+fn restarting_the_boss_marks_an_interrupted_factory_draft_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    runtime().block_on(async {
+        let (page, _) = factory_draft_page(&profiles).await;
+        start_factory_draft(&page, "Research release notes").await;
+    });
+    runtime().block_on(async {
+        let (page, _) = factory_draft_page(&profiles).await;
+        let got = page.call("GET", FACTORY_ASK, None).await;
+        assert_eq!(got.status, 200);
+        assert_eq!(got.json()["state"], "failed");
+        assert!(got.body.contains("boss restarted while drafting"));
+        // The CLI still creates the draft synchronously, replacing the failed web job.
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .args([
+                "factory",
+                "new",
+                "ask",
+                "--template",
+                "researcher",
+                "--profile",
+                "owner",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let draft = page.call("GET", FACTORY_ASK, None).await.json();
+        assert_eq!(draft["state"], "ready");
+        assert_eq!(draft["blueprint"]["name"], "ask");
+        assert_eq!(draft["provenance"]["source"], "template");
+        page.agent.shutdown().await;
+    });
+}
+
+#[tokio::test]
+async fn a_factory_draft_that_times_out_says_how_long_the_boss_waited() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, _) = factory_draft_page(home.path()).await;
+    let mut events = page.events("/api/events").await;
+    start_factory_draft(&page, "Research release notes").await;
+    event_where(&mut events, |e| {
+        e["draft"] == "ask" && e["progress"].is_string()
+    })
+    .await;
+    drop(events);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 1)).await;
+    tokio::time::resume();
+    let got = page.call("GET", FACTORY_ASK, None).await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.json()["state"], "failed");
+    assert!(got.body.contains("draft took longer than 2 hours"));
+    page.agent.shutdown().await;
+}
+
+const IMPROVE_ASK: &str = "/api/factory/agents/ask/improvements";
+const EVALUATE_ASK: &str = "/api/factory/agents/ask/evaluations";
+
+async fn factory_template(page: &ChatPage) {
+    let body = json!({ "name": "ask", "template": "researcher", "variant": true });
+    let started = page.call("POST", FACTORY_DRAFTS, Some(body)).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    ready_factory_draft(page.port, &page.token, "ask").await;
+}
+
+#[tokio::test]
+async fn a_factory_improvement_outlives_the_post_and_publishes_its_proposal() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, model) = factory_draft_page(home.path()).await;
+    factory_template(&page).await;
+    let mut events = page.events("/api/events").await;
+    let body = json!({ "note": "Cite every fact", "evaluate": false });
+    let started = tokio::time::timeout(wait(), page.call("POST", IMPROVE_ASK, Some(body.clone())))
+        .await
+        .expect("the POST must not wait for the model");
+    assert_eq!(started.status, 202, "{}", started.body);
+    assert_eq!(started.json(), json!({"name": "ask", "state": "improving"}));
+    let event = event_where(&mut events, |e| e["improvement"] == "ask").await;
+    assert_eq!(event["type"], "factory");
+    assert_eq!(event["state"], "improving");
+    assert_eq!(event["agent"], "ask");
+    drop(events);
+    wait_until("the proposal is being written", || {
+        model.calls.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(601)).await;
+    tokio::time::resume();
+    let mut events = page.events("/api/events").await;
+    let pending = page.call("GET", IMPROVE_ASK, None).await;
+    assert_eq!(pending.json(), started.json());
+    let agent = page
+        .call("GET", "/api/factory/agents/ask", None)
+        .await
+        .json();
+    assert_eq!(agent["activity"], "improving");
+    assert_eq!(page.call("POST", IMPROVE_ASK, Some(body)).await.status, 409);
+    let mut edit = page.call("GET", FACTORY_ASK, None).await.json()["blueprint"].clone();
+    edit["title"] = json!("Don't lose my edit");
+    assert_eq!(page.call("PUT", FACTORY_ASK, Some(edit)).await.status, 409);
+    assert_eq!(page.call("DELETE", FACTORY_ASK, None).await.status, 409);
+    model.release.add_permits(1);
+    let event = event_where(&mut events, |e| {
+        e["improvement"] == "ask" && e["state"].is_string()
+    })
+    .await;
+    assert_eq!(event["state"], "ready", "{event}");
+    assert!(event["seq"].is_number());
+    let result = page.call("GET", IMPROVE_ASK, None).await.json();
+    assert_eq!(result["state"], "ready");
+    assert_eq!(result["proposal"]["id"], event["proposal_id"]);
+    assert!(result["proposal"]["id"].is_string());
+    let draft = page.call("GET", FACTORY_ASK, None).await.json();
+    assert_eq!(
+        draft["blueprint"]["instructions"],
+        "Cite the source of every fact."
+    );
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_factory_improvement_publishes_the_model_error_and_can_be_retried() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, writer) = factory_draft_page(home.path()).await;
+    factory_template(&page).await;
+    let mut events = page.events("/api/events").await;
+    let body = json!({ "note": "Simulate a model failure" });
+    assert_eq!(page.call("POST", IMPROVE_ASK, Some(body)).await.status, 202);
+    let failed = event_where(&mut events, |e| {
+        e["improvement"] == "ask" && e["state"] == "failed"
+    })
+    .await;
+    let got = page.call("GET", IMPROVE_ASK, None).await;
+    assert_eq!(got.json()["state"], "failed");
+    assert_eq!(got.json()["reason"], failed["reason"]);
+    assert!(got.body.contains("the model is unavailable"));
+    writer.release.add_permits(1);
+    let retry = json!({ "note": "Cite sources" });
+    assert_eq!(
+        page.call("POST", IMPROVE_ASK, Some(retry)).await.status,
+        202
+    );
+    let ready = event_where(&mut events, |e| {
+        e["improvement"] == "ask" && e["state"] == "ready"
+    })
+    .await;
+    // No supervisor: failure to start the optional evaluation doesn't lose the proposal.
+    assert!(ready["evaluation_error"].is_string(), "{ready}");
+    let got = page.call("GET", IMPROVE_ASK, None).await.json();
+    assert_eq!(got["evaluation_error"], ready["evaluation_error"]);
+    page.agent.shutdown().await;
+}
+
+/// A real evaluation worker on loopback with a model held until the test releases it.
+async fn evaluating_page(
+    home: &std::path::Path,
+) -> (
+    ChatPage,
+    Agent,
+    proofkin::profile::InstanceLock,
+    Arc<FactoryWriter>,
+) {
+    use proofkin::factory::runner;
+    use proofkin::workers::{Launch, Supervisor};
+
+    let dir = home.join("owner");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("profile.json"),
+        r#"{"copilot":{"source":"token","host":"github.com"}}"#,
+    )
+    .unwrap();
+    let profile = Profile::open_in(home, "owner").unwrap();
+    let mut config = AgentConfig::new("owner", profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let eval = runner::eval_worker(
+        &profile,
+        agent.addr(),
+        &agent.trusted(),
+        &[Provider::Copilot],
+    )
+    .unwrap();
+    agent.allow(eval.entry.unwrap());
+    let lock = eval.profile.lock_instance().unwrap();
+    let writer = Arc::new(FactoryWriter {
+        calls: AtomicUsize::new(0),
+        release: Semaphore::new(0),
+    });
+    let mut config = AgentConfig::new("owner-eval", eval.profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust = eval.profile.trust().unwrap();
+    config.owner_id = Some(agent.id());
+    config.executor = Some(writer.clone());
+    config.shares = eval.profile.shares().unwrap();
+    let (worker, _events) = Agent::bind(config).await.unwrap();
+    worker.watch_shares(
+        eval.profile.shares_path(),
+        eval.profile.data_folder(),
+        Duration::from_millis(20),
+    );
+    agent.connect(worker.addr()).await.unwrap();
+    wait_until("the evaluation worker connects", || {
+        !agent.peers().is_empty()
+    })
+    .await;
+    let supervisor = Supervisor::new(
+        profile.clone(),
+        agent.clone(),
+        Launch {
+            exe: home.join("unused"),
+            network: Network::Local,
+            ip: None,
+            bridge: None,
+        },
+    );
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: Some(supervisor),
+    };
+    let proposer = Arc::new(FactoryWriter {
+        calls: AtomicUsize::new(0),
+        release: Semaphore::new(1),
+    });
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        Some(proposer),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (host, token) = server
+        .url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/#t=")
+        .unwrap();
+    let page = ChatPage {
+        agent,
+        port: host.rsplit_once(':').unwrap().1.parse().unwrap(),
+        host: host.into(),
+        token: token.into(),
+    };
+    factory_template(&page).await;
+    (page, worker, lock, writer)
+}
+
+#[tokio::test]
+async fn a_factory_evaluation_outlives_the_post_and_publishes_its_signed_result() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, worker, _lock, model) = evaluating_page(home.path()).await;
+    let mut events = page.events("/api/events").await;
+    let body = json!({ "confirm": true, "repetitions": 1 });
+    let started = tokio::time::timeout(wait(), page.call("POST", EVALUATE_ASK, Some(body.clone())))
+        .await
+        .expect("the POST must not wait for any case");
+    assert_eq!(started.status, 202, "{}", started.body);
+    let started = started.json();
+    assert_eq!(started["state"], "evaluating");
+    let id = started["id"].as_str().unwrap();
+    let event = event_where(&mut events, |e| e["evaluation"] == id).await;
+    assert_eq!(event["type"], "factory");
+    assert_eq!(event["state"], "evaluating");
+    assert_eq!(event["agent"], "ask");
+    drop(events);
+    wait_until("the worker is running a case", || {
+        model.calls.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let path = format!("/api/factory/evaluations/{id}");
+    let pending = page.call("GET", &path, None).await.json();
+    assert_eq!(pending["state"], "evaluating");
+    assert_eq!(pending["running"], true);
+    let agent = page
+        .call("GET", "/api/factory/agents/ask", None)
+        .await
+        .json();
+    assert_eq!(agent["activity"], "evaluating");
+    assert_eq!(
+        page.call("POST", EVALUATE_ASK, Some(body)).await.status,
+        409
+    );
+    let mut events = page.events("/api/events").await;
+    model.release.add_permits(1);
+    // This model returns a blueprint, not the answers the suite expects.
+    let event = event_where(&mut events, |e| {
+        e["evaluation"] == id && e["state"] != "evaluating"
+    })
+    .await;
+    assert_eq!(event["state"], "failed", "{event}");
+    assert!(event["seq"].is_number());
+    let report = page.call("GET", &path, None).await.json();
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["state"], "failed");
+    assert_eq!(report["reason"], event["reason"]);
+    assert!(report["reason"].is_string());
+    assert_eq!(report["done"], started["total"]);
+    assert_eq!(report["running"], false);
+    worker.shutdown().await;
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_an_improvements_evaluation_keeps_the_proposal_and_releases_the_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, worker, _lock, model) = evaluating_page(home.path()).await;
+    let mut events = page.events("/api/events").await;
+    let body = json!({ "note": "Cite every fact" });
+    let started = page.call("POST", IMPROVE_ASK, Some(body)).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    let ready = event_where(&mut events, |e| {
+        e["improvement"] == "ask" && e["state"] == "ready"
+    })
+    .await;
+    let id = ready["evaluation_id"].as_str().expect("evaluation started");
+    wait_until("the worker is running a case", || {
+        model.calls.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let path = format!("/api/factory/evaluations/{id}");
+    let cancelled = page.call("DELETE", &path, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(cancelled.json()["state"], "cancelled");
+    assert_eq!(cancelled.json()["verified"], true);
+    event_where(&mut events, |e| {
+        e["evaluation"] == id && e["state"] == "cancelled"
+    })
+    .await;
+    let result = page.call("GET", IMPROVE_ASK, None).await.json();
+    assert_eq!(result["proposal"]["id"], ready["proposal_id"]);
+    assert_eq!(result["proposal"]["evaluation"]["state"], "cancelled");
+    assert_eq!(page.call("DELETE", FACTORY_ASK, None).await.status, 200);
+    worker.shutdown().await;
+    page.agent.shutdown().await;
+}
+
+#[test]
+fn restarting_the_boss_fails_interrupted_web_evaluations_and_improvements() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let home = tempfile::tempdir().unwrap();
+    let path = runtime().block_on(async {
+        let (page, _worker, _lock, model) = evaluating_page(home.path()).await;
+        let body = json!({ "confirm": true, "repetitions": 1 });
+        let started = page.call("POST", EVALUATE_ASK, Some(body)).await;
+        assert_eq!(started.status, 202, "{}", started.body);
+        wait_until("the worker is running a case", || {
+            model.calls.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        format!(
+            "/api/factory/evaluations/{}",
+            started.json()["id"].as_str().unwrap()
+        )
+    });
+    runtime().block_on(async {
+        let (page, _) = factory_draft_page(home.path()).await;
+        let report = page.call("GET", &path, None).await.json();
+        assert_eq!(report["state"], "failed", "{report}");
+        assert_eq!(report["verified"], true);
+        let worker = Profile::open_in(home.path(), "owner-eval").unwrap();
+        assert!(
+            worker
+                .shares()
+                .unwrap()
+                .get(proofkin::factory::runner::SHARE)
+                .is_none()
+        );
+        assert!(
+            report["reason"]
+                .as_str()
+                .unwrap()
+                .contains("boss restarted while evaluating")
+        );
+        let body = json!({ "note": "Cite every fact" });
+        let started = page.call("POST", IMPROVE_ASK, Some(body)).await;
+        assert_eq!(started.status, 202, "{}", started.body);
+    });
+    runtime().block_on(async {
+        let (page, _) = factory_draft_page(home.path()).await;
+        let result = page.call("GET", IMPROVE_ASK, None).await;
+        assert_eq!(result.json()["state"], "failed");
+        assert!(result.body.contains("boss restarted while improving"));
+        page.agent.shutdown().await;
+    });
 }
 
 /// #3357: an agent with no release is deleted through the web UI's API to the factory's
@@ -31546,14 +32150,16 @@ async fn the_factory_api_answers_as_its_contract_says() {
 
     // Drafts: from a template (no model), refused when they can't be one.
     let drafts = "/api/factory/drafts";
-    let draft = call(
+    let started = call(
         "POST",
         drafts.into(),
         drafts,
         Some(serde_json::json!({ "template": "researcher", "name": "ask" })),
-        201,
+        202,
     )
     .await;
+    assert_eq!(started, json!({ "name": "ask", "state": "drafting" }));
+    let draft = ready_factory_draft(port, token, "ask").await;
     assert_eq!(draft["provenance"]["source"], "template");
     assert_eq!(
         draft["blueprint"]["model"]["providers"],

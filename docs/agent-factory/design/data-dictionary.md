@@ -75,7 +75,6 @@ Rules that apply to every field:
 | Draft | problems | array of Problem | Yes | Internal | Say what must change before building | Not stored (computed) | Empty when it passes validation |
 | Draft | provenance | object {source, provider, model, effort, template, description_sha256, at} | Yes | Internal | Record what wrote the draft | As long as the agent; copied into releases | How it was first written (`model`, `template` or `file`): which model wrote it, from which template, and a hash of the description (not its text) |
 | Draft | tries | integer, 0 to 3 | Yes | Internal | Show how many tries the model needed | Kept with the provenance | Model tries until it passed or gave up; 0 when no model wrote it |
-| Draft | proposal | Proposal | No | Internal | Show the improvement proposal a draft is | Kept with the proposal | Only in the answer to an improvement |
 | CheckRequest | folders | array of shared folder names | No | Internal | Check against these deployment folders | Not stored | Defaults to the blueprint's deploy folders |
 | CheckResult | passed | boolean | Yes | Public | Say whether it can be built | Not stored | True when no problem is an error |
 | CheckResult | problems | array of Problem | Yes | Internal | List errors and warnings with fixes | Not stored | Least-privilege warnings included |
@@ -96,7 +95,8 @@ Rules that apply to every field:
 | Evaluation | id | string | Yes | Internal | Name the evaluation | As long as the agent | ev-YYYYMMDD-HHMMSS-agent, e.g. ev-20261124-091500-fin-analyst |
 | Evaluation | agent | string | Yes | Internal | Say whose evaluation it is | As long as the agent | The agent's name |
 | Evaluation | build | string, SHA-256 | Yes | Internal | Tie results to exactly one build | As long as the agent | The build hash; a release needs a passing evaluation of the same hash |
-| Evaluation | state | string: running, passed, failed or cancelled | Yes | Internal | Show progress and the outcome | As long as the agent | passed means the gate passed for the recommended candidate |
+| Evaluation | state | string: evaluating, running, passed, failed or cancelled | Yes | Internal | Show progress and the outcome | As long as the agent | The web job says evaluating while the journal says running; passed means the gate passed for the recommended candidate |
+| Evaluation | reason | string | No | Internal | Explain a failure | From the report | Why it stopped or the first gate failure |
 | Evaluation | results | array of CandidateResult | Yes | Internal | Compare candidates | As long as the agent (outputs 30 days) | One per candidate |
 | Evaluation | gate | object {passed, reasons} | Yes | Internal | Say whether it may be released, and why not | As long as the agent | Reasons name each threshold missed |
 | Evaluation | recommended | {provider, model, effort} or null | No | Internal | Suggest the model to release | As long as the agent | The cheapest passing candidate, or the preferred one; null when none passed |
@@ -131,7 +131,10 @@ Rules that apply to every field:
 | AgentList | agents | array of AgentSummary | Yes | Internal | List the registry | Not stored | Factory agents of the profile, drafts and imports included |
 | AgentSummary | name | string | Yes | Internal | Name the agent | As long as the agent | The agent's name |
 | AgentSummary | title | string | Yes | Internal | Show the agent | As long as the agent | From its blueprint |
-| AgentSummary | state | string: draft, active, deprecated, retired or imported | Yes | Internal | Show its lifecycle | As long as the agent | Plans refuse retired agents and warn about deprecated ones |
+| AgentSummary | state | string: drafting, failed, draft, active, deprecated, retired or imported | Yes | Internal | Show its lifecycle | As long as the agent | Drafting and failed precede the first draft |
+| AgentSummary | reason | string | No | Internal | Explain a failed draft | Until retried | Redacted failure |
+| AgentSummary | activity | evaluating, improving or null | No | Internal | Show work in progress | Until it ends | Independent of the lifecycle |
+| AgentSummary | improvement | object or null | No | Internal | Find the last web proposal or failure | Until the next improvement | State and result references or reason |
 | AgentSummary | active_version | string or null | No | Internal | Say which release agent=name uses | As long as the agent | Null for drafts and imports not yet evaluated |
 | AgentSummary | versions | array of semantic versions | Yes | Internal | List releases | As long as the agent | Newest first |
 | AgentSummary | deployments | array of Deployment | Yes | Internal | Show where it runs | As long as the agent | Its digital workers |
@@ -227,6 +230,15 @@ Rules that apply to every field:
 | Watch | when | string, a schedule (daily 03:00, every 6h) | Yes | Internal | Say when the evaluation runs | As long as the agent | Same forms as proofkin schedule add --when |
 | Watch | fail_after | integer, 1 to 10 | Yes | Internal | Avoid alerting on one flaky run | As long as the agent | Failed runs in a row that open an incident |
 | Watch | enabled | boolean | Yes | Internal | Pause and resume the watch | As long as the agent | A paused watch runs nothing |
+| Improvement | name | string | Yes | Internal | Identify the agent | As long as the agent | The agent's name |
+| Improvement | state | idle, improving, ready or failed | Yes | Internal | Follow work across page loads | Until the next improvement | Idle before the first request |
+| Improvement | reason | string | No | Internal | Explain a failure | Until the next improvement | Redacted failure |
+| Improvement | proposal_id | string | No | Internal | Identify the resulting proposal | Until the next improvement | When ready |
+| Improvement | proposal | Proposal | No | Confidential | Read the result | Kept with the agent | Loaded by ID when ready |
+| Improvement | evaluation_id | string | No | Internal | Follow the requested evaluation | Until the next improvement | When started |
+| Improvement | evaluation_error | string | No | Internal | Explain why evaluation did not start | Until the next improvement | The proposal is still ready |
+| ImprovementRequest | evaluate | boolean | No | Internal | Evaluate the new draft | Request only | Defaults to true |
+| ImprovementRequest | provider | string | No | Internal | Choose the owner's model provider | Proposal provenance | Defaults to the first signed-in provider |
 | ImprovementRequest | cases | array of eval case ids | No | Internal | Say what to improve | Kept with the proposal | Defaults to every failing case of the last evaluation |
 | ImprovementRequest | note | string, at most 2,000 characters | No | Confidential | Guide the proposal | Kept with the proposal | The owner's guidance to the model |
 | ImprovementRequest | observations | array of observation ids (O1...) | No | Internal | Improve on real failures | Kept with the observations | The failing cases their regression drafts come from join cases; each is marked with the proposal |
@@ -345,6 +357,7 @@ erDiagram
 | Path in the profile | Holds | Kept |
 | --- | --- | --- |
 | `factory/drafts/<name>.json` | Draft blueprints with provenance | Until deleted |
+| `factory/drafts/<name>.status` | Web draft in progress or redacted failure reason, not the description | Until the draft is saved or the name reused |
 | `factory/agents/<name>/builds/<hash>/` | Built agent file, skills, team plan, suite | As long as a release or evaluation names them |
 | `factory/agents/<name>/evaluations/<id>.json` | Reports, runs and verdicts; outputs for 30 days | As long as the agent |
 | `factory/evaluation/` | The running evaluation's workspace: the folder its worker shares for evaluations, with the cases' fixtures and the attacks' files, and the lock that lets one evaluation run at a time | Until the evaluation ends |

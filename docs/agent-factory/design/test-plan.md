@@ -6,7 +6,7 @@ A test for every acceptance criterion in `spec/SPEC.md` and every high-risk thre
 
 | Covers | Level | Test | Data |
 | --- | --- | --- | --- |
-| AC-1 | Integration | A fake executor answers with a valid blueprint: createDraft returns 201, no problems, and provenance names the provider, model and effort | A fake provider answer |
+| AC-1 | Integration | createDraft returns 202 before a fake executor answers. After the ready event, getDraft returns the blueprint, problems and provenance | A fake provider answer |
 | AC-1 | Unit | The drafting prompt holds the schema, the catalog's names and the description, and no secrets | A catalog with a planted token |
 | AC-2 | Integration | Answers with an unknown skill, then a bad name, then valid: the draft passes on the third try; four bad answers stop at 3 tries with the problems and fixes | Scripted fake answers |
 | AC-2 | Contract | PUT of an edited blueprint with an error returns 200 with passed false, and evaluating it is refused with 409 | The contract's examples |
@@ -36,7 +36,7 @@ A test for every acceptance criterion in `spec/SPEC.md` and every high-risk thre
 | AC-22 | Contract | GET metrics after 10 tasks returns per-version counts, durations, attempts, check pass rate, model mix and usage, and the audit file holds no prompt text | Fake tasks |
 | AC-23 | Integration | With tasks_per_day 2, the third task is refused before any model call with a one-line reason and audited as refused | A deployed worker |
 | AC-24 | Integration | A drift watch with fail_after 2 opens an incident on the second failing scheduled evaluation and alerts with the failing cases | Scripted evaluations |
-| AC-25 | Integration | proposeImprovement creates a new draft with a diff, evaluates it on the suite plus regression cases, and the active release is unchanged until a release | Failing cases |
+| AC-25 | Integration | proposeImprovement answers before the model; after disconnect getImprovement and the factory event identify the new draft's proposal, evaluated next unless disabled. The active release is unchanged until a release | Failing cases |
 | AC-26 | E2E | bob sees only the release published to him, with access and eval summary, and dana sees nothing; no knowledge topic or path is in any message | Three agents on localhost |
 | AC-27 | E2E | bob imports fin-analyst 1.2.0: verified, nothing runs, state imported; it can't run in a plan until a local evaluation passes or bob accepts the publisher's report | Two agents on localhost |
 | AC-28 | Integration | A deprecated agent draws a plan check warning naming its replacement; a retired one is refused, its workers stop and its releases stay | A registry |
@@ -61,8 +61,9 @@ A test for every acceptance criterion in `spec/SPEC.md` and every high-risk thre
   slots and finishes within its estimate plus 20%.
 - **Security:** the TM tests above, plus `cargo clippy`, the secret and license checks,
   and a live check of the adversarial suite against real Copilot.
-- **Reliability:** an agent killed during an evaluation and during a canary resumes the run,
-  or rolls back, without running a case twice.
+- **Reliability:** web evaluations and improvements survive a disconnect, refuse duplicate
+  starts and show why they failed after a boss restart. CLI evaluations and canaries resume
+  or roll back without running a case twice.
 - **Accessibility:** the web UI's Agent factory passes the checks in `docs/ux-guidelines.md`
   and a keyboard-only pass.
 - **Live:** `scripts/live_test.py` drafts, evaluates, releases, deploys and retires an agent

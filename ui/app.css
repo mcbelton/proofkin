@@ -1241,6 +1241,7 @@ textarea { resize: vertical; }
   text-align: left; cursor: pointer;
 }
 .factory-open:focus-visible { outline-offset: -2px; }
+.factory-open[role="status"] { cursor: default; }
 .factory-about { display: flex; flex-direction: column; min-width: 0; }
 .factory-agent .sub.attention { color: var(--text); }
 .list li.factory-retired { display: block; padding: 0; }

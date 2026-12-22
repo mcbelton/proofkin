@@ -261,6 +261,14 @@ function factoryIncidents(w) {
 }
 
 // ---------- improve ----------
+function renderFactoryImproveStatus() {
+  const status = $("#factory-improve-progress");
+  if (!status) return;
+  const { activity, improvement } = factoryState.agent;
+  $("#fpanel-improve form").hidden = Boolean(activity);
+  status.textContent = activity ? factoryWorking(activity) : factoryImprovementResult(improvement);
+}
+
 function renderFactoryImprove() {
   const panel = $("#fpanel-improve");
   const agent = factoryState.agent;
@@ -293,14 +301,14 @@ function renderFactoryImprove() {
     using ? factoryField("factory-improve-using", "Written by", using) : null,
     el("label", { class: "check", for: "factory-improve-evaluate" }, evaluate,
       el("span", { text: "Evaluate it next, on the model its active release runs on" })),
-    status, error,
+    error,
     el("div", { class: "factory-actions" }, go));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (buttonBusy(go)) return;
+    if (buttonBusy(go) || form.hidden) return;
     error.textContent = "";
-    const restore = markBusy(go, "Your model is writing it…");
-    status.textContent = "Your model reads what failed and writes the new version, read-only in an empty folder; it takes a minute.";
+    const restore = markBusy(go, "Starting…");
+    const current = factoryState.agent;
     try {
       const body = { cases: factoryTicked(form, "improve-cases"), evaluate: evaluate.checked };
       const seen = new Set((factoryState.agent?.monitoring?.observations ?? []).map((o) => o.id));
@@ -309,22 +317,16 @@ function renderFactoryImprove() {
       if (note.value.trim()) body.note = note.value.trim();
       if (using) body.provider = using.value;
       const res = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/improvements`, { method: "POST", body: JSON.stringify(body) });
-      factoryState.observationsPicked = new Set();
-      const id = res.proposal?.id ?? "";
-      toast(res.evaluation ? `Improvement ${id} of ${agent.name} is its draft now; evaluating it (${res.evaluation.id})`
-        : res.evaluation_error ? `Improvement ${id} is its draft now; it wasn't evaluated: ${res.evaluation_error}`
-          : `Improvement ${id} of ${agent.name} is its draft now`);
-      await refreshFactoryAgent();
-      await loadFactory().catch(() => {});
-      ($("#factory-proposals [data-proposal] summary") ?? $("#factory-improve-btn"))?.focus();
+      factoryStarted(res, current);
     } catch (err) {
       error.textContent = err.message;
-      restore();
-      status.textContent = "";
       (/note/.test(err.message) ? note : go).focus();
+    } finally {
+      restore();
     }
   });
-  panel.replaceChildren(intro, form, el("h3", { text: "Proposals" }), list);
+  panel.replaceChildren(intro, status, form, el("h3", { text: "Proposals" }), list);
+  renderFactoryImproveStatus();
 }
 
 function factoryProposalList(agent) {

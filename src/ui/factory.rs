@@ -6,10 +6,13 @@
 //! they do is recorded as theirs (`by`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::Context;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,7 +22,9 @@ use crate::factory::blueprint::{Catalog, Problem, from_value, has_errors, name_p
 use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::routing::Route;
 use crate::factory::runner::{self, Judges, Request, Runner};
-use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, UNDO_MS, now};
+use crate::factory::store::{
+    Draft, DraftStatus, FactoryStore, ImprovementStatus, Lifecycle, Provenance, UNDO_MS, now,
+};
 use crate::factory::{capabilities, draft, improve, observe, reuse, templates};
 use crate::llm::{Executor, ExecutorConfig, Provider, SdkExecutor};
 
@@ -112,8 +117,7 @@ pub(super) async fn create_draft(
     State(s): State<AppState>,
     Json(body): Json<NewDraft>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let by = owner(&s);
-    let (code, answer) = new_draft(&s, body, &by).await?;
+    let (code, answer) = new_draft(&s, body, DraftFor::Page).await?;
     Ok((code, Json(answer)))
 }
 
@@ -174,13 +178,30 @@ pub(super) async fn executor_for(
     Ok((started.clone(), Some(started)))
 }
 
-/// Makes draft `body` asks for; `by` made it: `201 Created` with the draft. Unless it is a
-/// variant made on purpose, the agents that already fit its goal come first: `200 OK` with
-/// them and the offer, and no draft (#3046).
+pub(super) enum DraftFor<'a> {
+    Page,
+    Mcp(&'a str),
+}
+
+enum DraftSource {
+    Model {
+        description: String,
+        template: Option<String>,
+        needs: Vec<reuse::Need>,
+        provider: Provider,
+    },
+    Template {
+        template: String,
+        blueprint: Value,
+    },
+}
+
+/// The page gets an acknowledgement; the MCP tool still returns the finished draft.
+/// Either may first get a reuse offer with no draft (#3046).
 pub(super) async fn new_draft(
-    s: &Shared,
+    s: &AppState,
     body: NewDraft,
-    by: &str,
+    caller: DraftFor<'_>,
 ) -> Result<(StatusCode, Value), ApiError> {
     let profile = s.profile_now();
     let catalog = Catalog::of(&profile).map_err(internal)?;
@@ -245,6 +266,9 @@ pub(super) async fn new_draft(
         ));
     }
     let store = FactoryStore::of(&profile);
+    store
+        .check_not_drafting(&name)
+        .map_err(super::releases::refused)?;
     let goal = reuse::goal_of_draft(template, description, &needs);
     let id = || Ok(owner_id(s));
     if let Some(found) =
@@ -252,7 +276,7 @@ pub(super) async fn new_draft(
     {
         return Ok((StatusCode::OK, matches_json(&found)));
     }
-    let (draft, what) = match description {
+    let source = match description {
         Some(description) => {
             let provider = match body.provider {
                 Some(p) if catalog.providers.contains(&p) => p,
@@ -270,22 +294,126 @@ pub(super) async fn new_draft(
                     ))
                 })?,
             };
-            let (executor, started) = executor_for(s, provider).await?;
+            DraftSource::Model {
+                description: description.to_owned(),
+                template: template.map(str::to_owned),
+                needs,
+                provider,
+            }
+        }
+        None => {
+            let template = template.ok_or_else(|| bad_request("choose a template"))?;
+            DraftSource::Template {
+                template: template.to_owned(),
+                blueprint: templates::instantiate(template, &name, &catalog)
+                    .map_err(|e| conflict(format!("{e:#}")))?,
+            }
+        }
+    };
+    if let DraftFor::Mcp(by) = caller {
+        let (draft, what) = write_draft(s, &name, source, &catalog)
+            .await
+            .map_err(|e| internal(format!("{e:#}")))?;
+        store
+            .create_draft(&name, &draft, by, &what)
+            .map_err(|e| conflict(format!("{e:#}")))?;
+        if let Some(template) = template {
+            templates::write_fixtures(template, &store.fixtures_dir(&name))
+                .map_err(|e| internal(format!("writing its fixtures: {e:#}")))?;
+        }
+        let problems =
+            runner::draft_problems(&store, &name, &draft.blueprint, &catalog.without(&name));
+        s.send(json!({ "type": "factory" }));
+        return Ok((StatusCode::CREATED, draft_json(&draft, &problems)));
+    }
+
+    let work = super::new_work(&s.agent, crate::agent::WorkKind::Task)?;
+    store.begin_draft(&name).map_err(super::releases::refused)?;
+    let answer = draft_status_json(&name, &DraftStatus::Drafting);
+    draft_event(s, &name, &DraftStatus::Drafting);
+    let s = s.clone();
+    tokio::spawn(async move {
+        let _work = work;
+        let writing = write_draft(&s, &name, source, &catalog);
+        let result = std::panic::AssertUnwindSafe(writing)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("drafting stopped unexpectedly; try again")));
+        if let Err(e) = store.finish_draft(&name, &owner(&s), result, |status| {
+            draft_event(&s, &name, status)
+        }) {
+            s.system(
+                "error",
+                format!("Could not save draft status for {name}: {e:#}"),
+            );
+        }
+    });
+    Ok((StatusCode::ACCEPTED, answer))
+}
+
+async fn start_model(
+    s: &Shared,
+    provider: Provider,
+    deadline: tokio::time::Instant,
+    timeout: &'static str,
+) -> anyhow::Result<(Arc<dyn Executor>, Option<Arc<SdkExecutor>>)> {
+    tokio::time::timeout_at(deadline, executor_for(s, provider))
+        .await
+        .context(timeout)?
+        .map_err(|(_, Json(body))| {
+            anyhow::anyhow!(
+                "{}",
+                body["error"].as_str().unwrap_or("the model couldn't start")
+            )
+        })
+}
+
+async fn stop_model(s: &Shared, name: &str, started: Option<Arc<SdkExecutor>>) {
+    if let Some(started) = started
+        && tokio::time::timeout(Duration::from_secs(30), started.stop())
+            .await
+            .is_err()
+    {
+        s.system(
+            "warn",
+            format!("The model for {name} didn't stop in 30 seconds"),
+        );
+    }
+}
+
+async fn write_draft(
+    s: &Shared,
+    name: &str,
+    source: DraftSource,
+    catalog: &Catalog,
+) -> anyhow::Result<(Draft, String)> {
+    match source {
+        DraftSource::Model {
+            description,
+            template,
+            needs,
+            provider,
+        } => {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2 * 60 * 60);
+            let timeout = "the draft took longer than 2 hours; try again";
+            let (executor, started) = start_model(s, provider, deadline, timeout).await?;
             let request = draft::Request {
-                name: &name,
-                description,
-                template,
+                name,
+                description: &description,
+                template: template.as_deref(),
                 needs: &needs,
                 provider,
             };
             let progress = |line: String| {
                 s.send(json!({ "type": "factory", "draft": name, "progress": line }));
             };
-            let written = draft::write(executor.as_ref(), &request, &catalog, &progress).await;
-            if let Some(started) = started {
-                started.stop().await;
-            }
-            let written = written.map_err(|e| internal(format!("{e:#}")))?;
+            let written = tokio::time::timeout_at(
+                deadline,
+                draft::write(executor.as_ref(), &request, catalog, &progress),
+            )
+            .await;
+            stop_model(s, name, started).await;
+            let written = written.context(timeout)??;
             let model = written
                 .draft
                 .provenance
@@ -298,39 +426,39 @@ pub(super) async fn new_draft(
                     .map(|t| format!(" and template {t}"))
                     .unwrap_or_default()
             );
-            (written.draft, what)
+            Ok((written.draft, what))
         }
-        None => {
-            let Some(template) = template else {
-                return Err(bad_request(
-                    "describe what the agent should do, or start from a template",
-                ));
-            };
-            let blueprint = templates::instantiate(template, &name, &catalog)
-                .map_err(|e| conflict(format!("{e:#}")))?;
+        DraftSource::Template {
+            template,
+            blueprint,
+        } => {
             let draft = Draft {
                 blueprint,
                 provenance: Provenance {
                     source: "template".into(),
-                    template: Some(template.to_owned()),
+                    template: Some(template.clone()),
                     at: now(),
                     ..Provenance::default()
                 },
                 tries: 0,
             };
-            (draft, format!("drafted from template {template}"))
+            Ok((draft, format!("drafted from template {template}")))
         }
-    };
-    store
-        .create_draft(&name, &draft, by, &what)
-        .map_err(|e| conflict(format!("{e:#}")))?;
-    if let Some(template) = template {
-        templates::write_fixtures(template, &store.fixtures_dir(&name))
-            .map_err(|e| internal(format!("writing its fixtures: {e:#}")))?;
     }
-    let problems = runner::draft_problems(&store, &name, &draft.blueprint, &catalog.without(&name));
-    s.send(json!({ "type": "factory" }));
-    Ok((StatusCode::CREATED, draft_json(&draft, &problems)))
+}
+
+fn draft_status_json(name: &str, status: &DraftStatus) -> Value {
+    let mut value = json!(status);
+    value["name"] = json!(name);
+    value
+}
+
+pub(super) fn draft_event(s: &Shared, name: &str, status: &DraftStatus) {
+    let mut event = json!(status);
+    event["type"] = json!("factory");
+    event["agent"] = json!(name);
+    event["draft"] = json!(name);
+    s.send(event);
 }
 
 fn draft_of(store: &FactoryStore, name: &str) -> Result<Draft, ApiError> {
@@ -346,9 +474,21 @@ pub(super) async fn get_draft(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let store = FactoryStore::of(&s.info.profile);
-    let draft = draft_of(&store, &name)?;
+    if !crate::profile::name_ok(&name) {
+        return Err(not_found(format!("the factory has no draft '{name}'")));
+    }
+    if let Some(status) = store.draft_status(&name).map_err(internal)? {
+        return Ok(Json(draft_status_json(&name, &status)));
+    }
+    let draft = store
+        .draft(&name)
+        .map_err(internal)?
+        .ok_or_else(|| not_found(format!("the factory has no draft '{name}'")))?;
     let problems = runner::draft_problems(&store, &name, &draft.blueprint, &catalog_of(&s, &name)?);
-    Ok(Json(draft_json(&draft, &problems)))
+    let mut value = draft_json(&draft, &problems);
+    value["name"] = json!(name);
+    value["state"] = json!("ready");
+    Ok(Json(value))
 }
 
 pub(super) async fn save_draft(
@@ -577,6 +717,14 @@ fn agent_json(
     name: &str,
     all: bool,
 ) -> Result<Value, ApiError> {
+    if let Some(status) = store.draft_status(name).map_err(internal)? {
+        let mut row = draft_status_json(name, &status);
+        row["title"] = json!("");
+        row["has_draft"] = json!(false);
+        row["versions"] = json!([]);
+        row["deployments"] = json!([]);
+        return Ok(row);
+    }
     let draft = store.draft(name).map_err(internal)?;
     let state = store.state(name).map_err(internal)?;
     if draft.is_none() && state.is_none() {
@@ -595,6 +743,14 @@ fn agent_json(
     let evaluations = store.evaluations(name).map_err(internal)?;
     let shown = if all { evaluations.len() } else { 1 };
     let lifecycle = state.as_ref().map_or(Lifecycle::Draft, |st| st.state);
+    let improvement = state.as_ref().and_then(|st| st.improvement.as_ref());
+    let activity = if state.as_ref().is_some_and(|st| st.web_evaluation.is_some()) {
+        Some("evaluating")
+    } else if matches!(improvement, Some(ImprovementStatus::Improving)) {
+        Some("improving")
+    } else {
+        None
+    };
     let releases: Vec<Value> = if all {
         crate::factory::release::releases(store, name)
             .map_err(internal)?
@@ -626,6 +782,8 @@ fn agent_json(
         // An import never has one: its blueprint is its publisher's.
         "has_draft": draft.is_some(),
         "state": lifecycle,
+        "activity": activity,
+        "improvement": improvement,
         "active_version": state.as_ref().and_then(|st| st.active_version.clone()),
         "versions": state.as_ref().map(|st| st.versions.clone()).unwrap_or_default(),
         "replacement": state.as_ref().and_then(|st| st.replacement.clone()),
@@ -687,9 +845,12 @@ pub(super) fn agents(s: &Shared) -> Result<Value, ApiError> {
     // Retired agents whose retention passed lose their releases and reports now.
     let _ = crate::factory::lifecycle::purge_due(&store, chrono::Utc::now());
     let mut catalogs = Catalogs::new(s);
-    let agents = store
-        .names()
-        .map_err(internal)?
+    // Jobs first: a draft that finishes between reads must still appear, just once.
+    let mut names = store.draft_jobs().map_err(internal)?;
+    names.extend(store.names().map_err(internal)?);
+    names.sort();
+    names.dedup();
+    let agents = names
         .iter()
         .map(|name| agent_json(&store, s, &mut catalogs, name, false))
         .collect::<Result<Vec<_>, _>>()?;
@@ -805,17 +966,18 @@ pub(super) async fn start_evaluation(
     Json(body): Json<EvaluationBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let by = owner(&s);
-    let (code, value) = evaluate(&s, &name, body, &by).await?;
+    let (code, value) = evaluate(&s, &name, body, &by, false)?;
     Ok((code, Json(value)))
 }
 
 /// Evaluates draft `name` as `body` asks: its estimate (`confirm` false), or the evaluation
 /// started (`confirm`) on the owner's evaluation worker; `by` started it.
-pub(super) async fn evaluate(
+pub(super) fn evaluate(
     s: &Arc<Shared>,
     name: &str,
     body: EvaluationBody,
     by: &str,
+    after_improvement: bool,
 ) -> Result<(StatusCode, Value), ApiError> {
     let profile = s.profile_now();
     let store = FactoryStore::of(&profile);
@@ -827,6 +989,12 @@ pub(super) async fn evaluate(
                 .is_some());
     if !known {
         return Err(not_found(format!("the factory has no draft '{name}'")));
+    }
+    if body.confirm
+        && !after_improvement
+        && let Some(st) = store.state(name).map_err(internal)?
+    {
+        st.check_idle().map_err(super::releases::refused)?;
     }
     let worker_name = runner::worker_name(&profile.name);
     if let Some(peer) = body.peer.as_deref().filter(|p| *p != worker_name) {
@@ -876,6 +1044,7 @@ pub(super) async fn evaluate(
     let supervisor = s.info.workers.clone().ok_or_else(|| {
         conflict("this agent can't run your evaluation worker (a digital worker can't own workers)")
     })?;
+    let work = super::new_work(&s.agent, crate::agent::WorkKind::Task)?;
     let lock = store
         .lock_evaluation()
         .map_err(|e| conflict(format!("{e:#}")))?;
@@ -890,33 +1059,39 @@ pub(super) async fn evaluate(
     }
     let folders = profile.shares().map_err(internal)?;
     let resumable = runner::unfinished(&store, name, &planned.build.hash).map_err(internal)?;
-    let setup = match resumable {
-        Some(e) => runner::resume(&store, e, &planned.blueprint, &folders),
-        None => runner::prepare(
+    let evaluation = match resumable {
+        Some(e) => e,
+        None => runner::journal(
             &store,
-            Request {
+            &Request {
                 blueprint: &planned.blueprint,
                 build: &planned.build,
-                candidates: planned.candidates.clone(),
+                candidates: planned.candidates,
                 repetitions: planned.repetitions,
                 by: by.to_owned(),
                 worker: worker.profile.name.clone(),
                 worker_id: worker.id,
                 folders: &folders,
             },
-        ),
-    }
-    .map_err(|e| bad_request(format!("{e:#}")))?;
-    runner::install(&worker.profile, &setup.share).map_err(internal)?;
+        )
+        .map_err(|e| bad_request(format!("{e:#}")))?,
+    };
     let key = profile.identity().map_err(internal)?;
-    let id = setup.evaluation.id.clone();
-    let shown = view(&setup.evaluation, true);
+    let id = evaluation.id.clone();
+    let shown = view(&evaluation, true);
+    // Register before a fast worker can finish, or a client can cancel the journal.
+    let mut running = s.evaluations.lock().unwrap();
+    store
+        .begin_web_evaluation(&evaluation, after_improvement)
+        .map_err(super::releases::refused)?;
+    evaluation_event(s, &evaluation);
+    s.system("info", format!("Evaluating {name} ({id})"));
     let shared = s.clone();
-    let task = tokio::spawn(async move {
-        // Held while it runs: one evaluation at a time.
+    let (stop, mut cancelled) = tokio::sync::mpsc::channel::<String>(1);
+    tokio::spawn(async move {
+        let _work = work;
         let _lock = lock;
         let s = shared;
-        let store = FactoryStore::of(&s.info.profile);
         let catalog = Catalog::of(&s.profile_now()).ok();
         let judges = match (&s.executor, &catalog) {
             (Some(executor), Some(catalog)) => Judges::of(
@@ -935,26 +1110,36 @@ pub(super) async fn evaluate(
             judges,
             ready_wait: runner::READY_WAIT,
         };
-        let id = setup.evaluation.id.clone();
-        let outcome = match runner::start_worker(&supervisor, &s.agent, &worker).await {
-            Ok(()) => {
-                let on_change = |e: &Evaluation| {
-                    s.send(json!({
-                        "type": "factory",
-                        "evaluation": e.id,
-                        "agent": e.agent,
-                        "state": e.state,
-                        "done": e.done(),
-                        "total": e.runs.len(),
-                    }));
-                };
-                runner.run(setup.evaluation, &setup.share, on_change).await
-            }
-            Err(e) => Err(e),
+        let id = evaluation.id.clone();
+        let run = async {
+            let setup = runner::resume(&store, evaluation, &planned.blueprint, &folders)?;
+            runner::install(&worker.profile, &setup.share)?;
+            runner::start_worker(&supervisor, &s.agent, &worker).await?;
+            let on_change = |e: &Evaluation| {
+                if e.state == EvalState::Running {
+                    evaluation_event(&s, e);
+                }
+            };
+            runner.run(setup.evaluation, &setup.share, on_change).await
         };
+        // The boss owns cancellation too: drop all delegations before signing the partial
+        // report, and hold the evaluation lock through cleanup even if DELETE disconnects.
+        let outcome = tokio::select! {
+            biased;
+            Some(by) = cancelled.recv() => {
+                runner::cancel(&store, &id, &format!("{by} cancelled it"), &profile.name, &key)
+            }
+            result = std::panic::AssertUnwindSafe(run).catch_unwind() => {
+                result.unwrap_or_else(|_| Err(anyhow::anyhow!("evaluation stopped unexpectedly; try again")))
+            }
+        };
+        if let Err(e) = runner::clean(&store, Some(&worker.profile)) {
+            s.system("warn", format!("Could not clean up evaluation {id}: {e:#}"));
+        }
+        supervisor.stop(&worker.profile.name).await;
         let ended = match outcome {
             Ok(evaluation) => evaluation,
-            Err(e) => match runner::cancel(
+            Err(e) => match runner::fail(
                 &store,
                 &id,
                 &format!("it stopped: {e:#}"),
@@ -962,16 +1147,16 @@ pub(super) async fn evaluate(
                 &key,
             ) {
                 Ok(evaluation) => evaluation,
-                Err(_) => {
-                    s.system("error", format!("Evaluation {id} stopped: {e:#}"));
+                Err(error) => {
+                    s.system(
+                        "error",
+                        format!("Could not save evaluation {id}: {error:#}"),
+                    );
                     s.evaluations.lock().unwrap().remove(&id);
                     return;
                 }
             },
         };
-        let _ = runner::clean(&store, Some(&worker.profile));
-        supervisor.stop(&worker.profile.name).await;
-        s.evaluations.lock().unwrap().remove(&id);
         // An import that passed here becomes active (once its owner signs off what it asks for).
         match crate::factory::catalog::after_evaluation(&store, &s.info.profile.name, &key, &ended)
         {
@@ -1005,15 +1190,44 @@ pub(super) async fn evaluate(
                     .unwrap_or_default()
             ),
         );
-        s.send(json!({ "type": "factory", "evaluation": ended.id, "agent": ended.agent, "state": ended.state, "done": ended.done(), "total": ended.runs.len() }));
+        s.evaluations.lock().unwrap().remove(&id);
+        finish_evaluation(&s, &store, &ended);
     });
-    s.evaluations
-        .lock()
-        .unwrap()
-        .insert(id.clone(), task.abort_handle());
-    s.system("info", format!("Evaluating {name} ({id})"));
-    s.send(json!({ "type": "factory", "evaluation": id, "agent": name, "state": "running" }));
+    running.insert(id, stop);
     Ok((StatusCode::ACCEPTED, shown))
+}
+
+fn finish_evaluation(s: &Shared, store: &FactoryStore, e: &Evaluation) {
+    if let Err(error) = store.web_work(
+        &e.agent,
+        |st| {
+            if st.web_evaluation.as_ref() == Some(&e.id) {
+                st.web_evaluation = None;
+            }
+            Ok(())
+        },
+        || evaluation_event(s, e),
+    ) {
+        s.system("error", format!("Could not finish {}: {error:#}", e.id));
+    }
+}
+
+fn evaluation_status(value: &mut Value, e: &Evaluation) {
+    if e.state == EvalState::Running {
+        value["state"] = json!("evaluating");
+    } else if e.state == EvalState::Failed {
+        let reason = e.error.as_ref().or_else(|| e.gate.reasons.first());
+        value["reason"] = json!(reason.map(|r| e.seeds.redact(r)));
+    }
+}
+
+pub(super) fn evaluation_event(s: &Shared, e: &Evaluation) {
+    let mut event = json!({
+        "type": "factory", "agent": e.agent, "evaluation": e.id, "state": e.state,
+        "done": e.done(), "total": e.runs.len(),
+    });
+    evaluation_status(&mut event, e);
+    s.send(event);
 }
 
 /// An evaluation for the page: its record without what doesn't belong there (the canary,
@@ -1040,6 +1254,10 @@ pub(super) fn view(e: &Evaluation, running: bool) -> Value {
     value["done"] = json!(e.done());
     value["total"] = json!(e.runs.len());
     value["running"] = json!(running && e.state == EvalState::Running);
+    value["name"] = json!(e.agent);
+    if running || e.state != EvalState::Running {
+        evaluation_status(&mut value, e);
+    }
     if e.state != EvalState::Running {
         value["verified"] = json!(e.verify().is_ok());
     }
@@ -1090,9 +1308,16 @@ pub(super) async fn cancel(s: &Shared, id: &str, by: &str) -> Result<Value, ApiE
             e.state
         )));
     }
-    let handle = s.evaluations.lock().unwrap().remove(id);
-    if let Some(handle) = &handle {
-        handle.abort();
+    let stop = s.evaluations.lock().unwrap().get(id).cloned();
+    if let Some(stop) = stop {
+        stop.try_send(by.to_owned())
+            .map_err(|_| conflict(format!("evaluation {id} is already stopping")))?;
+        stop.closed().await;
+        let result = evaluation(s, id)?;
+        if result["state"] == "running" {
+            return Err(internal(format!("could not cancel evaluation {id}")));
+        }
+        return Ok(result);
     }
     let key = profile.identity().map_err(internal)?;
     let ended = runner::cancel(
@@ -1104,7 +1329,7 @@ pub(super) async fn cancel(s: &Shared, id: &str, by: &str) -> Result<Value, ApiE
     )
     .map_err(internal)?;
     let worker = crate::workers::worker_of(&profile, &e.worker).ok();
-    if handle.is_some() || !store.evaluation_running() {
+    if !store.evaluation_running() {
         let _ = runner::clean(&store, worker.as_ref());
     }
     // A canary's worker is a deployment: it keeps running (its canary waits again).
@@ -1112,9 +1337,7 @@ pub(super) async fn cancel(s: &Shared, id: &str, by: &str) -> Result<Value, ApiE
         supervisor.stop(&worker.name).await;
     }
     s.system("info", format!("Cancelled evaluation {id}"));
-    s.send(
-        json!({ "type": "factory", "evaluation": id, "agent": ended.agent, "state": ended.state }),
-    );
+    evaluation_event(s, &ended);
     Ok(view(&ended, false))
 }
 
@@ -1238,12 +1461,42 @@ pub(super) async fn decline_proposal(
     Ok(Json(proposal_view(&store, &name, &declined)))
 }
 
+pub(super) fn improvement_event(s: &Shared, name: &str, status: &ImprovementStatus) {
+    let mut event = json!(status);
+    event["type"] = json!("factory");
+    event["agent"] = json!(name);
+    event["improvement"] = json!(name);
+    s.send(event);
+}
+
+pub(super) async fn get_improvement(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = FactoryStore::of(&s.info.profile);
+    let missing = || not_found(format!("the factory has no agent '{name}'"));
+    if !crate::profile::name_ok(&name) {
+        return Err(missing());
+    }
+    let agent = store.state(&name).map_err(internal)?.ok_or_else(missing)?;
+    let Some(status) = agent.improvement else {
+        return Ok(Json(json!({ "name": name, "state": "idle" })));
+    };
+    let mut value = json!(status);
+    value["name"] = json!(name);
+    if let ImprovementStatus::Ready { proposal_id, .. } = status {
+        let proposal =
+            improve::proposal(&store, &name, &proposal_id).map_err(improvement_refused)?;
+        value["proposal"] = proposal_view(&store, &name, &proposal);
+    }
+    Ok(Json(value))
+}
+
 pub(super) async fn propose_improvement(
     State(s): State<AppState>,
     Path(name): Path<String>,
     Json(body): Json<ImprovementBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let by = owner(&s);
     let profile = s.profile_now();
     let store = FactoryStore::of(&profile);
     let material = improve::material(
@@ -1271,26 +1524,78 @@ pub(super) async fn propose_improvement(
             ))
         })?,
     };
-    let (executor, started) = executor_for(&s, provider).await?;
+    let work = super::new_work(&s.agent, crate::agent::WorkKind::Task)?;
+    store
+        .web_work(
+            &name,
+            |st| {
+                st.check_idle()?;
+                st.improvement = Some(ImprovementStatus::Improving);
+                Ok(())
+            },
+            || improvement_event(&s, &name, &ImprovementStatus::Improving),
+        )
+        .map_err(improvement_refused)?;
+    let answer = json!({ "name": name, "state": "improving" });
+    tokio::spawn(async move {
+        let _work = work;
+        let writing = write_improvement(&s, &store, &material, &catalog, provider, body);
+        let status = std::panic::AssertUnwindSafe(writing)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("improving stopped unexpectedly; try again")))
+            .unwrap_or_else(|e| ImprovementStatus::Failed {
+                reason: crate::redact::redact(&format!("{e:#}")).0,
+            });
+        if let Err(e) = store.web_work(
+            &name,
+            |st| {
+                st.improvement = Some(status.clone());
+                Ok(())
+            },
+            || improvement_event(&s, &name, &status),
+        ) {
+            s.system(
+                "error",
+                format!("Could not save improvement status for {name}: {e:#}"),
+            );
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(answer)))
+}
+
+async fn write_improvement(
+    s: &AppState,
+    store: &FactoryStore,
+    material: &improve::Material,
+    catalog: &Catalog,
+    provider: Provider,
+    body: ImprovementBody,
+) -> anyhow::Result<ImprovementStatus> {
+    let name = &material.name;
+    let by = owner(s);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2 * 60 * 60);
+    let timeout = "the improvement took longer than 2 hours; try again";
+    let (executor, started) = start_model(s, provider, deadline, timeout).await?;
     let progress = |line: String| {
-        s.send(json!({ "type": "factory", "agent": name, "progress": line }));
+        s.send(json!({ "type": "factory", "agent": name, "improvement": name, "progress": line }));
     };
-    let proposed = improve::propose(
-        executor.as_ref(),
-        &store,
-        &material,
-        &catalog,
-        provider,
-        &progress,
+    let proposed = tokio::time::timeout_at(
+        deadline,
+        improve::propose(
+            executor.as_ref(),
+            store,
+            material,
+            catalog,
+            provider,
+            &progress,
+        ),
     )
     .await;
-    if let Some(started) = started {
-        started.stop().await;
-    }
-    let proposed = proposed.map_err(|e| internal(format!("{e:#}")))?;
-    let proposal =
-        improve::keep(&store, &material, &proposed, &by, &profile.skills()).map_err(internal)?;
-    observe::mark_proposed(&store, &name, &body.observations, &proposal.id).map_err(internal)?;
+    stop_model(s, name, started).await;
+    let proposed = proposed.context(timeout)??;
+    let proposal = improve::keep(store, material, &proposed, &by, &s.info.profile.skills())?;
+    observe::mark_proposed(store, name, &body.observations, &proposal.id)?;
     s.system(
         "info",
         format!(
@@ -1301,11 +1606,11 @@ pub(super) async fn propose_improvement(
             if proposal.diff.len() == 1 { "" } else { "s" }
         ),
     );
-    let mut value = draft_json(&proposed.draft, &proposed.problems);
-    value["proposal"] = proposal_view(&store, &name, &proposal);
+    let mut evaluation_id = None;
+    let mut evaluation_error = None;
     // It is evaluated next, on the model its active release runs on.
     if body.evaluate && !crate::factory::blueprint::has_errors(&proposed.problems) {
-        let candidates: Vec<Route> = improve::candidate_of(&store, &name)
+        let candidates: Vec<Route> = improve::candidate_of(store, name)
             .and_then(|c| runner::parse_candidate(&c).ok())
             .into_iter()
             .collect();
@@ -1315,11 +1620,16 @@ pub(super) async fn propose_improvement(
             peer: None,
             confirm: true,
         };
-        match evaluate(&s, &name, asked, &by).await {
-            Ok((_, evaluation)) => value["evaluation"] = evaluation,
-            Err((_, Json(why))) => value["evaluation_error"] = why["error"].clone(),
+        match evaluate(s, name, asked, &by, true) {
+            Ok((_, evaluation)) => evaluation_id = evaluation["id"].as_str().map(str::to_owned),
+            Err((_, Json(why))) => {
+                evaluation_error = why["error"].as_str().map(|r| crate::redact::redact(r).0);
+            }
         }
     }
-    s.send(json!({ "type": "factory", "agent": name }));
-    Ok((StatusCode::ACCEPTED, Json(value)))
+    Ok(ImprovementStatus::Ready {
+        proposal_id: proposal.id,
+        evaluation_id,
+        evaluation_error,
+    })
 }

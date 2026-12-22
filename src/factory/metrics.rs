@@ -406,6 +406,8 @@ mod tests {
         let state = AgentState {
             name: "fin-analyst".into(),
             state: Lifecycle::Active,
+            web_evaluation: None,
+            improvement: None,
             active_version: Some("1.2.0".into()),
             versions: vec!["1.2.0".into(), "1.1.0".into()],
             deployments: vec![

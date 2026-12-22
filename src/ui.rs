@@ -926,7 +926,7 @@ struct Shared {
     auto_resumes: std::sync::OnceLock<crate::resume::automatic::Retrier>,
     /// The agent factory's evaluation that runs, by its id, to cancel it (see
     /// [`factory::cancel`]).
-    evaluations: Mutex<HashMap<String, AbortHandle>>,
+    evaluations: Mutex<HashMap<String, mpsc::Sender<String>>>,
     /// What squads learned about their members' checks from the evidence runs, for the
     /// Squads card (see [`CheckTimes`]).
     check_times: Mutex<CheckTimes>,
@@ -3353,7 +3353,7 @@ async fn start_inner(
         )
         .route(
             "/api/factory/agents/{name}/improvements",
-            post(factory::propose_improvement),
+            get(factory::get_improvement).post(factory::propose_improvement),
         )
         .route(
             "/api/factory/agents/{name}/proposals/{id}/decline",

@@ -574,6 +574,24 @@ pub(super) fn start(s: &AppState) {
     if profile.config.owner.is_some() {
         return;
     }
+    if let Err(e) = FactoryStore::of(profile).recover_drafts(|name, reason| {
+        super::factory::draft_event(
+            s,
+            name,
+            &crate::factory::store::DraftStatus::Failed {
+                reason: reason.into(),
+            },
+        );
+    }) {
+        s.system("error", format!("Could not recover factory drafts: {e:#}"));
+    }
+    if let Err(e) = FactoryStore::of(profile).recover_web_work(
+        profile,
+        |name, status| super::factory::improvement_event(s, name, status),
+        |evaluation| super::factory::evaluation_event(s, evaluation),
+    ) {
+        s.system("error", format!("Could not recover factory work: {e:#}"));
+    }
     let shared = s.clone();
     let changed: Arc<dyn Fn(&str) + Send + Sync> =
         Arc::new(move |name: &str| shared.send(json!({ "type": "factory", "agent": name })));

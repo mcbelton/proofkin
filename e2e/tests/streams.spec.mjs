@@ -3,7 +3,7 @@
 // live stream holds one for as long as it is open. Each tab of the web UI holds at most one
 // stream, /api/events (the private chat's events come on it), and a hidden tab holds none: it
 // closes its stream and, shown again, opens it and reads again what it shows. A request that
-// hasn't answered within 15 s is cancelled, and the page says why.
+// hasn't answered within 15 s is cancelled, and the page says how long it waited.
 //
 // Headless Chromium shows every page of a context, so a test hides a tab the way the page reads
 // it: document.visibilityState, and the visibilitychange event.
@@ -13,7 +13,7 @@ test.use({ viewport: { width: 1440, height: 900 } });
 
 /** A save that completes waits for less than the page's own limit (15 s) to answer. */
 const SAVE_WAIT = 12000;
-const WAITING = "The browser is waiting for a free connection to Proofkin; close other Proofkin tabs and try again.";
+const WAITING = "The request took longer than 15 seconds. Check the result before trying again.";
 
 /** In each page (an init script): the live streams it has opened, so a test can count those
  * still open, and which it ever opened. */
