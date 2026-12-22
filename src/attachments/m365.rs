@@ -84,7 +84,8 @@ pub(crate) async fn find_in(
 
 /// The Word or PDF file at the SharePoint or OneDrive link `url`, read through `work` and turned
 /// into text on this agent as a sent document is (see [`super::read`]), with its sensitivity
-/// label: `unknown` when Work IQ gave no label information, which no peer may have.
+/// label: `unlabeled` when Work IQ says it has none, and `unknown` when it gave no label
+/// information, which no peer may have.
 pub async fn read(work: &dyn WorkContext, url: &str) -> Result<AttachedText> {
     let (picked, bytes) = document::picked_content(work, url).await?;
     as_attachment(picked, bytes).await
@@ -151,6 +152,7 @@ mod tests {
     use super::*;
     use crate::docx::tests::{docx, para};
     use crate::workiq::client::ToolResult;
+    use crate::workiq::content::UNLABELED;
 
     const WORD: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     const LINK: &str = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Board.docx";
@@ -246,6 +248,42 @@ mod tests {
         let read = read_for_standin(&work, LINK, &standin).await.unwrap();
         assert_eq!(read.text, "# Board\n\nRevenue is up.\n");
         assert_eq!(*work.called.lock().unwrap(), ["fetch", "fetch_blob"]);
+    }
+
+    fn standin_file(label: Option<&'static str>) -> OneFile {
+        OneFile {
+            purpose: Purpose::StandIn,
+            ..board(WORD, label)
+        }
+    }
+
+    /// A file Work IQ reports with an empty label is `unlabeled`: read when the stand-in's
+    /// labels allow that, refused before its content is fetched when they don't.
+    #[tokio::test]
+    async fn a_standin_that_allows_unlabeled_reads_a_file_with_an_empty_label() {
+        let mut standin = crate::standin::StandIn::default();
+        let work = standin_file(Some(""));
+        let error = read_for_standin(&work, LINK, &standin).await.unwrap_err();
+        assert!(error.to_string().contains(UNLABELED), "{error}");
+        assert_eq!(*work.called.lock().unwrap(), ["fetch"]);
+
+        standin.set_labels(&[UNLABELED.to_owned()]).unwrap();
+        let work = standin_file(Some(""));
+        let read = read_for_standin(&work, LINK, &standin).await.unwrap();
+        assert_eq!(read.text, "# Board\n\nRevenue is up.\n");
+        assert_eq!(read.labels, Some(vec![UNLABELED.to_owned()]));
+        assert_eq!(*work.called.lock().unwrap(), ["fetch", "fetch_blob"]);
+    }
+
+    /// Allowing `unlabeled` doesn't let through a file with no label information at all.
+    #[tokio::test]
+    async fn a_standin_that_allows_unlabeled_still_refuses_a_file_without_label_information() {
+        let mut standin = crate::standin::StandIn::default();
+        standin.set_labels(&[UNLABELED.to_owned()]).unwrap();
+        let work = standin_file(None);
+        let error = read_for_standin(&work, LINK, &standin).await.unwrap_err();
+        assert!(error.to_string().contains("unknown sensitivity"), "{error}");
+        assert_eq!(*work.called.lock().unwrap(), ["fetch"]);
     }
 
     /// A Word file picked from Microsoft 365 is read as a sent document is, keeping its

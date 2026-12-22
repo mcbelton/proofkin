@@ -336,7 +336,7 @@ fn label_name(value: &Value) -> Option<String> {
 }
 
 /// The label of a result or citation: unknown when it has no `sensitivityLabel` at all.
-fn label_of(value: &Value) -> CitationLabel {
+pub(super) fn label_of(value: &Value) -> CitationLabel {
     if value.get("sensitivityLabel").is_none() {
         CitationLabel::Unknown
     } else {

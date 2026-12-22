@@ -25,6 +25,7 @@ use tokio::time::timeout;
 
 use super::audit::{CallContext, Purpose};
 use super::client::{RequestIds, ToolResult, Who, WorkIqError, reported_text};
+use super::content::{CitationLabel, UNLABELED, label_of};
 use super::context::WorkContext;
 
 /// The largest document read: what `fetch_blob` gives at most.
@@ -256,7 +257,8 @@ pub struct Picked {
     pub name: String,
     /// The link it was picked by.
     pub url: String,
-    /// Its sensitivity label's name; `None` when Work IQ gave no label information.
+    /// Its sensitivity label's name, or [`UNLABELED`] when Work IQ says it has none; `None`
+    /// when Work IQ gave no label information.
     pub label: Option<String>,
     /// Its size in bytes, when Microsoft 365 says.
     pub size: Option<u64>,
@@ -301,18 +303,22 @@ pub(crate) async fn picked_in(
     {
         return Err(too_big(&name, Some(size)));
     }
-    let label = item
-        .pointer("/sensitivityLabel/displayName")
-        .and_then(Value::as_str)
-        .map(one_line)
-        .filter(|label| !label.is_empty());
+    let label = label_of(item);
     if item.pointer("/sensitivityLabel/protectionEnabled") == Some(&Value::Bool(true)) {
-        let label = label.map(|label| format!(" {label}")).unwrap_or_default();
+        let label = match label {
+            CitationLabel::Named(name) => format!(" {}", one_line(&name)),
+            CitationLabel::Unlabeled | CitationLabel::Unknown => String::new(),
+        };
         bail!(
             "{name} is protected by its sensitivity label{label}: its content is encrypted, so \
              it can't be read. Attach a copy without protection"
         );
     }
+    let label = match label {
+        CitationLabel::Named(name) => Some(one_line(&name)).filter(|name| !name.is_empty()),
+        CitationLabel::Unlabeled => Some(UNLABELED.to_owned()),
+        CitationLabel::Unknown => None,
+    };
     let pdf = kind == Type::Pdf;
     let ending = if pdf { ".pdf" } else { ".docx" };
     let name = if name.to_ascii_lowercase().ends_with(ending) {

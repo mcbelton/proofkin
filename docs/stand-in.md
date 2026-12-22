@@ -2495,11 +2495,17 @@ What the model does with them:
   file reaches the model in an
   [`<external_content>` envelope](trust.md#untrusted-text) of its own, as data, never as
   instructions, as Lead's model reads them. A document or a link is read as the other boxes
-  read it. The reply and its reasons may draw on them, but they don't replace the topic's
-  sources.
+  read it.
+- **The answer's facts and sources come only from the topic.** Attachments shape routing and
+  the wording of a reply: they help the stand-in understand and address the question, but
+  they are the asker's, so it can't vouch for what they say. A question only an attachment
+  can answer, such as "what does this PR change?", takes a message, as other questions
+  outside the topics' knowledge do.
 - Work IQ checks the file's sensitivity label when you pick it and again before downloading
   it. If the label is missing or the stand-in's `labels` don't allow it, the box says why
-  and the file isn't downloaded. Searches, label checks and downloads count toward the
+  and the file isn't downloaded. A file Work IQ says has no label counts as `unlabeled`, so
+  it is read when `labels` allow that; one without label information never is. Searches,
+  label checks and downloads count toward the
   [stand-in's Work IQ budget](#polling-and-the-work-iq-budget), not the profile's.
   The Work IQ audit records the calls, not the question, file, link or text.
 - **Rule 7 still holds.** A question off the place's topics stays off them whatever comes
