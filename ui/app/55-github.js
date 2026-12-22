@@ -17,10 +17,10 @@ async function loadGithub() {
   if (ask < (loadGithub.shown || 0)) return;
   loadGithub.shown = ask;
   github = answer;
-  const fresh = loadGithub.fresh;
-  loadGithub.fresh = false;
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
+  const fresh = loadGithub.fresh;
+  loadGithub.fresh = false;
   const previous = loadGithub.branches;
   loadGithub.branches = [];
   // A repository linked or unlinked changes which ones have Inbox settings (#2192). With no

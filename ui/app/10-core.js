@@ -832,8 +832,8 @@ function settingRead(key, read, shown = false) {
   }
   if (!shown && !wanted) {
     if (!["standin", "reviews", "tunnel"].includes(key)) return null;
-    const start = $("#start");
-    if (!start || !readWhenShown(`setting:${key}`, start, () => settingRead(key, read))) return null;
+    // A page without Get started can't tell whether it shows: it reads (listShows).
+    if (!readWhenShown(`setting:${key}`, $("#start"), () => settingRead(key, read))) return null;
   }
   listReads().delete(`setting:${key}`);
   return read();
