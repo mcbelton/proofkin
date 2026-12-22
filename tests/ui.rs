@@ -41009,6 +41009,27 @@ fn the_selected_inbox_requests_pane_is_kept_while_another_request_changes() {
     );
 }
 
+/// Issue #3184: a folded Inbox group of 1,000 requests draws none of its rows, though its
+/// checkbox and the find take them all, and opened draws them a page at a time; a closed
+/// Snoozed fold draws none of its rows, and opened its first page (tests/inbox.test.cjs's
+/// closed-draws-nothing section, run in node).
+#[test]
+fn a_closed_inbox_group_or_fold_draws_none_of_its_rows_and_opened_a_page() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("closed-draws-nothing")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a folded Inbox group of 1,000 requests draws none of its rows"),
+        "{stdout}"
+    );
+}
+
 /// Issue #3523: the Inbox is a page of its own. Closed, it reads nothing; #inbox opens it in
 /// place of the panes, its heading focused and its link marked as the current page, and reads
 /// the Inbox's first page; #inbox/<request> selects that request and focuses its row, reading it

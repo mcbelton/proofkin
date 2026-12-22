@@ -50,6 +50,12 @@ const words = (node) => node.textContent.replace(/\s+/g, " ").trim();
 const panel = $("#inbox-panel");
 const rows = () => $("#inbox-list").querySelectorAll("li.inbox-request");
 const ignoredRows = () => $("#inbox-ignored-list").querySelectorAll("li.inbox-request");
+// Opens fold `id` (#inbox-ignored, -snoozed or -archived), or closes it, as the owner does: a fold
+// draws its rows only while open (#3184).
+const showFold = async (id, open = true) => {
+  $(`#${id}`).open = open;
+  await fire($(`#${id}`), "toggle");
+};
 const rowOf = (id) => panel.querySelector(`[data-request="${id}"]`);
 // Request `id`'s row, selected so its reading pane shows (#2893).
 const readRow = (id) => {
@@ -172,10 +178,13 @@ async function everything() {
   // Those waiting first, then the one not triaged yet, then the rest, each asked last first;
   // the ignored ones folded apart, saying how many.
   assert.deepEqual(rows().map((li) => li.dataset.request), ["a1b2c3d4", "b2c3d4e5", "d4e5f6a7", "c3d4e5f6"]);
-  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8"]);
   assert.equal($("#inbox-ignored").hidden, false);
   assert.equal($("#inbox-ignored").open, false);
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
+  // Closed, the fold draws none of its rows (#3184); opened, it draws them.
+  assert.deepEqual(ignoredRows(), []);
+  await showFold("inbox-ignored");
+  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8"]);
   assert.deepEqual(rows().map(chip), ["Needs you", "Needs you", "Waiting · Not triaged yet", "Done · Triaged"]);
   assert.equal(rows()[0].querySelector(".status").getAttribute("data-status"), "needs_you");
 
@@ -232,6 +241,8 @@ async function everything() {
       assert.equal(button.getAttribute("aria-describedby"), `${row.getAttribute("aria-labelledby")}`);
     }
   }
+  await showFold("inbox-ignored", false);
+  assert.deepEqual(ignoredRows(), []);
   // A link that isn't https isn't one.
   readRow("a1b2c3d4");
   assert.deepEqual($("#inbox-list").querySelectorAll("a").map((a) => a.getAttribute("href")),
@@ -284,7 +295,6 @@ async function everything() {
   release({ body: changed(question, { state: "ignored" }) });
   await clicked;
   assert.deepEqual(rows().map((li) => li.dataset.request), ["a1b2c3d4", "d4e5f6a7", "c3d4e5f6"]);
-  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8", "b2c3d4e5"]);
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (2)");
   assert.equal(words($("#inbox-count")), "1 waiting");
   assert.equal(document.activeElement, rowButton("d4e5f6a7"));
@@ -303,6 +313,7 @@ async function everything() {
   // stays on its button while it waits, is on it still.
   $("#inbox-ignored").open = true;
   await fire($("#inbox-ignored"), "toggle");
+  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8", "b2c3d4e5"]);
   control(rowOf("b2c3d4e5"), "retriage").focus();
   release = deferred();
   clicked = fire(control(rowOf("b2c3d4e5"), "retriage"), "click");
@@ -880,7 +891,9 @@ async function doneElsewhere() {
   // Listed with the rest, after them, each under its own chip, never one that waits on you, which
   // says what became of it on its row (#2893).
   assert.deepEqual(rows().map((li) => li.dataset.request), [review.id, notice.id, ...gone.map((r) => r.id)]);
+  await showFold("inbox-ignored");
   assert.deepEqual(ignoredRows().map((li) => li.dataset.request), [newsletter.id]);
+  await showFold("inbox-ignored", false);
   assert.deepEqual(gone.map((r) => chip(rowOf(r.id))), [
     "Done · Done elsewhere: merged",
     "Done · Done elsewhere: closed",
@@ -969,9 +982,10 @@ async function readingPane() {
   assert.equal(rowButton("b2c3d4e5").getAttribute("aria-controls"), null);
   assert.equal(workspace.hasAttribute("data-reading"), false);
 
-  // One tab stop per list: the row last used, else its first.
+  // One tab stop per list: the row last used, else its first. The closed Ignored fold draws no
+  // rows (#3184).
   assert.deepEqual(stops("#inbox-list"), ["-1", "0", "-1", "-1"]);
-  assert.deepEqual(stops("#inbox-ignored-list"), ["0"]);
+  assert.deepEqual(stops("#inbox-ignored-list"), []);
   rowButton("a1b2c3d4").focus();
   await key(rowButton("a1b2c3d4"), "ArrowDown");
   assert.equal(document.activeElement, rowButton("b2c3d4e5"));
@@ -1121,12 +1135,12 @@ async function groups() {
   assert.equal(group().getAttribute("aria-labelledby"), toggle().querySelector(".task-title").id);
   for (const b of groupButtons()) assert.equal(b.getAttribute("aria-describedby"), toggle().querySelector(".task-title").id);
   assert.deepEqual($("#inbox-list").children.filter((li) => li.dataset.request).map((li) => li.dataset.request).sort(), [review.id, question.id].sort());
-  // Folded, its rows are there for the find bar but not shown, nor reached by the arrow keys.
+  // Folded, it draws none of its rows (#3184), and none is reached by the arrow keys.
   assert.equal(toggle().getAttribute("aria-expanded"), "false");
   assert.equal(toggle().getAttribute("aria-controls"), groupRows().id);
   assert.equal(groupRows().hidden, true);
   assert.ok(group().hasAttribute("data-find-group"));
-  assert.deepEqual(groupRows().children.map((li) => li.dataset.request), newestFirst);
+  assert.deepEqual(groupRows().children, []);
   const top = $("#inbox-list").children.map((li) => li.dataset.request ?? `group:${li.dataset.group}`);
   const reachable = () => Array.from(vm.runInContext("inboxRowButtons()", sandbox), (b) => b.dataset.row);
   assert.deepEqual(reachable(), top);
@@ -1136,6 +1150,7 @@ async function groups() {
   assert.equal(toggle().getAttribute("aria-expanded"), "true");
   assert.equal(groupRows().hidden, false);
   assert.equal(document.activeElement, toggle(), "focus stays on the group drawn again");
+  assert.deepEqual(groupRows().children.map((li) => li.dataset.request), newestFirst.slice(0, 50), "a page of its rows");
   assert.equal(words(groupRows().children[0].querySelector(".task-title")), "Review pull request 110");
   await fire(toggle(), "keydown", { key: "ArrowDown" });
   assert.equal(document.activeElement, rowButton(newestFirst[0]));
@@ -1349,9 +1364,10 @@ async function selection() {
   const checked = () => [...S.inboxState.checked].sort();
   const chip = (value) => $("#inbox-filter-host").querySelector(`[data-param="source"][data-chip="${value}"]`);
 
-  // A checkbox on each row and group of the list, named for it; none in the Ignored fold. Only the
-  // list's tab stop's checkbox is reached with Tab. Nothing checked: no bar.
-  assert.equal($("#inbox-list").querySelectorAll(".inbox-pick").length, 4 + 1 + 6);
+  // A checkbox on each row and group of the list, named for it; none in the Ignored fold, nor in
+  // the folded group, which draws none of its rows (#3184). Only the list's tab stop's checkbox
+  // is reached with Tab. Nothing checked: no bar.
+  assert.equal($("#inbox-list").querySelectorAll(".inbox-pick").length, 4 + 1);
   assert.deepEqual($("#inbox-ignored-list").querySelectorAll(".inbox-pick"), []);
   assert.equal(box(question.id).getAttribute("aria-label"), "Select Can the login page ship this week?");
   assert.equal(groupBox().getAttribute("aria-label"), "Select the 6 review requests in widgets");
@@ -1366,16 +1382,22 @@ async function selection() {
   assert.equal(words($("#inbox-bulk-ignore")), "Ignore 2 requests");
   assert.equal(words($("#inbox-bulk-triage")), "Triage 2 again");
   assert.equal(words($("#inbox-bulk-clear")), "Clear selection");
-  // A group's checkbox checks all its requests, folded too; one unchecked leaves it mixed.
+  // A group's checkbox checks all its requests, folded too; opened, its rows show them checked,
+  // and one unchecked leaves it mixed.
   await check(groupBox(), true);
   assert.equal(count(), "8 of 10 shown selected");
+  assert.deepEqual(checked(), [review.id, question.id, ...like.map((r) => r.id)].sort());
+  const groupToggle = () => panel.querySelector("li.inbox-group .inbox-group-toggle");
+  await fire(groupToggle(), "click");
   assert.ok(like.every((r) => box(r.id).checked));
   await check(box("s5"), false);
   assert.equal(groupBox().checked, false);
   assert.equal(groupBox().indeterminate, true);
   assert.equal(count(), "7 of 10 shown selected");
-  assert.equal(groupBox().getAttribute("tabindex"), "0", "a folded group's rows aren't tab stops: the group stays one");
-  assert.equal(box("s5").getAttribute("tabindex"), "-1");
+  assert.equal(box("s5").getAttribute("tabindex"), "0", "the row last used is the list's tab stop");
+  await fire(groupToggle(), "click");
+  assert.equal(rowOf("s5"), null, "folded again, it draws none of its rows");
+  assert.equal(groupBox().getAttribute("tabindex"), "0", "folded, the group is the list's tab stop");
 
   // A filter that hides a checked request unchecks it, and the bar counts those it hides.
   await fire(chip("github"), "click");
@@ -1488,7 +1510,8 @@ async function selection() {
   find("asks you to review");
   assert.equal(S.inboxState.noMatch, false);
   assert.equal(missed(group()), true);
-  assert.ok(group().querySelectorAll("li[data-request]").length > 0, "its rows stay, for the find's counts");
+  assert.deepEqual(group().querySelectorAll("li[data-request]"), [], "folded, it draws none of its rows (#3184)");
+  assert.ok(group().paneFindRest().length > 0, "its rows, undrawn, still in the find's counts");
   assert.deepEqual(keyed(), [review.id]);
   assert.equal(rowButton(review.id).getAttribute("tabindex"), "0");
   rowButton(review.id).focus();
@@ -1659,6 +1682,9 @@ async function snoozing() {
   assert.equal($("#inbox-snoozed").hidden, false);
   assert.equal($("#inbox-snoozed").open, false);
   assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (2)");
+  // Closed, the fold draws none of its rows (#3184); opened, it does.
+  assert.deepEqual($("#inbox-snoozed-list").children, []);
+  await showFold("inbox-snoozed");
   assert.deepEqual($("#inbox-snoozed-list").children.map((li) => li.dataset.request).sort(), [napping.id, dozing.id].sort());
   assert.equal(inList(napping.id), null);
   assert.equal(chip(inSnoozed(napping.id)), "Paused · Snoozed until at 50000");
@@ -2323,7 +2349,9 @@ async function serverFind() {
   };
   await S.loadInbox();
   await settled();
-  const drawn = () => rows().map((li) => li.dataset.request);
+  // What the list holds, by id: these requests fold into one group, which draws its rows only
+  // once opened (#3184).
+  const drawn = () => Array.from(vm.runInContext("inboxListIds().all", sandbox));
   const noMatch = () => !$("#inbox-no-match").hidden;
   assert.equal(drawn().length, 50);
   assert.ok(!drawn().includes("p55"), "the first page doesn't hold it");
@@ -2578,6 +2606,8 @@ async function archiveDelete() {
   assert.equal(fold.hidden, false);
   assert.equal(fold.open, false);
   assert.equal(words($("#inbox-archived-summary")), "Archived (1)");
+  assert.deepEqual(archivedRows(), [], "closed, the fold draws none of its rows (#3184)");
+  await showFold("inbox-archived");
   assert.deepEqual(archivedRows(), [shelved.id]);
   assert.equal(words($("#inbox-count")), "2 waiting · 2 drafts to grade");
   assert.equal(words($("#inbox-ignored-delete")), "Delete all 1 ignored");
@@ -2845,6 +2875,7 @@ async function archiveDelete() {
     assert.equal(words($("#inbox-ignored-summary")), `Ignored (${total})`);
     assert.equal(words($("#inbox-ignored-delete")), `Delete all ${total} ignored`);
   };
+  S.inboxState.ignoredOpen = true;
   await S.loadInbox();
   ignoredCount(50, 122);
   assert.equal($("#inbox-more").hidden, false);
@@ -3066,6 +3097,7 @@ async function archiveDelete() {
     }
     return paged(call, body);
   };
+  S.inboxState.snoozedOpen = true;
   await S.loadInbox();
   assert.equal($("#inbox-snoozed-list").children.length, 50);
   assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (51)");
@@ -3086,10 +3118,88 @@ async function archiveDelete() {
   console.log("ok: a request's pane archives it into the Archived fold and unarchives it, and deletes it at once with an inline Undo as long as the agent's undo_ms; the bar archives and deletes the checked requests, asking before deleting several; Delete all empties Ignored, Archived or the done-elsewhere ones after asking; refusals show in the agent's words, and archived or deleted requests count nowhere");
 }
 
+// ---------- what a closed group or fold draws (#3184) ----------
+// A folded group draws none of its rows, however many, and opened, a page of them; its checkbox
+// and the find still take them all. A closed Snoozed, Ignored or Archived fold draws none of
+// its rows either, and opened, its first page.
+async function closedDrawsNothing() {
+  const WIDGETS = "github.com/acme/widgets";
+  const asked = (i) => ({
+    id: `c${String(i).padStart(7, "0")}`, state: "waiting", revision: 1, asked_ms: 20000 + i,
+    headline: `Review pull request ${i + 1}`, from: "Bob Example", standing: "organization", item_count: 1, ask: "review_request",
+    places: [place({ where: WIDGETS, at_ms: 20000 + i })], link: null, refs: [], account: WIDGETS,
+    triage: triage({ repo: WIDGETS }), graded: null, grades: [],
+  });
+  const many = Array.from({ length: 1000 }, (_, i) => asked(i));
+  const napping = Array.from({ length: 120 }, (_, i) => ({
+    ...notice, id: `n${String(i).padStart(7, "0")}`, asked_ms: 10000 - i, snoozed: { until_ms: null, at_ms: 1000 },
+  }));
+  answer = (call) => {
+    if (call === "GET /api/inbox?limit=50") return { body: inbox({ requests: [review, ...many], snoozed: napping, counts: {} }) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  await S.loadInbox();
+  requests.length = 0;
+  const group = () => panel.querySelector("li.inbox-group");
+  const toggle = () => group().querySelector(".inbox-group-toggle");
+  const groupRows = () => group().querySelectorAll(".inbox-group-rows li[data-request]");
+  const groupMore = () => group().querySelector(".inbox-group-rows").windowMoreButton;
+  const snoozedList = $("#inbox-snoozed-list");
+
+  // Folded, the group of 1,000 draws none of its rows: the list holds the review's row and the
+  // group's head only.
+  assert.equal(words(group().querySelector(".task-title")).startsWith("1000 review requests in widgets"), true);
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.deepEqual(groupRows(), []);
+  assert.deepEqual($("#inbox-list").querySelectorAll("li[data-request]").map((li) => li.dataset.request), [review.id]);
+  // Its checkbox still checks all 1,000, and the find still reads them all.
+  const groupBox = group().querySelector(".inbox-group-head .inbox-pick");
+  groupBox.checked = true;
+  await fire(groupBox, "change");
+  assert.equal(S.inboxState.checked.size, 1000);
+  assert.equal(group().paneFindRest().length, 1000);
+  assert.deepEqual(groupRows(), []);
+  groupBox.checked = false;
+  await fire(group().querySelector(".inbox-group-head .inbox-pick"), "change");
+  assert.equal(S.inboxState.checked.size, 0);
+
+  // Opened, it draws one page of them, newest first, and Show more draws the next.
+  await fire(toggle(), "click");
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.deepEqual(groupRows().map((li) => li.dataset.request), many.slice(950).reverse().map((r) => r.id));
+  assert.equal(groupMore().hidden, false);
+  assert.equal(words(groupMore()), "Show 50 more");
+  await fire(groupMore(), "click");
+  assert.equal(groupRows().length, 100);
+  // Folded again, none.
+  await fire(toggle(), "click");
+  assert.deepEqual(groupRows(), []);
+
+  // The Snoozed fold, closed, draws none of its 120 rows; opened, its first page, and Show more
+  // the next.
+  assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (120)");
+  assert.equal($("#inbox-snoozed").open, false);
+  assert.deepEqual(snoozedList.children, []);
+  await showFold("inbox-snoozed");
+  assert.equal(snoozedList.children.length, 50);
+  assert.equal(snoozedList.children[0].dataset.request, napping[0].id);
+  await fire(snoozedList.windowMoreButton, "click");
+  assert.equal(snoozedList.children.length, 100);
+  // Closed again, none; opened again, its first page.
+  await showFold("inbox-snoozed", false);
+  assert.deepEqual(snoozedList.children, []);
+  await showFold("inbox-snoozed");
+  assert.equal(snoozedList.children.length, 50);
+  assert.deepEqual(requests, [], "opening reads nothing more");
+  console.log("ok: a folded Inbox group of 1,000 requests draws none of its rows, though its checkbox and the find take them all, and opened, draws them a page at a time; a closed Snoozed fold draws none of its rows, and opened, its first page");
+}
+
 const sections = {
   "done-elsewhere": doneElsewhere, "reading-pane": readingPane, "reading-kept": readingKept, groups, selection, paging, snooze: snoozing, states,
   "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind, page: inboxPage,
-  "archive-delete": archiveDelete,
+  "archive-delete": archiveDelete, "closed-draws-nothing": closedDrawsNothing,
 };
 const section = sections[process.argv[2]];
 // The Inbox reads only while its page shows (#3182, #3523): each section works on it open.

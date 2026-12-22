@@ -937,9 +937,8 @@ function inboxShowNew() {
   for (const id of fresh) inboxState.seen.add(id);
   inboxState.shown = inboxShown();
   renderInbox();
-  const first = [...$("#inbox-list").querySelectorAll("li[data-request]")].find((li) => fresh.has(li.dataset.request));
-  const button = first && (inboxRowShows(first) ? first.querySelector(".inbox-row-open")
-    : first.closest("[data-group]")?.querySelector(".inbox-group-toggle"));
+  const first = inboxListIds().all.find((id) => fresh.has(id));
+  const button = first ? inboxListButton(first) : null;
   const stop = button ?? inboxListButtons($("#inbox-list")).find((b) => b.getAttribute("tabindex") === "0");
   if (stop) inboxFocusRow(stop.dataset.row);
   else $("#inbox-h").focus();
@@ -1082,8 +1081,10 @@ function renderInbox({ restored = [] } = {}) {
   // only those the list draws are made, unless the find must read them all.
   const used = new Set();
   const listRow = (r) => inboxCachedRow(`list:${r.id}`, r, () => found(r), used);
+  // An open group draws these of its rows however far down they are.
+  const held = new Set([inboxState.selected, inboxState.cursor, kept?.attr === "data-request" ? kept.id : null, ...restored].filter(Boolean));
   const items = inboxPage(inboxGroups(open).map((g) => (g.requests.length > 1
-    ? inboxPageItem(`group:${g.id}`, g.requests, () => inboxCachedGroup(g, listRow, used))
+    ? inboxPageItem(`group:${g.id}`, g.requests, () => inboxCachedGroup(g, listRow, used, held))
     : inboxPageItem(g.requests[0].id, g.requests, () => listRow(g.requests[0])))), kept, restored);
   // The page's find counts what the agent found as a search's: it hides none of its rows, and
   // says how many match in all (ui/pane-find.js).
@@ -1105,15 +1106,15 @@ function renderInbox({ restored = [] } = {}) {
   const fold = $("#inbox-ignored");
   fold.hidden = !ignored.length;
   fold.open = inboxState.ignoredOpen && ignored.length > 0;
-  inboxDrawFold($("#inbox-ignored-list"), ignored, "fold", used);
+  inboxDrawFold($("#inbox-ignored-list"), ignored, "fold", used, fold.open);
   const nap = $("#inbox-snoozed");
   nap.hidden = !snoozed.length;
   nap.open = inboxState.snoozedOpen && snoozed.length > 0;
-  inboxDrawFold($("#inbox-snoozed-list"), snoozed, "fold", used);
+  inboxDrawFold($("#inbox-snoozed-list"), snoozed, "fold", used, nap.open);
   const shelf = $("#inbox-archived");
   shelf.hidden = !archived.length;
   shelf.open = inboxState.archivedOpen && archived.length > 0;
-  inboxDrawFold($("#inbox-archived-list"), archived, "archived", used);
+  inboxDrawFold($("#inbox-archived-list"), archived, "archived", used, shelf.open);
   for (const key of [...inboxState.rows.keys()]) if (!used.has(key)) inboxState.rows.delete(key);
   inboxDrawViewCounts({
     snoozed: snoozed.length,
@@ -1141,7 +1142,9 @@ function renderInbox({ restored = [] } = {}) {
   if (typeof inboxFindRefresh === "function") inboxFindRefresh();
   if (!kept) return;
   const again = panel.querySelector(`[${kept.attr ?? "data-request"}="${kept.id}"]`);
-  const folded = again && !inboxRowShows(again) ? again.closest("[data-group]") : null;
+  // A folded group draws none of its rows (#3184).
+  const folded = again ? (inboxRowShows(again) ? null : again.closest("[data-group]"))
+    : (kept.attr ?? "data-request") === "data-request" ? inboxListed(kept.id)?.group ?? null : null;
   const hidden = !again || [fold, nap, shelf].some((f) => f.contains(again) && !f.open) || Boolean(folded);
   const find = (key) => (key ? again.querySelector(`[data-inbox-focus="${key}"]`) : null);
   // A row folded into its group gives focus to the group's toggle.
@@ -1257,10 +1260,10 @@ function inboxClearFilters() {
 }
 
 /** Whether the find's test `hides` (see inboxFindTest) hides list item `li`: a request's row it
- * doesn't match, or a group none of whose rows it matches. */
+ * doesn't match, or a group none of whose rows it matches, drawn or not (#3184). */
 function inboxFindHides(li, hides) {
   if (!li.hasAttribute("data-find-group")) return hides(li);
-  return [...li.querySelectorAll("li[data-request]")].every(hides);
+  return inboxGroupRowsAll(li).every(hides);
 }
 
 /** One row or group of the list, for inboxPage: its data-row (`row`), the ids of its requests,
@@ -1477,10 +1480,10 @@ function inboxCachedRow(key, r, make, used = null) {
   return node;
 }
 
-/** Group `g`'s row (see inboxGroupRow), its rows by `row`, noted in `used`: the element drawn
- * for it before while its head says the same, with its rows drawn again in it (#3184); else a
- * new one. */
-function inboxCachedGroup(g, row, used) {
+/** Group `g`'s row (see inboxGroupRow), its rows by `row`, those of `held` (ids) drawn however
+ * far down they are, noted in `used`: the element drawn for it before while its head says the
+ * same, with its rows drawn again in it (#3184); else a new one. */
+function inboxCachedGroup(g, row, used, held = new Set()) {
   const key = `group:${g.id}`;
   used.add(key);
   const first = g.requests[0];
@@ -1490,33 +1493,61 @@ function inboxCachedGroup(g, row, used) {
   ]);
   const hit = inboxState.rows.get(key);
   if (hit?.sig === sig) {
-    hit.live.g = g;
-    inboxGroupRowsDraw(hit.node.querySelector(".inbox-group-rows"), g, row);
+    Object.assign(hit.live, { g, row, held });
+    inboxGroupRowsDraw(hit.node.querySelector(".inbox-group-rows"), hit.live);
     return hit.node;
   }
-  const live = { g };
-  const node = inboxGroupRow(g, row, live);
+  const live = { g, row, held };
+  const node = inboxGroupRow(live);
   inboxState.rows.set(key, { sig, node, live });
   return node;
 }
 
-/** Draws group `g`'s rows into its list `ol`, each by `row`, newest first, keeping each row
- * drawn before (#3184). */
-function inboxGroupRowsDraw(ol, g, row) {
-  reconcileList(ol, g.requests, { key: (r) => r.id, create: row, update: (_, r) => row(r) });
+/** Draws the rows of group `live.g` (see inboxGroupRow) into its list `ol`, each by `live.row`,
+ * newest first, keeping each row drawn before (#3184): none while the group is folded, else a
+ * page at a time, with those of `live.held` however far down they are. */
+function inboxGroupRowsDraw(ol, { g, row, held }) {
+  if (!inboxGroupOpen(g)) {
+    ol.replaceChildren();
+    ol.windowShown = 0;
+    if (ol.windowMoreButton) ol.windowMoreButton.hidden = true;
+    return;
+  }
+  const last = g.requests.reduce((at, r, i) => (held?.has(r.id) ? i : at), -1);
+  if (last >= (ol.windowShown ?? 0)) ol.windowShown = last + 1;
+  windowList(ol, g.requests, {
+    key: (r) => r.id, create: row, update: (_, r) => row(r), page: INBOX_PAGE, noun: "requests",
+    focusRow: (li) => inboxFocusRow(li.dataset.request),
+    onShow: () => {
+      inboxRove();
+      inboxSyncSelection();
+    },
+  });
+}
+
+/** The rows of group `li` (the list's <li> of a group, see inboxGroupRow), newest first, drawn or
+ * not (#3184): a folded group draws none, an open one a page at a time. */
+function inboxGroupRowsAll(li) {
+  const live = li.inboxGroup;
+  return live ? live.g.requests.map(live.row) : [...li.querySelectorAll("li[data-request]")];
 }
 
 /** Draws fold list `list` (Snoozed, Ignored or Archived) with `requests`, a page at a time
- * (#3184): its rows keyed `kind` and each id (see inboxCachedRow), noted in `used`; an Archived
+ * (#3184), only while its fold is `open`: closed, it draws none, and opened again, its first
+ * page. Its rows are keyed `kind` and each id (see inboxCachedRow), noted in `used`; an Archived
  * row has a checkbox. The selected, keyboard's and checked requests are drawn however far down
- * they are. */
-function inboxDrawFold(list, requests, kind, used) {
+ * they are. The list keeps the ids of `requests` (inboxIds), drawn or not. */
+function inboxDrawFold(list, requests, kind, used, open) {
   if (!list) return;
+  list.inboxIds = new Set(requests.map((r) => r.id));
+  // Closed, it draws none, and opened again, its first page; emptied, it keeps how far it showed
+  // for what comes back (an Undo of Delete all).
+  if (!open && requests.length) list.windowShown = 0;
   const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked].filter(Boolean));
-  const last = requests.reduce((at, r, i) => (held.has(r.id) ? i : at), -1);
+  const last = open ? requests.reduce((at, r, i) => (held.has(r.id) ? i : at), -1) : -1;
   if (last >= (list.windowShown ?? 0)) list.windowShown = last + 1;
   const make = (r) => inboxCachedRow(`${kind}:${r.id}`, r, () => inboxRow(r, kind === "archived"), used);
-  windowList(list, requests, {
+  windowList(list, open ? requests : [], {
     key: (r) => r.id, create: make, update: (_, r) => make(r), page: INBOX_PAGE, noun: "requests",
     focusRow: (li) => inboxFocusRow(li.dataset.request),
     onShow: () => {
@@ -1626,8 +1657,12 @@ function inboxGroupOpen(g) {
  * folds and opens it, saying how many requests of which
  * reason, where, and what triage said of them, with their state chip (a done-elsewhere group's
  * says what became of them, as its rows' do); the fix of its cause, if it has one, and Ignore
- * all; why its last bulk call failed; then its rows, `row` drawing each, newest first. */
-function inboxGroupRow(g, row, live = { g }) {
+ * all; why its last bulk call failed; then its rows, `live.row` drawing each, newest first, only
+ * while it is open (see inboxGroupRowsDraw). Group `live.g`, its rows by `live.row`, those of
+ * `live.held` drawn however far down they are. The <li> keeps `live` (inboxGroup), and gives the
+ * find the rows it doesn't draw (paneFindRest), so they count still (#3184). */
+function inboxGroupRow(live) {
+  const { g } = live;
   const id = `inbox-${g.id}`;
   const first = g.requests[0];
   const look = INBOX_STATES[first.state] ?? INBOX_STATES.new;
@@ -1647,8 +1682,7 @@ function inboxGroupRow(g, row, live = { g }) {
     el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(title)),
     ...inboxStatusParts(look.chip, inboxStateText(first)));
   const rows = el("ol", { class: "task-list inbox-group-rows", id: `${id}-rows`, "aria-labelledby": `${id}-title`, hidden: !open });
-  inboxGroupRowsDraw(rows, g, row);
-  return el("li", { class: "task inbox-group", "data-group": g.id, "data-find-group": "", "aria-labelledby": `${id}-title` },
+  const node = el("li", { class: "task inbox-group", "data-group": g.id, "data-find-group": "", "aria-labelledby": `${id}-title` },
     el("div", { class: "inbox-group-head" },
       inboxPickBox(`group:${g.id}`, `Select the ${inboxGroupWhat(g)}`),
       toggle,
@@ -1667,6 +1701,14 @@ function inboxGroupRow(g, row, live = { g }) {
         }))),
     el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.groupErrors.get(g.key) ?? "" }),
     rows);
+  node.inboxGroup = live;
+  node.paneFindRest = () => {
+    const drawn = new Set([...rows.children].map((li) => li.dataset.request));
+    return live.g.requests.filter((r) => !drawn.has(r.id)).map(live.row);
+  };
+  // Drawn once in the group, so its Show more goes after its rows.
+  inboxGroupRowsDraw(rows, live);
+  return node;
 }
 
 /** Folds group `g`, or opens it. Folded, it is no longer read from: its selected request isn't. */
@@ -1821,9 +1863,10 @@ function inboxListAt(test) {
   return Math.max(0, [...$("#inbox-list").children].findIndex(test));
 }
 
-/** Whether list item `li` is request `id`'s row, or a group holding it. */
+/** Whether list item `li` is request `id`'s row, or a group holding it, drawn or not (#3184). */
 function inboxHolds(li, id) {
-  return li.dataset.request === id || Boolean(li.querySelector?.(`[data-request="${id}"]`));
+  return li.dataset.request === id || Boolean(li.inboxGroup?.g.requests.some((r) => r.id === id))
+    || Boolean(li.querySelector?.(`[data-request="${id}"]`));
 }
 
 /** The reading pane's Snooze…: the snooze dialog for request `r`, opened from `opener`. */
@@ -1959,9 +2002,7 @@ async function submitInboxSnooze(e) {
     undone: () => {
       inboxState.snoozedUndos.delete(id);
       renderInbox();
-      const row = snoozed.map((x) => $(`#inbox-list [data-request="${x}"]`)).find(Boolean);
-      const button = row && (inboxRowShows(row) ? row.querySelector(".inbox-row-open")
-        : row.closest("[data-group]")?.querySelector(".inbox-group-toggle"));
+      const button = snoozed.map(inboxListButton).find(Boolean);
       if (button) inboxFocusRow(button.dataset.row);
       else $("#inbox-h").focus();
     },
@@ -2070,14 +2111,45 @@ function inboxFindTest() {
 
 /** The ids of the requests of the list's rows (#2893), in its order: all, and those it shows,
  * which the find bar doesn't hide (the toolbar's filters drew only those they keep). A folded
- * group's show, as its row stands for them. */
+ * group's show, as its row stands for them; a group's count whether it draws their rows or not
+ * (#3184). */
 function inboxListIds() {
-  const rows = [...($("#inbox-list")?.querySelectorAll("li[data-request]") ?? [])];
   const hides = inboxFindTest();
-  return {
-    all: rows.map((li) => li.dataset.request),
-    shown: rows.filter((li) => !hides?.(li)).map((li) => li.dataset.request),
-  };
+  const all = [];
+  const shown = [];
+  for (const li of $("#inbox-list")?.children ?? []) {
+    const group = li.inboxGroup;
+    if (!group && !li.dataset.request) continue;
+    const ids = group ? group.g.requests.map((r) => r.id) : [li.dataset.request];
+    all.push(...ids);
+    if (!hides) shown.push(...ids);
+    else if (!group) shown.push(...(hides(li) ? [] : ids));
+    else shown.push(...group.g.requests.filter((r) => !hides(group.row(r))).map((r) => r.id));
+  }
+  return { all, shown };
+}
+
+/** Where the list holds request `id` (#3184): its row (`row`), drawn or not, and the <li> of the
+ * group holding it (`group`), if one does; null when the list holds none. */
+function inboxListed(id) {
+  for (const li of $("#inbox-list")?.children ?? []) {
+    if (li.dataset.request === id) return { row: li, group: null };
+    const live = li.inboxGroup;
+    const r = live?.g.requests.find((x) => x.id === id);
+    if (r) return { row: live.row(r), group: li };
+  }
+  return null;
+}
+
+/** The button that stands for request `id` in the list: its row's while it shows, else its
+ * group's toggle (a folded group draws none of its rows, an open one a page at a time); else
+ * null. */
+function inboxListButton(id) {
+  const at = inboxListed(id);
+  if (!at) return null;
+  const drawn = at.group ? at.group.querySelector(`[data-request="${id}"]`) : at.row;
+  if (drawn && inboxRowShows(drawn)) return drawn.querySelector(".inbox-row-open");
+  return at.group?.querySelector(".inbox-group-toggle") ?? null;
 }
 
 /** The ids of the rows the bulk actions check (#2893, #3523), as { all, shown }: the list's (see
@@ -2090,24 +2162,31 @@ function inboxPickableIds() {
   return { all: [...list.all, ...archived], shown: [...list.shown, ...archived] };
 }
 
-/** The ids of the Archived fold's rows (#3523). */
+/** The ids of the Archived fold's rows (#3523), as it draws them while open. */
 function inboxArchivedIds() {
   return [...($("#inbox-archived-list")?.querySelectorAll("li[data-request]") ?? [])].map((li) => li.dataset.request);
 }
 
-/** Whether bulk `action` applies to request `id` (#3523): Unarchive to an archived one, Delete
- * to any, the others to one not archived. */
-function inboxBulkFits(action, id) {
-  if (action === "delete") return true;
-  return (action === "unarchive") === inboxArchivedIds().includes(id);
+/** The ids of the archived requests the Archived fold lists, drawn or not (#3184). */
+function inboxArchivedSet() {
+  return $("#inbox-archived-list")?.inboxIds ?? new Set();
 }
 
-/** The requests of `shown` (a Set of ids) checkbox `box` checks: its row's, or its group's. */
+/** Whether bulk `action` applies to request `id` (#3523): Unarchive to an archived one (of
+ * `archived`, see inboxArchivedSet), Delete to any, the others to one not archived. */
+function inboxBulkFits(action, id, archived = inboxArchivedSet()) {
+  if (action === "delete") return true;
+  return (action === "unarchive") === archived.has(id);
+}
+
+/** The requests of `shown` (a Set of ids) checkbox `box` checks: its row's, or its group's,
+ * whether the group draws their rows or not (#3184). */
 function inboxPickIds(box, shown) {
   const row = box.dataset.pickRow;
-  const ids = row.startsWith("group:")
-    ? [...(box.closest("[data-group]")?.querySelectorAll("li[data-request]") ?? [])].map((li) => li.dataset.request)
-    : [row];
+  const group = row.startsWith("group:") ? box.closest("[data-group]") : null;
+  const ids = !group ? [row]
+    : group.inboxGroup ? group.inboxGroup.g.requests.map((r) => r.id)
+      : [...group.querySelectorAll("li[data-request]")].map((li) => li.dataset.request);
   return ids.filter((id) => shown.has(id));
 }
 
@@ -2138,7 +2217,7 @@ function inboxSyncSelection() {
   const hidden = inboxState.filteredOut + all.length - shown.length;
   $("#inbox-bulk-count").textContent = n
     ? `${n} of ${shown.length} shown selected${hidden ? ` · ${hidden} hidden by filters` : ""}` : "";
-  const shelved = new Set(inboxArchivedIds());
+  const shelved = inboxArchivedSet();
   const a = [...inboxState.checked].filter((id) => shelved.has(id)).length;
   const these = (m) => `${m} ${m === 1 ? "request" : "requests"}`;
   const buttons = {
@@ -2321,12 +2400,10 @@ function inboxOfferBulkUndo(action, ids) {
  * heading. */
 function inboxFocusBack(ids) {
   for (const id of ids) {
-    const row = $(`#inbox-rows [data-request="${id}"]`);
-    if (!row) continue;
-    const fold = inboxFolds().map(([f]) => f).find((f) => f.contains(row));
+    // A fold draws its rows only while open (#3184).
+    const fold = inboxFolds().find(([, list]) => list?.inboxIds?.has(id))?.[0];
     if (fold && !fold.open) return fold.querySelector("summary").focus();
-    const button = inboxRowShows(row) ? row.querySelector(".inbox-row-open")
-      : row.closest("[data-group]")?.querySelector(".inbox-group-toggle");
+    const button = fold ? fold.querySelector(`[data-request="${id}"] .inbox-row-open`) : inboxListButton(id);
     if (button) return inboxFocusRow(button.dataset.row);
   }
   $("#inbox-h").focus();
@@ -2537,19 +2614,20 @@ function inboxSelect(id) {
 function inboxReveal(id) {
   inboxState.seen?.add(id);
   inboxSelect(id);
-  const row = () => $(`#inbox-list [data-request="${id}"]`);
+  const row = () => inboxListed(id)?.row;
   const hides = inboxFindTest();
   if (inboxState.selected !== id || (row() && hides?.(row()))) {
     if (typeof paneSectionsBars !== "undefined") paneSectionsBars.get("inbox")?.clear();
     if (typeof inboxFindClear === "function") inboxFindClear();
     inboxSelect(id);
   }
-  const rows = row()?.closest(".inbox-group-rows");
-  if (rows?.hidden) {
-    rows.closest("li[data-group]")?.querySelector(".inbox-group-toggle")?.click();
+  const group = inboxListed(id)?.group;
+  if (group?.querySelector(".inbox-group-rows")?.hidden) {
+    group.querySelector(".inbox-group-toggle")?.click();
     inboxSelect(id);
   }
-  const fold = inboxFolds().find(([f, list]) => !f.open && list.querySelector(`[data-request="${id}"]`))?.[0];
+  // A fold draws its rows only while open (#3184).
+  const fold = inboxFolds().find(([f, list]) => !f.open && list?.inboxIds?.has(id))?.[0];
   const open = { "inbox-snoozed": "snoozedOpen", "inbox-ignored": "ignoredOpen", "inbox-archived": "archivedOpen" }[fold?.id];
   if (open) {
     inboxState[open] = true;
@@ -2696,7 +2774,7 @@ async function inboxChange(r, what) {
   if (inboxState.busy.has(r.id)) return;
   inboxState.busy.set(r.id, what);
   inboxState.errors.delete(r.id);
-  const listed = [...$("#inbox-list").querySelectorAll("[data-request]")].map((row) => row.dataset.request);
+  const listed = inboxListIds().all;
   const after = listed.slice(listed.indexOf(r.id) + 1);
   let ignored = false;
   renderInbox();
@@ -2727,7 +2805,7 @@ async function inboxChange(r, what) {
  * the fold it went to (`summary`, the Ignored fold's by default). */
 function inboxFocusAfterIgnore(id, after, summary = "#inbox-ignored-summary") {
   const list = $("#inbox-list");
-  if (list.querySelector(`[data-request="${id}"]`)) return;
+  if (inboxListed(id)) return;
   const next = after.map((other) => list.querySelector(`[data-request="${other}"]`)).find((row) => row && inboxRowShows(row));
   inboxState.refocus = null;
   if (next) return inboxFocusRow(next.dataset.request);
@@ -2745,7 +2823,7 @@ async function inboxArchiveOne(r, what) {
   if (inboxState.busy.has(r.id)) return;
   inboxState.busy.set(r.id, what);
   inboxState.errors.delete(r.id);
-  const listed = [...$("#inbox-list").querySelectorAll("[data-request]")].map((row) => row.dataset.request);
+  const listed = inboxListIds().all;
   const after = listed.slice(listed.indexOf(r.id) + 1);
   let archived = false;
   renderInbox();
@@ -6276,20 +6354,30 @@ function initInboxHandlers() {
 
 /** Wires the panel's fold and the settings dialog (guarded with the page's other dialogs). */
 function initInbox() {
+  // A fold draws its rows only while open (#3184): opening or closing one draws the panel again.
   const fold = $("#inbox-ignored");
   fold.addEventListener("toggle", () => {
-    if (!fold.hidden) inboxState.ignoredOpen = fold.open;
+    if (!fold.hidden && inboxState.ignoredOpen !== fold.open) {
+      inboxState.ignoredOpen = fold.open;
+      return renderInbox();
+    }
     inboxSyncReading();
   });
   const nap = $("#inbox-snoozed");
   nap.addEventListener("toggle", () => {
-    if (!nap.hidden) inboxState.snoozedOpen = nap.open;
+    if (!nap.hidden && inboxState.snoozedOpen !== nap.open) {
+      inboxState.snoozedOpen = nap.open;
+      return renderInbox();
+    }
     inboxSyncReading();
   });
   const shelf = $("#inbox-archived");
   shelf.addEventListener("toggle", () => {
-    if (!shelf.hidden) inboxState.archivedOpen = shelf.open;
-    // Closed, its checked rows show no more, and are no longer checked.
+    if (!shelf.hidden && inboxState.archivedOpen !== shelf.open) {
+      inboxState.archivedOpen = shelf.open;
+      // Closed, its checked rows show no more, and are no longer checked.
+      return renderInbox();
+    }
     inboxSyncSelection();
     inboxSyncReading();
   });

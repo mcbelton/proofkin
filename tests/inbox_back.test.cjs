@@ -82,6 +82,9 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   answer = (call) => (call === "GET /api/inbox?limit=50" ? { body: inbox() } : { body: { runs: [], follows: [] } });
   await S.loadInbox();
   requests.length = 0;
+  // The five fold into one group (#2893), which draws its rows only once opened (#3184).
+  assert.deepEqual(ids("#inbox-list"), []);
+  await fire(panel.querySelector("li.inbox-group .inbox-group-toggle"), "click");
 
   // ---------- back on a new direct ask ----------
   // A request back from the ignored ones says who asked again, how, and when; who asked is text,
@@ -98,8 +101,12 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   assert.match(lines[1], /^Back: /);
   assert.match(lines[2], /^Not triaged yet/);
   assert.equal(words(rowOf("r1").querySelector(".inbox-row-meta")), "GitHub in github.com/acme/app · at 9000 · 1 message");
-  // One never ignored, or ignored again, says nothing of it.
+  // One never ignored, or ignored again, says nothing of it. The Ignored fold, closed, draws none
+  // of its rows (#3184); opened, it does.
   assert.equal(backLine(readRow("r5")), null);
+  assert.deepEqual(ids("#inbox-ignored-list"), []);
+  $("#inbox-ignored").open = true;
+  await fire($("#inbox-ignored"), "toggle");
   assert.equal(backLine(readRow("r6")), null);
   // One back offers Ignore as any other.
   assert.deepEqual(actions(readRow("r1")), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete"]);
@@ -108,8 +115,6 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   // In the Ignored fold, a request offers Stop ignoring, not Ignore.
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);
   assert.deepEqual(actions(readRow("r6")), ["Stop ignoring", "Triage again", "Archive", "Delete"]);
-  $("#inbox-ignored").open = true;
-  await fire($("#inbox-ignored"), "toggle");
 
   // A refusal shows on its row, in the agent's words, and it stays ignored.
   answer = () => ({ status: 404, body: { error: "there is no request \"r6\" in the Inbox" } });

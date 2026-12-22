@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-CLOSED-DRAWS-NOTHING-3184",
+      "area": "ui",
+      "claim": "A folded Inbox group draws none of its request rows, however many it holds (#3184): a group of 1,000 like requests mounts no request row, though its checkbox checks all 1,000 and the find counts them all; opened, it draws one page of 50, newest first, Show more drawing the next. A closed Snoozed, Ignored or Archived fold draws none of its rows either; opened, it draws its first page, and closed and opened again, its first page again.",
+      "tests": [
+        "ui::a_closed_inbox_group_or_fold_draws_none_of_its_rows_and_opened_a_page"
+      ]
+    }
+  ]
+}

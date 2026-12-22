@@ -313,6 +313,10 @@ async function inboxCases() {
     ["Source", "State", "Kind", "Triage grade"]);
   assert.deepEqual($("#inbox-filter-more").querySelectorAll("[data-group]").map((g) => g.getAttribute("data-group")), ["kind", "grade"]);
   assert.deepEqual(ids("#inbox-list"), ["r5", "r1", "r2", "r3", "r4", "r7"]);
+  // Closed, the fold draws none of its rows (#3184); open, it does.
+  assert.deepEqual(ids("#inbox-ignored-list"), []);
+  S.inboxState.ignoredOpen = true;
+  S.renderInbox();
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);
   assert.equal($("#inbox-ignored").hidden, false);
 
@@ -404,9 +408,11 @@ async function inboxDoneElsewhereCases() {
   drawInbox([REQUESTS[0], ...done]);
   assert.equal(host("inbox").hidden, false);
   assert.equal($("#inbox-filter-count").textContent, "1");
-  // Alike, the six fold into one group (#2893), whose rows the find bar reads as the list's own.
+  // Alike, the six fold into one group (#2893), whose rows the find bar reads as the list's own,
+  // though folded it draws none of them (#3184).
   assert.equal($("#inbox-list").querySelectorAll("li.inbox-group").length, 1);
-  const listed = () => [...ids("#inbox-list").filter(Boolean), ...ids("#inbox-list .inbox-group-rows")];
+  assert.deepEqual($("#inbox-list").querySelectorAll(".inbox-group-rows li"), []);
+  const listed = () => [...vm.runInContext("inboxListIds().shown", sandbox)];
   assert.equal(listed().length, 7);
   const input = $("#inbox-find-input");
   const status = () => $("#inbox-find-status").textContent;
