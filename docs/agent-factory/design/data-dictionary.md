@@ -132,7 +132,7 @@ Rules that apply to every field:
 | AgentSummary | name | string | Yes | Internal | Name the agent | As long as the agent | The agent's name |
 | AgentSummary | title | string | Yes | Internal | Show the agent | As long as the agent | From its blueprint |
 | AgentSummary | state | string: drafting, failed, draft, active, deprecated, retired or imported | Yes | Internal | Show its lifecycle | As long as the agent | Drafting and failed precede the first draft |
-| AgentSummary | reason | string | No | Internal | Explain a failed draft | Until retried | Redacted failure |
+| AgentSummary | reason | string | No | Internal | Explain a failed draft | Until retried or dismissed | Redacted failure |
 | AgentSummary | activity | evaluating, improving or null | No | Internal | Show work in progress | Until it ends | Independent of the lifecycle |
 | AgentSummary | improvement | object or null | No | Internal | Find the last web proposal or failure | Until the next improvement | State and result references or reason |
 | AgentSummary | active_version | string or null | No | Internal | Say which release agent=name uses | As long as the agent | Null for drafts and imports not yet evaluated |
@@ -165,7 +165,7 @@ Rules that apply to every field:
 | AgentDeleted | name | string, an agent name | Yes | Internal | Name the agent deleted | Not stored | An agent with no release: a draft, or an import that never became active |
 | AgentDeleted | by | string, a profile name | Yes | Personal | Say who deleted it, for the toast | trash/<id>/trashed.json for its 10 minutes, then the audit | The owner's profile name |
 | AgentDeleted | at | string (date-time) | Yes | Internal | Say when it was deleted | trash/<id>/trashed.json for its 10 minutes | To the millisecond |
-| AgentDeleted | undo_ms | integer | Yes | Internal | Say how long Undo is offered | Not stored | 600000: 10 minutes, as a deleted conversation |
+| AgentDeleted | undo_ms | integer | Yes | Internal | Say how long Undo is offered | Not stored | 600000: 10 minutes, as a deleted conversation; 0 for a dismissed failed draft |
 | AgentDeleted | undo_until | string (date-time) or null | No | Internal | Say when it is removed for good | Not stored (computed) | Its draft, builds, evaluations and history are removed from the trash after it |
 | AgentRestored | name | string, an agent name | Yes | Internal | Name the agent restored | Not stored | Back as it was when deleted |
 | AgentRestored | by | string, a profile name | Yes | Personal | Say who restored it, for the toast | Audited | The owner's profile name |
@@ -357,7 +357,7 @@ erDiagram
 | Path in the profile | Holds | Kept |
 | --- | --- | --- |
 | `factory/drafts/<name>.json` | Draft blueprints with provenance | Until deleted |
-| `factory/drafts/<name>.status` | Web draft in progress or redacted failure reason, not the description | Until the draft is saved or the name reused |
+| `factory/drafts/<name>.status` | Web draft in progress or redacted failure reason, not the description | Until the draft is saved, the failure dismissed or the name reused |
 | `factory/agents/<name>/builds/<hash>/` | Built agent file, skills, team plan, suite | As long as a release or evaluation names them |
 | `factory/agents/<name>/evaluations/<id>.json` | Reports, runs and verdicts; outputs for 30 days | As long as the agent |
 | `factory/evaluation/` | The running evaluation's workspace: the folder its worker shares for evaluations, with the cases' fixtures and the attacks' files, and the lock that lets one evaluation run at a time | Until the evaluation ends |

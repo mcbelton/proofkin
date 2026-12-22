@@ -210,7 +210,7 @@ impl AgentState {
         self.check_not_improving()
     }
 
-    fn check_not_improving(&self) -> Result<()> {
+    pub(crate) fn check_not_improving(&self) -> Result<()> {
         if matches!(self.improvement, Some(ImprovementStatus::Improving)) {
             return Err(crate::factory::conflict(format!(
                 "the factory is already improving '{}'",
@@ -218,6 +218,13 @@ impl AgentState {
             )));
         }
         Ok(())
+    }
+
+    /// Clears the marker of web evaluation `id`, unless another one holds it.
+    pub(crate) fn evaluation_ended(&mut self, id: &str) {
+        if self.web_evaluation.as_deref() == Some(id) {
+            self.web_evaluation = None;
+        }
     }
 
     pub fn deployment_mut(&mut self, worker: &str) -> Option<&mut DeploymentRecord> {
@@ -610,38 +617,67 @@ impl FactoryStore {
         Ok(())
     }
 
-    /// Publish the result before releasing the name for a retry.
+    /// Publish the result before releasing the name for a retry. The caller keeps `result`,
+    /// to save it again after an error; a refusal means there is nothing left to finish.
     pub(crate) fn finish_draft(
         &self,
         name: &str,
         by: &str,
-        result: Result<(Draft, String)>,
+        result: &Result<(Draft, String)>,
         publish: impl FnOnce(&DraftStatus),
     ) -> Result<()> {
         validate_agent_name(name)?;
         let _lock = FileLock::acquire(&self.state_path(name))?;
         if !matches!(self.draft_status(name)?, Some(DraftStatus::Drafting)) {
-            bail!("'{name}' is no longer being drafted");
+            return Err(crate::factory::conflict(format!(
+                "'{name}' is no longer being drafted"
+            )));
         }
-        let saved = result.and_then(|(draft, what)| {
+        let save = |draft: &Draft, what: &str| -> Result<()> {
             self.check_new(name)?;
             if let Some(template) = &draft.provenance.template {
                 crate::factory::templates::write_fixtures(template, &self.fixtures_dir(name))
                     .context("writing its fixtures")?;
             }
-            self.write_draft(name, &draft, by, &what)
-        });
+            self.write_draft(name, draft, by, what)
+        };
+        let saved = match result {
+            Ok((draft, what)) => save(draft, what).map_err(|e| format!("{e:#}")),
+            Err(e) => Err(format!("{e:#}")),
+        };
         match saved {
             Ok(()) => publish(&DraftStatus::Ready),
             Err(e) => {
                 let failed = DraftStatus::Failed {
-                    reason: crate::redact::redact(&format!("{e:#}")).0,
+                    reason: crate::redact::redact(&e).0,
                 };
                 write_json(&self.status_path(name), &failed)?;
                 publish(&failed);
             }
         }
         Ok(())
+    }
+
+    /// Dismisses agent `name`'s failed draft: what the attempt left goes, and its name is
+    /// free. `false` when there is none, or an agent or draft of that name, which is deleted
+    /// instead. One being drafted is refused.
+    pub(crate) fn dismiss_draft(&self, name: &str) -> Result<bool> {
+        if self.draft_status(name)?.is_none() {
+            return Ok(false);
+        }
+        let _lock = FileLock::acquire(&self.state_path(name))?;
+        self.check_not_drafting(name)?;
+        if self.draft_path(name).try_exists()?
+            || self.state_path(name).try_exists()?
+            || self.draft_status(name)?.is_none()
+        {
+            return Ok(false);
+        }
+        self.clear_status(name)?;
+        // Its folder holds only the attempt's fixtures, and the lock file.
+        let dir = self.agent_dir(name);
+        std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+        Ok(true)
     }
 
     /// The boss cannot resume a model call after a restart. Recover each name independently:
@@ -720,9 +756,12 @@ impl FactoryStore {
     /// Keeps `build` by its hash and returns its folder. A build kept already is left as it
     /// is once it checks out against its hash; one that doesn't is an error naming it.
     pub fn save_build(&self, build: &Build) -> Result<PathBuf> {
-        validate_agent_name(&build.agent)?;
-        self.prepare()?;
-        let _lock = FileLock::acquire(&self.state_path(&build.agent))?;
+        let lock = self.lock_agent(&build.agent)?;
+        self.save_build_locked(&lock, build)
+    }
+
+    /// [`FactoryStore::save_build`], for a caller that holds its agent's lock.
+    pub(crate) fn save_build_locked(&self, _lock: &FileLock, build: &Build) -> Result<PathBuf> {
         let dir = self.build_dir(&build.agent, &build.hash);
         if dir.exists() {
             self.build(&build.agent, &build.hash)?;
@@ -907,6 +946,13 @@ impl FactoryStore {
         read_json(&self.state_path(name))
     }
 
+    /// Agent `name`'s lock, for a change made of several steps.
+    pub(crate) fn lock_agent(&self, name: &str) -> Result<FileLock> {
+        validate_agent_name(name)?;
+        self.prepare()?;
+        FileLock::acquire(&self.state_path(name))
+    }
+
     /// Reserve or finish work only on an existing agent. Publish under its lock so a retry
     /// cannot announce its start ahead of the previous result.
     pub(crate) fn web_work(
@@ -973,7 +1019,7 @@ impl FactoryStore {
                     return Ok(());
                 }
                 let path = self.state_path(&name);
-                let _agent_lock = FileLock::acquire_for_recovery(&path)?;
+                let agent_lock = FileLock::acquire_for_recovery(&path)?;
                 let Some(mut state) = self.state(&name)? else {
                     return Ok(());
                 };
@@ -985,13 +1031,18 @@ impl FactoryStore {
                     write_json(&path, &state)?;
                     improvement(&name, &failed);
                 }
-                if let Some(id) = state.web_evaluation.take() {
+                let Some(id) = state.web_evaluation.clone() else {
+                    return Ok(());
+                };
+                let key = owner.identity()?;
+                let ended = {
                     let _lock = self.lock_evaluation()?;
                     if report::agent_of(&id) != Some(name.as_str()) {
                         bail!("evaluation {id} does not belong to {name}");
                     }
                     if !self.evaluation_path(&name, &id).try_exists()? {
                         // Interrupted before the journal was saved or the POST accepted.
+                        state.web_evaluation = None;
                         return write_json(&path, &state);
                     }
                     let ended = crate::factory::runner::fail(
@@ -999,12 +1050,25 @@ impl FactoryStore {
                         &id,
                         "the boss restarted while evaluating this agent; try again",
                         &owner.name,
-                        &owner.identity()?,
+                        &key,
                     )?;
-                    write_json(&path, &state)?;
-                    evaluation(&ended);
                     crate::factory::runner::clean_interrupted(self, owner, &ended)?;
-                }
+                    ended
+                };
+                // The marker stays until all of this is done, so a restart meanwhile recovers
+                // it again. An import's release takes the agent's lock itself.
+                drop(agent_lock);
+                let activated =
+                    crate::factory::catalog::after_evaluation(self, &owner.name, &key, &ended);
+                self.web_work(
+                    &name,
+                    |state| {
+                        state.evaluation_ended(&id);
+                        Ok(())
+                    },
+                    || evaluation(&ended),
+                )?;
+                activated.context("activating the version its evaluation passed")?;
                 Ok(())
             };
             if let Err(e) = recover() {
@@ -1035,6 +1099,40 @@ impl FactoryStore {
         self.prepare()?;
         let _lock = FileLock::acquire(&self.state_path(name))?;
         self.check_not_drafting(name)?;
+        if let Some(state) = self.state(name)? {
+            state.check_not_improving()?;
+        }
+        self.write_draft(name, draft, by, what)
+    }
+
+    /// Saves an improvement as agent `name`'s draft, as [`FactoryStore::save_draft`] does.
+    /// While the web UI improves the agent, only that improvement (`reserved`) is saved, and
+    /// only while its reservation stands. `keep` keeps its proposal, given the draft it
+    /// replaces, under the same lock.
+    pub(crate) fn save_improvement(
+        &self,
+        name: &str,
+        draft: &Draft,
+        by: &str,
+        what: &str,
+        reserved: bool,
+        keep: impl FnOnce(Option<Draft>) -> Result<()>,
+    ) -> Result<()> {
+        let _lock = self.lock_agent(name)?;
+        self.check_not_drafting(name)?;
+        let state = self.state(name)?;
+        if reserved {
+            let improving =
+                |s: &AgentState| matches!(s.improvement, Some(ImprovementStatus::Improving));
+            if !state.as_ref().is_some_and(improving) {
+                return Err(crate::factory::conflict(format!(
+                    "'{name}' is no longer being improved"
+                )));
+            }
+        } else if let Some(state) = &state {
+            state.check_not_improving()?;
+        }
+        keep(self.draft(name)?)?;
         self.write_draft(name, draft, by, what)
     }
 
@@ -1076,9 +1174,17 @@ impl FactoryStore {
         name: &str,
         change: impl FnOnce(&mut AgentState) -> Result<()>,
     ) -> Result<AgentState> {
-        validate_agent_name(name)?;
-        self.prepare()?;
-        let _lock = FileLock::acquire(&self.state_path(name))?;
+        let lock = self.lock_agent(name)?;
+        self.update_state_locked(&lock, name, change)
+    }
+
+    /// [`FactoryStore::update_state`], for a caller that holds the agent's lock.
+    pub(crate) fn update_state_locked(
+        &self,
+        _lock: &FileLock,
+        name: &str,
+        change: impl FnOnce(&mut AgentState) -> Result<()>,
+    ) -> Result<AgentState> {
         let state = self.state(name)?;
         let new = state.is_none();
         if new {
@@ -1254,9 +1360,9 @@ impl FactoryStore {
         changed
     }
 
-    /// Deletes agent `name`'s draft and records (`false` if it had neither), and an import's
-    /// bundles. An agent with releases isn't deleted, so its records are kept: it is to be
-    /// retired.
+    /// Deletes agent `name`'s draft, failed draft and records (`false` if it had none), and an
+    /// import's bundles. An agent with releases isn't deleted, so its records are kept: it is
+    /// to be retired.
     pub fn delete(&self, name: &str) -> Result<bool> {
         validate_agent_name(name)?;
         let _lock = FileLock::acquire(&self.state_path(name))?;
@@ -1265,8 +1371,10 @@ impl FactoryStore {
             refuse_released(name, state)?;
             state.check_idle()?;
         }
+        self.check_not_drafting(name)?;
         let draft = self.draft_path(name);
-        let existed = draft.exists() || self.state_path(name).exists();
+        let existed =
+            draft.exists() || self.state_path(name).exists() || self.status_path(name).exists();
         if draft.exists() {
             std::fs::remove_file(&draft)
                 .with_context(|| format!("deleting {}", draft.display()))?;
@@ -1278,6 +1386,7 @@ impl FactoryStore {
             std::fs::remove_dir_all(&bundles)
                 .with_context(|| format!("deleting {}", bundles.display()))?;
         }
+        self.clear_status(name)?;
         // Its folder goes too, with the lock file taking the lock made in it.
         let dir = self.agent_dir(name);
         if dir.exists() {
@@ -1365,6 +1474,7 @@ impl FactoryStore {
             if let Some(bundles) = bundles.as_ref().filter(|b| b.exists()) {
                 moves.rename(bundles, &entry.join("bundles"))?;
             }
+            self.clear_status(name)?;
             // There is one: the lock is in it.
             moves.rename(&self.agent_dir(name), &entry.join("agent"))
         })();
@@ -1765,6 +1875,45 @@ mod tests {
             .unwrap();
         store.state("fin").unwrap().unwrap().check_idle().unwrap();
         assert!(store.evaluations("fin").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_draft_is_dismissed_or_deleted_but_not_one_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        let fail = |name: &str| {
+            let failed = Err(anyhow::anyhow!("the model is unavailable"));
+            store.finish_draft(name, "alice", &failed, |_| {}).unwrap();
+        };
+        store.begin_draft("fin").unwrap();
+        for refused in [
+            store.dismiss_draft("fin").unwrap_err(),
+            store.delete("fin").unwrap_err(),
+        ] {
+            assert!(refused.to_string().contains("already drafting"));
+        }
+        fail("fin");
+        assert!(store.draft_status("fin").unwrap().is_some());
+        assert!(store.dismiss_draft("fin").unwrap());
+        assert!(store.draft_status("fin").unwrap().is_none());
+        assert!(!store.agent_dir("fin").exists());
+        assert!(!store.dismiss_draft("fin").unwrap());
+
+        store.begin_draft("fin").unwrap();
+        fail("fin");
+        assert!(store.delete("fin").unwrap(), "the CLI's delete");
+        assert!(store.draft_status("fin").unwrap().is_none());
+
+        // A failed status beside a real draft never takes the draft with it.
+        store
+            .create_draft("fin", &draft("v0"), "alice", "drafted")
+            .unwrap();
+        let failed = DraftStatus::Failed {
+            reason: "old".into(),
+        };
+        write_json(&store.status_path("fin"), &failed).unwrap();
+        assert!(!store.dismiss_draft("fin").unwrap());
+        assert!(store.draft("fin").unwrap().is_some());
     }
 
     #[test]

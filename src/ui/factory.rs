@@ -333,22 +333,50 @@ pub(super) async fn new_draft(
     draft_event(s, &name, &DraftStatus::Drafting);
     let s = s.clone();
     tokio::spawn(async move {
-        let _work = work;
         let writing = write_draft(&s, &name, source, &catalog);
         let result = std::panic::AssertUnwindSafe(writing)
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("drafting stopped unexpectedly; try again")));
-        if let Err(e) = store.finish_draft(&name, &owner(&s), result, |status| {
-            draft_event(&s, &name, status)
-        }) {
-            s.system(
-                "error",
-                format!("Could not save draft status for {name}: {e:#}"),
-            );
-        }
+        let shared = s.clone();
+        save_end(&s, format!("draft status for {name}"), move || {
+            let _work = &work;
+            store.finish_draft(&name, &owner(&shared), &result, |status| {
+                draft_event(&shared, &name, status)
+            })
+        });
     });
     Ok((StatusCode::ACCEPTED, answer))
+}
+
+/// Saves how a job ended with `save`. After an error (its files are locked or can't be read
+/// now) it goes on trying: until that is saved, the job counts as running and can't be asked
+/// for again. A refusal ends it, as the job's draft or agent is gone.
+fn save_end(
+    s: &AppState,
+    what: String,
+    mut save: impl FnMut() -> anyhow::Result<()> + Send + 'static,
+) {
+    let Err(e) = save() else { return };
+    let gone = |e: &anyhow::Error| crate::factory::refusal_kind(e).is_some();
+    if gone(&e) {
+        s.system("error", format!("Could not save {what}: {e:#}"));
+        return;
+    }
+    s.system(
+        "error",
+        format!("Could not save {what}, trying again: {e:#}"),
+    );
+    tokio::spawn(async move {
+        let mut wait = Duration::from_millis(500);
+        loop {
+            tokio::time::sleep(wait).await;
+            match save() {
+                Err(e) if !gone(&e) => wait = (wait * 2).min(Duration::from_secs(30)),
+                _ => return,
+            }
+        }
+    });
 }
 
 async fn start_model(
@@ -543,7 +571,7 @@ pub(super) fn put_draft(
 /// import that never became active) to the factory's trash, from which
 /// `POST /api/factory/drafts/{name}/restore` ([`restore_draft`]) brings it back unchanged for
 /// [`UNDO_MS`]. An agent with releases is refused (it is retired instead), as is one whose
-/// evaluation runs.
+/// evaluation runs. A failed draft with no agent is dismissed: there is nothing to undo.
 pub(super) async fn delete_draft(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -557,6 +585,15 @@ pub(super) async fn delete_draft(
         return Err(conflict(format!(
             "evaluation {id} of {name} runs: cancel it first, then delete {name}"
         )));
+    }
+    if store
+        .dismiss_draft(&name)
+        .map_err(super::releases::refused)?
+    {
+        s.send(json!({ "type": "factory" }));
+        return Ok(Json(json!({
+            "name": name, "by": by, "at": now(), "undo_ms": 0, "undo_until": null,
+        })));
     }
     let trashed = store
         .trash(&name, &by, chrono::Utc::now())
@@ -1111,6 +1148,8 @@ pub(super) fn evaluate(
             ready_wait: runner::READY_WAIT,
         };
         let id = evaluation.id.clone();
+        // What is told of it if its report can't be saved.
+        let mut unsaved = evaluation.clone();
         let run = async {
             let setup = runner::resume(&store, evaluation, &planned.blueprint, &folders)?;
             runner::install(&worker.profile, &setup.share)?;
@@ -1153,6 +1192,14 @@ pub(super) fn evaluate(
                         format!("Could not save evaluation {id}: {error:#}"),
                     );
                     s.evaluations.lock().unwrap().remove(&id);
+                    unsaved.state = EvalState::Failed;
+                    unsaved.error = Some(
+                        crate::redact::redact(&format!(
+                            "it stopped: {e:#}; its report couldn't be saved: {error:#}"
+                        ))
+                        .0,
+                    );
+                    finish_evaluation(&s, &store, unsaved);
                     return;
                 }
             },
@@ -1191,25 +1238,36 @@ pub(super) fn evaluate(
             ),
         );
         s.evaluations.lock().unwrap().remove(&id);
-        finish_evaluation(&s, &store, &ended);
+        finish_evaluation(&s, &store, ended);
     });
     running.insert(id, stop);
     Ok((StatusCode::ACCEPTED, shown))
 }
 
-fn finish_evaluation(s: &Shared, store: &FactoryStore, e: &Evaluation) {
-    if let Err(error) = store.web_work(
-        &e.agent,
-        |st| {
-            if st.web_evaluation.as_ref() == Some(&e.id) {
-                st.web_evaluation = None;
+/// Clears the marker of evaluation `e`, which ended, and tells the open pages.
+fn finish_evaluation(s: &AppState, store: &FactoryStore, e: Evaluation) {
+    let (shared, store) = (s.clone(), store.clone());
+    save_end(s, format!("the end of {}", e.id), move || {
+        let cleared = store.web_work(
+            &e.agent,
+            |st| {
+                st.evaluation_ended(&e.id);
+                Ok(())
+            },
+            || evaluation_event(&shared, &e),
+        );
+        match cleared {
+            // No agent, no marker.
+            Err(error)
+                if crate::factory::refusal_kind(&error)
+                    == Some(crate::factory::RefusalKind::NotFound) =>
+            {
+                evaluation_event(&shared, &e);
+                Ok(())
             }
-            Ok(())
-        },
-        || evaluation_event(s, e),
-    ) {
-        s.system("error", format!("Could not finish {}: {error:#}", e.id));
-    }
+            cleared => cleared,
+        }
+    });
 }
 
 fn evaluation_status(value: &mut Value, e: &Evaluation) {
@@ -1294,7 +1352,7 @@ pub(super) async fn cancel_evaluation(
 
 /// Cancels evaluation `id` (`by` cancelled it): its runs still out stop on the worker, and
 /// its report says what ran. One that stopped when its agent did ends here too.
-pub(super) async fn cancel(s: &Shared, id: &str, by: &str) -> Result<Value, ApiError> {
+pub(super) async fn cancel(s: &AppState, id: &str, by: &str) -> Result<Value, ApiError> {
     let profile = s.profile_now();
     let store = FactoryStore::of(&profile);
     let e = store
@@ -1337,8 +1395,9 @@ pub(super) async fn cancel(s: &Shared, id: &str, by: &str) -> Result<Value, ApiE
         supervisor.stop(&worker.name).await;
     }
     s.system("info", format!("Cancelled evaluation {id}"));
-    evaluation_event(s, &ended);
-    Ok(view(&ended, false))
+    let shown = view(&ended, false);
+    finish_evaluation(s, &store, ended);
+    Ok(shown)
 }
 
 #[cfg(test)]
@@ -1525,20 +1584,12 @@ pub(super) async fn propose_improvement(
         })?,
     };
     let work = super::new_work(&s.agent, crate::agent::WorkKind::Task)?;
-    store
-        .web_work(
-            &name,
-            |st| {
-                st.check_idle()?;
-                st.improvement = Some(ImprovementStatus::Improving);
-                Ok(())
-            },
-            || improvement_event(&s, &name, &ImprovementStatus::Improving),
-        )
-        .map_err(improvement_refused)?;
+    improve::reserve(&store, &material, || {
+        improvement_event(&s, &name, &ImprovementStatus::Improving)
+    })
+    .map_err(improvement_refused)?;
     let answer = json!({ "name": name, "state": "improving" });
     tokio::spawn(async move {
-        let _work = work;
         let writing = write_improvement(&s, &store, &material, &catalog, provider, body);
         let status = std::panic::AssertUnwindSafe(writing)
             .catch_unwind()
@@ -1547,19 +1598,18 @@ pub(super) async fn propose_improvement(
             .unwrap_or_else(|e| ImprovementStatus::Failed {
                 reason: crate::redact::redact(&format!("{e:#}")).0,
             });
-        if let Err(e) = store.web_work(
-            &name,
-            |st| {
-                st.improvement = Some(status.clone());
-                Ok(())
-            },
-            || improvement_event(&s, &name, &status),
-        ) {
-            s.system(
-                "error",
-                format!("Could not save improvement status for {name}: {e:#}"),
-            );
-        }
+        let shared = s.clone();
+        save_end(&s, format!("improvement status for {name}"), move || {
+            let _work = &work;
+            store.web_work(
+                &name,
+                |st| {
+                    st.improvement = Some(status.clone());
+                    Ok(())
+                },
+                || improvement_event(&shared, &name, &status),
+            )
+        });
     });
     Ok((StatusCode::ACCEPTED, Json(answer)))
 }
@@ -1594,7 +1644,8 @@ async fn write_improvement(
     .await;
     stop_model(s, name, started).await;
     let proposed = proposed.context(timeout)??;
-    let proposal = improve::keep(store, material, &proposed, &by, &s.info.profile.skills())?;
+    let proposal =
+        improve::keep_reserved(store, material, &proposed, &by, &s.info.profile.skills())?;
     observe::mark_proposed(store, name, &body.observations, &proposal.id)?;
     s.system(
         "info",

@@ -778,6 +778,53 @@ async function listCases() {
   assert.ok(!$("#factory-cancel"));
   assert.ok($("#factory-last-text").textContent.includes(reason));
 
+  // An event's refresh that overtakes the reconnect's still catches up the open dialog.
+  show(agentWith({ activity: "evaluating", evaluations: [evaluation] }));
+  routes["GET /api/factory/evaluations/ev-5"] = evaluating;
+  await F.loadFactory();
+  assert.ok($("#factory-cancel"));
+  show(agentWith({ evaluations: [ended] }));
+  routes["GET /api/factory/evaluations/ev-5"] = { ...evaluating, ...ended, reason };
+  assert.deepStrictEqual(await Promise.all([F.loadFactory(), F.loadFactory(false)]), [false, true]);
+  assert.ok(!$("#factory-cancel"), "the overtaken catch-up is done by the read that won");
+
+  // A deployment's canary going on in the background leaves the evaluation being set up as it is.
+  const canary = { ...evaluation, id: "ev-6", canary: { version: "1.0.0" } };
+  const reps = $("#factory-reps");
+  reps.value = "5";
+  for (const done of [1, 2]) {
+    show(agentWith({ evaluations: [{ ...canary, done }, ended] }));
+    sandbox.applyEvent({ type: "factory", agent: NAME, evaluation: "ev-6", state: "running", done, total: 3 });
+    await advance(250);
+    assert.strictEqual(F.factoryState.agent.evaluations[0].done, done);
+    assert.strictEqual($("#factory-reps"), reps);
+    assert.strictEqual(reps.value, "5");
+  }
+  assert.match($("#factory-report-pick").textContent, /canary of 1\.0\.0/, "Evaluations follows it");
+  $("#factory-agent-dialog").close();
+
+  // A failed draft can be dismissed from its row: a refusal keeps it, and it leaves the list
+  // with nothing to undo. One still being drafted has no button.
+  const toasts = [];
+  sandbox.toast = (text) => toasts.push(text);
+  routes["GET /api/factory/agents"] = { agents: [
+    { name: "ask", state: "failed", reason: "the model stopped" }, { name: "wip", state: "drafting" },
+  ] };
+  await F.loadFactory();
+  assert.strictEqual(rowOf("wip").querySelector("button"), null);
+  const dismiss = rowOf("ask").querySelector("button");
+  assert.strictEqual(dismiss.textContent, "Dismiss");
+  assert.strictEqual(dismiss.getAttribute("aria-label"), "Dismiss the failed draft ask");
+  routes["DELETE /api/factory/drafts/ask"] = new Error("ask is being drafted");
+  await fire(dismiss, "click");
+  assert.deepStrictEqual(toasts, ["ask is being drafted"]);
+  assert.ok(rowOf("ask"));
+  routes["DELETE /api/factory/drafts/ask"] = { name: "ask", by: "boss", at, undo_ms: 0, undo_until: null };
+  await fire(dismiss, "click");
+  assert.strictEqual(rowOf("ask"), null);
+  assert.strictEqual($('#factory-list [data-agent-removed="ask"]'), null, "there is nothing to undo");
+  assert.strictEqual(document.activeElement, $("#factory-new-btn"));
+
   console.log("ok: the factory card's actions sit under its title, one button opens each agent, its line says what needs attention, and retired agents are collapsed last");
 }
 

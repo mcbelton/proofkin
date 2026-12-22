@@ -901,12 +901,22 @@ pub(crate) fn clean_interrupted(
     owner: &Profile,
     evaluation: &Evaluation,
 ) -> Result<()> {
-    let marker = store.evaluation_dir().join(FOR);
-    if marker.try_exists()? && std::fs::read_to_string(marker)?.trim() == evaluation.id {
-        let worker = crate::workers::worker_of(owner, &worker_name(&owner.name))?;
-        clean(store, Some(&worker))?;
+    match std::fs::read_to_string(store.evaluation_dir().join(FOR)) {
+        Ok(id) if id.trim() != evaluation.id => return Ok(()),
+        Ok(_) => {}
+        // It was being made or cleaned, so nothing works in it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("reading whose evaluation folder it is"),
     }
-    Ok(())
+    // A deleted worker took its shares with it.
+    let name = worker_name(&owner.name);
+    let worker = match owner.dir.parent() {
+        Some(root) if root.join(&name).join("profile.json").is_file() => {
+            Some(crate::workers::worker_of(owner, &name)?)
+        }
+        _ => None,
+    };
+    clean(store, worker.as_ref())
 }
 
 /// Once an evaluation ended: its folder goes, with the attack files, and `worker` shares it

@@ -70,10 +70,16 @@ function factoryEvaluationStatus(e) {
 
 // A read started before a completion event must not put the agent back to work.
 let factoryListRead = 0;
+// A catch-up asked for by a read that a newer one overtook is still owed: the read whose list
+// is shown does it.
+let factoryCatchUp = false;
 async function loadFactory(catchUp = true) {
   const read = ++factoryListRead;
+  factoryCatchUp ||= catchUp;
   const res = await api("/api/factory/agents");
   if (read !== factoryListRead) return false;
+  const behind = factoryCatchUp;
+  factoryCatchUp = false;
   factoryState.agents = res.agents;
   factoryState.loaded = true;
   // One deleted here that is back (restored, or made again) has nothing left to undo.
@@ -87,7 +93,7 @@ async function loadFactory(catchUp = true) {
   if ($("#factory-catalog-dialog").open) renderFactoryCatalog();
   // A hidden tab misses events. A fresh list on reconnect must also release the
   // open dialog's controls if the job finished while the stream was closed.
-  if (catchUp && $("#factory-agent-dialog").open) {
+  if (behind && $("#factory-agent-dialog").open) {
     const row = res.agents.find((a) => a.name === factoryState.open);
     const current = factoryState.agent;
     if (row && (row.activity !== current?.activity
@@ -231,7 +237,11 @@ function factoryNode(a, id) {
     a.publication?.versions?.length && a.publication?.peers?.length
       ? el("span", { class: "badge neutral", title: `Published ${a.publication.versions.join(", ")} to ${a.publication.peers.join(", ")}`, text: `Published to ${factoryPlural(a.publication.peers.length, "peer", "peers")}` }) : null,
   ].filter(Boolean);
-  // A reservation has no blueprint or actions to open yet.
+  // A reservation has no blueprint to open yet; a failed one can only be dismissed.
+  const dismiss = a.state === "failed" ? el("button", {
+    type: "button", class: "btn small factory-dismiss", "aria-label": `Dismiss the failed draft ${a.name}`,
+    onclick: (e) => dismissFactoryDraft(a.name, e.currentTarget),
+  }, "Dismiss") : null;
   return el("li", { class: "factory-agent", "data-agent": a.name },
     el(pending ? "div" : "button", pending ? { class: "factory-open", role: "status" } : {
       type: "button", class: "factory-open", "aria-labelledby": `${id}-name ${id}-state`, "aria-describedby": `${id}-about`,
@@ -244,7 +254,7 @@ function factoryNode(a, id) {
         el("span", { class: "factory-about", id: `${id}-about` },
           a.title ? el("span", { class: "role", text: a.title }) : null,
           badges.length ? el("span", { class: "factory-badges" }, ...badges) : null,
-          el("span", { class: status.attention ? "sub attention" : "sub", text: status.text })))));
+          el("span", { class: status.attention ? "sub attention" : "sub", text: status.text })))), dismiss);
 }
 
 /// Whether its real failures are watched (failure monitoring, its drift watch), and how many
@@ -546,6 +556,11 @@ function factoryLife(agent) {
     agent?.releases, agent?.deployments, agent?.history]);
 }
 
+/// The last evaluation Evaluate shows: a deployment's canary isn't one of the owner's.
+function factoryLastEvaluation(agent) {
+  return (agent?.evaluations ?? []).find((e) => !e.canary) ?? null;
+}
+
 /// What, of the agent, its Drift, Improve and Share panels show (but its proposals).
 function factoryScale(agent) {
   return JSON.stringify([agent?.state, agent?.active_version, agent?.watch, agent?.publication, agent?.imported,
@@ -560,6 +575,7 @@ async function refreshFactoryAgent(force = true) {
   const before = {
     draft: JSON.stringify(factoryState.draft),
     evaluations: JSON.stringify(factoryState.agent?.evaluations ?? []),
+    last: JSON.stringify(factoryLastEvaluation(factoryState.agent)),
     running: factoryRunning()?.id ?? null,
     activity: factoryState.agent?.activity,
     improvement: JSON.stringify(factoryState.agent?.improvement),
@@ -601,7 +617,8 @@ async function refreshFactoryAgent(force = true) {
     if (force || !factoryState.jsonEdited) renderFactoryBlueprint();
     if (force || !factoryState.formEdited) renderFactoryConfigure();
   }
-  if (runningChanged || ((draftChanged || evaluationsChanged) && !running)) renderFactoryEvaluate();
+  const lastChanged = JSON.stringify(factoryLastEvaluation(agent)) !== before.last;
+  if (runningChanged || ((draftChanged || lastChanged) && !running)) renderFactoryEvaluate();
   else if (running) updateFactoryProgress(running);
   if (lifeChanged || evaluationsChanged) {
     renderFactoryReleases();
@@ -869,7 +886,33 @@ async function deleteFactoryAgent(agent, button, error) {
     button.focus();
     return;
   }
+  if (answer) await factoryDeletedHere(name, answer);
+}
+
+/** Dismisses the failed draft `name` from its row's `button`. When a draft of that name was made
+ * meanwhile, the agent answers that it deleted that one, which Undo brings back. */
+async function dismissFactoryDraft(name, button) {
+  let answer;
+  try {
+    answer = await busyButton(button, "Dismissing…", () => api(`/api/factory/drafts/${encodeURIComponent(name)}`, { method: "DELETE" }));
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  }
   if (!answer) return;
+  if (answer.undo_ms) {
+    await factoryDeletedHere(name, answer);
+    return;
+  }
+  factoryState.agents = factoryState.agents.filter((a) => a.name !== name);
+  renderFactory();
+  $("#factory-new-btn").focus();
+  toast(`Dismissed the failed draft ${name}`);
+}
+
+/** Shows that agent `name` was deleted here, as the server's `answer` says: its Undo takes its
+ * row's place in the list. */
+async function factoryDeletedHere(name, answer) {
   const at = factoryState.agents.filter((a) => a.state !== "retired").findIndex((a) => a.name === name);
   factoryState.removed.get(name)?.offer?.end();
   factoryState.removed.set(name, { at: Math.max(0, at), offer: null });
@@ -1944,7 +1987,7 @@ function factoryLastText(e) {
 /// The last evaluation's result, shown under Evaluate until another starts, with the way to
 /// its report.
 function factoryLastResult() {
-  const e = (factoryState.agent?.evaluations ?? []).find((x) => !x.canary);
+  const e = factoryLastEvaluation(factoryState.agent);
   if (!e || e.running) return null;
   const open = el("button", { type: "button", class: "btn link small", id: "factory-last-open" }, "Open in Evaluations");
   open.addEventListener("click", async () => {

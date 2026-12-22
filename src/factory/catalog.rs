@@ -32,7 +32,7 @@ use crate::factory::build::Build;
 use crate::factory::release::{self, Release, ReleaseState};
 use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::store::{
-    FactoryStore, ImportOrigin, ImportedVersion, Lifecycle, Publication, now, read_json,
+    AgentState, FactoryStore, ImportOrigin, ImportedVersion, Lifecycle, Publication, now, read_json,
 };
 use crate::factory::{conflict, invalid, not_found, unprocessable};
 use crate::profile::Profile;
@@ -484,6 +484,48 @@ fn bundle_path_ok(path: &str) -> bool {
             || path.starts_with(&format!("{}/", release::FIXTURES_DIR)))
 }
 
+/// Agent `name`'s state, if an import from `publisher_id` may take the name: it is free, or
+/// an import of the same publisher's.
+fn check_importable(
+    store: &FactoryStore,
+    name: &str,
+    publisher_id: &str,
+) -> Result<Option<AgentState>> {
+    store.check_not_drafting(name)?;
+    let state = store.state(name)?;
+    let theirs = state
+        .as_ref()
+        .and_then(|s| s.imported.as_ref())
+        .is_some_and(|o| o.publisher_id == publisher_id);
+    if (state.is_some() || store.draft(name)?.is_some()) && !theirs {
+        return Err(invalid(format!(
+            "you have an agent '{name}' already: an import keeps its publisher's name"
+        )));
+    }
+    if state
+        .as_ref()
+        .is_some_and(|s| s.state == Lifecycle::Retired)
+    {
+        return Err(invalid(format!(
+            "you retired {name}: it isn't imported again"
+        )));
+    }
+    Ok(state)
+}
+
+/// A bundle's folder until it is verified and renamed into place: what is left of it goes
+/// when this is dropped, and its parent when that is empty.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
 /// Takes in `bundle`, the release `ask.publisher` sent: checks its paths and size, writes
 /// it under `factory/imported/` and verifies it there (the manifest signed by the
 /// publisher's key, every file's hash, the report the publisher signed), or refuses it (a
@@ -525,30 +567,12 @@ pub fn import(
         }
         files.insert(path.clone(), bytes);
     }
-    // Its name must be free here, or an import of the same publisher's.
-    store.check_not_drafting(&name)?;
-    let state = store.state(&name)?;
-    let theirs = state
-        .as_ref()
-        .and_then(|s| s.imported.as_ref())
-        .is_some_and(|o| o.publisher_id == ask.publisher_id);
-    if (state.is_some() || store.draft(&name)?.is_some()) && !theirs {
-        return Err(invalid(format!(
-            "you have an agent '{name}' already: an import keeps its publisher's name"
-        )));
-    }
-    if state
-        .as_ref()
-        .is_some_and(|s| s.state == Lifecycle::Retired)
-    {
-        return Err(invalid(format!(
-            "you retired {name}: it isn't imported again"
-        )));
-    }
+    check_importable(store, &name, &ask.publisher_id)?;
     let dir = imported_dir(store, &ask.publisher, &name, &version);
     let parent = dir.parent().expect("an import's folder has a parent");
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let partial = parent.join(format!(".partial-{}", uuid::Uuid::new_v4().simple()));
+    let staged = Staged(parent.join(format!(".partial-{}", uuid::Uuid::new_v4().simple())));
+    let partial = &staged.0;
     let checked = (|| -> Result<Release> {
         for (path, bytes) in &files {
             let file = partial.join(path);
@@ -557,49 +581,42 @@ pub fn import(
             }
             std::fs::write(&file, bytes)?;
         }
-        release::verify_bundle(&partial, &name, &version, &ask.publisher_id)
+        release::verify_bundle(partial, &name, &version, &ask.publisher_id)
     })();
-    let release = match checked {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Err(unprocessable(format!("{what}: {e:#}")));
-        }
-    };
+    let release = checked.map_err(|e| unprocessable(format!("{what}: {e:#}")))?;
     if release.state != ReleaseState::Released {
-        let _ = std::fs::remove_dir_all(&partial);
         return Err(unprocessable(format!(
             "{what}: it is {}, not released",
             release.state
         )));
     }
+    // The name may have been taken meanwhile: from here it is this import's, as a draft's is.
+    let lock = store.lock_agent(&name)?;
+    let state = check_importable(store, &name, &ask.publisher_id)?;
     let known = state
         .as_ref()
         .and_then(|s| s.imported.as_ref())
         .and_then(|o| o.versions.iter().find(|v| v.version == version).cloned());
     match &known {
         Some(v) if v.manifest_sha256 != release.manifest_sha256 => {
-            let _ = std::fs::remove_dir_all(&partial);
             return Err(unprocessable(format!(
                 "{what}: it isn't the {version} you imported from them before (another manifest)"
             )));
         }
-        Some(_) => {
-            let _ = std::fs::remove_dir_all(&partial);
-        }
+        Some(_) => {}
         None => {
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)
                     .with_context(|| format!("replacing {}", dir.display()))?;
             }
-            crate::factory::store::rename_dir(&partial, &dir)?;
+            crate::factory::store::rename_dir(partial, &dir)?;
         }
     }
     // Its build and fixtures, for its evaluation here.
     let mut built = BTreeMap::new();
     crate::factory::store::read_tree(&dir.join(release::FILES_DIR), "", &mut built)?;
     let build = Build::of(&name, built);
-    store.save_build(&build)?;
+    store.save_build_locked(&lock, &build)?;
     let fixtures = store.fixtures_dir(&name);
     for (path, bytes) in files
         .iter()
@@ -620,7 +637,7 @@ pub fn import(
             at: now(),
             accepted_report: false,
         };
-        store.update_state(&name, |s| {
+        store.update_state_locked(&lock, &name, |s| {
             if s.imported.is_none() && s.history.is_empty() {
                 s.state = Lifecycle::Imported;
             }
@@ -644,6 +661,7 @@ pub fn import(
             Ok(())
         })?;
     }
+    drop(lock);
     let mut local = store
         .state(&name)?
         .filter(|s| s.versions.contains(&version))
@@ -1383,6 +1401,111 @@ mod tests {
             state.history
         );
         assert!(state.imported.unwrap().versions[0].accepted_report);
+    }
+
+    /// alice's fin-analyst 1.0.0, published to bob: its bundle, and bob's ask for it.
+    fn offered() -> (Fixture, Bundle, ImportAsk) {
+        let (f, mut trust) = released();
+        let (bob, version) = (["bob".to_owned()], ["1.0.0".to_owned()]);
+        publish(&f.store, &mut trust, "fin-analyst", &bob, &version, "alice").unwrap();
+        let bob = trust.get_by_name("bob").unwrap();
+        let sent = bundle(&f.store, "alice", bob, "fin-analyst", "1.0.0").unwrap();
+        let ask = ImportAsk {
+            publisher: "alice".into(),
+            publisher_id: f.owner.public().to_string(),
+            accept_publisher_report: false,
+            by: "bob".into(),
+        };
+        (f, sent, ask)
+    }
+
+    /// A draft that takes the name while an import is staged keeps it: the import is refused
+    /// before anything of it reaches that agent's folder, and its bundle goes.
+    #[test]
+    fn an_import_leaves_a_name_that_a_draft_took_while_it_was_staged() {
+        use crate::factory::store::DraftStatus;
+
+        let (_f, sent, ask) = offered();
+        let here = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(here.path().join("factory"));
+        let bundles = imported_dir(&store, "alice", "fin-analyst", "1.0.0");
+        let bundles = bundles.parent().unwrap().to_path_buf();
+        let lock = store.lock_agent("fin-analyst").unwrap();
+        let importing = {
+            let store = store.clone();
+            std::thread::spawn(move || import(&store, "bob", &SecretKey::generate(), sent, &ask))
+        };
+        let staged =
+            || std::fs::read_dir(&bundles).is_ok_and(|mut entries| entries.next().is_some());
+        while !staged() && !importing.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // What begin_draft writes under this lock.
+        let status = store.draft_path("fin-analyst").with_extension("status");
+        std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+        crate::factory::store::write_json(&status, &DraftStatus::Drafting).unwrap();
+        drop(lock);
+
+        let (kind, why) = refusal(importing.join().unwrap().unwrap_err());
+        assert_eq!(kind, Some(RefusalKind::Conflict), "{why}");
+        assert!(why.contains("already drafting"), "{why}");
+        assert!(store.state("fin-analyst").unwrap().is_none());
+        assert!(store.builds("fin-analyst").unwrap().is_empty());
+        assert!(!store.fixtures_dir("fin-analyst").exists());
+        assert!(!bundles.exists(), "its bundle is left");
+    }
+
+    /// The boss stopped after an import's evaluation passed and before its worker was cleaned
+    /// up: recovery keeps the evaluation's marker until that is done, so one that fails is
+    /// tried again, and then makes the release here that the evaluation earned.
+    #[test]
+    fn recovery_cleans_up_then_releases_the_import_whose_evaluation_passed() {
+        let (_f, sent, ask) = offered();
+        let here = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(here.path(), "bob").unwrap();
+        let store = FactoryStore::of(&owner);
+        let key = owner.identity().unwrap();
+        import(&store, "bob", &key, sent, &ask).unwrap();
+        let (_, build) = pending(&store, "fin-analyst").unwrap().unwrap();
+        let worker = SecretKey::generate();
+        let passed = evaluated_here(&store, &build.hash, &key, &worker, 1, false);
+        let marked = |s: &mut AgentState| {
+            s.web_evaluation = Some(passed.id.clone());
+            Ok(())
+        };
+        store.update_state("fin-analyst", marked).unwrap();
+        let ended = std::sync::Mutex::new(Vec::new());
+        let recover = || {
+            store.recover_web_work(
+                &owner,
+                |_, _| unreachable!(),
+                |e| ended.lock().unwrap().push((e.id.clone(), e.state)),
+            )
+        };
+        let state = || store.state("fin-analyst").unwrap().unwrap();
+
+        // Whose folder it is can't be read: the cleanup fails.
+        let blocked = store.evaluation_dir().join("for");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let folder = store.evaluation_dir().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        recover().unwrap_err();
+        assert_eq!(state().web_evaluation.as_ref(), Some(&passed.id));
+        assert!(state().versions.is_empty());
+        assert!(ended.lock().unwrap().is_empty());
+
+        std::fs::remove_dir(&blocked).unwrap();
+        recover().unwrap();
+        assert!(!folder.exists(), "the interrupted folder is left");
+        assert_eq!(state().web_evaluation, None);
+        assert_eq!(
+            *ended.lock().unwrap(),
+            [(passed.id.clone(), EvalState::Passed)]
+        );
+        let local = release::load(&store, "fin-analyst", "1.0.0").unwrap();
+        assert_eq!(local.manifest.evaluation, passed.id);
+        // It asks for an MCP server, so it waits for its owner's sign-off.
+        assert_eq!(local.state, ReleaseState::PendingApproval);
     }
 
     /// An earlier version imported after a later one keeps its publisher's version, and

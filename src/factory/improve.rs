@@ -33,7 +33,7 @@ use crate::factory::observe::{self, Observation};
 use crate::factory::release::{self, ReleaseState};
 use crate::factory::report::{EvalState, Evaluation, RunState, Tally};
 use crate::factory::store::{
-    Draft, FactoryStore, Lifecycle, Provenance, now, read_json, write_json,
+    Draft, FactoryStore, ImprovementStatus, Lifecycle, Provenance, now, read_json, write_json,
 };
 use crate::factory::{conflict, invalid, not_found, runner};
 use crate::llm::{Executor, Provider};
@@ -93,6 +93,9 @@ pub struct Material {
     pub note: Option<String>,
     /// The observations of its real failures it improves on.
     pub observations: Vec<Observation>,
+    /// The active version its basis is, or with none the draft it is.
+    active: Option<String>,
+    draft: Option<Draft>,
 }
 
 /// Why an owner declined a proposal: its draft went back to what it replaced, and what
@@ -246,6 +249,7 @@ fn gather(
         return Err(conflict(format!("a note is at most {MAX_NOTE} characters")));
     }
     let active = state.as_ref().and_then(|s| s.active_version.clone());
+    let draft = draft.filter(|_| active.is_none());
     let (basis, basis_of, build) = match &active {
         Some(version) => (
             release::blueprint_of(store, name, version)?,
@@ -254,6 +258,7 @@ fn gather(
         ),
         None => {
             let draft = draft
+                .as_ref()
                 .ok_or_else(|| conflict(format!("{name} has neither a release nor a draft")))?;
             let basis = from_value(&draft.blueprint).map_err(|p| {
                 conflict(format!(
@@ -346,7 +351,32 @@ fn gather(
         tasks,
         note: note.map(str::to_owned),
         observations,
+        active,
+        draft,
     })
+}
+
+/// Reserves the agent `m` was read from for its improvement, and says so with `publish`:
+/// until it ends, nothing else changes its draft. Refused when what it improves changed since
+/// `m` was read, as the proposal would undo that change.
+pub(crate) fn reserve(store: &FactoryStore, m: &Material, publish: impl FnOnce()) -> Result<()> {
+    store.web_work(
+        &m.name,
+        |state| {
+            state.check_idle()?;
+            if state.active_version != m.active
+                || (m.active.is_none() && store.draft(&m.name)? != m.draft)
+            {
+                return Err(conflict(format!(
+                    "{} changed as its improvement started: try again",
+                    m.name
+                )));
+            }
+            state.improvement = Some(ImprovementStatus::Improving);
+            Ok(())
+        },
+        publish,
+    )
 }
 
 /// The tasks agent `name`'s deployments failed in the last [`TASK_DAYS`] days, newest first
@@ -758,7 +788,7 @@ pub fn draft_sha256(blueprint: &Value) -> String {
 /// Keeps `proposed` (made from `m`, asked for by `by`) as agent `name`'s draft, recorded in
 /// its history, with its proposal next to it (its build, with `skills`, says which
 /// evaluations are its). Its release, deployments and everything that runs stay as they
-/// are. Returns the proposal.
+/// are. Returns the proposal. Refused while the web UI improves the agent.
 pub fn keep(
     store: &FactoryStore,
     m: &Material,
@@ -766,11 +796,32 @@ pub fn keep(
     by: &str,
     skills: &crate::skills::Skills,
 ) -> Result<Proposal> {
+    keep_as(store, m, proposed, by, skills, false)
+}
+
+/// [`keep`], for the improvement that [`reserve`]d the agent.
+pub(crate) fn keep_reserved(
+    store: &FactoryStore,
+    m: &Material,
+    proposed: &Proposed,
+    by: &str,
+    skills: &crate::skills::Skills,
+) -> Result<Proposal> {
+    keep_as(store, m, proposed, by, skills, true)
+}
+
+fn keep_as(
+    store: &FactoryStore,
+    m: &Material,
+    proposed: &Proposed,
+    by: &str,
+    skills: &crate::skills::Skills,
+    reserved: bool,
+) -> Result<Proposal> {
     let name = &m.name;
     let at = chrono::Utc::now();
     let id = format!("pr-{}", at.format("%Y%m%d-%H%M%S"));
-    let previous = store.draft(name)?;
-    let proposal = Proposal {
+    let mut proposal = Proposal {
         id: id.clone(),
         at: crate::factory::report::timestamp(at),
         by: by.to_owned(),
@@ -788,7 +839,7 @@ pub fn keep(
         errors: proposed.problems.iter().filter(|p| p.error).count(),
         warnings: proposed.problems.iter().filter(|p| !p.error).count(),
         provenance: proposed.draft.provenance.clone(),
-        previous_draft: previous,
+        previous_draft: None,
         draft_sha256: Some(draft_sha256(&proposed.draft.blueprint)),
         build: from_value(&proposed.draft.blueprint)
             .ok()
@@ -796,10 +847,6 @@ pub fn keep(
             .map(|b| b.hash),
         declined: None,
     };
-    write_json(
-        &proposals_dir(store, name).join(format!("{id}.json")),
-        &proposal,
-    )?;
     let from = if m.failures.is_empty() {
         String::new()
     } else {
@@ -819,7 +866,7 @@ pub fn keep(
             if m.tasks.len() == 1 { "" } else { "s" }
         )
     };
-    store.save_draft(
+    store.save_improvement(
         name,
         &proposed.draft,
         by,
@@ -833,6 +880,14 @@ pub fn keep(
                 .map(|p| p.to_string())
                 .unwrap_or_default()
         ),
+        reserved,
+        |previous| {
+            proposal.previous_draft = previous;
+            write_json(
+                &proposals_dir(store, name).join(format!("{id}.json")),
+                &proposal,
+            )
+        },
     )?;
     Ok(proposal)
 }
@@ -901,8 +956,8 @@ pub fn of_build(store: &FactoryStore, name: &str, build: &str) -> Result<Vec<Pro
 /// the one it replaced (unless the draft changed since: then it stays the owner's), and it
 /// is recorded in the proposal and the agent's history. Its active release, versions,
 /// deployments and releases stay exactly as they were, and its build can't be released.
-/// Refused for an unknown proposal, one declined already, and one that is a release (the
-/// owner rejects that release, or rolls back from it).
+/// Refused for an unknown proposal, one declined already, one that is a release (the owner
+/// rejects that release, or rolls back from it), and while the web UI improves the agent.
 pub fn decline(
     store: &FactoryStore,
     name: &str,
@@ -943,6 +998,7 @@ pub fn decline(
     let mut declined = None;
     // Under the agent's lock, as its draft is saved.
     store.update_state(name, |s| {
+        s.check_not_improving()?;
         let mut p: Proposal =
             read_json(&path)?.ok_or_else(|| not_found(format!("{name} has no proposal {id}")))?;
         if let Some(d) = &p.declined {
@@ -1673,6 +1729,91 @@ mod tests {
         let after = f.store.state("fin-analyst").unwrap().unwrap();
         assert_eq!(after.versions, before.versions);
         assert_eq!(after.active_version, before.active_version);
+    }
+
+    /// While the web UI improves an agent, its draft is that improvement's: an edit, a decline
+    /// and another improvement (the CLI's) are refused and leave nothing, and only the reserved
+    /// one is kept. Once it ends, it can't be kept any more.
+    #[tokio::test]
+    async fn only_the_reserved_improvement_changes_the_draft_while_it_runs() {
+        let conflict = Some(crate::factory::RefusalKind::Conflict);
+        let f = Fixture::new();
+        released(&f, json!(["me"]));
+        f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (first, _) = proposed_from(&f, &m).await;
+        let before = f.store.draft("fin-analyst").unwrap().unwrap();
+        let mut answer = serde_json::to_value(&m.basis).unwrap();
+        answer["instructions"] = json!("Quote every risk's sentence, and its page.");
+        let model = Scripted {
+            answer,
+            asked: Mutex::new(Vec::new()),
+        };
+        let quiet = |_: String| {};
+        let proposed = propose(&model, &f.store, &m, &catalog(), Provider::Copilot, &quiet)
+            .await
+            .unwrap();
+        let skills = crate::skills::Skills::new(f.dir.path().join("skills"));
+
+        reserve(&f.store, &m, || {}).unwrap();
+        let again = reserve(&f.store, &m, || panic!("published")).unwrap_err();
+        let edit = f
+            .store
+            .save_draft("fin-analyst", &before, "alice", "edited")
+            .unwrap_err();
+        let declined = decline(&f.store, "fin-analyst", &first.id, "alice", None).unwrap_err();
+        let other = keep(&f.store, &m, &proposed, "alice", &skills).unwrap_err();
+        for refused in [again, edit, declined, other] {
+            assert_eq!(kind(&refused), conflict, "{refused:#}");
+        }
+        assert_eq!(f.store.draft("fin-analyst").unwrap(), Some(before.clone()));
+        assert_eq!(
+            proposals(&f.store, "fin-analyst").unwrap(),
+            std::slice::from_ref(&first)
+        );
+
+        // A proposal's id is its second: the next one's must differ.
+        while format!("pr-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S")) <= first.id {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let kept = keep_reserved(&f.store, &m, &proposed, "alice", &skills).unwrap();
+        assert_eq!(kept.previous_draft, Some(before));
+        assert_eq!(
+            f.store.draft("fin-analyst").unwrap(),
+            Some(proposed.draft.clone())
+        );
+        f.store
+            .update_state("fin-analyst", |s| {
+                s.improvement = None;
+                Ok(())
+            })
+            .unwrap();
+        let late = keep_reserved(&f.store, &m, &proposed, "alice", &skills).unwrap_err();
+        assert_eq!(kind(&late), conflict, "{late:#}");
+    }
+
+    /// An unreleased agent's proposal is made from its draft: an edit saved after that was
+    /// read, and before the agent was reserved, isn't overwritten by it.
+    #[test]
+    fn an_improvement_isnt_reserved_once_the_draft_it_read_changed() {
+        let f = Fixture::new();
+        f.evaluated(|_| {}, true);
+        let read = || material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let m = read();
+        let mut edited = f.store.draft("fin-analyst").unwrap().unwrap();
+        edited.blueprint["title"] = json!("Don't lose my edit");
+        f.store
+            .save_draft("fin-analyst", &edited, "alice", "edited in Configure")
+            .unwrap();
+        let refused = reserve(&f.store, &m, || panic!("published")).unwrap_err();
+        assert_eq!(
+            kind(&refused),
+            Some(crate::factory::RefusalKind::Conflict),
+            "{refused:#}"
+        );
+        let state = f.store.state("fin-analyst").unwrap().unwrap();
+        assert!(state.improvement.is_none());
+        reserve(&f.store, &read(), || {}).unwrap();
     }
 
     /// AC-25: an owner who edits a proposal's draft (its provenance stays) and then declines

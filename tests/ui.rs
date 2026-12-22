@@ -23099,8 +23099,10 @@ fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
 /// needs attention (a failed evaluation, blueprint errors) or, when all is well, its release
 /// and recommended model, never "No problems". Retired agents are collapsed under Retired
 /// (N), after the others, and a redraw or a closed dialog keeps focus on the agent it was on,
-/// opening Retired if it went there. The cases (tests/factory.test.cjs --list) run in node on
-/// a fake page.
+/// opening Retired if it went there. A failed draft has Dismiss, one being written has not; a
+/// canary's progress leaves what the owner chose under Evaluate; and a read overtaken by a
+/// newer one leaves its catch-up to it. The cases (tests/factory.test.cjs --list) run in node
+/// on a fake page.
 #[test]
 fn the_factory_list_opens_each_agent_with_one_button_and_says_what_needs_attention() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
@@ -31307,9 +31309,77 @@ async fn a_failed_factory_draft_keeps_and_publishes_the_model_error_and_can_be_r
     assert_eq!(got.json()["reason"], failed["reason"]);
     let list = page.call("GET", "/api/factory/agents", None).await.json();
     assert_eq!(list["agents"][0]["reason"], failed["reason"]);
+    // The name is free to try again, and a failure its owner gives up on is dismissed.
+    start_factory_draft(&page, "Simulate a model failure").await;
+    draft_event(&mut events, "drafting").await;
+    draft_event(&mut events, "failed").await;
+    let dismissed = page.call("DELETE", FACTORY_ASK, None).await;
+    assert_eq!(dismissed.status, 200, "{}", dismissed.body);
+    let dismissed = dismissed.json();
+    assert_eq!(
+        (&dismissed["undo_ms"], &dismissed["undo_until"]),
+        (&json!(0), &Value::Null)
+    );
+    // Open pages read the list again.
+    let listed = |e: &Value| e["type"] == "factory" && e["agent"].is_null();
+    event_where(&mut events, listed).await;
+    let list = page.call("GET", "/api/factory/agents", None).await.json();
+    assert_eq!(list["agents"], json!([]));
+    assert_eq!(page.call("DELETE", FACTORY_ASK, None).await.status, 404);
     start_factory_draft(&page, "Research release notes").await;
     writer.release.add_permits(1);
     ready_factory_draft(page.port, &page.token, "ask").await;
+    page.agent.shutdown().await;
+}
+
+/// A result that can't be saved at once (its file is damaged here, as a lock held too long
+/// refuses it) is saved once it can be, and only then published: nothing stays drafting or
+/// improving until the boss restarts.
+#[tokio::test]
+async fn a_factory_result_that_cant_be_saved_at_once_is_saved_and_published_later() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, model) = factory_draft_page(home.path()).await;
+    let factory = home.path().join("owner").join("factory");
+    let mut events = page.events("/api/events").await;
+    let trying = |e: &Value| {
+        e["item"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("trying again"))
+    };
+
+    start_factory_draft(&page, "Research release notes").await;
+    draft_event(&mut events, "drafting").await;
+    let status = factory.join("drafts").join("ask.status");
+    let drafting = std::fs::read(&status).unwrap();
+    std::fs::write(&status, "{").unwrap();
+    model.release.add_permits(1);
+    event_where(&mut events, trying).await;
+    std::fs::write(&status, drafting).unwrap();
+    draft_event(&mut events, "ready").await;
+    let draft = page.call("GET", FACTORY_ASK, None).await.json();
+    assert_eq!(
+        draft["blueprint"]["instructions"],
+        "Cite the source of every fact."
+    );
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+
+    // The draft gave its permit back: the model waits again.
+    assert_eq!(model.release.forget_permits(1), 1);
+    let body = json!({ "note": "Cite every fact", "evaluate": false });
+    let started = page.call("POST", IMPROVE_ASK, Some(body)).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    let state = factory.join("agents").join("ask").join("state.json");
+    let improving = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "{").unwrap();
+    model.release.add_permits(1);
+    event_where(&mut events, trying).await;
+    std::fs::write(&state, improving).unwrap();
+    // The proposal couldn't be kept in the damaged file either.
+    event_where(&mut events, |e| {
+        e["improvement"] == "ask" && e["state"] == "failed"
+    })
+    .await;
+    assert_eq!(page.call("DELETE", FACTORY_ASK, None).await.status, 200);
     page.agent.shutdown().await;
 }
 
@@ -31637,6 +31707,48 @@ async fn a_factory_evaluation_outlives_the_post_and_publishes_its_signed_result(
     assert!(report["reason"].is_string());
     assert_eq!(report["done"], started["total"]);
     assert_eq!(report["running"], false);
+    worker.shutdown().await;
+    page.agent.shutdown().await;
+}
+
+/// An evaluation whose report can't be saved ends all the same: its failure is published and
+/// its agent is free again without a restart.
+#[tokio::test]
+async fn a_factory_evaluation_whose_report_cant_be_saved_releases_its_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, worker, _lock, model) = evaluating_page(home.path()).await;
+    let mut events = page.events("/api/events").await;
+    let body = json!({ "confirm": true, "repetitions": 1 });
+    let started = page.call("POST", EVALUATE_ASK, Some(body)).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    let id = started.json()["id"].as_str().unwrap().to_owned();
+    wait_until("the worker is running a case", || {
+        model.calls.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // A folder in its place can be neither read as the report nor replaced by it.
+    let owner = Profile::open_in(home.path(), "owner").unwrap();
+    let report = proofkin::factory::FactoryStore::of(&owner)
+        .agent_dir("ask")
+        .join("evaluations")
+        .join(format!("{id}.json"));
+    std::fs::remove_file(&report).unwrap();
+    std::fs::create_dir(&report).unwrap();
+    model.release.add_permits(1);
+    let event = event_where(&mut events, |e| {
+        e["evaluation"] == id.as_str() && e["state"] != "evaluating"
+    })
+    .await;
+    assert_eq!(event["state"], "failed", "{event}");
+    assert!(event["reason"].is_string(), "{event}");
+    std::fs::remove_dir(&report).unwrap();
+    let agent = page
+        .call("GET", "/api/factory/agents/ask", None)
+        .await
+        .json();
+    assert!(agent["activity"].is_null(), "{agent}");
+    let deleted = page.call("DELETE", FACTORY_ASK, None).await;
+    assert_eq!(deleted.status, 200, "{}", deleted.body);
     worker.shutdown().await;
     page.agent.shutdown().await;
 }

@@ -682,7 +682,7 @@
       "delete": {
         "operationId": "deleteDraft",
         "summary": "Delete an agent with no release, for a while",
-        "description": "Deletes a draft, or an import that never became active: its draft, builds, evaluations, history and an import's bundles go to the factory's trash, from which restoreDraft brings it back unchanged for undo_ms (10 minutes); after that they are removed for good, also when the time ended while the agent was stopped. Adds a system line and the audit line naming who deleted it, and sends the factory event ({\"type\":\"factory\",\"agent\":NAME,\"deleted\":true,\"by\":WHO}) to every open page; an agent deleted by proofkin factory delete while the agent runs is sent the same event without by. An agent with releases is retired instead.",
+        "description": "Deletes a draft, or an import that never became active: its draft, builds, evaluations, history and an import's bundles go to the factory's trash, from which restoreDraft brings it back unchanged for undo_ms (10 minutes); after that they are removed for good, also when the time ended while the agent was stopped. Adds a system line and the audit line naming who deleted it, and sends the factory event ({\"type\":\"factory\",\"agent\":NAME,\"deleted\":true,\"by\":WHO}) to every open page; an agent deleted by proofkin factory delete while the agent runs is sent the same event without by. A failed draft is dismissed: it goes at once, with undo_ms 0, no undo_until and a factory event that names no agent. An agent with releases is retired instead.",
         "x-acceptance": [
           "AC-28"
         ],
@@ -721,7 +721,7 @@
             }
           },
           "409": {
-            "description": "It has releases (retire it instead), or its evaluation or improvement runs",
+            "description": "It has releases (retire it instead), or its draft is being written, or its evaluation or improvement runs",
             "content": {
               "application/json": {
                 "schema": {

@@ -209,7 +209,8 @@ proofkin factory edit fin-analyst                                # the draft as 
   Once the boss accepts **Create draft** or **Create as a variant**, **New agent** closes.
   The Agent factory list shows **Drafting** while the model works. You can close the page
   and come back. When the row changes to **Draft**, open it to review the blueprint.
-  **Draft failed** shows the reason; use **New agent** to try again with the same name.
+  **Draft failed** shows the reason; use **New agent** to try again with the same name, or
+  **Dismiss** to take the failure off the list.
   **Evaluate** and **Improve** also run in the background. The list shows **Evaluating**
   or **Improving**, then the evaluation result, proposal or failure reason. Open the
   agent for the full report under **Evaluations** or the proposal under **Improve**.
@@ -222,8 +223,10 @@ proofkin factory edit fin-analyst                                # the draft as 
   `GET /api/factory/drafts/{name}` returns `200` with the name and state: `drafting`,
   `ready` with the blueprint, problems, provenance and tries, or `failed` with `reason`.
   A model error, a draft taking longer than two hours or a boss restart leaves the reason
-  available until you try again. The agents list shows `drafting` or `failed` until a
-  draft is ready, then its usual `draft` lifecycle state.
+  available until you try again or dismiss it: `DELETE /api/factory/drafts/{name}` on a
+  failed draft removes it at once (`undo_ms` is 0), and `proofkin factory delete` does too.
+  The agents list shows `drafting` or `failed` until a draft is ready, then its usual
+  `draft` lifecycle state.
   `/api/events` sends a `factory` message at each change, for example
   `{"type":"factory","agent":"release-notes","draft":"release-notes","state":"failed","reason":"the model is unavailable","seq":42}`.
   Only failures have `reason`. The CLI and MCP tool still wait for the draft itself.
@@ -932,7 +935,8 @@ couldn't start, `evaluation_error`. The `factory` events give `agent`, `improvem
 agent name), `state` and the failure reason or result IDs. The agent list and detail show
 `activity` separately from the release state. Starting another improvement or evaluation
 of the same agent while either runs gets `409`. Wait for an improvement to finish before
-editing or deleting its draft, so a model reply can't overwrite an edit or undo a deletion.
+editing or deleting its draft, so a model reply can't overwrite an edit or undo a deletion;
+declining a proposal and `proofkin factory improve` are refused until then too.
 
 Each proposal, in the agent's `proposals` and in the GET result, has its
 `comparison`: its build's newest full evaluation next to the active release's (the newest
