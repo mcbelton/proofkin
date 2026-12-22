@@ -14,7 +14,8 @@
 //   list keeps its scroll. The draw of a progress event takes at most 5 ms (its median);
 // - Show more draws the group's next page.
 // Which cards ended today and which before depends on the time of day the fixture was written
-// at: the test picks its task from the cards drawn, and checks nothing that depends on it.
+// at: the test picks its task from the fixture's data, not the cards drawn, and checks nothing
+// that depends on it.
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
@@ -113,13 +114,15 @@ function running(t, text) {
   const after = group.children.filter((n) => n.hasAttribute("data-key")).length;
   assert.ok(after > before, `Show more draws the next page: ${before} then ${after}`);
 
-  // A task on its own, drawn, the agent says is running: it moves to Running.
-  const key = [...cards().keys()].find((k) => k.startsWith("task:"));
-  assert.ok(key, "a task on its own is drawn");
-  const task = tasks.find((t) => `task:${t.id}` === key);
+  // A task on its own, from the fixture's data, the agent says is running: it moves to Running,
+  // where it is drawn, whichever cards its group drew before (none of the fixture's runs).
+  const task = [...tasks].reverse().find((t) => t.plan == null);
+  assert.ok(task, "the fixture has a task on its own");
+  const key = `task:${task.id}`;
   EventSource.last.send(running(task, "Reading the code"));
   await settled();
   const moved = cards().get(key);
+  assert.ok(moved, `task ${task.id} is drawn as it runs`);
   assert.equal(moved.closest("#task-group-running"), moved.parentNode, "the running task is in Running");
   assert.match(moved.textContent, /Reading the code/);
 

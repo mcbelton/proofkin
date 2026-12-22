@@ -242,9 +242,9 @@ function taskClearName(item) {
 }
 
 /** Card `card`'s checkbox, for finished `item` (taskClearItems', or none: no checkbox), on its
- * title line: put there, or the one it has kept as it is, ticked as picked; it has the focus
- * again if `focused` is its key. */
-function taskClearMarkCard(card, item, focused = null) {
+ * title line: put there, or the one it has kept as it is, ticked as picked. Its focus is kept as
+ * the list is drawn again (drawTaskList, taskClearRefocus), once the card is on the page. */
+function taskClearMarkCard(card, item) {
   const first = card.firstElementChild;
   const top = /(^|\s)(plan-head|task-top)(\s|$)/.test(first?.className ?? "") ? first : card.querySelector(".plan-head, .task-top");
   if (!top) return;
@@ -274,13 +274,20 @@ function taskClearMarkCard(card, item, focused = null) {
   box.taskClearSaid = said;
   const picked = taskClearPicked.has(key);
   if (box.checked !== picked) box.checked = picked;
-  if (key === focused && document.activeElement !== box) box.focus();
 }
 
 /** The key of the checkbox in `list` that has focus, if one has. */
 function taskClearFocused(list) {
   const active = document.activeElement;
   return active && list.contains(active) ? active.getAttribute?.("data-clear") ?? null : null;
+}
+
+/** Gives checkbox `key` in `list` (taskClearFocused's, before it was drawn again) the focus back,
+ * where its card is now drawn, unless it has it. */
+function taskClearRefocus(list, key) {
+  if (key == null) return;
+  const box = [...list.querySelectorAll("input[data-clear]")].find((n) => n.getAttribute("data-clear") === key);
+  if (box && document.activeElement !== box) box.focus();
 }
 
 /** Sets `node`'s text to `text` unless it says it already. */

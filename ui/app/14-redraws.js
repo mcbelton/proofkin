@@ -23,7 +23,7 @@ function redraws() {
 /** The panes a live update draws again, in the order a frame draws them. "needs-you" is drawn
  * by "tasks" and "inbox" too. */
 function redrawOrder() {
-  return ["peers", "tasks", "inbox", "needs-you", "standin"];
+  return ["peers", "tasks", "inbox", "needs-you", "standin", "feed"];
 }
 
 /** Draws `pane` now, by the function that draws it: Tasks, unless `whole`, only the cards of
@@ -36,6 +36,7 @@ function redrawPane(pane, whole = true) {
   else if (pane === "inbox" && typeof renderInbox === "function") renderInbox();
   else if (pane === "needs-you" && typeof renderNeedsYou === "function") renderNeedsYou();
   else if (pane === "standin" && typeof renderStandin === "function") renderStandin();
+  else if (pane === "feed" && typeof feedRedraw === "function") feedRedraw();
 }
 
 /** Asks for `pane` (one of redrawOrder) to be drawn again, once, at a frame to come. With
@@ -118,7 +119,7 @@ function redrawClock() {
  * child carries its key in data-key. The nodes of `tail` (a placeholder, a nested list) follow
  * the rows, in that order; any other child goes. Only what is out of place moves; the element
  * that had the focus has it again if it is still on the page, else, its row replaced, the new
- * row's element of the same id, data-focus or data-inbox-focus; and the parent keeps its scroll.
+ * row's element named alike (reconcileFocusSelector); and the parent keeps its scroll.
  * Answers the children in order, without the tail. */
 function reconcileList(parent, items, { key, create, update = null, tail = [] }) {
   const focused = typeof document === "object" && parent.contains(document.activeElement) ? document.activeElement : null;
@@ -184,13 +185,14 @@ function keyedRows(draw, says) {
 }
 
 /** A selector that finds, in a row that replaces `row`, the element like `focused` (in `row`):
- * by its id, data-focus or data-inbox-focus; null when `focused` is the row itself, "" when
- * nothing names it. */
+ * by its id, data-focus or data-inbox-focus, or the key a Tasks card's control carries (its
+ * step's pause, wait, move, retry or merge release); null when `focused` is the row itself, ""
+ * when nothing names it. */
 function reconcileFocusSelector(focused, row) {
   if (focused === row) return null;
   const id = focused.getAttribute("id");
   if (id) return `#${typeof CSS === "object" && CSS.escape ? CSS.escape(id) : id}`;
-  for (const attr of ["data-focus", "data-inbox-focus"]) {
+  for (const attr of ["data-focus", "data-inbox-focus", "data-pause", "data-wait-for", "data-move", "data-step-retry", "data-release-step"]) {
     const value = focused.getAttribute(attr);
     if (value !== null) return `[${attr}="${value.replace(/["\\]/g, "\\$&")}"]`;
   }
@@ -239,12 +241,16 @@ function windowList(list, items, { key, create, update = null, page = 50, noun =
   return rows;
 }
 
-/** List `list`'s Show more button and status line, put after it the first time; each press
- * draws `page` more of the latest items the list was drawn with. */
+/** List `list`'s Show more button and status line, put after it the first time (or once the
+ * list moved away from them); each press draws `page` more of the latest items the list was
+ * drawn with. A list whose group is off the page, its button with it, keeps that button. */
 function windowMore(list, items, options) {
   list.windowItems = items;
   list.windowOptions = options;
-  if (list.windowMoreButton?.isConnected) return list.windowMoreButton;
+  const was = list.windowMoreButton;
+  if (was && list.parentNode && was.parentNode === list.parentNode) return was;
+  was?.remove();
+  list.windowStatus?.remove();
   const status = el("p", { class: "visually-hidden", role: "status" });
   const more = el("button", {
     type: "button", class: "btn small window-more", hidden: true,

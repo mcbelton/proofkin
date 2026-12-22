@@ -144,7 +144,11 @@ page.setFeedShow("all");
 assert.equal(keyOf(feed.children[0]), "more");
 let rows = drawnRows();
 assert.deepEqual([rows.size, [...rows.keys()][0], [...rows.keys()].at(-1)], [100, "id:51", "id:150"]);
+// A new item is drawn at the next frame, once however many came meanwhile.
+const flush = () => vm.runInContext("flushRedraws()", context);
 page.appendFeed(joins(151, 152)[0]);
+assert.equal(drawnRows().has("id:151"), false, "a new item waits for the frame");
+flush();
 const appended = drawnRows();
 assert.deepEqual([appended.size, [...appended.keys()].at(-1)], [100, "id:151"]);
 assert.ok([...appended].every(([key, node]) => key === "id:151" || rows.get(key) === node), "the rows drawn keep their elements");
@@ -157,6 +161,17 @@ page.loadEarlierFeed().then(() => {
   assert.equal(all.size, 151);
   assert.notEqual(keyOf(feed.children[0]), "more", "nothing earlier is left");
   assert.ok([...rows].every(([key, node]) => all.get(key) === node), "Show more keeps the rows drawn");
+  // Read away from the bottom, a new item adds to what is drawn; back at the bottom, the next
+  // draws the newest page again, not all the items drawn meanwhile.
+  Object.assign(feed, { scrollHeight: 5000, scrollTop: 0, clientHeight: 500 });
+  page.appendFeed(joins(152, 153)[0]);
+  flush();
+  assert.equal(drawnRows().size, 152);
+  Object.assign(feed, { scrollHeight: 0, scrollTop: 0, clientHeight: 0 });
+  page.appendFeed(joins(153, 154)[0]);
+  flush();
+  const latest = drawnRows();
+  assert.deepEqual([latest.size, [...latest.keys()][0], [...latest.keys()].at(-1)], [100, "id:54", "id:153"]);
   console.log("ok: feed notices link GitHub and runs, cut long text and filter messages and activity; chat avatars are the sender's; a long feed draws a page and keeps unchanged rows");
 }).catch((err) => {
   console.error(err);

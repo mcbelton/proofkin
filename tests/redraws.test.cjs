@@ -475,6 +475,14 @@ async function windowCases() {
   assert.equal(short.nextElementSibling.hidden, true);
   assert.equal(short.nextElementSibling.nextElementSibling.textContent, "");
   for (const node of [other, otherMore, otherStatus, short]) node.remove();
+
+  // A list off the page with its button (a group not shown) keeps its one Show more.
+  const holder = document.createElement("li");
+  const off = document.createElement("ul");
+  holder.append(off);
+  for (let i = 0; i < 3; i += 1) sandbox.windowList(off, items, { key: (i) => i.id, create: row, page: 50, noun: "requests" });
+  assert.equal(holder.querySelectorAll(".window-more").length, 1, "one Show more, drawn three times off the page");
+  assert.equal(holder.querySelectorAll('[role="status"]').length, 1);
 }
 
 async function chunksCases() {
@@ -673,6 +681,58 @@ function taskCardsCases() {
   const later = [card(1), card(2)];
   at(NOW + 24 * 60 * MIN, () => sandbox.renderTasks({ rows: true }));
   assert.ok(card(1) !== later[0] && card(2) !== later[1], "every card is drawn again on a new day");
+
+  // A plan built on plan 10's stopped run: plan 10's card says so, with that plan's state, and
+  // says it again as that plan ends, though none of plan 10's own steps changed.
+  const planCard = (id) => $("#task-list").querySelector(`[data-plan="${id}"]`);
+  Object.assign(sandbox, { stepRetryRequests: new Set(), stepRetryErrors: new Map() });
+  const continued = (id) => planCard(id).querySelectorAll("a").map((a) => a.textContent).filter((s) => s.startsWith("Continued in"));
+  const stopped = [task(11, "done", { plan: 10, step: "a", run: "r10", finished_ms: NOW }),
+    task(12, "failed", { plan: 10, step: "b", run: "r10", finished_ms: NOW })];
+  const building = (status) => task(41, status, { plan: 40, step: "fix", shape: { base: "r10:b" }, ...(status === "done" ? { finished_ms: NOW } : {}) });
+  sandbox.state.tasks = [...stopped, building("running")];
+  sandbox.renderTasks();
+  assert.deepEqual(continued(10), ["Continued in plan 40 · running"]);
+  sandbox.state.tasks = [...stopped, building("done")];
+  sandbox.renderTasks({ rows: true });
+  assert.deepEqual(continued(10), ["Continued in plan 40 · done"], "the card says the plan it goes on in ended");
+
+  // A failed step a queued resume follows waits on no one; once its retry is cancelled in place
+  // (the same task object), its family needs its owner, drawn whole.
+  const queued = task(22, "failed", { plan: 20, step: "b", retry: { kind: "queued" }, finished_ms: NOW });
+  sandbox.state.tasks = [task(21, "running", { plan: 20, step: "a" }), queued];
+  sandbox.renderTasks();
+  assert.ok(planCard(20).closest("#task-group-running"), "it runs, its retry queued");
+  queued.retry = null;
+  sandbox.renderTasks();
+  assert.ok(planCard(20).closest("#task-group-needs"), "its retry cancelled, it needs you");
+
+  // A running task's card drawn again as it goes on: the focus on its Cancel moves to the new one.
+  sandbox.state.tasks = [task(1, "running")];
+  sandbox.renderTasks();
+  const cancel = () => card(1).querySelector('[aria-label="Cancel task #1"]');
+  const was = cancel();
+  was.focus();
+  sandbox.state.tasks = [task(1, "running", { progress: { text: "Reading the code" } })];
+  sandbox.renderTasks({ rows: true });
+  assert.notEqual(cancel(), was, "the card is drawn again");
+  assert.equal(document.activeElement, cancel(), "its new Cancel has the focus");
+
+  // A finished task's checkbox keeps the focus as Tasks is drawn whole; its group drawn again
+  // alone after (as Show more does) leaves the focus where it went since.
+  sandbox.state.tasks = [task(3, "done", { finished_ms: NOW }), task(4, "done", { finished_ms: NOW })];
+  sandbox.renderTasks();
+  const box = () => $("#task-list").querySelector('[data-clear="task:3"]');
+  const first = box();
+  first.focus();
+  sandbox.renderTasks();
+  assert.notEqual(box(), first, "the card is made again");
+  assert.equal(document.activeElement, box(), "its new checkbox has the focus");
+  const toggle = $("#task-list").querySelector("[data-group-toggle]");
+  toggle.focus();
+  const group = box().closest("ol");
+  sandbox.windowList(group, group.windowItems, group.windowOptions);
+  assert.equal(document.activeElement, toggle, "the group's draw leaves the focus where it is");
 }
 
 const sections = {

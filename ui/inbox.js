@@ -1135,6 +1135,9 @@ function renderInbox({ restored = [] } = {}) {
   inboxSyncReading(scroll);
   inboxDrawFresh();
   renderInboxTallies(info?.tallies ?? {});
+  // The find reads the rows inside groups and folds, drawn again without a change to the list's
+  // own children: it finds again, so they follow the query.
+  if (typeof inboxFindRefresh === "function") inboxFindRefresh();
   if (!kept) return;
   const again = panel.querySelector(`[${kept.attr ?? "data-request"}="${kept.id}"]`);
   const folded = again && !inboxRowShows(again) ? again.closest("[data-group]") : null;

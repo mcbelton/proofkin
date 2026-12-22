@@ -2398,16 +2398,30 @@ async function loadEarlierFeed() {
   }
 }
 
-/** A new item at the feed's bottom: shown at once, the feed following it while it was at its
- * bottom (or it is the owner's own message); else the place the owner reads stays put, and the
- * items drawn stay drawn. */
+/** New items at the feed's bottom (#3184): each asks for the feed to be drawn at the next frame
+ * (requestRedraw), so a burst of them draws it once, the feed following them while it was at
+ * its bottom; else the place the owner reads stays put, and the items drawn stay drawn. The
+ * owner's own message shows at once, the feed following it. */
 function appendFeed(item) {
   if (state.ignored.includes(item.peer)) return;
   state.feed.push(item);
   if (!feedShows(item)) return;
   const feed = $("#feed");
-  const nearBottom = !(feed.scrollHeight > feed.scrollTop + feed.clientHeight + 80);
-  if (!nearBottom && !item.self) feedView().shown += 1;
-  renderFeed({ bottom: nearBottom || Boolean(item.self), keepStart: true });
+  const view = feedView();
+  const nearBottom = view.follow || !(feed.scrollHeight > feed.scrollTop + feed.clientHeight + 80);
+  if (!nearBottom && !item.self) view.shown += 1;
+  view.follow = nearBottom || Boolean(item.self);
+  if (item.self || typeof requestRedraw !== "function") feedRedraw();
+  else requestRedraw("feed");
+}
+
+/** Draws the feed as appendFeed asked: following its bottom, it draws its newest page again, not
+ * the items a reading away from the bottom kept drawn as more came (#3184). */
+function feedRedraw() {
+  const view = feedView();
+  const bottom = Boolean(view.follow);
+  view.follow = false;
+  if (bottom) view.shown = Math.min(view.shown, FEED_PAGE);
+  renderFeed({ bottom, keepStart: true });
 }
 

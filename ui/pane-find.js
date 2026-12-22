@@ -751,12 +751,23 @@ function paneFindClear() {
   if (paneFindOnPage?.query) paneFindOnPage.set("");
 }
 
+/** Finds again with the page's find bar, while it finds something: a draw that kept a list's
+ * own children (its groups) but changed the cards inside them, which its watch doesn't see. */
+function paneFindRefresh() {
+  if (paneFindOnPage?.query) paneFindOnPage.refresh();
+}
+
 /** The Inbox's page's find bar (#inbox-find, #3523), once the page has loaded. */
 let inboxFindOnPage = null;
 
 /** What the Inbox's find bar finds now: "" before it loads, or on a page without one. */
 function inboxFindQuery() {
   return inboxFindOnPage?.query ?? "";
+}
+
+/** Finds again with the Inbox's find bar, while it finds something (as paneFindRefresh). */
+function inboxFindRefresh() {
+  if (inboxFindOnPage?.query) inboxFindOnPage.refresh();
 }
 
 /** Clears the Inbox's find bar, as Escape does. */
