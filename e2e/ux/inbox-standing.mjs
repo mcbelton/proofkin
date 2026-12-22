@@ -47,7 +47,10 @@ export async function openStaleSignOff(page, openInbox) {
   let changed = false;
   await page.route((url) => url.pathname === "/api/inbox/runs", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
-    const response = await route.fetch();
+    // Read whole each time: the page's copy is this rewrite, which the agent's 304 wouldn't change.
+    const headers = { ...route.request().headers() };
+    delete headers["if-none-match"];
+    const response = await route.fetch({ headers });
     return route.fulfill({ response, json: rewrite(await response.json(), changed) });
   });
   await page.route((url) => url.pathname === `/api/inbox/runs/${RUN}/proposals/2/sign-off`, (route) => {

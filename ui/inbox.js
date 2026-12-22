@@ -2054,16 +2054,18 @@ async function inboxBulkAct(action) {
       title: `Ignore ${ids.length} requests?`,
       body: "Each stays ignored, under Ignored, until someone asks you directly again or you stop ignoring it. Undo brings them back.",
       confirm: `Ignore ${ids.length} requests`,
+      irreversible: true,
     },
     delete: {
       title: `Delete ${ids.length} requests?`,
       body: `They leave the Inbox, its lists and its counts, with what they said. Undo brings them back ${undoWindowWords(inboxUndoMs())}; then they are gone for good.`,
       confirm: `Delete ${ids.length} requests`,
       danger: true,
+      irreversible: true,
     },
   }[action];
   if (ask && ids.length > 1) {
-    const yes = await confirmDialog({ ...ask, irreversible: true });
+    const yes = await confirmDialog(ask);
     if (!yes || inboxState.bulkBusy) return;
     // Only those still checked and shown once the owner said so.
     inboxSyncSelection();
