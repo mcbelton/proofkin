@@ -127,7 +127,9 @@ async function firstCardReads(first) {
   assert.equal(vm.runInContext("inboxState.info.requests.length", context), 50);
   assert.ok($("#inbox-list .inbox-request"));
   navigate("");
-  await settled();
+  // The panes' reads start as the page closes. Advancing another interval would put the
+  // five-second Get started retry in the last detail read.
+  await idle();
 
   from = requests.length;
   await scrollToCard($("#tasks-h").closest("section"));
