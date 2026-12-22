@@ -204,6 +204,9 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     let approvals = s.agent.approvals();
     let waiting = waiting + approvals.len();
     v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
+    if profile.config.owner.is_none() {
+        v["counts"]["inbox"] = inbox::reading_status(&profile);
+    }
     match inbox::needs_you(&profile) {
         Ok(inbox) => v["counts"]["needs_you"] = json!(waiting + inbox),
         Err(error) => {

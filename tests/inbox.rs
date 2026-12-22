@@ -1971,6 +1971,45 @@ async fn counts(port: u16, token: &str) -> Value {
     counted.body
 }
 
+#[tokio::test]
+async fn the_inbox_counts_report_when_the_last_repository_is_turned_off() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    seed(&profile);
+    let looked = json!({
+        "teams": { "last": 41000 },
+        "github": { "last": 42000 },
+        "azure_boards": { "last": 43000 },
+    });
+    let path = proofkin::inbox::sources::State::path(&profile);
+    std::fs::write(path, looked.to_string()).unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let before = counts(port, &token).await;
+    assert_eq!(before["on"], true);
+    let off = json!({ "repo": WIDGETS, "on": false });
+    let set = call(port, owner, "PUT", "/api/inbox/repos", off).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+
+    let after = counts(port, &token).await;
+    assert_eq!(after["needs_you"], before["needs_you"]);
+    let state = call(port, owner, "GET", "/api/state", Value::Null).await;
+    let list = call(port, owner, "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(list.body["on"], false);
+    assert_eq!(list.body["sources"][0]["stale"], true);
+    assert_eq!(list.body["sources"][1]["stale"], false, "never checked");
+    for status in [
+        &after,
+        &state.body["counts"]["inbox"],
+        &list.body["attention"],
+    ] {
+        assert_eq!(status["on"], false, "{status}");
+        // Azure Boards is disabled; its later checkpoint doesn't count.
+        assert_eq!(status["last_checked_ms"], 42_000_000, "{status}");
+    }
+    agent.shutdown().await;
+}
+
 /// The views `counts` counts requests in that have any (#3523), with how many, by name.
 fn views_with_any(counts: &Value) -> Vec<(String, u64)> {
     let mut views: Vec<(String, u64)> = (counts["views"].as_object().unwrap().iter())

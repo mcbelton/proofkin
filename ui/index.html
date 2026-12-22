@@ -698,7 +698,11 @@
         <div class="task-filter-host" id="develop-after-filter-host" hidden></div>
         <ol class="task-list" id="develop-after-list"></ol>
       </section>
-      <p class="inbox-line small" id="inbox-line" hidden><span id="inbox-line-text"></span> <a href="#inbox" id="inbox-line-open">Open the Inbox</a></p>
+      <p class="inbox-line small" id="inbox-line" hidden>
+        <span id="inbox-line-text"></span>
+        <a href="#settings/github" id="inbox-line-enable" hidden>Turn it on for a repository</a>
+        <a href="#inbox" id="inbox-line-open">Open the Inbox</a>
+      </p>
       <section id="ideas-panel" class="ideas-panel" aria-labelledby="ideas-h">
         <div class="card-head panel-head">
           <h2 id="ideas-h">From an idea</h2>
@@ -837,7 +841,7 @@
       <ul class="pane-find-chips" id="inbox-find-chips" aria-label="Qualifiers in the find" hidden></ul>
       <p class="muted small" id="inbox-find-hint">Words and numbers, and <span class="mono">is:</span>, <span class="mono">peer:</span>, <span class="mono">repo:</span>, <span class="mono">model:</span> or <span class="mono">since:</span> (a day, or 3h, 2d, 1w), such as <span class="mono">is:waiting since:2d</span>. Escape clears it; <kbd>/</kbd> comes back to it.</p>
       <p class="form-error" id="inbox-find-error" role="alert"></p>
-      <p class="visually-hidden" id="inbox-find-status" role="status"></p>
+      <p class="muted small" id="inbox-find-status" role="status"></p>
     </div>
     <p class="small" id="inbox-unavailable" hidden>This profile has no Inbox of its own: what people ask comes to its owner.</p>
     <div id="inbox-panel" class="inbox-panel" hidden>
@@ -845,8 +849,9 @@
       <details class="inbox-how" id="inbox-how">
         <summary>How the Inbox works</summary>
         <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
+        <p class="muted small">Snooze puts a request aside until later. Archive keeps it under Archived. Delete removes it from the Inbox. Each has Undo: use Unarchive for a single archived request.</p>
       </details>
-      <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+      <p class="small pane-find-keep" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>. <span id="inbox-last-checked"></span></p>
       <p class="muted small" id="inbox-loading" role="status"></p>
       <p class="form-error pane-find-keep" id="inbox-error" role="alert"></p>
       <p class="form-error pane-find-keep" id="inbox-sources-error" role="alert"></p>
@@ -854,7 +859,7 @@
         <button type="button" class="btn small" id="inbox-retry" data-icon="refresh" title="Read the Inbox again, with what its sources answered at their last look">Retry</button>
       </div>
       <p class="small" id="inbox-triage-error" hidden></p>
-      <p class="muted small" id="inbox-empty" hidden>Nothing waits for you.</p>
+      <p class="muted small" id="inbox-empty" hidden></p>
       <div class="task-filter-host" id="inbox-filter-host" hidden></div>
       <div class="inbox-no-match pane-find-keep" id="inbox-no-match" hidden>
         <p class="muted small" id="inbox-no-match-text">No request matches the filters or the find.</p>
@@ -891,7 +896,7 @@
             <div id="inbox-deleted-undo"></div>
             <p class="form-error" id="inbox-deleted-error" role="alert"></p>
           </div>
-          <ol class="task-list" id="inbox-list" aria-label="Requests"></ol>
+          <ol class="task-list" id="inbox-list" aria-label="Requests" data-found="server"></ol>
           <div class="inbox-more" id="inbox-more" hidden>
             <p class="muted small" id="inbox-more-count"></p>
             <button type="button" class="btn small" id="inbox-more-show" title="Add the next rows of the list under these">Show more</button>
@@ -906,10 +911,20 @@
           <details class="inbox-snoozed" id="inbox-snoozed" hidden>
             <summary id="inbox-snoozed-summary">Snoozed</summary>
             <ol class="task-list" id="inbox-snoozed-list" aria-label="Snoozed requests"></ol>
+            <div class="inbox-more" id="inbox-snoozed-more" hidden>
+              <p class="muted small" id="inbox-snoozed-more-count"></p>
+              <button type="button" class="btn small" id="inbox-snoozed-more-show" aria-controls="inbox-snoozed-list">Show more</button>
+              <p class="form-error" role="alert"></p>
+            </div>
           </details>
           <details class="inbox-ignored" id="inbox-ignored" hidden>
             <summary id="inbox-ignored-summary">Ignored</summary>
             <ol class="task-list" id="inbox-ignored-list" aria-label="Ignored requests"></ol>
+            <div class="inbox-more" id="inbox-ignored-more" hidden>
+              <p class="muted small" id="inbox-ignored-more-count"></p>
+              <button type="button" class="btn small" id="inbox-ignored-more-show" aria-controls="inbox-ignored-list">Show more</button>
+              <p class="form-error" role="alert"></p>
+            </div>
             <div class="task-actions">
               <button type="button" class="btn small" id="inbox-ignored-delete" data-delete-state="ignored" title="Delete every ignored request, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all ignored</button>
             </div>
@@ -917,6 +932,11 @@
           <details class="inbox-archived" id="inbox-archived" hidden>
             <summary id="inbox-archived-summary">Archived</summary>
             <ol class="task-list" id="inbox-archived-list" aria-label="Archived requests"></ol>
+            <div class="inbox-more" id="inbox-archived-more" hidden>
+              <p class="muted small" id="inbox-archived-more-count"></p>
+              <button type="button" class="btn small" id="inbox-archived-more-show" aria-controls="inbox-archived-list">Show more</button>
+              <p class="form-error" role="alert"></p>
+            </div>
             <div class="task-actions">
               <button type="button" class="btn small" id="inbox-archived-delete" data-delete-state="archived" title="Delete every archived request, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all archived</button>
             </div>

@@ -3,9 +3,10 @@
     {
       "id": "UI-INBOX-SERVER-FIND",
       "area": "web ui",
-      "claim": "With the Inbox read by pages, its find bar and filter chips find requests past the pages read: while a find or a chip is on, the panel asks the agent for that query (q for the find's words, and the State, Source, Kind and Grade chips as their filters), draws the agent's total in its count (\"N of M\"), and Show more follows that query's next page. A request past the first page that matches shows, with no \"No match\"; with no find and no chip the panel reads the plain first page again. The agent's Inbox list filters by source, by grade and by kind, a request's kind or else its triage verdict, and searches a triage's model (issue #3182).",
+      "claim": "With the Inbox read by pages, its find bar and filter chips find requests past the pages read: while a find or a chip is on, the panel asks the agent for that query (q for the find's words, and the State, Source, Kind and Grade chips as their filters), draws the agent's total in its count (\"N of M\"), and Show more follows that query's next page. A request past the first page that matches shows, with no \"No match\"; with no find and no chip the panel reads the plain first page again. The agent's Inbox list filters by source, by grade and by kind, a request's kind or else its triage verdict, and searches a triage's model (issue #3182). The find counts the agent's matches across pages, including those in closed Snoozed, Ignored and Archived folds. Each fold reports its matches separately from its full count, and a search that finds nothing offers Clear filters (issue #3563).",
       "tests": [
         "ui::the_inbox_find_and_chips_ask_the_agent_and_find_requests_past_the_pages_read",
+        "lib::ui::inbox_pages::a_search_counts_each_folds_matches_even_past_the_first_page",
         "lib::ui::inbox_pages::the_inbox_filters_keep_by_source_grade_and_a_kind_or_else_its_verdict"
       ]
     },

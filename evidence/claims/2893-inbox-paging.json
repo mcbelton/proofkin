@@ -3,9 +3,18 @@
     {
       "id": "INBOX-PAGING",
       "area": "inbox",
-      "claim": "The Inbox panel's list shows its first 50 rows or groups (#2893), then Show 50 more under them with how many it shows of how many; the focus stays on the button while more are left and moves to the first row added once none are. The keyboard and the checkboxes work across the rows shown. A live update holds requests that came in behind \"N new – show\" (a polite status), which adds them in their places and moves the focus to the first; while the pointer or the focus is in the list, it moves and removes no row there, and it is drawn once both have left.",
+      "claim": "The Inbox panel's list shows its first 50 rows or groups (#2893), then Show 50 more under them with how many it shows of how many. Show more focuses the first new row. The keyboard and the checkboxes work across the rows shown. A live update holds requests that came in behind \"N new – show\" (a polite status), which adds them in their places and moves the focus to the first; while the pointer or the focus is in the list, it moves and removes no row there, and it is drawn once both have left.",
       "tests": [
         "ui::a_long_inbox_pages_by_50_and_live_updates_move_no_row_under_the_pointer_or_focus"
+      ]
+    },
+    {
+      "id": "INBOX-FOLD-PAGING",
+      "area": "inbox",
+      "claim": "Snoozed, Ignored and Archived page independently of the main Inbox list (#3568). Each fold counts the rows it shows against its own total or matches. An empty main list with only folded matches offers no Show more. Show more focuses the first new row. Archive from Ignored or Snoozed focuses the next row there, or the Archived summary. Undo for several archived or deleted requests says it brings them back.",
+      "tests": [
+        "ui::the_inbox_find_and_chips_ask_the_agent_and_find_requests_past_the_pages_read",
+        "ui::the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo"
       ]
     }
   ]
