@@ -2949,12 +2949,56 @@ async function archiveDelete() {
   stateChip("archived");
   await tick();
   const filtered = archivedRows()[0];
+  // The filter seems to have more pages. They can't hold an unarchived request: none is read.
+  const unfiltered = answer;
+  const scanned = [];
+  answer = (call, body) => {
+    if (call.startsWith("GET /api/inbox?limit=50&state=archived&cursor=")) scanned.push(call);
+    const reply = unfiltered(call, body);
+    if (call !== "GET /api/inbox?limit=50&state=archived") return reply;
+    return { body: { ...reply.body, items: reply.body.items.slice(0, 10), next: reply.body.items[9].id } };
+  };
   await fire(control(rowOf(filtered), "unarchive"), "click");
+  answer = unfiltered;
+  assert.deepEqual(scanned, [], "Unarchive reads no later page of the Archived filter");
   assert.equal(rowOf(filtered), null);
   assert.equal(words($("#inbox-archived-summary")), "Archived (36)");
   assert.equal($("#inbox-list").getAttribute("data-total"), "36");
   stateChip(null);
   assert.ok(listRows().includes(filtered));
+
+  // A live update removes a request again while Undo reads it back: the late read is older,
+  // so the row stays gone.
+  const again = ignoredIds()[0];
+  await fire(control(rowOf(again), "delete"), "click");
+  assert.equal(rowOf(again), null);
+  let finishAgain = null;
+  answer = (call, body) => {
+    if (!finishAgain && call === `GET /api/inbox/requests/${again}`) {
+      const stale = unfiltered(call, body);
+      return new Promise((resolve) => { finishAgain = () => resolve(stale); });
+    }
+    if (finishAgain && call === `GET /api/inbox?limit=50&since=${version}`) {
+      listed = listed.filter((r) => r.id !== again);
+      return { body: {
+        collection: "inbox", since: version++, version, full: false, views: views(), total: listed.length,
+        added: [], changed: [], removed: [again],
+      } };
+    }
+    return unfiltered(call, body);
+  };
+  clicked = fire(undoButton("#inbox-deleted-undo"), "click");
+  await tick();
+  await S.loadInbox({ live: true });
+  finishAgain();
+  await clicked;
+  answer = unfiltered;
+  assert.equal(rowOf(again), null, "a request removed meanwhile isn't put back");
+  $("#inbox-h").focus();
+  await S.loadInbox({ live: true });
+  assert.equal(rowOf(again), null);
+  ignoredCount(121, 121);
+  assert.equal(words($("#inbox-error")), "");
 
   // Snoozed is a view too. Done elsewhere is in the main list with its own Delete all.
   listed = [...copies({ ...notice, snoozed: { until_ms: null, at_ms: 1000 } }, 51), ...copies(shipped, 52)];

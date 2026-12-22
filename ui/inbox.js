@@ -2757,25 +2757,46 @@ async function inboxRestoreRows(action, ids, failed) {
   // The find and chips have their own pages. Only the agent knows which requests match.
   const found = inboxState.found;
   if (found?.path && found.answer) {
-    await inboxRestorePages(missingFrom(found.answer), found).catch(failed);
+    // An unarchived request is no longer archived, so a filter on Archived alone can't list it.
+    const states = new URLSearchParams(found.path.split("?")[1] ?? "").get("state");
+    const unmatched = action === "unarchive" && states === "archived";
+    await inboxRestorePages(missingFrom(found.answer), found, unmatched).catch(failed);
   }
   // Use row summaries for a large Undo rather than opening every request's messages.
   if (ids.length > INBOX_PAGE) await inboxRestorePages(missing).catch(failed);
   const wanted = [...missing];
   for (let at = 0; at < wanted.length; at += INBOX_PAGE) {
-    if (!inboxState.info) return;
-    const before = new Map(inboxState.info.requests.map((r) => [r.id, r]));
-    const items = await inboxReadRequests(wanted.slice(at, at + INBOX_PAGE), gone, failed);
-    const latest = new Map((keptLatest(INBOX_LIST_PATH)?.requests ?? []).map((r) => [r.id, r]));
-    // A live read may already have the restored row but be waiting for focus to leave the list.
-    inboxAddRequests(items.filter((r) => !gone.has(r.id))
-      .map((r) => latest.get(r.id) === before.get(r.id) ? r : latest.get(r.id)).filter(Boolean));
+    let ask = wanted.slice(at, at + INBOX_PAGE);
+    for (let tries = 0; ask.length && tries < 3; tries += 1) {
+      if (!inboxState.info) return;
+      const version = keptReads().get(INBOX_LIST_PATH)?.version;
+      const before = new Map(inboxState.info.requests.map((r) => [r.id, r]));
+      const items = await inboxReadRequests(ask, gone, failed);
+      const latest = new Map((keptLatest(INBOX_LIST_PATH)?.requests ?? []).map((r) => [r.id, r]));
+      const moved = keptReads().get(INBOX_LIST_PATH)?.version !== version;
+      const add = [];
+      ask = [];
+      for (const r of items.filter((r) => !gone.has(r.id))) {
+        const now = latest.get(r.id);
+        // A live read may already have the restored row but be waiting for focus to leave the list.
+        if (now !== before.get(r.id)) {
+          if (now) add.push(now);
+        } else if (!now && moved) {
+          // A change read meanwhile may have removed it again: this read can be older, so read it again.
+          ask.push(r.id);
+        } else {
+          add.push(r);
+        }
+      }
+      inboxAddRequests(add);
+    }
   }
 }
 
 /** Recover restored rows without skipping unread rows for Show more. A search may have
- * missed a match on any page, even one already read, so check it from the start. */
-async function inboxRestorePages(missing, found = null) {
+ * missed a match on any page, even one already read, so check it from the start. When the
+ * search can't match them (`unmatched`), only its first page is read, for its total. */
+async function inboxRestorePages(missing, found = null, unmatched = false) {
   const path = found ? found.path : INBOX_LIST_PATH;
   const list = found ?? inboxState;
   const read = new Set();
@@ -2785,16 +2806,17 @@ async function inboxRestorePages(missing, found = null) {
     read.add(cursor);
     const page = await keptPage(path, cursor ? `${path}&cursor=${encodeURIComponent(cursor)}` : path);
     if (found && inboxState.found !== found) return;
-    const items = page.items.filter((r) => missing.delete(r.id) && !inboxState.askedGone?.has(r.id));
+    const items = unmatched ? [] : page.items.filter((r) => missing.delete(r.id) && !inboxState.askedGone?.has(r.id));
     inboxAddRequests(items, found);
     if (cursor && list.next === cursor && items.length === page.items.length) list.next = page.next;
     if (found) {
       for (const held of [found.answer, found.pending, keptReads().get(path)?.answer].filter(Boolean)) {
         held.total = page.total;
         // An unarchived row can have stopped matching the filter altogether.
-        if (!page.next && missing.size) held.requests = held.requests.filter((r) => !missing.has(r.id));
+        if ((unmatched || !page.next) && missing.size) held.requests = held.requests.filter((r) => !missing.has(r.id));
       }
     }
+    if (unmatched) return;
     cursor = page.next;
   } while (missing.size && cursor && !read.has(cursor));
 }
