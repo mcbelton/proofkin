@@ -1026,6 +1026,55 @@ async function readingPane() {
   console.log("ok: a click on an Inbox row opens its reading pane and a second closes it; Up, Down, Home and End move between rows, Enter opens a row's pane and Escape goes back to its row");
 }
 
+// The selected request's row and reading pane keep their elements while another request changes
+// (#3184): a details the owner opened stays open and the focus stays; a change to the selected
+// request itself draws its row and pane again, the focus moving to the same control in them.
+async function readingKept() {
+  answer = () => ({ body: inbox() });
+  await S.loadInbox();
+  requests.length = 0;
+  await fire(rowButton("a1b2c3d4"), "click");
+  const row = rowOf("a1b2c3d4");
+  const pane = $("#inbox-a1b2c3d4-reading");
+  const places = pane.querySelector("details.inbox-places");
+  places.open = true;
+  const retriage = control(row, "retriage");
+  retriage.focus();
+  const otherRow = rowOf("b2c3d4e5");
+
+  // Another request changed: the selected row, its pane and all in it stay as they were.
+  answer = () => ({ body: inbox({ requests: [review, { ...question, revision: 2, headline: "Can the login page ship today?" }, notice, fresh, newsletter] }) });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.notEqual(rowOf("b2c3d4e5"), otherRow, "the changed request's row is drawn again");
+  assert.equal(title(rowOf("b2c3d4e5")), "Can the login page ship today?");
+  assert.equal(rowOf("a1b2c3d4"), row, "the selected row keeps its element");
+  assert.equal($("#inbox-a1b2c3d4-reading"), pane, "its reading pane keeps its element");
+  assert.equal(places.open, true, "its open Asked in … places stays open");
+  assert.equal(document.activeElement, retriage, "the focus stays where it was");
+
+  // The selected request changed: its row and pane are drawn again with it, the focus on the
+  // same control in them.
+  const why = "Bob asks you to review pull request 12 by Friday.";
+  answer = () => ({ body: inbox({ requests: [{ ...review, revision: 3, triage: { ...review.triage, why } }, question, notice, fresh, newsletter] }) });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.notEqual(rowOf("a1b2c3d4"), row, "the selected row is drawn again");
+  const again = $("#inbox-a1b2c3d4-reading");
+  assert.notEqual(again, pane, "its reading pane is drawn again");
+  assert.ok(lines(rowOf("a1b2c3d4")).includes(`Why: ${why}`));
+  assert.equal(document.activeElement, control(rowOf("a1b2c3d4"), "retriage"));
+
+  // Its pane's own state changed (a button waits): drawn again too.
+  vm.runInContext('inboxState.busy.set("a1b2c3d4", "retriage"); renderInbox();', sandbox);
+  assert.notEqual($("#inbox-a1b2c3d4-reading"), again, "a change to its pane's state draws it again");
+  assert.equal(words(control(rowOf("a1b2c3d4"), "retriage")), "Asking…");
+  vm.runInContext('inboxState.busy.delete("a1b2c3d4");', sandbox);
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: the selected Inbox request's row and reading pane keep their elements, an open details and the focus while another request changes, and are drawn again once it or its pane's state changes");
+}
+
 // ---------- groups of like requests (#2893) ----------
 // Requests with the same reason, repository and triage outcome fold into one row saying how
 // many, where and what triage said, folded while it holds more than three, its rows newest
@@ -3038,7 +3087,7 @@ async function archiveDelete() {
 }
 
 const sections = {
-  "done-elsewhere": doneElsewhere, "reading-pane": readingPane, groups, selection, paging, snooze: snoozing, states,
+  "done-elsewhere": doneElsewhere, "reading-pane": readingPane, "reading-kept": readingKept, groups, selection, paging, snooze: snoozing, states,
   "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind, page: inboxPage,
   "archive-delete": archiveDelete,
 };

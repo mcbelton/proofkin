@@ -40988,6 +40988,27 @@ fn the_inbox_rows_open_a_reading_pane_and_move_by_keyboard() {
     );
 }
 
+/// Issue #3184: the selected Inbox request's row and reading pane keep their elements while
+/// another request changes, an open "Asked in … places" staying open and the focus where it
+/// was; a change to the selected request, or to its pane's state, draws them again, the focus
+/// moving to the same control (tests/inbox.test.cjs's reading-kept section, run in node).
+#[test]
+fn the_selected_inbox_requests_pane_is_kept_while_another_request_changes() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("reading-kept")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: the selected Inbox request's row and reading pane keep"),
+        "{stdout}"
+    );
+}
+
 /// Issue #3523: the Inbox is a page of its own. Closed, it reads nothing; #inbox opens it in
 /// place of the panes, its heading focused and its link marked as the current page, and reads
 /// the Inbox's first page; #inbox/<request> selects that request and focuses its row, reading it

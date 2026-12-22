@@ -136,7 +136,9 @@ where the list is scrolled.
 The Inbox, the feed and the Lead conversation keep each row's element while what it shows stays
 the same. When one request or message changes, only its row is drawn again; the others, the
 focus and where you have scrolled to stay put. If the focus was in the row that changed, it
-moves to the same control in its new row. Long lists are drawn a page at a time:
+moves to the same control in its new row. The Inbox's selected request keeps its reading pane
+too, with any part of it you opened, until that request or what its pane shows changes. Long
+lists are drawn a page at a time:
 
 - **The Inbox** draws its rows 50 at a time. The Snoozed, Ignored and Archived folds also draw
   50 at a time, each with its own **Show more**, and they draw 50 more whenever the list's own

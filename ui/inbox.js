@@ -141,7 +141,8 @@ const inboxState = {
   /** The rows and group rows drawn (#3184), by key (`list:`, `fold:` or `archived:` and a
    * request's id, or `group:` and a group's): { sig (what drew it), node, live (a group's
    * latest, which its buttons act on) }. A row whose request didn't change is drawn again as the
-   * same element; the selected request's row, with its reading pane, is drawn anew each time. */
+   * same element; the selected request's row, with its reading pane, too while its pane's state
+   * didn't change (see inboxReadingFrom). */
   rows: new Map(),
   /** How many rows or groups of the requests read the list didn't draw at its last draw. */
   left: 0,
@@ -1434,16 +1435,41 @@ function inboxDrawnFrom(parts) {
   return JSON.stringify([parts, new Date().toDateString()]);
 }
 
+/** What request `r`'s reading pane is drawn from (#3184), besides `r`: its whole read, what its
+ * buttons wait on, its error and grade form, the Inbox's words it shows, and its handlers' runs
+ * and follows with what their buttons and forms wait on. Not what the owner typed or picked in a
+ * form, nor the folds they opened: those controls hold it already, and keep it. */
+function inboxReadingFrom(r) {
+  const id = r.id;
+  const info = inboxState.info;
+  const runs = inboxState.runs.filter((run) => run.request === id);
+  const follows = inboxState.follows.filter((f) => f.request === id);
+  const keys = [
+    ...runs.flatMap((run) => (run.proposals ?? []).map((_, at) => `${run.id}-${at + 1}`)),
+    ...follows.map((f) => `${INBOX_FOLLOW_VIEWS.panel.prefix}-${f.id}`),
+  ];
+  const grading = inboxState.grading.get(id);
+  const form = (f) => (f ? [f.kind, f.busy, f.error] : null);
+  return [
+    inboxState.details.get(id) ?? null, inboxState.detailFailed.get(id) ?? null,
+    inboxState.busy.get(id) ?? null, inboxState.errors.get(id) ?? "", inboxState.unignored.has(id),
+    grading ? [grading.busy, grading.error, grading.missing] : null,
+    info?.untriaged ?? null, info?.kinds ?? null, info?.kinds_error ?? null, inboxUndoMs(),
+    runs,
+    // A follow waits until its pause ends, by the clock (see inboxFollowWhen).
+    follows.map((f) => [f, Boolean(f.paused && f.paused * 1000 > Date.now())]),
+    keys.map((k) => [inboxState.answering.get(k) ?? null, inboxState.answerErrors.get(k) ?? "",
+      form(inboxState.answerForms.get(k)), inboxState.retries.get(k) ?? null, inboxState.always.get(k) ?? null]),
+  ];
+}
+
 /** Request `r`'s row by key `key` (see inboxState.rows), noted in `used`: the element drawn for
  * it before while `r` is as it was, else a new one, by `make`. The selected request's row, with
- * its reading pane, is always new. */
+ * its reading pane, is drawn again only once `r` or its pane's state changes (inboxReadingFrom),
+ * so another request's change leaves its folds, focus and scroll as they were. */
 function inboxCachedRow(key, r, make, used = null) {
   used?.add(key);
-  if (inboxState.selected === r.id) {
-    inboxState.rows.delete(key);
-    return make();
-  }
-  const sig = inboxDrawnFrom(r);
+  const sig = inboxDrawnFrom(inboxState.selected === r.id ? [r, inboxReadingFrom(r)] : r);
   const hit = inboxState.rows.get(key);
   if (hit?.sig === sig) return hit.node;
   const node = make();
