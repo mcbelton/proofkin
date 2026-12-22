@@ -10,7 +10,7 @@
 // sections: every section shows each of its settings with its name, what it does and its value
 //   now, and a control of each section saves through the API it used before the move; the
 //   commands in its text keep each word whole on one line, the profile's name too (#1676);
-//   Repository accounts and Repository trackers are read as the page opens (#2197).
+//   Repository accounts and Repository trackers are read when GitHub shows (#2197).
 // routes:   #settings and #settings/<section> open the page at that section (an unknown one at
 //   the first), the search box finds settings by name and says how many, Escape clears it, and
 //   leaving the page brings focus back to the Settings link.
@@ -77,7 +77,7 @@
 //   "Discard …?" before Escape or its Cancel closes it: Keep editing (focused) goes back to the
 //   field, Discard closes it; unchanged, or a dialog that isn't a form, it closes at once. The
 //   tiers (#2672): what can be undone asks nothing; what can't, or leads to a merge, asks.
-// devices:  Remote access › Signed-in devices (#2622), read as Settings opens: each device the
+// devices:  Remote access › Signed-in devices (#2622), read as Remote access opens: each device the
 //   agent lists, with its name, how it signed in and when it was first and last seen, "This
 //   device" marked and without a Revoke; Revoke on another asks first (on Cancel, naming it),
 //   is busy while it sends, and the list then shows what the agent says is left, a refusal
@@ -357,6 +357,15 @@ const limitsInfo = {
   boss: { name: "release-boss", limits: { tasks: 3 }, described: ["tasks at once: 3 (within your range 1 to 4)"] },
 };
 answer("GET /api/limits", () => limitsInfo);
+answer("GET /api/plans/settings", () => {
+  const flags = ["auto-limits", "delegate-knowledge", "fix-main-first", "keep-awake", "work-off",
+    "upgrade-peers", "install-releases", "cancel-ci-on-conflict", "checks", "merge-queue", "merge",
+    "delegate", "auto-resume", "limits"];
+  return Object.fromEntries(flags.map((key) => {
+    const value = answers.get(key === "limits" ? "GET /api/limits" : `GET /api/plans/${key}`);
+    return [key, typeof value === "function" ? value() : value];
+  }));
+});
 // The reviews this agent does for peers (#1127): one repository, for one peer.
 const reviewsInfo = {
   offers: [{ repo: "ada/site", folder: false, requesters: ["alice"], engine: "skill:code-review", engine_label: "code-review", model: null }],
@@ -450,7 +459,7 @@ run(slice("// ---------- plan settings ----------", "// ---------- schedules ---
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
 // Data and retention's chat conversations (#1744): the setting's state, from the chat's part.
 run(statement("const chatList ="), "app.js");
-// Repository accounts and Repository trackers (#2197): read as the page opens.
+// Repository accounts and Repository trackers (#2197).
 run(statement("const repoSettings ="), "app.js");
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
@@ -488,9 +497,8 @@ function confirmWith(yes) {
 
 async function loadAll() {
   S.renderMe();
-  await Promise.all([S.loadAutoResume(), S.loadDelegateSetting(), S.loadMergeSetting(), S.loadMergeQueueSetting(), S.loadMergeFreezeSetting(), S.loadCancelCiSetting(), S.loadChecksSetting(), S.loadUpgradeSettings(),
-    S.loadKeepAwake(), S.loadAgentLimits(), S.loadPeerReviews(), S.loadWorkiq(), S.loadStandin(), S.loadOwnerName(), S.loadWorkers(), S.loadConnect(), S.loadTunnel(),
-    S.loadChatSettings(), S.loadInboxHandlers()]);
+  const keys = ["plans", "merge-freeze", "reviews", "standin", "owner-name", "connect", "tunnel", "chat-settings", "handlers"];
+  await Promise.all([S.loadWorkiq(), S.loadWorkers(), ...keys.map(sandbox.settingsRead)]);
   S.settingsRefresh();
 }
 
@@ -517,7 +525,9 @@ async function sectionsCases() {
   assert.deepEqual(wholeIn("proofkin ui github-users add LOGIN --profile work-laptop"), ["github-users", "--profile", "work-laptop"]);
   await loadAll();
   go("#settings");
-  // Repository accounts and Repository trackers are read as the page opens.
+  assert.ok(!requests.some((r) => r.path === "/api/repo-accounts"));
+  go("#settings/github");
+  go("#settings/access");
   await tick();
   await tick();
   assert.ok(requests.some((r) => r.method === "GET" && r.path === "/api/repo-accounts"));
@@ -848,7 +858,7 @@ async function routesCases() {
   const before = $("#setting-merge-value .setting-now-value").textContent;
   assert.equal(before, "Off");
   answer("GET /api/plans/merge", { mode: "auto" });
-  await S.loadMergeSetting();
+  await sandbox.loadPlanSettings();
   S.settingsRefresh();
   assert.equal($("#setting-merge-value .setting-now-value").textContent, "On, one at a time");
 
@@ -924,9 +934,8 @@ async function mainCases() {
 // ---------- limits ----------
 async function limitsCases() {
   S.initSettings(win);
-  await S.loadAgentLimits();
-  S.settingsRefresh();
   go("#settings/agent");
+  await tick();
   const card = $('[data-setting="limits"]');
   assert.ok($("#settings-agent").contains(card));
   const field = (id) => $(`#agent-limits-${id}`);
@@ -1014,7 +1023,7 @@ async function limitsCases() {
     effective: { tasks: 1, queue: 5 }, summary: limitsSummary(1, 5),
     boss: { name: "release-boss", limits: { tasks: 1 }, described: ["tasks at once: 1 (within your range 1 to 4)"] },
   });
-  await S.loadAgentLimits();
+  await sandbox.loadPlanSettings();
   assert.deepEqual($("#agent-limits-boss-list").querySelectorAll("li").map(words),
     ["Set by release-boss: tasks at once: 1 (within your range 1 to 4)"]);
   answer("POST /api/limits/reset-boss", () => {
@@ -1033,9 +1042,8 @@ async function limitsCases() {
 async function reviewsCases() {
   S.initSettings(win);
   S.initPeerReviews();
-  await S.loadPeerReviews();
-  S.settingsRefresh();
   go("#settings/agent");
+  await tick();
   const card = $('[data-setting="pull-request-reviews"]');
   assert.ok($("#settings-agent").contains(card), "This agent › Pull request reviews");
   const field = (id) => $(`#peer-reviews-${id}`);
@@ -1160,8 +1168,8 @@ async function proposalsCases() {
     changed: ["tasks on this machine 3"], limits: { tasks: 2, machine_tasks: 3 },
   };
   limitsInfo.proposals = [proposal];
-  await S.loadAgentLimits();
   go("#settings/agent");
+  await tick();
   const box = $("#agent-limits-proposals");
   assert.ok(shown(box));
   const [item] = $("#agent-limits-proposal-list").querySelectorAll("li.limit-proposal");
@@ -1199,7 +1207,7 @@ async function proposalsCases() {
 
   // Dismiss drops another one without changing the limits.
   limitsInfo.proposals = [{ ...proposal, from: "night-boss" }];
-  await S.loadAgentLimits();
+  await sandbox.loadPlanSettings();
   assert.ok(shown(box));
   answer("POST /api/limits/proposals/dismiss", () => {
     limitsInfo.proposals = [];
@@ -1216,8 +1224,8 @@ async function proposalsCases() {
 async function approveCases() {
   S.initSettings(win);
   S.initPeerReviews();
-  await S.loadPeerReviews();
   go("#settings/agent");
+  await tick();
   const field = (id) => $(`#peer-reviews-${id}`);
   const peer = (name) => field("peers").querySelectorAll("input").find((i) => i.value === name);
 
@@ -1320,8 +1328,8 @@ async function approvePolicyCases() {
   reviewsInfo.people = { carol: "carol-gh" };
   S.initSettings(win);
   S.initPeerReviews();
-  await S.loadPeerReviews();
   go("#settings/agent");
+  await tick();
   const field = (id) => $(`#peer-reviews-${id}`);
   const peer = (name) => field("peers").querySelectorAll("input").find((i) => i.value === name);
   const auto = field("approve").querySelector('option[value="auto"]');
@@ -1445,9 +1453,12 @@ const pullStep = ({ id, plan, step, pull = null, held = null, ready = true, ...m
 
 async function mergingCases() {
   // The Merging card draws again with the tasks, as renderTasks does on the page.
-  sandbox.renderTasks = () => sandbox.renderMergeCard();
+  let drawn = 0;
+  sandbox.renderTasks = () => { drawn++; sandbox.renderMergeCard(); };
+  sandbox.state.tasks = [pullStep({ id: 4, plan: 5, step: "old", status: "done", finished_ms: 9 })];
   S.initSettings(win);
   await loadAll();
+  assert.equal(drawn, 0, "loading auto-resume and merge holds doesn't redraw tasks with no saved run or open pull request");
   go("#settings/github");
   const box = $('[data-setting="merge"]');
   assert.equal(words($("#setting-merge-h")), "Merging");
@@ -1555,10 +1566,8 @@ async function mergingCases() {
   assert.equal(state(freeze), "Off");
 
   // With live updates paused (#2619), reading the setting draws Tasks on Resume, not now.
-  const drawTasks = sandbox.renderTasks;
-  let drawn = 0;
+  drawn = 0;
   let waits = null;
-  sandbox.renderTasks = () => { drawn++; };
   sandbox.liveHold = (op) => { waits = op; return true; };
   await S.loadMergeFreezeSetting();
   assert.equal(drawn, 0);
@@ -1566,7 +1575,6 @@ async function mergingCases() {
   delete sandbox.liveHold;
   await S.loadMergeFreezeSetting();
   assert.equal(drawn, 1, "live, it draws Tasks at once");
-  sandbox.renderTasks = drawTasks;
 
   // A refusal shows inline in the server's words; the switch stays as it was.
   answer("PUT /api/plans/merge", () => {
@@ -2903,7 +2911,7 @@ async function devicesCases() {
   assert.equal(error.getAttribute("role"), "alert");
   assert.match(error.className, /\bform-error\b/);
 
-  // Read as Settings opens, not before: each device the agent lists, in its order.
+  // Read as Remote access opens, not before: each device the agent lists, in its order.
   S.initSettings(win);
   requests.length = 0;
   assert.equal(words(box), "Loading…");
@@ -3320,7 +3328,7 @@ async function originsCases() {
   sandbox.state.trusted[0].origins = trustOrigins();
   sandbox.drawTrustList();
   folders.site = "ci";
-  await S.loadChecksSetting();
+  await sandbox.loadPlanSettings();
   const modified = $("#settings-modified");
   const status = $("#settings-search-status");
   assert.equal(modified.getAttribute("aria-describedby"), "settings-modified-hint");
@@ -3367,9 +3375,19 @@ async function originsCases() {
 async function eventsCases() {
   S.initSettings(win);
   await loadAll();
+  const repoAccounts = answers.get("GET /api/repo-accounts");
+  answer("GET /api/repo-accounts", {
+    default: null, hosts: [], repos: [], trackers: [], events: [], state_at_ms: null, state_refreshing: true,
+  });
   go("#settings/github");
   await tick();
+  for (const id of ["repo-accounts", "repo-trackers", "github-events"]) {
+    assert.equal(words($(`#${id}`)), "Loading…");
+  }
+  const reads = requests.length;
+  sandbox.applyEvent({ type: "repo-accounts", accounts: repoAccounts });
   await tick();
+  assert.equal(requests.length, reads, "the refresh brings its snapshot without a second GET");
   // In GitHub and the tracker, after Repository trackers, from what /api/repo-accounts gives
   // as the page opens.
   const box = $('[data-setting="github-events"]');
@@ -3403,7 +3421,6 @@ async function eventsCases() {
   assert.deepEqual(install.children.map((w) => [w.className, w.textContent]), [["whole-word", "cli/gh-webhook"]]);
 
   // A dropped one says so with gh's words, and offers no command; nothing heard yet says so.
-  const repoAccounts = answers.get("GET /api/repo-accounts");
   answer("GET /api/repo-accounts", {
     ...repoAccounts,
     events: [
@@ -3482,7 +3499,7 @@ async function historyCases() {
   // Read as the page opens: each card's last change, in words, with History… named for it.
   S.initSettings(win);
   await loadAll();
-  assert.equal(reads(), 0, "read only once Settings opens");
+  assert.equal(reads(), 0, "read only once a section with history opens");
   go("#settings/inbox");
   await tick();
   await tick();

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-COMBINED-PLAN-SETTINGS",
+      "area": "web ui",
+      "claim": "GET /api/plans/settings returns the same bodies as the 13 individual plan settings and /api/limits. Changing each setting separately changes the ETag; a matching If-None-Match gets 304 with no body (issue #3536).",
+      "tests": [
+        "ui::combined_plan_settings_match_each_read_and_revalidate_after_a_flag_changes"
+      ]
+    }
+  ]
+}

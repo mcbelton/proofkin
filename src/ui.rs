@@ -205,9 +205,9 @@ use settings::{
     change_fix_main_first_setting, change_install_releases_setting, change_keep_awake_setting,
     change_merge_queue_setting, change_merge_setting, change_own_limits, change_pause,
     change_peer_caps, change_peer_pause, change_upgrade_peers_setting, change_work_off_setting,
-    checks_setting, delegate_setting, dismiss_limit_proposal, fix_main_first_setting,
-    get_own_limits, github_events_setting, install_releases_setting, keep_awake_setting,
-    merge_queue_setting, merge_setting, request_peer_control, request_peer_limits,
+    checks_setting, delegate_setting, dismiss_limit_proposal, fix_main_first_json, get_own_limits,
+    get_setting, github_events_setting, install_releases_setting, keep_awake_setting,
+    merge_queue_setting, merge_setting, plan_settings, request_peer_control, request_peer_limits,
     request_peer_upgrade, reset_boss_limits, reset_checks_setting, upgrade_peers_setting,
     work_off_setting,
 };
@@ -973,6 +973,8 @@ struct Shared {
     github_asked: Mutex<BTreeSet<PathBuf>>,
     /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
     tracker_state: cached::Cached<github::TrackerFound>,
+    /// Settings' repository accounts, trackers and event subscriptions (#3536).
+    repo_accounts: cached::Cached<repo_settings::AccountsFound>,
     /// The Inbox's version and its last read, which `GET /api/inbox?since=` answers from and
     /// whose changes go to the open pages (#3181, see [`inbox_changes`]).
     inbox_changes: inbox_changes::InboxChanges,
@@ -2107,6 +2109,7 @@ async fn start_inner(
     ));
     let github_kept = github::github_cache(&info.profile);
     let tracker_kept = github::tracker_cache(&info.profile);
+    let repo_accounts = repo_settings::kept(&info.profile);
     let runs_index = crate::runs::index::RunIndex::open(&info.profile.runs_dir());
     {
         // Read once, off the server's workers, so the first page doesn't wait for it.
@@ -2180,6 +2183,7 @@ async fn start_inner(
         github_state: github_kept,
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
+        repo_accounts,
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
     });
     let history = shared.agent.upgrade_activity();
@@ -2698,13 +2702,14 @@ async fn start_inner(
         .route("/api/ideas/{id}/pause", post(ideas::pause))
         .route("/api/ideas/{id}/resume", post(ideas::resume_route))
         .route("/api/ideas/{id}/redo", post(ideas::redo))
+        .route("/api/plans/settings", get(plan_settings))
         .route(
             "/api/plans/upgrade-peers",
-            get(upgrade_peers_setting).put(change_upgrade_peers_setting),
+            get_setting(upgrade_peers_setting).put(change_upgrade_peers_setting),
         )
         .route(
             "/api/plans/install-releases",
-            get(install_releases_setting).put(change_install_releases_setting),
+            get_setting(install_releases_setting).put(change_install_releases_setting),
         )
         .route(
             "/api/plans/keep-awake",
@@ -2712,31 +2717,31 @@ async fn start_inner(
         )
         .route(
             "/api/plans/auto-resume",
-            get(auto_resume_setting).put(change_auto_resume_setting),
+            get_setting(auto_resume_setting).put(change_auto_resume_setting),
         )
         .route(
             "/api/plans/fix-main-first",
-            get(fix_main_first_setting).put(change_fix_main_first_setting),
+            get_setting(fix_main_first_json).put(change_fix_main_first_setting),
         )
         .route(
             "/api/plans/work-off",
-            get(work_off_setting).put(change_work_off_setting),
+            get_setting(work_off_setting).put(change_work_off_setting),
         )
         .route(
             "/api/plans/auto-limits",
-            get(auto_limits_setting).put(change_auto_limits_setting),
+            get_setting(auto_limits_setting).put(change_auto_limits_setting),
         )
         .route(
             "/api/plans/delegate",
-            get(delegate_setting).put(change_delegate_setting),
+            get_setting(delegate_setting).put(change_delegate_setting),
         )
         .route(
             "/api/plans/merge",
-            get(merge_setting).put(change_merge_setting),
+            get_setting(merge_setting).put(change_merge_setting),
         )
         .route(
             "/api/plans/merge-queue",
-            get(merge_queue_setting).put(change_merge_queue_setting),
+            get_setting(merge_queue_setting).put(change_merge_queue_setting),
         )
         .route(
             "/api/plans/merge-freeze",
@@ -2744,7 +2749,7 @@ async fn start_inner(
         )
         .route(
             "/api/plans/cancel-ci-on-conflict",
-            get(cancel_ci_setting).put(change_cancel_ci_setting),
+            get_setting(cancel_ci_setting).put(change_cancel_ci_setting),
         )
         .route(
             "/api/plans/checks",
@@ -2884,7 +2889,8 @@ async fn start_inner(
         )
         .route(
             "/api/plans/delegate-knowledge",
-            get(knowledge_shares::delegate_setting).put(knowledge_shares::change_delegate_setting),
+            get_setting(knowledge_shares::delegate_setting)
+                .put(knowledge_shares::change_delegate_setting),
         )
         .route("/api/knowledge/received", get(knowledge_shares::received))
         .route(

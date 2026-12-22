@@ -2166,12 +2166,13 @@ function onFactoryEvent(msg) {
   // Many runs end close together: one refresh for them.
   clearTimeout(factoryTimer);
   factoryTimer = setTimeout(async () => {
-    const listed = await loadFactory().then(() => true, () => false);
+    const dialog = $("#factory-agent-dialog");
+    const deferred = !dialog.open && typeof settingsDefer === "function" && settingsDefer("factory");
+    const listed = !deferred && await loadFactory().then(() => true, () => false);
     const deletedBy = new Map(factoryDeletedBy);
     factoryDeletedBy.clear();
     // Deployments start, stop and change digital workers.
     if (typeof loadWorkers === "function") loadWorkers().catch(() => {});
-    const dialog = $("#factory-agent-dialog");
     if (!dialog.open) return;
     // Its agent left the factory (#3357): deleted on another page or by proofkin factory delete.
     const name = factoryState.open;

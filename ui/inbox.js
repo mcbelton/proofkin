@@ -4128,16 +4128,6 @@ async function loadInboxRepos() {
   renderInboxRepos();
 }
 
-/** The GitHub card was drawn again (loadGithub): its rows get their Inbox settings at once,
- * as last known, then as the agent has them now, once the card shows: it is in Settings, so
- * the page's first view doesn't read them (#3182). */
-function inboxRepoRows() {
-  renderInboxRepos();
-  const card = $('section[aria-labelledby="github-h"]');
-  if (typeof readWhenShown === "function" && !readWhenShown("inbox-repos", card, loadInboxRepos)) return Promise.resolve();
-  return loadInboxRepos();
-}
-
 /** The work items choice picked in the dialog. */
 function inboxRepoItemsKind() {
   return document.querySelector('#inbox-repo-dialog input[name="inbox-repo-items"]:checked')?.value ?? "own";

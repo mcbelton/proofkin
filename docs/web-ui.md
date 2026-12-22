@@ -1178,6 +1178,7 @@ requests beside them never wait for the slow work (#3180):
 | `GET /api/tracker` | The tracker's state, as last worked out |
 | `GET /api/ops` | The operations view, as last worked out |
 | `GET /api/github` | The GitHub state, as last worked out |
+| `GET /api/repo-accounts` | The last [repository accounts](repository-accounts.md), tracker mappings and GitHub event subscriptions; `?refresh=1` starts a new read |
 | `GET /api/start` | Get started's steps, as last worked out |
 
 Each answer keeps every field it had, and adds two:
@@ -1194,17 +1195,17 @@ and only one at a time per endpoint. It starts when the state has gone stale whi
 for it, and on a change the agent knows of: it runs again after the one that is running
 if the change came during it. A state that an action worked out, such as Set up or Start on
 the Remote access card, replaces an older refresh's. A refresh of `GET /api/ops`,
-`GET /api/start` or `GET /api/tracker` that fails doesn't replace the last state that didn't:
-the agent logs the failure, answers from that state with its time, and the next request tries
-again. An action that changes the tracker or GitHub state, such as linking a tracker or
-deleting a task branch, waits for a refresh that began after its change instead of running one
-beside it, for up to 20 seconds: a refresh that takes longer, such as a hung `gh`, doesn't hold
-the action, which answers with the state as it is, and the event shows the refresh's state
-when it ends. When a refresh changes the state, open pages get an event and load it again, so a
-page shows what was last known first and the new state when it comes. While the page is shown,
-it also asks for the GitHub, Tracker and Remote access cards every 5 minutes, and again each
-time its live stream opens (a hidden tab's closed stream misses their events), so a change no
-event tells of, such as a sign-in with `gh` outside Proofkin, shows. The health panel
+`GET /api/start`, `GET /api/tracker` or `GET /api/repo-accounts` that fails doesn't replace
+the last successful state: the agent logs the failure, answers from that state with its time,
+and the next request tries again. An action that changes the tracker or GitHub state, such as
+linking a tracker or deleting a task branch, waits for a refresh that began after its change
+instead of running one beside it, for up to 20 seconds. If the refresh takes longer, such as
+when `gh` hangs, the action answers with the state as it is. When a refresh changes the
+state, open pages get an event. They load the new state unless the event already carries it.
+While the page is shown, it also asks for GitHub
+and Tracker every 5 minutes, for repository accounts while their section shows, and for
+Remote access while its section or Get started shows. The page catches up after missed
+events when the live stream opens again. The health panel
 (`GET /api/ops`) and the machine invites load on their own events, and every 5 minutes only
 while their card shows ([#3181](https://github.com/mcbelton/proofkin/issues/3181)).
 `proofkin ui tunnel status` asks the CLI at once (`?refresh=1`) and waits, up to a minute, for
@@ -1213,6 +1214,12 @@ that answer.
 Only the **Get started** page asks `GET /api/start`. It asks when a peer joins, a sign-in
 completes or a folder is linked, and otherwise at most every 30 seconds while the page is
 shown. Changing views (each `#settings/...` page, for example) doesn't ask for it.
+
+`GET /api/repo-accounts` keeps the fields described in
+[Repository accounts](repository-accounts.md) and answers within 100 ms from the state last
+worked out, never blocking the server while a slow refresh runs. The account checks run
+in the background. The `repo-accounts` event carries the changed snapshot, so even the
+first visit needs no second request when the checks finish.
 
 ## The Inbox page
 
@@ -1242,6 +1249,38 @@ of its own, like **Settings**, and is no longer a section of the **Tasks** pane.
   for your sign-off or a practice draft's grade.
 - **Reading.** The page reads the Inbox only while it shows, a page of row summaries at a time
   ([The page reads only what shows](#the-page-reads-only-what-shows)).
+
+## Plan settings in one read
+
+([#3536](https://github.com/mcbelton/proofkin/issues/3536).) Settings used to read each plan
+setting from its own endpoint, 14 requests for one screen. `GET /api/plans/settings` answers
+them all at once. Its keys are the settings' names, and each value is exactly the body of the
+setting's own `GET`:
+
+| Key | Same as |
+| --- | --- |
+| `upgrade-peers` | `GET /api/plans/upgrade-peers` |
+| `install-releases` | `GET /api/plans/install-releases` |
+| `keep-awake` | `GET /api/plans/keep-awake` |
+| `auto-resume` | `GET /api/plans/auto-resume` |
+| `fix-main-first` | `GET /api/plans/fix-main-first` |
+| `work-off` | `GET /api/plans/work-off` |
+| `auto-limits` | `GET /api/plans/auto-limits` |
+| `delegate` | `GET /api/plans/delegate` |
+| `delegate-knowledge` | `GET /api/plans/delegate-knowledge` |
+| `merge` | `GET /api/plans/merge` |
+| `merge-queue` | `GET /api/plans/merge-queue` |
+| `cancel-ci-on-conflict` | `GET /api/plans/cancel-ci-on-conflict` |
+| `checks` | `GET /api/plans/checks` |
+| `limits` | `GET /api/limits` |
+
+Like the page's other collections, the answer carries an `ETag`. A request that sends it
+back in `If-None-Match` while no setting has changed gets `304 Not Modified` without a body,
+and a change to any one of them gives a new `ETag`.
+
+Scripts and the CLI can still use the individual endpoints. Settings saves each plan setting
+with `PUT` on its own endpoint and saves limits with `POST /api/limits`. The next combined
+read reflects the change.
 
 ## Settings history
 
@@ -2749,8 +2788,8 @@ that is hidden, and reads long lists a page at a time:
   a time, a pane collapsed on a wider screen reads its lists when its tab shows it. The
   stand-in's card in **Settings › Stand-in** reads its log, queue and digest only while
   Settings shows it and it is scrolled into view. **Settings › Data and retention**
-  reads the stand-in's settings for its retention row only as it opens, and not at all if
-  the page already read them.
+  shares the stand-in's settings with that card for its retention row, without loading
+  the log, queue or digest.
 - **Pages, searched on the agent.** The stand-in's **Messages** list reads its log 20 rows at
   a time, each row a summary, and shows the log's total. **Show N more** and **Next** past the
   last row read read its next page. A search or a decision filter asks the agent, which
@@ -2776,8 +2815,19 @@ that is hidden, and reads long lists a page at a time:
   count is the agent's `counts.needs_you`, which includes the Inbox's requests, or
   `GET /api/inbox/counts` for the line's own number of requests waiting. Only what the
   Inbox's handlers did (`GET /api/inbox/runs`) and the requests they wait on are read.
-- **Settings' cards wait for Settings.** The GitHub card's Inbox settings for each repository
-  (`GET /api/inbox/repos`) are read only once **Settings** shows the card.
+- **Settings reads one section at a time.** ([#3536](https://github.com/mcbelton/proofkin/issues/3536).)
+  `#settings` opens **This agent**. A link such as `#settings/github` opens its section
+  directly. When a search shows several sections, each loads as it scrolls into view.
+  **Modified only** also reads the checks and Inbox policies it needs to filter the cards.
+  Moving between sections shares pending reads and their answers until you leave Settings;
+  live updates still refresh changed settings. The plan switches and agent limits share
+  `GET /api/plans/settings`, checked against its ETag on later reads. Saving still uses
+  the individual setting's endpoint. The GitHub card's Inbox settings (`GET /api/inbox/repos`)
+  and task branch status reads wait for the card. They are read again when a repository is
+  linked, unlinked or connected to another account, and the branch status again every
+  5 minutes and on reconnect, since no event says a pull request opened, closed or merged.
+  The main page already reads GitHub, Tracker, Work IQ and digital workers for its own
+  controls.
 - **Get started waits for the agent.** An agent just started answers `/api/start` before it
   has worked its steps out. The page then reads them again when the agent's `start` event says
   they are ready, or after 5 seconds if that event came before the page's stream opened, not
@@ -2899,6 +2949,27 @@ strictly only in a release build of those two tests alone, as CI's `latency` job
 `PROOFKIN_STRICT_LOAD_BUDGET=1`; in the suite's run, a debug build among other tests, each
 prints the time it measured and fails only above 10 s. The request and byte budgets hold in
 every run.
+
+### The Settings budget
+
+([#3536](https://github.com/mcbelton/proofkin/issues/3536).) Settings follows the same rules as
+the first view. It reads only the section on screen, and the others as they scroll into view:
+
+- **At most 8 requests when `#settings` opens**, which reads only its first section, **This
+  agent**. The plan settings come in one read
+  ([`GET /api/plans/settings`](#plan-settings-in-one-read)), and `GET /api/repo-accounts`
+  answers from its last state.
+- **Each `#settings/<section>` reads only what that section draws**, such as `#settings/github`
+  or `#settings/workers`, not the data of the sections beside it.
+- **No endpoint is read twice** while Settings opens or moves from one section to another.
+- **With a warm agent, Settings is quiet within 400 ms.**
+
+After the first view settles, both load-budget tests open `#settings`, then
+`#settings/github` and `#settings/workers` on that same agent. They print each section's
+request count and the time from navigation to its last API response. The request limits and
+the check for duplicate reads across the whole visit hold in every run. The 400 ms limit
+applies to each section in CI's `latency` job with `PROOFKIN_STRICT_LOAD_BUDGET` set.
+Otherwise the time fails only above 10 s.
 
 ## Host on a VPS (container image)
 

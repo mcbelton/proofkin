@@ -90,7 +90,8 @@ const page = {
   "#plan-merge-queue-error": control(),
 };
 const calls = [];
-let answer = async () => ({ mode: "strict" });
+// The page reads every plan setting in one request (/api/plans/settings); each save is its own.
+let answer = async () => ({ "merge-queue": { mode: "strict" } });
 const setting = vm.runInContext(
   ["let mergeMode = \"auto\";", "let mergeQueueMode;", "let savingMergeQueue = false;",
     "({ load: loadMergeQueueSetting, change: changeMergeQueueSetting, render: renderMergeQueueSetting, manual: () => { mergeMode = \"owner\"; } })"].join(eol), Object.assign(loadApp({}), {
@@ -106,7 +107,8 @@ const setting = vm.runInContext(
   const state = page["#plan-merge-queue-state"];
   const error = page["#plan-merge-queue-error"];
   await setting.load();
-  assert.equal(calls[0].url, "/api/plans/merge-queue");
+  assert.equal(calls[0].url, "/api/plans/settings");
+  assert.equal(calls.length, 1);
   assert.equal(button.attrs["aria-checked"], "true");
   assert.equal(state.textContent, "On");
   assert.equal(button.attrs["aria-disabled"], undefined);

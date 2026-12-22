@@ -8,18 +8,18 @@
 "use strict";
 
 const SETTINGS_SECTIONS = [
-  { id: "agent", name: "This agent" },
-  { id: "peers", name: "Peers and allowlist" },
-  { id: "folders", name: "Shared folders and checks" },
-  { id: "models", name: "Models and providers" },
-  { id: "github", name: "GitHub and the tracker" },
-  { id: "workiq", name: "Work IQ and notices" },
-  { id: "inbox", name: "Inbox" },
-  { id: "standin", name: "Stand-in" },
-  { id: "workers", name: "Digital workers and the factory" },
-  { id: "access", name: "Remote access" },
-  { id: "tools", name: "Tools and MCP servers" },
-  { id: "data", name: "Data and retention" },
+  { id: "agent", name: "This agent", reads: ["plans", "reviews", "owner-name"] },
+  { id: "peers", name: "Peers and allowlist", reads: ["invites", "history"] },
+  { id: "folders", name: "Shared folders and checks", reads: ["plans"] },
+  { id: "models", name: "Models and providers", reads: [] },
+  { id: "github", name: "GitHub and the tracker", reads: ["plans", "merge-freeze", "lessons", "deps", "accounts", "inbox-repos", "branches"] },
+  { id: "workiq", name: "Work IQ and notices", reads: [] },
+  { id: "inbox", name: "Inbox", reads: ["handlers", "inbox-assigned", "standing", "history"] },
+  { id: "standin", name: "Stand-in", reads: ["standin", "standin-log", "history"] },
+  { id: "workers", name: "Digital workers and the factory", reads: ["factory", "catalog", "skills"] },
+  { id: "access", name: "Remote access", reads: ["tunnel", "devices"] },
+  { id: "tools", name: "Tools and MCP servers", reads: ["skills", "tools", "connect"] },
+  { id: "data", name: "Data and retention", reads: ["standin", "chat-settings"] },
 ];
 
 /// Each setting: its section, its name (its heading on the page), what it does, more words
@@ -472,7 +472,37 @@ function settingsValue(id, snapshot) {
   return value === null || value === undefined || value === "" ? "Loading…" : String(value);
 }
 
-const settingsPage = { route: { open: false, section: null }, timer: null, win: null };
+const settingsPage = { route: { open: false, section: null }, timer: null, win: null, reads: new Map(), cards: [] };
+
+/// A section shown by its address, or a search result in view, needs live changes now.
+function settingsUses(key) {
+  if (!settingsPage.route.open) return false;
+  if ((key === "inbox-repos" || key === "branches") && $("#github").closest("[hidden]")) return false;
+  const modified = $("#settings-modified")?.checked;
+  if (modified && (key === "plans" || key === "handlers")) return true;
+  const searching = Boolean($("#settings-search").value.trim() || modified);
+  return SETTINGS_SECTIONS.some((s) => s.reads.includes(key) && listShows($(`#settings-${s.id}`), searching));
+}
+
+/// Forget an offscreen section's stale read instead of refreshing it in the background.
+function settingsDefer(key) {
+  if (settingsUses(key)) return false;
+  settingsPage.reads.delete(key);
+  return true;
+}
+
+/// Share both pending and completed reads across sections for this visit. The controls keep
+/// their own current values, including changes made since they first loaded.
+function settingsRead(key) {
+  return loadRead(settingsPage, key, () => {
+    const read = settingReaders()[key];
+    if (!read) return Promise.resolve();
+    const start = key === "tools" ? () => read(settingsRead("skills")) : read;
+    const pending = settingRead(key, start, true);
+    pending.then(settingsLoaded, (err) => toast(err.message, "error"));
+    return pending;
+  });
+}
 
 /// Once a part the page reads as it opens has loaded: its value shows, and with Modified only
 /// ticked, the settings shown follow whether it is modified. The periodic refresh doesn't
@@ -486,34 +516,37 @@ function settingsLoaded() {
 /// card drew a change (#2622).
 function settingsTick() {
   settingsRefresh();
-  if (typeof settingsHistoryReload === "function") settingsHistoryReload();
+  if (settingsPage.reads.has("history") && settingsUses("history") && typeof settingsHistoryReload === "function") {
+    settingsHistoryReload();
+  }
 }
 
 /// Shows each setting's current value, changing only the ones that changed.
 function settingsRefresh() {
   const snapshot = settingsSnapshot();
-  for (const setting of SETTINGS) {
-    const value = document.getElementById(`setting-${setting.id}-value`);
-    if (!value) continue;
-    const text = settingsValue(setting.id, snapshot);
-    const shown = value.querySelector(".setting-now-value");
-    if (shown && shown.textContent !== text) shown.textContent = text;
+  for (const { id, shown } of settingsPage.cards) {
+    const text = settingsValue(id, snapshot);
+    if (shown.textContent !== text) shown.textContent = text;
   }
 }
 
 /// Fills in each setting's line of what it does (unless its control's hint, .setting-what,
 /// already says it) and its current value.
 function settingsDecorate() {
+  // These nodes stay in the page. Don't search past every task for each one on every reply.
+  settingsPage.cards = [];
+  const page = document.getElementById("settings");
   for (const setting of SETTINGS) {
-    const box = document.querySelector(`[data-setting="${setting.id}"]`);
+    const box = page.querySelector(`[data-setting="${setting.id}"]`);
     const about = box?.querySelector(".setting-about");
     if (!about) continue;
     const hinted = box.querySelector(".setting-what");
+    const shown = el("span", { class: "setting-now-value", text: "Loading…" });
+    settingsPage.cards.push({ id: setting.id, box, shown });
     about.replaceChildren(...[
       hinted ? null : el("p", { class: "setting-what muted small", id: `setting-${setting.id}-what`, text: setting.what }),
       el("p", { class: "setting-value small", id: `setting-${setting.id}-value` },
-        el("span", { class: "setting-now", text: "Now: " }),
-        el("span", { class: "setting-now-value", text: "Loading…" })),
+        el("span", { class: "setting-now", text: "Now: " }), shown),
     ].filter(Boolean));
   }
   settingsRefresh();
@@ -546,17 +579,33 @@ function settingsModified(snapshot = settingsSnapshot()) {
 function settingsShow() {
   const query = document.getElementById("settings-search").value.trim();
   const modifiedOnly = Boolean(document.getElementById("settings-modified")?.checked);
+  const ready = settingsPage.route.open && state.me;
+  // Modified only needs the origins before it can tell which cards to show.
+  if (ready && modifiedOnly) {
+    settingsRead("plans");
+    settingsRead("handlers");
+  }
   const modified = new Set(modifiedOnly ? settingsModified() : []);
   const found = new Set(settingsFind(query).filter((id) => !modifiedOnly || modified.has(id)));
   const searching = query !== "" || modifiedOnly;
-  for (const setting of SETTINGS) {
-    const box = document.querySelector(`[data-setting="${setting.id}"]`);
-    if (box) box.hidden = searching && !found.has(setting.id);
+  for (const { id, box } of settingsPage.cards) {
+    box.hidden = searching && !found.has(id);
   }
   for (const section of SETTINGS_SECTIONS) {
     const node = document.getElementById(`settings-${section.id}`);
     const any = SETTINGS.some((s) => s.section === section.id && found.has(s.id));
     node.hidden = searching ? !any : section.id !== settingsPage.route.section;
+    if (ready && section.reads.length) {
+      const read = () => {
+        if (!settingsPage.route.open || node.hidden) return;
+        for (const key of section.reads) {
+          if ((key === "inbox-repos" || key === "branches") && !found.has("github")) continue;
+          settingsRead(key);
+        }
+      };
+      // The address names one section. A search can show many: wait for each intersection.
+      readShown(`settings:${section.id}`, node, read, searching || node.hidden);
+    }
   }
   for (const link of document.querySelectorAll("#settings-nav a")) {
     if (!searching && link.dataset.section === settingsPage.route.section) link.setAttribute("aria-current", "page");
@@ -595,31 +644,11 @@ function settingsApply(hash, focus = true) {
     settingsPage.timer = null;
   }
   if (!route.open) {
+    settingsPage.reads.clear();
     if (before.open && focus && (page.contains(document.activeElement) || document.activeElement === document.body)) opener?.focus();
     // The panes show again: their lists read what waited while Settings hid them (#3182).
     if (before.open && typeof readsShown === "function") readsShown();
     return route;
-  }
-  // Repository accounts and Repository trackers (#2197) are read as the page opens: only
-  // Settings shows them.
-  if (!before.open && typeof loadRepoAccounts === "function") loadRepoAccounts().then(settingsRefresh, () => {});
-  // So are the Inbox's handlers (#2188) and the assigned-work handler's settings (#2193):
-  // another of the owner's tabs may have changed them. With Modified only ticked, the
-  // settings shown follow what they say. A setting whose first read waits for Settings to show
-  // is read by that as it opens (settingWaits, #3182), not again here.
-  const waits = (key) => typeof settingWaits === "function" && settingWaits(key);
-  if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsLoaded, () => {});
-  if (!before.open && typeof loadInboxAssigned === "function" && !waits("inbox-assigned")) loadInboxAssigned().catch(() => {});
-  // So are the standing approvals (#2623): one may have been granted, used or revoked since.
-  if (!before.open && typeof loadInboxStanding === "function") loadInboxStanding().catch(() => {});
-  // So is the settings history (#2622): each card's last change.
-  if (!before.open && typeof loadSettingsHistory === "function") loadSettingsHistory();
-  // So are the signed-in devices (#2622): one may have signed in or out since.
-  if (!before.open && typeof loadDevices === "function") loadDevices().then(settingsRefresh, () => {});
-  // Data and retention reads only what it shows and the page didn't read yet (#3182): the
-  // stand-in's retention, not its log.
-  if (route.section === "data" && typeof loadStandinInfo === "function" && !standinState.info && !standinState.infoReading && !waits("standin")) {
-    loadStandinInfo().then(settingsRefresh, () => {});
   }
   const search = document.getElementById("settings-search");
   const modified = document.getElementById("settings-modified");

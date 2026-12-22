@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-REPO-ACCOUNTS-STATE-3536",
+      "area": "ui",
+      "claim": "GET /api/repo-accounts answers within 100 ms with empty lists and null default and state_at_ms before the first refresh. While a refresh started with ?refresh=1 is blocked in gh auth status, each GET returns the entire previous snapshot within 100 ms with its original timestamp and state_refreshing true. The first and changed snapshots arrive on the page stream without a second GET.",
+      "tests": [
+        "ui::repo_accounts_answers_from_its_last_state_while_the_cli_is_blocked",
+        "ui::settings_show_each_repositorys_github_event_subscription_or_why_it_looks"
+      ]
+    }
+  ]
+}

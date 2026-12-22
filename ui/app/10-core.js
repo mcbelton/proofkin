@@ -814,37 +814,43 @@ function readShown(key, node, read, inView = false) {
   return readWhenShown(key, node, read, inView) ? read() : null;
 }
 
-/** Reads setting `key` with `read` (#3182): now if it was read before or a page that draws the
- * settings shows (Settings, or Get started with its Set up more), answering what `read` does;
- * else null, and `read` runs once one of them shows. Once read, a setting follows its events
- * whatever shows. */
-function settingRead(key, read) {
-  const known = (settingRead.known ??= new Set());
-  const pages = ["#settings", "#start"].map((sel) => $(sel)).filter(Boolean);
-  const again = () => settingRead(key, read);
-  const keyOf = (page) => `setting:${key}:${page.id}`;
-  if (!known.has(key) && pages.length && !pages.map((page) => readWhenShown(keyOf(page), page, again)).some(Boolean)) {
-    return null;
+/** Refresh a setting only where it's in use. An event for a hidden section invalidates
+ * its visit's read, so returning to it will fetch the change. */
+function settingRead(key, read, shown = false) {
+  const tasks = (settingRead.tasks ??= new Map());
+  const wanted = tasks.get(key) === "wanted";
+  if (!shown && typeof settingsPage !== "undefined" && settingsPage.reads.has(key)) {
+    if (wanted || !settingsDefer(key)) {
+      settingsPage.reads.delete(key);
+      return settingsRead(key);
+    }
   }
-  for (const page of pages) listReads().delete(keyOf(page));
-  known.add(key);
+  if (!wanted && (key === "plans" || key === "merge-freeze")) {
+    // A task arriving later must not use a value from before a deferred change.
+    if (shown) tasks.delete(key);
+    else tasks.set(key, "stale");
+  }
+  if (!shown && !wanted) {
+    if (!["standin", "reviews", "tunnel"].includes(key)) return null;
+    // A page without Get started can't tell whether it shows: it reads (listShows).
+    if (!readWhenShown(`setting:${key}`, $("#start"), () => settingRead(key, read))) return null;
+  }
+  listReads().delete(`setting:${key}`);
   return read();
 }
 
-/** Reads setting `key` with `read` once, soon, for a card that draws it (a task's) while no page
- * of settings shows, unless it was read already (#3182). */
-function settingWanted(key, read) {
-  const known = (settingRead.known ??= new Set());
-  if (known.has(key)) return;
-  known.add(key);
-  for (const id of ["settings", "start"]) listReads().delete(`setting:${key}:${id}`);
-  Promise.resolve().then(read).catch(() => {});
-}
-
-/** Whether setting `key`'s first read still waits for a page of settings to show (settingRead,
- * #3182): opening one reads it then, so nothing else need read it again meanwhile. */
-function settingWaits(key) {
-  return ["settings", "start"].some((id) => listReads().has(`setting:${key}:${id}`));
+/** A task card needs this setting even outside Settings. Follow its events from now on,
+ * sharing the current visit's read if it already started (#3182). */
+function settingWanted(key, read, value) {
+  const tasks = (settingRead.tasks ??= new Map());
+  const before = tasks.get(key);
+  if (before === "wanted") return;
+  tasks.set(key, "wanted");
+  if (value !== undefined && before !== "stale") return;
+  Promise.resolve().then(() => {
+    if (typeof settingsPage !== "undefined" && settingsPage.reads.has(key)) return;
+    return read();
+  }).catch(() => {});
 }
 
 /** Makes `old`, an element that holds only its words (a count's badge), say what `fresh`, drawn

@@ -116,6 +116,10 @@ pub(super) async fn request_peer_limits(
 /// controlling boss may set them within, and a boss's changes in effect.
 fn own_limits_json(s: &AppState) -> Result<Value, ApiError> {
     let config = s.info.profile.reload().map_err(internal)?.config;
+    Ok(limits_for(s, &config))
+}
+
+fn limits_for(s: &AppState, config: &crate::profile::ProfileConfig) -> Value {
     let effective = config.effective_limits();
     let resources = s.agent.machine_resources();
     let bounds = s
@@ -128,7 +132,7 @@ fn own_limits_json(s: &AppState) -> Result<Value, ApiError> {
             "described": bounds.describe(&boss.limits),
         })
     });
-    Ok(json!({
+    json!({
         "limits": config.limits,
         "ranges": config.limit_ranges,
         "effective": effective,
@@ -137,7 +141,7 @@ fn own_limits_json(s: &AppState) -> Result<Value, ApiError> {
         "bounds": bounds,
         "boss": boss,
         "proposals": limit_proposals_json(s),
-    }))
+    })
 }
 
 /// The proposals controlling bosses sent for this agent's limits (#1114), each with its
@@ -386,11 +390,43 @@ pub(super) async fn change_peer_caps(
     Ok(Json(json!({ "name": name, "caps": caps })))
 }
 
-pub(super) async fn upgrade_peers_setting(
-    State(s): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "enabled": profile.config.upgrade_peers })))
+/// Serve one profile setting with the same builder used by the combined read.
+pub(super) fn get_setting(read: fn(&Profile) -> Value) -> axum::routing::MethodRouter<AppState> {
+    get(move |State(s): State<AppState>| async move {
+        let profile = s.info.profile.reload().map_err(bad_request)?;
+        Ok::<_, ApiError>(Json(read(&profile)))
+    })
+}
+
+/// Read the saved settings together. The JSON caching middleware tags the whole answer,
+/// including live changes such as the keep-awake status and limit proposals.
+pub(super) async fn plan_settings(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let awake = keep_awake_setting(State(s.clone())).await?.0;
+    tokio::task::spawn_blocking(move || {
+        let profile = s.info.profile.reload().map_err(bad_request)?;
+        Ok(Json(json!({
+            "auto-limits": auto_limits_setting(&profile),
+            "delegate-knowledge": knowledge_shares::delegate_setting(&profile),
+            "fix-main-first": fix_main_first_json(&profile),
+            "keep-awake": awake,
+            "work-off": work_off_setting(&profile),
+            "upgrade-peers": upgrade_peers_setting(&profile),
+            "install-releases": install_releases_setting(&profile),
+            "cancel-ci-on-conflict": cancel_ci_setting(&profile),
+            "checks": checks_for(&s, &profile.config),
+            "merge-queue": merge_queue_setting(&profile),
+            "merge": merge_setting(&profile),
+            "delegate": delegate_setting(&profile),
+            "auto-resume": auto_resume_setting(&profile),
+            "limits": limits_for(&s, &profile.config),
+        })))
+    })
+    .await
+    .map_err(internal)?
+}
+
+pub(super) fn upgrade_peers_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.upgrade_peers })
 }
 
 pub(super) async fn change_upgrade_peers_setting(
@@ -405,11 +441,8 @@ pub(super) async fn change_upgrade_peers_setting(
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
-pub(super) async fn install_releases_setting(
-    State(s): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "enabled": profile.config.install_releases })))
+pub(super) fn install_releases_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.install_releases })
 }
 
 pub(super) async fn change_install_releases_setting(
@@ -424,11 +457,8 @@ pub(super) async fn change_install_releases_setting(
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 
-pub(super) async fn auto_resume_setting(
-    State(s): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "enabled": !profile.config.auto_resume_off })))
+pub(super) fn auto_resume_setting(profile: &Profile) -> Value {
+    json!({ "enabled": !profile.config.auto_resume_off })
 }
 
 pub(super) async fn change_auto_resume_setting(
@@ -450,14 +480,7 @@ pub(super) async fn change_auto_resume_setting(
 /// else only for an agent that runs plans for its owner (#2347, see [`crate::fix_main::on`]);
 /// and how long after main really broke, with no fix merged, it proposes a revert
 /// (`revert_after_mins`).
-pub(super) async fn fix_main_first_setting(
-    State(s): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(fix_main_first_json(&profile)))
-}
-
-fn fix_main_first_json(profile: &Profile) -> Value {
+pub(super) fn fix_main_first_json(profile: &Profile) -> Value {
     json!({
         "enabled": crate::fix_main::on(profile),
         "revert_after_mins": profile.config.fix_main_revert_after().as_secs() / 60,
@@ -495,9 +518,8 @@ pub(super) async fn change_fix_main_first_setting(
 
 /// Whether no squad, `#any` or fallback step of this boss's plans goes to an agent on its
 /// own machine (`proofkin machine work off`, #1050).
-pub(super) async fn work_off_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "enabled": profile.config.work_off })))
+pub(super) fn work_off_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.work_off })
 }
 
 pub(super) async fn change_work_off_setting(
@@ -515,11 +537,8 @@ pub(super) async fn change_work_off_setting(
 
 /// Whether this boss applies its own capacity proposals for its peers' limits, within
 /// their owners' ranges, or only offers them to the owners (#1114). Off by default.
-pub(super) async fn auto_limits_setting(
-    State(s): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "enabled": profile.config.plan_auto_limits })))
+pub(super) fn auto_limits_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.plan_auto_limits })
 }
 
 pub(super) async fn change_auto_limits_setting(
@@ -566,11 +585,8 @@ pub(super) async fn change_keep_awake_setting(
     keep_awake_setting(State(s)).await
 }
 
-pub(super) async fn delegate_setting(
-    State(shared): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = shared.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "enabled": profile.config.delegate_signoffs })))
+pub(super) fn delegate_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.delegate_signoffs })
 }
 
 pub(super) async fn change_delegate_setting(
@@ -596,9 +612,8 @@ pub(super) struct PlanMergeSetting {
     mode: crate::profile::PlanMerge,
 }
 
-pub(super) async fn merge_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "mode": profile.config.plan_merge })))
+pub(super) fn merge_setting(profile: &Profile) -> Value {
+    json!({ "mode": profile.config.plan_merge })
 }
 
 pub(super) async fn change_merge_setting(
@@ -625,14 +640,11 @@ pub(super) struct PlanMergeQueueSetting {
 
 /// Whether automatic merges take turns in a merge queue (`proofkin plans merge-queue`), and
 /// how many the strict queue tests together.
-pub(super) async fn merge_queue_setting(
-    State(s): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({
+pub(super) fn merge_queue_setting(profile: &Profile) -> Value {
+    json!({
         "mode": profile.config.plan_merge_queue,
         "batch": profile.config.merge_batch(),
-    })))
+    })
 }
 
 pub(super) async fn change_merge_queue_setting(
@@ -657,11 +669,8 @@ pub(super) async fn change_merge_queue_setting(
     ))
 }
 
-pub(super) async fn cancel_ci_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(
-        json!({ "enabled": !profile.config.plan_cancel_ci_on_conflict_off }),
-    ))
+pub(super) fn cancel_ci_setting(profile: &Profile) -> Value {
+    json!({ "enabled": !profile.config.plan_cancel_ci_on_conflict_off })
 }
 
 pub(super) async fn change_cancel_ci_setting(
@@ -730,13 +739,17 @@ fn plan_checks_json(
 /// [`plan_checks_json`] of this profile now, with this agent's folders and its peers'.
 fn plan_checks_now(s: &AppState) -> Result<Value, ApiError> {
     let profile = s.info.profile.reload().map_err(bad_request)?;
+    Ok(checks_for(s, &profile.config))
+}
+
+fn checks_for(s: &AppState, config: &crate::profile::ProfileConfig) -> Value {
     let own = s.agent.shares().shares.into_iter().map(|share| share.name);
     let peers = s
         .agent
         .peers()
         .into_iter()
         .flat_map(|peer| peer.shares.into_iter().map(|share| share.name));
-    Ok(plan_checks_json(&profile.config, own.chain(peers)))
+    plan_checks_json(config, own.chain(peers))
 }
 
 /// Where the checks a folder's pull request CI also runs go (`proofkin plan checks`), and each
@@ -795,7 +808,8 @@ fn github_events_json(
     profile: &Profile,
     hub: &crate::github_events::Hub,
 ) -> Result<Value, ApiError> {
-    Ok(json!({ "repos": github_events_shown(profile, hub)? }))
+    let repos = github_events_shown(profile, hub).map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(json!({ "repos": repos }))
 }
 
 /// Each of `profile`'s linked repositories and each other one `hub` holds, with its GitHub
@@ -804,10 +818,8 @@ fn github_events_json(
 pub(super) fn github_events_shown(
     profile: &Profile,
     hub: &crate::github_events::Hub,
-) -> Result<Vec<crate::github_events::RepoStatus>, ApiError> {
-    let repos = crate::github::RepoStore::load(&profile.repos_path())
-        .map_err(|e| bad_request(format!("{e:#}")))?
-        .repos;
+) -> anyhow::Result<Vec<crate::github_events::RepoStatus>> {
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?.repos;
     let linked = repos
         .iter()
         .map(|repo| format!("{}/{}", repo.host, repo.slug));

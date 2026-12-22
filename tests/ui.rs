@@ -8884,6 +8884,74 @@ async fn delegated_handoff(page: &ChatPage, reason: &str) -> String {
 }
 
 #[tokio::test]
+async fn combined_plan_settings_match_each_read_and_revalidate_after_a_flag_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, server) = signoff_page(signoff_profile(home.path()), None).await;
+    let path = "/api/plans/settings";
+    let token = Some(page.token.as_str());
+    let (head, body) = get_with(page.port, path, token, &[]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let mut tag = etag_in(&head);
+    let mut settings: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(settings.as_object().unwrap().len(), 14);
+    for key in [
+        "auto-limits",
+        "delegate-knowledge",
+        "fix-main-first",
+        "keep-awake",
+        "work-off",
+        "upgrade-peers",
+        "install-releases",
+        "cancel-ci-on-conflict",
+        "checks",
+        "merge-queue",
+        "merge",
+        "delegate",
+        "auto-resume",
+        "limits",
+    ] {
+        let (method, single) = if key == "limits" {
+            ("POST", "/api/limits".to_owned())
+        } else {
+            ("PUT", format!("/api/plans/{key}"))
+        };
+        let before = page.call("GET", &single, None).await;
+        assert_eq!(before.status, 200, "{single}: {}", before.body);
+        assert_eq!(settings[key], before.json(), "{key}");
+        let change = match key {
+            "keep-awake" => json!({ "mode": "off" }),
+            "checks" => json!({ "folder": "app", "mode": "ci" }),
+            "merge-queue" => json!({ "mode": "off", "batch": 2 }),
+            "merge" => json!({ "mode": "auto" }),
+            "limits" => json!({ "limits": { "tasks": 3 } }),
+            _ => json!({ "enabled": !settings[key]["enabled"].as_bool().unwrap() }),
+        };
+        let set = page.call(method, &single, Some(change)).await;
+        assert_eq!(set.status, 200, "{key}: {}", set.body);
+        let answer = page.call("GET", &single, None).await;
+        assert_eq!(answer.status, 200, "{single}: {}", answer.body);
+        assert_ne!(settings[key], answer.json(), "{key}");
+        settings[key] = answer.json();
+        let (head, body) = get_with(page.port, path, token, &[("If-None-Match", &tag)]).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{key}: {head}");
+        assert_ne!(etag_in(&head), tag, "{key}");
+        tag = etag_in(&head);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            settings,
+            "{key}"
+        );
+    }
+
+    let (head, body) = get_with(page.port, path, token, &[("If-None-Match", &tag)]).await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert_eq!(etag_in(&head), tag);
+    assert!(body.is_empty());
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_plans_card_merge_setting_defaults_to_owner_and_persists_both_modes() {
     use proofkin::profile::PlanMerge;
 
@@ -23904,7 +23972,7 @@ fn settings_show_each_repositorys_github_event_subscription_or_why_it_looks() {
     settings_cases("events");
 }
 
-/// Issue #2622: Settings › Remote access › Signed-in devices, read as Settings opens, lists each
+/// Issue #2622: Settings › Remote access › Signed-in devices, read as its section opens, lists each
 /// device the agent gives with its name, how it signed in and when it was first and last seen,
 /// "This device" marked and without a Revoke. Revoke on another and Revoke all others each ask
 /// first (on Cancel, naming the device or how many), are busy while they send, and then the list
@@ -24033,7 +24101,7 @@ fn confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_bef
 
 /// Issue #2622: an Inbox handler's card, the stand-in's card and each allowlisted peer say who
 /// last changed them, when and from where ("Changed by you yesterday, 09:00 · web UI"), read
-/// when Settings opens and again only after the setting changes. History… lists the kept
+/// when a section with history opens and again after a setting changes. History… lists the kept
 /// changes newest first with their values before and after; Restore previous value is offered
 /// only while a change still holds, otherwise the dialog says why. A restore is busy while it
 /// runs, confirms as you when the agent asks, asks first before giving another person's peer
@@ -39979,6 +40047,57 @@ fn auth_status(logins: &[&str]) -> String {
     json!({ "hosts": { "github.com": accounts } }).to_string()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_accounts_answers_from_its_last_state_while_the_cli_is_blocked() {
+    let _timed = TIMED.lock().await;
+    let fixture = TrackerFixture::new();
+    let home = fixture.home.path();
+    let status = home.join("auth-status.json");
+    std::fs::write(&status, auth_status(&["alice"])).unwrap();
+    let (mut child, port, token, _) = fixture
+        .start_ui_with(&[("PROOFKIN_TEST_STATE_MAX_AGE_MS", "3600000")])
+        .await;
+    let path = "/api/repo-accounts";
+    let mut events = ui_events(port, "/api/events", &token).await;
+    assert_eq!(
+        fast_answer(port, &token, path).await,
+        json!({
+            "default": null, "hosts": [], "repos": [], "trackers": [], "events": [],
+            "state_at_ms": null, "state_refreshing": true,
+        })
+    );
+    let mut last = settled_state(port, &token, path).await;
+    let first = event_where(&mut events, |e| e["type"] == "repo-accounts").await;
+    assert_eq!(first["accounts"], last);
+    assert_eq!(last["default"]["user"], "alice");
+    assert_eq!(last["hosts"][0]["accounts"][0]["signed_in"], true);
+    assert_eq!(last["hosts"][0]["accounts"].as_array().unwrap().len(), 1);
+
+    let gate = home.join("block-auth-status");
+    std::fs::write(&gate, "").unwrap();
+    std::fs::write(&status, auth_status(&["alice", "bob"])).unwrap();
+    last["state_refreshing"] = json!(true);
+    assert_eq!(
+        fast_answer(port, &token, "/api/repo-accounts?refresh=1").await,
+        last
+    );
+    wait_until("the account refresh reached gh auth status", || {
+        home.join("auth-status-blocked").exists()
+    })
+    .await;
+    // The CLI cannot finish until every read has answered within its own 100 ms budget.
+    for _ in 0..10 {
+        assert_eq!(fast_answer(port, &token, path).await, last);
+    }
+    std::fs::remove_file(gate).unwrap();
+    let refreshed = settled_state(port, &token, path).await;
+    let changed = event_where(&mut events, |e| e["type"] == "repo-accounts").await;
+    assert_eq!(changed["accounts"], refreshed);
+    assert_eq!(refreshed["hosts"][0]["accounts"][1]["login"], "bob");
+    assert_eq!(fixture.gh_calls("auth status --json hosts"), 2);
+    child.kill().await.unwrap();
+}
+
 /// `GET /api/start` answers within 100 ms from Get started's last steps while sharing a folder
 /// (a change to the checklist) starts a refresh whose `gh auth status` takes 2 s, without
 /// waiting for the steps to go stale; the refresh's steps then replace them, with the folder
@@ -41275,8 +41394,9 @@ fn lazy_lists_cases(section: &str) {
 /// reading /api/feed. A stream the agent opens again with an `opened` no newer than what the
 /// page heard reads nothing again but the private chat's catch-up; one opened after events
 /// the page missed reads the state again once, and each other endpoint once in that load. The
-/// feed's Show more reads the page before the newest once and puts it above
-/// (tests/load-once.test.cjs, run in node).
+/// feed's Show more reads the page before the newest once and puts it above. Settings reads
+/// each endpoint once across sections, by address or as search results come into view, and
+/// revalidates the combined plan settings by ETag (#3536, tests/load-once.test.cjs).
 #[test]
 fn the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/load-once.test.cjs");
@@ -41324,12 +41444,13 @@ const STRICT_LOAD_BUDGET: &str = "PROOFKIN_STRICT_LOAD_BUDGET";
 
 /// Holds the first view of a boss on the performance fixture at `scale` to its budget (#3182):
 /// the whole page, loaded against it as a browser loads it (tests/load-budget.test.cjs), sends
-/// at most 15 requests reading at most 300,000 bytes, no endpoint twice. It then checks each
-/// card's first read and the single detail reads on open (#3505). Another boss on the same
+/// at most 15 requests reading at most 300,000 bytes, no endpoint twice. On this warm agent
+/// it checks the Settings sections' requests and time to quiet (#3536), then each card's first
+/// read and the single detail reads on open (#3505). Another boss on the same
 /// fixture, just started, answers only the first view's GETs, each in turn, within
 /// [`LOAD_BUDGET`] in all with [`STRICT_LOAD_BUDGET`] set, else
 /// within [`LOAD_BUDGET_CEILING`]. Prints what it measured.
-async fn first_view_keeps_its_budget(scale: u32) {
+async fn first_view_and_settings_keep_their_budgets(scale: u32) {
     let _timed = TIMED.lock().await;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let (_home, agent, port, token) = budget_boss(scale).await;
@@ -41402,18 +41523,20 @@ async fn first_view_keeps_its_budget(scale: u32) {
 /// requests, 50 stand-in messages, 200 runs and a Lead session of 200 messages), the page's
 /// first view sends at most 15 requests reading at most 300,000 bytes, and a boss just started
 /// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
+/// Settings opens in at most 8 requests and each section settles in 400 ms (10 s in the suite).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_view_keeps_its_load_budget_at_todays_volume() {
-    first_view_keeps_its_budget(1).await;
+    first_view_and_settings_keep_their_budgets(1).await;
 }
 
 /// Issues #3182, #3505: at ten times today's volume (500 finished tasks, 1,000 Inbox requests, 500
 /// stand-in messages, 2,000 runs and a Lead session of 2,000 messages), the page's first view
 /// still sends at most 15 requests reading at most 300,000 bytes, and a boss just started
 /// answers its GETs within 1.5 s in all (in CI's `latency` job; 10 s in the suite).
+/// The same Settings request and time budgets hold at this volume too (#3536).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
-    first_view_keeps_its_budget(10).await;
+    first_view_and_settings_keep_their_budgets(10).await;
 }
 
 /// Issue #3182: while the Tasks pane is collapsed, the page's refreshes read none of its Inbox,

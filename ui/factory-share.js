@@ -846,6 +846,7 @@ async function openFactoryCatalog() {
 let factoryCatalogTimer = null;
 function onFactoryCatalogEvent() {
   clearTimeout(factoryCatalogTimer);
+  if (!$("#factory-catalog-dialog").open && typeof settingsDefer === "function" && settingsDefer("catalog")) return;
   factoryCatalogTimer = setTimeout(() => loadFactoryCatalog().catch(() => {}), 250);
 }
 
