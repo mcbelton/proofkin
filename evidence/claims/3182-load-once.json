@@ -25,7 +25,7 @@
     {
       "id": "UI-SETTINGS-SECTION-READS",
       "area": "web ui",
-      "claim": "Settings reads only the addressed section, starting with This agent at #settings. Search results load as their sections scroll into view. Navigating between sections shares pending and completed reads, including skills, history and stand-in settings. The plan settings and limits use one GET with ETag revalidation on later visits, and saving automatic resume through its own endpoint updates the cached value. A change during a pending read is not lost. Hidden plan controls wait for their section or a task that needs them, and redrawing unchanged GitHub rows doesn't reread branch status, accounts or Inbox preferences (#3536).",
+      "claim": "Settings reads only the addressed section, starting with This agent at #settings. Search results load as their sections scroll into view. Navigating between sections shares pending and completed reads, including skills, history and stand-in settings. The plan settings and limits use one GET with ETag revalidation on later visits, and saving automatic resume through its own endpoint updates the cached value. A change during a pending read is not lost, and a save that finished before the read was tried again doesn't undo a newer change. Hidden plan controls wait for their section or a task that needs them, and redrawing unchanged GitHub rows doesn't reread branch status, accounts or Inbox preferences, but a newly linked repository rereads Inbox preferences and the 5-minute refresh rereads branch status (#3536).",
       "tests": [
         "ui::the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages"
       ]

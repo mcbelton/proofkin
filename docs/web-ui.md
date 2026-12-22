@@ -2789,8 +2789,11 @@ that is hidden, and reads long lists a page at a time:
   live updates still refresh changed settings. The plan switches and agent limits share
   `GET /api/plans/settings`, checked against its ETag on later reads. Saving still uses
   the individual setting's endpoint. The GitHub card's Inbox settings (`GET /api/inbox/repos`)
-  and task branch status reads wait for the card. The main page already reads GitHub,
-  Tracker, Work IQ and digital workers for its own controls.
+  and task branch status reads wait for the card. They are read again when a repository is
+  linked, unlinked or connected to another account, and the branch status again every
+  5 minutes and on reconnect, since no event says a pull request opened, closed or merged.
+  The main page already reads GitHub, Tracker, Work IQ and digital workers for its own
+  controls.
 - **Get started waits for the agent.** An agent just started answers `/api/start` before it
   has worked its steps out. The page then reads them again when the agent's `start` event says
   they are ready, or after 5 seconds if that event came before the page's stream opened, not

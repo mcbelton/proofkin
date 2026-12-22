@@ -1,14 +1,16 @@
 // ---------- plan settings ----------
 /** All the controls share one read. Keep writes in the working copy, not the original
- * snapshot readKept needs if the agent answers 304. A late read mustn't undo a save. */
+ * snapshot readKept needs if the agent answers 304. A late read mustn't undo a save, and a
+ * save its read already holds mustn't undo a newer change: each try keeps only the saves that
+ * finish while it is on its way. */
 async function planSnapshot() {
   if (planSnapshot.pending) return planSnapshot.pending;
-  const saved = {};
-  planSnapshot.saved = saved;
   planSnapshot.pending = (async () => {
     let answer;
+    let saved;
     do {
       planSnapshot.changed = false;
+      planSnapshot.saved = saved = {};
       answer = await readKept("/api/plans/settings");
     } while (planSnapshot.changed);
     planSnapshot.values = { ...answer, ...saved };

@@ -22,8 +22,12 @@ async function loadRepoAccounts() {
 }
 
 function showRepoAccounts(info) {
+  const before = repoSettings.info;
   repoSettings.error = info.error ?? null;
   if (!repoSettings.error) repoSettings.info = info.state_at_ms === null ? null : info;
+  // A repository connected to an account, or no longer, changes the ones with Inbox settings.
+  const after = repoSettings.info;
+  if (before && after && JSON.stringify(before.repos) !== JSON.stringify(after.repos)) inboxReposStale();
   renderRepoAccounts();
   renderRepoTrackers();
   renderGithubEvents();

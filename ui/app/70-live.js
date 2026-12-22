@@ -447,7 +447,7 @@ function connectEvents() {
     loadState().catch((err) => toast(err.message, "error"));
     Promise.resolve(liveSkills()).catch(() => {});
     // GitHub and Tracker load on their events, which a closed stream (a hidden tab) misses.
-    onGithubEvent();
+    onGithubEvent(true);
     onTrackerEvent();
   };
   // A new stream's first open (the first, one after the tab was hidden, the agent's reopen)
@@ -624,7 +624,7 @@ function refreshSlowPanels() {
   if (!token || authLost || document.hidden) return;
   if (sectionShows($("#health"))) Promise.resolve(liveOps()).catch(() => {});
   if (sectionShows($("#machine-invites"))) loadInvites();
-  onGithubEvent();
+  onGithubEvent(true);
   onTrackerEvent();
   settingRead("accounts", loadRepoAccounts);
   if (typeof loadTunnel === "function") settingRead("tunnel", loadTunnel);

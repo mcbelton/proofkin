@@ -199,6 +199,24 @@ async function settingsReads() {
   assert.equal($("#plan-merge-state").textContent, "Off");
   assert.equal($("#plan-merge-error").textContent, "");
 
+  // No event says a pull request opened, closed or merged: the slow refresh reads the branches'
+  // status again, though their rows are the same.
+  const slow = requests.length;
+  context.refreshSlowPanels();
+  await settle(40);
+  assert.ok(gets(slow).includes(branches), `the slow refresh reads ${branches}: ${gets(slow).join(", ")}`);
+
+  // A repository linked since the section showed gets its Inbox settings.
+  const web = { name: "web", slug: "ada/web", host: "github.com", branch: "main", branches: [] };
+  answer("GET /api/github", {
+    account: { user: "ada", host: "github.com" }, serving: true, accounts: [],
+    repos: [{ name: "app", slug: "ada/app", host: "github.com", branch: "main",
+      branches: [{ name: "p2p/test", unix: 1, subject: "A change" }] }, web],
+  });
+  answer("GET /api/inbox/repos", { repos: [{ name: "github.com/ada/web", host: "github.com", slug: "ada/web", connected: true, on: true }] });
+  await expectReads(() => event("github"), ["/api/github", "/api/inbox/repos"]);
+  assert.ok($('#github [data-inbox-settings="github.com/ada/web"]'), "the new repository's Inbox settings show");
+
   // A change announced while the combined GET is pending must not be swallowed by it.
   let version = 1;
   answer(`GET ${plans}`, () => new Versioned(200, {
@@ -206,6 +224,21 @@ async function settingsReads() {
   }, `W/"settings-${version}"`));
   await expectReads(() => { event("limits"); event("limits"); }, [plans, plans]);
   assert.equal($("#plan-merge-state").textContent, "On");
+
+  // A save that finished before the read is tried again is in that try's answer: a change made
+  // elsewhere after it wins.
+  let release;
+  let tries = 0;
+  const owner = (n) => new Versioned(200, { ...body, merge: { mode: "owner" } }, `W/"settings-${n}"`);
+  answer(`GET ${plans}`, () => (++tries === 1 ? new Promise((resolve) => { release = () => resolve(owner(10)); }) : owner(11)));
+  answer("PUT /api/plans/merge", (sent) => sent);
+  await expectReads(() => event("limits"), [plans]);
+  await context.savePlanSetting("/api/plans/merge", { method: "PUT", body: JSON.stringify({ mode: "auto" }) });
+  event("limits");
+  release();
+  await settle(40);
+  assert.equal(tries, 2);
+  assert.equal($("#plan-merge-state").textContent, "Off");
 
   // Visiting the plan controls doesn't make them a permanent dependency of other sections.
   await open("#settings/workers", ["/api/factory/agents", "/api/factory/catalog", "/api/skills"]);

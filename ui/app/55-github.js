@@ -2,8 +2,10 @@
 let github = null;
 /// A `github` event: what the agent found of the GitHub CLI's accounts or the task branches
 /// changed (#3180), so the card loads again once it was ever asked for, even while that first
-/// answer is on its way.
-function onGithubEvent() {
+/// answer is on its way. With `fresh` (the slow refresh, a reconnect), the task branches' status
+/// is read again too: no event says a pull request opened, closed or merged.
+function onGithubEvent(fresh = false) {
+  if (fresh) loadGithub.fresh = true;
   if (loadGithub.asks) loadGithub().catch(() => {});
 }
 
@@ -15,10 +17,17 @@ async function loadGithub() {
   if (ask < (loadGithub.shown || 0)) return;
   loadGithub.shown = ask;
   github = answer;
+  const fresh = loadGithub.fresh;
+  loadGithub.fresh = false;
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
   const previous = loadGithub.branches;
   loadGithub.branches = [];
+  // A repository linked or unlinked changes which ones have Inbox settings (#2192). With no
+  // Settings page to share its visit's read, each draw reads them.
+  const linked = JSON.stringify((github.repos ?? []).map((r) => `${r.host}/${r.slug}`));
+  if (linked !== loadGithub.linked || typeof settingsPage === "undefined") inboxReposStale(true);
+  loadGithub.linked = linked;
   const box = $("#github");
   box.replaceChildren();
   const signedIn = github.account && (github.account.user || github.account.owner);
@@ -104,12 +113,24 @@ async function loadGithub() {
     const prior = new Map(previous?.map(({ repo }) => [repo.name, repo]));
     for (const { repo } of loadGithub.branches) {
       const path = branchPath(repo);
-      if (settingsPage.reads.has(path) && JSON.stringify(prior.get(repo.name)) !== JSON.stringify(repo)) {
+      if (settingsPage.reads.has(path) && (fresh || JSON.stringify(prior.get(repo.name)) !== JSON.stringify(repo))) {
         settingsPage.reads.delete(path);
       }
     }
     settingRead("branches", loadGithubBranches);
   }
+}
+
+/** The repositories' Inbox settings (ui/inbox.js) are stale: their connections changed. Settings
+ * reads them again if its visit read them, now if they show, else once they do. With no Settings
+ * page, `now` reads them at once. */
+function inboxReposStale(now = false) {
+  if (typeof loadInboxRepos !== "function") return;
+  if (typeof settingsPage === "undefined") {
+    if (now) loadInboxRepos().catch(() => {});
+    return;
+  }
+  if (settingsPage.reads.has("inbox-repos")) settingRead("inbox-repos", loadInboxRepos);
 }
 
 function branchPath(repo) {

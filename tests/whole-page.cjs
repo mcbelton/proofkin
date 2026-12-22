@@ -435,7 +435,9 @@ async function answerOf(url, options, record) {
     if (method !== "GET") return response(500, { error: `the test's agent has no answer for ${key}` });
     return response(404, { error: `nothing at ${key}` });
   }
-  const answered = typeof value === "function" ? value(sent, { path: p, headers: options.headers ?? {} }) : value;
+  let answered = typeof value === "function" ? value(sent, { path: p, headers: options.headers ?? {} }) : value;
+  // An answer can wait, as a slow agent's does, until the test says what it is.
+  if (typeof answered?.then === "function") answered = await answered;
   if (answered instanceof Versioned) return response(answered.status, answered.body, answered.etag);
   return response(answered?.status ?? 200, answered?.status ? answered.body : answered);
 }
