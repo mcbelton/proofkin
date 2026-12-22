@@ -86,19 +86,26 @@ function compare(before, heldBefore, after, except) {
   assert.deepEqual(live.redrawn, [], "only the changed request's row is drawn again");
   assert.ok(live.kept.length >= first.size - 2, `the other rows keep their elements: ${live.kept.length} of ${first.size}`);
 
-  // Show more draws the next page; the rows drawn before keep theirs.
+  // Show more draws the next page; the rows drawn before keep theirs. Every group the list holds
+  // is open, as the owner opened it: one open by itself, as it holds at most three, would fold
+  // as the next page adds to it, and a folded group draws none of its rows (#3184).
   assert.ok(!$("#inbox-more").hidden, "Show more offers the next page");
-  const heldShown = new Map([...changed.keys()].map((id) => [id, held(id)]));
+  page("for (const g of inboxGroups(inboxState.info.requests)) inboxState.groupsOpen.set(g.key, true); renderInbox()");
+  await idle();
+  noErrors("the groups opened");
+  const opened = rows();
+  assert.ok(opened.size >= changed.size, `the groups opened draw their rows: ${changed.size} then ${opened.size}`);
+  const heldShown = new Map([...opened.keys()].map((id) => [id, held(id)]));
   $("#inbox-more-show").click();
   await idle();
   noErrors("Show more");
   const grown = rows();
   const read = page("inboxState.info.requests.length");
-  assert.ok(grown.size > changed.size && grown.size <= read && read < info.total,
-    `Show more draws a page more of what it read, not all: ${changed.size} then ${grown.size} of ${read} read, ${info.total} in all`);
-  const paged = compare(changed, heldShown, grown, new Set([selected()]));
+  assert.ok(grown.size > opened.size && grown.size <= read && read < info.total,
+    `Show more draws a page more of what it read, not all: ${opened.size} then ${grown.size} of ${read} read, ${info.total} in all`);
+  const paged = compare(opened, heldShown, grown, new Set([selected()]));
   assert.deepEqual(paged.redrawn, [], "Show more draws no row already drawn again");
-  assert.ok(paged.kept.length >= changed.size - 2, `the rows drawn keep their elements: ${paged.kept.length} of ${changed.size}`);
+  assert.ok(paged.kept.length >= opened.size - 2, `the rows drawn keep their elements: ${paged.kept.length} of ${opened.size}`);
 
   console.log(`ok: ${first.size} of ${info.total} requests drawn; a live change drew 1 row again, kept ${live.kept.length}; Show more drew ${grown.size}, kept ${paged.kept.length}`);
   finished = true;
