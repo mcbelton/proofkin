@@ -1220,7 +1220,8 @@ shown. Changing views (each `#settings/...` page, for example) doesn't ask for i
 of its own, like **Settings**, and is no longer a section of the **Tasks** pane.
 
 - **Addresses.** `#inbox` opens it, and `#inbox/<request id>` opens one request in its
-  reading pane. Reach it from the pane tabs, from the **Tasks** pane's head, or from **Needs
+  reading pane, opening the fold it is in (Snoozed, Ignored or Archived) if it is in one. Reach
+  it from the pane tabs, from the **Tasks** pane's head, or from **Needs
   you**, where a request's link goes to its address. Both addresses work at any width.
 - **Layout.** On a wide screen the list sits beside the reading pane. On a phone, one shows at
   a time: a request opens over the list, and going back returns to the list where it was.

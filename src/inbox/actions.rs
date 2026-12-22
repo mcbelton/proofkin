@@ -87,6 +87,7 @@ pub mod status_question;
 #[cfg(test)]
 mod tests;
 pub mod undo;
+pub mod working;
 
 pub use act::{Acting, Action, Change, Draft, ItemText, Made, Planner, Started};
 pub use assigned_work::AssignedWork;
@@ -105,10 +106,12 @@ use crate::inbox::Request;
 use crate::profile::Profile;
 
 /// The requests of `requests` a handler still works on at `now`, in seconds since the Unix
-/// epoch, each with why it isn't deleted (#3523): a follow follows it still; a proposal of a
-/// run on it waits for the owner's sign-off, or is being made or undone; or a pull request
-/// review or a repository question's answer runs for it. A practice draft waiting for a grade
-/// doesn't count: it goes with the request (see [`forget`]). It reads only `profile`'s files.
+/// epoch, each with why it isn't deleted (#3523): a handler's run on it is under way (see
+/// [`working`]); a follow follows it still; a proposal of a run on it waits for the owner's
+/// sign-off, or is being made or undone; or a pull request review or a repository question's
+/// answer runs for it. A practice draft waiting for a grade doesn't count: it goes with the
+/// request (see [`forget`]). It reads only `profile`'s files; a delete calls it under the
+/// requests' lock, so that no run starts on them meanwhile.
 pub fn at_work(
     profile: &Profile,
     requests: &[&Request],
@@ -129,7 +132,12 @@ pub fn at_work(
                 .flat_map(|run| run.proposals.iter().map(move |p| (run, p)))
                 .find(|(_, p)| p.acted.as_ref().is_some_and(|a| a.status == status))
         };
-        let why = if let Some(follow) = follow {
+        let why = if let Some(mark) = working::of(profile, &request.id, now) {
+            Some(format!(
+                "the {} handler runs on it now: try again once its run ends",
+                mark.handler
+            ))
+        } else if let Some(follow) = follow {
             Some(format!(
                 "the {} handler's follow still follows {}: stop the follow first",
                 follow.handler,
@@ -152,7 +160,7 @@ pub fn at_work(
             ))
         } else {
             pr_review::task::running(profile, request, now)
-                .or_else(|| repo_question::answer::waiting(profile, request, now))
+                .or_else(|| repo_question::answer::running(profile, &request.id, now))
         };
         if let Some(why) = why {
             at_work.insert(request.id.clone(), why);

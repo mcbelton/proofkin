@@ -333,6 +333,8 @@ const INBOX_GROUP_FOLDED_OVER = 3;
  * until there's new activity on the request. A delete takes {"state"} in place of the IDs to
  * delete every request of that state: "ignored", "done_elsewhere" or "archived". */
 const INBOX_BULK_PATH = "/api/inbox/bulk";
+// The most requests one bulk call takes by their IDs (src/ui/inbox.rs's MAX_BULK).
+const INBOX_BULK_MAX = 1000;
 
 /** How many rows or groups the list shows at first, and how many more each Show more adds
  * (#2893). */
@@ -721,15 +723,20 @@ async function loadInboxAsked() {
   inboxState.runsRead = true;
   inboxState.askedError = "";
   const gone = (inboxState.askedGone ??= new Set());
-  const wanted = [...new Set(inboxState.runs.filter(inboxRunWaits).map((run) => run.request))]
-    .filter((id) => !gone.has(id)).sort();
+  // Each request a run waits on, those the agent no longer had too: one brought back elsewhere
+  // moves the count of those waiting, and is read again then.
+  const wanted = [...new Set(inboxState.runs.filter(inboxRunWaits).map((run) => run.request))].sort();
+  for (const id of [...gone]) if (!wanted.includes(id)) gone.delete(id);
   const waiting = typeof state === "object" ? state?.inboxCounts?.needs_you ?? null : null;
   const key = JSON.stringify([wanted, waiting]);
   if (key !== inboxState.askedKey) {
     const items = wanted.length ? await inboxReadRequests(wanted, gone) : [];
     if (seq !== inboxState.askedSeq) return;
+    for (const r of items) gone.delete(r.id);
     inboxState.asked = new Map(items.map((r) => [r.id, r]));
-    inboxState.askedKey = key;
+    // One whose read failed for another reason is read again at the next look.
+    const settled = wanted.every((id) => gone.has(id) || inboxState.asked.has(id));
+    inboxState.askedKey = settled ? key : null;
   }
   inboxState.askedRead = true;
   redraw();
@@ -825,6 +832,8 @@ async function loadInbox({ live = false, retry = false } = {}) {
     inboxState.available = true;
     inboxState.error = "";
     const answer = inboxWithSnoozed(inbox.value);
+    // A request the agent lists again was brought back, here or elsewhere (#3523).
+    for (const r of answer?.requests ?? []) inboxState.askedGone?.delete(r.id);
     const held = live && inboxState.info && inboxCalmHeld();
     if (held) inboxState.pending = answer;
     else inboxApply(answer);
@@ -1095,8 +1104,12 @@ function renderInbox() {
   shelf.hidden = !archived.length;
   shelf.open = inboxState.archivedOpen && archived.length > 0;
   $("#inbox-archived-summary").textContent = `Archived (${archived.length})`;
-  $("#inbox-archived-list").replaceChildren(...archived.map((r) => inboxRow(r)));
-  inboxDrawDeleteAll({ ignored: ignored.length, archived: archived.length, done_elsewhere: open.filter((r) => r.state === "done_elsewhere").length });
+  $("#inbox-archived-list").replaceChildren(...archived.map((r) => inboxRow(r, true)));
+  inboxDrawDeleteAll({
+    ignored: together ? open.filter((r) => r.state === "ignored").length : ignored.length,
+    archived: archived.length,
+    done_elsewhere: open.filter((r) => r.state === "done_elsewhere").length,
+  }, together);
   // A filter that hides a checked request unchecks it (#2893).
   inboxState.filteredOut = view ? Math.max(0, whole - (view.total ?? requests.length)) : requests.length - sorted.length;
   inboxSyncSelection();
@@ -1358,8 +1371,9 @@ function inboxHold(button, held, busy = false) {
 /** Request `r`'s row, compact (#2893): one button that selects it, saying what it is about, why
  * it is the owner's (its reason chip), how many hidden characters its text holds, where and when
  * it was asked and in how many messages, and its state or, done elsewhere, its outcome; then,
- * while it is selected, its reading pane (see inboxReading). A row of the list (`pickable`, not
- * a fold's) has a checkbox before it, for the bulk actions (see inboxSyncSelection). */
+ * while it is selected, its reading pane (see inboxReading). A row of the list or the Archived
+ * fold (`pickable`, #3523; not another fold's) has a checkbox before it, for the bulk actions
+ * (see inboxSyncSelection). */
 function inboxRow(r, pickable = false) {
   const id = `inbox-${r.id}`;
   const look = inboxSnoozed(r) ? INBOX_STATES.snoozed : INBOX_STATES[r.state] ?? INBOX_STATES.new;
@@ -1706,7 +1720,7 @@ function inboxSnoozeGroup(g, opener) {
 function inboxSnoozeChecked(opener) {
   if (inboxState.bulkBusy || buttonBusy(opener)) return;
   inboxSyncSelection();
-  const ids = inboxListIds().shown.filter((id) => inboxState.checked.has(id));
+  const ids = inboxPickableIds().shown.filter((id) => inboxState.checked.has(id) && inboxBulkFits("snooze", id));
   if (!ids.length) return;
   inboxOpenSnooze({
     ids, what: `${ids.length} ${ids.length === 1 ? "request" : "requests"}`, at: inboxListAt((li) => inboxHolds(li, ids[0])),
@@ -1772,7 +1786,7 @@ async function submitInboxSnooze(e) {
     // Only those still checked and shown: a live update may have hidden or unchecked some while
     // the dialog was open, as inboxBulkAct rechecks after its confirmation.
     inboxSyncSelection();
-    const still = new Set(inboxListIds().shown.filter((id) => inboxState.checked.has(id)));
+    const still = new Set(inboxPickableIds().shown.filter((id) => inboxState.checked.has(id)));
     const ids = target.ids.filter((id) => still.has(id));
     if (!ids.length) {
       $("#inbox-snooze-error").textContent = "None of these requests is selected and shown any more: nothing was snoozed.";
@@ -1913,11 +1927,13 @@ const INBOX_BULK_WORDS = {
     failed: "Couldn't have them triaged again", did: (what) => `Asked to triage ${what} again`,
   },
   archive: { busy: "Archiving…", ok: "archived", refused: "not archived", failed: "Couldn't archive them", did: (what) => `Archived ${what}` },
+  unarchive: { busy: "Unarchiving…", ok: "unarchived", refused: "not unarchived", failed: "Couldn't unarchive them", did: (what) => `Unarchived ${what}` },
   delete: { busy: "Deleting…", ok: "deleted", refused: "not deleted", failed: "Couldn't delete them", did: (what) => `Deleted ${what}` },
 };
 
-/** The action that undoes each bulk action the bar's Undo undoes (#2893, #3523). */
-const INBOX_BULK_UNDO = { ignore: "unignore", archive: "unarchive", delete: "undelete" };
+/** The action that undoes each bulk action the bar's Undo undoes (#2893, #3523). A bulk delete's
+ * Undo isn't the bar's: it stays above the list, as each delete's does (inboxOfferDeleteUndo). */
+const INBOX_BULK_UNDO = { ignore: "unignore", archive: "unarchive", unarchive: "archive" };
 
 /** What hides a row of the list as the Inbox's find bar (ui/pane-find.js, #3523) does, by its
  * text and its record: a test of a row's <li>, or null while the find finds nothing or the page
@@ -1943,6 +1959,28 @@ function inboxListIds() {
   };
 }
 
+/** The ids of the rows the bulk actions check (#2893, #3523), as { all, shown }: the list's (see
+ * inboxListIds), then the Archived fold's while it is open. */
+function inboxPickableIds() {
+  const list = inboxListIds();
+  const shelf = $("#inbox-archived");
+  if (!shelf || shelf.hidden || !shelf.open) return list;
+  const archived = inboxArchivedIds();
+  return { all: [...list.all, ...archived], shown: [...list.shown, ...archived] };
+}
+
+/** The ids of the Archived fold's rows (#3523). */
+function inboxArchivedIds() {
+  return [...($("#inbox-archived-list")?.querySelectorAll("li[data-request]") ?? [])].map((li) => li.dataset.request);
+}
+
+/** Whether bulk `action` applies to request `id` (#3523): Unarchive to an archived one, Delete
+ * to any, the others to one not archived. */
+function inboxBulkFits(action, id) {
+  if (action === "delete") return true;
+  return (action === "unarchive") === inboxArchivedIds().includes(id);
+}
+
 /** The requests of `shown` (a Set of ids) checkbox `box` checks: its row's, or its group's. */
 function inboxPickIds(box, shown) {
   const row = box.dataset.pickRow;
@@ -1952,17 +1990,20 @@ function inboxPickIds(box, shown) {
   return ids.filter((id) => shown.has(id));
 }
 
-/** Keeps only the requests the list shows checked (#2893): a filter or the find that hides a
- * checked one unchecks it, as does a request gone from the list. Then sets each checkbox (a
- * group's is checked when all of its shown requests are, mixed when some are) and draws the bulk
- * bar: "Ignore 4 requests", "Triage 4 again", and "4 of 12 shown selected · 3 hidden by
- * filters" (those the toolbar's filters and the find hide). The bar shows while a request is
- * checked, a bulk action runs, or what the last one did shows. */
+/** Keeps only the requests the list or the open Archived fold shows checked (#2893, #3523): a
+ * filter or the find that hides a checked one unchecks it, as does a request gone from the list
+ * or a closed fold. Then sets each checkbox (a group's is checked when all of its shown requests
+ * are, mixed when some are) and draws the bulk bar: "Ignore 4 requests", "Triage 4 again", and
+ * "4 of 12 shown selected · 3 hidden by filters" (those the toolbar's filters and the find hide).
+ * Each action names how many of the checked requests it applies to (see inboxBulkFits), and
+ * shows only while it applies to some. The bar shows while a request is checked, a bulk action
+ * runs, or what the last one did shows. */
 function inboxSyncSelection() {
-  const { all, shown } = inboxListIds();
+  const { all, shown } = inboxPickableIds();
   const showing = new Set(shown);
   for (const id of [...inboxState.checked]) if (!showing.has(id)) inboxState.checked.delete(id);
-  for (const box of $("#inbox-list")?.querySelectorAll(".inbox-pick") ?? []) {
+  const boxes = [$("#inbox-list"), $("#inbox-archived-list")].flatMap((list) => [...(list?.querySelectorAll(".inbox-pick") ?? [])]);
+  for (const box of boxes) {
     const ids = inboxPickIds(box, showing);
     const checked = ids.filter((id) => inboxState.checked.has(id)).length;
     box.checked = checked > 0 && checked === ids.length;
@@ -1976,17 +2017,20 @@ function inboxSyncSelection() {
   const hidden = inboxState.filteredOut + all.length - shown.length;
   $("#inbox-bulk-count").textContent = n
     ? `${n} of ${shown.length} shown selected${hidden ? ` · ${hidden} hidden by filters` : ""}` : "";
-  const plural = n === 1 ? "request" : "requests";
+  const shelved = new Set(inboxArchivedIds());
+  const a = [...inboxState.checked].filter((id) => shelved.has(id)).length;
+  const these = (m) => `${m} ${m === 1 ? "request" : "requests"}`;
   const buttons = {
-    snooze: [$("#inbox-bulk-snooze"), `Snooze ${n} ${plural}…`],
-    ignore: [$("#inbox-bulk-ignore"), `Ignore ${n} ${plural}`],
-    triage: [$("#inbox-bulk-triage"), `Triage ${n} again`],
-    archive: [$("#inbox-bulk-archive"), `Archive ${n} ${plural}`],
-    delete: [$("#inbox-bulk-delete"), `Delete ${n} ${plural}`],
+    snooze: [$("#inbox-bulk-snooze"), n - a, `Snooze ${these(n - a)}…`],
+    ignore: [$("#inbox-bulk-ignore"), n - a, `Ignore ${these(n - a)}`],
+    triage: [$("#inbox-bulk-triage"), n - a, `Triage ${n - a} again`],
+    archive: [$("#inbox-bulk-archive"), n - a, `Archive ${these(n - a)}`],
+    unarchive: [$("#inbox-bulk-unarchive"), a, `Unarchive ${these(a)}`],
+    delete: [$("#inbox-bulk-delete"), n, `Delete ${these(n)}`],
   };
-  for (const [action, [button, text]] of Object.entries(buttons)) {
+  for (const [action, [button, count, text]] of Object.entries(buttons)) {
     button.textContent = busy === action ? INBOX_BULK_WORDS[action].busy : text;
-    button.hidden = !n;
+    button.hidden = !count;
     if (busy === action) button.setAttribute("data-busy", "");
     else button.removeAttribute("data-busy");
   }
@@ -2027,7 +2071,7 @@ function inboxDrawBulkDone() {
 /** A checkbox changed (#2893): its row's request, or its group's shown ones, are checked or not,
  * and its row is its list's tab stop. */
 function inboxPickChanged(box) {
-  const ids = inboxPickIds(box, new Set(inboxListIds().shown));
+  const ids = inboxPickIds(box, new Set(inboxPickableIds().shown));
   for (const id of ids) {
     if (box.checked) inboxState.checked.add(id);
     else inboxState.checked.delete(id);
@@ -2037,17 +2081,20 @@ function inboxPickChanged(box) {
   inboxRove();
 }
 
-/** Does `action` ("ignore", "triage", "archive" or "delete") to the checked requests the list
- * shows, and to no other (#2893, #3523): their IDs in one call (INBOX_BULK_PATH), its button
- * saying so meanwhile. Ignoring or deleting more than one asks first, naming how many, as it
- * settles requests the owner may not have opened. Those done are no longer checked; those
- * refused stay checked, and the bar says what became of each, in the agent's words, with an
- * inline Undo for those ignored, archived or deleted. A failed call says why in the bar. Focus
- * on a button gone, once nothing is checked, goes to what it did. */
+/** Does `action` ("ignore", "triage", "archive", "unarchive" or "delete") to the checked
+ * requests the list or the open Archived fold shows that it applies to (see inboxBulkFits), and
+ * to no other (#2893, #3523): their IDs in one call (INBOX_BULK_PATH), its button saying so
+ * meanwhile. Ignoring or deleting more than one asks first, naming how many, as it settles
+ * requests the owner may not have opened. Those done are no longer checked; those refused stay
+ * checked, and the bar says what became of each, in the agent's words, with an inline Undo for
+ * those ignored, archived or unarchived; those deleted have theirs above the list, focused,
+ * which lasts its whole window whatever the bar does next. A failed call says why in the bar.
+ * Focus on a button gone, once nothing is checked, goes to what it did. */
 async function inboxBulkAct(action) {
   if (inboxState.bulkBusy) return;
   inboxSyncSelection();
-  let ids = inboxListIds().shown.filter((id) => inboxState.checked.has(id));
+  const picked = () => inboxPickableIds().shown.filter((id) => inboxState.checked.has(id) && inboxBulkFits(action, id));
+  let ids = picked();
   if (!ids.length) return;
   const ask = {
     ignore: {
@@ -2069,7 +2116,7 @@ async function inboxBulkAct(action) {
     if (!yes || inboxState.bulkBusy) return;
     // Only those still checked and shown once the owner said so.
     inboxSyncSelection();
-    const still = new Set(inboxListIds().shown.filter((id) => inboxState.checked.has(id)));
+    const still = new Set(picked());
     ids = ids.filter((id) => still.has(id));
     if (!ids.length) return;
   }
@@ -2101,7 +2148,15 @@ async function inboxBulkAct(action) {
   if (results) {
     inboxState.bulkDone = { action, results: results.map((x) => ({ ...x, headline: headlines.get(x.id) ?? x.id })) };
     inboxDrawBulkDone();
-    if (done.length && INBOX_BULK_UNDO[action]) inboxOfferBulkUndo(action, done);
+    if (done.length && action === "delete") {
+      // Its Undo lasts its whole window, whatever the bar does next.
+      const said = inboxState.bulkDone;
+      inboxOfferDeleteUndo(done, INBOX_BULK_WORDS.delete.did(`${done.length} ${done.length === 1 ? "request" : "requests"}`), () => {
+        if (inboxState.bulkDone !== said) return;
+        inboxState.bulkDone = null;
+        inboxDrawBulkDone();
+      });
+    } else if (done.length && INBOX_BULK_UNDO[action]) inboxOfferBulkUndo(action, done);
     await loadInbox();
   }
   const pressed = document.activeElement;
@@ -2109,11 +2164,11 @@ async function inboxBulkAct(action) {
   if (pressed?.hidden && $("#inbox-bulk").contains(pressed)) $("#inbox-bulk-said").focus();
 }
 
-/** The bar's inline Undo of a bulk Ignore, Archive or Delete (`action`, #2893, #3523), while it
- * says what it did, for as long as the agent keeps a delete undoable: stops ignoring, unarchives
- * or brings back the requests `ids` it did, in one call (INBOX_BULK_PATH). Those the agent
- * refused stay in it, and its error names them, in the agent's words. Done, the bar says nothing
- * more of it, and focus goes to the first of them back in the list. */
+/** The bar's inline Undo of a bulk Ignore or Archive (`action`, #2893, #3523), while it says
+ * what it did: stops ignoring or unarchives the requests `ids` it did, in one call
+ * (INBOX_BULK_PATH). Those the agent refused stay in it, and its error names them, in the agent's
+ * words. Done, the bar says nothing more of it, and focus goes to the first of them back in the
+ * list. */
 function inboxOfferBulkUndo(action, ids) {
   const all = [...ids];
   let left = [...ids];
@@ -2125,7 +2180,6 @@ function inboxOfferBulkUndo(action, ids) {
     restore: async () => {
       const results = await inboxBulk(INBOX_BULK_UNDO[action], left);
       const refused = results.filter((x) => !x.ok);
-      if (action === "delete") inboxBringBack(results.filter((x) => x.ok).map((x) => x.id));
       left = refused.map((x) => x.id);
       await loadInbox();
       if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
@@ -2356,8 +2410,8 @@ function inboxSelect(id) {
 }
 
 /** Selects request `id` and shows its row, whatever hid it (#2619): one waiting for "N new –
- * show" is drawn, the toolbar's filters and the find are cleared when they hide it, and its
- * folded group shows its rows. */
+ * show" is drawn, the toolbar's filters and the find are cleared when they hide it, its folded
+ * group shows its rows, and the fold it is in (Snoozed, Ignored or Archived, #3523) opens. */
 function inboxReveal(id) {
   inboxState.seen?.add(id);
   inboxSelect(id);
@@ -2372,6 +2426,12 @@ function inboxReveal(id) {
   if (rows?.hidden) {
     rows.closest("li[data-group]")?.querySelector(".inbox-group-toggle")?.click();
     inboxSelect(id);
+  }
+  const fold = inboxFolds().find(([f, list]) => !f.open && list.querySelector(`[data-request="${id}"]`))?.[0];
+  const open = { "inbox-snoozed": "snoozedOpen", "inbox-ignored": "ignoredOpen", "inbox-archived": "archivedOpen" }[fold?.id];
+  if (open) {
+    inboxState[open] = true;
+    renderInbox();
   }
 }
 
@@ -2660,16 +2720,26 @@ function inboxBringBack(ids) {
 /** The inline Undo above the list of a delete (#3523), "<what>: Undo brings it back for N
  * minutes", for as long as the agent keeps them (its undo_ms): brings back requests `ids` in one
  * call (INBOX_BULK_PATH). Those the agent refused stay in it, and its error names them, in the
- * agent's words. Done, focus goes to the first of them back in the list. Returns its Undo
- * button. */
-function inboxOfferDeleteUndo(ids, what) {
+ * agent's words. Done, focus goes to the first of them back in the list, after `undone`, if
+ * given. Returns its Undo button. */
+function inboxOfferDeleteUndo(ids, what, undone = null) {
   const all = [...ids];
   let left = [...ids];
   const host = $("#inbox-deleted-undo");
   const offer = offerUndo({
     key: `inbox-delete:${++inboxState.deleteSeq}`, host, what, ms: inboxUndoMs(),
     restore: async () => {
-      const results = await inboxBulk("undelete", left);
+      // The agent takes INBOX_BULK_MAX at most a call: a Delete all can delete more.
+      const results = [];
+      for (let at = 0; at < left.length; at += INBOX_BULK_MAX) {
+        try {
+          results.push(...await inboxBulk("undelete", left.slice(at, at + INBOX_BULK_MAX)));
+        } catch (err) {
+          if (!results.length) throw err;
+          results.push(...left.slice(at).map((id) => ({ id, ok: false, error: err.message })));
+          break;
+        }
+      }
       const refused = results.filter((x) => !x.ok);
       inboxBringBack(results.filter((x) => x.ok).map((x) => x.id));
       left = refused.map((x) => x.id);
@@ -2678,6 +2748,7 @@ function inboxOfferDeleteUndo(ids, what) {
       if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
     },
     undone: () => {
+      undone?.();
       renderInbox();
       inboxFocusBack(all);
     },
@@ -2690,9 +2761,11 @@ function inboxOfferDeleteUndo(ids, what) {
 
 /** Each Delete all button (#3523), under Ignored, Archived and done elsewhere, names how many it
  * deletes: the agent's count of that view when it gives one (`views`), else those the panel
- * holds (`counts`, by state). The done elsewhere one shows only while there are some. A button
- * busy keeps its words. */
-function inboxDrawDeleteAll(counts) {
+ * holds (`counts`, by state). The done elsewhere one shows only while there are some. While the
+ * Ignored chip lists the ignored ones with the rest (`together`), so that their fold hides, its
+ * Delete all ignored shows under the list instead, while there are some. A button busy keeps its
+ * words. */
+function inboxDrawDeleteAll(counts, together = false) {
   const views = inboxState.info?.views ?? {};
   const words = { ignored: "ignored", archived: "archived", done_elsewhere: "done elsewhere" };
   for (const button of document.querySelectorAll("#inbox-panel [data-delete-state]")) {
@@ -2701,6 +2774,7 @@ function inboxDrawDeleteAll(counts) {
     const n = Number.isFinite(seen) ? seen : counts[state] ?? 0;
     button.dataset.count = String(n);
     if (state === "done_elsewhere") $("#inbox-done-elsewhere").hidden = !n;
+    if (button.id === "inbox-ignored-all-delete") $("#inbox-ignored-all").hidden = !together || !n;
     if (!buttonBusy(button)) button.textContent = `Delete all ${n} ${words[state]}`;
   }
 }
@@ -5993,6 +6067,8 @@ function initInbox() {
   const shelf = $("#inbox-archived");
   shelf.addEventListener("toggle", () => {
     if (!shelf.hidden) inboxState.archivedOpen = shelf.open;
+    // Closed, its checked rows show no more, and are no longer checked.
+    inboxSyncSelection();
     inboxSyncReading();
   });
   for (const [, list] of [[null, $("#inbox-list")], ...inboxFolds()]) {
@@ -6011,6 +6087,7 @@ function initInbox() {
   $("#inbox-bulk-triage").addEventListener("click", () => inboxBulkAct("triage"));
   // Archive and Delete (#3523), and Delete all under Ignored, Archived and done elsewhere.
   $("#inbox-bulk-archive").addEventListener("click", () => inboxBulkAct("archive"));
+  $("#inbox-bulk-unarchive").addEventListener("click", () => inboxBulkAct("unarchive"));
   $("#inbox-bulk-delete").addEventListener("click", () => inboxBulkAct("delete"));
   for (const button of document.querySelectorAll("#inbox-panel [data-delete-state]")) {
     button.addEventListener("click", () => inboxDeleteAll(button.dataset.deleteState, button));

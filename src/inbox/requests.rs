@@ -119,8 +119,9 @@ impl Deleted {
 /// each name its refs that join requests are kept under (see [`Ref::kept_as`]) and of each of
 /// its items' source and ID, never what they say, until the retention period ends. An item
 /// about the same thing that doesn't ask the owner directly is left out, as chatter about an
-/// ignored request joins it unseen, and keeps it longer, as it would keep that request; one
-/// read again is left out too. A new direct ask comes in as a new request, and it goes.
+/// ignored request joins it unseen, and keeps it longer, as it would keep that request, with
+/// the names of what else it is about, hashed; one read again is left out too. A new direct ask
+/// comes in as a new request, and it goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gone {
     pub keys: Vec<String>,
@@ -132,22 +133,40 @@ pub struct Gone {
 impl Gone {
     /// What is kept of `request`.
     fn of(request: &Request) -> Self {
-        let mut keys: Vec<String> = Vec::new();
+        let mut gone = Self {
+            keys: Vec::new(),
+            seen: request.last_seen(),
+        };
         let names = request
             .refs()
             .into_iter()
             .filter(|r| r.joins())
             .flat_map(Ref::kept_as)
             .chain(request.items.iter().map(item_name));
-        for key in names.map(|name| hashed(&name)) {
-            if !keys.contains(&key) {
-                keys.push(key);
+        gone.keep_names(names);
+        gone
+    }
+
+    /// Keeps the names of `names` it doesn't have yet, hashed.
+    fn keep_names(&mut self, names: impl IntoIterator<Item = String>) {
+        for key in names.into_iter().map(|name| hashed(&name)) {
+            if !self.keys.contains(&key) {
+                self.keys.push(key);
             }
         }
-        Self {
-            keys,
-            seen: request.last_seen(),
-        }
+    }
+
+    /// Keeps what it left out of `item`, never what it says: the names its refs that join
+    /// requests are kept under and its source and ID, so that chatter about what it named
+    /// besides stays out too; and when it was seen.
+    fn left_out(&mut self, item: &Item) {
+        let refs = item
+            .refs
+            .iter()
+            .filter(|r| r.joins())
+            .flat_map(Ref::kept_as);
+        self.keep_names(refs.chain(std::iter::once(item_name(item))));
+        self.seen = self.seen.max(item.seen);
     }
 
     /// Whether it has one of `keys`.
@@ -726,7 +745,7 @@ impl Requests {
                 deleted.request.changed();
                 return Added::Deleted;
             } else if let Some(gone) = self.gone.iter_mut().find(|gone| gone.has(&keys)) {
-                gone.seen = gone.seen.max(item.seen);
+                gone.left_out(&item);
                 return Added::Deleted;
             }
             let id = self.new_id();
@@ -1286,17 +1305,20 @@ pub fn delete_in(profile: &Profile, state: State, now: u64) -> Result<Each> {
 }
 
 /// Runs `delete` on `profile`'s requests with those `picked` that a handler's run or a follow
-/// still works on at `now`, and wakes the purge for the Undo windows it starts.
+/// still works on at `now`, and wakes the purge for the Undo windows it starts. It looks under
+/// the requests' lock, under which a handler's run marks its request as it starts (see
+/// [`crate::inbox::actions::working`]), so none starts on one of them meanwhile.
 fn deleting(
     profile: &Profile,
     now: u64,
     picked: impl Fn(&Request) -> bool,
     delete: impl FnOnce(&mut Requests, &AtWork) -> Result<Each>,
 ) -> Result<Each> {
-    let snapshot = Requests::load(profile)?;
-    let picked: Vec<&Request> = snapshot.requests.iter().filter(|r| picked(r)).collect();
-    let at_work = crate::inbox::actions::at_work(profile, &picked, now)?;
-    let each = Requests::update(profile, |requests| delete(requests, &at_work))?;
+    let each = Requests::update(profile, |requests| {
+        let picked: Vec<&Request> = requests.requests.iter().filter(|r| picked(r)).collect();
+        let at_work = crate::inbox::actions::at_work(profile, &picked, now)?;
+        delete(requests, &at_work)
+    })?;
     PURGE.notify_one();
     Ok(each)
 }
@@ -2251,6 +2273,24 @@ mod tests {
         assert!(requests.gone.is_empty());
     }
 
+    /// Chatter left out as a deleted request's keeps what else it names (#3523): later chatter
+    /// about only that stays out too.
+    #[test]
+    fn chatter_left_out_as_a_deleted_requests_keeps_what_else_it_names_out() {
+        let mut requests = Requests::default();
+        let none = AtWork::new();
+        let id = new_request(&mut requests, "m1", WIDGETS_PR);
+        requests.delete(std::slice::from_ref(&id), NOW, &none);
+        assert_eq!(requests.purge_deleted(NOW + UNDO_SECS), 1);
+        let both = format!("{WIDGETS_PR} and AB#9");
+        let chatter = item(Source::Teams, "t1", "chat-7", &both, NOW + DAY);
+        assert_eq!(requests.add(chatter), Added::Deleted);
+        let later = item(Source::Teams, "t2", "chat-8", "about AB#9", NOW + DAY + 1);
+        assert_eq!(requests.add(later), Added::Deleted);
+        assert!(requests.requests.is_empty());
+        assert_eq!(requests.gone[0].seen, NOW + DAY + 1);
+    }
+
     /// Deleting a whole state deletes only its requests, and only ignored, done-elsewhere or
     /// archived ones are deleted so (#3523).
     #[test]
@@ -2365,5 +2405,74 @@ mod tests {
         crate::inbox::actions::follows::stop(&profile, "f1", NOW + 1).unwrap();
         let done = delete(&profile, std::slice::from_ref(&followed), NOW + 1).unwrap();
         assert!(done[0].1.is_ok());
+    }
+
+    /// A request a repository question's answer still runs for isn't deleted (#3523), though
+    /// its triage was cleared since, or it moved on to a later revision, while the answer runs.
+    #[test]
+    fn a_request_an_answer_still_runs_for_is_not_deleted_whatever_its_triage_or_revision() {
+        use crate::inbox::actions::repo_question::answer::{self, Question};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let asked =
+            Requests::update(&profile, |requests| Ok(new_request(requests, "m1", "AB#1"))).unwrap();
+        let question = Question {
+            request: asked.clone(),
+            revision: 7,
+            repo: "github.com/contoso-labs/widgets".to_owned(),
+            started: NOW,
+            on: "#devboxes:widgets".to_owned(),
+            plan: 1,
+            run: "run-1".to_owned(),
+            key: "q1".to_owned(),
+            state: answer::State::Running,
+        };
+        answer::keep(&profile, question).unwrap();
+        let request = Requests::load(&profile).unwrap();
+        let request = request.get(&asked).unwrap();
+        assert!(request.triage.is_none() && request.revision != 7);
+
+        let done = delete(&profile, std::slice::from_ref(&asked), NOW + 1).unwrap();
+        let why = done[0].1.as_ref().unwrap_err().to_string();
+        assert!(
+            why.contains("the answer to the question about github.com/contoso-labs/widgets runs"),
+            "{why}"
+        );
+        assert_eq!(Requests::load(&profile).unwrap().requests.len(), 1);
+    }
+
+    /// A request a handler's run is under way on, before it kept anything, isn't deleted
+    /// (#3523); once the run ends, it is, and no run starts on it while it is deleted.
+    #[test]
+    fn a_request_a_handler_runs_on_now_is_not_deleted_and_none_starts_on_a_deleted_one() {
+        use crate::inbox::actions::working;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let asked =
+            Requests::update(&profile, |requests| Ok(new_request(requests, "m1", "AB#1"))).unwrap();
+        let ids = std::slice::from_ref(&asked);
+
+        let mark = working::start(&profile, "pr-review", &asked, NOW).unwrap();
+        assert!(mark.is_some());
+        let done = delete(&profile, ids, NOW + 1).unwrap();
+        let why = done[0].1.as_ref().unwrap_err().to_string();
+        assert!(
+            why.ends_with("the pr-review handler runs on it now: try again once its run ends"),
+            "{why}"
+        );
+        // A mark the agent couldn't take back lasts only so long.
+        let later = NOW + working::MAX_WORK_SECS + 1;
+        assert!(working::of(&profile, &asked, later).is_none());
+
+        drop(mark);
+        assert!(working::of(&profile, &asked, NOW + 1).is_none());
+        let done = delete(&profile, ids, NOW + 1).unwrap();
+        assert!(done[0].1.is_ok());
+        assert!(
+            working::start(&profile, "pr-review", &asked, NOW + 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(working::of(&profile, &asked, NOW + 2).is_none());
     }
 }

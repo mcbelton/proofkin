@@ -19924,6 +19924,14 @@ fn the_needs_you_status_adds_inbox_runs_read_late_without_announcing_them() {
     needs_you_cases("runs");
 }
 
+/// While the Inbox's page is closed, Needs you leaves out a request deleted elsewhere, though
+/// the page's earlier read still holds it, shows it again once brought back, and reads again a
+/// request whose read failed for another reason (#3523).
+#[test]
+fn needs_you_drops_an_inbox_request_deleted_elsewhere_and_reads_again_one_it_couldnt_read() {
+    needs_you_cases("missing");
+}
+
 /// With the tasks pane collapsed, the Needs you strip's status line, a live region outside the
 /// panes, still says what entered the strip, and the pane's head shows how many need you: a
 /// button named by its words that expands the pane and focuses the strip (#3142).

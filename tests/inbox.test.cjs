@@ -2392,6 +2392,16 @@ async function inboxPage() {
   assert.ok($("#inbox-c3d4e5f6-reading"));
   assert.equal(document.activeElement, rowButton("c3d4e5f6"));
   run("inboxSelect(null)");
+  // One in a closed fold opens it (#3523): its row shows, focused, with its pane.
+  assert.equal($("#inbox-ignored").open, false);
+  sandbox.location.hash = "#inbox/e5f6a7b8";
+  run("inboxPageApply()");
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(S.inboxState.selected, "e5f6a7b8");
+  assert.equal($("#inbox-ignored").open, true, "the Ignored fold opens");
+  assert.ok($("#inbox-ignored-list #inbox-e5f6a7b8-reading"));
+  assert.equal(document.activeElement, $('#inbox-ignored-list [data-row="e5f6a7b8"]'));
+  run("inboxSelect(null)");
 
   // A phone shows the request in place of the list: its address focuses its reading pane...
   phone = true;
@@ -2623,12 +2633,12 @@ async function archiveDelete() {
     "Review the passkey sign-in <b>before</b> Friday: deleted",
     `No subject: not deleted: request ${fresh.id} isn't deleted: its proposal waits for your sign-off`,
   ]);
-  assert.equal(undoLine("#inbox-bulk-undo"), "Deleted 1 request: Undo brings it back for 10 minutes.");
-  await fire(undoButton("#inbox-bulk-undo"), "click");
-  await tick();
-  assert.deepEqual(sent.at(-1), { action: "undelete", ids: [review.id] });
-  assert.ok(listRows().includes(review.id));
-  assert.equal(document.activeElement, rowButton(review.id));
+  // Its Undo is above the list, focused, as each delete's is, and lasts its whole window
+  // whatever the bar does next.
+  assert.equal(undoLine("#inbox-deleted-undo"), "Deleted 1 request: Undo brings it back for 10 minutes.");
+  assert.equal(document.activeElement, undoButton("#inbox-deleted-undo"));
+  assert.equal(undoButton("#inbox-bulk-undo"), null);
+  const deletedUndo = undoButton("#inbox-deleted-undo");
   // Archive asks nothing; its Undo unarchives them.
   bulk = agent();
   await fire($("#inbox-bulk-archive"), "click");
@@ -2636,10 +2646,48 @@ async function archiveDelete() {
   assert.deepEqual(sent.at(-1), { action: "archive", ids: [fresh.id] });
   assert.ok(archivedRows().includes(fresh.id));
   assert.equal(undoLine("#inbox-bulk-undo"), "Archived 1 request: Undo brings it back for 10 minutes.");
+  assert.ok(deletedUndo.isConnected, "another bulk action leaves a delete's Undo");
   await fire(undoButton("#inbox-bulk-undo"), "click");
   await tick();
   assert.deepEqual(sent.at(-1), { action: "unarchive", ids: [fresh.id] });
   assert.ok(listRows().includes(fresh.id));
+  await fire($("#inbox-bulk-clear"), "click");
+  assert.ok(deletedUndo.isConnected, "closing the bar leaves a delete's Undo");
+  await fire(deletedUndo, "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "undelete", ids: [review.id] });
+  assert.ok(listRows().includes(review.id));
+  assert.equal(document.activeElement, rowButton(review.id));
+  assert.equal(deletedUndo.isConnected, false);
+
+  // Archived rows have checkboxes too while their fold is open: the bar's Unarchive acts on the
+  // archived ones checked, the list's actions on the others, and Delete on all; its Undo
+  // archives them again. Closed, the fold's rows are no longer checked.
+  assert.ok(box(shelved.id), "an archived row has a checkbox");
+  assert.equal($("#inbox-bulk-unarchive").hidden, true);
+  await check(shelved.id);
+  await check(review.id);
+  assert.equal(words($("#inbox-bulk-count")), "2 of 6 shown selected");
+  assert.equal(words($("#inbox-bulk-unarchive")), "Unarchive 1 request");
+  assert.equal(words($("#inbox-bulk-archive")), "Archive 1 request");
+  assert.equal(words($("#inbox-bulk-delete")), "Delete 2 requests");
+  bulk = agent();
+  await fire($("#inbox-bulk-unarchive"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "unarchive", ids: [shelved.id] });
+  assert.ok(listRows().includes(shelved.id));
+  assert.deepEqual([...S.inboxState.checked], [review.id]);
+  assert.equal(undoLine("#inbox-bulk-undo"), "Unarchived 1 request: Undo brings it back for 10 minutes.");
+  await fire(undoButton("#inbox-bulk-undo"), "click");
+  await tick();
+  assert.deepEqual(sent.at(-1), { action: "archive", ids: [shelved.id] });
+  assert.ok(archivedRows().includes(shelved.id));
+  await check(shelved.id);
+  fold.open = false;
+  await fire(fold, "toggle");
+  assert.deepEqual([...S.inboxState.checked], [review.id], "a closed fold's rows aren't checked");
+  fold.open = true;
+  await fire(fold, "toggle");
   await fire($("#inbox-bulk-clear"), "click");
 
   // Delete all of Archived asks first, naming how many, then sends the state, not IDs; a
@@ -2665,6 +2713,21 @@ async function archiveDelete() {
   assert.deepEqual(sent.at(-1), { action: "delete", state: "done_elsewhere" });
   assert.equal(rowOf(shipped.id), null);
   assert.equal($("#inbox-done-elsewhere").hidden, true);
+  // While the Ignored chip lists the ignored ones with the rest, their fold hides, and Delete all
+  // ignored shows under the list instead.
+  const ignoredChip = (on) => {
+    if (on) sandbox.paneSectionState = () => ({ on: { state: ["ignored"] } });
+    else delete sandbox.paneSectionState;
+    vm.runInContext("renderInbox()", sandbox);
+  };
+  assert.equal($("#inbox-ignored-all").hidden, true);
+  ignoredChip(true);
+  assert.equal($("#inbox-ignored").hidden, true);
+  assert.equal($("#inbox-ignored-all").hidden, false);
+  assert.equal(words($("#inbox-ignored-all-delete")), "Delete all 1 ignored");
+  ignoredChip(false);
+  assert.equal($("#inbox-ignored-all").hidden, true);
+  assert.equal($("#inbox-ignored").hidden, false);
   // Delete all of Ignored, whose Undo lasts as long as the agent says: gone after it.
   bulk = agent({}, { undo_ms: 20 });
   await yes(fire($("#inbox-ignored-delete"), "click"), "Delete all 1 ignored requests?", "Delete all 1 ignored");
@@ -2678,6 +2741,25 @@ async function archiveDelete() {
   assert.equal($("#inbox-deleted-undo").querySelectorAll("[data-undo]").length, 2, "the others' stay");
   assert.ok(document.activeElement.matches(".inbox-row-open"), "focus goes to the list's row");
   assert.deepEqual(toasts, []);
+  // An Undo of more than one call takes (1,000) brings them back in calls of 1,000 at most; one
+  // refused stays in it, named, and Undo again sends only it.
+  sandbox.manyDeleted = Array.from({ length: 1001 }, (_, i) => `e${String(i).padStart(7, "0")}`);
+  const batches = [];
+  bulk = (body) => {
+    batches.push(body.ids);
+    const results = body.ids.map((id) => (id === "e0001000" && batches.length < 3 ? { id, ok: false, error: "its Undo window ended" } : { id, ok: true }));
+    return { body: { results } };
+  };
+  const many = vm.runInContext('inboxOfferDeleteUndo(manyDeleted, "Deleted 1001 requests")', sandbox);
+  await fire(many, "click");
+  await tick();
+  assert.deepEqual(batches.map((ids) => ids.length), [1000, 1]);
+  assert.deepEqual(batches[1], ["e0001000"]);
+  assert.equal(words(many.parentNode.querySelector(".form-error")), "1 couldn't be brought back: e0001000: its Undo window ended.");
+  await fire(many, "click");
+  await tick();
+  assert.deepEqual(batches.slice(2), [["e0001000"]]);
+  assert.equal(many.isConnected, false, "all back, the Undo goes");
   // The other Undos' ten minutes would keep node running.
   vm.runInContext("for (const offer of [...undoOffers.values()]) offer.end();", sandbox);
   console.log("ok: a request's pane archives it into the Archived fold and unarchives it, and deletes it at once with an inline Undo as long as the agent's undo_ms; the bar archives and deletes the checked requests, asking before deleting several; Delete all empties Ignored, Archived or the done-elsewhere ones after asking; refusals show in the agent's words, and archived or deleted requests count nowhere");

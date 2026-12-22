@@ -68,6 +68,8 @@ function needsYouApprovalWhy(a) {
 function needsYouInbox(inbox, counts = null) {
   const requests = new Map((inbox?.info?.requests ?? []).map((r) => [r.id, r]));
   for (const [id, r] of inbox?.asked ?? []) requests.set(id, r);
+  // One the agent no longer has stays out, though the page read it before (#3523).
+  for (const id of inbox?.askedGone ?? []) requests.delete(id);
   const asking = new Map();
   const drafts = new Map();
   const add = (waits, request, at) => {

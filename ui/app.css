@@ -1741,8 +1741,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-archived > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
 .inbox-archived > .task-list { margin-top: 8px; }
 :is(.inbox-ignored, .inbox-archived) > .task-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
-.inbox-done-elsewhere { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
-.inbox-done-elsewhere[hidden] { display: none; }
+.inbox-done-elsewhere, .inbox-ignored-all { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+.inbox-done-elsewhere[hidden], .inbox-ignored-all[hidden] { display: none; }
 .inbox-deleted > div:empty, .inbox-deleted > .form-error:empty { display: none; }
 .inbox-deleted > div { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; }
 .inbox-deleted > .form-error { margin: 0 0 8px; overflow-wrap: anywhere; }

@@ -343,11 +343,16 @@ On the Inbox page:
 - **Delete** asks nothing: the request leaves the list and its counts at once, and an inline
   **Undo** above the list, focused, says how long the agent keeps it (its `undo_ms`) and brings
   it back. Each delete keeps its own Undo until its time ends.
-- With requests checked, the bar offers **Archive N requests** and **Delete N requests**.
-  Deleting more than one asks first. Both say what became of each request and offer **Undo**.
+- With requests checked, the bar offers **Archive N requests** and **Delete N requests**; rows of
+  the **Archived** fold have checkboxes too while it is open, and for those checked the bar
+  offers **Unarchive N requests**. Each action counts only the checked requests it applies to.
+  Deleting more than one asks first. Each says what became of each request. Archive and
+  Unarchive offer **Undo** in the bar; a delete's **Undo** shows above the list, as a single
+  delete's does, and lasts its whole time whatever the bar does next.
 - **Delete all N ignored**, **Delete all N archived** and **Delete all N done elsewhere**, by the
   requests of each state, ask first, then delete every request of that state, counted by the
-  agent.
+  agent. While the **Ignored** filter lists the ignored requests with the rest, so that their
+  fold hides, **Delete all N ignored** shows under the list instead.
 - A request the agent refuses stays, with the agent's reason on its row, in the bar's list, or
   under the Undo for a Delete all.
 
@@ -2069,7 +2074,8 @@ groups, bulk actions, paging, and one reading pane for the rest.
 
 - **Where it is.** Open it from the pane tabs, from the **Tasks** pane's head, from **Needs
   you**, or by its address: `#inbox`, and `#inbox/<request id>` for one request, which opens
-  in the [reading pane](#the-reading-pane). On a wide screen the list sits beside the reading
+  in the [reading pane](#the-reading-pane), opening the fold it is in (**Snoozed**,
+  **Ignored** or **Archived**) if it is in one. On a wide screen the list sits beside the reading
   pane; on a phone one shows at a time, and going back from a request returns to the list.
   The [keyboard](#keyboard) works as it always has in the Inbox.
 - **What it holds.** Everything the Inbox had in the **Tasks** pane moved to it: the toolbar
@@ -2153,7 +2159,8 @@ partly selected when only some are. Once any is selected, a bar says what is act
 - **Archive 4 requests** and, in the **Archived** fold, **Unarchive 4 requests**: each acts at
   once and asks nothing, because **Unarchive** puts them back;
 - **Delete 4 requests**: at once, with no question asked, because it can be undone. **Undo**
-  shows inline in the bar for the 10 minutes it can be, and says how many it brought back.
+  shows inline above the list for the 10 minutes it can be, whatever the bar does next, and
+  says how many it brought back.
   Requests a handler still works on are refused on their own, each with its reason (see
   [Archiving and deleting requests](#archiving-and-deleting-requests)). In the **Ignored**,
   done-elsewhere and **Archived** folds, **Delete all** deletes every request of that state

@@ -68,6 +68,7 @@ use super::handlers::{ActionKind, Handler, Handlers, Policy};
 use super::policies::{self, Tally};
 use super::rules::{Allowed, Rules};
 use super::runs::{MAX_PROPOSALS, On, Outcome, Proposal, Run, Runs, Used};
+use super::working;
 use crate::audit::{AuditLog, InboxRunRecord};
 use crate::draft_context;
 use crate::inbox::sources::{Calls, Meter, Stop, mail};
@@ -294,7 +295,7 @@ pub(super) enum Ran {
     /// run waits until `until`, when it says.
     Waiting { why: String, until: Option<u64> },
     /// On a follow's run, its built-in found nothing in what changed to do (see
-    /// [`Gathered::Nothing`]): no run was kept.
+    /// [`Gathered::Nothing`]), or its request was deleted before it started: no run was kept.
     Nothing,
     /// It stopped before making one, for `why`; `workiq` when Work IQ failed.
     Stopped { why: String, workiq: bool },
@@ -389,6 +390,12 @@ impl Look<'_> {
     ) -> Result<Ran> {
         let at = self.tools.clock.now();
         let today = at.date_naive().to_string();
+        // Marked while it runs, so the request isn't deleted under it; one deleted isn't run.
+        let since = u64::try_from(at.timestamp()).unwrap_or_default();
+        let Some(_working) = working::start(self.profile, &handler.kind, &request.id, since)?
+        else {
+            return Ok(Ran::Nothing);
+        };
         let budget = handler.budget;
         let mut used = Runs::load(self.profile)?.used(&handler.kind);
         // What the run counts is added to the handler's calls as they are when it keeps them,

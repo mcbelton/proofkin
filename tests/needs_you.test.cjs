@@ -471,6 +471,61 @@ const sections = {
     assert.equal(status.textContent, "Needs you now: Draft a reply.");
   },
 
+  async missing() {
+    const requests = {
+      s1: { id: "s1", state: "triaged", headline: "Approve the release", asked_ms: 600, items: [], runs: [], follows: [] },
+      s2: { id: "s2", state: "triaged", headline: "Draft a reply", asked_ms: 700, items: [], runs: [], follows: [] },
+    };
+    const runs = [
+      { request: "s1", proposals: [{ acted: { status: "asking", at: 1 } }] },
+      { request: "s2", proposals: [{ acted: { status: "practice", at: 2 } }] },
+    ];
+    const missing = new Set();
+    const busy = new Set();
+    const asked = [];
+    sandbox.api = async (url) => {
+      if (url === "/api/inbox/runs") return { runs };
+      const read = /^\/api\/inbox\/requests\/(s\d)$/.exec(url);
+      if (!read) throw new Error(`unexpected request ${url}`);
+      asked.push(read[1]);
+      if (missing.has(read[1])) throw Object.assign(new Error("no such request"), { status: 404 });
+      if (busy.has(read[1])) throw Object.assign(new Error("agent busy"), { status: 500 });
+      return requests[read[1]];
+    };
+    const shown = () => [...run("needsYouInbox(inboxState, state.inboxCounts)")].filter((x) => x.r).map((x) => x.r.id);
+    run("state").tasks = [];
+    run("state").approvals = [];
+    // The Inbox's page, open before and closed now, still holds both requests' summaries.
+    run("inboxState").info = { on: true, requests: [requests.s1, requests.s2] };
+    run("state").inboxCounts = { needs_you: 2 };
+    await run("loadInboxAsked()");
+    assert.deepEqual(shown(), ["s1", "s2"]);
+    // Deleted elsewhere (#3523): its read finds it gone, and it leaves Needs you, though the
+    // page's summary of it stays.
+    missing.add("s2");
+    run("state").inboxCounts = { needs_you: 1 };
+    await run("loadInboxAsked()");
+    assert.deepEqual(shown(), ["s1"]);
+    // Brought back elsewhere: the count moves, it is read again, and shows again.
+    missing.delete("s2");
+    run("state").inboxCounts = { needs_you: 2 };
+    await run("loadInboxAsked()");
+    assert.deepEqual(shown(), ["s1", "s2"]);
+    // A read that fails for another reason is tried again at the next look, though nothing
+    // changed; once all are read, none is read again until something changes.
+    run("inboxState").info = { on: true, requests: [] };
+    busy.add("s1");
+    run("state").inboxCounts = { needs_you: 3 };
+    await run("loadInboxAsked()");
+    assert.deepEqual(shown(), ["s2"]);
+    busy.delete("s1");
+    await run("loadInboxAsked()");
+    assert.deepEqual(shown(), ["s1", "s2"]);
+    asked.length = 0;
+    await run("loadInboxAsked()");
+    assert.deepEqual(asked, []);
+  },
+
   collapsed() {
     const strip = $("#needs-you");
     const status = $("#needs-you-status");

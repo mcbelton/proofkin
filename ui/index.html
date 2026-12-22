@@ -867,6 +867,7 @@
           <button type="button" class="btn small" id="inbox-bulk-ignore" title="Ignore the checked requests the list shows: each stays ignored until someone asks you directly again or you stop ignoring it">Ignore</button>
           <button type="button" class="btn small" id="inbox-bulk-triage" data-icon="refresh" title="Have the checked requests the list shows triaged again at the agent's next look">Triage again</button>
           <button type="button" class="btn small" id="inbox-bulk-archive" title="Put the checked requests the list shows away under Archived, out of every count, until you unarchive them or someone asks you directly again">Archive</button>
+          <button type="button" class="btn small" id="inbox-bulk-unarchive" title="Put the checked archived requests back in the list, each in the state it had" hidden>Unarchive</button>
           <button type="button" class="btn small" id="inbox-bulk-delete" title="Delete the checked requests the list shows, with what they said: Undo brings them back for a while, then they are gone for good">Delete</button>
           <button type="button" class="btn small" id="inbox-bulk-clear">Clear selection</button>
         </div>
@@ -898,6 +899,9 @@
           </div>
           <div class="inbox-done-elsewhere task-actions" id="inbox-done-elsewhere" hidden>
             <button type="button" class="btn small" id="inbox-done-elsewhere-delete" data-delete-state="done_elsewhere" title="Delete every request done elsewhere, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all done elsewhere</button>
+          </div>
+          <div class="inbox-ignored-all task-actions" id="inbox-ignored-all" hidden>
+            <button type="button" class="btn small" id="inbox-ignored-all-delete" data-delete-state="ignored" title="Delete every ignored request, read or not, with what they said: Undo brings them back for a while, then they are gone for good">Delete all ignored</button>
           </div>
           <details class="inbox-snoozed" id="inbox-snoozed" hidden>
             <summary id="inbox-snoozed-summary">Snoozed</summary>
