@@ -2463,8 +2463,8 @@ async function archiveDelete() {
   // The agent: what it lists, what it deleted meanwhile, and the views it counts.
   let listed = [review, question, notice, fresh, newsletter, shipped, shelved];
   const bin = new Map();
-  const views = () => Object.fromEntries(["waiting", "new", "triaged", "done_elsewhere", "ignored", "archived"]
-    .map((state) => [state, listed.filter((r) => r.state === state).length]));
+  const views = () => Object.fromEntries(["waiting", "new", "triaged", "done_elsewhere", "ignored", "archived", "snoozed"]
+    .map((state) => [state, listed.filter((r) => (r.snoozed ? "snoozed" : r.state) === state).length]));
   const runs = [question.id, notice.id].map((request, i) => ({
     request, at: 1, proposals: [{ action: "draft", acted: { status: "practice", graded: false, at: 10 + i } }],
   }));
@@ -2493,7 +2493,7 @@ async function archiveDelete() {
         listed = [...listed, bin.get(id)];
         bin.delete(id);
       } else {
-        const was = [review, question, notice, fresh, newsletter, shipped, shelved].find((r) => r.id === id);
+        const was = [review, question, notice, fresh, newsletter, shipped, shelved].find((r) => r.id === id.split("-")[0]);
         listed = listed.map((r) => (r.id !== id ? r : { ...r, state: body.action === "archive" ? "archived" : was.state === "archived" ? "triaged" : was.state }));
       }
     }
@@ -2715,17 +2715,17 @@ async function archiveDelete() {
   assert.equal($("#inbox-done-elsewhere").hidden, true);
   // While the Ignored chip lists the ignored ones with the rest, their fold hides, and Delete all
   // ignored shows under the list instead.
-  const ignoredChip = (on) => {
-    if (on) sandbox.paneSectionState = () => ({ on: { state: ["ignored"] } });
+  const stateChip = (state) => {
+    if (state) sandbox.paneSectionState = () => ({ on: { state: [state] } });
     else delete sandbox.paneSectionState;
     vm.runInContext("renderInbox()", sandbox);
   };
   assert.equal($("#inbox-ignored-all").hidden, true);
-  ignoredChip(true);
+  stateChip("ignored");
   assert.equal($("#inbox-ignored").hidden, true);
   assert.equal($("#inbox-ignored-all").hidden, false);
   assert.equal(words($("#inbox-ignored-all-delete")), "Delete all 1 ignored");
-  ignoredChip(false);
+  stateChip(null);
   assert.equal($("#inbox-ignored-all").hidden, true);
   assert.equal($("#inbox-ignored").hidden, false);
   // Delete all of Ignored, whose Undo lasts as long as the agent says: gone after it.
@@ -2760,6 +2760,226 @@ async function archiveDelete() {
   await tick();
   assert.deepEqual(batches.slice(2), [["e0001000"]]);
   assert.equal(many.isConnected, false, "all back, the Undo goes");
+
+  // The folds and Delete all count the whole view, even with pages still unread (#3555).
+  const copies = (r, count) => Array.from({ length: count }, (_, i) => ({
+    ...r, id: `${r.id}-${i}`, asked_ms: r.asked_ms - i, account: `github.com/acme/app-${i}`,
+  }));
+  listed = [...copies(newsletter, 122), ...copies(shelved, 40)];
+  let version = 1;
+  const page = (items = listed, cursor) => {
+    const start = cursor ? items.findIndex((r) => r.id === cursor) + 1 : 0;
+    return {
+      collection: "inbox", version, full: true, on: true, views: views(), total: items.length,
+      items: items.slice(start, start + 50), next: start + 50 < items.length ? items[start + 49].id : null, limit: 50,
+    };
+  };
+  bulk = agent();
+  const unpaged = answer;
+  let refresh;
+  answer = (call, body) => {
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    const list = /^GET \/api\/inbox\?limit=50(?:&state=(ignored|archived))?(?:&cursor=(.+))?$/.exec(call);
+    if (list) return { body: page(list[1] ? listed.filter((r) => r.state === list[1]) : listed, list[2]) };
+    if (call === "GET /api/inbox?limit=50&since=1") return new Promise((resolve) => { refresh = resolve; });
+    return unpaged(call, body);
+  };
+  const ignoredCount = (read, total) => {
+    assert.equal(ignoredRows().length, read);
+    assert.equal($("#inbox-ignored").hidden, false);
+    assert.equal(words($("#inbox-ignored-summary")), `Ignored (${total})`);
+    assert.equal(words($("#inbox-ignored-delete")), `Delete all ${total} ignored`);
+  };
+  await S.loadInbox();
+  ignoredCount(50, 122);
+  assert.equal($("#inbox-more").hidden, false);
+  await fire($("#inbox-more-show"), "click");
+  ignoredCount(100, 122);
+  await fire($("#inbox-more-show"), "click");
+  assert.equal(archivedRows().length, 28);
+  assert.equal(words($("#inbox-archived-summary")), "Archived (40)");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 40 archived");
+
+  // A delete counts immediately, then the next read counts even changes on unread pages.
+  fold.open = true;
+  await fire(fold, "toggle");
+  const deleted = archivedRows()[0];
+  clicked = fire(control(rowOf(deleted), "delete"), "click");
+  await tick();
+  assert.equal(words($("#inbox-archived-summary")), "Archived (39)");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 39 archived");
+  const other = listed.pop();
+  refresh({ body: {
+    collection: "inbox", version: ++version, since: 1, full: false, views: views(), total: listed.length,
+    added: [], changed: [], removed: [deleted, other.id],
+  } });
+  await clicked;
+  assert.equal(words($("#inbox-archived-summary")), "Archived (38)");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 38 archived");
+
+  // A refresh need not list the request that came back. Its own read has its current state
+  // and headline; the counts include even the requests on pages we haven't read.
+  const paged = answer;
+  let removed = [];
+  answer = (call, body) => {
+    if (call === "GET /api/inbox/counts") {
+      return { body: { views: views(), counts: views(), needs_you: 0, undo_ms: 600000 } };
+    }
+    if (call.startsWith("GET /api/inbox/requests/")) {
+      const request = listed.find((r) => r.id === call.split("/").at(-1));
+      return request ? { body: request } : { status: 404, body: { error: "No such request" } };
+    }
+    if (call === "POST /api/inbox/bulk") {
+      const reply = paged(call, body);
+      removed = body.action === "delete" ? reply.body.results.map((r) => r.id) : [];
+      return reply;
+    }
+    const refresh = /^GET \/api\/inbox\?limit=50(?:&state=(ignored|archived))?&since=(\d+)$/.exec(call);
+    if (refresh) {
+      const [, state, since] = refresh;
+      const items = state ? listed.filter((r) => r.state === state) : listed;
+      // More restorations than fit in a delta: the agent returns just the first page.
+      if (sent.at(-1).action === "undelete" && sent.at(-1).ids.length > 50) {
+        if (!state) version++;
+        return { body: { ...page(items.sort(sandbox.inboxTriageOrder)), since: Number(since) } };
+      }
+      if (!removed.length) return { body: null }; // 304: the kept list still lacks the restored row.
+      if (!state) version++;
+      return { body: {
+        collection: "inbox", version, since: Number(since), full: false, total: items.length,
+        added: [], changed: [], removed, views: views(), counts: views(),
+      } };
+    }
+    return paged(call, body);
+  };
+  const ignoredIds = () => ignoredRows().map((li) => li.dataset.request);
+  const beforeDelete = ignoredIds();
+  const middle = beforeDelete[72];
+  $("#inbox-ignored").open = true;
+  await fire($("#inbox-ignored"), "toggle");
+  await fire(control(rowOf(middle), "delete"), "click");
+  ignoredCount(121, 121);
+  assert.equal(rowOf(middle), null);
+  bin.set(middle, { ...bin.get(middle), headline: "Updated digest" });
+  await fire(undoButton("#inbox-deleted-undo"), "click");
+  ignoredCount(122, 122);
+  assert.deepEqual(ignoredIds(), beforeDelete, "Undo restores the row in place, past the first page");
+  assert.equal(title(rowOf(middle)), "Updated digest");
+  assert.equal($("#inbox-fresh-show").hidden, true);
+  $("#inbox-h").focus();
+  await S.loadInbox({ live: true });
+  ignoredCount(122, 122);
+
+  // A stale archived summary must not keep the unarchived request in that fold.
+  const archived = archivedRows()[1];
+  await fire(control(rowOf(archived), "unarchive"), "click");
+  assert.deepEqual(listRows(), [archived]);
+  assert.ok(!archivedRows().includes(archived));
+  assert.equal(words($("#inbox-archived-summary")), "Archived (37)");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 37 archived");
+
+  // Checked requests in the Archived fold have one Undo, even when the refresh lists neither.
+  const beforeBulk = archivedRows();
+  await check(beforeBulk[0]);
+  await check(beforeBulk[2]);
+  await yes(fire($("#inbox-bulk-delete"), "click"), "Delete 2 requests?", "Delete 2 requests");
+  assert.deepEqual(archivedRows(), beforeBulk.filter((_, i) => i !== 0 && i !== 2));
+  assert.equal(words($("#inbox-archived-summary")), "Archived (35)");
+  // A live update reaches the page while the first restored row is being read. Focus is on
+  // Undo, so live changes would normally wait. Show the newer row, not the late reply.
+  const restoring = answer;
+  const first = beforeBulk[0];
+  let finishRead;
+  answer = (call, body) => {
+    if (call === `GET /api/inbox/requests/${first}`) {
+      const stale = restoring(call, body);
+      return new Promise((resolve) => { finishRead = () => resolve(stale); });
+    }
+    if (finishRead && call === `GET /api/inbox?limit=50&since=${version}`) {
+      const updated = { ...listed.find((r) => r.id === first), headline: "Updated plans" };
+      return { body: {
+        collection: "inbox", since: version++, version, full: false, views: views(), total: listed.length,
+        added: [updated], changed: [], removed: [],
+      } };
+    }
+    return restoring(call, body);
+  };
+  clicked = fire(undoButton("#inbox-deleted-undo"), "click");
+  await tick();
+  await S.loadInbox({ live: true });
+  finishRead();
+  await clicked;
+  answer = restoring;
+  assert.deepEqual(archivedRows(), beforeBulk);
+  assert.equal(title(rowOf(first)), "Updated plans");
+  assert.equal(words($("#inbox-archived-summary")), "Archived (37)");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 37 archived");
+
+  // A later page still has archived requests, but reading it doesn't change their total.
+  listed.sort(sandbox.inboxTriageOrder);
+  await fire($("#inbox-more-show"), "click");
+  assert.equal(archivedRows().length, 37);
+  assert.equal(words($("#inbox-archived-summary")), "Archived (37)");
+  assert.equal(words($("#inbox-archived-delete")), "Delete all 37 archived");
+
+  await yes(fire($("#inbox-ignored-delete"), "click"), "Delete all 122 ignored requests?", "Delete all 122 ignored");
+  assert.deepEqual(ignoredIds(), []);
+  assert.equal($("#inbox-ignored").hidden, true);
+  // The Ignored chip has its own pages. Undo shows every restored row there and in the fold
+  // when the chip is cleared, with no extra click on Show more.
+  sandbox.URLSearchParams = URLSearchParams;
+  stateChip("ignored");
+  await tick();
+  await fire(undoButton("#inbox-deleted-undo"), "click");
+  assert.deepEqual(listRows(), beforeDelete);
+  assert.equal(words($("#inbox-ignored-all-delete")), "Delete all 122 ignored");
+  // With the same chip still on, the filtered read can also leave a single restored row out.
+  await fire(control(rowOf(middle), "delete"), "click");
+  assert.equal(rowOf(middle), null);
+  await fire(undoButton("#inbox-deleted-undo"), "click");
+  assert.deepEqual(listRows(), beforeDelete, "a single Undo restores a match even past the chip's first page");
+  assert.equal($("#inbox-list").getAttribute("data-total"), "122");
+  stateChip(null);
+  ignoredCount(122, 122);
+  assert.deepEqual(ignoredIds(), beforeDelete, "Delete all's Undo restores every page without Show more");
+  assert.equal($("#inbox-fresh-show").hidden, true);
+  assert.equal(words($("#inbox-error")), "");
+
+  // Unarchive removes a row that no longer matches the active filter.
+  stateChip("archived");
+  await tick();
+  const filtered = archivedRows()[0];
+  await fire(control(rowOf(filtered), "unarchive"), "click");
+  assert.equal(rowOf(filtered), null);
+  assert.equal(words($("#inbox-archived-summary")), "Archived (36)");
+  assert.equal($("#inbox-list").getAttribute("data-total"), "36");
+  stateChip(null);
+  assert.ok(listRows().includes(filtered));
+
+  // Snoozed is a view too. Done elsewhere is in the main list with its own Delete all.
+  listed = [...copies({ ...notice, snoozed: { until_ms: null, at_ms: 1000 } }, 51), ...copies(shipped, 52)];
+  answer = (call, body) => {
+    if (call === `GET /api/inbox?limit=50&since=${version}`) {
+      version++;
+      return { body: page() };
+    }
+    return paged(call, body);
+  };
+  await S.loadInbox();
+  assert.equal($("#inbox-snoozed-list").children.length, 50);
+  assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (51)");
+  assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 52 done elsewhere");
+  // The next page knows about a change on the last page before its live event arrives.
+  listed.pop();
+  version++;
+  await fire($("#inbox-more-show"), "click");
+  assert.equal($("#inbox-snoozed-list").children.length, 51);
+  assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (51)");
+  assert.equal(listRows().length, 49);
+  assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 51 done elsewhere");
+  await fire($("#inbox-more-show"), "click");
+  assert.equal(listRows().length, 51);
+  assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 51 done elsewhere");
   // The other Undos' ten minutes would keep node running.
   vm.runInContext("for (const offer of [...undoOffers.values()]) offer.end();", sandbox);
   console.log("ok: a request's pane archives it into the Archived fold and unarchives it, and deletes it at once with an inline Undo as long as the agent's undo_ms; the bar archives and deletes the checked requests, asking before deleting several; Delete all empties Ignored, Archived or the done-elsewhere ones after asking; refusals show in the agent's words, and archived or deleted requests count nowhere");

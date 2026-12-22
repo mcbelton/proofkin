@@ -351,8 +351,13 @@ On the Inbox page:
   delete's does, and lasts its whole time whatever the bar does next.
 - **Delete all N ignored**, **Delete all N archived** and **Delete all N done elsewhere**, by the
   requests of each state, ask first, then delete every request of that state, counted by the
-  agent. While the **Ignored** filter lists the ignored requests with the rest, so that their
-  fold hides, **Delete all N ignored** shows under the list instead.
+  agent. The **Ignored** and **Archived** folds show the same totals as their buttons.
+  **Snoozed** also shows the agent's total, even before **Show more** has read every page.
+  While the **Ignored** filter lists the ignored requests with the rest, so that their fold
+  hides, **Delete all N ignored** shows under the list instead.
+- **Undo** after a delete and **Unarchive** put each restored request back in its place and
+  update the counts right away. You don't need to reload the page or press **Show more**.
+  A find or filter still shows only requests that match.
 - A request the agent refuses stays, with the agent's reason on its row, in the bar's list, or
   under the Undo for a Delete all.
 
@@ -2080,7 +2085,7 @@ groups, bulk actions, paging, and one reading pane for the rest.
   The [keyboard](#keyboard) works as it always has in the Inbox.
 - **What it holds.** Everything the Inbox had in the **Tasks** pane moved to it: the toolbar
   (**Source**, **State**, **Sort**, **More filters** and **Clear**), its find and chips, the
-  bulk bar, the folds (**Ignored**, done elsewhere, snoozed and **Archived**), and **How often
+  bulk bar, the folds (**Snoozed**, **Ignored** and **Archived**), and **How often
   triage was right**. **Settings › Inbox** keeps the Inbox's settings.
 - **What the Tasks pane keeps.** One line for the Inbox: how many requests wait for you, and
   **Open the Inbox**. **Needs you** still lists each request whose action waits for your
@@ -2096,7 +2101,8 @@ groups, bulk actions, paging, and one reading pane for the rest.
 ### The list
 
 It lists the requests waiting for you first, then those not triaged yet, then the rest, each
-newest first. **Snoozed**, **Ignored**, done elsewhere and **Archived** are folded below them
+newest first. Requests done elsewhere come last in the list. **Snoozed**, **Ignored** and
+**Archived** are folded below it
 (an archived request is in no other list: see
 [Archiving and deleting requests](#archiving-and-deleting-requests)). Each request is **one row**,
 on one line, or on two at most on a narrow pane:
@@ -2158,13 +2164,12 @@ partly selected when only some are. Once any is selected, a bar says what is act
 - **Triage 4 again**;
 - **Archive 4 requests** and, in the **Archived** fold, **Unarchive 4 requests**: each acts at
   once and asks nothing, because **Unarchive** puts them back;
-- **Delete 4 requests**: at once, with no question asked, because it can be undone. **Undo**
-  shows inline above the list for the 10 minutes it can be, whatever the bar does next, and
-  says how many it brought back.
+- **Delete 4 requests**: asks first when more than one is selected. **Undo** shows inline
+  above the list for 10 minutes, whatever the bar does next, and brings the deleted rows back.
   Requests a handler still works on are refused on their own, each with its reason (see
-  [Archiving and deleting requests](#archiving-and-deleting-requests)). In the **Ignored**,
-  done-elsewhere and **Archived** folds, **Delete all** deletes every request of that state
-  the same way, saying how many;
+  [Archiving and deleting requests](#archiving-and-deleting-requests)). **Delete all** in
+  **Ignored** and **Archived**, and **Delete all N done elsewhere** under the list, each
+  name the total for that state and ask first;
 - "4 of 12 shown selected · 3 hidden by filters", said politely to a screen reader as it
   changes.
 
