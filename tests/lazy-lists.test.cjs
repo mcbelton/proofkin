@@ -6,12 +6,13 @@
 // ResizeObserver that tells the lists it watches they got a box as the page is laid out again,
 // and an IntersectionObserver that tells a card it scrolled into view. Every request goes to a
 // fake agent that answers only the routes the cases expect; anything else fails.
-// - `pane`: a collapsed Tasks pane reads none of its Inbox, its evidence runs or the stand-in's
+// - `pane`: a collapsed Tasks pane reads none of the Inbox, its evidence runs or the stand-in's
 //   lists, however often the page refreshes, but a change of the runs reads what the task cards
-//   show of them (GET /api/runs?lists=true); opening the pane reads the Inbox once, the runs
+//   show of them (GET /api/runs?lists=true); opening the pane reads what the Inbox's handlers did
+//   once, for Needs you, and the Inbox's lists only once its own page shows (#3523), the runs
 //   below it once they scroll into view, and the stand-in's card, in Settings, reads its lists
 //   only once it shows and is in view; on a phone's width a pane collapsed on a wider screen
-//   reads its Inbox once it shows;
+//   reads what waits in the Inbox once it shows;
 // - `detail`: the stand-in's log comes as summaries, a page at a time; opening a message reads
 //   it in full once, which stays as other messages are opened and it is opened again, Previous
 //   and Next too, and is read again only when an event says its row changed.
@@ -145,11 +146,13 @@ const made = (from, ...heads) => requests.slice(from).filter((r) => heads.some((
 // ui/index.html's Tasks pane (with the Inbox and the evidence runs) and Settings page (with the
 // stand-in's card), Settings closed as the page opens; then the scripts that read them.
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
+mount(index, "section", 'class="inbox-page" id="inbox-page"');
 mount(index, "section", 'class="settings-page" id="settings"');
 for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog"]) {
   mount(index, "dialog", `id="${id}"`);
 }
 assert.ok($("#settings").hidden, "Settings is closed as the page opens");
+assert.ok($("#inbox-page").hidden, "so is the Inbox's page (#3523)");
 const sandbox = Object.assign(loadApp({}), {
   document, Node, HTMLElement: Element, ResizeObserver, IntersectionObserver, URL, URLSearchParams, console,
   setTimeout, clearTimeout,
@@ -177,7 +180,9 @@ const S = vm.runInContext("standinState", sandbox);
 // The stand-in's own settings (GET /api/standin) are drawn by other tests (standin.test.cjs).
 sandbox.renderStandin = () => {};
 /// What the page's refresh reads of these lists (app.js's refresh, on a new state or event).
-const refresh = () => Promise.all([sandbox.liveRuns(), sandbox.loadInbox({ live: true }), sandbox.loadStandin()]);
+const refresh = () => Promise.all([
+  sandbox.liveRuns(), sandbox.loadInbox({ live: true }), sandbox.loadInboxAsked(), sandbox.loadStandin(),
+]);
 const card = () => sandbox.standinCard();
 
 async function paneCases() {
@@ -215,14 +220,30 @@ async function paneCases() {
   sandbox.state.runs = [];
   from = requests.length;
 
-  // The pane opens: the Inbox is read, once, as it shows; the evidence runs, below it, and the
-  // stand-in's card, in Settings, still read nothing.
+  // The pane opens: what the Inbox's handlers did is read, once, for the requests that wait on
+  // the owner in Needs you; the Inbox's list, on its own page (#3523), the evidence runs, below
+  // it, and the stand-in's card, in Settings, still read nothing.
   $("#tasks-pane").removeAttribute("data-collapsed");
   await layOut();
-  assert.deepEqual(made(from, "/api/inbox", "/api/runs").sort(), [
-    "GET /api/inbox/follows", "GET /api/inbox/runs", "GET /api/inbox?limit=50",
-  ], "opening the pane reads the Inbox once");
+  assert.deepEqual(made(from, "/api/inbox", "/api/runs"), ["GET /api/inbox/runs"],
+    "opening the pane reads what waits on the owner, not the Inbox");
   assert.deepEqual(made(from, "/api/standin/"), [], "the stand-in's card doesn't show: none of its lists is read");
+
+  // The Inbox's page opens: its lists are read, once, as it shows; closed again, a refresh
+  // reads them no more.
+  from = requests.length;
+  $("#inbox-page").hidden = false;
+  await layOut();
+  await refresh();
+  assert.deepEqual(made(from, "/api/inbox").sort(), [
+    "GET /api/inbox/follows", "GET /api/inbox/follows", "GET /api/inbox/runs", "GET /api/inbox/runs",
+    "GET /api/inbox?limit=50", "GET /api/inbox?limit=50",
+  ], "the open page reads the Inbox as it shows and on each refresh, and nothing more for Needs you");
+  $("#inbox-page").hidden = true;
+  from = requests.length;
+  await sandbox.loadInbox({ live: true });
+  assert.deepEqual(made(from, "/api/inbox?"), [], "the closed page reads no Inbox");
+  from = requests.length;
 
   // The evidence runs scroll into view: they are read, once (#3182).
   const runs = $("#runs-h").closest("section");
@@ -257,18 +278,17 @@ async function paneCases() {
   ], "the card in view reads its lists once each");
 
   // On a phone, which shows one pane at a time, a pane collapsed on a wider screen shows whole
-  // when its tab shows it: its Inbox is read then, not before.
+  // when its tab shows it: what waits on the owner in the Inbox is read then, not before.
   $("#settings").hidden = true;
   $("#tasks-pane").setAttribute("data-collapsed", "");
   from = requests.length;
-  await sandbox.loadInbox({ live: true });
+  await sandbox.loadInboxAsked();
   await layOut();
   assert.deepEqual(made(from, "/api/inbox"), [], "collapsed on a wide screen, the pane reads nothing");
   phone = true;
   await layOut();
-  assert.deepEqual(made(from, "/api/inbox").sort(), [
-    "GET /api/inbox/follows", "GET /api/inbox/runs", "GET /api/inbox?limit=50",
-  ], "on a phone the pane shows whole, and reads its Inbox once");
+  assert.deepEqual(made(from, "/api/inbox"), ["GET /api/inbox/runs"],
+    "on a phone the pane shows whole, and reads what waits on the owner once");
   phone = false;
   $("#tasks-pane").removeAttribute("data-collapsed");
   assert.deepEqual(stray, []);

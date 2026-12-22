@@ -1,6 +1,7 @@
 // The Inbox's setup controls on the whole page (#2563), run by tests/ui.rs. Unlike the other
 // Inbox tests, which load inbox.js alone and call initInbox() themselves, this one loads the
-// whole page as a browser does (tests/whole-page.cjs), and then drives the Inbox's Ignored
+// whole page as a browser does (tests/whole-page.cjs), opens the Inbox's page at #inbox (#3523),
+// and then drives the Inbox's Ignored
 // fold, Settings › Inbox (its handlers and Assigned work) and the GitHub tracker's Inbox
 // settings with clicks as a browser makes them. Each save must send its one request to the
 // agent, and Cancel none.
@@ -9,7 +10,7 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const {
   $, Event, EventSource, InputEvent, Versioned, answer, consts, context, document, intervals, load, location,
-  navigations, pageErrors, requests, scripts, settle, toasts, version, win,
+  navigate, navigations, pageErrors, requests, scripts, settle, toasts, version, win,
 } = require("./whole-page.cjs");
 
 const at = (src) => scripts.findIndex((s) => s.src === src);
@@ -210,14 +211,25 @@ async function openSettings(section) {
   assert.ok(values.has("settingsPage") && values.has("workerState"), "app.js looks for settings.js's and workers.js's state");
   const undefinedValues = [...values].filter((name) => vm.runInContext(`typeof ${name}`, context) === "undefined");
   assert.deepEqual(undefinedValues, [], "every value app.js looks for is on the page");
-  // The page's first read ran the Inbox's own; the settings it guards (the Inbox's Assigned work,
-  // the stand-in's and the owner's name) wait until a page of them shows (#3182).
-  const read = new Set(requests.filter((r) => r.method === "GET").map((r) => r.path.split("?")[0]));
+  // The page's first read ran only what Needs you lists of the Inbox (#3523); the settings it
+  // guards (the Inbox's Assigned work, the stand-in's and the owner's name) wait until a page of
+  // them shows (#3182).
+  let read = new Set(requests.filter((r) => r.method === "GET").map((r) => r.path.split("?")[0]));
+  assert.ok(read.has("/api/inbox/runs"), "the page read what waits on the owner as it started");
   for (const path of ["/api/inbox", "/api/inbox/actions"]) {
-    assert.ok(read.has(path), `the page read ${path} as it started`);
+    assert.ok(!read.has(path), `the page waits for the Inbox's page to read ${path}`);
   }
   const SETTINGS_READS = ["/api/inbox/assigned-work", "/api/standin", "/api/profile/name"];
   for (const path of SETTINGS_READS) assert.ok(!read.has(path), `the page waits to read ${path}`);
+  // The Inbox's page opens: it reads the Inbox and its handlers.
+  navigate("#inbox");
+  await settle();
+  read = new Set(requests.filter((r) => r.method === "GET").map((r) => r.path.split("?")[0]));
+  for (const path of ["/api/inbox", "/api/inbox/actions"]) {
+    assert.ok(read.has(path), `the Inbox's page read ${path} as it opened`);
+  }
+  assert.equal($("#inbox-page").hidden, false, "the Inbox's page shows");
+  assert.equal($(".layout").hidden, true, "in place of the panes");
 
   // The Inbox's Ignored fold: opened, it stays open when the Inbox is drawn again, and closed,
   // stays closed. The Inbox is read again on its collection events (#3181), never on a timer:

@@ -602,6 +602,7 @@ pub enum AuditRecord {
     ChatMemory(Box<ChatMemoryRecord>),
     InboxRun(Box<InboxRunRecord>),
     InboxAct(Box<InboxActRecord>),
+    InboxDelete(Box<InboxDeleteRecord>),
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -1004,6 +1005,70 @@ impl InboxActRecord {
             text.push_str(&format!(", {link}"));
         }
         text
+    }
+}
+
+/// That the owner deleted requests from their Inbox, or undid deleting them within its Undo
+/// window (#3523, see [`crate::inbox::requests`]): how many and their IDs in the Inbox, the
+/// state they were all deleted from when the owner deleted all of one, and where it was asked
+/// from. Never what the requests say, which stays in the owner's Inbox until it goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxDeleteRecord {
+    pub ts_ms: u64,
+    pub inbox_delete: InboxDeleteEvent,
+    /// How many requests.
+    pub count: usize,
+    /// Their IDs in the Inbox.
+    pub requests: Vec<String>,
+    /// The state, as the Inbox names it, when the owner deleted all the requests of one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub from: InboxFrom,
+}
+
+/// What the owner did with requests of their Inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxDeleteEvent {
+    /// Deleted: they can be brought back until their Undo window ends.
+    Deleted,
+    /// Brought back within the Undo window.
+    Undone,
+}
+
+/// Where the owner changed their Inbox from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxFrom {
+    WebUi,
+    CommandLine,
+}
+
+impl InboxDeleteRecord {
+    /// In words: "Inbox: you deleted 2 requests from the web UI: 3f9a1c07, 0b1c2d3e", "Inbox:
+    /// you deleted all 3 ignored requests from the command line: ...", "Inbox: you brought back
+    /// 1 deleted request from the web UI: 3f9a1c07".
+    pub fn describe(&self) -> String {
+        let requests = if self.count == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        let did = match (self.inbox_delete, &self.state) {
+            (InboxDeleteEvent::Deleted, Some(state)) => {
+                let state = state.replace('_', " ");
+                format!("deleted all {} {state} {requests}", self.count)
+            }
+            (InboxDeleteEvent::Deleted, None) => format!("deleted {} {requests}", self.count),
+            (InboxDeleteEvent::Undone, _) => {
+                format!("brought back {} deleted {requests}", self.count)
+            }
+        };
+        let from = match self.from {
+            InboxFrom::WebUi => "the web UI",
+            InboxFrom::CommandLine => "the command line",
+        };
+        format!("Inbox: you {did} from {from}: {}", self.requests.join(", "))
     }
 }
 
@@ -1658,6 +1723,15 @@ impl AuditLog {
     /// Notes a change one of the owner's Inbox handlers made, or tried to make, without what it
     /// says (see [`InboxActRecord`]).
     pub fn record_inbox_act(&self, mut record: InboxActRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes requests the owner deleted from their Inbox, or brought back, by their IDs only
+    /// (see [`InboxDeleteRecord`]).
+    pub fn record_inbox_delete(&self, mut record: InboxDeleteRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

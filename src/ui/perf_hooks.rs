@@ -180,6 +180,7 @@ async fn inbox(
         Added::New(_) => "new",
         Added::Joined(_) => "joined",
         Added::Seen(_) => "seen",
+        Added::Deleted => "deleted",
     };
     Ok(Json(json!({ "request": added.id(), "added": how })))
 }

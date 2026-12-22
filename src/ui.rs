@@ -3185,6 +3185,7 @@ async fn start_inner(
             post(standin_listening::add_channel),
         )
         .route("/api/inbox", get(inbox::list_requests))
+        .route("/api/inbox/counts", get(inbox::counts))
         .route("/api/inbox/bulk", post(inbox::bulk))
         .route("/api/inbox/requests/{id}", get(inbox::get_request))
         .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))

@@ -468,6 +468,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     tokio::spawn(proofkin::standin::log::keep_pruned(profile.clone()));
     // The Inbox's requests are kept no longer than the stand-in log's retention period.
     tokio::spawn(proofkin::inbox::keep_pruned(profile.clone()));
+    // A request deleted from the Inbox goes for good once its time to undo ends.
+    tokio::spawn(proofkin::inbox::keep_deletes_purged(profile.clone()));
     // Every part of the agent that holds a repository's GitHub event subscription starts it
     // (#2522), a plan's pull request step, Fix main first, the tracker and merge rules as the
     // Inbox does, with the account the profile reaches the repository with.

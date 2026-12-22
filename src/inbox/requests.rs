@@ -25,17 +25,46 @@
 //! An item is kept no longer than the retention period, counted from when the Inbox kept it;
 //! a request goes with its last item, and a grade at the end of its own retention (see
 //! [`Requests::prune`]).
+//!
+//! The owner can archive a request (#3523, see [`State::Archived`]): it leaves every other list
+//! and every count, keeping its items, triage and grades until the retention period ends, and
+//! [`Requests::unarchive`] returns it to the state it had; a new direct ask brings it back, as
+//! it does an ignored one. The owner can delete requests, one, many, or all of a state (see
+//! [`Requests::delete`] and [`Requests::delete_in`]): each leaves every list and count at once,
+//! and is kept whole, marked with when, until its Undo window of [`UNDO_MS`] ends, across
+//! restarts, so that [`Requests::undo_delete`] brings it back exactly. Then it goes, with its
+//! items, triage and grades, and what the handlers kept of it: their runs, follows and answers
+//! (see [`purge_deleted`]). Only the hashes of its refs that join requests and of its items'
+//! IDs are kept, until the retention period ends (see [`Gone`]), so that chatter about it stays
+//! out; a new direct ask still comes in, as a new request. A request a handler's run or a
+//! follow still works on isn't deleted, and says why (see [`delete`]).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{Ask, Item, Ref, Source, cut, redacted};
 use crate::profile::Profile;
 
 /// The requests' file in the Inbox's folder.
 pub const FILE: &str = "requests.json";
+
+/// How long the owner can undo a delete (#3523), in milliseconds: 10 minutes. The one place
+/// its length is kept: the web UI's API serves it to the page.
+pub const UNDO_MS: u64 = 10 * 60 * 1000;
+/// [`UNDO_MS`] in seconds, as the requests count time.
+const UNDO_SECS: u64 = UNDO_MS / 1000;
+
+/// What an operation on a list of requests did with each of them, once each, in the order
+/// first given: done, or refused with why.
+pub type Each = Vec<(String, Result<()>)>;
+
+/// The requests a handler's run or a follow still works on, by ID, each with why it isn't
+/// deleted (see [`crate::inbox::actions::at_work`]).
+pub type AtWork = BTreeMap<String, String>;
 
 /// The most of a triage's summary and why kept, in characters each.
 const MAX_TRIAGE_CHARS: usize = 1000;
@@ -56,6 +85,96 @@ pub enum State {
     DoneElsewhere,
     /// The owner ignored it.
     Ignored,
+    /// The owner archived it (#3523): it is out of every other list and every count, until they
+    /// unarchive it or a new direct ask brings it back (see [`Archived`]).
+    Archived,
+}
+
+/// The owner archived a request (#3523): what [`Requests::unarchive`] returns it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Archived {
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// The state it had.
+    pub was: State,
+}
+
+/// A request the owner deleted (#3523), kept whole until its Undo window ends: out of every
+/// list and count, so that [`Requests::undo_delete`] brings it back exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    pub request: Request,
+}
+
+impl Deleted {
+    /// When its Undo window ends, in seconds since the Unix epoch.
+    pub fn ends(&self) -> u64 {
+        self.at.saturating_add(UNDO_SECS)
+    }
+}
+
+/// What the Inbox keeps of a deleted request once its Undo window ended (#3523): the SHA-256 of
+/// each name its refs that join requests are kept under (see [`Ref::kept_as`]) and of each of
+/// its items' source and ID, never what they say, until the retention period ends. An item
+/// about the same thing that doesn't ask the owner directly is left out, as chatter about an
+/// ignored request joins it unseen, and keeps it longer, as it would keep that request; one
+/// read again is left out too. A new direct ask comes in as a new request, and it goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gone {
+    pub keys: Vec<String>,
+    /// When the Inbox last kept one of its items, or left one out, in seconds since the Unix
+    /// epoch: its retention counts from then.
+    pub seen: u64,
+}
+
+impl Gone {
+    /// What is kept of `request`.
+    fn of(request: &Request) -> Self {
+        let mut keys: Vec<String> = Vec::new();
+        let names = request
+            .refs()
+            .into_iter()
+            .filter(|r| r.joins())
+            .flat_map(Ref::kept_as)
+            .chain(request.items.iter().map(item_name));
+        for key in names.map(|name| hashed(&name)) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Self {
+            keys,
+            seen: request.last_seen(),
+        }
+    }
+
+    /// Whether it has one of `keys`.
+    fn has(&self, keys: &[String]) -> bool {
+        keys.iter().any(|key| self.keys.contains(key))
+    }
+}
+
+/// The name `item` is known by among what deleted requests keep: its source and its ID there.
+fn item_name(item: &Item) -> String {
+    format!("item:{}:{}", item.source.name(), item.id)
+}
+
+/// The keys `item`'s refs that join requests are looked up by among what deleted requests keep
+/// (see [`Ref::looked_up_as`]).
+fn lookups(item: &Item) -> Vec<String> {
+    let names = item.refs.iter().filter(|r| r.joins());
+    names
+        .flat_map(Ref::looked_up_as)
+        .map(|name| hashed(&name))
+        .collect()
+}
+
+/// `name` hashed, as [`Gone`] keeps it: the first 128 bits of its SHA-256, in hexadecimal.
+fn hashed(name: &str) -> String {
+    let digest = Sha256::digest(format!("proofkin inbox deleted {name}").as_bytes());
+    data_encoding::HEXLOWER.encode(&digest[..16])
 }
 
 /// Why a request is done elsewhere (#2892).
@@ -369,6 +488,10 @@ pub struct Request {
     /// [`Request::snoozed_at`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed: Option<Snooze>,
+    /// When the owner archived it and the state it had, while it is archived (see
+    /// [`State::Archived`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<Archived>,
 }
 
 impl Request {
@@ -435,14 +558,25 @@ impl Request {
         self.items.iter().map(|item| item.seen).max().unwrap_or(0)
     }
 
-    /// Whether it is put away: ignored, or done elsewhere. Triage, a handler's hand-over and
-    /// retention leave it so.
+    /// Whether it is put away: ignored, done elsewhere, or archived. Triage, a handler's
+    /// hand-over and retention leave it so.
     pub fn put_away(&self) -> bool {
-        matches!(self.state, State::Ignored | State::DoneElsewhere)
+        matches!(
+            self.state,
+            State::Ignored | State::DoneElsewhere | State::Archived
+        )
     }
 
-    /// Whether triage should run on it: it isn't ignored nor done elsewhere, and it has no
-    /// triage of its revision.
+    /// Whether it is done elsewhere, or archived from there.
+    fn elsewhere(&self) -> bool {
+        self.state == State::DoneElsewhere
+            || self
+                .archived
+                .is_some_and(|archived| archived.was == State::DoneElsewhere)
+    }
+
+    /// Whether triage should run on it: it isn't put away, and it has no triage of its
+    /// revision.
     pub fn needs_triage(&self) -> bool {
         !self.put_away()
             && self
@@ -477,13 +611,16 @@ pub enum Added {
     Joined(String),
     /// The request already had it: nothing changed.
     Seen(String),
+    /// It is about a deleted request, and is left out (see [`Gone`]): it has no request.
+    Deleted,
 }
 
 impl Added {
-    /// The request's ID.
+    /// The request's ID: empty for an item left out as a deleted request's.
     pub fn id(&self) -> &str {
         match self {
             Self::New(id) | Self::Joined(id) | Self::Seen(id) => id,
+            Self::Deleted => "",
         }
     }
 }
@@ -493,6 +630,13 @@ impl Added {
 pub struct Requests {
     #[serde(default)]
     pub requests: Vec<Request>,
+    /// The requests the owner deleted whose delete can still be undone, or whose Undo window
+    /// ended since the Inbox last purged them (see [`Requests::purge_deleted`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<Deleted>,
+    /// What is kept of the requests deleted for good, until the retention period ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<Gone>,
 }
 
 impl Requests {
@@ -535,13 +679,16 @@ impl Requests {
     /// Adds `item`. One a request already has (the same ID in the same source) changes
     /// nothing. Otherwise it joins the request that shares a ref with it, or starts one. An
     /// item that shares refs with several requests joins them into the oldest: they were
-    /// about one thing. The merged request is ignored only if all of them were; else it is
-    /// triaged again. An item that asks the owner directly (see [`super::Ask`]) brings an
-    /// ignored request back: it waits for them, to be triaged again, and says who asked (see
-    /// [`Back`]). So does one asked after the read that moved a request done elsewhere, which
-    /// then moves again only on what happens after it came back (see [`Watch::back`]). Other
-    /// items leave it ignored, or done elsewhere. An item that joins a request ends its snooze
-    /// until something new comes, and one that asks directly ends any snooze (see [`Snooze`]).
+    /// about one thing. The merged request is ignored only if all of them were, and archived
+    /// only if all of them were; else it is triaged again. An item that asks the owner directly
+    /// (see [`super::Ask`]) brings an ignored or archived request back: it waits for them, to
+    /// be triaged again, and says who asked (see [`Back`]). So does one asked after the read
+    /// that moved a request done elsewhere, which then moves again only on what happens after
+    /// it came back (see [`Watch::back`]). Other items leave it ignored, archived, or done
+    /// elsewhere. An item that joins a request ends its snooze until something new comes, and
+    /// one that asks directly ends any snooze (see [`Snooze`]). An item of a deleted request,
+    /// or one that would join it and doesn't ask the owner directly, is left out (see
+    /// [`Gone`]); while the delete can be undone, the latter joins it.
     pub fn add(&mut self, item: Item) -> Added {
         if let Some(request) = self
             .requests
@@ -550,10 +697,38 @@ impl Requests {
         {
             return Added::Seen(request.id.clone());
         }
+        // A deleted request's item read again stays out, as it would join it unseen.
+        let name = hashed(&item_name(&item));
+        let deleted = self.deleted.iter();
+        if deleted
+            .flat_map(|deleted| &deleted.request.items)
+            .any(|kept| kept.same(&item))
+            || self.gone.iter().any(|gone| gone.keys.contains(&name))
+        {
+            return Added::Deleted;
+        }
         let matched: Vec<usize> = (0..self.requests.len())
             .filter(|&at| self.requests[at].joins(&item))
             .collect();
+        let back = Back::of(&item);
         let Some((&first, rest)) = matched.split_first() else {
+            let keys = lookups(&item);
+            if back.is_some() {
+                // A new direct ask comes in, and what a deleted request left is done with.
+                self.gone.retain(|gone| !gone.has(&keys));
+            } else if let Some(deleted) = self
+                .deleted
+                .iter_mut()
+                .find(|deleted| deleted.request.joins(&item))
+            {
+                // Chatter joins a request whose delete can be undone, to come back with it.
+                deleted.request.items.push(item);
+                deleted.request.changed();
+                return Added::Deleted;
+            } else if let Some(gone) = self.gone.iter_mut().find(|gone| gone.has(&keys)) {
+                gone.seen = gone.seen.max(item.seen);
+                return Added::Deleted;
+            }
             let id = self.new_id();
             self.requests.push(Request {
                 id: id.clone(),
@@ -568,10 +743,10 @@ impl Requests {
                 elsewhere: Watch::default(),
                 context: Default::default(),
                 snoozed: None,
+                archived: None,
             });
             return Added::New(id);
         };
-        let back = Back::of(&item);
         // Something new ends a snooze until there is; a direct ask ends any snooze.
         let wakes = back.is_some();
         let mut merged = Vec::new();
@@ -580,8 +755,9 @@ impl Requests {
         }
         let request = &mut self.requests[first];
         if !merged.is_empty() {
-            let all_ignored = request.state == State::Ignored
-                && merged.iter().all(|other| other.state == State::Ignored);
+            // Requests all ignored, or all archived, stay so.
+            let put_away = matches!(request.state, State::Ignored | State::Archived)
+                && merged.iter().all(|other| other.state == request.state);
             for other in merged.into_iter().rev() {
                 request.items.extend(other.items);
                 request.grades.extend(other.grades);
@@ -590,23 +766,24 @@ impl Requests {
             }
             request.grades.sort_by_key(|grade| grade.at);
             request.triage = None;
-            request.state = if all_ignored {
-                State::Ignored
-            } else {
-                State::New
-            };
+            if !put_away {
+                request.state = State::New;
+                request.archived = None;
+            }
             request.done_elsewhere = None;
         }
         // A done-elsewhere request comes back only on an ask made after the read that moved
         // it: the notification of the merge that moved it may ask too.
         let after_move = request.elsewhere.read.is_none_or(|read| item.at > read);
+        let elsewhere = request.elsewhere();
         let returns = match request.state {
             State::Ignored => true,
             State::DoneElsewhere => after_move,
+            State::Archived => !elsewhere || after_move,
             _ => false,
         };
         if returns && let Some(back) = back {
-            if request.state == State::DoneElsewhere {
+            if elsewhere {
                 request.done_elsewhere = None;
                 request.elsewhere.came_back(item.seen);
                 // A new review request or assignment that a read checks asks the owner again,
@@ -619,6 +796,7 @@ impl Requests {
             }
             request.state = State::Waiting;
             request.back = Some(back);
+            request.archived = None;
         }
         if wakes || request.snoozed.as_ref().is_some_and(|s| s.until.is_none()) {
             request.snoozed = None;
@@ -688,7 +866,135 @@ impl Requests {
         request.back = None;
         request.done_elsewhere = None;
         request.snoozed = None;
+        request.archived = None;
         Ok(())
+    }
+
+    /// The owner archives each of `ids` at `now` (seconds since the Unix epoch), as
+    /// [`Requests::archive_at`] does.
+    pub fn archive(&mut self, ids: &[String], now: u64) -> Each {
+        each(ids, |id| self.archive_at(id, now))
+    }
+
+    /// The owner archives request `id` at `now` (#3523, see [`State::Archived`]): it keeps
+    /// everything it has but its snooze, which ends. Fails for one archived already.
+    pub fn archive_at(&mut self, id: &str, now: u64) -> Result<()> {
+        let request = self.get_mut(id)?;
+        if request.state == State::Archived {
+            bail!("request {id} is archived already");
+        }
+        request.archived = Some(Archived {
+            at: now,
+            was: request.state,
+        });
+        request.state = State::Archived;
+        request.snoozed = None;
+        Ok(())
+    }
+
+    /// The owner unarchives each of `ids`, as [`Requests::unarchive_one`] does.
+    pub fn unarchive(&mut self, ids: &[String]) -> Each {
+        each(ids, |id| self.unarchive_one(id))
+    }
+
+    /// The owner unarchives request `id`: it has the state it had when they archived it, or is
+    /// new when that can't be had again, such as done elsewhere after a merge cleared why.
+    /// Fails for one not archived.
+    pub fn unarchive_one(&mut self, id: &str) -> Result<()> {
+        let request = self.get_mut(id)?;
+        let Some(archived) = request
+            .archived
+            .take()
+            .filter(|_| request.state == State::Archived)
+        else {
+            bail!("request {id} isn't archived");
+        };
+        request.state = match archived.was {
+            State::Archived => State::New,
+            State::DoneElsewhere if request.done_elsewhere.is_none() => State::New,
+            was => was,
+        };
+        Ok(())
+    }
+
+    /// The owner deletes each of `ids` at `now` (seconds since the Unix epoch), as
+    /// [`Requests::delete_one`] does.
+    pub fn delete(&mut self, ids: &[String], now: u64, at_work: &AtWork) -> Each {
+        each(ids, |id| self.delete_one(id, now, at_work))
+    }
+
+    /// The owner deletes every request of `state` at `now`: only ignored, done-elsewhere and
+    /// archived requests are deleted so, each as [`Requests::delete_one`] does.
+    pub fn delete_in(&mut self, state: State, now: u64, at_work: &AtWork) -> Result<Each> {
+        if !matches!(
+            state,
+            State::Ignored | State::DoneElsewhere | State::Archived
+        ) {
+            bail!("only ignored, done-elsewhere or archived requests are deleted all at once");
+        }
+        let ids: Vec<String> = (self.requests.iter())
+            .filter(|request| request.state == state)
+            .map(|request| request.id.clone())
+            .collect();
+        Ok(self.delete(&ids, now, at_work))
+    }
+
+    /// The owner deletes request `id` at `now` (#3523): it leaves every list and count at once,
+    /// and is kept whole until its Undo window ends (see [`Deleted`]). Fails for one deleted
+    /// already, and for one in `at_work`, with why.
+    pub fn delete_one(&mut self, id: &str, now: u64, at_work: &AtWork) -> Result<()> {
+        if self.deleted.iter().any(|deleted| deleted.request.id == id) {
+            bail!("request {id} is deleted already");
+        }
+        let Some(at) = self.requests.iter().position(|request| request.id == id) else {
+            bail!("there is no request {id:?} in the Inbox");
+        };
+        if let Some(why) = at_work.get(id) {
+            bail!("request {id} isn't deleted: {why}");
+        }
+        let request = self.requests.remove(at);
+        self.deleted.push(Deleted { at: now, request });
+        Ok(())
+    }
+
+    /// The owner undoes deleting each of `ids` at `now`, as [`Requests::undo_delete_one`] does.
+    pub fn undo_delete(&mut self, ids: &[String], now: u64) -> Each {
+        each(ids, |id| self.undo_delete_one(id, now))
+    }
+
+    /// The owner undoes deleting request `id` at `now`: it is back as it was, with any item
+    /// that joined it since. Fails once its Undo window ended.
+    pub fn undo_delete_one(&mut self, id: &str, now: u64) -> Result<()> {
+        let Some(at) = (self.deleted.iter()).position(|deleted| deleted.request.id == id) else {
+            if self.get(id).is_some() {
+                bail!("request {id} isn't deleted");
+            }
+            bail!("there is no deleted request {id:?} to bring back");
+        };
+        if now >= self.deleted[at].ends() {
+            bail!("the time to undo deleting request {id} has ended");
+        }
+        let deleted = self.deleted.remove(at);
+        self.requests.push(deleted.request);
+        Ok(())
+    }
+
+    /// Deletes for good at `now` each deleted request whose Undo window ended: only what
+    /// [`Gone`] says is kept of it. Returns how many it deleted.
+    pub fn purge_deleted(&mut self, now: u64) -> usize {
+        let (ended, kept) = std::mem::take(&mut self.deleted)
+            .into_iter()
+            .partition::<Vec<_>, _>(|deleted| now >= deleted.ends());
+        self.deleted = kept;
+        self.gone
+            .extend(ended.iter().map(|deleted| Gone::of(&deleted.request)));
+        ended.len()
+    }
+
+    /// When the next Undo window ends, in seconds since the Unix epoch, if a delete can still
+    /// be undone.
+    pub fn next_purge(&self) -> Option<u64> {
+        self.deleted.iter().map(Deleted::ends).min()
     }
 
     /// The owner snoozes request `id` at `now` (#2621), until `until` (seconds since the Unix
@@ -700,6 +1006,7 @@ impl Requests {
         match request.state {
             State::Ignored => bail!("request {id} is ignored"),
             State::DoneElsewhere => bail!("request {id} is done elsewhere"),
+            State::Archived => bail!("request {id} is archived"),
             _ => {}
         }
         if until.is_some_and(|until| until <= now) {
@@ -760,18 +1067,19 @@ impl Requests {
         self.retriage_at(id, crate::runs::unix_now())
     }
 
-    /// The owner has request `id` triaged again at `now`, ignored, done elsewhere or not: one a
-    /// handler handed over to them goes back to the handlers (see [`Held`]), and one done
-    /// elsewhere comes back as [`Requests::unignore_at`] brings it back.
+    /// The owner has request `id` triaged again at `now`, ignored, done elsewhere, archived or
+    /// not: one a handler handed over to them goes back to the handlers (see [`Held`]), and one
+    /// done elsewhere comes back as [`Requests::unignore_at`] brings it back.
     pub fn retriage_at(&mut self, id: &str, now: u64) -> Result<()> {
         let request = self.get_mut(id)?;
-        if request.state == State::DoneElsewhere {
+        if request.elsewhere() {
             request.done_elsewhere = None;
             request.elsewhere.came_back(now);
         }
         request.triage = None;
         request.state = State::New;
         request.held = None;
+        request.archived = None;
         Ok(())
     }
 
@@ -904,9 +1212,13 @@ impl Requests {
     /// Removes at `now` each item kept longer ago than the retention period of
     /// `retention_secs`, and each grade given longer ago. A request that loses an item but
     /// keeps others loses its triage, which may tell of what left, and is triaged again; one
-    /// that loses its last item goes. Returns how many items it removed.
+    /// that loses its last item goes. What is kept of a request deleted for good goes once the
+    /// retention period has passed since it was last seen (see [`Gone`]); the deleted requests
+    /// are purged apart, with what the handlers kept of them (see [`purge_deleted`]). Returns
+    /// how many items it removed.
     pub fn prune(&mut self, now: u64, retention_secs: u64) -> usize {
         let kept = |at: u64| now.saturating_sub(at) <= retention_secs;
+        self.gone.retain(|gone| kept(gone.seen));
         let mut removed = 0;
         for request in &mut self.requests {
             let before = request.items.len();
@@ -925,24 +1237,133 @@ impl Requests {
         removed
     }
 
-    /// A new request ID: 8 hexadecimal digits that no request has.
+    /// A new request ID: 8 hexadecimal digits that no request has, deleted or not.
     fn new_id(&self) -> String {
         loop {
             let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
-            if self.get(&id).is_none() {
+            let deleted = self.deleted.iter().any(|deleted| deleted.request.id == id);
+            if self.get(&id).is_none() && !deleted {
                 return id;
             }
         }
     }
 }
 
+/// `one` on each of `ids`, trimmed, once each, in the order first given.
+fn each(ids: &[String], mut one: impl FnMut(&str) -> Result<()>) -> Each {
+    let mut done: Each = Vec::new();
+    for id in ids.iter().map(|id| id.trim()) {
+        if done.iter().any(|(seen, _)| seen == id) {
+            continue;
+        }
+        let result = one(id);
+        done.push((id.to_owned(), result));
+    }
+    done
+}
+
+/// Wakes [`crate::inbox::keep_deletes_purged`] when a delete starts an Undo window.
+pub(super) static PURGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The owner deletes each of `ids` from `profile`'s Inbox at `now` (seconds since the Unix
+/// epoch), as [`Requests::delete`] does: one a handler's run or a follow still works on isn't
+/// deleted, and says why (see [`crate::inbox::actions::at_work`]).
+pub fn delete(profile: &Profile, ids: &[String], now: u64) -> Result<Each> {
+    let ids: Vec<String> = ids.iter().map(|id| id.trim().to_owned()).collect();
+    let picked = |request: &Request| ids.contains(&request.id);
+    deleting(profile, now, picked, |requests, at_work| {
+        Ok(requests.delete(&ids, now, at_work))
+    })
+}
+
+/// The owner deletes every request of `state` from `profile`'s Inbox at `now`, as
+/// [`Requests::delete_in`] does, and as [`delete`] says.
+pub fn delete_in(profile: &Profile, state: State, now: u64) -> Result<Each> {
+    let picked = |request: &Request| request.state == state;
+    deleting(profile, now, picked, |requests, at_work| {
+        requests.delete_in(state, now, at_work)
+    })
+}
+
+/// Runs `delete` on `profile`'s requests with those `picked` that a handler's run or a follow
+/// still works on at `now`, and wakes the purge for the Undo windows it starts.
+fn deleting(
+    profile: &Profile,
+    now: u64,
+    picked: impl Fn(&Request) -> bool,
+    delete: impl FnOnce(&mut Requests, &AtWork) -> Result<Each>,
+) -> Result<Each> {
+    let snapshot = Requests::load(profile)?;
+    let picked: Vec<&Request> = snapshot.requests.iter().filter(|r| picked(r)).collect();
+    let at_work = crate::inbox::actions::at_work(profile, &picked, now)?;
+    let each = Requests::update(profile, |requests| delete(requests, &at_work))?;
+    PURGE.notify_one();
+    Ok(each)
+}
+
+/// Deletes for good at `now` each of `profile`'s deleted requests whose Undo window ended (see
+/// [`Requests::purge_deleted`]), with what the handlers kept of it (see
+/// [`crate::inbox::actions::forget`]): that first, so a failure leaves the request to try again.
+/// Returns how many it deleted, and when the next Undo window ends, if one is open; with no
+/// requests, it deletes none.
+pub fn purge_deleted(profile: &Profile, now: u64) -> Result<(usize, Option<u64>)> {
+    if !Requests::path(profile).exists() {
+        return Ok((0, None));
+    }
+    // A request whose window ended can't be brought back, so this is what the update purges.
+    let ended: Vec<String> = (Requests::load(profile)?.deleted.into_iter())
+        .filter(|deleted| now >= deleted.ends())
+        .map(|deleted| deleted.request.id)
+        .collect();
+    crate::inbox::actions::forget(profile, &ended)?;
+    Requests::update(profile, |requests| {
+        Ok((requests.purge_deleted(now), requests.next_purge()))
+    })
+}
+
+/// The owner undoes deleting each of `ids` from `profile`'s Inbox at `now`, as
+/// [`Requests::undo_delete`] does.
+pub fn undo_delete(profile: &Profile, ids: &[String], now: u64) -> Result<Each> {
+    Requests::update(profile, |requests| Ok(requests.undo_delete(ids, now)))
+}
+
+/// Notes in `profile`'s audit log the requests of `each` the owner deleted, or brought back
+/// (`event`), from `from`: how many and their IDs, never what they say (see
+/// [`crate::audit::InboxDeleteRecord`]); with `state`, the state all were deleted from. Those
+/// refused aren't noted, and nothing is when all were.
+pub fn audit_deletes(
+    profile: &Profile,
+    event: crate::audit::InboxDeleteEvent,
+    from: crate::audit::InboxFrom,
+    state: Option<State>,
+    each: &Each,
+) {
+    let done: Vec<String> = (each.iter())
+        .filter(|(_, result)| result.is_ok())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if done.is_empty() {
+        return;
+    }
+    let record = crate::audit::InboxDeleteRecord {
+        ts_ms: 0,
+        inbox_delete: event,
+        count: done.len(),
+        requests: done,
+        state: state.map(|state| crate::inbox::view::state_name(state).to_owned()),
+        from,
+    };
+    crate::audit::AuditLog::new(profile.audit_path()).record_inbox_delete(record);
+}
+
 /// Removes from `profile`'s Inbox at `now` what is older than the retention period of
-/// `retention_secs` (see [`Requests::prune`]). Returns how many items it removed; with no
-/// requests, it makes none.
+/// `retention_secs` (see [`Requests::prune`]), and the deleted requests whose Undo window ended
+/// (see [`purge_deleted`]). Returns how many items it removed; with no requests, it makes none.
 pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> {
     if !Requests::path(profile).exists() {
         return Ok(0);
     }
+    purge_deleted(profile, now)?;
     Requests::update(profile, |requests| Ok(requests.prune(now, retention_secs)))
 }
 
@@ -1510,5 +1931,439 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         assert_eq!(ids(), ["m1"]);
         agent.abort();
+    }
+
+    /// Each operation's answer for each ID: done, or refused with why.
+    fn errors(done: &Each) -> Vec<(&str, Option<String>)> {
+        done.iter()
+            .map(|(id, result)| (id.as_str(), result.as_ref().err().map(|e| e.to_string())))
+            .collect()
+    }
+
+    fn new_request(requests: &mut Requests, id: &str, text: &str) -> String {
+        let added = requests.add(item(Source::Mail, id, "inbox", text, NOW));
+        added.id().to_owned()
+    }
+
+    /// Archiving takes requests out of every count, keeping what they have (#3523): triage
+    /// leaves them archived and a snooze is refused. Unarchiving returns each to the state it
+    /// had, exactly. Each of many IDs is done once, in the order given, or refused with why.
+    #[test]
+    fn archived_requests_leave_every_count_until_unarchived_to_the_state_they_had() {
+        let mut requests = Requests::default();
+        let waiting = new_request(&mut requests, "m1", "AB#1");
+        requests
+            .record_triage(&waiting, triage(Verdict::Act, 0))
+            .unwrap();
+        let triaged = new_request(&mut requests, "m2", "AB#2");
+        requests
+            .record_triage(&triaged, triage(Verdict::Fyi, 0))
+            .unwrap();
+        let ignored = new_request(&mut requests, "m3", "AB#3");
+        requests.ignore(&ignored).unwrap();
+        let before = requests.clone();
+
+        let spaced = format!(" {triaged} ");
+        let ids = [waiting.as_str(), &spaced, &ignored, &waiting, "nope"];
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let done = requests.archive(&ids, NOW + 60);
+        let nope = "there is no request \"nope\" in the Inbox".to_owned();
+        let expected = [
+            (waiting.as_str(), None),
+            (triaged.as_str(), None),
+            (ignored.as_str(), None),
+            ("nope", Some(nope)),
+        ];
+        assert_eq!(errors(&done), expected);
+        for request in &requests.requests {
+            assert_eq!(request.state, State::Archived);
+            assert!(request.put_away() && !request.needs_triage());
+        }
+        let counts = crate::inbox::view::counts(&requests.requests, NOW + 60);
+        assert!(counts.values().all(|count| *count == 0), "{counts:?}");
+        requests
+            .record_triage(&waiting, triage(Verdict::Act, 0))
+            .unwrap();
+        assert_eq!(requests.get(&waiting).unwrap().state, State::Archived);
+        let snooze = requests.snooze_at(&waiting, None, NOW + 61).unwrap_err();
+        assert_eq!(snooze.to_string(), format!("request {waiting} is archived"));
+        let again = requests.archive_at(&waiting, NOW + 61).unwrap_err();
+        assert_eq!(
+            again.to_string(),
+            format!("request {waiting} is archived already")
+        );
+
+        let ids = [waiting.clone(), triaged.clone(), ignored.clone()];
+        let done = requests.unarchive(&ids);
+        assert!(done.iter().all(|(_, result)| result.is_ok()));
+        assert_eq!(requests, before);
+        let not = requests.unarchive_one(&waiting).unwrap_err();
+        assert_eq!(not.to_string(), format!("request {waiting} isn't archived"));
+    }
+
+    /// A new direct ask brings an archived request back to wait for the owner, as it does an
+    /// ignored one; chatter joins it and leaves it archived (#3523).
+    #[test]
+    fn a_new_direct_ask_brings_an_archived_request_back_and_chatter_leaves_it_archived() {
+        let mut requests = Requests::default();
+        let id = new_request(&mut requests, "m1", WIDGETS_PR);
+        requests.archive_at(&id, NOW + 1).unwrap();
+        let chatter = item(Source::Github, "n1", "widgets", WIDGETS_PR, NOW + 2);
+        assert_eq!(requests.add(chatter), Added::Joined(id.clone()));
+        let request = requests.get(&id).unwrap();
+        assert_eq!((request.state, request.items.len()), (State::Archived, 2));
+
+        let mut asked = item(Source::Teams, "t1", "chat-7", WIDGETS_PR, NOW + 3);
+        asked.ask = Some(Ask::Mention);
+        assert_eq!(requests.add(asked), Added::Joined(id.clone()));
+        let request = requests.get(&id).unwrap();
+        assert_eq!((request.state, request.archived), (State::Waiting, None));
+        assert!(request.back.is_some() && request.needs_triage());
+    }
+
+    /// Deleting requests takes them out of every list and count at once, each once and in
+    /// order, or refuses with why; undoing it within its window brings each back exactly as it
+    /// was, and once the window ended it is refused (#3523).
+    #[test]
+    fn deleted_requests_leave_every_list_and_come_back_exactly_on_undo_within_the_window() {
+        let mut requests = Requests::default();
+        let a = new_request(&mut requests, "m1", "AB#1");
+        requests.record_triage(&a, triage(Verdict::Act, 0)).unwrap();
+        let b = new_request(&mut requests, "m2", "AB#2");
+        requests.ignore(&b).unwrap();
+        let c = new_request(&mut requests, "m3", "AB#3");
+        let kept = requests.clone();
+        let at_work = AtWork::from([(c.clone(), "a follow follows it".to_owned())]);
+
+        let ids = [a.clone(), b.clone(), a.clone(), c.clone()];
+        let done = requests.delete(&ids, NOW, &at_work);
+        let busy = format!("request {c} isn't deleted: a follow follows it");
+        let expected = [
+            (a.as_str(), None),
+            (b.as_str(), None),
+            (c.as_str(), Some(busy)),
+        ];
+        assert_eq!(errors(&done), expected);
+        let left: Vec<&str> = requests.requests.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(left, [c.as_str()]);
+        let counts = crate::inbox::view::counts(&requests.requests, NOW);
+        let counted = [counts["waiting"].clone(), counts["ignored"].clone()];
+        assert_eq!(counted, [0, 0]);
+        let twice = requests.delete_one(&a, NOW, &AtWork::new()).unwrap_err();
+        assert_eq!(twice.to_string(), format!("request {a} is deleted already"));
+        assert!(requests.archive_at(&a, NOW).is_err());
+
+        let ids = [b.clone(), a.clone(), c.clone()];
+        let done = requests.undo_delete(&ids, NOW + UNDO_SECS - 1);
+        let not = format!("request {c} isn't deleted");
+        let expected = [
+            (b.as_str(), None),
+            (a.as_str(), None),
+            (c.as_str(), Some(not)),
+        ];
+        assert_eq!(errors(&done), expected);
+        assert!(requests.deleted.is_empty());
+        for id in [&a, &b, &c] {
+            assert_eq!(requests.get(id), kept.get(id));
+        }
+
+        requests.delete(std::slice::from_ref(&a), NOW + 10, &AtWork::new());
+        let late = requests.undo_delete_one(&a, NOW + 10 + UNDO_SECS);
+        let ended = format!("the time to undo deleting request {a} has ended");
+        assert_eq!(late.unwrap_err().to_string(), ended);
+        let unknown = requests.undo_delete_one("nope", NOW).unwrap_err();
+        let unknown_why = "there is no deleted request \"nope\" to bring back";
+        assert_eq!(unknown.to_string(), unknown_why);
+    }
+
+    /// A delete survives a restart: read again from its file, it can still be undone within
+    /// its window (#3523). A delete whose window ended while the agent was down is purged when
+    /// it starts: the request goes from requests.json for good, and none of its text, IDs or
+    /// places is kept, only hashes; its handlers' runs, follows and answers go with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_survives_a_restart_then_goes_for_good_leaving_only_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let now = crate::runs::unix_now();
+        let id = Requests::update(&profile, |requests| {
+            let text = format!("Ada's secret plan for {WIDGETS_PR}");
+            let secret = item(
+                Source::Teams,
+                "msg-secret-1",
+                "chat-secret",
+                &text,
+                now - 3600,
+            );
+            Ok(requests.add(secret).id().to_owned())
+        })
+        .unwrap();
+        let ids = vec![id.clone()];
+        let done = delete(&profile, &ids, now).unwrap();
+        assert!(done[0].1.is_ok());
+        assert!(Requests::load(&profile).unwrap().get(&id).is_none());
+
+        // An agent that starts again reads the delete from the file, and can undo it.
+        let done = Requests::update(&profile, |requests| {
+            Ok(requests.undo_delete(&ids, now + UNDO_SECS - 1))
+        })
+        .unwrap();
+        assert!(done[0].1.is_ok());
+        assert!(Requests::load(&profile).unwrap().get(&id).is_some());
+
+        // What the handlers kept of it goes with it; what they kept of another request stays.
+        let run = |run: &str, request: &str| {
+            serde_json::from_value::<crate::inbox::actions::Run>(serde_json::json!({
+                "id": run, "handler": "reply", "request": request, "revision": 0,
+                "triaged": now, "at": now, "outcome": "proposed", "why": "Ada's secret ask",
+                "proposals": [{
+                    "action": "reply", "target": "the Teams thread of item 1",
+                    "policy": "practice", "text": "Ada, the secret plan is fine",
+                    "acted": { "status": "practice", "policy": "practice", "at": now },
+                }],
+            }))
+            .unwrap()
+        };
+        crate::inbox::actions::Runs::update(&profile, |runs| {
+            runs.runs.extend([run("r1", &id), run("r2", "other")]);
+            Ok(())
+        })
+        .unwrap();
+        let follow = serde_json::from_value(serde_json::json!({
+            "id": "f1", "handler": "reply", "request": id,
+            "thing": { "kind": "pull-request", "repo": "github.com/contoso-labs/widgets",
+                "number": 12 },
+            "until": "pull-request-merged", "every_mins": 30, "max_runs": 5, "started": now,
+            "deadline": now + DAY, "status": "done", "ended": now,
+            "evidence": "Ada said the secret plan merged",
+        }))
+        .unwrap();
+        crate::inbox::actions::Follows::update(&profile, |follows| {
+            follows.follows.push(follow);
+            Ok(())
+        })
+        .unwrap();
+        let question = serde_json::from_value(serde_json::json!({
+            "request": id, "revision": 0, "repo": "github.com/contoso-labs/widgets",
+            "started": now, "on": "#devboxes:widgets", "plan": 1, "run": "run-1", "key": "k1",
+            "state": "failed", "why": "Ada's secret question failed", "ended": now,
+        }))
+        .unwrap();
+        crate::inbox::actions::repo_question::answer::Questions::update(&profile, |questions| {
+            questions.questions.push(question);
+            Ok(())
+        })
+        .unwrap();
+        let done = delete(&profile, &ids, now - UNDO_SECS).unwrap();
+        assert!(done[0].1.is_ok());
+        let agent = tokio::spawn(crate::inbox::keep_deletes_purged(profile.clone()));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        agent.abort();
+        let runs = crate::inbox::actions::Runs::load(&profile).unwrap();
+        let left: Vec<&str> = runs.runs.iter().map(|run| run.request.as_str()).collect();
+        assert_eq!(left, ["other"]);
+        let inbox = profile.inbox_dir();
+        for file in ["follows.json", "questions.json"] {
+            let text = std::fs::read_to_string(inbox.join(file)).unwrap();
+            assert!(
+                !text.contains("secret") && !text.contains(&id),
+                "{file}: {text}"
+            );
+        }
+        let text = std::fs::read_to_string(Requests::path(&profile)).unwrap();
+        let secrets = [
+            &id,
+            "msg-secret-1",
+            "chat-secret",
+            "secret",
+            "widgets",
+            "Ada",
+        ];
+        for secret in secrets {
+            assert!(!text.contains(secret), "{secret} is kept: {text}");
+        }
+        let requests = Requests::load(&profile).unwrap();
+        assert!(requests.requests.is_empty() && requests.deleted.is_empty());
+        assert_eq!(requests.gone.len(), 1);
+        assert_eq!(requests.gone[0].seen, now - 3600);
+        let hashes = &requests.gone[0].keys;
+        assert!(!hashes.is_empty());
+        for key in hashes {
+            assert!(key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    /// Chatter about a deleted request stays out (#3523): while the delete can be undone, it
+    /// joins the request to come back with it. Once the request is gone, an item about the
+    /// same thing (on GitHub an issue shares its pull request's numbers, and a work item named
+    /// with its organization is the one named without) or one of its items read again is left
+    /// out, unless it asks the owner directly: that comes in as a new request, and what was
+    /// kept goes. What is kept goes too once the retention period passed since it was seen.
+    #[test]
+    fn chatter_about_a_deleted_request_stays_out_and_a_new_direct_ask_comes_in_new() {
+        let mut requests = Requests::default();
+        let none = AtWork::new();
+        let id = new_request(&mut requests, "m1", WIDGETS_PR);
+        requests.ignore(&id).unwrap();
+        requests.delete(std::slice::from_ref(&id), NOW, &none);
+        let chatter = item(Source::Teams, "t1", "chat-7", WIDGETS_PR, NOW + 1);
+        assert_eq!(requests.add(chatter), Added::Deleted);
+        let reread = item(Source::Mail, "m1", "inbox", "read again", NOW + 2);
+        assert_eq!(requests.add(reread), Added::Deleted);
+        requests.undo_delete_one(&id, NOW + 2).unwrap();
+        let request = requests.get(&id).unwrap();
+        assert_eq!((request.state, request.items.len()), (State::Ignored, 2));
+
+        requests.delete(std::slice::from_ref(&id), NOW + 3, &none);
+        assert_eq!(requests.purge_deleted(NOW + 2 + UNDO_SECS), 0);
+        assert_eq!(requests.purge_deleted(NOW + 3 + UNDO_SECS), 1);
+        let issue = "https://github.com/contoso-labs/widgets/issues/12";
+        for chatter in [
+            item(Source::Github, "n1", "widgets", issue, NOW + DAY),
+            item(Source::Mail, "m1", "inbox", "read again", NOW + DAY),
+        ] {
+            assert_eq!(requests.add(chatter), Added::Deleted);
+        }
+        assert!(requests.requests.is_empty());
+        assert_eq!(requests.gone[0].seen, NOW + DAY);
+
+        let mut asked = item(Source::Teams, "t3", "chat-7", WIDGETS_PR, NOW + DAY + 1);
+        asked.ask = Some(Ask::Mention);
+        let Added::New(new) = requests.add(asked) else {
+            panic!("a new request")
+        };
+        assert_ne!(new, id);
+        assert!(requests.gone.is_empty());
+        let after = item(Source::Teams, "t4", "chat-7", WIDGETS_PR, NOW + DAY + 2);
+        assert_eq!(requests.add(after), Added::Joined(new));
+
+        let item_5 = new_request(&mut requests, "m5", "AB#5");
+        requests.delete(std::slice::from_ref(&item_5), NOW, &none);
+        requests.purge_deleted(NOW + UNDO_SECS);
+        let mut named = item(Source::AzureBoards, "w5", "contoso", "", NOW + 2 * DAY);
+        named.refs = vec![Ref::WorkItem {
+            organization: Some("Contoso".into()),
+            id: 5,
+        }];
+        assert_eq!(requests.add(named), Added::Deleted);
+        requests.prune(NOW + 2 * DAY + 30 * DAY, 30 * DAY);
+        assert_eq!(requests.gone.len(), 1);
+        requests.prune(NOW + 2 * DAY + 31 * DAY, 30 * DAY);
+        assert!(requests.gone.is_empty());
+    }
+
+    /// Deleting a whole state deletes only its requests, and only ignored, done-elsewhere or
+    /// archived ones are deleted so (#3523).
+    #[test]
+    fn deleting_a_whole_state_deletes_only_ignored_done_elsewhere_or_archived_requests() {
+        let mut requests = Requests::default();
+        let a = new_request(&mut requests, "m1", "AB#1");
+        let b = new_request(&mut requests, "m2", "AB#2");
+        let c = new_request(&mut requests, "m3", "AB#3");
+        let d = new_request(&mut requests, "m4", "AB#4");
+        requests.ignore(&a).unwrap();
+        requests.ignore(&b).unwrap();
+        requests.archive_at(&d, NOW).unwrap();
+        let none = AtWork::new();
+        for state in [State::New, State::Waiting, State::Triaged] {
+            let refused = requests.delete_in(state, NOW, &none).unwrap_err();
+            let why = "only ignored, done-elsewhere or archived requests are deleted all at once";
+            assert_eq!(refused.to_string(), why);
+        }
+        assert_eq!(requests.requests.len(), 4);
+
+        let done = requests.delete_in(State::Ignored, NOW, &none).unwrap();
+        assert_eq!(errors(&done), [(a.as_str(), None), (b.as_str(), None)]);
+        let done = requests.delete_in(State::Archived, NOW, &none).unwrap();
+        assert_eq!(errors(&done), [(d.as_str(), None)]);
+        let left: Vec<&str> = requests.requests.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(left, [c.as_str()]);
+        let done = requests
+            .delete_in(State::DoneElsewhere, NOW, &none)
+            .unwrap();
+        assert!(done.is_empty());
+    }
+
+    /// A request a handler still works on isn't deleted, and says why (#3523): one a follow
+    /// follows still, or one with a proposal waiting for the owner's sign-off. The others in
+    /// the same delete go, and once the follow stops, its request goes too.
+    #[test]
+    fn a_request_a_handler_still_works_on_is_not_deleted_and_says_why() {
+        use crate::inbox::actions::{Follows, Runs};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let (followed, asking, free) = Requests::update(&profile, |requests| {
+            let followed = new_request(requests, "m1", "AB#1");
+            let asking = new_request(requests, "m2", "AB#2");
+            let free = new_request(requests, "m3", "AB#3");
+            Ok((followed, asking, free))
+        })
+        .unwrap();
+        let follow = serde_json::from_value(serde_json::json!({
+            "id": "f1",
+            "handler": "pr-review",
+            "request": followed,
+            "thing": { "kind": "pull-request", "repo": "github.com/contoso-labs/widgets",
+                "number": 12 },
+            "until": "pull-request-merged",
+            "every_mins": 30,
+            "max_runs": 5,
+            "started": NOW,
+            "deadline": NOW + DAY,
+            "status": "following",
+        }))
+        .unwrap();
+        Follows::update(&profile, |follows| {
+            follows.follows.push(follow);
+            Ok(())
+        })
+        .unwrap();
+        let run = serde_json::from_value(serde_json::json!({
+            "id": "r1",
+            "handler": "pr-review",
+            "request": asking,
+            "revision": 0,
+            "triaged": NOW,
+            "at": NOW,
+            "outcome": "proposed",
+            "why": "a review",
+            "proposals": [{
+                "action": "review",
+                "target": "pull request github.com/contoso-labs/widgets#12",
+                "policy": "ask",
+                "text": "Looks good",
+                "acted": { "status": "asking", "policy": "ask", "at": NOW },
+            }],
+        }))
+        .unwrap();
+        Runs::update(&profile, |runs| {
+            runs.runs.push(run);
+            Ok(())
+        })
+        .unwrap();
+
+        let ids = [followed.clone(), asking.clone(), free.clone()];
+        let done = delete(&profile, &ids, NOW).unwrap();
+        let refused = errors(&done);
+        let follows = refused[0].1.as_deref().unwrap();
+        assert!(
+            follows.starts_with(&format!("request {followed} isn't deleted: the pr-review"))
+                && follows.contains("follow still follows pull request")
+                && follows.ends_with("stop the follow first"),
+            "{follows}"
+        );
+        let signs = refused[1].1.as_deref().unwrap();
+        assert!(
+            signs.contains("proposal to pull request github.com/contoso-labs/widgets#12")
+                && signs.ends_with("waits for your sign-off: decline it first"),
+            "{signs}"
+        );
+        assert_eq!(refused[2], (free.as_str(), None));
+        let left = Requests::load(&profile).unwrap();
+        let left: Vec<String> = left.requests.into_iter().map(|r| r.id).collect();
+        assert_eq!(left, [followed.clone(), asking]);
+
+        crate::inbox::actions::follows::stop(&profile, "f1", NOW + 1).unwrap();
+        let done = delete(&profile, std::slice::from_ref(&followed), NOW + 1).unwrap();
+        assert!(done[0].1.is_ok());
     }
 }

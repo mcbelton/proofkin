@@ -89,6 +89,24 @@ pub(super) fn needs_you(profile: &Profile) -> anyhow::Result<usize> {
     count_waiting(profile, &Requests::load(profile)?, crate::runs::unix_now())
 }
 
+/// The Inbox's counts without its list (#3523): how many requests need the owner
+/// (`needs_you`), as the Tasks pane counts them; how many are in each state, as the panel's
+/// head counts them (`counts`, see [`view::counts`]); how many each of its views lists
+/// (`views`, see [`view::views`]), those archived in `archived` only and those deleted in none;
+/// and how long a delete can be undone (`undo_ms`).
+pub(super) async fn counts(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let requests = Requests::load(&profile).map_err(failed)?;
+    let now = crate::runs::unix_now();
+    let needs_you = count_waiting(&profile, &requests, now).map_err(failed)?;
+    Ok(Json(json!({
+        "needs_you": needs_you,
+        "counts": view::counts(&requests.requests, now),
+        "views": view::views(&requests.requests, now),
+        "undo_ms": inbox::UNDO_MS,
+    })))
+}
+
 fn count_waiting(profile: &Profile, requests: &Requests, now: u64) -> anyhow::Result<usize> {
     let runs = Runs::load(profile)?;
     let pending: std::collections::HashSet<_> = runs
@@ -198,10 +216,15 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
         .filter_map(|request| request.snoozed_at(now)?.until)
         .min();
     let counts = view::counts(&requests.requests, now);
-    // A collapsed Tasks pane follows the count on collection events without reading a page.
+    let views = view::views(&requests.requests, now);
+    // A collapsed Tasks pane follows the count on collection events without reading a page,
+    // and the Inbox's view tabs their counts.
     let attention = match count_waiting(profile, &requests, now) {
-        Ok(n) => json!({ "needs_you": n }),
-        Err(e) => json!({ "inbox_error": crate::redact::redact(&format!("{e:#}")).0 }),
+        Ok(n) => json!({ "needs_you": n, "views": views }),
+        Err(e) => json!({
+            "inbox_error": crate::redact::redact(&format!("{e:#}")).0,
+            "views": views,
+        }),
     };
     let (sources, sources_error) = sources_json(profile);
     let on = inbox_on(profile)?;
@@ -228,6 +251,8 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
     let fields: Map<String, Value> = [
         ("on", json!(on)),
         ("counts", json!(counts)),
+        ("views", json!(views)),
+        ("undo_ms", json!(inbox::UNDO_MS)),
         ("attention", attention),
         ("tallies", json!(triage::tallies(&requests))),
         ("untriaged", json!(status.untriaged(on))),
@@ -369,7 +394,7 @@ pub(super) async fn retriage(
     change_request(&s, &id, |requests| requests.retriage(&id))
 }
 
-/// The most requests one bulk call acts on.
+/// The most requests one bulk call acts on by their IDs.
 const MAX_BULK: usize = 1_000;
 
 /// What a bulk call does to each of its requests, as its single-request route does.
@@ -381,25 +406,41 @@ enum BulkAction {
     /// Until a time, in seconds since the Unix epoch, or until something new comes.
     Snooze(Option<u64>),
     Unsnooze,
+    Archive,
+    Unarchive,
+    Delete,
+    /// Undoes a delete within its Undo window.
+    Undelete,
 }
 
 /// Acts on the requests a body `{"action": "ignore" | "unignore" | "triage" | "snooze" |
-/// "unsnooze", "ids": [...]}` names (#2893), as their single-request routes do: ignores them,
-/// stops ignoring them (the Inbox's Undo), or has them triaged again. `snooze` (#2621) takes
-/// them out of the Inbox's list until `until`, a time to come in milliseconds since the Unix
-/// epoch, or `"activity"`, until something new comes to each; `unsnooze` (its Undo) brings
-/// them back. Each ID is acted on once, however often it is given, and none but those given.
-/// Answers `{"results": [{"id", "ok", "error"}]}`, one for each ID, in the order first given:
-/// one not in the Inbox, or that can't be so changed (such as one not ignored to stop
-/// ignoring), is refused on its own, with why, and the others go on. Refuses another body,
-/// naming the field, and changes nothing.
+/// "unsnooze" | "archive" | "unarchive" | "delete" | "undelete", "ids": [...]}` names (#2893),
+/// as their single-request routes do: ignores them, stops ignoring them (the Inbox's Undo), or
+/// has them triaged again. `snooze` (#2621) takes them out of the Inbox's list until `until`, a
+/// time to come in milliseconds since the Unix epoch, or `"activity"`, until something new
+/// comes to each; `unsnooze` (its Undo) brings them back.
+///
+/// `archive` (#3523) moves them to the Archived view, out of every other list and count, and
+/// `unarchive` returns each to the state it had. `delete` takes them out of every list and count
+/// at once; `undelete` brings them back exactly while their Undo window lasts, `undo_ms` from
+/// the delete, after which they go for good (see [`inbox::requests`]). In place of `ids`,
+/// `delete` takes `"state": "ignored" | "done_elsewhere" | "archived"`, to delete all the
+/// requests of that view. A request a handler's run or a follow still works on isn't deleted,
+/// and says why. Each delete and undelete is noted in the audit log, by the requests' IDs only.
+///
+/// Each ID is acted on once, however often it is given, and none but those given. Answers
+/// `{"results": [{"id", "ok", "error"}], "undo_ms"}`, one result for each ID, in the order
+/// first given, and a delete `undo_until_ms` too, when its Undo window ends: one not in the
+/// Inbox, or that can't be so changed (such as one not ignored to stop ignoring), is refused on
+/// its own, with why, and the others go on. Refuses another body, naming the field, and changes
+/// nothing.
 pub(super) async fn bulk(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let fields = object("bulk", &body)?;
-    only("bulk", fields, &["action", "ids", "until"])?;
+    only("bulk", fields, &["action", "ids", "until", "state"])?;
     let now = crate::runs::unix_now();
     let action = match fields.get("action").and_then(Value::as_str) {
         Some("ignore") => BulkAction::Ignore,
@@ -407,54 +448,120 @@ pub(super) async fn bulk(
         Some("triage") => BulkAction::Triage,
         Some("snooze") => BulkAction::Snooze(snooze_until(fields.get("until"), now_ms())?),
         Some("unsnooze") => BulkAction::Unsnooze,
+        Some("archive") => BulkAction::Archive,
+        Some("unarchive") => BulkAction::Unarchive,
+        Some("delete") => BulkAction::Delete,
+        Some("undelete") => BulkAction::Undelete,
         _ => {
             return Err(refused(
                 "action",
-                "action is ignore, unignore, triage, snooze or unsnooze",
+                "action is ignore, unignore, triage, snooze, unsnooze, archive, unarchive, \
+                 delete or undelete",
             ));
         }
     };
     if fields.contains_key("until") && !matches!(action, BulkAction::Snooze(_)) {
         return Err(refused("until", "only snooze takes until"));
     }
-    let Some(Value::Array(given)) = fields.get("ids") else {
-        return Err(refused("ids", "ids is a list of request IDs"));
-    };
-    let mut ids: Vec<String> = Vec::with_capacity(given.len());
-    for id in given {
-        let id = text("ids", id)?.trim().to_owned();
-        if !ids.contains(&id) {
-            ids.push(id);
+    let state = match fields.get("state") {
+        None => None,
+        Some(_) if !matches!(action, BulkAction::Delete) => {
+            return Err(refused("state", "only delete takes state"));
         }
-    }
+        Some(state) => Some(deletable_state(&text("state", state)?)?),
+    };
+    let ids = match (state, fields.get("ids")) {
+        (Some(_), Some(_)) => {
+            return Err(refused("ids", "delete takes ids or state, not both"));
+        }
+        (Some(_), None) => Vec::new(),
+        (None, Some(Value::Array(given))) => {
+            let mut ids: Vec<String> = Vec::with_capacity(given.len());
+            for id in given {
+                let id = text("ids", id)?.trim().to_owned();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        }
+        (None, _) => return Err(refused("ids", "ids is a list of request IDs")),
+    };
     if ids.len() > MAX_BULK {
         return Err(refused(
             "ids",
             format!("one call acts on {MAX_BULK} requests at most"),
         ));
     }
-    let results = Requests::update(&profile, |requests| {
-        let results = ids
-            .iter()
-            .map(|id| {
-                let done = match action {
-                    BulkAction::Ignore => requests.ignore(id),
-                    BulkAction::Unignore => requests.unignore_at(id, now),
-                    BulkAction::Triage => requests.retriage_at(id, now),
-                    BulkAction::Snooze(until) => requests.snooze_at(id, until, now),
-                    BulkAction::Unsnooze => requests.unsnooze_at(id, now),
-                };
-                match done {
-                    Ok(()) => json!({ "id": id, "ok": true, "error": null }),
-                    Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                }
-            })
-            .collect::<Vec<_>>();
-        Ok(results)
-    })
-    .map_err(failed)?;
+    let each = match action {
+        BulkAction::Delete => {
+            use crate::audit::{InboxDeleteEvent, InboxFrom};
+            let each = match state {
+                Some(state) => inbox::requests::delete_in(&profile, state, now),
+                None => inbox::requests::delete(&profile, &ids, now),
+            }
+            .map_err(failed)?;
+            let (deleted, from) = (InboxDeleteEvent::Deleted, InboxFrom::WebUi);
+            inbox::requests::audit_deletes(&profile, deleted, from, state, &each);
+            each
+        }
+        BulkAction::Undelete => {
+            use crate::audit::{InboxDeleteEvent, InboxFrom};
+            let each = inbox::requests::undo_delete(&profile, &ids, now).map_err(failed)?;
+            let (undone, from) = (InboxDeleteEvent::Undone, InboxFrom::WebUi);
+            inbox::requests::audit_deletes(&profile, undone, from, None, &each);
+            each
+        }
+        BulkAction::Archive => {
+            Requests::update(&profile, |requests| Ok(requests.archive(&ids, now)))
+                .map_err(failed)?
+        }
+        BulkAction::Unarchive => {
+            Requests::update(&profile, |requests| Ok(requests.unarchive(&ids))).map_err(failed)?
+        }
+        _ => Requests::update(&profile, |requests| {
+            let each: inbox::Each = (ids.iter())
+                .map(|id| {
+                    let done = match action {
+                        BulkAction::Ignore => requests.ignore(id),
+                        BulkAction::Unignore => requests.unignore_at(id, now),
+                        BulkAction::Triage => requests.retriage_at(id, now),
+                        BulkAction::Snooze(until) => requests.snooze_at(id, until, now),
+                        _ => requests.unsnooze_at(id, now),
+                    };
+                    (id.clone(), done)
+                })
+                .collect();
+            Ok(each)
+        })
+        .map_err(failed)?,
+    };
+    let results: Vec<Value> = (each.iter())
+        .map(|(id, done)| match done {
+            Ok(()) => json!({ "id": id, "ok": true, "error": null }),
+            Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+        })
+        .collect();
     changed(&s);
-    Ok(Json(json!({ "results": results })))
+    let mut answer = json!({ "results": results, "undo_ms": inbox::UNDO_MS });
+    if matches!(action, BulkAction::Delete) {
+        answer["undo_until_ms"] = json!(now.saturating_mul(1000) + inbox::UNDO_MS);
+    }
+    Ok(Json(answer))
+}
+
+/// The state `name` names, as the Inbox names it, that a delete takes all the requests of:
+/// ignored, done elsewhere or archived.
+fn deletable_state(name: &str) -> Result<inbox::State, ApiError> {
+    match name {
+        "ignored" => Ok(inbox::State::Ignored),
+        "done_elsewhere" => Ok(inbox::State::DoneElsewhere),
+        "archived" => Ok(inbox::State::Archived),
+        _ => Err(refused(
+            "state",
+            "state is ignored, done_elsewhere or archived",
+        )),
+    }
 }
 
 /// The end of a bulk snooze, `until` (#2621): a time to come after `now_ms`, in milliseconds

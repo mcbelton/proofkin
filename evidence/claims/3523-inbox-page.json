@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "UI-INBOX-PAGE",
+      "area": "web ui",
+      "claim": "The Inbox is a page of its own, like Settings (#3523). It opens at #inbox, from the pane tabs, the Tasks pane's head, its Inbox line and Needs you, in place of the panes, with its heading focused and its opener marked as the current page, and reads the Inbox's first page only then; closed, it reads nothing. A request has its own address, #inbox/<id>, which selects it and focuses its row, reading it whole when no page read holds it. The rows' keys work as before: arrows move, Enter opens the request's reading pane and Escape goes back to its row. On a phone's width the list and the request show one at a time: the request's address and Enter show its reading pane, focused, and Back to the list or Escape goes back to its row. Leaving the page gives the panes back and focus to what opened it.",
+      "tests": [
+        "ui::the_inbox_has_a_page_of_its_own_at_its_address_with_the_keyboard_and_a_phones_width"
+      ]
+    },
+    {
+      "id": "UI-INBOX-TASKS-LINE",
+      "area": "web ui",
+      "claim": "The Tasks pane keeps one line for the Inbox, \"N requests wait for you in the Inbox\" or \"Nothing in the Inbox waits for you\", with Open the Inbox, counted by the agent (state.inboxCounts), and no Inbox list (#3523). For it the pane reads no Inbox list: only what the Inbox's handlers did, for the sign-offs Needs you lists. An agent with no Inbox shows no line, and an Inbox the agent couldn't count says so.",
+      "tests": [
+        "ui::the_tasks_pane_shows_one_line_for_the_inbox_and_reads_no_inbox_list"
+      ]
+    },
+    {
+      "id": "UI-INBOX-ARCHIVE-DELETE",
+      "area": "web ui",
+      "claim": "The Inbox page archives, unarchives and deletes requests (#3523). A request's pane offers Archive, which moves it into the Archived fold, where its pane offers Unarchive, and Delete, which takes it off the page at once and focuses an inline Undo kept as long as the agent's undo_ms says. The bulk bar archives and deletes the checked requests, asking before deleting several, and offers Undo. Delete all empties Ignored, Archived or the requests done elsewhere after asking. Refusals show in the agent's words, and archived or deleted requests count in no badge, count or Needs you.",
+      "tests": [
+        "ui::the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo",
+        "ui::the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed"
+      ]
+    }
+  ]
+}

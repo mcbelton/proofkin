@@ -102,7 +102,9 @@ function planEditorClose(focus = true) {
   if (page.hidden) return;
   page.hidden = true;
   const main = document.querySelector(".layout");
-  const elsewhere = ["settings", "start"].some((id) => document.getElementById(id)?.hidden === false);
+  // Settings, Get started and the Inbox (#3523) are pages of their own, which hide the panes.
+  const elsewhere = ["settings", "start", "inbox-page"].some((id) => document.getElementById(id)?.hidden === false)
+    || /^#inbox(?:[/?]|$)/.test(planEditorWindow()?.location?.hash ?? "");
   if (main && !elsewhere) main.hidden = false;
   const opener = page.opener;
   page.opener = null;

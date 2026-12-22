@@ -1846,6 +1846,13 @@ function auditItem(e) {
       el("span", { class: "task-title", text: e.inbox_act_text ?? `Inbox: the handler ${e.inbox_act}'s ${e.action} on ${e.target}: ${e.status}` }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
+  // Not a task: the owner deleted requests from their Inbox, or brought them back (#3523),
+  // named by their IDs only.
+  if (e.inbox_delete) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.inbox_delete_text ?? `Inbox: ${e.count} requests ${e.inbox_delete}: ${(e.requests ?? []).join(", ")}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
   if (e.requested_by || e.event) {
     const status = e.status;
     const text = e.event ? (e.event === "pause" ? "Paused by its owner" : "Resumed by its owner")

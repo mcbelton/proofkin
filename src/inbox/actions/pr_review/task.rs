@@ -1011,6 +1011,19 @@ pub fn waiting(profile: &Profile, request: &Request, now: u64) -> Option<String>
         })
 }
 
+/// Why a review `request` waits on runs at `now`, if one does, as [`waiting`] says: a day's
+/// limit or checks that run don't count.
+pub fn running(profile: &Profile, request: &Request, now: u64) -> Option<String> {
+    let reviews = Reviews::load(profile).ok()?;
+    let review = reviews.reviews.iter().find(|review| {
+        review.requests.contains(&request.id)
+            && review.state == State::Running
+            && now.saturating_sub(review.started) <= MAX_REVIEW_SECS
+            && !run_ended(profile, &review.run)
+    })?;
+    Some(format!("{} runs on {}", review.describe(), review.on))
+}
+
 /// Removes from `profile`'s reviews at `now` those started longer ago than the retention
 /// period of `retention_secs`, those that failed too, and the days' limits that passed; with
 /// none kept, it makes no file.

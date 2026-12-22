@@ -85,7 +85,7 @@ Invoke-RestMethod "http://127.0.0.1:<port>/api/runs?verdict=fail&since=7d&before
 | Parameter | What it keeps |
 | --- | --- |
 | `q` | Entries with each word in their text, step, pull request, plan, run or peer. |
-| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `peer_name`, `fix_main`, `owner_merge`, `inbox_call`, `inbox_run`, `inbox_act`. |
+| `kind` | One or more, comma-separated, of the kinds `proofkin audit` shows: `task`, `merge` (an automatic merge), `pause`, `control`, `stand_in`, `merge_hold`, `limits`, `peer_review`, `peer_approval`, `peer_account`, `knowledge_share`, `conversation`, `chat_memory`, `chat_action`, `chat_tool_action`, `plan_priority`, `peer_name`, `fix_main`, `owner_merge`, `inbox_call`, `inbox_run`, `inbox_act`, `inbox_delete`. |
 | `by` | Who did it, one or more of `you`, `lead` (a lead session), `boss` (the agent on its own, such as an automatic merge or a schedule) and `peer` (a peer's task or request). |
 | `from` | Where it was asked, one or more of `web_ui`, `cli`, `lead` and `schedule`. An entry that doesn't say where it came from matches none of them. |
 | `since`, `until` | Entries written with a time in that span. |

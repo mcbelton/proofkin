@@ -42,8 +42,8 @@ function rewrite(json, changed) {
 /** Opens the first request's handler run with its sign-off offering a standing approval, ticks
  * it and signs off, which the agent refuses as changed: the card says "Changed since you
  * looked — review again", shows the change as it is now, unticked, and offers no Retry.
- * `openTasks` shows the Tasks pane. */
-export async function openStaleSignOff(page, openTasks) {
+ * `openInbox` opens the Inbox's page (#3523). */
+export async function openStaleSignOff(page, openInbox) {
   let changed = false;
   await page.route((url) => url.pathname === "/api/inbox/runs", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
@@ -56,7 +56,7 @@ export async function openStaleSignOff(page, openTasks) {
   });
   await page.reload();
   await expect(page.locator("#me-name")).toHaveText("boss");
-  await openTasks();
+  await openInbox();
   const row = page.locator('#inbox-list [data-request="1a2b3c4d"]');
   await row.locator(".inbox-row-open").click();
   const card = row.locator(`[data-proposal="${CARD}"]`);

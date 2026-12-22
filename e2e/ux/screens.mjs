@@ -63,6 +63,13 @@ async function openTasks(page, plans) {
   await expect(page.locator(`#plan-graph-btn-${plans.running}`)).toBeVisible();
 }
 
+/** Opens the Inbox's page (#3523) at its address `hash` (#inbox, or #inbox/<request>). */
+async function openInbox(page, hash = "#inbox") {
+  await goTo(page, hash);
+  await expect(page.locator("#inbox-page")).toBeVisible();
+  await expect(page.locator("#inbox-panel")).toBeVisible();
+}
+
 async function openGraph(page, plan) {
   await page.locator(`#plan-graph-btn-${plan}`).click();
   await expect(page.locator("#graph-dialog")).toBeVisible();
@@ -692,13 +699,13 @@ export const SCREENS = [
   },
   {
     name: "Inbox",
-    root: "#inbox-panel",
-    open: async (page, { plans }) => {
-      // The Inbox's requests (start.mjs writes them, seed.mjs's inboxFiles): two waiting, one
-      // asked in two places, one graded, the one from outside, and the ignored one, unfolded; the
-      // first one selected, its reading pane showing with its grade form open. The two mails for
-      // your information fold into one group, open as it holds two (#2893).
-      await openTasks(page, plans);
+    root: "#inbox-page",
+    open: async (page) => {
+      // The Inbox's page (#3523) and its requests (start.mjs writes them, seed.mjs's inboxFiles):
+      // two waiting, one asked in two places, one graded, the one from outside, and the ignored
+      // one, unfolded; the first one selected, its reading pane showing with its grade form open.
+      // The two mails for your information fold into one group, open as it holds two (#2893).
+      await openInbox(page);
       const panel = page.locator("#inbox-panel");
       await expect(panel).toBeVisible();
       await expect(page.locator("#inbox-list li.inbox-request")).toHaveCount(4);
@@ -716,25 +723,25 @@ export const SCREENS = [
   },
   {
     name: "Inbox: a long queue",
-    root: "#inbox-panel",
-    open: async (page, { plans }) => {
+    root: "#inbox-page",
+    open: async (page) => {
       // #2893: 110 requests (ux/inbox-long.mjs), as the agent would list them after a busy week:
       // 40 review requests in widgets folded into one group, two small groups open, then the
       // others alone, the first 50 rows or groups with Show more; the newest selected, its
       // reading pane beside the list at 1024 px and under its row elsewhere, and the one under
       // it checked, with the bulk bar.
-      await openLongInbox(page, () => openTasks(page, plans));
+      await openLongInbox(page, () => openInbox(page));
     },
   },
   {
     name: "Inbox: a request from outside",
-    root: "#inbox-panel",
+    root: "#inbox-page",
     // Rule 12 (ux/untrusted.mjs): watches what the page sends to other hosts from its load on.
     watch: watchUntrusted,
-    open: async (page, { plans }) => {
+    open: async (page) => {
       // The request whose text is hostile (seed.mjs, UNTRUSTED), its row in view as the Inbox
       // lists it, not selected: its count of hidden characters shows on the row itself.
-      await openTasks(page, plans);
+      await openInbox(page);
       const row = page.locator(`#inbox-list [data-request="${UNTRUSTED.id}"]`);
       await expect(row).toBeVisible();
       await row.scrollIntoViewIfNeeded();
@@ -742,18 +749,34 @@ export const SCREENS = [
   },
   {
     name: "Inbox from its address",
-    root: "#inbox-panel",
+    root: "#inbox-page",
     sizes: [{ width: 390, height: 844 }, { width: 1024, height: 768 }],
     open: async (page) => {
-      // #2564: the address #inbox brings the panel into view at any width, on a phone through
-      // the Tasks tab, its heading focused; How the Inbox works stays folded, and a Teams chat
-      // shows by its name or kind, never its id.
+      // #2564, #3523: the address #inbox opens the Inbox's page in place of the panes at any
+      // width, its heading focused; How the Inbox works stays folded, and a Teams chat shows by
+      // its name or kind, never its id.
       await goTo(page, "#inbox");
       const panel = page.locator("#inbox-panel");
       await expect(panel).toBeVisible();
       await expect(page.locator("#inbox-h")).toBeFocused();
+      await expect(page.locator(".layout")).toBeHidden();
       await expect(page.locator("#inbox-how")).not.toHaveAttribute("open", /.*/);
       await expect(panel).not.toContainText("19:");
+    },
+  },
+  {
+    name: "Inbox: a request from its address",
+    root: "#inbox-page",
+    sizes: [{ width: 390, height: 844 }, { width: 1280, height: 800 }],
+    open: async (page) => {
+      // #3523: #inbox/<request> selects it: on a wide screen its reading pane shows beside the
+      // list, its row focused; on a phone in place of the list, with Back to it, focused.
+      await openInbox(page, "#inbox/1a2b3c4d");
+      const reading = page.locator("#inbox-1a2b3c4d-reading");
+      await expect(reading).toBeVisible();
+      const phone = (page.viewportSize()?.width ?? 1280) <= 760;
+      await expect(phone ? reading : page.locator('#inbox-list [data-request="1a2b3c4d"] .inbox-row-open')).toBeFocused();
+      if (phone) await expect(reading.locator(".inbox-reading-back")).toBeVisible();
     },
   },
   {
@@ -771,13 +794,13 @@ export const SCREENS = [
   },
   {
     name: "Inbox: what the handlers did",
-    root: "#inbox-panel",
-    open: async (page, { plans }) => {
+    root: "#inbox-page",
+    open: async (page) => {
       // Under the first request, selected, its handler's follow and run in its reading pane
       // (start.mjs writes them, seed.mjs's inboxFiles): the practice draft's grade form open on
       // small edits, its text to edit, and the approval that waits for the sign-off, its edit
       // form open.
-      await openTasks(page, plans);
+      await openInbox(page);
       const row = page.locator('#inbox-list [data-request="1a2b3c4d"]');
       await row.locator(".inbox-row-open").click();
       await expect(row.locator(".inbox-follow")).toHaveCount(1);
@@ -792,14 +815,14 @@ export const SCREENS = [
   },
   {
     name: "Inbox: a sign-off refused as changed",
-    root: "#inbox-panel",
+    root: "#inbox-page",
     // Rule 14: the agent refuses the sign-off as changed since its card showed it.
     stale: true,
-    open: async (page, { plans }) => {
+    open: async (page) => {
       // The first request's run, its sign-off offering "Approve and always allow …" (#2623,
       // e2e/ux/inbox-standing.mjs), ticked and signed off: refused, its card shows the change as
       // it is now, unticked, and says "Changed since you looked — review again".
-      await openStaleSignOff(page, () => openTasks(page, plans));
+      await openStaleSignOff(page, () => openInbox(page));
     },
   },
   {

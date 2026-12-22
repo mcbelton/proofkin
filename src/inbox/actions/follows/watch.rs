@@ -841,6 +841,9 @@ fn gone<'a>(
     if request.state == State::Ignored {
         return Err("you ignored its request".to_owned());
     }
+    if request.state == State::Archived {
+        return Err("you archived its request".to_owned());
+    }
     if through {
         return Ok((handler, Some(request)));
     }

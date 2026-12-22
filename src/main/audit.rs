@@ -18,7 +18,8 @@ pub(super) struct AuditSearch {
     /// Show only entries of these kinds, comma-separated: task, merge (an automatic merge),
     /// pause, control, stand_in, merge_hold, limits, peer_review, peer_approval, peer_account,
     /// knowledge_share, conversation, chat_memory, chat_action, chat_tool_action,
-    /// plan_priority, peer_name, fix_main, owner_merge, inbox_call, inbox_run, inbox_act.
+    /// plan_priority, peer_name, fix_main, owner_merge, inbox_call, inbox_run, inbox_act,
+    /// inbox_delete.
     #[arg(long, value_name = "KINDS", conflicts_with = "export")]
     pub kind: Option<String>,
     /// Show only what these did, comma-separated: you, lead (a lead session), boss (this agent
@@ -242,6 +243,10 @@ pub(super) fn run_audit(
                 continue;
             }
             AuditRecord::InboxAct(record) => {
+                println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
+                continue;
+            }
+            AuditRecord::InboxDelete(record) => {
                 println!("{:<20} {}", timestamp(record.ts_ms), record.describe());
                 continue;
             }

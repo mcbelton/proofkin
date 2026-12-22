@@ -19867,8 +19867,8 @@ fn a_lost_stream_back_with_nothing_missed_clears_its_banner_and_last_seen() {
 /// merge holds and merges left to them, pull request steps that need a person, and Inbox
 /// requests waiting for an answer, a sign-off or a draft's grade. A step's own sign-off isn't
 /// listed twice, and what failed, timed out, lost contact or ended, and requests done
-/// elsewhere, ignored or snoozed, aren't listed. Sign-offs and merges come first, then
-/// questions, then grading, each oldest first.
+/// elsewhere, ignored, archived (#3523) or snoozed, aren't listed. Sign-offs and merges come
+/// first, then questions, then grading, each oldest first.
 #[test]
 fn the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed() {
     needs_you_cases("items");
@@ -19930,6 +19930,15 @@ fn the_needs_you_status_adds_inbox_runs_read_late_without_announcing_them() {
 #[test]
 fn a_collapsed_tasks_pane_still_announces_what_needs_you_and_its_head_counts_it() {
     needs_you_cases("collapsed");
+}
+
+/// Issue #3523: the Tasks pane holds one line for the Inbox, how many requests wait for the
+/// owner as the agent counts them (state.inboxCounts) with Open the Inbox, and no Inbox list:
+/// it reads only what the Inbox's handlers did, for the sign-offs Needs you lists, never the
+/// Inbox's list. A digital worker's agent, with no Inbox, shows no line.
+#[test]
+fn the_tasks_pane_shows_one_line_for_the_inbox_and_reads_no_inbox_list() {
+    needs_you_cases("line");
 }
 
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
@@ -40695,6 +40704,31 @@ fn a_request_done_elsewhere_says_why_counts_nowhere_and_can_be_brought_back() {
     );
 }
 
+/// Issue #3523: the Inbox page archives, unarchives and deletes requests. A request's pane offers
+/// Archive (POST /api/inbox/bulk, action archive), which moves it into the Archived fold, where
+/// its pane offers Unarchive; and Delete, which takes it off the page at once and focuses an
+/// inline Undo kept as long as the agent's undo_ms says, which brings it back. The bulk bar
+/// archives and deletes the checked requests, asking before deleting several, and offers Undo.
+/// Delete all empties Ignored, Archived or the requests done elsewhere after asking, by state.
+/// Refusals show in the agent's words, and archived or deleted requests count in no badge, count
+/// or Needs you (tests/inbox.test.cjs's archive-delete section, run in node).
+#[test]
+fn the_inbox_page_archives_unarchives_and_deletes_requests_with_an_inline_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("archive-delete")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a request's pane archives it into the Archived fold"),
+        "{stdout}"
+    );
+}
+
 /// Issue #2893: the Inbox panel's compact rows and reading pane. Each request is one row, a
 /// button showing what it is about, its state (done elsewhere, with what became of it), why it
 /// is the owner's, how many hidden characters its text holds, and where, when and in how many
@@ -40718,6 +40752,30 @@ fn the_inbox_rows_open_a_reading_pane_and_move_by_keyboard() {
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
         stdout.starts_with("ok: a click on an Inbox row"),
+        "{stdout}"
+    );
+}
+
+/// Issue #3523: the Inbox is a page of its own. Closed, it reads nothing; #inbox opens it in
+/// place of the panes, its heading focused and its link marked as the current page, and reads
+/// the Inbox's first page; #inbox/<request> selects that request and focuses its row, reading it
+/// whole when no page read holds it; the rows' keys, Enter and Escape work as in the Tasks pane;
+/// on a phone's width the request shows in place of the list, its reading pane focused, and Back
+/// to the list or Escape goes back to its row; another address closes the page and gives focus
+/// back to what opened it (tests/inbox.test.cjs, run in node).
+#[test]
+fn the_inbox_has_a_page_of_its_own_at_its_address_with_the_keyboard_and_a_phones_width() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("page")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: the Inbox has a page of its own"),
         "{stdout}"
     );
 }
@@ -40816,8 +40874,8 @@ fn the_inbox_reads_its_list_a_page_at_a_time_and_a_request_whole_as_its_row_open
 
 /// Issue #3182: with the Inbox read by pages, Needs you still lists a request whose Inbox action
 /// waits for a sign-off though no page read holds it: the panel reads it whole, once, and adds
-/// it to the list; one the agent no longer has isn't asked for again. The waiting requests past
-/// the pages read show as one item that counts them.
+/// it to the list; one the agent no longer has isn't asked for again. The waiting requests show
+/// as one item that counts them, as the Inbox's page lists them (#3523).
 #[test]
 fn needs_you_lists_the_inbox_past_the_pages_read() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");

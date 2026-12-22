@@ -5,18 +5,21 @@
 // (tests/app-loader.cjs), ui/layout.js and ui/inbox.js. Each prints "ok: <section>".
 // - `items`: what the strip lists: approvals waiting for you, merge holds, merges left to you or
 //   yours to make, pull request steps that need a person, plans whose start waits on you (once
-//   each), and Inbox requests waiting for an answer, a sign-off
-//   or a draft's grade; a step's own sign-off isn't listed twice, and what failed, timed out,
+//   each), and Inbox requests waiting for a sign-off or a draft's grade, the others waiting for
+//   an answer counted in one item that opens the Inbox's page (#3523); a step's own sign-off
+//   isn't listed twice, and what failed, timed out,
 //   lost contact, ended, or was done elsewhere, ignored or snoozed isn't listed; sign-offs and
 //   merges first, then questions, then grading, each oldest first;
 // - `strip`: it is headed "N need you" and each row says what, where, why and since when, with
 //   the Needs you chip only and no dismiss; past five the rest fold under "N more"; its status
 //   line says what entered and left it; a row stays until it is resolved, and the strip hides
-//   with the last; each row's button goes to its step, approval or request, a request shown and
-//   selected though it waited for "N new – show" or the filters hid it;
+//   with the last; each row's button goes to its step or approval, or to its request's address on
+//   the Inbox's page, where the request is shown and selected though it waited for "N new –
+//   show" or the filters hid it;
 // - `announce` (#3142): after a reload, nothing is said until tasks, approvals and the Inbox are
-//   read, so 116 requests read after the tasks aren't announced; one new sign-off is; an
-//   announcement names at most three items, then "and N more", for what enters and what leaves;
+//   read, so 116 requests the agent counts aren't announced, but one more is; one new sign-off
+//   is; an announcement names at most three items, then "and N more", for what enters and what
+//   leaves;
 // - `unread` (#3142): with the Inbox unreadable at load, the tasks' first draw sets the baseline,
 //   and the Inbox's requests read later join it unsaid;
 // - `unavailable` (#3142): on an agent with no Inbox, the first draw once the tasks are read sets
@@ -27,7 +30,9 @@
 //   runs bring join the baseline unsaid once read, and a new one after them is said;
 // - `collapsed`: with the tasks pane collapsed, the status line, outside the panes, still says
 //   what entered and left the strip, and the pane's head shows how many need you, a button that
-//   expands the pane at the strip (#3142).
+//   expands the pane at the strip (#3142);
+// - `line` (#3523): the Tasks pane holds one line for the Inbox, how many requests wait for the
+//   owner as the agent counts them and Open the Inbox, and no Inbox list, which it never reads.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -41,6 +46,7 @@ const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
+mount(index, "section", 'class="inbox-page" id="inbox-page"');
 mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
 
 const sandbox = Object.assign(loadApp({}, statement("const state")), {
@@ -102,6 +108,8 @@ const inbox = {
       { id: "r5", state: "triaged", headline: "Approve the release", asked_ms: 600, places: [place("acme/app", 600)] },
       { id: "r6", state: "triaged", headline: "Draft a reply", asked_ms: 60, places: [place("acme/web", 60)] },
       { id: "r7", state: "triaged", headline: "Graded already", asked_ms: 70 },
+      // Archived (#3523): its sign-off waits on no one.
+      { id: "r8", state: "archived", headline: "Archived", asked_ms: 80 },
     ],
   },
   runs: [
@@ -110,6 +118,7 @@ const inbox = {
     { request: "r7", proposals: [{ acted: { status: "practice", graded: true } }, { acted: { status: "done" } }] },
     { request: "r2", proposals: [{ acted: { status: "asking" } }] },
     { request: "r3", proposals: [{ acted: { status: "asking" } }] },
+    { request: "r8", proposals: [{ acted: { status: "asking" } }] },
   ],
 };
 sandbox.fixtures = { tasks, approvals, inbox };
@@ -120,8 +129,8 @@ const sections = {
     assert.deepEqual([...items.map((i) => i.key)], [
       // Sign-offs and merges, oldest first...
       "approval:41", "approval:40", "task:3", "task:2", "inbox:r5",
-      // ...then questions and what needs a person...
-      "inbox:r1", "task:4", "task:1",
+      // ...then questions and what needs a person, the Inbox's waiting requests as one item...
+      "task:4", "task:1", "inbox:waiting",
       // ...then grading.
       "inbox:r6",
     ]);
@@ -138,8 +147,21 @@ const sections = {
     assert.equal(by["approval:41"].where, "From bob");
     assert.equal(by["approval:41"].why, "bob asks you to approve its pull request with your GitHub account");
     assert.equal(by["approval:40"].why, "A plan waits for your sign-off");
-    assert.deepEqual([by["inbox:r1"].what, by["inbox:r1"].where, by["inbox:r1"].why, by["inbox:r1"].since_ms],
-      ["Passkey review", "GitHub in acme/app", "Review requested: it waits for your answer", 50]);
+    // The requests that wait for the owner's answer are listed on the Inbox's page (#3523): the
+    // strip counts them in one item, which opens it. Without the agent's count, from the
+    // requests read (r1, as r2 is snoozed)...
+    assert.deepEqual({ ...by["inbox:waiting"], go: { ...by["inbox:waiting"].go } }, {
+      key: "inbox:waiting", rank: 1, count: 1, what: "1 Inbox request", where: "In the Inbox",
+      why: "It waits for your answer", since_ms: null, go: { kind: "inbox", id: null },
+    });
+    // ...and with it (state.inboxCounts.needs_you), as it counts them, less the sign-offs and
+    // drafts listed for themselves.
+    const counted = JSON.parse(run("JSON.stringify(needsYouItems([], [], fixtures.inbox, { needs_you: 7 }))"));
+    assert.deepEqual(counted.map((i) => [i.key, i.what, i.count ?? 1]), [
+      ["inbox:r5", "Approve the release", 1], ["inbox:waiting", "5 Inbox requests", 5], ["inbox:r6", "Draft a reply", 1],
+    ]);
+    assert.deepEqual(JSON.parse(run("JSON.stringify(needsYouItems([], [], fixtures.inbox, { needs_you: 2 }).map((i) => i.key))")),
+      ["inbox:r5", "inbox:r6"], "nothing more waits than what is listed");
     assert.equal(by["inbox:r5"].why, "An Inbox action's change waits for your sign-off");
     assert.equal(by["inbox:r6"].why, "A practice draft waits for your grade");
     // A sign-off or a grade waits since its first change was proposed, not since the request
@@ -182,7 +204,7 @@ const sections = {
     ]);
   },
 
-  strip() {
+  async strip() {
     const strip = $("#needs-you");
     const status = $("#needs-you-status");
     const draw = (t, a) => {
@@ -237,20 +259,29 @@ const sections = {
     const more = $("#needs-you-fold").querySelector("details.needs-you-more");
     assert.equal(words(more.querySelector("summary")), "4 more");
     assert.equal(more.querySelectorAll("li.needs-you-item").length, 4);
-    assert.equal(status.textContent, "Needs you now: Approve the release; Passkey review; Draft a reply.");
-    // Its request is selected and shown, though it waited for "N new – show" or the toolbar's
-    // filters hid it.
+    assert.equal(status.textContent, "Needs you now: Approve the release; 1 Inbox request; Draft a reply.");
+    // Its request opens on the Inbox's page (#3523), selected and shown, though it waited for
+    // "N new – show" or the toolbar's filters hid it.
     run(`inboxState.seen = new Set(["r1", "r5"])`);
     let filtered = true;
     Object.assign(sandbox, {
       paneSectionShow: (name, requests) => run("inboxSorted")(filtered ? requests.filter((r) => r.id !== "r6") : requests),
       paneSectionsBars: new Map([["inbox", { clear: () => { filtered = false; } }]]),
     });
+    sandbox.location = { hash: "" };
     more.querySelector('[data-needs-you="inbox:r6"] button').click();
+    assert.equal(sandbox.location.hash, "#inbox/r6", "it goes to the request's address");
+    run("inboxPageApply()");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal($("#inbox-page").hidden, false, "the Inbox's page opens");
     assert.equal(run("inboxState.selected"), "r6");
     assert.ok(!filtered, "the filters that hid it are cleared");
     assert.ok($('#inbox-list [data-request="r6"]'), "its row is drawn");
     assert.equal(sandbox.document.activeElement, $('#inbox-panel [data-row="r6"]'), "its row is focused");
+    // The item for the waiting requests opens the page with none selected.
+    run("inboxSelect(null)");
+    strip.querySelector('[data-needs-you="inbox:waiting"] button').click();
+    assert.equal(sandbox.location.hash, "#inbox");
     delete sandbox.paneSectionShow;
     delete sandbox.paneSectionsBars;
     run("inboxSelect(null)");
@@ -286,24 +317,25 @@ const sections = {
       if (!(url in answers)) throw new Error(`unexpected request ${url}`);
       return answers[url];
     };
-    // A reload: the tasks and approvals are read first, the Inbox not yet. Nothing is said.
+    // A reload: the tasks and approvals are read first, with the agent's count of the Inbox's
+    // waiting requests (state.inboxCounts, #3523); what the handlers did not yet. Nothing is said.
     run("state").tasks = [tasks[0]];
     run("state").approvals = [];
+    run("state").inboxCounts = { needs_you: 116 };
     run("renderNeedsYou()");
-    assert.equal(words($("#needs-you-h")), "1 needs you");
+    assert.equal(words($("#needs-you-h")), "117 need you");
     assert.equal(status.textContent, "", "nothing is said before the Inbox is read");
-    // The Inbox is read after the tasks: its 116 requests waited already, so none is said.
-    const waiting = Array.from({ length: 116 }, (_, i) => ({
-      id: `w${i}`, state: "waiting", ask: "review_request", headline: `Review ${i}`, asked_ms: 1000 + i,
-    }));
-    Object.assign(answers, {
-      "/api/inbox?limit=50": { on: true, requests: waiting },
-      "/api/inbox/runs": { runs: [] },
-      "/api/inbox/follows": { follows: [] },
-    });
-    await run("loadInbox({ live: true })");
+    // What the Inbox's handlers did is read after the tasks, the Inbox's page closed: its 116
+    // requests waited already, so none is said, and its list isn't read.
+    Object.assign(answers, { "/api/inbox/runs": { runs: [] } });
+    await run("loadInboxAsked()");
+    assert.equal(run("inboxState.askedRead"), true);
     assert.equal(words($("#needs-you-h")), "117 need you");
     assert.equal(status.textContent, "", "what waited when the page loaded isn't announced");
+    // One more waiting request is said, by the count.
+    run("state").inboxCounts = { needs_you: 117 };
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "Needs you now: 117 Inbox requests.");
     // One new sign-off is said alone.
     const signOff = { id: 50, from: "ada", title: "Sign off plan 21", text: "", plan_signoff: true, asked_ms: 5000 };
     run("state").approvals = [signOff];
@@ -332,17 +364,13 @@ const sections = {
   async unread() {
     const status = $("#needs-you-status");
     let inboxFails = true;
-    const waiting = Array.from({ length: 4 }, (_, i) => ({
-      id: `w${i}`, state: "waiting", ask: "mention", headline: `Mention ${i}`, asked_ms: 1000 + i,
-    }));
     sandbox.api = async (url) => {
       if (inboxFails) throw Object.assign(new Error("agent busy"), { status: 500 });
-      if (url === "/api/inbox?limit=50") return { on: true, requests: waiting };
       if (url === "/api/inbox/runs") return { runs: [] };
-      return { follows: [] };
+      throw new Error(`unexpected request ${url}`);
     };
     // Before GET /api/state, nothing is read: no baseline, though the Inbox failed.
-    await run("loadInbox({ live: true })");
+    await run("loadInboxAsked()");
     assert.equal(status.textContent, "");
     // The tasks and approvals read while the Inbox can't be: that draw sets the baseline.
     run("state").tasks = [tasks[0]];
@@ -355,13 +383,14 @@ const sections = {
     assert.equal(status.textContent, "Needs you now: Step ship of plan 7.");
     // ...but the Inbox read at last joins it unsaid: its requests waited already.
     inboxFails = false;
-    await run("loadInbox({ live: true })");
+    run("state").inboxCounts = { needs_you: 4 };
+    await run("loadInboxAsked()");
     assert.equal(words($("#needs-you-h")), "6 need you");
     assert.equal(status.textContent, "", "the Inbox's requests read late aren't announced");
     // And a new request after it is.
-    waiting.push({ id: "w9", state: "waiting", ask: "mention", headline: "Mention 9", asked_ms: 2000 });
-    await run("loadInbox({ live: true })");
-    assert.equal(status.textContent, "Needs you now: Mention 9.");
+    run("state").inboxCounts = { needs_you: 5 };
+    await run("loadInboxAsked()");
+    assert.equal(status.textContent, "Needs you now: 5 Inbox requests.");
   },
 
   async unavailable() {
@@ -371,7 +400,7 @@ const sections = {
     };
     // A digital worker's agent has no Inbox: once it says so and the tasks are read, that draw
     // sets the baseline and says nothing.
-    await run("loadInbox({ live: true })");
+    await run("loadInboxAsked()");
     assert.equal(run("inboxState").available, false);
     run("state").tasks = [tasks[0]];
     run("state").approvals = [];
@@ -410,31 +439,35 @@ const sections = {
   async runs() {
     const status = $("#needs-you-status");
     let runsFail = true;
-    const requests = [{ id: "s1", state: "triaged", headline: "Approve the release", asked_ms: 600 }];
+    const requests = {
+      s1: { id: "s1", state: "triaged", headline: "Approve the release", asked_ms: 600, items: [], runs: [], follows: [] },
+      s2: { id: "s2", state: "triaged", headline: "Draft a reply", asked_ms: 700, items: [], runs: [], follows: [] },
+    };
     const runs = [{ request: "s1", proposals: [{ acted: { status: "asking", at: 1 } }] }];
     sandbox.api = async (url) => {
-      if (url === "/api/inbox?limit=50") return { on: true, requests };
       if (url === "/api/inbox/runs") {
         if (runsFail) throw Object.assign(new Error("agent busy"), { status: 500 });
         return { runs };
       }
-      return { follows: [] };
+      const asked = /^\/api\/inbox\/requests\/(s\d)$/.exec(url);
+      if (asked) return requests[asked[1]];
+      throw new Error(`unexpected request ${url}`);
     };
-    // The Inbox is read but its handlers' runs aren't: the request's sign-off isn't known yet.
+    // The handlers' runs can't be read: the request's sign-off isn't known yet.
     run("state").tasks = [tasks[0]];
     run("state").approvals = [];
-    await run("loadInbox({ live: true })");
+    await run("loadInboxAsked()");
     assert.equal(words($("#needs-you-h")), "1 needs you");
     assert.equal(status.textContent, "");
-    // The runs read at last: the sign-off waited already, so it joins unsaid.
+    // The runs read at last: the sign-off waited already, so it joins unsaid, its request read
+    // whole though the Inbox's page, closed, reads no list (#3523).
     runsFail = false;
-    await run("loadInbox({ live: true })");
+    await run("loadInboxAsked()");
     assert.equal(words($("#needs-you-h")), "2 need you");
     assert.equal(status.textContent, "", "a sign-off read late with its runs isn't announced");
     // A practice draft new after it is.
-    requests.push({ id: "s2", state: "triaged", headline: "Draft a reply", asked_ms: 700 });
     runs.push({ request: "s2", proposals: [{ acted: { status: "practice", at: 2 } }] });
-    await run("loadInbox({ live: true })");
+    await run("loadInboxAsked()");
     assert.equal(status.textContent, "Needs you now: Draft a reply.");
   },
 
@@ -494,6 +527,57 @@ const sections = {
     draw([], []);
     assert.ok(count.hidden);
     assert.match(status.textContent, /^No longer needs you: /);
+  },
+
+  // The Tasks pane's one line for the Inbox (#3523): how many requests wait for the owner, as
+  // the agent counts them (state.inboxCounts), and Open the Inbox. The pane holds no Inbox list,
+  // and reads none: only what the handlers did, for the sign-offs Needs you lists.
+  async line() {
+    const line = $("#inbox-line");
+    const pane = $("#tasks-pane");
+    const asked = [];
+    sandbox.api = async (url) => {
+      asked.push(url);
+      if (url === "/api/inbox/runs") return { runs: [] };
+      throw new Error(`unexpected request ${url}`);
+    };
+    assert.ok(pane.contains(line), "the line is in the Tasks pane");
+    for (const id of ["inbox-panel", "inbox-list", "inbox-filter-host", "inbox-bulk", "inbox-ignored", "inbox-tallies"]) {
+      assert.equal(pane.querySelector(`#${id}`), null, `the Tasks pane has no #${id}: the Inbox's page has it`);
+    }
+    const link = $("#inbox-line-open");
+    assert.equal(words(link), "Open the Inbox");
+    assert.equal(link.getAttribute("href"), "#inbox");
+    assert.equal($("#tasks-pane-inbox").getAttribute("href"), "#inbox", "the pane's head opens it too");
+
+    run("state").tasks = [];
+    run("state").approvals = [];
+    // Until the agent has counted, the line says nothing.
+    run("renderNeedsYou()");
+    assert.ok(line.hidden);
+    // The agent's count: the line says it, and Needs you counts the same requests in one item.
+    run("state").inboxCounts = { needs_you: 3 };
+    await run("loadInboxAsked()");
+    assert.ok(!line.hidden);
+    assert.equal(words(line), "3 requests wait for you in the Inbox Open the Inbox");
+    assert.equal(words($("#needs-you-h")), "3 need you");
+    assert.deepEqual(asked, ["/api/inbox/runs"], "the pane reads no Inbox list for its line");
+    // An Inbox event's counts change it; nothing more is read for it.
+    run("state").inboxCounts = { needs_you: 1 };
+    run("renderNeedsYou()");
+    assert.equal(words(line), "1 request waits for you in the Inbox Open the Inbox");
+    run("state").inboxCounts = { needs_you: 0 };
+    run("renderNeedsYou()");
+    assert.equal(words(line), "Nothing in the Inbox waits for you Open the Inbox");
+    run("state").inboxCounts = { needs_you: null, inbox_error: "the store is busy" };
+    run("renderNeedsYou()");
+    assert.equal(words(line), "The Inbox couldn't be counted: the store is busy Open the Inbox");
+    assert.deepEqual(asked, ["/api/inbox/runs"]);
+    // An agent with no Inbox (a digital worker's) shows no line.
+    run("state").inboxCounts = { needs_you: 2 };
+    run("inboxState").available = false;
+    run("renderNeedsYou()");
+    assert.ok(line.hidden);
   },
 };
 

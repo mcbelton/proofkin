@@ -57,12 +57,17 @@ function needsYouApprovalWhy(a) {
   return "Waits for your approval";
 }
 
-/** The Inbox's requests that wait on the owner (`inbox`, ui/inbox.js's inboxState), each as
- * { r, rank, why, since_ms }: one waiting for an answer, since it was asked, or one whose Inbox
- * actions wait for a sign-off or a practice draft's grade, since the first of them was proposed.
- * Those done elsewhere, ignored or snoozed don't. */
-function needsYouInbox(inbox) {
-  const requests = inbox?.info?.requests ?? [];
+/** The Inbox's requests whose actions wait on the owner (`inbox`, ui/inbox.js's inboxState),
+ * each as { r, rank, why, since_ms }: one whose Inbox actions wait for a sign-off, or for a
+ * practice draft's grade, since the first of them was proposed. Those done elsewhere, ignored,
+ * archived or snoozed don't, nor a deleted one (#3523), which the page no longer holds. The
+ * page holds them from the Inbox's page's reads, or, while it is closed, from
+ * what Needs you read of them (inboxState.asked, #3523). The other requests that wait for the
+ * owner's answer show as one item, `{ r: null, more }`, as the agent counts them (`counts`,
+ * state.inboxCounts): the Inbox's page lists them. */
+function needsYouInbox(inbox, counts = null) {
+  const requests = new Map((inbox?.info?.requests ?? []).map((r) => [r.id, r]));
+  for (const [id, r] of inbox?.asked ?? []) requests.set(id, r);
   const asking = new Map();
   const drafts = new Map();
   const add = (waits, request, at) => {
@@ -77,29 +82,27 @@ function needsYouInbox(inbox) {
     }
   }
   const out = [];
-  for (const r of requests) {
-    if (r.state === "done_elsewhere" || r.state === "ignored" || r.snoozed) continue;
+  for (const r of requests.values()) {
+    if (r.state === "done_elsewhere" || r.state === "ignored" || r.state === "archived" || r.snoozed) continue;
     const signOffs = asking.get(r.id);
     const grades = drafts.get(r.id);
     const asked = r.asked_ms ?? null;
     if (signOffs) {
       out.push({ r, rank: 0, since_ms: signOffs.since_ms ?? asked, why: signOffs.n === 1 ? "An Inbox action's change waits for your sign-off"
         : `${signOffs.n} Inbox action changes wait for your sign-off` });
-    } else if (r.state === "waiting") {
-      const reason = typeof INBOX_ASKS === "object" && Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
-      out.push({ r, rank: 1, since_ms: asked, why: reason ? `${reason}: it waits for your answer` : "It waits for your answer" });
     } else if (grades) {
       out.push({ r, rank: 2, since_ms: grades.since_ms ?? asked, why: grades.n === 1 ? "A practice draft waits for your grade" : `${grades.n} practice drafts wait for your grade` });
     }
   }
-  // Read by pages (#3182), the Inbox may hold more waiting requests than those read: the agent
-  // counts them, and they show as one item.
+  // The agent counts every request that waits on the owner (state.inboxCounts.needs_you); before
+  // it has, the Inbox's page's reads do.
+  const listed = new Set(out.map(({ r }) => r.id));
   const info = inbox?.info;
-  if (Number.isFinite(info?.total) && Number.isFinite(info?.counts?.waiting)) {
-    const read = requests.filter((r) => r.state === "waiting" && !r.snoozed).length;
-    const more = info.counts.waiting - read;
-    if (more > 0) out.push({ r: null, more, rank: 1, since_ms: null, why: more === 1 ? "It waits for your answer" : "They wait for your answer" });
-  }
+  const more = Number.isFinite(counts?.needs_you) ? counts.needs_you - listed.size
+    : Number.isFinite(info?.total) && Number.isFinite(info?.counts?.waiting)
+      ? info.counts.waiting - [...requests.values()].filter((r) => listed.has(r.id) && r.state === "waiting").length
+      : [...requests.values()].filter((r) => r.state === "waiting" && !r.snoozed && !listed.has(r.id)).length;
+  if (more > 0) out.push({ r: null, more, rank: 1, since_ms: null, why: more === 1 ? "It waits for your answer" : "They wait for your answer" });
   return out;
 }
 
@@ -107,8 +110,9 @@ function needsYouInbox(inbox) {
  * (sign-offs and merges, then questions and replies, then grading), then oldest first. Each is
  * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
  * ({ kind: "task" | "plan" | "approval" | "inbox", id }). From `tasks` (state.tasks), `approvals`
- * (state.approvals) and `inbox` (ui/inbox.js's inboxState, or null). */
-function needsYouItems(tasks, approvals, inbox) {
+ * (state.approvals), `inbox` (ui/inbox.js's inboxState, or null) and `counts` (the agent's
+ * count of the Inbox's, state.inboxCounts). */
+function needsYouItems(tasks, approvals, inbox, counts = null) {
   const items = [];
   for (const a of approvals ?? []) {
     items.push({
@@ -135,10 +139,10 @@ function needsYouItems(tasks, approvals, inbox) {
       go: { kind: "task", id: t.id },
     });
   }
-  for (const { r, more, rank, why, since_ms } of needsYouInbox(inbox)) {
+  for (const { r, more, rank, why, since_ms } of needsYouInbox(inbox, counts)) {
     if (!r) {
       items.push({
-        key: "inbox:more", rank, count: more, what: `${more} more Inbox ${more === 1 ? "request" : "requests"}`,
+        key: "inbox:waiting", rank, count: more, what: `${more} Inbox ${more === 1 ? "request" : "requests"}`,
         where: "In the Inbox", why, since_ms, go: { kind: "inbox", id: null },
       });
       continue;
@@ -176,17 +180,14 @@ function needsYouGo(go) {
     (card ?? $("#approvals-h"))?.focus();
     return;
   }
-  needsYouOpenCard("inbox");
-  if (go.id === null) {
-    $("#inbox-h")?.scrollIntoView?.({ block: "nearest" });
-    $("#inbox-h")?.focus();
-    return;
+  // The Inbox is a page of its own (#3523): its address opens it, with the request selected.
+  const hash = typeof inboxPageHash === "function" ? inboxPageHash(go.id) : go.id ? `#inbox/${encodeURIComponent(go.id)}` : "#inbox";
+  if (typeof location === "undefined") return;
+  if (location.hash === hash) {
+    if (typeof inboxPageApply === "function") inboxPageApply();
+  } else {
+    location.hash = hash;
   }
-  if (typeof inboxReveal === "function") inboxReveal(go.id);
-  else if (typeof inboxSelect === "function") inboxSelect(go.id);
-  const row = $(`#inbox-panel [data-row="${go.id}"]`);
-  row?.scrollIntoView?.({ block: "nearest" });
-  (row ?? $("#inbox-h"))?.focus();
 }
 
 /** Item `item`'s row: its Needs you chip, a button that goes to it saying what it is, where,
@@ -215,11 +216,13 @@ function needsYouNamed(whats) {
   return rest > 0 ? `${whats.slice(0, most).join("; ")}; and ${rest} more` : whats.join("; ");
 }
 
-/** What entered and left the strip, from the keys and words it listed (`before`) to those it
- * lists now (`now`), each a Map of key to what: the line its status says, or "". */
+/** What entered and left the strip, from the keys it listed (`before`) to those it lists now
+ * (`now`), each a Map of key to { what, count }: the line its status says, or "". An item that
+ * stands for several (the Inbox's waiting requests, #3523) enters again when it counts more. */
 function needsYouChanges(before, now) {
-  const came = [...now].filter(([key]) => !before.has(key)).map(([, what]) => what);
-  const went = [...before].filter(([key]) => !now.has(key)).map(([, what]) => what);
+  const came = [...now].filter(([key, item]) => !before.has(key) || item.count > before.get(key).count)
+    .map(([, item]) => item.what);
+  const went = [...before].filter(([key]) => !now.has(key)).map(([, item]) => item.what);
   return [
     came.length ? `Needs you now: ${needsYouNamed(came)}.` : "",
     went.length ? `No longer needs you: ${needsYouNamed(went)}.` : "",
@@ -234,9 +237,10 @@ function needsYouRead() {
   const held = typeof live === "function" && live().held.some((op) => op.part === "tasks" && op.snapshot);
   const tasks = Array.isArray(state.approvals) && !held;
   if (typeof inboxState !== "object" || !inboxState) return { state: tasks, inbox: true, settled: true };
-  const answered = inboxState.info != null;
+  // The Inbox's page's reads, or Needs you's own while it is closed (#3523).
+  const answered = inboxState.info != null || Boolean(inboxState.askedRead);
   const inbox = inboxState.available === false || (answered && Boolean(inboxState.runsRead));
-  return { state: tasks, inbox, settled: inbox || answered || Boolean(inboxState.error) };
+  return { state: tasks, inbox, settled: inbox || answered || Boolean(inboxState.error) || Boolean(inboxState.askedError) };
 }
 
 /** The collapsed tasks pane head's count (#tasks-pane-needs-you, wired by init()): expands the
@@ -252,6 +256,24 @@ function needsYouShowPane() {
   target?.focus();
 }
 
+/** The Tasks pane's Inbox line (#inbox-line, #3523): how many of the Inbox's requests wait for
+ * the owner, as the agent counts them (state.inboxCounts), never from the Inbox's list, which
+ * only its page reads; with a link that opens the page. Hidden for a profile without an Inbox
+ * (`inbox` null) and until the agent has counted. */
+function needsYouInboxLine(inbox) {
+  const line = $("#inbox-line");
+  if (!line) return;
+  const counts = state.inboxCounts;
+  const n = counts?.needs_you;
+  const text = counts?.inbox_error ? `The Inbox couldn't be counted: ${counts.inbox_error}`
+    : !Number.isFinite(n) ? ""
+      : n > 0 ? `${n} ${n === 1 ? "request waits" : "requests wait"} for you in the Inbox`
+        : "Nothing in the Inbox waits for you";
+  line.hidden = !inbox || !text;
+  const words = $("#inbox-line-text");
+  if (words.textContent !== text) words.textContent = text;
+}
+
 /** Draws the strip from what the page knows (state.tasks, state.approvals, the Inbox), hidden
  * while nothing waits on the owner, and the tasks pane head's count of it (shown while the pane
  * is collapsed). Its status line, outside the panes, says what entered or left it once the first
@@ -263,14 +285,15 @@ function renderNeedsYou() {
   const strip = $("#needs-you");
   if (!strip || typeof state === "undefined") return;
   const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
-  const items = needsYouItems(state.tasks, state.approvals, inbox);
-  const now = new Map(items.map((i) => [i.key, i.what]));
+  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts);
+  needsYouInboxLine(inbox);
+  const now = new Map(items.map((i) => [i.key, { what: i.what, count: i.count ?? 1 }]));
   const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
   const changed = said !== renderNeedsYou.said;
   const read = needsYouRead();
   let seen = renderNeedsYou.seen ?? null;
   if (seen && read.inbox && !renderNeedsYou.inboxRead) {
-    seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("inbox:") && !seen.has(key))]);
+    seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("inbox:"))]);
   }
   if (seen) {
     if (changed) $("#needs-you-status").textContent = needsYouChanges(seen, now);

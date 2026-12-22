@@ -583,7 +583,8 @@ function settingsApply(hash, focus = true) {
   const main = document.querySelector(".layout");
   const opener = document.getElementById("settings-open");
   page.hidden = !route.open;
-  if (main) main.hidden = route.open;
+  // The Inbox's page (#3523) hides the panes too.
+  if (main) main.hidden = route.open || /^#inbox(?:[/?]|$)/.test(hash ?? "");
   if (route.open) opener?.setAttribute("aria-current", "page");
   else opener?.removeAttribute("aria-current");
   const win = settingsPage.win;

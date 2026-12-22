@@ -1347,6 +1347,7 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
     let one = format!("/api/inbox/requests/{}", seeded.waiting);
     let routes = [
         ("GET", "/api/inbox".to_owned(), Value::Null),
+        ("GET", "/api/inbox/counts".to_owned(), Value::Null),
         ("GET", one.clone(), Value::Null),
         ("POST", format!("{one}/ignore"), Value::Null),
         ("POST", format!("{one}/unignore"), Value::Null),
@@ -1644,7 +1645,7 @@ async fn a_bulk_call_acts_on_each_id_given_once_with_a_result_per_id() {
     assert_eq!(kept.get(new).unwrap().state, State::Ignored);
 
     for (body, field) in [
-        (json!({ "action": "delete", "ids": [new] }), "action"),
+        (json!({ "action": "shred", "ids": [new] }), "action"),
         (json!({ "action": "unignore", "ids": new }), "ids"),
         (json!({ "action": "unignore", "ids": [3] }), "ids"),
         (
@@ -1871,6 +1872,356 @@ async fn a_bulk_unsnooze_brings_snoozed_requests_back() {
     assert_eq!(
         states(&profile, &[waiting, new, fyi]),
         [State::Waiting, State::New, State::Triaged]
+    );
+    agent.shutdown().await;
+}
+
+/// `proofkin inbox archive` (#3523) archives one request, then more, and `list --state
+/// archived` lists them; `unarchive` returns each to the state it had. `delete --state ignored`
+/// deletes all the ignored requests and no other, printing how to undo it, and `undelete`
+/// brings them back; deleting by ID too. An ID refused, such as one not in the Inbox, is said
+/// on stderr and fails the command, while the others are done. The audit log notes each delete
+/// and undo from the command line by the requests' IDs only.
+#[test]
+fn the_inbox_commands_archive_unarchive_delete_and_undo_a_delete() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    let profile = Profile::open_in(&profiles, "alice").unwrap();
+    let seeded = seed(&profile);
+    let home = home.path();
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let archived = ok(home, "alice", &["archive", waiting]);
+    assert!(
+        archived.contains(&format!(
+            "request {waiting} is archived; unarchive it with: proofkin inbox unarchive \
+             {waiting} --profile alice"
+        )),
+        "{archived}"
+    );
+    let (done, out, err) = inbox(home, "alice", &["archive", new, "0000aaaa", fyi]);
+    assert!(!done, "{out}");
+    assert!(err.contains("0000aaaa"), "{err}");
+    assert!(err.contains("1 of 3 requests refused"), "{err}");
+    assert_eq!(states(&profile, &[waiting, new, fyi]), [State::Archived; 3]);
+    let listed = ok(home, "alice", &["list", "--state", "archived"]);
+    assert_eq!(listed.lines().count(), 3, "{listed}");
+    let back = ok(home, "alice", &["unarchive", waiting, new, fyi]);
+    assert!(
+        back.contains(&format!("request {waiting} is no longer archived: waiting")),
+        "{back}"
+    );
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+
+    ok(home, "alice", &["ignore", waiting]);
+    ok(home, "alice", &["ignore", fyi]);
+    let deleted = ok(home, "alice", &["delete", "--state", "ignored"]);
+    assert!(
+        deleted.contains(&format!("request {waiting} is deleted")),
+        "{deleted}"
+    );
+    assert!(deleted.contains("undo within 10 minutes with: proofkin inbox undelete "));
+    let left = Requests::load(&profile).unwrap();
+    let left: Vec<&str> = left.requests.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(left, [new]);
+    let back = ok(home, "alice", &["undelete", waiting, fyi]);
+    assert!(back.contains(&format!("request {fyi} is back")), "{back}");
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Ignored, State::New, State::Ignored]
+    );
+    let deleted = ok(home, "alice", &["delete", new]);
+    assert!(
+        deleted.contains(&format!(
+            "undo within 10 minutes with: proofkin inbox undelete {new} --profile alice"
+        )),
+        "{deleted}"
+    );
+    let (done, _, err) = inbox(home, "alice", &["delete", "--state", "waiting"]);
+    assert!(!done && err.contains("only ignored"), "{err}");
+
+    use proofkin::audit::{InboxDeleteEvent, InboxFrom};
+    let noted = inbox_deletes(&profile);
+    let events: Vec<_> = noted.iter().map(|r| (r.inbox_delete, r.count)).collect();
+    assert_eq!(
+        events,
+        [
+            (InboxDeleteEvent::Deleted, 2),
+            (InboxDeleteEvent::Undone, 2),
+            (InboxDeleteEvent::Deleted, 1),
+        ]
+    );
+    assert!(noted.iter().all(|r| r.from == InboxFrom::CommandLine));
+    assert_eq!(noted[0].state.as_deref(), Some("ignored"));
+    assert_eq!(noted[2].requests, [new]);
+    let audit = std::fs::read_to_string(profile.audit_path()).unwrap();
+    assert!(
+        !audit.contains("Ada") && !audit.contains("Budget"),
+        "{audit}"
+    );
+}
+
+/// `GET /api/inbox/counts` (#3523) on the web UI at `port`, as the owner, `token`: its answer.
+async fn counts(port: u16, token: &str) -> Value {
+    let counted = call(port, Some(token), "GET", "/api/inbox/counts", Value::Null).await;
+    assert_eq!(counted.status, 200, "{}", counted.body);
+    counted.body
+}
+
+/// The views `counts` counts requests in that have any (#3523), with how many, by name.
+fn views_with_any(counts: &Value) -> Vec<(String, u64)> {
+    let mut views: Vec<(String, u64)> = (counts["views"].as_object().unwrap().iter())
+        .filter(|(_, n)| n.as_u64() != Some(0))
+        .map(|(view, n)| (view.clone(), n.as_u64().unwrap()))
+        .collect();
+    views.sort();
+    views
+}
+
+/// The Inbox deletes and undos `profile`'s audit log notes (#3523), oldest first.
+fn inbox_deletes(profile: &Profile) -> Vec<proofkin::audit::InboxDeleteRecord> {
+    let records = proofkin::audit::AuditLog::read_records(&profile.audit_path(), 1_000).unwrap();
+    (records.into_iter())
+        .filter_map(|record| match record {
+            proofkin::audit::AuditRecord::InboxDelete(record) => Some(*record),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A bulk archive (#3523) moves one request, then many, to the Archived view, with a result
+/// per ID, and out of every other view and count, the count of what needs the owner too, as
+/// `GET /api/inbox/counts` serves them without the list; one archived already, or not in the
+/// Inbox, is refused on its own, with why. A bulk unarchive returns one, then many, each to the
+/// state it had, and refuses one not archived.
+#[tokio::test]
+async fn a_bulk_archive_moves_requests_to_the_archived_view_until_unarchived() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let before = counts(port, &token).await;
+    assert_eq!(before["needs_you"], 1, "{before}");
+    assert_eq!(before["undo_ms"], 600_000, "{before}");
+    let all = [("new", 1), ("triaged", 1), ("waiting", 1)];
+    let all: Vec<(String, u64)> = all.iter().map(|(v, n)| ((*v).to_owned(), *n)).collect();
+    assert_eq!(views_with_any(&before), all);
+
+    let one = bulk(port, &token, "archive", &[waiting]).await;
+    assert_eq!(one.status, 200, "{}", one.body);
+    assert_eq!(
+        one.body["results"],
+        json!([{ "id": waiting, "ok": true, "error": null }])
+    );
+    let counted = counts(port, &token).await;
+    assert_eq!(counted["needs_you"], 0, "{counted}");
+    assert_eq!(counted["counts"]["waiting"], 0, "{counted}");
+    let many = bulk(port, &token, "archive", &[new, waiting, "0000aaaa", fyi]).await;
+    assert_eq!(many.status, 200, "{}", many.body);
+    let results = many.body["results"].as_array().unwrap();
+    let oks: Vec<_> = results.iter().map(|r| r["ok"].as_bool().unwrap()).collect();
+    assert_eq!(oks, [true, false, false, true]);
+    let error = results[1]["error"].as_str().unwrap();
+    assert!(error.contains("is archived already"), "{error}");
+    let error = results[2]["error"].as_str().unwrap();
+    assert!(error.contains("there is no request"), "{error}");
+    assert_eq!(states(&profile, &[waiting, new, fyi]), [State::Archived; 3]);
+    let counted = counts(port, &token).await;
+    assert_eq!(views_with_any(&counted), [("archived".to_owned(), 3)]);
+    assert_eq!(
+        counted["counts"],
+        json!({ "waiting": 0, "new": 0, "triaged": 0, "ignored": 0 })
+    );
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.body["views"], counted["views"], "{}", listed.body);
+    assert_eq!(listed.body["undo_ms"], 600_000, "{}", listed.body);
+
+    let one = bulk(port, &token, "unarchive", &[waiting]).await;
+    assert_eq!(one.body["results"][0]["ok"], true, "{}", one.body);
+    assert_eq!(states(&profile, &[waiting]), [State::Waiting]);
+    let many = bulk(port, &token, "unarchive", &[new, waiting, fyi]).await;
+    let oks: Vec<_> = (many.body["results"].as_array().unwrap().iter())
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, [true, false, true]);
+    let error = many.body["results"][1]["error"].as_str().unwrap();
+    assert!(error.contains("isn't archived"), "{error}");
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+    assert_eq!(views_with_any(&counts(port, &token).await), all);
+    agent.shutdown().await;
+}
+
+/// A bulk delete (#3523) takes one request, then many, out of the list and every count at
+/// once, deleted requests counting in no view, and answers how long it can be undone; a bulk
+/// undelete within that time brings one, then many, back as they were. Once the Undo window
+/// ended, undelete is refused. The audit log notes each delete and undo by how many and the
+/// requests' IDs, never what they say.
+#[tokio::test]
+async fn a_bulk_delete_is_undone_within_its_window_and_audited_by_ids_only() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let now_ms = proofkin::runs::unix_now() * 1000;
+    let one = bulk(port, &token, "delete", &[waiting]).await;
+    assert_eq!(one.status, 200, "{}", one.body);
+    assert_eq!(
+        one.body["results"],
+        json!([{ "id": waiting, "ok": true, "error": null }])
+    );
+    assert_eq!(one.body["undo_ms"], 600_000);
+    let until = one.body["undo_until_ms"].as_u64().unwrap();
+    assert!(
+        (now_ms + 600_000..now_ms + 605_000).contains(&until),
+        "{}",
+        one.body
+    );
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new, fyi]);
+    let counted = counts(port, &token).await;
+    assert_eq!(counted["needs_you"], 0, "{counted}");
+    let left = [("new".to_owned(), 1), ("triaged".to_owned(), 1)];
+    assert_eq!(views_with_any(&counted), left);
+    let back = bulk(port, &token, "undelete", &[waiting]).await;
+    assert_eq!(back.body["results"][0]["ok"], true, "{}", back.body);
+    assert_eq!(states(&profile, &[waiting]), [State::Waiting]);
+    let again = bulk(port, &token, "undelete", &[waiting]).await;
+    let error = again.body["results"][0]["error"].as_str().unwrap();
+    assert!(error.contains("isn't deleted"), "{error}");
+
+    let many = bulk(port, &token, "delete", &[new, fyi, "0000aaaa"]).await;
+    let oks: Vec<_> = (many.body["results"].as_array().unwrap().iter())
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, [true, true, false]);
+    assert_eq!(
+        views_with_any(&counts(port, &token).await),
+        [("waiting".to_owned(), 1)]
+    );
+    let back = bulk(port, &token, "undelete", &[new, fyi]).await;
+    assert_eq!(
+        back.body["results"],
+        json!([
+            { "id": new, "ok": true, "error": null },
+            { "id": fyi, "ok": true, "error": null },
+        ])
+    );
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+
+    let late = bulk(port, &token, "delete", &[fyi]).await;
+    assert_eq!(late.body["results"][0]["ok"], true, "{}", late.body);
+    Requests::update(&profile, |requests| {
+        requests.deleted[0].at -= 601;
+        Ok(())
+    })
+    .unwrap();
+    let refused = bulk(port, &token, "undelete", &[fyi]).await;
+    assert_eq!(refused.body["results"][0]["ok"], false, "{}", refused.body);
+    assert!(Requests::load(&profile).unwrap().get(fyi).is_none());
+
+    use proofkin::audit::{InboxDeleteEvent::*, InboxFrom};
+    let noted: Vec<_> = (inbox_deletes(&profile).into_iter())
+        .map(|r| (r.inbox_delete, r.count, r.requests, r.state, r.from))
+        .collect();
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let web = InboxFrom::WebUi;
+    assert_eq!(
+        noted,
+        [
+            (Deleted, 1, ids(&[waiting]), None, web),
+            (Undone, 1, ids(&[waiting]), None, web),
+            (Deleted, 2, ids(&[new, fyi]), None, web),
+            (Undone, 2, ids(&[new, fyi]), None, web),
+            (Deleted, 1, ids(&[fyi]), None, web),
+        ]
+    );
+    let audit = std::fs::read_to_string(profile.audit_path()).unwrap();
+    for text in ["Ada", "Review?", "Ben", "Budget", "Release notes"] {
+        assert!(!audit.contains(text), "{text} in {audit}");
+    }
+    agent.shutdown().await;
+}
+
+/// A bulk delete of a whole state (#3523), `state` in place of `ids`, deletes all the ignored
+/// requests and no other, notes in the audit log how many, their IDs and the state, and can be
+/// undone. `state` naming a state not deleted whole, with `ids`, or with another action, and a
+/// delete naming neither, are refused with 400, naming the field, and change nothing.
+#[tokio::test]
+async fn a_bulk_delete_of_all_ignored_requests_deletes_only_those() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+    let ignored = bulk(port, &token, "ignore", &[waiting, fyi]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+
+    for (body, field) in [
+        (json!({ "action": "delete", "state": "waiting" }), "state"),
+        (json!({ "action": "delete", "state": 3 }), "state"),
+        (
+            json!({ "action": "delete", "state": "ignored", "ids": [new] }),
+            "ids",
+        ),
+        (json!({ "action": "archive", "state": "ignored" }), "state"),
+        (json!({ "action": "delete" }), "ids"),
+    ] {
+        let refused = call(port, Some(&token), "POST", "/api/inbox/bulk", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(Requests::load(&profile).unwrap().requests.len(), 3);
+    assert!(inbox_deletes(&profile).is_empty());
+
+    let body = json!({ "action": "delete", "state": "ignored" });
+    let deleted = call(port, Some(&token), "POST", "/api/inbox/bulk", body).await;
+    assert_eq!(deleted.status, 200, "{}", deleted.body);
+    let mut gone: Vec<&str> = (deleted.body["results"].as_array().unwrap().iter())
+        .map(|r| {
+            assert_eq!(r["ok"], true, "{r}");
+            r["id"].as_str().unwrap()
+        })
+        .collect();
+    gone.sort_unstable();
+    let mut both = [waiting, fyi];
+    both.sort_unstable();
+    assert_eq!(gone, both);
+    let kept = Requests::load(&profile).unwrap();
+    let left: Vec<&str> = kept.requests.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(left, [new]);
+    assert!(deleted.body["undo_until_ms"].is_u64(), "{}", deleted.body);
+
+    let noted = inbox_deletes(&profile);
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].count, 2);
+    assert_eq!(noted[0].state.as_deref(), Some("ignored"));
+    let mut ids: Vec<&str> = noted[0].requests.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, both);
+    assert!(
+        noted[0]
+            .describe()
+            .contains("deleted all 2 ignored requests")
+    );
+
+    let back = bulk(port, &token, "undelete", &[waiting, fyi]).await;
+    assert_eq!(back.body["results"][1]["ok"], true, "{}", back.body);
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Ignored, State::New, State::Ignored]
     );
     agent.shutdown().await;
 }

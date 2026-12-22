@@ -971,7 +971,7 @@ impl Settle<'_> {
                             match requests.add(item) {
                                 Added::New(_) => new += 1,
                                 Added::Joined(_) => joined += 1,
-                                Added::Seen(_) => {}
+                                Added::Seen(_) | Added::Deleted => {}
                             }
                         }
                         for answered in &look.answered {

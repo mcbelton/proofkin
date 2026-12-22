@@ -196,14 +196,17 @@ p.live-stamp { margin: 0 0 6px; }
 /* The sidebar and the conversation: cells of the layout's grid, except on mid-size
    screens, where they are a grid of their own (see below). */
 .layout-top { display: contents; }
-/* The tabs that show one pane at a time: phones only (see below). */
-.pane-tabs { display: none; }
-.pane-tabs [role="tab"] {
+/* The tabs that show one pane at a time, and the Inbox's link beside them: phones only (see
+   below). The link is no tab (it opens a page of its own), so it isn't in the tab list. */
+.pane-tabs-bar { display: none; }
+.pane-tabs { display: flex; flex: 3; min-width: 0; }
+.pane-tabs [role="tab"], .pane-tabs-link {
   flex: 1; min-height: 36px; border: 0; border-bottom: 2px solid transparent; background: none;
   color: var(--muted); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
 }
-.pane-tabs [role="tab"]:hover { color: var(--text); }
+.pane-tabs [role="tab"]:hover, .pane-tabs-link:hover { color: var(--text); }
 .pane-tabs [role="tab"][aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+.pane-tabs-link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 /* A side pane's head: its title and counts, Maximize and Collapse. It stays in view as the
    pane scrolls, and is the pane's rail once collapsed. */
 .pane-head {
@@ -213,6 +216,11 @@ p.live-stamp { margin: 0 0 6px; }
 .tasks-panel .pane-head { background: var(--surface); }
 .pane-title { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .pane-counts { font-size: 12px; color: var(--muted); margin-right: auto; white-space: nowrap; }
+/* The Inbox's link in the tasks pane's head: the Inbox is a page of its own (#3523). */
+.pane-inbox {
+  display: inline-flex; align-items: center; flex: none; min-height: 24px; padding: 2px 6px;
+  border-radius: var(--radius-sm); font-size: 12px; font-weight: 600; white-space: nowrap;
+}
 .pane-actions { display: inline-flex; align-items: center; gap: 2px; }
 .pane-btn {
   display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; flex: none;
@@ -1580,15 +1588,27 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .ideas-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
 .ideas-panel > p { margin: 0 0 8px; }
 .ideas-panel .task-list:empty { display: none; }
-/* The Inbox (inbox.js, #2192): what people asked the owner for, above Tasks while it is on or
-   holds requests; each request a compact row (#2893), the selected one's reading pane beside the
-   list on a wide panel and under its row on a narrow one, the ignored ones folded, then how often
-   triage was right. Nothing in a row is cut: its text wraps. */
-.inbox-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; container: inbox-panel / inline-size; }
+/* The Inbox (inbox.js, #2192), on a page of its own (#3523): what people asked the owner for;
+   each request a compact row (#2893), the selected one's reading pane beside the list on a wide
+   page and under its row on a narrow one, alone on a phone, the ignored ones folded, then how
+   often triage was right. Nothing in a row is cut: its text wraps. */
+.inbox-page { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px 40px; }
+.inbox-page > * { max-width: 1200px; margin-inline: auto; }
+.inbox-page-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.inbox-page-top .btn { flex: none; }
+.inbox-page-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
+.inbox-page-title h1 { font-size: 20px; font-weight: 700; }
+.inbox-panel { container: inbox-panel / inline-size; }
 .inbox-panel > p { margin: 0 0 8px; }
 .inbox-panel .task-list { gap: 4px; }
 .inbox-panel .task-list:empty { display: none; }
 .inbox-panel .form-error:empty { display: none; }
+/* The tasks pane's line for the Inbox: how many requests wait, and the way to them. */
+.inbox-line { margin: 0 0 12px; padding: 6px 12px; border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+.inbox-line[hidden] { display: none; }
+.inbox-line a { display: inline-flex; align-items: center; min-height: 24px; font-weight: 600; }
+/* Back to the list, in the reading pane: a phone shows the list or the request, not both. */
+.inbox-reading-back { display: none; }
 .inbox-rows { container: inbox-rows / inline-size; }
 .inbox-request.task { min-width: 0; padding: 0; border: 0; background: none; }
 .inbox-row-open {
@@ -1619,6 +1639,17 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
     position: absolute; top: 0; bottom: 0; inset-inline-end: 0; width: calc(60% - 12px); margin: 0;
     overflow-y: auto; overscroll-behavior: contain;
   }
+}
+/* A phone: the list, or the selected request alone, with Back to the list (#3523). */
+@media (max-width: 760px) {
+  .inbox-page { padding: 12px; }
+  .inbox-reading-back { display: inline-flex; margin-bottom: 6px; }
+  .inbox-page[data-reading] :is(.inbox-find, .inbox-panel > :not(.inbox-workspace)),
+  .inbox-page[data-reading] .inbox-rows > :not(:has(.inbox-reading)),
+  .inbox-page[data-reading] :is(#inbox-list, .inbox-group-rows, #inbox-snoozed-list, #inbox-ignored-list, #inbox-archived-list) > li:not(:has(.inbox-reading)),
+  .inbox-page[data-reading] :is(.inbox-row-open, .inbox-row-line, .inbox-group-head, .inbox-group > .form-error),
+  .inbox-page[data-reading] :is(#inbox-ignored, #inbox-archived) > .task-actions,
+  .inbox-page[data-reading] :is(#inbox-snoozed, #inbox-ignored, #inbox-archived) > summary { display: none; }
 }
 .inbox-request p { margin: 4px 0 0; overflow-wrap: anywhere; }
 /* Like requests folded into one row (#2893): how many, where and what triage said, the fix of
@@ -1704,8 +1735,19 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-how > p { margin: 4px 0 0; }
 .inbox-ignored > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
 .inbox-ignored > .task-list { margin-top: 8px; }
+/* Archiving and deleting requests (#3523): the Archived fold under Ignored, each fold's Delete
+   all, Delete all done elsewhere under the list, and the inline Undo a delete leaves over it. */
+.inbox-archived { margin-top: 10px; }
+.inbox-archived > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
+.inbox-archived > .task-list { margin-top: 8px; }
+:is(.inbox-ignored, .inbox-archived) > .task-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+.inbox-done-elsewhere { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+.inbox-done-elsewhere[hidden] { display: none; }
+.inbox-deleted > div:empty, .inbox-deleted > .form-error:empty { display: none; }
+.inbox-deleted > div { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; }
+.inbox-deleted > .form-error { margin: 0 0 8px; overflow-wrap: anywhere; }
 .inbox-tallies { margin-top: 12px; }
-.inbox-tallies h3 { margin: 0 0 2px; font-size: 13px; }
+.inbox-tallies h2 { margin: 0 0 2px; font-size: 13px; }
 .inbox-tallies > p { margin: 0 0 4px; }
 .inbox-tallies ul { margin: 0; padding-left: 18px; font-size: 13px; overflow-wrap: anywhere; }
 .inbox-tallies li.empty { list-style: none; margin-left: -18px; }
@@ -2891,7 +2933,7 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .sidebar[data-collapsed] .pane-head { flex-direction: column; padding: 0; background: none; }
   .sidebar[data-collapsed] .pane-actions { flex-direction: column-reverse; order: -1; }
   .sidebar[data-collapsed] :is(.pane-title, .pane-counts) { writing-mode: vertical-rl; margin: 0; }
-  .pane[data-collapsed] .pane-btn:not(.pane-toggle) { display: none; }
+  .pane[data-collapsed] .pane-btn:not(.pane-toggle), .pane[data-collapsed] .pane-inbox { display: none; }
   .tasks-panel[data-collapsed] .pane-needs-you:not([hidden]) { display: inline-flex; }
   .layout[data-maximized] { grid-template-columns: minmax(0, 1fr); }
   .layout[data-maximized] .layout-top { grid-template-columns: minmax(0, 1fr); }
@@ -2918,9 +2960,7 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .layout { grid-template-columns: minmax(0, 1fr); padding: 12px; }
   .layout-top { display: contents; }
   /* Phones: one pane at a time, picked by its tab (the conversation first). */
-  .pane-tabs { display: flex; position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--border); }
-  /* The address #inbox scrolls the panel to the top: below the tabs, its card's toggle shows. */
-  #inbox-panel { scroll-margin-top: 48px; }
+  .pane-tabs-bar { display: flex; position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--border); }
   .layout[data-tab="main"] :is(.sidebar, .tasks-panel),
   .layout[data-tab="left"] :is(.main, .tasks-panel),
   .layout[data-tab="right"] :is(.main, .sidebar) { display: none; }
