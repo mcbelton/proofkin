@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TRY-ATTACHMENTS",
+      "area": "stand-in",
+      "claim": "POST /api/standin/try gives routing and answering a document and a linked GitHub file in separate external-content envelopes beside the question and its image, not the grounding or writing steps. A second trial can answer with an image alone even at a one-reply limit. The profile's files stay unchanged (#3561).",
+      "tests": [
+        "ui::standin_try_gives_only_routing_and_answering_the_attachments_and_keeps_nothing"
+      ]
+    },
+    {
+      "id": "STAND-TRY-ATTACHMENT-LIMITS",
+      "area": "stand-in",
+      "claim": "Try it refuses a sixth document (including Microsoft 365 files), a document over 10 MB, an attached knowledge topic, a Microsoft 365 file without Work IQ signed in or a link to an unlinked repository before asking a model, naming the problem and keeping nothing (#3561).",
+      "tests": [
+        "ui::standin_try_refuses_unsupported_or_oversized_attachments_before_asking"
+      ]
+    }
+  ]
+}

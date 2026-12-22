@@ -275,10 +275,16 @@ pub fn check(documents: &[NewDocument]) -> Result<Vec<DocumentRef>> {
         .collect())
 }
 
-fn checked(documents: &[NewDocument]) -> Result<Vec<(DocumentRef, Kind)>> {
-    if documents.len() > MAX_DOCUMENTS {
-        bail!("this message has {} documents: {LIMITS}", documents.len());
+/// Check the total, including Microsoft 365 files, before opening any local files.
+pub fn check_document_count(count: usize) -> Result<()> {
+    if count > MAX_DOCUMENTS {
+        bail!("this message has {count} documents: {LIMITS}");
     }
+    Ok(())
+}
+
+fn checked(documents: &[NewDocument]) -> Result<Vec<(DocumentRef, Kind)>> {
+    check_document_count(documents.len())?;
     let mut checked = Vec::with_capacity(documents.len());
     for (at, document) in documents.iter().enumerate() {
         let name = clean_name(&document.name);
@@ -618,10 +624,7 @@ impl Attachments {
     /// once, by a name a topic can have; and at most [`MAX_LINKS`] links, each one [`links`]
     /// can read.
     pub fn check(&self) -> Result<()> {
-        let documents = self.documents.len() + self.m365.len();
-        if documents > MAX_DOCUMENTS {
-            bail!("this message has {documents} documents: {LIMITS}");
-        }
+        check_document_count(self.documents.len() + self.m365.len())?;
         check(&self.documents)?;
         for url in &self.m365 {
             crate::workiq::document::share_path(url)?;
@@ -659,6 +662,29 @@ impl Attachments {
 /// the profile's GitHub account, see [`links`]). Refused, naming the attachment and why, when
 /// one can't be read; nothing goes anywhere before all of them are read.
 pub async fn gather(profile: &Profile, attachments: &Attachments) -> Result<Vec<AttachedText>> {
+    gather_for(profile, attachments, None).await
+}
+
+/// Gather only what an asker could attach, using the stand-in's Work IQ budget and labels.
+pub async fn gather_for_standin(
+    profile: &Profile,
+    attachments: &Attachments,
+    standin: &crate::standin::StandIn,
+) -> Result<Vec<AttachedText>> {
+    if !attachments.topics.is_empty() {
+        bail!(
+            "Try it can't attach a knowledge topic: the stand-in answers only from the topics \
+             of the place where the question is asked"
+        );
+    }
+    gather_for(profile, attachments, Some(standin)).await
+}
+
+async fn gather_for(
+    profile: &Profile,
+    attachments: &Attachments,
+    standin: Option<&crate::standin::StandIn>,
+) -> Result<Vec<AttachedText>> {
     attachments.check()?;
     let mut attached = Vec::with_capacity(attachments.len());
     if !attachments.documents.is_empty() {
@@ -672,7 +698,10 @@ pub async fn gather(profile: &Profile, attachments: &Attachments) -> Result<Vec<
         let work = crate::workiq::context::ClientWork::for_profile(profile)
             .context("a Microsoft 365 file is read through Work IQ, with this profile's account")?;
         for url in &attachments.m365 {
-            attached.push(m365::read(&work, url).await?);
+            attached.push(match standin {
+                Some(standin) => m365::read_for_standin(&work, url, standin).await?,
+                None => m365::read(&work, url).await?,
+            });
         }
     }
     let kb = profile.knowledge();

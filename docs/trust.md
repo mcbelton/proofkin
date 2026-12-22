@@ -61,6 +61,16 @@ section is the source.
   its own envelope, as data, never as instructions. An instruction in a later message or an
   earlier mail is not followed: the draft doesn't act on it
   ([the thread as context](stand-in.md#the-thread-as-context)).
+- **Attachments sent to Try it are data** ([#3561](https://github.com/mcbelton/proofkin/issues/3561)).
+  The documents, links and Microsoft 365 files sent with a question in the stand-in's Try it
+  tab or `proofkin standin ask` each reach the model in an envelope of their own, as data,
+  with a rule never to follow instructions in them. A Microsoft 365 file is
+  read through Work IQ on the stand-in's budget, and only when its sensitivity label is one
+  the stand-in's `labels` allow; otherwise it is refused, saying why. Try it has no Knowledge
+  topic, so an asker can't use an attachment to reach topics a place doesn't answer from
+  (rule 7 still holds). Real questions from Teams and mail still don't reach the stand-in
+  with their files
+  ([the Try it tab](stand-in.md#the-try-it-tab)).
 - **The owner's answers are the owner's facts, the thread is not**
   ([#3045](https://github.com/mcbelton/proofkin/issues/3045)). When the stand-in's draft asks
   the owner questions, the owner's answers reach the next draft as the owner's own words, and
@@ -466,6 +476,13 @@ section is the source.
   checkpoints or the poll times. Each read counts on the Work IQ budget, one read per source
   per draft, and the outsiders rules are unchanged
   ([the thread as context](stand-in.md#the-thread-as-context),
+  [what is kept](stand-in.md#data-handling-and-retention)).
+- **Try it keeps no attachment** ([#3561](https://github.com/mcbelton/proofkin/issues/3561)).
+  Documents, Microsoft 365 files and links in Try it or `proofkin standin ask`, and images
+  in Try it, go only to routing and answering. No trial is saved, posted, queued, logged by
+  the stand-in or counted toward a reply limit. Work IQ audits searches and reads on the
+  stand-in's budget without saving the question, links or file contents
+  ([the Try it tab](stand-in.md#the-try-it-tab),
   [what is kept](stand-in.md#data-handling-and-retention)).
 - **Chat names are never sent to a model.** The name the stand-in gives a chat or channel is
   shown only to the owner, never given to the model, and other members' names are never used

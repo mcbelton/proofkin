@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TRY-MENU-3561",
+      "area": "message attachments",
+      "claim": "Try it's + menu follows Question in the keyboard order and offers Image, Document, Document from Microsoft 365 once Work IQ is known to be signed in, and Link, never Knowledge topic. Dropped and pasted documents are checked before sending: a sixth or one over 10 MB is refused by name. The form sends documents, Microsoft 365 URLs and links as attachments in POST /api/standin/try, separately from images.",
+      "tests": [
+        "ui::message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    }
+  ]
+}

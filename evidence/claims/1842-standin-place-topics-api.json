@@ -27,7 +27,7 @@
     {
       "id": "STAND-PLACE-TRY-IT-API",
       "area": "stand-in",
-      "claim": "POST /api/standin/try takes an optional place the owner listed (a chat, a team, or a team's channel, by their IDs) and judges the question as if asked there: with a model that always names another topic, routing is offered only the place's topics and the question is off its subject, so the answer says the place stays quiet, with no reply; in a place that answers from the topic, it answers from it. It never replies there and never queues a message: the profile's files stay as they were. A place not listed, or not a chat, team or channel, is refused, naming the field place (#1842).",
+      "claim": "POST /api/standin/try takes an optional place the owner listed (a chat, a team, or a team's channel, by their IDs) and judges the question as if asked there: with a model that always names another topic, routing is offered only the place's topics and the question is off its subject, so the answer says the place stays quiet, even with a document about the place's topic (#3561); in a place that answers from the topic, it answers from it. It never replies there and never queues a message: the profile's files stay as they were. A place not listed, or not a chat, team or channel, is refused, naming the field place (#1842).",
       "tests": [
         "ui::trying_a_question_in_a_place_routes_only_among_its_topics_and_keeps_nothing"
       ]

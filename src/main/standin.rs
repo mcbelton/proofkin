@@ -1,4 +1,5 @@
 use super::*;
+use proofkin::attachments::{self, Attachments, NewDocument};
 use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
@@ -230,11 +231,15 @@ uses."#)]
     /// answer), the rule that made it, the reasons, the topic, the answer and its sources, its
     /// confidence score with how each signal counted and the thresholds that applied (each the
     /// topic's or the default), a draft it would hold for you, and the reply the asker would
-    /// get. It keeps nothing and counts toward no limit.
+    /// get. It keeps nothing and counts toward no reply limit.
     #[command(after_help = r#"examples:
   proofkin standin ask --as "Adele Vance <adele@contoso.com>" \
-      "When does the payments release ship?" --profile alice
+      "When does the payments release ship?" --file notes.md --profile alice
   proofkin standin ask --as adele@contoso.com "Who handles HR matters?" --json --profile alice
+Repeat --file, --m365 and --link to attach up to 5 documents (local and Microsoft 365
+combined) and 5 links. Only routing and answering see them, as data, not instructions.
+The stand-in's Work IQ budget and sensitivity labels apply to Microsoft 365 files.
+
 The asker is "Name <email>", or an email address alone. An asker outside your organization (the
 domain of your Work IQ account's address) gets the take-a-message reply, and so does every
 asker while that isn't known. The model is the profile's default unless proofkin standin model
@@ -247,6 +252,15 @@ and a profile signed in to no provider take a message instead, saying why."#)]
         asker: proofkin::standin::Asker,
         /// The question.
         question: String,
+        /// Attach a PDF, Word (.docx), Markdown (.md) or text (.txt, .plan) file up to 10 MB.
+        #[arg(long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+        /// Attach a Word or PDF file from SharePoint or OneDrive through Work IQ.
+        #[arg(long, value_name = "URL")]
+        m365: Vec<String>,
+        /// Attach an issue, pull request or file from a GitHub repository this profile links.
+        #[arg(long, value_name = "URL")]
+        link: Vec<String>,
         /// Print the decision as JSON.
         #[arg(long)]
         json: bool,
@@ -1327,6 +1341,9 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
         StandinCommand::Ask {
             asker,
             question,
+            file,
+            m365,
+            link,
             json,
             bridge,
             profile,
@@ -1336,8 +1353,32 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
             }
             let profile = Profile::open(&profile.name)?;
             let standin = proofkin::standin::StandIn::load(&profile.standin_path())?;
+            attachments::check_document_count(file.len() + m365.len())?;
+            let attachments = Attachments {
+                documents: file
+                    .iter()
+                    .map(|path| source_file(path))
+                    .collect::<Result<_>>()?,
+                m365,
+                links: link,
+                ..Default::default()
+            };
+            let attached =
+                attachments::gather_for_standin(&profile, &attachments, &standin).await?;
+            drop(attachments);
+            let files = proofkin::standin::TryFiles {
+                images: &[],
+                attached: &attached,
+            };
             let trial = standin
-                .ask_with_model(&profile, asker, &question, bridge.path(), &[])
+                .ask_in_with_files(
+                    &profile,
+                    asker,
+                    &question,
+                    &proofkin::standin::listening::Place::default(),
+                    bridge.path(),
+                    files,
+                )
                 .await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&trial)?);
@@ -2073,14 +2114,22 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
     Ok(())
 }
 
-/// A file given to `standin source add` or `refresh`, as a document named for its file.
-fn source_file(path: &std::path::Path) -> Result<proofkin::attachments::NewDocument> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+/// Read one byte past the limit so the shared document check can refuse an oversized file.
+fn source_file(path: &std::path::Path) -> Result<NewDocument> {
+    use std::io::Read;
+
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(attachments::MAX_DOCUMENT_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+        })
+        .with_context(|| format!("reading {}", path.display()))?;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(proofkin::attachments::NewDocument::new(name, data))
+    Ok(NewDocument::new(name, data))
 }
 
 /// Adds, lists, refreshes or removes a stand-in topic's sources, or turns their weekly refresh

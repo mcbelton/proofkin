@@ -3135,7 +3135,7 @@ async fn start_inner(
         )
         .route(
             "/api/standin/try",
-            post(standin::try_question).layer(message_limit()),
+            post(standin::try_question).layer(attached_limit()),
         )
         .route("/api/standin/queue", get(standin::queue_list))
         .route("/api/standin/queue/{id}", get(standin::queue_entry))

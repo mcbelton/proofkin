@@ -1693,16 +1693,16 @@ alone, but the web UI no longer opens it.
 
 ## Attachments in a message
 
-Every message box a model answers takes images with your message, and all but the
-stand-in's **Try it** take documents, knowledge topics and links too: **Ask an agent** in
-**Chat**, **Run task**, **Plan**, **Lead** and **From an idea**
+You can attach images, documents and links in **Ask an agent** in **Chat**, **Run task**,
+**Plan**'s draft, **Lead**, **From an idea** and the stand-in's
+[**Try it**](stand-in.md#the-try-it-tab)
 ([#1401](https://github.com/mcbelton/proofkin/issues/1401),
-[#1840](https://github.com/mcbelton/proofkin/issues/1840)). **Try it** keeps its
-**Attach image** button and takes images only.
+[#1840](https://github.com/mcbelton/proofkin/issues/1840),
+[#3561](https://github.com/mcbelton/proofkin/issues/3561)).
 
-- **The + menu.** Each of those boxes has a **+** button (*Attach an image, a document, a
-  knowledge topic or a link*): left of the text box in Chat, Run task and Lead, just under
-  it in the plan editor's **Describe** view and in From an idea, and above it when Plan
+- **The + menu.** Each of those boxes has a **+** button (*Attach to the message*):
+  left of the text box in Chat, Run task and Lead, just under it in the plan editor's
+  **Describe** view, From an idea and Try it, and above it when Plan
   mode's row stacks for **Run plan**.
   Tab reaches it. It opens a menu that works by keyboard: the arrow keys, Home and End move,
   Enter picks, and Escape closes it and puts focus back on the **+**. It offers:
@@ -1712,7 +1712,10 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   - **Document from Microsoft 365**, once the agent says [Work IQ](work-iq.md#microsoft-365-work-context-work-iq)
     is signed in: search your SharePoint and OneDrive with your account, and attach a Word
     or PDF file Work IQ finds.
-  - **Knowledge topic**: one of your profile's knowledge topics.
+  - **Knowledge topic**: one of your profile's knowledge topics. **Try it** has no Knowledge
+    topic: an asker can't attach the owner's topics, and the stand-in answers only from the
+    topics of the place a question comes from, so a topic attached there would get around
+    that ([why](stand-in.md#the-try-it-tab)).
   - **Link**: a GitHub issue, pull request or file of a repository your profile
     [links](security-model.md#linked-repositories-follow-githubs-permissions)
     (`https://github.com/owner/repo/issues/7`).
@@ -1721,7 +1724,7 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   a link or a Microsoft 365 file as you add it, and a refusal shows in the form in its words,
   keeping what you typed. The menu asks the agent what it offers (`GET /api/attachments`)
   when it first opens, not when the screen does.
-- **Adding images.** Choose **Image** from the **+** menu (**Attach image** in Try it),
+- **Adding images.** Choose **Image** from the **+** menu,
   paste an image into the text box (Ctrl+V, a screenshot on the clipboard too), or drop
   image files on the box. Each shows as a thumbnail named by its file, with its own
   **Remove**. A document dropped on the box or pasted into it is attached as a document.
@@ -1755,7 +1758,8 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   - **A Microsoft 365 file** through Work IQ with your profile's account: checked when you
     add it (a Word or PDF file of at most 4 MB, not encrypted by its label's protection),
     and read when the message is sent, as a document is. Work IQ's
-    [audit file](commands.md#work-iq-audit-file-and-budgets) records those calls as `attachment`.
+    [audit file](commands.md#work-iq-audit-file-and-budgets) records searches, checks and
+    reads as `stand-in` in Try it and `attachment` in the other boxes.
 
   A model gets at most 60,000 characters of each: longer text is cut, with a note saying
   so. Secrets in it are redacted. Each comes inside an `external_content` envelope whose
@@ -1807,7 +1811,11 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
     model runs get them (`spec`, and `arch` in design). They are never posted to the
     tracker. A step whose peer may not have the documents, topics or links when it is sent
     fails, saying why.
-  - **Try it**: the model that answers for the stand-in, on this agent.
+  - **Try it**: the model that answers for the stand-in, on this agent. It reads each
+    document, link and Microsoft 365 file in an envelope of its own, as data. A Microsoft 365
+    file is read through Work IQ on the stand-in's budget, and only with a label the
+    stand-in's `labels` allow. No question, attachment or reply is saved
+    ([the Try it tab](stand-in.md#the-try-it-tab)).
 
   A peer gets a knowledge topic only within the topic's
   [sharing scope](knowledge-sharing.md) for it, as the knowledge base has it then (a
@@ -1837,8 +1845,8 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
   like it: `task-images/<id>` for Run task, Chat, plans and their steps,
   `develop/images/<session>` for Lead, and `ideas/images/<id>` for an idea's problem. A
   Chat question's images are kept with its [conversation](#chat-conversations) too, in
-  `chats/images/<conversation>`. Try
-  it keeps nothing, so it keeps no image. Images are never put in a plan's text, an issue,
+  `chats/images/<conversation>`. Try it keeps no images or other attachments.
+  Images are never put in a plan's text, an issue,
   the activity feed or knowledge. A message's documents, topics and links are kept in the
   same store, as the text the model got (`attachments.json` beside the images), and only
   what is told of them leaves it: their kind, name, size, SHA-256, whether they were cut,
@@ -1864,14 +1872,14 @@ stand-in's **Try it** take documents, knowledge topics and links too: **Ask an a
 
 | Route | Images and attachments |
 | --- | --- |
-| `POST /api/tasks`, `POST /api/chat/ask`, `POST /api/develop/sessions/{id}/messages`, `POST /api/plans/draft`, `POST /api/ideas`, `POST /api/standin/try` | `images`: each `{"name", "data"}`, the content in base64. All but `standin/try` also take `attachments`: `{"documents": [{"name", "data"}], "m365": [url], "topics": [name], "links": [url]}`. |
+| `POST /api/tasks`, `POST /api/chat/ask`, `POST /api/develop/sessions/{id}/messages`, `POST /api/plans/draft`, `POST /api/ideas`, `POST /api/standin/try` | The box sends `images`: each `{"name", "data"}`, the content in base64, and `attachments`: `{"documents": [{"name", "data"}], "m365": [url], "topics": [name], "links": [url]}`. Try it omits `topics`. |
 | `POST /api/plans` | `images`, kept with the plan, and `step_images`: by step, each `{"request": n}` (the request's image `n`, from 0) or a new `{"name", "data"}`. |
 | `PUT /api/plans/{id}/steps/{step}/images` | Changes a step's images, `{"images": [...]}` as `step_images` gives them, until the step runs. |
 | `GET /api/images/takes` | Whether images can go with a message as the box is set (`takes`) and if not why (`reason`), with the `limits`: `?session=` for Lead, `?standin=true` for Try it, `?target=&provider=&model=` for Run task and Chat. |
 | `GET /api/tasks/{id}/images/{n}`, `GET /api/develop/sessions/{id}/messages/{m}/images/{n}`, `GET /api/chat/conversations/{id}/messages/{m}/images/{n}`, `GET /api/ideas/{id}/images/{n}` | Serves image `n` (from 0) of a task, plan or step, of a lead session's message, of a chat conversation's question, or of an idea. |
 | `GET /api/attachments` | What the **+** menu offers: the profile's knowledge `topics` (each with its size, sharing and labels), the `repos` it links, whether Work IQ is signed in (`m365`), and the `limits`. |
 | `POST /api/attachments/link` | Checks a link, `{"url"}`, before the message is sent: answers what it is (`link`), or a 400 saying why it can't be attached. |
-| `GET /api/attachments/m365?query=…`, `POST /api/attachments/m365` | Finds Word and PDF files on SharePoint and OneDrive through Work IQ, and checks the one picked, `{"url"}`: its name, type, size and label, never its content. |
+| `GET /api/attachments/m365?query=…`, `POST /api/attachments/m365` | Finds Word and PDF files on SharePoint and OneDrive through Work IQ, and checks the one picked, `{"url"}`: its name, type, size and label, never its content. Try it adds `standin=true` to both query strings for the stand-in's budget and label rules. |
 | `POST /api/attachments/topic` | Saves an attachment as knowledge topic `topic` with sharing `scope` (`private`, `own`, `peers` with `peers` and `squads`, or `any`; `replace` to replace a topic of that name): one sent again as `attachments`, or one kept with a lead session's message (`session`, `message`, `name`). |
 
 A task, a lead session's message and a chat conversation's question come back with their

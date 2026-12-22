@@ -8,8 +8,9 @@
 //! its label. The task gateway shares the conversion and also reads PDFs as text.
 //!
 //! A Word or PDF file the owner picks to attach to a message (#1840) is read the same way, as
-//! `attachment` ([`picked`], [`picked_content`]): it keeps its sensitivity label, and its text
-//! is read on this agent as a sent document's is (see [`crate::attachments::m365`]).
+//! `attachment` ([`picked`], [`picked_content`]) or `stand-in` for Try it. It keeps its
+//! sensitivity label, and its text is read on this agent as a sent document's is (see
+//! [`crate::attachments::m365`]).
 
 use std::ffi::OsStr;
 use std::process::Stdio;
@@ -268,12 +269,19 @@ pub struct Picked {
 /// one whose sensitivity label's protection encrypts it. A link that isn't one is refused
 /// before any call.
 pub async fn picked(work: &dyn WorkContext, url: &str) -> Result<Picked> {
+    picked_in(work, url, &CallContext::local(Purpose::Attachment)).await
+}
+
+pub(crate) async fn picked_in(
+    work: &dyn WorkContext,
+    url: &str,
+    context: &CallContext,
+) -> Result<Picked> {
     let url = url.trim();
     let share = share_path(url)?;
-    let context = CallContext::local(Purpose::Attachment);
     let item = format!("{share}/driveItem?$select={SELECT}");
     let result = work
-        .fetch(&context, &[item.as_str()])
+        .fetch(context, &[item.as_str()])
         .await
         .map_err(|e| tool_failed("fetch", e))?;
     let item = fetched(&result)?;
@@ -324,12 +332,22 @@ pub async fn picked(work: &dyn WorkContext, url: &str) -> Result<Picked> {
 /// [`picked`], with the file's content as Work IQ's `fetch_blob` gives it: refused unless it
 /// gives the same type of file.
 pub async fn picked_content(work: &dyn WorkContext, url: &str) -> Result<(Picked, Vec<u8>)> {
-    let picked = picked(work, url).await?;
-    let share = share_path(&picked.url)?;
     let context = CallContext::local(Purpose::Attachment);
+    let picked = picked_in(work, url, &context).await?;
+    let bytes = picked_bytes(work, &picked, &context).await?;
+    Ok((picked, bytes))
+}
+
+/// Read the bytes only after the caller has checked the file's metadata for its audience.
+pub(crate) async fn picked_bytes(
+    work: &dyn WorkContext,
+    picked: &Picked,
+    context: &CallContext,
+) -> Result<Vec<u8>> {
+    let share = share_path(&picked.url)?;
     let path = format!("{share}/driveItem/content");
     let blob = work
-        .fetch_blob(&context, &path)
+        .fetch_blob(context, &path)
         .await
         .map_err(|e| tool_failed("fetch_blob", e))?;
     if blob.is_error {
@@ -347,8 +365,7 @@ pub async fn picked_content(work: &dyn WorkContext, url: &str) -> Result<(Picked
             if picked.pdf { "PDF" } else { "Word document" }
         );
     }
-    let bytes = blob_bytes(fields, &picked.name)?;
-    Ok((picked, bytes))
+    blob_bytes(fields, &picked.name)
 }
 
 /// The driveItem `fetch` gave (`structuredContent.results[0].data`), if its `statusCode`

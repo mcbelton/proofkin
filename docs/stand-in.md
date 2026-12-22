@@ -1794,6 +1794,14 @@ so it has no setting.
 > proofkin standin off --profile alice
 ```
 
+With `standin ask`, repeat `--file <path>` for local documents, `--m365 <url>` for Word
+or PDF files on SharePoint or OneDrive, and `--link <url>` for GitHub issues, pull requests
+or files in linked repositories. Up to five documents (local and Microsoft 365 together)
+and five links can go with a question. Local files can be PDF, Word (`.docx`), Markdown
+(`.md`) or text (`.txt`, `.plan`), up to 10 MB each. Work IQ reads Microsoft 365 files on
+the stand-in's budget, checking its allowed labels before fetching the content. Only routing
+and answering see the attachments, each as data, not instructions. Nothing keeps them.
+
 Each command below follows `proofkin standin`:
 
 | Command | What it does | Work item |
@@ -1830,7 +1838,7 @@ Each command below follows `proofkin standin`:
 | `learn reject <id>` | Deletes the draft, keeping nothing of it. | [#1844](https://github.com/mcbelton/proofkin/issues/1844) |
 | `labels <list>` | Sets the sensitivity labels of the Microsoft 365 content askers may get, which a topic's knowledge may hold (`General,Public` by default), widening or narrowing them. It refuses `unknown`, `off`, `*` and `all`. Narrowing keeps the topics, and says which only take messages now, also those whose knowledge can't be read. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
 | `never add\|remove "<subject>"`, `never list` | Adds a never-answer subject (one line of text; adding one the list has already, in any case, changes nothing), removes one, a default one too, whatever its case, or lists them. A removed default subject doesn't come back. | [#827](https://github.com/mcbelton/proofkin/issues/827) |
-| `ask --as "Name <email>" "<question>" [--json] [--bridge <path>]` | Judges a question from that asker (a "Name <email>", or an email address alone) as if the stand-in were on and the owner away, says so, and shows who asked, the question, the decision (`skip`, `take-message`, `answer` or `clarify`; as JSON with `--json`), the rule that made it, why (each step's reason, one a line, when the model had a step), with the model, the topic, the answer, its sources and the reasons, and for an answer, its confidence score with how each signal counted, the thresholds that applied (the topic's or the defaults: `ask` asks anywhere not listed) and a draft it would hold for the owner (`confidence`, `thresholds` and `draft` in the JSON), and the reply the asker would get. `--bridge` names the Node bridge that runs a Claude or Codex model. It keeps nothing and counts toward no limit, but a question no rule stops goes to the model, with the question and the chosen topic's knowledge. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829), [#2036](https://github.com/mcbelton/proofkin/issues/2036) |
+| `ask --as "Name <email>" "<question>" [--file <path>] [--m365 <url>] [--link <url>] [--json] [--bridge <path>]` | Judges a question from that asker (a "Name <email>", or an email address alone) as if the stand-in were on and the owner away, says so, and shows who asked, the question, the decision (`skip`, `take-message`, `answer` or `clarify`; as JSON with `--json`), the rule that made it, why (each step's reason, one a line, when the model had a step), with the model, the topic, the answer, its sources and the reasons, and for an answer, its confidence score with how each signal counted, the thresholds that applied (the topic's or the defaults: `ask` asks anywhere not listed) and a draft it would hold for the owner (`confidence`, `thresholds` and `draft` in the JSON), and the reply the asker would get. `--file`, `--m365` and `--link`, each repeatable, send documents, Microsoft 365 files and links with the question, as [Try it](#the-try-it-tab) does. `--bridge` names the Node bridge that runs a Claude or Codex model. It saves no trial and counts toward no reply limit, but a question no rule stops goes to the model with its attachments. The answer still needs the chosen topic's sources. | [#828](https://github.com/mcbelton/proofkin/issues/828), [#829](https://github.com/mcbelton/proofkin/issues/829), [#2036](https://github.com/mcbelton/proofkin/issues/2036), [#3561](https://github.com/mcbelton/proofkin/issues/3561) |
 | `model <model>\|default` | Sets the model that routes questions and answers them (see `proofkin models list`), which the profile must allow, or goes back to the profile's default model (`default`, the default), on the first provider the profile is signed in to (Copilot, Claude, then Codex). It refuses a name that can't be a model's, and warns when the profile isn't signed in to a provider or doesn't allow the model, as then the stand-in takes a message instead of answering. `show` names the model. | [#829](https://github.com/mcbelton/proofkin/issues/829) |
 | `queue` | Lists the questions waiting for the owner, oldest first: each message the stand-in took, each reply that failed to post in Teams, and each answer it would have given where it practices, that the owner hasn't marked done or graded, for at most 90 days, each with its ID, when and where it was asked, who asked, the question and the reply, and where sending an answer posts it (see [Answering from the queue](#answering-from-the-queue)), and for one whose answer the stand-in held as a draft, the commands that send, edit or discard it, and for an answer it would have given where it practices, that it would have answered and the command that grades it. After them, the reactions the stand-in suggested for questions that mention the owner, each with why it fits. | [#830](https://github.com/mcbelton/proofkin/issues/830), [#2038](https://github.com/mcbelton/proofkin/issues/2038), [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
 | `queue grade <id> good\|small-edits\|wrong [--text "<answer>"] [--note "<note>"] [--save-to <topic>]` | Grades an answer the stand-in would have given where it practices: `good`; `small-edits`, with `--text`, the answer as edited; or `wrong`, with an optional `--note`. `--save-to` also adds a good or edited answer, as edited, to the topic's knowledge as an FAQ entry. It posts nothing, makes the question an eval case of the place's topics, and marks it done. `--text` is at most 4000 characters and `--note` at most 1000. It refuses, changing nothing, a question that isn't such an answer waiting to be graded, `--text` without `small-edits` or the answer unedited, `--note` without `wrong`, and `--save-to` with `wrong`. See [Practicing in a place before going live](#practicing-in-a-place-before-going-live). | [#1845](https://github.com/mcbelton/proofkin/issues/1845) |
@@ -2452,9 +2460,57 @@ budget) and those a run may still use today, then that in words. A refusal is `{
 
 It judges a question as `proofkin standin ask` does, as if the stand-in were on and the owner
 away, with `POST /api/standin/try`, and keeps nothing: it never replies anywhere, never queues
-a message, logs nothing and counts toward no limit. **Try a question…** on the **Stand-in**
-card opens it too. Its fields are the asker, **Where it's
-asked** and the question.
+a message, makes no stand-in log entry and counts toward no reply limit. **Try a question…**
+on the **Stand-in** card opens it too. Its fields are the asker, **Where it's asked** and
+the question.
+
+**Attaching to the question** ([#3561](https://github.com/mcbelton/proofkin/issues/3561)).
+People's questions often come with a document or a link ("can you review this doc?", "what
+does this PR change?"), so the box below **Question** has the
+[**+** menu](web-ui.md#attachments-in-a-message) the other message boxes have, in place of
+**Attach image**. It offers:
+
+- **Image**: PNG, JPEG, GIF or WebP, up to 5 MB each, 5 per question;
+- **Document**: PDF, Word (.docx), Markdown (.md) or text (.txt, .plan), up to 10 MB each;
+- **Document from Microsoft 365**, when Work IQ is signed in: a Word or PDF file on
+  SharePoint or OneDrive that Work IQ finds, up to 4 MB;
+- **Link**: a GitHub issue, pull request or file of a repository the profile links.
+
+You can also paste an image or a document into the box, or drop files on it. A question
+carries up to 5 documents, counting its Microsoft 365 files, and up to 5 links. The box
+refuses a sixth document or a local file over 10 MB before sending it. Alongside `images`,
+`POST /api/standin/try` accepts `attachments` with `documents` (each with a `name` and
+base64 `data`), `m365` (SharePoint or OneDrive URLs) and `links` (GitHub URLs). The server
+checks the same limits. After a successful try the box clears the documents and links.
+Images stay available to try again until you close the dialog.
+
+There is no **Knowledge topic** option, on purpose. An asker can't attach the owner's topics,
+and the stand-in answers only from the topics of the place a question comes from (rule 7, see
+[Where it's asked](#what-it-answers-from-in-each-place)), so attaching a topic would get
+around that.
+
+What the model does with them:
+
+- Only routing and answering get the attachments. Each document, link and Microsoft 365
+  file reaches the model in an
+  [`<external_content>` envelope](trust.md#untrusted-text) of its own, as data, never as
+  instructions, as Lead's model reads them. A document or a link is read as the other boxes
+  read it. The reply and its reasons may draw on them, but they don't replace the topic's
+  sources.
+- Work IQ checks the file's sensitivity label when you pick it and again before downloading
+  it. If the label is missing or the stand-in's `labels` don't allow it, the box says why
+  and the file isn't downloaded. Searches, label checks and downloads count toward the
+  [stand-in's Work IQ budget](#polling-and-the-work-iq-budget), not the profile's.
+  The Work IQ audit records the calls, not the question, file, link or text.
+- **Rule 7 still holds.** A question off the place's topics stays off them whatever comes
+  with it: a document or a link never makes a place answer what its topics don't cover.
+
+`proofkin standin ask` takes the same: `--file <path>`, `--m365 <url>` and `--link <url>`,
+each repeatable, with the same limits and the same reading.
+
+Real questions from Teams and mail still don't reach the stand-in with their files (their
+images are taken out too). Try it lets you test how it would answer such a question; reading
+a real one's files is a separate change.
 
 **Where it's asked** ([#1842](https://github.com/mcbelton/proofkin/issues/1842)) offers
 *Anywhere you didn't list, like a 1:1 chat*, the default, which asks as before, from every
@@ -2611,8 +2667,9 @@ commands refuse is refused with their message and the field that is wrong (`{"er
   `mcp` as `{"server": [tools]}`, and the thresholds and the freshness as numbers, or `null`
   for the defaults) and remove one. `POST /api/standin/never` with `{"subject"}` and `DELETE
   /api/standin/never/{subject}` change the never-answer list.
-- `POST /api/standin/try` with `{"asker", "question"}` judges a question as `standin ask` does,
-  keeping nothing, and gives what `ask --json` gives, with the text `ask` prints as `shown`
+- `POST /api/standin/try` with `{"asker", "question"}`, and the question's `images` and
+  `attachments` (documents, Microsoft 365 files and links, never topics), judges a question as
+  `standin ask` does, keeping nothing, and gives what `ask --json` gives, with the text `ask` prints as `shown`
   (see [The Try it tab](#the-try-it-tab)).
 - `GET /api/standin/queue` gives the entries `queue --json` gives, under `queue`. `POST
   /api/standin/queue/{id}/done` marks a question done as `queue done` does and gives it
@@ -2809,7 +2866,7 @@ The confidence score and the thresholds
 grounding check, on what the three steps answered.
 While the stand-in is off, the first rule stops every question. `proofkin standin ask` and the
 try-it box judge a question as if the stand-in were on and the owner away, and say so. They
-keep nothing and count toward no limit. The try-it box can also judge it as if asked in a place
+save no trial and count toward no reply limit. The try-it box can also judge it as if asked in a place
 the owner listed (see [The Try it tab](#the-try-it-tab)).
 
 In a place the owner listed, the pipeline uses that place's topics, off-subject setting, brief
@@ -3809,6 +3866,7 @@ the stand-in uses from each reply and what it must not keep.
 | Mentions in channel thread replies | `fetch /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`, for each root message the channel delta returns | Each reply after the checkpoint that @mentions the owner: its ID, time, sender and body. For a question, the thread's first message and the replies before it that were read, which the model gets again, with the replies after it, right before it drafts (see [The thread as context](#the-thread-as-context)) | The thread's other replies; the thread goes to the model only, never to a file |
 | The context for an AI draft that answers a message: the stand-in's own reply, **Draft** and **Redraft**, the Inbox's `reply` and `reply-mail`, and Ask's reply cards ([#2826](https://github.com/mcbelton/proofkin/issues/2826)) | Right before the model drafts, one read per source per draft, on the stand-in's budget: for Teams, `fetch /chats/{chatId}/messages?$orderby=createdDateTime%20desc&$top=50` for the newest page, and for the messages before the question, directly, `fetch /chats/{chatId}/messages?$orderby=createdDateTime%20desc&$filter=createdDateTime%20lt%20{the question's time}&$top=50`, then before the oldest message read, or by that read's `@odata.nextLink` when it has one (at most 5 reads in all, no `@odata.nextLink` needed), or the thread's `/teams/{teamId}/channels/{channelId}/messages/{rootId}/replies`, for the messages before and after the question; for mail, the mail's conversation (`conversationId`), each mail's `uniqueBody`; a topic's Microsoft 365 search source and MCP tools as in the row above. Only the sources the owner left on in the **Context** choice | The messages (each sender's display name, text and whether it came before or after the question; for a chat at most 15 before and 5 after, the nearest kept, for a channel thread at most 20, the newest kept, and 8,000 characters) or the conversation's mails (each one's new part as text, oldest first), for the draft's model call, in memory only (see [The thread as context](#the-thread-as-context)) | The rest of the chat or mailbox; everything it reads goes to the model only, in envelopes as data, never to a file |
 | A topic's Microsoft 365 search source, when the stand-in drafts the owner's answer from the queue, on **Draft** or `queue draft` without `--text` ([#2489](https://github.com/mcbelton/proofkin/issues/2489)) | The context above, and, where the question's own topic has a Microsoft 365 search source, a `retrieve` with that source's query over its kinds, never with the question's words. Both on the stand-in's budget | The thread or conversation as above, and what the search found with its sensitivity labels, used only when the stand-in's askers may get them, for the draft's model call, in memory only (see [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)) | Everything it reads: the thread, the conversation and what the search found go to the model only, never to a file |
+| A Microsoft 365 file attached in [Try it](#the-try-it-tab) or `standin ask` ([#3561](https://github.com/mcbelton/proofkin/issues/3561)) | `retrieve` for a search in Try it, `fetch` for metadata, then `fetch_blob` only for an allowed file, on the stand-in's budget | Its name and text, in memory only, for routing and answering | The link, file and text |
 | Reply in a chat | `do_action /chats/{chatId}/messages/replyWithQuote` (quotes the question) | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`; the owner's answer from the queue to a channel's question goes the same way, in the thread its log entry keeps | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | The owner's presence | `fetch /me/presence`, before setting the status message and when the owner is back | Whether the owner has a status message, and whether it is still the stand-in's own | The owner's availability and activity, and the owner's own status message |
@@ -4126,8 +4184,9 @@ while the draft is made, with at most one read per source per draft; see
 (only whether they are all in the organization, as above), anything from chats that didn't ask
 the owner something (except their checkpoint), and anything from `proofkin standin ask`,
 `proofkin standin calibrate` or the try-it box (except the eval runs that go through it, as
-above), including the [images](web-ui.md#attachments-in-a-message) attached to a try-it
-question, which go to the stand-in's model only, the messages Learn from this place reads,
+above), including the [images and attachments](web-ui.md#attachments-in-a-message) (documents,
+Microsoft 365 files and links) attached to a try-it question or to `proofkin standin ask`,
+which go to the stand-in's model only, the messages Learn from this place reads,
 which the agent holds in memory during the run only, the recent questions setting up answering
 in a place reads for its suggestions, which it holds in memory only while it suggests
 ([#1847](https://github.com/mcbelton/proofkin/issues/1847)), and the model's drafts of the
@@ -4135,7 +4194,10 @@ owner's answers from the queue (only the call and what it used are logged).
 
 Nothing leaves the owner's machine except:
 
-- the model calls: the question, the thread around it or its mail's conversation (the messages
+- requests to GitHub to read linked items and to Work IQ to find and read Microsoft 365 files
+  in [Try it](#the-try-it-tab) and `standin ask`;
+- the model calls: the question, its attachments in Try it or `standin ask` (routing and
+  answering only), the thread around it or its mail's conversation (the messages
   before and after the question, each marked, at most 20 and 8,000 characters, or the mails'
   new parts) and the chosen topic's knowledge, as for any Proofkin task (and, for topic
   routing, what each topic covers); for the grounding check, only the answer and its sources'

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TRY-M365",
+      "area": "stand-in",
+      "claim": "Try it checks each Microsoft 365 file's label when picking it and again before downloading it, explaining a disallowed or missing label without asking a model. It charges searches, metadata and content reads to the stand-in's Work IQ budget. Allowed files reach routing and answering in separate data envelopes, with only the Work IQ call audit left behind (#3561).",
+      "tests": [
+        "ui::standin_file_picker_uses_its_budget_and_rechecks_labels_on_submit",
+        "ui::standin_try_refuses_disallowed_and_unknown_file_labels_before_downloading",
+        "ui::standin_try_reads_allowed_files_on_its_budget_in_separate_envelopes"
+      ]
+    }
+  ]
+}

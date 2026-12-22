@@ -671,9 +671,17 @@ async fn try_it(
     let place = standin
         .listed_place(listed)
         .map_err(|e| refused("place", format!("{e:#}")))?;
-    let trials = questions
-        .iter()
-        .map(|question| trial_of(s, profile, &standin, asker.clone(), question, &place, &[]));
+    let trials = questions.iter().map(|question| {
+        trial_of(
+            s,
+            profile,
+            &standin,
+            asker.clone(),
+            question,
+            &place,
+            Default::default(),
+        )
+    });
     let tried = futures_util::future::join_all(trials)
         .await
         .into_iter()

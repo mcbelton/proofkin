@@ -37,8 +37,8 @@ use crate::standin::polls::{self, Polls};
 use crate::standin::practice::{self, Grade, Grading};
 use crate::standin::{
     Away, Emoji, Inactive, MAX_AWAY_MESSAGE_CHARS, MAX_STYLE_CHARS, NOTHING_YET, Reactions,
-    StandIn, Tone, Topic, TopicMode, UNTIL_UNKNOWN, Via, hosting_warning, owner_name, parse_asker,
-    parse_cooldown, parse_mcp_via, parse_retention,
+    StandIn, Tone, Topic, TopicMode, TryFiles, UNTIL_UNKNOWN, Via, hosting_warning, owner_name,
+    parse_asker, parse_cooldown, parse_mcp_via, parse_retention,
 };
 use crate::standin::{confidence, digest, drafting, drafts, teams_html};
 
@@ -1018,12 +1018,13 @@ pub(super) fn listed_of(value: &Value) -> Result<Listed, ApiError> {
 /// Judges `{"asker", "question"}` as `proofkin standin ask` does: as if the stand-in were on
 /// and the owner away, with what answers for the stand-in (its model, or its stand-in agent
 /// release's), on the running agent's executor when it runs that provider (else one started
-/// for the question), keeping nothing and counting toward no limit. Answers the decision,
+/// for the question), keeping nothing and counting toward no reply limit. Answers the decision,
 /// why, and the reply as the asker would see it, as `proofkin standin ask --json` gives them,
 /// and as it prints them (`shown`). The question may carry `images` (see
 /// [`super::images`]), given to the model only, refused unless it takes them; the answer tells
-/// of them (`images`) but nothing keeps them. With `place` (see [`listed_of`]), it is judged
-/// as if asked in that place the owner listed (see [`StandIn::ask_in`]): routing offers only
+/// of them (`images`) but nothing keeps them. Documents and links in `attachments` go only
+/// to routing and answering, as data alongside the question. With `place` (see [`listed_of`]),
+/// it is judged as if asked there (see [`StandIn::ask_in`]): routing offers only
 /// the place's topics, and the answer gives the place, the topic it routed to, or that the
 /// question is off the place's subject (`off_subject`, what the place does then). It still
 /// never replies there and never queues a message. A place the owner hasn't listed is
@@ -1033,10 +1034,14 @@ pub(super) fn listed_of(value: &Value) -> Result<Listed, ApiError> {
 /// [`crate::standin::Missing`]).
 pub(super) async fn try_question(
     State(s): State<AppState>,
-    Json(body): Json<Value>,
+    Json(mut request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let body = object("try", &body)?;
-    only("try", body, &["asker", "question", "images", "place"])?;
+    let body = object("try", &request)?;
+    only(
+        "try",
+        body,
+        &["asker", "question", "images", "attachments", "place"],
+    )?;
     let asker = match body.get("asker") {
         Some(asker) => text("asker", asker)?,
         None => String::new(),
@@ -1056,8 +1061,8 @@ pub(super) async fn try_question(
         None | Some(Value::Null) => None,
         Some(place) => Some(listed_of(place)?),
     };
-    let images: Vec<crate::images::NewImage> = match body.get("images") {
-        Some(images) => serde_json::from_value(images.clone())
+    let images: Vec<crate::images::NewImage> = match request.get_mut("images") {
+        Some(images) => serde_json::from_value(images.take())
             .map_err(|e| refused("images", format!("the images: {e}")))?,
         None => Vec::new(),
     };
@@ -1076,7 +1081,21 @@ pub(super) async fn try_question(
             .map_err(|e| refused("place", format!("{e:#}")))?,
         None => Place::default(),
     };
-    let mut answer = trial_of(&s, &profile, &standin, asker, &question, &place, &images).await?;
+    let attachments: crate::attachments::Attachments = match request.get_mut("attachments") {
+        Some(value) => serde_json::from_value(value.take())
+            .map_err(|e| refused("attachments", format!("the attachments: {e}")))?,
+        None => Default::default(),
+    };
+    let attached = standin
+        .try_attachments(&profile, &attachments)
+        .await
+        .map_err(|e| refused("attachments", format!("{e:#}")))?;
+    drop(attachments);
+    let files = TryFiles {
+        images: &images,
+        attached: &attached,
+    };
+    let mut answer = trial_of(&s, &profile, &standin, asker, &question, &place, files).await?;
     if !told.is_empty() {
         answer["images"] = json!(told);
     }
@@ -1096,7 +1115,7 @@ pub(super) async fn trial_of(
     asker: crate::standin::Asker,
     question: &str,
     place: &Place,
-    images: &[crate::images::NewImage],
+    files: TryFiles<'_>,
 ) -> Result<Value, ApiError> {
     let ours = match (standin.answerer(profile), &s.executor) {
         (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
@@ -1107,9 +1126,9 @@ pub(super) async fn trial_of(
     let trial = match ours {
         Some((executor, answerer)) => {
             let mut asking = answerer.asking(executor.as_ref());
-            asking.images = images;
+            asking.images = files.images;
             standin
-                .try_in(profile, asker, question, place, &asking)
+                .try_attached(profile, asker, question, place, &asking, files.attached)
                 .await
         }
         None => {
@@ -1117,7 +1136,7 @@ pub(super) async fn trial_of(
                 crate::profile::env_setting_os("BRIDGE").map(PathBuf::from),
             );
             standin
-                .ask_in_with_model(profile, asker, question, place, bridge, images)
+                .ask_in_with_files(profile, asker, question, place, bridge, files)
                 .await
         }
     };

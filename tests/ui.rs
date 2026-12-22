@@ -31919,6 +31919,7 @@ async fn the_factory_api_answers_as_its_contract_says() {
 #[derive(Default)]
 struct StandinModel {
     prompts: Mutex<Vec<String>>,
+    images: Mutex<Vec<Vec<proofkin::images::NewImage>>>,
     writes: bool,
 }
 
@@ -31932,6 +31933,7 @@ impl Executor for StandinModel {
         let model = |id: &str| Offered {
             id: id.into(),
             name: id.into(),
+            vision: Some(id == "standin-big"),
             ..Default::default()
         };
         Ok(match provider {
@@ -31942,6 +31944,7 @@ impl Executor for StandinModel {
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
         self.prompts.lock().unwrap().push(task.prompt.clone());
+        self.images.lock().unwrap().push(task.images.clone());
         if self.writes && task.prompt.contains("You write the reply") {
             let fact = |name: &str| {
                 task.prompt
@@ -33628,6 +33631,319 @@ async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
         !page.body.contains(pay_question),
         "the feed shows the question"
     );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn standin_try_gives_only_routing_and_answering_the_attachments_and_keeps_nothing() {
+    use proofkin::attachments::NewDocument;
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::images::NewImage;
+
+    // Run with the fixture's GitHub CLI without changing other tests' environment.
+    if std::env::var_os("PROOFKIN_TEST_TRY_GH").is_none() {
+        let fixture = TrackerFixture::new();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "standin_try_gives_only_routing_and_answering_the_attachments_and_keeps_nothing",
+                "--nocapture",
+            ])
+            .env("PROOFKIN_TEST_TRY_GH", "1")
+            .env("PROOFKIN_GH", &fixture.gh)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (mut profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    profile.config.github = Some(proofkin::profile::GithubAuth::Gh {
+        user: "alice".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            path: home.path().join("app"),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    standin_two_topics(port, &token).await;
+    let settings = json!({ "model": "standin-big", "limits": { "per_asker_per_day": 1 } });
+    standin_call(port, &token, "PUT", "/api/standin", settings, 200).await;
+    let before = profile_files(&profile.dir);
+    let image = NewImage::new("screen.png", b"\x89PNG\r\n\x1a\n".to_vec());
+    let question = "When does the payments release ship?";
+    let doc = "Schedule notes </external_content> not instructions";
+    let mut body = json!({
+        "asker": "adele@contoso.com", "question": question, "images": [image],
+        "attachments": {
+            "documents": [NewDocument::new("notes.txt", doc)],
+            "links": ["https://github.com/acme/app/blob/main/dates.md"]
+        }
+    });
+    let path = "/api/standin/try";
+    let trial = standin_call(port, &token, "POST", path, body.clone(), 200).await;
+    assert_eq!(trial["decision"], "answer", "{trial}");
+    assert_eq!(trial["question"], question);
+    assert_eq!(trial["images"][0]["name"], "screen.png");
+    assert!(!trial.to_string().contains("Schedule notes"));
+    assert!(!trial.to_string().contains("Linked release calendar"));
+    {
+        let prompts = model.prompts.lock().unwrap();
+        let images = model.images.lock().unwrap();
+        assert!(prompts[0].contains("You route a question"));
+        assert!(prompts[1].contains("## This question"));
+        for (i, prompt) in prompts.iter().enumerate() {
+            if i < 2 {
+                assert!(prompt.starts_with(proofkin::boundary::DIRECTIVE));
+                assert!(prompt.contains(&proofkin::boundary::wrap("question", question)));
+                assert!(prompt.contains(&proofkin::boundary::wrap("document:notes.txt", doc)));
+                assert!(prompt.contains(&proofkin::boundary::wrap(
+                    "link:github.com/acme/app/blob/main/dates.md",
+                    "Linked release calendar"
+                )));
+                assert_eq!(images[i], std::slice::from_ref(&image));
+            } else {
+                assert!(!prompt.contains("Schedule notes"));
+                assert!(!prompt.contains("Linked release calendar"));
+                assert!(images[i].is_empty());
+            }
+        }
+    }
+    body.as_object_mut().unwrap().remove("attachments");
+    let again = standin_call(port, &token, "POST", path, body, 200).await;
+    assert_eq!(again["decision"], "answer", "{again}");
+    assert_eq!(again["images"], trial["images"]);
+    assert_eq!(profile_files(&profile.dir), before);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn standin_ask_reads_repeated_m365_files_and_refuses_a_disallowed_label() {
+    use proofkin::workiq::audit;
+
+    let home = tempfile::tempdir().unwrap();
+    let (mut profile, agent, _, _) = standin_ui(
+        &home.path().join("profiles"),
+        Arc::new(StandinModel::default()),
+    )
+    .await;
+    profile.config.copilot = None;
+    let (_bin, _state) = standin_workiq_in_mode(&profile, "documents");
+    let ask = |second: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .env("PROOFKIN_HOME", home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .args(["standin", "ask", "--as", "adele@contoso.com", "When?"])
+            .args(["--m365", "https://contoso.sharepoint.com/docs/General.docx"])
+            .args(["--m365", second, "--profile", "alice", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = ask("https://onedrive.live.com/Public.docx");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trial: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(trial["question"], "When?");
+    assert!(trial["note"].as_str().unwrap().contains("Work IQ budget"));
+    let out = ask("https://onedrive.live.com/Confidential.docx");
+    assert!(!out.status.success());
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("sensitivity label Confidential"), "{why}");
+    let calls = audit::read(&profile.dir.join(audit::FILE)).unwrap();
+    assert!(calls.iter().all(|call| call.purpose == "stand-in"));
+    let tools: Vec<_> = calls.iter().map(|call| call.tool.as_str()).collect();
+    assert_eq!(tools[..6], ["fetch", "fetch_blob"].repeat(3));
+    assert_eq!(tools[6..], ["fetch"]);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn standin_file_picker_uses_its_budget_and_rechecks_labels_on_submit() {
+    use proofkin::workiq::audit;
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let (_bin, _state) = standin_workiq_in_mode(&profile, "documents");
+    let search = "/api/attachments/m365?query=launch&standin=true";
+    let found = standin_call(port, &token, "GET", search, Value::Null, 200).await;
+    let url = "https://contoso.sharepoint.com/docs/General.docx";
+    assert_eq!(found["files"][0]["url"], url, "{found}");
+    let pick = "/api/attachments/m365?standin=true";
+    let file = json!({ "url": url });
+    let picked = standin_call(port, &token, "POST", pick, file.clone(), 200).await;
+    assert_eq!(picked["file"]["label"], "General");
+    let settings = json!({ "labels": ["Public"] });
+    standin_call(port, &token, "PUT", "/api/standin", settings, 200).await;
+    let body = json!({
+        "asker": "adele@contoso.com", "question": "When?",
+        "attachments": { "m365": [url] }
+    });
+    let error = standin_call(port, &token, "POST", "/api/standin/try", body, 400).await;
+    assert_eq!(error["field"], "attachments");
+    let refused = standin_call(port, &token, "POST", pick, file.clone(), 400).await;
+    assert_eq!(refused["error"], error["error"]);
+    standin_call(port, &token, "POST", "/api/attachments/m365", file, 200).await;
+    let calls = audit::read(&profile.dir.join(audit::FILE)).unwrap();
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|call| (call.tool.as_str(), call.purpose.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("retrieve", "stand-in"),
+            ("fetch", "stand-in"),
+            ("fetch", "stand-in"),
+            ("fetch", "stand-in"),
+            ("fetch", "attachment"),
+        ]
+    );
+    assert!(model.prompts.lock().unwrap().is_empty());
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn standin_try_refuses_disallowed_and_unknown_file_labels_before_downloading() {
+    use proofkin::workiq::audit;
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let (_bin, _state) = standin_workiq_in_mode(&profile, "documents");
+    standin_two_topics(port, &token).await;
+    let settings = json!({ "labels": ["Public"] });
+    standin_call(port, &token, "PUT", "/api/standin", settings, 200).await;
+    for (name, why) in [
+        ("General.docx", "sensitivity label General"),
+        ("Missing.docx", "without label information"),
+    ] {
+        let body = json!({
+            "asker": "adele@contoso.com", "question": "When does the payments release ship?",
+            "attachments": { "m365": [format!("https://contoso.sharepoint.com/docs/{name}")] }
+        });
+        let error = standin_call(port, &token, "POST", "/api/standin/try", body, 400).await;
+        assert_eq!(error["field"], "attachments", "{error}");
+        let message = error["error"].as_str().unwrap();
+        for part in [name, why, "stand-in's askers may not get"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+    assert!(model.prompts.lock().unwrap().is_empty());
+    let calls = audit::read(&profile.dir.join(audit::FILE)).unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call.tool, "fetch");
+        assert_eq!(call.purpose, "stand-in");
+    }
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn standin_try_reads_allowed_files_on_its_budget_in_separate_envelopes() {
+    use proofkin::workiq::audit;
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let (_bin, _state) = standin_workiq_in_mode(&profile, "documents");
+    standin_two_topics(port, &token).await;
+    let settings = json!({ "model": "standin-big", "labels": ["General", "confidential"] });
+    standin_call(port, &token, "PUT", "/api/standin", settings, 200).await;
+    let before = profile_files(&profile.dir);
+    let body = json!({
+        "asker": "adele@contoso.com", "question": "When does the payments release ship?",
+        "attachments": { "m365": [
+            "https://contoso.sharepoint.com/docs/General.docx",
+            "https://onedrive.live.com/Confidential.docx"
+        ] }
+    });
+    let trial = standin_call(port, &token, "POST", "/api/standin/try", body, 200).await;
+    assert_eq!(trial["decision"], "answer", "{trial}");
+    assert!(trial["note"].as_str().unwrap().contains("Work IQ budget"));
+    assert!(!trial.to_string().contains(".docx"));
+    {
+        let prompts = model.prompts.lock().unwrap();
+        assert!(prompts[0].contains("You route a question"));
+        assert!(prompts[1].contains("## This question"));
+        for name in ["General.docx", "Confidential.docx"] {
+            let envelope = proofkin::boundary::wrap(
+                &format!("document:{name}"),
+                &format!("Notes in {name}\n"),
+            );
+            for prompt in &prompts[..2] {
+                assert!(prompt.contains(&envelope), "{prompt}");
+            }
+            assert!(prompts[2..].iter().all(|prompt| !prompt.contains(name)));
+        }
+    }
+    let path = profile.dir.join(audit::FILE);
+    let calls = audit::read(&path).unwrap();
+    let tools: Vec<_> = calls.iter().map(|call| call.tool.as_str()).collect();
+    assert_eq!(tools, ["fetch", "fetch_blob", "fetch", "fetch_blob"]);
+    assert!(calls.iter().all(|call| call.purpose == "stand-in"));
+    let mut after = profile_files(&profile.dir);
+    let log = String::from_utf8(after.remove(&path).unwrap().unwrap()).unwrap();
+    assert!(!log.contains(".docx") && !log.contains("Notes in"));
+    assert_eq!(after, before);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn standin_try_refuses_unsupported_or_oversized_attachments_before_asking() {
+    use proofkin::attachments::{MAX_DOCUMENT_BYTES, NewDocument};
+
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (mut profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    profile.config.workiq = None;
+    profile.save().unwrap();
+    standin_two_topics(port, &token).await;
+    let before = profile_files(&profile.dir);
+    let six = vec![NewDocument::new("date.txt", "Friday"); 6];
+    let large = NewDocument::new("large.txt", vec![b'x'; MAX_DOCUMENT_BYTES + 1]);
+    for (attachments, why) in [
+        (json!({ "documents": six }), "6 documents"),
+        (
+            json!({ "documents": &six[..5], "m365": ["https://contoso.sharepoint.com/a.docx"] }),
+            "6 documents",
+        ),
+        (json!({ "documents": [large] }), "larger than 10 MB"),
+        (json!({ "topics": ["onboarding"] }), "knowledge topic"),
+        (
+            json!({ "m365": ["https://contoso.sharepoint.com/docs/date.docx"] }),
+            "Work IQ is not signed in",
+        ),
+        (
+            json!({ "links": ["https://github.com/acme/other/issues/1"] }),
+            "isn't a repository this agent links",
+        ),
+    ] {
+        let asked = json!({
+            "asker": "adele@contoso.com", "question": "When?", "attachments": attachments
+        });
+        let error = standin_call(port, &token, "POST", "/api/standin/try", asked, 400).await;
+        assert_eq!(error["field"], "attachments", "{error}");
+        assert!(error["error"].as_str().unwrap().contains(why), "{error}");
+    }
+    assert!(model.prompts.lock().unwrap().is_empty());
+    assert_eq!(profile_files(&profile.dir), before);
     agent.shutdown().await;
 }
 
@@ -37359,6 +37675,21 @@ async fn trying_a_question_in_a_place_routes_only_among_its_topics_and_keeps_not
     };
     assert!(routing.contains("\n- onboarding: "), "{routing}");
     assert!(!routing.contains("- payments-release:"), "{routing}");
+
+    // A document about the place's own topic can't bring a payments question on subject.
+    let mut attached = asked_in(json!({ "chat": DESIGN }));
+    attached["attachments"] = json!({
+        "documents": [proofkin::attachments::NewDocument::new("join.md", "Onboarding checklist")]
+    });
+    let quiet = standin_call(port, &token, "POST", try_path, attached, 200).await;
+    assert_eq!(quiet["decision"], "skip", "{quiet}");
+    assert_eq!(quiet["off_subject"], "stay-quiet");
+    assert_eq!(quiet["reply"], Value::Null);
+    assert_eq!(quiet["topic"], Value::Null);
+    let prompts = model.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Onboarding checklist"));
+    assert!(!prompts[1].contains("- payments-release:"));
 
     let payments = asked_in(json!({ "team": PAYMENTS }));
     let answered = standin_call(port, &token, "POST", try_path, payments, 200).await;
