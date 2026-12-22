@@ -13,30 +13,62 @@
 //!   repository to `tracker` (`own`, `off`, `host/owner/repo` or `ado:<organization>/<project>`),
 //!   as `proofkin tracker link <tracker> --repo <repo>` does, with the same privacy guard.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::cached::{self, Cached, Refresh};
 use super::{ApiError, AppState, bad_request};
+use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccount, az_signed_in};
 
-/// What Settings shows of the owner's repositories, their accounts and their trackers.
-pub(super) async fn repo_accounts(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.profile_now();
-    let gh = tokio::task::spawn_blocking(crate::github::gh_accounts)
-        .await
-        .unwrap_or_default();
-    let az = match crate::repo_settings::has_azure(&profile) {
-        Ok(true) => az_signed_in(&Cli::az()).await,
-        Ok(false) => None,
-        Err(e) => return Err(bad_request(format!("{e:#}"))),
+/// Share the snapshot so a read only copies a pointer under the cache's lock.
+pub(super) type AccountsFound = Result<Arc<Value>, String>;
+
+pub(super) fn kept(profile: &Profile) -> Cached<AccountsFound> {
+    let profile = profile.clone();
+    Cached::fallible("repository accounts", Duration::from_secs(30), move || {
+        accounts_found(&profile)
+            .map(Arc::new)
+            .map_err(|e| format!("{e:#}"))
+    })
+}
+
+/// The CLI checks and file reads all run on the refresh's blocking thread.
+fn accounts_found(profile: &Profile) -> anyhow::Result<Value> {
+    let profile = profile.reload()?;
+    let gh = crate::github::gh_accounts();
+    let az = if crate::repo_settings::has_azure(&profile)? {
+        cached::block_on(az_signed_in(&Cli::az()))
+    } else {
+        None
     };
-    let settings = crate::repo_settings::read(&profile, &gh, az.as_deref())
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let settings = crate::repo_settings::read(&profile, &gh, az.as_deref())?;
     let events = super::settings::github_events_shown(&profile, crate::github_events::hub())?;
     let mut shown = json!(settings);
     shown["events"] = json!(events);
+    Ok(shown)
+}
+
+/// What Settings shows from the last refresh, with every field empty until the first.
+pub(super) async fn repo_accounts(
+    State(s): State<AppState>,
+    Query(query): Query<Refresh>,
+) -> Result<Json<Value>, ApiError> {
+    answer(s.repo_accounts.read(&query))
+}
+
+pub(super) fn answer(found: cached::Snapshot<AccountsFound>) -> Result<Json<Value>, ApiError> {
+    let mut shown = match &found.value {
+        Some(Ok(state)) => state.as_ref().clone(),
+        Some(Err(e)) => return Err(bad_request(e)),
+        None => json!({ "default": null, "hosts": [], "repos": [], "trackers": [], "events": [] }),
+    };
+    found.stamp(&mut shown);
     Ok(Json(shown))
 }
 
@@ -76,6 +108,7 @@ pub(super) async fn change_account(
         "info",
         format!("{repo} now uses {}", body.account.describe(&repo)),
     );
+    s.repo_accounts.changed();
     Ok(Json(json!({ "repo": repo, "reach": reach })))
 }
 
@@ -114,6 +147,7 @@ pub(super) async fn change_tracker(
         ref tracker => format!("{}'s runs are tracked in: {tracker}", linked.repo),
     };
     s.system("info", said);
+    s.repo_accounts.changed();
     Ok(Json(json!({
         "repo": linked.repo,
         "tracker": linked.tracker.to_string(),

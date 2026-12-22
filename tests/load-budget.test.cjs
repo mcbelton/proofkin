@@ -8,8 +8,8 @@
 // with the seq of the state the page read), and once nothing is left to answer, the first view
 // must have sent at most 15 requests (e2e/perf/budgets.json's cold-requests) whose answers weigh
 // at most 300,000 bytes in all (cold-api-bytes), each endpoint read once. Then bring each card
-// into view and open individual items (#3505). Only the first view's requests go back to the
-// Rust test for its cold timing, as JSON after the "ok: ..." line.
+// into view and open individual items (#3505). Time Settings on the warm agent (#3536). Only
+// the first view's requests go back to Rust for cold timing, as JSON after the "ok: ..." line.
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
@@ -18,6 +18,7 @@ const { $, EventSource, context, idle, load, navigate, pageErrors, requests, ser
 
 const MAX_REQUESTS = 15;
 const MAX_BYTES = 300_000;
+const SETTINGS_MS = process.env.PROOFKIN_STRICT_LOAD_BUDGET !== undefined ? 400 : 10_000;
 const [scale, base, token] = process.argv.slice(2);
 assert.ok(["1", "10"].includes(scale) && base && token, "usage: node tests/load-budget.test.cjs SCALE BASE TOKEN");
 serveFrom(base, token);
@@ -66,7 +67,7 @@ function budget(name, sent, maxRequests, maxBytes, required = []) {
   const list = sent.map((r) => `${r.method} ${r.path} ${r.status} ${r.bytes}`).join("; ");
   assert.ok(sent.every((r) => r.status === 200 || r.status === 304), `${name}: unanswered request: ${list}`);
   assert.ok(sent.length <= maxRequests, `${name}: at most ${maxRequests} requests, not ${sent.length}: ${list}`);
-  assert.ok(bytes <= maxBytes, `${name}: at most ${maxBytes} bytes, not ${bytes}: ${list}`);
+  if (maxBytes !== null) assert.ok(bytes <= maxBytes, `${name}: at most ${maxBytes} bytes, not ${bytes}: ${list}`);
   const reads = sent.filter((r) => r.method === "GET").map(endpoint);
   assert.deepEqual(reads, [...new Set(reads)], `${name}: one read per endpoint, regardless of query: ${list}`);
   for (const path of required) {
@@ -76,6 +77,38 @@ function budget(name, sent, maxRequests, maxBytes, required = []) {
   assert.deepEqual(toasts().filter((t) => t.includes("error")), [], `${name}: the page shows no error`);
   assert.deepEqual(pageErrors.map(String), []);
   report.push(`${name}: ${sent.length} requests, ${bytes} bytes`);
+}
+
+async function settingsBudget() {
+  const visit = requests.length;
+  async function open(hash, section, paths) {
+    const from = requests.length;
+    const started = performance.now();
+    navigate(hash);
+    await settled();
+    const sent = requests.slice(from);
+    const page = $("#settings");
+    assert.ok(!page.hidden, `${hash} shows Settings`);
+    assert.deepEqual(page.querySelectorAll(".settings-section:not([hidden])").map((n) => n.id),
+      [`settings-${section}`], hash);
+    budget(hash, sent, hash === "#settings" ? 8 : paths.length, null, paths);
+    assert.deepEqual(sent.map(endpoint).sort(), paths.slice().sort(), `${hash}: only what the section draws`);
+    // The page's clock is virtual. Time the real requests, not idle()'s extra quiet polls.
+    const ms = Math.ceil(Math.max(...sent.map((r) => r.answeredAt)) - started);
+    report.push(`${hash} quiet in ${ms} ms`);
+    assert.ok(ms <= SETTINGS_MS, `${hash} quiet in ${ms} ms, over ${SETTINGS_MS} ms at scale ${scale}`);
+  }
+
+  await open("#settings", "agent", ["/api/plans/settings", "/api/profile/name", "/api/reviews"]);
+  await open("#settings/github", "github", ["/api/plans/merge-freeze", "/api/lessons/pulls",
+    "/api/deps/pulls", "/api/repo-accounts", "/api/inbox/repos"]);
+  await open("#settings/workers", "workers", ["/api/factory/agents", "/api/factory/catalog", "/api/skills"]);
+  const reads = requests.slice(visit).map(endpoint);
+  assert.deepEqual(reads, [...new Set(reads)], "one read per endpoint across the entire Settings visit");
+  navigate("");
+  // No card to open here. Advancing another interval would put the five-second Get started
+  // retry in the last detail read.
+  await idle();
 }
 
 async function firstCardReads(first) {
@@ -118,8 +151,7 @@ async function firstCardReads(first) {
   assert.equal(lead.messages.at(-1).at, lead.total - 1);
   assert.ok(lead.messages.every((m) => !m.images && !m.attachments && !m.tools));
 
-  // Settings reads the stand-in's configuration before the intersection, alongside
-  // unrelated settings. Its lists and digest must wait for the card.
+  // The address loads the stand-in's configuration. Its lists and digest wait for the card.
   from = requests.length;
   navigate("#settings/standin");
   await settled();
@@ -191,6 +223,7 @@ async function detailsOnOpen() {
   assert.equal(tasks.length, scale === "1" ? 56 : 500);
   assert.ok(tasks.every((t) => t.finished_ms && t.has_output && !("output" in t) && !("prompt" in t)),
     "every finished task with output arrived as a summary");
+  await settingsBudget();
   await firstCardReads(sent);
   await detailsOnOpen();
   console.log(`ok: at scale ${scale}, first view in ${ms} ms; ${report.join("; ")}`);
@@ -198,7 +231,8 @@ async function detailsOnOpen() {
   finished = true;
   process.exit(0);
 })().catch((err) => {
-  console.error(err);
   console.error(JSON.stringify(requests.map(({ method, path, status, bytes }) => ({ method, path, status, bytes }))));
+  console.error(`At scale ${scale}: ${report.join("; ")}`);
+  console.error(err);
   process.exit(1);
 });

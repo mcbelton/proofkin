@@ -332,8 +332,6 @@ async function loadTracker() {
   const waiting = other.flatMap((repo) => repo.waiting.map((run) => ({ ...run, repo: repo.repo })));
   if (waiting.length) box.append(waitingRuns(waiting));
   renderGithubScopes();
-  // The repositories that fall to the profile's tracker follow its link.
-  repoSettingsStale();
 }
 
 function renderTracker(box, t, status, tasks = false) {

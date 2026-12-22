@@ -11,6 +11,15 @@
       ]
     },
     {
+      "id": "UI-SETTINGS-LOAD-BUDGET",
+      "area": "web ui",
+      "claim": "On the warm performance fixture at both volumes, #settings opens in at most 8 requests. This agent, GitHub and the tracker, and Digital workers and the factory each read only their own data, with no endpoint read twice across the visit. The test prints each section's request count and time to its last response, limited to 400 ms with PROOFKIN_STRICT_LOAD_BUDGET set and 10 s otherwise (#3536).",
+      "tests": [
+        "ui::the_first_view_keeps_its_load_budget_at_todays_volume",
+        "ui::the_first_view_keeps_its_load_budget_at_ten_times_todays_volume"
+      ]
+    },
+    {
       "id": "UI-CARD-LOAD-BUDGET",
       "area": "web ui",
       "claim": "At both fixture volumes, bringing each card into view keeps its first reads within the request and uncompressed byte limits in docs/web-ui.md: Tasks (1, 265,000), Inbox (4, 40,000), evidence runs with audit (2, 30,000), Lead (3, 30,000) and stand-in (4, 40,000). Runs reads only its first page, Lead the newest 20 messages, and the stand-in the first pages of the queue and log and a digest summary. A task, a Lead message and a waiting stand-in message each read their details once on opening, not before (#3505).",

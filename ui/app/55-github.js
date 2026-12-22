@@ -2,8 +2,10 @@
 let github = null;
 /// A `github` event: what the agent found of the GitHub CLI's accounts or the task branches
 /// changed (#3180), so the card loads again once it was ever asked for, even while that first
-/// answer is on its way.
-function onGithubEvent() {
+/// answer is on its way. With `fresh` (the slow refresh, a reconnect), the task branches' status
+/// is read again too: no event says a pull request opened, closed or merged.
+function onGithubEvent(fresh = false) {
+  if (fresh) loadGithub.fresh = true;
   if (loadGithub.asks) loadGithub().catch(() => {});
 }
 
@@ -17,8 +19,15 @@ async function loadGithub() {
   github = answer;
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
-  // The profile's account is the default for new repositories: Repository accounts says so.
-  repoSettingsStale();
+  const fresh = loadGithub.fresh;
+  loadGithub.fresh = false;
+  const previous = loadGithub.branches;
+  loadGithub.branches = [];
+  // A repository linked or unlinked changes which ones have Inbox settings (#2192). With no
+  // Settings page to share its visit's read, each draw reads them.
+  const linked = JSON.stringify((github.repos ?? []).map((r) => `${r.host}/${r.slug}`));
+  if (linked !== loadGithub.linked || typeof settingsPage === "undefined") inboxReposStale(true);
+  loadGithub.linked = linked;
   const box = $("#github");
   box.replaceChildren();
   const signedIn = github.account && (github.account.user || github.account.owner);
@@ -29,7 +38,7 @@ async function loadGithub() {
       el("button", { "data-icon": "sign-in", type: "button", class: "btn small primary", onclick: openGithubLogin }, "Sign in to GitHub"),
       githubCopilotReview());
     // Repositories connected to another account still have their Inbox settings (#2192).
-    if (typeof inboxRepoRows === "function") inboxRepoRows();
+    if (typeof renderInboxRepos === "function") renderInboxRepos();
     return;
   }
   box.append(el("p", { class: "small" }, github.account.user
@@ -96,9 +105,41 @@ async function loadGithub() {
         }, "Lessons"),
         el("button", { type: "button", class: "btn small danger", onclick: () => unlinkRepo(r) }, "Unlink")),
       list ?? el("p", { class: "muted small", text: "No task branches yet: agents' editing tasks in this folder commit to p2p/… branches." })));
-    if (list) loadBranchStates(r, list);
+    if (list) loadGithub.branches.push({ repo: r, list });
   }
-  if (typeof inboxRepoRows === "function") inboxRepoRows();
+  if (typeof renderInboxRepos === "function") renderInboxRepos();
+  // The rows may arrive after the section opened, or replace rows already drawn.
+  if (typeof settingsPage !== "undefined" && settingsPage.route.open) {
+    const prior = new Map(previous?.map(({ repo }) => [repo.name, repo]));
+    for (const { repo } of loadGithub.branches) {
+      const path = branchPath(repo);
+      if (settingsPage.reads.has(path) && (fresh || JSON.stringify(prior.get(repo.name)) !== JSON.stringify(repo))) {
+        settingsPage.reads.delete(path);
+      }
+    }
+    settingRead("branches", loadGithubBranches);
+  }
+}
+
+/** The repositories' Inbox settings (ui/inbox.js) are stale: their connections changed. Settings
+ * reads them again if its visit read them, now if they show, else once they do. With no Settings
+ * page, `now` reads them at once. */
+function inboxReposStale(now = false) {
+  if (typeof loadInboxRepos !== "function") return;
+  if (typeof settingsPage === "undefined") {
+    if (now) loadInboxRepos().catch(() => {});
+    return;
+  }
+  if (settingsPage.reads.has("inbox-repos")) settingRead("inbox-repos", loadInboxRepos);
+}
+
+function branchPath(repo) {
+  return `/api/repos/${encodeURIComponent(repo.name)}/branches`;
+}
+
+/** Branch status belongs only to the GitHub card, not to the main page's GitHub read. */
+async function loadGithubBranches() {
+  await Promise.all((loadGithub.branches ?? []).map(({ repo, list }) => loadBranchStates(repo, list)));
 }
 
 function githubCopilotReview() {
@@ -185,7 +226,8 @@ async function openAddCi(name, button) {
 async function loadBranchStates(r, list) {
   let res;
   try {
-    res = await api(`/api/repos/${encodeURIComponent(r.name)}/branches`);
+    const path = branchPath(r);
+    res = await loadRead(settingsPage, path, () => api(path));
   } catch {
     return;
   }

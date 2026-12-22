@@ -66,6 +66,8 @@ Object.assign(sandbox, {
     return JSON.parse(JSON.stringify(answer));
   },
   toast: (text) => toasts.push(text),
+  // These cases set each card's state directly before following its guide.
+  settingReaders: () => ({}),
   // The dialogs the cards' own buttons open, as far as these tests follow them.
   openTools: (tab) => opened.push(`tools:${tab}`),
   openWorkiqSignIn: () => opened.push("workiq sign-in"),

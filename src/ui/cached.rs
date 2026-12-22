@@ -130,6 +130,11 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
         self.fetch().0
     }
 
+    /// For a change notification: take the result without starting another refresh.
+    pub fn peek(&self) -> Snapshot<T> {
+        snapshot(&self.inner.slot.lock().unwrap())
+    }
+
     /// [`Cached::get`], and whether this call started the refresh that runs: that one began
     /// after anything the caller saw before it.
     pub fn fetch(&self) -> (Snapshot<T>, bool) {
@@ -184,7 +189,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
             (target, self.inner.ended.subscribe())
         };
         let _ = tokio::time::timeout(wait, ended.wait_for(|ended| *ended >= target)).await;
-        snapshot(&self.inner.slot.lock().unwrap())
+        self.peek()
     }
 
     /// The state as an endpoint's request asks for it: [`Cached::changed`] with `?refresh=1`,

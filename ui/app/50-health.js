@@ -409,6 +409,7 @@ async function loadSkills() {
   state.skills = res.skills;
   state.agents = res.agents ?? [];
   renderSkills();
+  return res;
 }
 
 /** The Skills list (state.skills), as its toolbar (ui/pane-sections.js) filters and sorts it,

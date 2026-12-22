@@ -15,7 +15,7 @@ const crypto = require("node:crypto");
 const vm = require("node:vm");
 const { Collection, START } = require("./collections-fake.cjs");
 const {
-  $, Event, EventSource, Versioned, answer, context, document, load, pageErrors, requests, settle, useVirtualClock, version,
+  $, Event, EventSource, Versioned, answer, context, document, load, navigate, pageErrors, requests, settle, useVirtualClock, version,
 } = require("./whole-page.cjs");
 
 const clock = useVirtualClock(START + 3_600_000);
@@ -154,7 +154,10 @@ const INBOX = "/api/inbox?limit=50";
   await load();
   // The stand-in's card is in Settings › Stand-in, and its lists are read only while it shows,
   // in view (#3182): this page shows it beside the panes, so every collection is read.
-  page(`$("#settings").hidden = false; standinCard().listInView = true; readsShown()`);
+  await settle();
+  page("standinCard().listInView = true");
+  navigate("#settings/standin");
+  $(".layout").hidden = false;
   await settle();
   let stream = EventSource.last;
   stream.open();

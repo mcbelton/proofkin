@@ -1,4 +1,47 @@
 // ---------- plan settings ----------
+/** All the controls share one read. Keep writes in the working copy, not the original
+ * snapshot readKept needs if the agent answers 304. A late read mustn't undo a save, and a
+ * save its read already holds mustn't undo a newer change: each try keeps only the saves that
+ * finish while it is on its way. */
+async function planSnapshot() {
+  if (planSnapshot.pending) return planSnapshot.pending;
+  planSnapshot.pending = (async () => {
+    let answer;
+    let saved;
+    do {
+      planSnapshot.changed = false;
+      planSnapshot.saved = saved = {};
+      answer = await readKept("/api/plans/settings");
+    } while (planSnapshot.changed);
+    planSnapshot.values = { ...answer, ...saved };
+    return planSnapshot.values;
+  })().finally(() => {
+    planSnapshot.pending = null;
+    planSnapshot.saved = null;
+  });
+  return planSnapshot.pending;
+}
+
+async function planSetting(name) {
+  const values = planSnapshot.values ?? await planSnapshot();
+  if (!values[name]) throw new Error(`The agent didn't return the ${name} setting.`);
+  return values[name];
+}
+
+async function savePlanSetting(path, options) {
+  const answer = await api(path, options);
+  const key = path.startsWith("/api/limits") ? "limits" : path.split("/")[3];
+  if (planSnapshot.values) planSnapshot.values[key] = answer;
+  if (planSnapshot.saved) planSnapshot.saved[key] = answer;
+  return answer;
+}
+
+async function loadPlanSettings() {
+  planSnapshot.values = null;
+  return Promise.all([loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(),
+    loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits()]);
+}
+
 let autoResumeEnabled;
 let savingAutoResume = false;
 
@@ -14,15 +57,15 @@ function renderAutoResume() {
 async function loadAutoResume() {
   const before = autoResumeEnabled;
   try {
-    const { enabled } = await api("/api/plans/auto-resume");
+    const { enabled } = await planSetting("auto-resume");
     if (!savingAutoResume) autoResumeEnabled = enabled;
     $("#plan-auto-resume-error").textContent = "";
   } catch (err) {
     $("#plan-auto-resume-error").textContent = err.message;
   }
   renderAutoResume();
-  // A stopped plan's card says when automatic resumes are off.
-  if (autoResumeEnabled !== before) renderTasks();
+  // Only a stopped plan with a saved run can offer Resume and say it's off.
+  if (autoResumeEnabled !== before && state.tasks.some((t) => t.plan != null && t.run)) renderTasks();
 }
 
 async function changeAutoResume() {
@@ -32,7 +75,7 @@ async function changeAutoResume() {
   $("#plan-auto-resume-error").textContent = "";
   try {
     await busyButton(button, "Saving…", async () => {
-      const { enabled } = await api("/api/plans/auto-resume", {
+      const { enabled } = await savePlanSetting("/api/plans/auto-resume", {
         method: "PUT", body: JSON.stringify({ enabled: !autoResumeEnabled }),
       });
       autoResumeEnabled = enabled;
@@ -59,7 +102,7 @@ function renderDelegateSetting() {
 
 async function loadDelegateSetting() {
   try {
-    const { enabled } = await api("/api/plans/delegate");
+    const { enabled } = await planSetting("delegate");
     if (!savingDelegate) delegateSetting = enabled;
     $("#plan-delegate-error").textContent = "";
   } catch (err) {
@@ -75,7 +118,7 @@ async function changeDelegateSetting() {
   $("#plan-delegate-error").textContent = "";
   try {
     await busyButton(button, "Saving…", async () => {
-      const { enabled } = await api("/api/plans/delegate", {
+      const { enabled } = await savePlanSetting("/api/plans/delegate", {
         method: "PUT", body: JSON.stringify({ enabled: !delegateSetting }),
       });
       delegateSetting = enabled;
@@ -119,7 +162,7 @@ function renderMergeSetting() {
 
 async function loadMergeSetting() {
   try {
-    const { mode } = await api("/api/plans/merge");
+    const { mode } = await planSetting("merge");
     if (!savingMerge) mergeMode = mode;
     $("#plan-merge-error").textContent = "";
   } catch (err) {
@@ -134,7 +177,7 @@ async function changeMergeSetting() {
   $("#plan-merge-error").textContent = "";
   renderMergeSetting();
   try {
-    const { mode } = await api("/api/plans/merge", {
+    const { mode } = await savePlanSetting("/api/plans/merge", {
       method: "PUT", body: JSON.stringify({ mode: mergeMode === "auto" ? "owner" : "auto" }),
     });
     mergeMode = mode;
@@ -166,7 +209,7 @@ function renderMergeQueueSetting() {
 
 async function loadMergeQueueSetting() {
   try {
-    const { mode } = await api("/api/plans/merge-queue");
+    const { mode } = await planSetting("merge-queue");
     if (!savingMergeQueue) mergeQueueMode = mode;
     $("#plan-merge-queue-error").textContent = "";
   } catch (err) {
@@ -181,7 +224,7 @@ async function changeMergeQueueSetting() {
   $("#plan-merge-queue-error").textContent = "";
   renderMergeQueueSetting();
   try {
-    const { mode } = await api("/api/plans/merge-queue", {
+    const { mode } = await savePlanSetting("/api/plans/merge-queue", {
       method: "PUT", body: JSON.stringify({ mode: mergeQueueMode === "strict" ? "off" : "strict" }),
     });
     mergeQueueMode = mode;
@@ -224,6 +267,7 @@ async function loadMergeFreezeSetting() {
   }
   renderMergeFreezeSetting();
   // The pull request steps' cards say every merge is held; paused, Tasks draws on Resume.
+  if (!state.tasks.some((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms)) return;
   if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks();
 }
 
@@ -1082,7 +1126,7 @@ function renderCancelCiSetting() {
 
 async function loadCancelCiSetting() {
   try {
-    const { enabled } = await api("/api/plans/cancel-ci-on-conflict");
+    const { enabled } = await planSetting("cancel-ci-on-conflict");
     if (!savingCancelCi) cancelCiEnabled = enabled;
     $("#plan-cancel-ci-error").textContent = "";
   } catch (err) {
@@ -1098,7 +1142,7 @@ async function changeCancelCiSetting() {
   $("#plan-cancel-ci-error").textContent = "";
   try {
     await busyButton(button, "Saving…", async () => {
-      const { enabled } = await api("/api/plans/cancel-ci-on-conflict", {
+      const { enabled } = await savePlanSetting("/api/plans/cancel-ci-on-conflict", {
         method: "PUT", body: JSON.stringify({ enabled: !cancelCiEnabled }),
       });
       cancelCiEnabled = enabled;
@@ -1185,7 +1229,7 @@ async function changeFolderChecks(folder, mode) {
   button.setAttribute("aria-label", `Saving…. Where steps in ${folder} run the checks its pull request CI also runs`);
   try {
     await busyButton(button, "Saving…", async () => {
-      checksApply(await api("/api/plans/checks", { method: "PUT", body: JSON.stringify({ mode, folder }) }));
+      checksApply(await savePlanSetting("/api/plans/checks", { method: "PUT", body: JSON.stringify({ mode, folder }) }));
     });
   } catch (err) {
     $("#plan-checks-error").textContent = err.message;
@@ -1205,7 +1249,7 @@ async function resetChecksSetting(folder, button) {
   $("#plan-checks-error").textContent = "";
   try {
     await busyButton(button, "Resetting…", async () => {
-      checksApply(await api("/api/plans/checks/reset", { method: "POST", body: JSON.stringify(folder ? { folder } : {}) }));
+      checksApply(await savePlanSetting("/api/plans/checks/reset", { method: "POST", body: JSON.stringify(folder ? { folder } : {}) }));
     });
     toast(folder ? `Reset Where CI's checks run for ${folder}` : "Reset Where CI's checks run to its default");
   } catch (err) {
@@ -1237,7 +1281,7 @@ function renderChecksSetting() {
 
 async function loadChecksSetting() {
   try {
-    const answer = await api("/api/plans/checks");
+    const answer = await planSetting("checks");
     if (!savingChecks) checksApply(answer);
     $("#plan-checks-error").textContent = "";
   } catch (err) {
@@ -1255,7 +1299,7 @@ async function changeChecksSetting(mode) {
   button.setAttribute("aria-label", "Saving…. Where steps run the checks a folder's pull request CI also runs");
   try {
     await busyButton(button, "Saving…", async () => {
-      checksApply(await api("/api/plans/checks", {
+      checksApply(await savePlanSetting("/api/plans/checks", {
         method: "PUT", body: JSON.stringify({ mode }),
       }));
     });
@@ -1285,7 +1329,7 @@ function upgradeToggle(name, label) {
     enabled: () => enabled,
     async load() {
       try {
-        const setting = await api(path);
+        const setting = await planSetting(name);
         if (!saving) enabled = setting.enabled;
         $(`${selector}-error`).textContent = "";
       } catch (err) {
@@ -1300,7 +1344,7 @@ function upgradeToggle(name, label) {
       $(`${selector}-error`).textContent = "";
       try {
         await busyButton(button, "Saving…", async () => {
-          const setting = await api(path, { method: "PUT", body: JSON.stringify({ enabled: !enabled }) });
+          const setting = await savePlanSetting(path, { method: "PUT", body: JSON.stringify({ enabled: !enabled }) });
           enabled = setting.enabled;
         });
       } catch (err) {
@@ -1410,7 +1454,7 @@ function showKeepAwake(snapshot, reset = false) {
 async function loadKeepAwake() {
   const before = keepAwake;
   try {
-    const snapshot = await api("/api/plans/keep-awake");
+    const snapshot = await planSetting("keep-awake");
     if (keepAwake === before) showKeepAwake(snapshot);
   } catch (err) {
     if (!keepAwake) $("#plan-keep-awake-error").textContent = err.message;
@@ -1437,7 +1481,7 @@ async function saveKeepAwake(mode, button) {
   try {
     await busyButton(button, "Saving…", async () => {
       renderKeepAwakeControls();
-      const saved = await api("/api/plans/keep-awake", {
+      const saved = await savePlanSetting("/api/plans/keep-awake", {
         method: "PUT", body: JSON.stringify({ mode }),
       });
       showKeepAwake(keepAwake !== before && keepAwake.mode === saved.mode ? keepAwake : saved, true);
@@ -1574,7 +1618,7 @@ function limitProposalItem(proposal) {
     other.setAttribute("aria-disabled", "true");
     try {
       await busyButton(button, busy, async () => {
-        renderAgentLimits(await api(`/api/limits/proposals/${action}`, {
+        renderAgentLimits(await savePlanSetting(`/api/limits/proposals/${action}`, {
           method: "POST", body: JSON.stringify({ from: proposal.from }),
         }));
       });
@@ -1608,7 +1652,7 @@ function renderAgentLimitsControls() {
 
 async function loadAgentLimits() {
   try {
-    const info = await api("/api/limits");
+    const info = await planSetting("limits");
     if (!savingAgentLimits) renderAgentLimits(info);
   } catch (err) {
     if (!agentLimits) $("#agent-limits-error").textContent = err.message;
@@ -1635,7 +1679,7 @@ async function saveAgentLimits(event) {
   renderAgentLimitsControls();
   try {
     await busyButton($("#agent-limits-save"), "Saving…", async () => {
-      const info = await api("/api/limits", { method: "POST", body: JSON.stringify(body) });
+      const info = await savePlanSetting("/api/limits", { method: "POST", body: JSON.stringify(body) });
       savingAgentLimits = false;
       renderAgentLimits(info, true);
     });
@@ -1663,7 +1707,7 @@ async function resetBossLimits() {
   error.textContent = "";
   try {
     await busyButton(button, "Resetting…", async () => {
-      renderAgentLimits(await api("/api/limits/reset-boss", { method: "POST" }));
+      renderAgentLimits(await savePlanSetting("/api/limits/reset-boss", { method: "POST" }));
     });
   } catch (err) {
     error.textContent = err.message;

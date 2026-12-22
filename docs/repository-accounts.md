@@ -141,7 +141,12 @@ The web UI uses these endpoints:
   `signed_in`, `default` and `repos`), `repos` (each repository's `account`, `by_default` and
   `tracker`), `trackers`, `default`, the profile's GitHub account, and `events`, each
   subscribed repository's GitHub events (`repo`, `state` `listening` with `since` and `heard`,
-  or `looking` with `why`, `says`, `detail` and `fix`). It changes nothing.
+  or `looking` with `why`, `says`, `detail` and `fix`). It returns the last snapshot without
+  waiting for the account checks. `state_at_ms` says when it was read and `state_refreshing`
+  whether a refresh is running. Until the first read finishes, `state_at_ms` and `default`
+  are null and the lists are empty. A read starts a background refresh when the snapshot is
+  30 seconds old, or immediately with `?refresh=1`. Neither waits for the refresh.
+  The page's `repo-accounts` event delivers a changed snapshot in `accounts`.
 - `POST /api/repo-accounts/account` with `{repo, account, token}` takes the account as
   `/api/repo-connect/account` does (see [Connect a repository](connect-repository.md#the-agent-api)).
 - `POST /api/repo-accounts/tracker` with `{repo, tracker, project, account}` takes what

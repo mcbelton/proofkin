@@ -6,6 +6,7 @@ const args = process.argv.slice(2);
 //   slow-gh    every call takes as many ms as the file says before it answers
 //   hosts.json what `gh auth status --json hosts` answers (no account without it)
 //   auth-status.json  the same, after the ms slow-auth-status says, as a slow CLI would take
+//   block-auth-status  signal auth-status-blocked and wait for block-auth-status to be removed
 const file = (name) => path.join(__dirname, name);
 fs.appendFileSync(file("calls.log"), `${args.join(" ")}\n`);
 if (fs.existsSync(file("slow-gh"))) {
@@ -14,6 +15,15 @@ if (fs.existsSync(file("slow-gh"))) {
 }
 if (args[0] === "auth" && args[1] === "status") {
   if (fs.existsSync(file("auth-status.json"))) {
+    if (fs.existsSync(file("block-auth-status"))) {
+      fs.writeFileSync(file("auth-status-blocked"), "");
+      const until = Date.now() + 30000;
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      while (fs.existsSync(file("block-auth-status"))) {
+        if (Date.now() >= until) throw new Error("Timed out waiting to release gh auth status");
+        Atomics.wait(gate, 0, 0, 20);
+      }
+    }
     if (fs.existsSync(file("slow-auth-status"))) {
       const ms = Number(fs.readFileSync(file("slow-auth-status"), "utf8"));
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
