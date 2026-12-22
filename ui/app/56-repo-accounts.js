@@ -11,21 +11,30 @@ const repoSettings = { info: null, error: null, account: null, tracker: null };
 /** Reads the repositories, their accounts and their trackers, and draws both cards. A read that
  * fails says so in the cards, not in a toast: the rest of Settings still works. */
 async function loadRepoAccounts() {
+  const ask = loadRepoAccounts.asks = (loadRepoAccounts.asks || 0) + 1;
+  let info;
   try {
-    repoSettings.info = await api("/api/repo-accounts");
-    repoSettings.error = null;
+    info = await api("/api/repo-accounts");
   } catch (err) {
-    repoSettings.error = err.message;
+    info = { error: err.message };
   }
+  if (ask === loadRepoAccounts.asks) showRepoAccounts(info);
+}
+
+function showRepoAccounts(info) {
+  repoSettings.error = info.error ?? null;
+  if (!repoSettings.error) repoSettings.info = info.state_at_ms === null ? null : info;
   renderRepoAccounts();
   renderRepoTrackers();
   renderGithubEvents();
 }
 
-/** Reads them again while Settings is open (the profile's account or tracker link changed). */
-function repoSettingsStale() {
-  if (typeof settingsPage === "undefined" || !settingsPage.route.open) return;
-  loadRepoAccounts().catch(() => {});
+/** A refresh can finish before the GET that started it reaches the page. */
+function onRepoAccounts(info) {
+  if (typeof settingsPage === "undefined" || !settingsPage.reads.has("accounts")) return;
+  loadRepoAccounts.asks++;
+  showRepoAccounts(info);
+  settingsRefresh();
 }
 
 /** `row`'s repository as Change sends it: `host/owner/repo` on GitHub, its URL on Azure Repos. */

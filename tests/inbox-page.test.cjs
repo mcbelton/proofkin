@@ -201,7 +201,7 @@ async function openSettings(section) {
   // they all are.
   const app = consts.get("APP_JS");
   const guarded = new Set([...app.matchAll(/typeof (\w+) === "function"/g)].map(([, name]) => name));
-  for (const name of ["initInbox", "loadInbox", "loadInboxHandlers", "loadInboxAssigned", "loadStandin", "loadOwnerName", "startRender"]) {
+  for (const name of ["initInbox", "loadInbox", "loadInboxHandlers", "loadInboxAssigned", "loadStandinInfo", "loadOwnerName", "startRender"]) {
     assert.ok(guarded.has(name), `app.js looks for ${name}`);
   }
   const missing = [...guarded].filter((name) => vm.runInContext(`typeof ${name}`, context) !== "function");
@@ -285,11 +285,13 @@ async function openSettings(section) {
   assert.equal(drawn, 0, "a 304 draws nothing again");
   assert.equal(words(summary), "Ignored (1)");
 
-  // Settings › Inbox, its handlers loaded, and the settings the page waited to read, read.
+  // The Settings link visits This agent, then Inbox; neither needs the stand-in.
   from = requests.length;
   await openSettings("inbox");
   const opened = new Set(requests.slice(from).filter((r) => r.method === "GET").map((r) => r.path.split("?")[0]));
-  for (const path of SETTINGS_READS) assert.ok(opened.has(path), `Settings showing reads ${path}`);
+  assert.ok(opened.has("/api/profile/name"));
+  assert.ok(opened.has("/api/inbox/assigned-work"));
+  assert.ok(!opened.has("/api/standin"));
   const add = $("#inbox-handler-add");
   assert.equal(add.hidden, false, "Add a handler… shows once the handlers are read");
 

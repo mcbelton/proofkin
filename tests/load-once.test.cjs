@@ -8,17 +8,27 @@
 // - One that opens after events the page missed reads the state again, once, and each other
 //   endpoint once in that load, even when an event comes on it while it checks its state.
 // - The feed's Show more reads the page before its newest, once, and puts it above.
-// - Settings opens reading the settings that waited for it once each.
+// - Settings reads just the addressed section, then search results as they scroll into view,
+//   with one read per endpoint across a visit (#3536).
 "use strict";
 const assert = require("node:assert/strict");
-const { $, EventSource, Versioned, answer, context, document, load, navigate, pageErrors, requests, settle, useVirtualClock, version } =
+const { $, Event, EventSource, Versioned, answer, context, document, load, navigate, pageErrors, requests, settle, useVirtualClock, version } =
   require("./whole-page.cjs");
 
-useVirtualClock(Date.UTC(2025, 0, 1));
+const clock = useVirtualClock(Date.UTC(2025, 0, 1));
+const watched = new Map();
+context.IntersectionObserver = class {
+  constructor(callback) { this.callback = callback; }
+  observe(node) { watched.set(node, this); }
+  unobserve(node) { watched.delete(node); }
+  disconnect() {
+    for (const [node, observer] of watched) if (observer === this) watched.delete(node);
+  }
+};
 const SEQ = 1_700_000_000_000_000;
 const me = {
   name: "boss", short: "abc123", id: "abc123def456", profile: "boss", version, providers: ["copilot"],
-  accounts: [], models: {}, shares: [], ui_hosts: [], ui_hosts_link_only: [],
+  accounts: [], models: {}, shares: [], ui_hosts: [], ui_hosts_link_only: [], can_invite: true,
 };
 // 45 items in the feed: the state holds the newest 30, oldest first, and the cursor to the 15
 // before them; GET /api/feed answers newest first, as src/ui/feed.rs does.
@@ -31,6 +41,8 @@ const task = {
 };
 let needsYou = 0;
 answer("GET /api/workers", { workers: [], folders: [], profile: "boss" });
+answer("GET /api/github", { account: { user: "ada", host: "github.com" }, serving: true, accounts: [], repos: [] });
+answer("GET /api/inbox/repos", { repos: [] });
 const snapshot = () => ({
   me, peers: [], trusted: [], squads: [], tasks: [task], ignored: [], projects: [], peer_names: {}, approvals: [],
   counts: { tasks: 1, approvals: 0, needs_you: needsYou },
@@ -60,6 +72,155 @@ function readTwice(paths) {
 }
 const chatCatchUp = (p) => p.startsWith("/api/private-chat");
 const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n) => n.textContent);
+
+async function settingsReads() {
+  const plans = "/api/plans/settings";
+  const flags = Object.fromEntries(["auto-limits", "delegate-knowledge", "fix-main-first", "work-off",
+    "upgrade-peers", "install-releases", "cancel-ci-on-conflict", "delegate", "auto-resume"].map((k) => [k, { enabled: false }]));
+  const body = {
+    ...flags, checks: { mode: "local" }, merge: { mode: "owner" }, "merge-queue": { mode: "strict" },
+    "keep-awake": { mode: "plugged-in", status: "idle" }, limits: { limits: {}, ranges: {}, ranges_summary: "default" },
+  };
+  const etag = 'W/"settings-1"';
+  answer(`GET ${plans}`, new Versioned(200, body, etag));
+  answer("PUT /api/plans/auto-resume", (sent) => sent);
+  answer("GET /api/skills", { skills: [{ name: "inspect", source: "profile" }], agents: [] });
+  answer("GET /api/factory/agents", { agents: [] });
+  answer("GET /api/factory/catalog", { entries: [] });
+  answer("GET /api/plugins", { plugins: [] });
+  answer("GET /api/mcp", { shares: [] });
+  answer("GET /api/connect", { on: false });
+  answer("GET /api/invites", []);
+  answer("GET /api/reviews", { serving: true, offers: [], skills: [], agents: [], peers: [], folders: [] });
+  answer("GET /api/profile/name", { name: "Ada", default: "Ada", max_chars: 100 });
+  answer("GET /api/plans/merge-freeze", { freeze: null });
+  answer("GET /api/lessons/pulls", { pulls: [] });
+  answer("GET /api/deps/pulls", { repos: [] });
+  const accounts = { hosts: [], repos: [], trackers: [], events: [], state_at_ms: null };
+  answer("GET /api/repo-accounts", accounts);
+  answer("GET /api/settings/history", { settings: [] });
+  answer("GET /api/inbox/actions", { handlers: [], actions: [], policies: [], builtins: [] });
+  answer("GET /api/inbox/assigned-work", { settings: { me: {}, members: {} }, follows: [] });
+  answer("GET /api/inbox/standing-approvals", { standing: [], days: 30 });
+  answer("GET /api/tunnel", { ready: "ready", tunnel: null });
+  answer("GET /api/devices", { devices: [] });
+  answer("GET /api/chat/settings", { settings: {}, limits: {} });
+  answer("GET /api/standin", {
+    active: false, inactive: [], away: { setting: "auto" }, polls: { gaps: [] }, topics: [], label: { text: "Ada" },
+    retention: { days: 30 },
+  });
+  async function expectReads(action, paths) {
+    const from = requests.length;
+    action();
+    await settle(40);
+    assert.deepEqual(gets(from).sort(), [...paths].sort());
+  }
+  const open = (hash, paths) => expectReads(() => navigate(hash), paths);
+  const event = (type, fields = {}) => EventSource.last.send({ type, ...fields });
+  const branches = "/api/repos/app/branches";
+  answer(`GET ${branches}`, { states: { "p2p/test": { safe_to_delete: true, in_base: true } } });
+  answer("GET /api/github", {
+    account: { user: "ada", host: "github.com" }, serving: true, accounts: [],
+    repos: [{ name: "app", slug: "ada/app", host: "github.com", branch: "main",
+      branches: [{ name: "p2p/test", unix: 1, subject: "A change" }] }],
+  });
+  answer("GET /api/tracker", { linked: false, signed_in: true, other: [] });
+  await expectReads(() => event("github"), ["/api/github"]);
+  const visit = requests.length;
+  await open("#settings", [plans, "/api/profile/name", "/api/reviews"]);
+  await expectReads(() => { event("tunnel"); event("catalog"); event("deps"); }, []);
+  await clock.advance(300);
+  assert.deepEqual(gets(visit).sort(), [plans, "/api/profile/name", "/api/reviews"]);
+  assert.equal($("#settings-agent").hidden, false);
+  assert.match($("#plan-auto-resume").textContent, /Turn on/);
+  await expectReads(() => $("#plan-auto-resume").click(), []);
+  assert.equal(requests.at(-1).path, "/api/plans/auto-resume");
+  assert.equal(requests.at(-1).method, "PUT");
+  await context.loadAutoResume();
+  assert.match($("#plan-auto-resume").textContent, /Turn off/);
+  const search = $("#settings-search");
+  const find = (words) => expectReads(() => {
+    search.value = words;
+    search.dispatchEvent(new Event("input"));
+  }, []);
+  await find("github");
+  assert.ok(!$("#settings-github").hidden);
+  await expectReads(() => {
+    navigate("#settings/github");
+    // Even if it beats the cold GET, the snapshot arrives without another read.
+    event("repo-accounts", { accounts: { ...accounts, state_at_ms: 1 } });
+  }, ["/api/plans/merge-freeze", "/api/lessons/pulls", "/api/deps/pulls",
+    "/api/repo-accounts", "/api/inbox/repos", branches]);
+  assert.match($("#repo-accounts").textContent, /No account yet/);
+  assert.match($("#github .branch-state").textContent, /on main/);
+  await expectReads(() => { event("github"); event("tracker"); }, ["/api/github", "/api/tracker"]);
+  assert.match($("#github .branch-state").textContent, /on main/);
+  await open("#settings/workers", ["/api/factory/agents", "/api/factory/catalog", "/api/skills"]);
+  await open("#settings/tools", ["/api/plugins", "/api/mcp", "/api/connect"]);
+  assert.match($("#tools-summary").textContent, /1 skill/);
+  await open("#settings/folders", []);
+  await open("#settings/workiq", []);
+  await open("#settings/models", []);
+  await open("#settings/peers", ["/api/invites", "/api/settings/history"]);
+  await open("#settings/inbox", ["/api/inbox/actions", "/api/inbox/assigned-work", "/api/inbox/standing-approvals"]);
+  // Both sections ask for the same stand-in before the first answer arrives.
+  await expectReads(() => {
+    navigate("#settings/data");
+    navigate("#settings/standin");
+    navigate("#settings/data");
+  }, ["/api/standin", "/api/chat/settings"]);
+  assert.match($("#setting-standin-retention-value").textContent, /30 days/);
+  await open("#settings/agent", []);
+  assert.match($("#plan-auto-resume").textContent, /Turn off/);
+
+  // Search shows matching sections together. Only the intersection starts a new read.
+  const access = $("#settings-access");
+  await find("remote access");
+  assert.ok(!access.hidden && watched.has(access));
+  const intersect = (isIntersecting) => watched.get(access).callback([{ target: access, isIntersecting }]);
+  await expectReads(() => intersect(false), []);
+  await expectReads(() => intersect(true), ["/api/tunnel", "/api/devices"]);
+  await expectReads(() => { intersect(false); intersect(true); }, []);
+  await open("#settings/access", []);
+  assert.deepEqual(readTwice(gets(visit)), []);
+  assert.deepEqual(requests.slice(visit).filter((r) => r.status !== 200).map((r) => r.path), []);
+
+  navigate("#");
+  await settle();
+  await open("#settings/data", ["/api/standin", "/api/chat/settings"]);
+  await open("#settings/folders", [plans]);
+  assert.equal(requests.at(-1).headers["If-None-Match"], etag);
+  navigate("#");
+  await settle();
+  answer(`GET ${plans}`, new Versioned(304, null, etag));
+  await open("#settings/github", [plans, "/api/plans/merge-freeze", "/api/lessons/pulls", "/api/deps/pulls",
+    "/api/repo-accounts", "/api/inbox/repos", branches]);
+  assert.equal(requests.findLast((r) => r.path === plans).headers["If-None-Match"], etag);
+  assert.equal($("#plan-merge-state").textContent, "Off");
+  assert.equal($("#plan-merge-error").textContent, "");
+
+  // A change announced while the combined GET is pending must not be swallowed by it.
+  let version = 1;
+  answer(`GET ${plans}`, () => new Versioned(200, {
+    ...body, merge: { mode: ++version === 2 ? "owner" : "auto" },
+  }, `W/"settings-${version}"`));
+  await expectReads(() => { event("limits"); event("limits"); }, [plans, plans]);
+  assert.equal($("#plan-merge-state").textContent, "On");
+
+  // Visiting the plan controls doesn't make them a permanent dependency of other sections.
+  await open("#settings/workers", ["/api/factory/agents", "/api/factory/catalog", "/api/skills"]);
+  answer("GET /api/runs?lists=true", { resuming: [], auto_resumes: [], run_links: [] });
+  await expectReads(() => event("plan-settings"), ["/api/runs?lists=true"]);
+  await open("#settings/folders", [plans]);
+
+  // A pull request arriving later still needs the deferred merge hold, even outside Settings.
+  navigate("#");
+  await settle();
+  const pull = { ...task, id: 9, plan: 10, step: "fix", status: "running", state: "running",
+    finished_ms: null, pull_request: true };
+  await expectReads(() => event("task", { task: pull }), ["/api/plans/merge-freeze"]);
+  await expectReads(() => event("task", { task: pull }), []);
+}
 
 (async () => {
   await load();
@@ -196,15 +357,7 @@ const feedTexts = () => document.querySelectorAll("#feed .sys .sys-body").map((n
   assert.match($("#task-8").textContent, /New summary/);
   assert.equal(taskReads(), 2, "merging summaries didn't reload details");
 
-  // Settings opens on Data and retention: the assigned-work handler's settings and the
-  // stand-in's, which waited for it to show, are read as it opens, each once.
-  before = requests.length;
-  navigate("#settings/data");
-  await settle(60);
-  const settings = gets(before).filter((p) => !chatCatchUp(p));
-  for (const p of ["/api/inbox/assigned-work", "/api/standin"]) {
-    assert.equal(settings.filter((s) => s === p).length, 1, `${p} is read once as Settings opens: ${settings.join(", ")}`);
-  }
+  await settingsReads();
 
   assert.deepEqual(pageErrors.map(String), []);
   console.log(`ok: ${start.length} reads at start, each once`);

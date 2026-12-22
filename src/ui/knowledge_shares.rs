@@ -146,11 +146,8 @@ pub(super) async fn answer(
 }
 
 /// The delegated knowledge approvals setting: `{"enabled"}`.
-pub(super) async fn delegate_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(
-        json!({ "enabled": profile.config.delegate_knowledge }),
-    ))
+pub(super) fn delegate_setting(profile: &crate::Profile) -> Value {
+    json!({ "enabled": profile.config.delegate_knowledge })
 }
 
 #[derive(Deserialize)]

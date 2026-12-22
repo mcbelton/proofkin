@@ -23,6 +23,14 @@
       ]
     },
     {
+      "id": "UI-SETTINGS-SECTION-READS",
+      "area": "web ui",
+      "claim": "Settings reads only the addressed section, starting with This agent at #settings. Search results load as their sections scroll into view. Navigating between sections shares pending and completed reads, including skills, history and stand-in settings. The plan settings and limits use one GET with ETag revalidation on later visits, and saving automatic resume through its own endpoint updates the cached value. A change during a pending read is not lost. Hidden plan controls wait for their section or a task that needs them, and redrawing unchanged GitHub rows doesn't reread branch status, accounts or Inbox preferences (#3536).",
+      "tests": [
+        "ui::the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages"
+      ]
+    },
+    {
       "id": "UI-STATE-TRIMMED",
       "area": "web ui",
       "claim": "GET /api/state carries the activity feed's newest page (30 items), oldest first, with feed_page giving the feed's version, total, limit and the cursor to the items before it, which GET /api/feed walks to the first item; it no longer carries each machine's history or the agent's clock, which the peers event brings. The feed's Show more, at its top, reads the page before the newest once and puts it above.",

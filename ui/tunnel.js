@@ -62,7 +62,9 @@ async function loadTunnel(refresh = false) {
 
 /// The agent said the tunnel changed (hosted, stopped, checked).
 function onTunnelEvent() {
-  if (!tunnelState.busy && !tunnelState.remote) loadTunnel();
+  if (tunnelState.busy || tunnelState.remote) return;
+  if (typeof settingsPage !== "undefined") settingRead("tunnel", loadTunnel);
+  else loadTunnel();
 }
 
 /// The card's state in a few words, for the Settings page; null until it is known.

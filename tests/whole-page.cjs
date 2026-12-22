@@ -7,7 +7,8 @@
 // <form method="dialog"> closes its dialog instead), which `navigations` records.
 //
 // The agent is `answer(key, value)`: each request the page sends is in `requests`, with what
-// its answer's body weighs (`bytes`, 0 for a 304) and its status. serveFrom() sends the others
+// its answer's body weighs (`bytes`, 0 for a 304), its status and the real performance.now()
+// when the body arrived (`answeredAt`), even on the virtual clock. serveFrom() sends the others
 // to a real agent instead, and idle() waits for its answers. Its timers run on the real
 // clock, and its intervals are only recorded in `intervals`, unless the test calls
 // useVirtualClock() before load(): then they all run on a clock that advance() moves.
@@ -418,7 +419,7 @@ function response(status, value, etag = null) {
 async function fetch(url, options = {}) {
   const sent = { method: (options.method ?? "GET").toUpperCase(), path: String(url), status: null, bytes: 0 };
   const res = await answerOf(url, options, sent);
-  Object.assign(sent, { status: res.status, bytes: res.bytes });
+  Object.assign(sent, { status: res.status, bytes: res.bytes, answeredAt: performance.now() });
   return res;
 }
 async function answerOf(url, options, record) {

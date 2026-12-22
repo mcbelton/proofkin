@@ -49,8 +49,8 @@ function field(label, control, hint) {
  * waits for the newest instead, so whoever awaits it still sees the lists drawn. */
 let toolsLoad = null;
 
-async function loadTools() {
-  const load = Promise.all([api("/api/plugins"), api("/api/mcp"), api("/api/skills")]).then(
+async function loadTools(skills = api("/api/skills")) {
+  const load = Promise.all([api("/api/plugins"), api("/api/mcp"), skills]).then(
     (lists) => (load === toolsLoad ? showTools(...lists) : toolsLoad),
     (err) => {
       if (load === toolsLoad) throw err;

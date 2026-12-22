@@ -79,8 +79,7 @@ pub(super) fn tracker_cache(profile: &Profile) -> Cached<TrackerFound> {
     })
 }
 
-/// Tells the open pages to load the GitHub or the Tracker card again when what its slow work
-/// found changes: a `github` or a `tracker` event.
+/// Tells open pages which cards to load again when what their slow work found changes.
 pub(super) fn wire(s: &AppState) {
     let event = |kind: &'static str| {
         let weak = Arc::downgrade(s);
@@ -92,6 +91,17 @@ pub(super) fn wire(s: &AppState) {
     };
     s.github_state.on_change(event("github"));
     s.tracker_state.on_change(event("tracker"));
+    // Deliver the changed snapshot itself. In particular, a cold Settings visit shouldn't
+    // need a second GET once its first background account check finishes.
+    let weak = Arc::downgrade(s);
+    s.repo_accounts.on_change(move || {
+        if let Some(s) = weak.upgrade() {
+            let accounts = match repo_settings::answer(s.repo_accounts.peek()) {
+                Ok(Json(value)) | Err((_, Json(value))) => value,
+            };
+            s.send(json!({ "type": "repo-accounts", "accounts": accounts }));
+        }
+    });
 }
 
 /// Works `GET /api/github`'s state out again after an action changed it, such as deleting a
@@ -348,6 +358,7 @@ fn report_flow(s: &Shared, flow: &crate::gh_auth::Flow) {
     if matches!(flow.state, State::Done { .. }) {
         s.github_state.changed();
         s.tracker_state.changed();
+        s.repo_accounts.changed();
     }
     s.system(level, text);
     if let Some(note) = &flow.note {
@@ -615,6 +626,7 @@ pub(super) async fn link_tracker(
             s.system("info", format!("{work} are tracked {}", prepared.place()));
         }
     }
+    s.repo_accounts.changed();
     tracker_changed(&s).await;
     Ok(Json(json!({
         "linked": Slot::Main.path(&profile).is_file() || Slot::Main.boards_path(&profile).is_file(),
@@ -643,6 +655,7 @@ pub(super) async fn unlink_tracker(
             "its issues stay on GitHub"
         };
         s.system("info", format!("The {which} tracker was unlinked ({left})"));
+        s.repo_accounts.changed();
         tracker_changed(&s).await;
     }
     Ok(Json(json!({ "linked": false })))

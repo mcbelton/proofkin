@@ -1644,8 +1644,8 @@ function taskNode(t, planGoing = false) {
   const mergeHeld = mergeOpen ? t.paused?.merge : null;
   const allHeld = mergeOpen ? state.mergeFreeze : null;
   // Whether every merge is held is read as an open pull request step's card first asks (#3182).
-  if (mergeOpen && state.mergeFreeze === undefined && typeof settingWanted === "function") {
-    settingWanted("merge-freeze", loadMergeFreezeSetting);
+  if (mergeOpen && typeof settingWanted === "function") {
+    settingWanted("merge-freeze", loadMergeFreezeSetting, state.mergeFreeze);
   }
   const mergeGoing = mergeOpen && planGoing && ["running", "waiting"].includes(t.status);
   if (mergeHeld) {

@@ -323,21 +323,37 @@ async function loadState() {
   }
 }
 
-/** The agent's settings, each as settingRead reads it: once a page of them shows (#3182). */
-function readSettings() {
+/** The reads shared by Settings, Get started and live updates. */
+function settingReaders() {
   const reads = {
-    "auto-resume": loadAutoResume, delegate: loadDelegateSetting, merge: loadMergeSetting,
-    "merge-queue": loadMergeQueueSetting, "merge-freeze": loadMergeFreezeSetting, lessons: loadLessonsPulls,
-    deps: loadDepsPulls, "cancel-ci": loadCancelCiSetting, checks: loadChecksSetting, upgrades: loadUpgradeSettings,
-    "keep-awake": loadKeepAwake, limits: loadAgentLimits, reviews: loadPeerReviews, tools: loadTools,
-    connect: loadConnect, factory: loadFactory, invites: loadInvites, "chat-settings": loadChatSettings,
+    plans: loadPlanSettings, "merge-freeze": loadMergeFreezeSetting, lessons: loadLessonsPulls,
+    deps: loadDepsPulls, reviews: loadPeerReviews, invites: loadInvites, "chat-settings": loadChatSettings,
+    skills: loadSkills, accounts: loadRepoAccounts, branches: loadGithubBranches,
   };
+  if (typeof loadTools === "function") reads.tools = loadTools;
+  if (typeof loadConnect === "function") reads.connect = loadConnect;
+  if (typeof loadFactory === "function") reads.factory = loadFactory;
   if (typeof loadFactoryCatalog === "function") reads.catalog = loadFactoryCatalog;
-  if (typeof loadStandin === "function") reads.standin = loadStandin;
+  if (typeof loadStandinInfo === "function") reads.standin = loadStandinInfo;
+  if (typeof loadStandinLog === "function") reads["standin-log"] = loadStandinLog;
   if (typeof loadOwnerName === "function") reads["owner-name"] = loadOwnerName;
+  if (typeof loadInboxRepos === "function") reads["inbox-repos"] = loadInboxRepos;
+  if (typeof loadInboxHandlers === "function") reads.handlers = loadInboxHandlers;
   if (typeof loadInboxAssigned === "function") reads["inbox-assigned"] = loadInboxAssigned;
+  if (typeof loadInboxStanding === "function") reads.standing = loadInboxStanding;
   if (typeof loadTunnel === "function") reads.tunnel = loadTunnel;
-  return Promise.all(Object.entries(reads).map(([key, read]) => settingRead(key, read)));
+  if (typeof loadDevices === "function") reads.devices = loadDevices;
+  if (typeof loadSettingsHistory === "function") reads.history = loadSettingsHistory;
+  return reads;
+}
+
+/** On a fresh state, refresh settings already in use and arm Get started's reads. A direct
+ * Settings address waits for this first state before drawing the section. */
+function readSettings() {
+  const reads = settingReaders();
+  const pending = Object.entries(reads).map(([key, read]) => settingRead(key, read));
+  if (typeof settingsPage !== "undefined" && settingsPage.route.open) settingsShow();
+  return Promise.all(pending);
 }
 
 /** The audit log, read as the evidence runs above it come into view (#3182): its own section
@@ -352,12 +368,12 @@ function liveOps() {
 }
 
 /** The skills and agents (state.skills, state.agents), read once what draws them shows (#3182):
- * the Skills list in view, the plan composer's options, the plan editor, or Settings (the
- * factory's agents). Null while the read waits. */
+ * the Skills list in view, the plan composer's options or the plan editor. Settings shares its
+ * own read between the factory and tools. Null while the read waits. */
 function liveSkills() {
   const places = [
     ["skills", $("#skills-box"), true], ["skills-plan", $("#playbook-opts")],
-    ["skills-editor", $("#plan-editor-page")], ["skills-settings", $("#settings")],
+    ["skills-editor", $("#plan-editor-page")],
   ];
   const read = () => {
     for (const [key] of places) listReads().delete(key);
@@ -395,7 +411,7 @@ let heldEvents = [];
 let snapshotSeq;
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
-const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive"]);
+const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
   if (STATE_EVENTS.has(msg.type) || (msg.collection === "inbox" && msg.inbox_counts)) {
@@ -610,6 +626,7 @@ function refreshSlowPanels() {
   if (sectionShows($("#machine-invites"))) loadInvites();
   onGithubEvent();
   onTrackerEvent();
+  settingRead("accounts", loadRepoAccounts);
   if (typeof loadTunnel === "function") settingRead("tunnel", loadTunnel);
   rereadUnversioned();
 }
@@ -647,28 +664,24 @@ function applyEvent(msg) {
   }
   else if (msg.type === "schedules") Promise.resolve(liveSchedules()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
-  // The settings follow their events once read (settingRead): before, they wait for a page of
-  // them to show (#3182).
-  else if (msg.type === "limits") settingRead("limits", loadAgentLimits);
-  else if (msg.type === "plan-settings") {
-    settingRead("auto-resume", loadAutoResume);
+  else if (msg.type === "limits" || msg.type === "plan-settings") {
+    // A combined request already on its way can predate this change.
+    if (planSnapshot.pending) planSnapshot.changed = true;
+    else settingRead("plans", loadPlanSettings);
+    if (msg.type === "limits") return;
     // Pending automatic resumes follow the owner's setting.
     if (!liveHold({ part: "runs", count: 1 })) liveRuns({ lists: true }).catch((err) => toast(err.message, "error"));
-    settingRead("delegate", loadDelegateSetting);
-    settingRead("merge", loadMergeSetting);
-    settingRead("merge-queue", loadMergeQueueSetting);
     settingRead("merge-freeze", loadMergeFreezeSetting);
     settingRead("lessons", loadLessonsPulls);
-    settingRead("cancel-ci", loadCancelCiSetting);
-    settingRead("checks", loadChecksSetting);
-    settingRead("upgrades", loadUpgradeSettings);
   }
   else if (msg.type === "tools") {
+    if (typeof settingsPage !== "undefined") settingsPage.reads.delete("skills");
     Promise.resolve(settingRead("tools", loadTools)).catch((err) => toast(err.message, "error"));
     // A folder or the reviews this agent does for peers changed (#1127).
     settingRead("reviews", loadPeerReviews);
     // Skills and agents changed: a plan naming them is checked again.
-    Promise.resolve(liveSkills()).then((read) => read !== null && schedulePlanCheck()).catch(() => {});
+    const skills = typeof settingsUses === "function" && settingsUses("skills") ? settingsRead("skills") : liveSkills();
+    Promise.resolve(skills).then((read) => read !== null && schedulePlanCheck()).catch(() => {});
   }
   else if (msg.type === "ops") Promise.resolve(liveOps()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls);
@@ -686,6 +699,7 @@ function applyEvent(msg) {
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
   else if (msg.type === "github") onGithubEvent();
   else if (msg.type === "tracker") onTrackerEvent();
+  else if (msg.type === "repo-accounts") onRepoAccounts(msg.accounts);
   // A collection the page keeps a copy of changed (#3181): it reads what changed since.
   else if (msg.type === "collection") {
     if (msg.collection === "inbox" && msg.inbox_counts && msg.version > (keptHeard().get("inbox") ?? -1)) {
