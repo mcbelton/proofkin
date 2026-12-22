@@ -11,7 +11,10 @@
 // - a task the agent says is running moves to Running, and each progress event of it after
 //   that draws its card again, and only it: every other card in Tasks, and every element of the
 //   list but that card's, stays the same element; a card that has the focus keeps it, and the
-//   list keeps its scroll. The draw of a progress event takes at most 5 ms (its median);
+//   list keeps its scroll. The draw of a progress event takes at most 5 ms (its median) with
+//   PROOFKIN_STRICT_LOAD_BUDGET set, as CI's `latency` job runs it alone in a release build; in
+//   the suite, among other tests, at most 50 ms (#3184's long-task limit), which still catches a
+//   progress event that draws the whole list again;
 // - Show more draws the group's next page.
 // Which cards ended today and which before depends on the time of day the fixture was written
 // at: the test picks its task from the fixture's data, not the cards drawn, and checks nothing
@@ -23,7 +26,8 @@ const { $, EventSource, context, document, idle, load, pageErrors, serveFrom, to
   require("./whole-page.cjs");
 
 const MAX_ELEMENTS = 5000;
-const MAX_DRAW_MS = 5;
+const STRICT = Boolean(process.env.PROOFKIN_STRICT_LOAD_BUDGET);
+const MAX_DRAW_MS = STRICT ? 5 : 50;
 const PROGRESS_EVENTS = 15;
 const [base, token] = process.argv.slice(2);
 assert.ok(base && token, "usage: node tests/task-rows.test.cjs BASE TOKEN");
@@ -158,11 +162,12 @@ function running(t, text) {
   }
   times.sort((a, b) => a - b);
   const median = times[Math.floor(times.length / 2)];
-  assert.ok(median <= MAX_DRAW_MS, `a progress event drawn in at most ${MAX_DRAW_MS} ms, not ${median.toFixed(2)} ms`);
+  assert.ok(median <= MAX_DRAW_MS, `a progress event drawn in at most ${MAX_DRAW_MS} ms${STRICT ? "" : " (the suite's ceiling)"}, `
+    + `not ${median.toFixed(2)} ms`);
   assert.deepEqual(toasts().filter((t) => t.includes("error")), [], "the page shows no error");
   assert.deepEqual(pageErrors.map(String), []);
   console.log(`ok: 500 tasks, ${drawn.size} cards drawn, ${elements} elements (Tasks' list ${listed}); a progress `
-    + `event drawn in ${median.toFixed(2)} ms (median of ${times.length}: ${times.map((t) => t.toFixed(2)).join(", ")})`);
+    + `event drawn in ${median.toFixed(2)} ms (budget ${MAX_DRAW_MS} ms; median of ${times.length}: ${times.map((t) => t.toFixed(2)).join(", ")})`);
   finished = true;
   process.exit(0);
 })().catch((err) => {

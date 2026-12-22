@@ -41690,7 +41690,8 @@ async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
 /// the page holds at most 5,000 elements, each Tasks group drawing a page of its cards with Show
 /// more for the rest, and a progress event of a running task draws its card again and only it:
 /// every other card and element of the list stays the same, with the focus and the scroll, in
-/// at most 5 ms (the median of 15 events; tests/task-rows.test.cjs).
+/// at most 5 ms (the median of 15 events; tests/task-rows.test.cjs) with [`STRICT_LOAD_BUDGET`]
+/// set, as CI's `latency` job runs it alone in a release build; 50 ms in the suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume() {
     let _timed = TIMED.lock().await;

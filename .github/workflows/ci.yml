@@ -515,7 +515,8 @@ jobs:
   # (PROOFKIN_STRICT_LATENCY): in the test job's run of the suite the p95 is report-only, and
   # fails only above 2 s. The web UI's first view keeps its strict load budget here too
   # (#3182): its GETs answered within 1.5 s in all, in a release build of those tests alone
-  # (PROOFKIN_STRICT_LOAD_BUDGET); in the suite they fail only above 10 s.
+  # (PROOFKIN_STRICT_LOAD_BUDGET); in the suite they fail only above 10 s. So does a Tasks
+  # progress event's draw (#3184): at most 5 ms here, 50 ms in the suite.
   latency:
     runs-on: ubuntu-latest
     # A release build from scratch, until main saves its cache, takes longer than the test job's,
@@ -582,13 +583,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      # The first view's strict load budget (#3182), its two tests one at a time, alone; each
-      # prints what it measured.
+      # The first view's strict load budget (#3182), its two tests, and a Tasks progress event's
+      # draw (#3184), one at a time, alone; each prints what it measured.
       - name: Strict first-view load budget (release build)
         env:
           PROOFKIN_STRICT_LOAD_BUDGET: "1"
         shell: bash scripts/ci_capped.sh {0}
-        run: cargo test --release --locked --test ui the_first_view_keeps_its_load_budget -- --nocapture --test-threads=1
+        run: cargo test --release --locked --test ui -- the_first_view_keeps_its_load_budget a_tasks_progress_event_redraws_only_its_card --nocapture --test-threads=1
 
   # Whether the pull request changes what the image is built from.
   changes:

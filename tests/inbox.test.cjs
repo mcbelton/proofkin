@@ -1328,7 +1328,7 @@ async function selection() {
   const stored = new Map();
   const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
   vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
-  const find = (query) => vm.runInContext(`inboxFindOnPage = ${JSON.stringify(query === null ? null : { query })}; renderInbox();`, sandbox);
+  const find = (query) => vm.runInContext(`inboxFindOnPage = ${query === null ? "null" : `{ query: ${JSON.stringify(query)}, refresh() {} }`}; renderInbox();`, sandbox);
 
   // Six like review requests in widgets (one group, folded), and the five of the other sections.
   const WIDGETS = "github.com/acme/widgets";
@@ -2081,7 +2081,7 @@ async function states() {
   assert.equal(rows().length, 4);
   assert.equal(document.activeElement, rowButton(review.id));
   // So does the find, which Clear filters clears too.
-  vm.runInContext('inboxFindOnPage = { query: "nothing like it", set(q) { this.query = q; renderInbox(); } }; renderInbox();', sandbox);
+  vm.runInContext('inboxFindOnPage = { query: "nothing like it", set(q) { this.query = q; renderInbox(); }, refresh() {} }; renderInbox();', sandbox);
   assert.equal(shown("#inbox-no-match"), true);
   await fire($("#inbox-clear-filters"), "click");
   assert.equal(vm.runInContext("inboxFindOnPage.query", sandbox), "");
@@ -2317,7 +2317,7 @@ async function serverFind() {
   const stored = new Map();
   const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
   vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
-  const find = (query) => vm.runInContext(`inboxFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); } }; renderInbox();`, sandbox);
+  const find = (query) => vm.runInContext(`inboxFindOnPage = { query: ${JSON.stringify(query)}, set(q) { this.query = q; renderInbox(); }, refresh() {} }; renderInbox();`, sandbox);
 
   // 60 requests from GitHub; two past the first page are from Teams, one of them about the
   // signing key, and one past it is the only triaged one.
