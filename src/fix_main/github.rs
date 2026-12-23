@@ -228,6 +228,30 @@ impl Github {
         Ok(runs)
     }
 
+    /// The newest run of each workflow on the latest push, not the latest *failure*
+    /// (which could be on a commit the branch has long since fixed).
+    pub(super) async fn latest_push(&self, repo: &str, branch: &str) -> Result<Vec<Run>> {
+        let listed = self
+            .get(&format!(
+                "repos/{repo}/actions/runs?branch={}&event=push&per_page=100",
+                crate::repo_account::percent_encode(branch)
+            ))
+            .await?;
+        let mut runs = listed["workflow_runs"]
+            .as_array()
+            .context("GitHub didn't list the branch's push runs")?
+            .iter()
+            .filter(|r| r["event"] == "push" && r["head_branch"] == branch)
+            .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
+            .collect::<Result<Vec<_>>>()?;
+        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+        if let Some(head) = runs.first().map(|run| run.head_sha.clone()) {
+            let mut workflows = std::collections::BTreeSet::new();
+            runs.retain(|run| run.head_sha == head && workflows.insert(run.workflow_id));
+        }
+        Ok(runs)
+    }
+
     /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them
     /// as `ahead`. A commit GitHub doesn't have (HTTP 404) comes after none.
     pub(super) async fn comes_after(&self, repo: &str, base: &str, head: &str) -> Result<bool> {

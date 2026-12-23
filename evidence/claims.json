@@ -1104,6 +1104,42 @@
       ]
     },
     {
+      "id": "PR-CI-MAIN-FAILURES",
+      "area": "plans",
+      "claim": "When open failing-main P0s or the latest push to main account for all the pull request's failing tests, its card and comment name the issue or push run and it waits without a model, push or counted CI fix. After recovery it takes the checked newer main and waits for CI. With other failures, only those are for the model and its failing-tests check.",
+      "tests": [
+        "pull_reviews::a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round",
+        "pull_reviews::a_ci_failure_on_the_latest_push_waits_for_green_main_even_without_a_p0",
+        "pull_reviews::a_ci_fix_leaves_the_open_p0s_test_to_main_and_fixes_the_other_failure",
+        "lib::pulls::ci::main_matches_whole_test_paths_and_never_hides_another_failed_check"
+      ]
+    },
+    {
+      "id": "PR-CI-COMMENT-LIMITS",
+      "area": "plans",
+      "claim": "A CI fix takes limits only from visible top-level comments since the failed head by people with push access, excluding Proofkin's own posts. It links the comments, drops protected edits before checks, and can take only the checked newer main or ask a person.",
+      "tests": [
+        "pull_reviews::a_ci_fix_drops_the_files_a_writer_protected_and_links_the_comment",
+        "pull_reviews::a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access",
+        "pull_reviews::a_ci_fix_ignores_proofkins_marked_and_fixed_comments_from_a_writer",
+        "pull_reviews::a_ci_fix_left_with_only_a_protected_edit_asks_a_person_when_main_has_not_moved",
+        "pull_reviews::a_ci_fix_asked_to_wait_for_main_pushes_only_the_checked_newer_main",
+        "pull_reviews::a_new_limit_before_a_merge_only_ci_push_stops_the_round",
+        "lib::pulls::ci::comments::a_ci_limit_matches_the_named_path_not_a_similar_file_or_a_separate_fix"
+      ]
+    },
+    {
+      "id": "PR-CI-NEWER-BASE",
+      "area": "plans",
+      "claim": "When a CI fix makes no edits, the same round can push just the checked merge of a newer base. Its comment names the base commit and the step waits for CI on the new head. With no newer base or with failing CI on that base, it pushes nothing and still asks a person.",
+      "tests": [
+        "pull_reviews::a_ci_fix_without_edits_pushes_only_the_newer_main_and_waits_for_ci",
+        "pull_reviews::a_ci_fix_without_edits_still_needs_a_person_when_main_has_not_moved",
+        "pull_reviews::a_ci_fix_with_edits_does_not_carry_a_red_main_in_its_fix_commit",
+        "pull_reviews::a_ci_fix_without_edits_does_not_push_a_newer_main_whose_ci_failed"
+      ]
+    },
+    {
       "id": "PLAN-PR-CHAIN",
       "area": "plans",
       "claim": "Features that build on each other can run in one plan in the same folder. Each pull request step opens only the work it waits for that was not covered by an earlier pull request step it waits for. The plan check rejects unordered work and pull request steps with no new work. When a work step waits for a merged pull request, it fetches again before creating its worktree and names the starting commit in progress. Its pull request contains only the new work. Closing the earlier pull request without merging fails that step and skips the steps that depend on it. The plan drafter shows how to write a chain with one pull request per feature.",

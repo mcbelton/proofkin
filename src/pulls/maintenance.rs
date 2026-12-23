@@ -112,6 +112,10 @@ pub(crate) struct RetryRound {
     /// A review round's or CI fix's work whose checks passed, from its try that a failure
     /// after them stopped, for its next try ([`KeptRound`]).
     pub(crate) kept: Option<KeptRound>,
+    /// A CI fix leaves these tests to main, without counting a round if it waits.
+    pub(crate) main: super::ci::MainFailures,
+    /// Limits on this head's CI fix, including a checked fix kept for another push.
+    pub(crate) comments: super::ci::CiComments,
     /// The folder's checks that run its whole test suite and timed out on this machine in a try
     /// of this CI fix: its later tries leave them to the pull request's CI, and run the failing
     /// tests CI named (#2246).
@@ -146,7 +150,8 @@ pub(crate) struct KeptRound {
     pub(crate) check: Option<String>,
     /// The commit that merged the base into `head` first, which `commit` builds on.
     pub(crate) merged: Option<String>,
-    /// The work's commit: none for a review round that fixed no thread.
+    /// The work's commit: none for a review round that fixed no thread or a CI round
+    /// taking only the latest base (`late`) onto `head`.
     pub(crate) commit: Option<String>,
     /// Whether GitHub has `commit`: a try pushed it.
     pub(crate) pushed: bool,
@@ -161,7 +166,7 @@ pub(crate) struct KeptRound {
     /// The development fact of `commit`, for the boss once the round pushed it (#1550): the
     /// failed check a CI fix fixed, or the threads a review round fixed. None without a commit.
     pub(crate) fact: Option<crate::repo_lessons::Observed>,
-    /// What merging the latest base into `commit` right before its push did (#2804), once a
+    /// What merging the latest base into `commit` or `head` before its push did (#2804), once a
     /// try did it: a later try pushes the same.
     pub(crate) late: Option<LateMerge>,
 }

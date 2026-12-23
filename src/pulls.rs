@@ -1858,6 +1858,10 @@ pub trait PullRequests: Send + Sync {
         bail!("this agent doesn't resolve pull request reviews")
     }
 
+    async fn reopen_review(&self, _share: &str, _thread: &str) -> Result<()> {
+        bail!("this agent doesn't reopen pull request reviews")
+    }
+
     /// The linked clone and the account that fetched and pushed the pull request's work.
     async fn merge_repository(&self, _share: &str) -> Result<(Repo, GithubCredentials)> {
         bail!("this agent doesn't update pull requests")
@@ -2610,7 +2614,9 @@ impl PullRequests for ProfilePulls {
             return Ok(Some(threads));
         }
         let (repo, creds) = self.linked(share).await?;
-        Ok(Some(reviews::read(&repo.slug, &creds, id, history).await?))
+        Ok(Some(
+            reviews::read_threads(&repo.slug, &creds, id, history, true).await?,
+        ))
     }
 
     /// On Azure Repos, the blocking build validation that failed: its pull requests aren't
@@ -2793,6 +2799,11 @@ impl PullRequests for ProfilePulls {
         }
         let (_, creds) = self.linked(share).await?;
         reviews::resolve(&crate::tracker::GhApi::new(creds), thread).await
+    }
+
+    async fn reopen_review(&self, share: &str, thread: &str) -> Result<()> {
+        let (_, creds) = self.linked(share).await?;
+        reviews::unresolve(&crate::tracker::GhApi::new(creds), thread).await
     }
 
     async fn merge_repository(&self, share: &str) -> Result<(Repo, GithubCredentials)> {

@@ -363,6 +363,12 @@ if (args[0] === "run") {
     process.exit(0);
   }
   // The failed job is 713, or the one `state.failedJob` names (as its re-run does).
+  if (args.includes("812")) {
+    assert.deepEqual(args, ["run", "view", ...repo, "--job", "812", "--log-failed"]);
+    record({ op: "PushJobLog", variables: { job: 812 } });
+    console.log(state.pushJobLog);
+    process.exit(0);
+  }
   const job = state.failedJob ?? "713";
   assert.deepEqual(args, ["run", "view", ...repo, "--job", job, "--log-failed"]);
   assert.equal(head(), state.checkHead);
@@ -436,6 +442,13 @@ if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   record({ op: boss ? "BossRequestCopilot" : "RequestCopilot", variables: { head: head(), code } });
   fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
   process.exit(code >= 400 ? 1 : 0);
+}
+if (args.includes("repos/acme/app/issues?labels=P0&state=open&per_page=100")) {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  record({ op: "OpenP0", variables: {} });
+  console.log(JSON.stringify(state.p0 ?? []));
+  process.exit(0);
 }
 // The labels a pull request step adds to the pull request it opened (#1646), with the account
 // of the step's agent: GitHub answers with the labels the pull request has.
@@ -678,6 +691,22 @@ if (checkRunEndpoint) {
 // Run 42, of the failed job, is on its first attempt until the step re-runs its failed jobs.
 // The boss lists them too, to tell which workflow each check run on a head is from (#1646).
 const runsEndpoint = args.find((arg) => arg.startsWith("repos/acme/app/actions/runs")) ?? "";
+if (runsEndpoint === "repos/acme/app/actions/runs?branch=main&event=push&per_page=100") {
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  const runs = (state.runs ?? []).filter((r) => r.event === "push" && r.head_branch === "main");
+  record({ op: "PushRuns", variables: {} });
+  console.log(JSON.stringify({ total_count: runs.length, workflow_runs: runs }));
+  process.exit(0);
+}
+if (runsEndpoint === "repos/acme/app/actions/runs/123/jobs?filter=latest&per_page=100") {
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  console.log(JSON.stringify({ total_count: 2, jobs: [
+    { id: 811, name: "fmt", conclusion: "success" },
+    { id: 812, name: "test", conclusion: "failure" },
+  ] }));
+  process.exit(0);
+}
 const runsMatch = runsEndpoint.match(
   /^repos[/]acme[/]app[/]actions[/]runs(?:[?](.*)|[/](\d+)(?:[/](cancel|rerun-failed-jobs))?)$/);
 if (runsMatch) {
@@ -1097,6 +1126,24 @@ switch (op) {
   case "ReviewThreadComments":
     data({ node: { comments: page(comments(known(variables.id))) } });
     break;
+  case "CiFixComments": {
+    assert.equal(variables.id, "PR_7");
+    assert.ok(query.includes("comments(first: 100, after: $after)"));
+    assert.ok(query.includes("author { login __typename } editor { login __typename } body createdAt isMinimized url"));
+    const oid = head();
+    const committedDate = "2026-12-23T00:43:00Z";
+    const conversation = state.beforePush && prior.some((c) => c.op === "CiFixComments")
+      ? state.beforePush : state.conversation;
+    data({ node: {
+      headRefOid: oid, commits: { nodes: [{ commit: { oid, committedDate } }] },
+      comments: page((conversation ?? []).map((comment, i) => ({
+        createdAt: "2026-12-23T00:44:00Z", isMinimized: false,
+        url: `https://github.com/acme/app/pull/7#issuecomment-${7973823248 + i}`,
+        ...comment,
+      }))),
+    } });
+    break;
+  }
   case "ReviewRoundComments":
     assert.equal(variables.id, "PR_7");
     data({ node: { comments: page([
@@ -1128,7 +1175,6 @@ switch (op) {
     data({ resolveReviewThread: { thread: { isResolved: true } } });
     break;
   case "UnresolveReviewThread":
-    assert.ok(boss);
     assert.ok(query.includes("unresolveReviewThread"));
     assert.ok(known(variables.id));
     assert.ok(resolvedNow(known(variables.id)));

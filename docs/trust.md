@@ -36,6 +36,18 @@ section is the source.
   tags are escaped ([what tasks may do](security-model.md#what-tasks-may-do)). The code is
   [`src/boundary.rs`](../src/boundary.rs), as the stand-in's page names it
   ([components and data flow](stand-in.md#components-and-data-flow)).
+- **Limits on a CI fix** ([#3605](https://github.com/mcbelton/proofkin/issues/3605),
+  [#1213](https://github.com/mcbelton/proofkin/issues/1213)). Anyone can comment on a
+  public pull request. As for [Fix main first](fix-main-first.md), Proofkin asks GitHub
+  who can push (write, maintain or admin). Only those people's visible top-level comments
+  since the failed head's commit time can give the [CI fix](pull-request-steps.md)
+  limits. A named editor must also have push access. It omits other accounts'
+  comments, bots, quoted lines and Proofkin's own
+  marked or standard messages, even when posted by the owner's account. The model
+  sees the writers' words inside the envelope. The rule outside it only lets them
+  narrow this fix, never expand the task, grant access or waive checks. The worker
+  drops protected edits before verification and rechecks the limits before pushing.
+  Review threads and CI logs stay data.
 - **Review comments on lessons pull requests.** They are untrusted text like any pull request
   review comment, and never instructions: on a public repository anyone can comment, and
   lessons steer every later task. The worker the boss assigns to repair a lessons pull request

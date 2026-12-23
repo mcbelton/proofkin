@@ -229,6 +229,23 @@ still open once that plan has ended, it gets a plan of its own.
 If a draft or a start fails (no model signed in, a plan that doesn't check out), the feed says
 why once, and the boss tries again 30 minutes later.
 
+## What pull requests leave to main
+
+Before a [CI fix](pull-request-steps.md) runs a model on a pull request into the default
+branch, the folder's agent checks the **Failing tests** lists on the repository's open
+`P0` issues about that branch ([#3643](https://github.com/mcbelton/proofkin/issues/3643)).
+It reads GitHub directly, so it can see a break another agent took, even during triage.
+It ignores issues labeled `flaky` and unrelated urgent work. It also checks the failed
+jobs of the latest push to that branch, even when no issue has opened yet. A pull
+request that closes the break's issue can fix it itself.
+
+If every failure is a test listed there, the card and a pull request comment name the
+issue or push run and say the step is waiting for main's fix. It spends no CI round.
+Once the matching issues close and no run on the latest push is pending or failing,
+the step takes the newer main and lets CI run again. If only some tests match,
+the model gets the other failures to fix and is told to leave the matching tests to main.
+This is separate from the merge hold, which starts only after the triage finds a real break.
+
 ## The merge hold
 
 While a real break's issue is open in a repository (a `P0` issue the triage found real: a

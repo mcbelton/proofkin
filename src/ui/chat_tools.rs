@@ -140,8 +140,9 @@ impl Reach for LiveReach {
             Host::Github => {
                 let api = crate::tracker::GhApi::new(profile.github()?);
                 let endpoint = format!("repos/{}/issues/{}/comments", pull.repo, pull.number);
+                let body = format!("{text}\n\n<!-- proofkin-chat-comment -->");
                 let posted = api
-                    .rest("POST", &endpoint, Some(&json!({ "body": text })))
+                    .rest("POST", &endpoint, Some(&json!({ "body": body })))
                     .await?;
                 Ok(posted["html_url"].as_str().map(str::to_owned))
             }

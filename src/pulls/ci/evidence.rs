@@ -305,7 +305,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::pulls::ci::claims_fix_prompt;
+    use crate::pulls::ci::{CiComments, claims_fix_prompt};
 
     /// `lines` of the claims gate's output as `gh run view --log-failed` gives them: each after
     /// its job's and step's names and the time CI printed it at.
@@ -432,7 +432,8 @@ mod tests {
             )
         );
         let (check, read) = &failures[0];
-        let prompt = claims_fix_prompt(&[(check, read, &[][..])], &fix, "", true, true);
+        let comments = CiComments::default();
+        let prompt = claims_fix_prompt(&[(check, read, &[][..])], &fix, "", &comments, true, true);
         let (instructions, data) = prompt
             .split_once("<external_content source=\"CI claims gate\">\n")
             .expect("what the gate found, as data");
@@ -536,7 +537,9 @@ mod tests {
              `evidence/claims.json`\n"
         );
         let (check, read) = &failures[0];
-        let prompt = claims_fix_prompt(&[(check, read, &[][..])], &fix, "", false, false);
+        let comments = CiComments::default();
+        let prompt =
+            claims_fix_prompt(&[(check, read, &[][..])], &fix, "", &comments, false, false);
         assert!(
             prompt.contains(
                 "\n\nCI's claims gate stopped at the claims' ids, before it ran any test: each \

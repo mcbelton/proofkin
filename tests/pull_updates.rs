@@ -803,6 +803,13 @@ fn reply_with_review(gh: &Path, base: &str, head: &str) {
 
 fn reply_with_checks(gh: &Path, base: &str, head: &str, rollup: &str) {
     let mut answer = pull_reply("OPEN", "MERGEABLE", base, head);
+    answer["data"]["node"]["headRefOid"] = json!(head);
+    answer["data"]["node"]["commits"] = json!({"nodes": [{"commit": {
+        "oid": head, "committedDate": "2026-12-23T00:43:00Z"
+    }}]});
+    answer["data"]["node"]["comments"] = json!({
+        "nodes": [], "pageInfo": {"hasNextPage": false}
+    });
     let repo = &mut answer["data"]["repository"];
     let url = repo["pullRequests"]["nodes"][0]["url"].as_str().unwrap();
     let (repo_url, _) = url.split_once("/pull/").unwrap();

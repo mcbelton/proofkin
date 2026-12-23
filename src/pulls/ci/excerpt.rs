@@ -357,7 +357,7 @@ fn note(failure: &Failure) -> String {
 
 /// A log line's own text, trimmed, without its colors or what CI puts before it: GitHub's
 /// job and step and an Azure Pipelines task's name (each before a tab), and the time.
-fn own_text(line: &str) -> String {
+pub(super) fn own_text(line: &str) -> String {
     let plain = without_colors(line);
     let line = plain.trim_start_matches('\u{feff}');
     let mut rest = line;

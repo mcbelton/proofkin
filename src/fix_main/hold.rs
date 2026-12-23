@@ -24,7 +24,7 @@ pub fn held_words(issue: u64) -> String {
 }
 
 /// Whether issue reference `reference` (`owner/repo#N`) names issue `number` of `slug`.
-fn names(reference: &str, slug: &str, number: u64) -> bool {
+pub(super) fn names(reference: &str, slug: &str, number: u64) -> bool {
     reference
         .rsplit_once('#')
         .is_some_and(|(repo, n)| repo.eq_ignore_ascii_case(slug) && n.parse() == Ok(number))

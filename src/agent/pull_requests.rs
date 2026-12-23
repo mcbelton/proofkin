@@ -749,6 +749,7 @@ impl Inner {
                     &share,
                     &opened,
                     ask,
+                    &task.issues,
                     &signed,
                     head,
                     &reviewing,
@@ -943,6 +944,7 @@ impl Inner {
                 Some(&base),
                 &on,
                 None,
+                None,
                 pulls.maintenance_check_timeout(),
                 false,
             ))
@@ -1033,6 +1035,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         ask: &PullRequestAsk,
+        closes: &[String],
         signed: &Evidence,
         mut head: String,
         reviewing: &[&str],
@@ -1499,6 +1502,21 @@ impl Inner {
                 // Rounds act only on comments from those the requester and the folder's owner
                 // chose; a person acts on the rest (#1213).
                 if !ask.comments_off {
+                    match rounds.reopen_disputes(snapshot, pulls, &share.name).await {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            poll_after = Duration::ZERO;
+                            continue;
+                        }
+                        Err(error) => {
+                            let note = crate::redact::redact(&format!(
+                                "{error:#}; the step tries again on its next pass"
+                            ))
+                            .0;
+                            report(&mut last_wait, &note, Waiting::Github);
+                            continue;
+                        }
+                    }
                     let asked = plan_reviewers
                         .iter()
                         .map(String::as_str)
@@ -1804,6 +1822,7 @@ impl Inner {
                             opened,
                             tip,
                             now.base.as_deref(),
+                            closes,
                             &ask.commit,
                             signed,
                             &queued,
@@ -1861,7 +1880,9 @@ impl Inner {
                         }
                         let needs_person = retry.needs_person;
                         let stopped = retry.stops_exhausted();
-                        rounds.end_ci(&head, stopped);
+                        if !retry.main.waiting() {
+                            rounds.end_ci(&head, stopped);
+                        }
                         if needs_person {
                             ci_needs_person = Some(rounds.ci_person_wait(&head, &fixing));
                         }
@@ -3221,6 +3242,7 @@ impl Inner {
                 base,
                 &commit,
                 kept.late.take(),
+                None,
                 pulls.maintenance_check_timeout(),
                 true,
             ))
