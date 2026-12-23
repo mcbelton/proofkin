@@ -13,6 +13,11 @@
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
+// The page's time zone is one where it is midday now: Tasks folds away what ended before local
+// midnight, and the fixture's tasks ended over the last hours, so just after midnight no done
+// task's card would be drawn. (Etc/GMT-5 is five hours ahead of UTC.)
+const hoursAhead = 12 - new Date().getUTCHours();
+process.env.TZ = `Etc/GMT${hoursAhead > 0 ? "-" : "+"}${Math.abs(hoursAhead)}`;
 const { $, EventSource, context, idle, load, navigate, pageErrors, requests, serveFrom, toasts, useVirtualClock } =
   require("./whole-page.cjs");
 
