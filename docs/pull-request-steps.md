@@ -716,13 +716,15 @@ ship after ok pr @alice:shop
   ([the checks a label starts](#labeled-checks)). A cancelled check run isn't a failure: it
   gets no CI-fix round ([cancelled checks](cancelled-checks.md)).
   **Limits in the conversation** ([#3605](https://github.com/mcbelton/proofkin/issues/3605)).
-  On GitHub the round reads visible top-level comments posted since the failed head's
-  commit time by people who can push. It skips Proofkin's own comments, even from the
+  On GitHub the round reads the pull request's visible top-level comments by people who
+  can push. It skips Proofkin's own comments, even from the
   same account, and ignores quoted lines. These are
   [limits, not extra permission](trust.md#untrusted-text).
   Name the path, for example *Please don't change `tests/load-budget.test.cjs`* or
   *Leave `README.md` alone*. The round restores protected files before checking the
-  remaining edits. *Wait for main* holds the whole fix. In that case, or if no edits
+  remaining edits. A file request holds for every later CI fix too: to lift it, edit,
+  hide or delete the comment. *Wait for main* holds the whole fix, but only when posted
+  since the failed head's commit time: the next push ends it. In that case, or if no edits
   remain after a file request, the round takes just the checked newer main as below.
   If it can't, it says *CI needs a person: a comment asks to wait for main*. Its
   comment links the comments it followed. If the limits change before the push,

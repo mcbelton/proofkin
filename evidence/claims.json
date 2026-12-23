@@ -1117,7 +1117,7 @@
     {
       "id": "PR-CI-COMMENT-LIMITS",
       "area": "plans",
-      "claim": "A CI fix takes limits only from visible top-level comments since the failed head by people with push access, excluding Proofkin's own posts. It links the comments, drops protected edits before checks, and can take only the checked newer main or ask a person.",
+      "claim": "A CI fix takes limits only from visible top-level comments by people with push access, excluding Proofkin's own posts. It links the comments, drops protected edits before checks, and can take only the checked newer main or ask a person.",
       "tests": [
         "pull_reviews::a_ci_fix_drops_the_files_a_writer_protected_and_links_the_comment",
         "pull_reviews::a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access",

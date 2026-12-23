@@ -40,8 +40,10 @@ section is the source.
   [#1213](https://github.com/mcbelton/proofkin/issues/1213)). Anyone can comment on a
   public pull request. As for [Fix main first](fix-main-first.md), Proofkin asks GitHub
   who can push (write, maintain or admin). Only those people's visible top-level comments
-  since the failed head's commit time can give the [CI fix](pull-request-steps.md)
-  limits. A named editor must also have push access. It omits other accounts'
+  can give the [CI fix](pull-request-steps.md) limits. A limit on files holds for every
+  later CI fix of the pull request while its comment is visible. A request to wait for
+  main counts only when posted since the failed head's commit time, so the next push
+  ends it. A named editor must also have push access. It omits other accounts'
   comments, bots, quoted lines and Proofkin's own
   marked or standard messages, even when posted by the owner's account. The model
   sees the writers' words inside the envelope. The rule outside it only lets them

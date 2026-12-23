@@ -10524,6 +10524,36 @@ fn a_ci_fix_drops_the_files_a_writer_protected_and_links_the_comment() {
 }
 
 #[test]
+fn a_file_limit_a_ci_fix_kept_to_still_holds_after_its_push() {
+    with_fake_gh(
+        "a_file_limit_a_ci_fix_kept_to_still_holds_after_its_push",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::ManyCiFiles, Vec::new()).await;
+            f.fail_ci_here();
+            f.state["conversation"] = json!([ci_instruction("writer", LEAVE_README)]);
+            let run = f.start();
+            wait_for("the first CI fix comment", || f.ci_comments().len() == 1).await;
+            let first = f.head();
+            assert_ne!(first, f.signed);
+            // The push that kept to the limit is newer than the comment.
+            f.state["committedDate"] = json!("2026-12-23T00:45:00Z");
+            f.fail_ci_here();
+            wait_for("the second CI fix comment", || f.ci_comments().len() == 2).await;
+            // This round's model edits only README.md, so nothing is left to push.
+            let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 2);
+            assert!(prompts[1].contains(LEAVE_README));
+            assert_eq!(f.head(), first);
+            let comment = &f.ci_comments()[1];
+            assert!(comment.starts_with("CI needs a person:"), "{comment}");
+            assert!(comment.contains("#issuecomment-7973823248"), "{comment}");
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access() {
     with_fake_gh(
         "a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access",

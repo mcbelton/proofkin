@@ -1131,7 +1131,7 @@ switch (op) {
     assert.ok(query.includes("comments(first: 100, after: $after)"));
     assert.ok(query.includes("author { login __typename } editor { login __typename } body createdAt isMinimized url"));
     const oid = head();
-    const committedDate = "2026-12-23T00:43:00Z";
+    const committedDate = state.committedDate ?? "2026-12-23T00:43:00Z";
     const conversation = state.beforePush && prior.some((c) => c.op === "CiFixComments")
       ? state.beforePush : state.conversation;
     data({ node: {

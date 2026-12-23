@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-LIMITS-OUTLAST-PUSH",
+      "area": "pull-requests",
+      "claim": "A writer's request to leave a file alone holds for every later CI fix of the pull request while the comment is visible, also after the push of a fix that kept to it (#3605). A request to wait for main counts only when posted since the failed head's commit time, so the next push ends it.",
+      "tests": [
+        "pull_reviews::a_file_limit_a_ci_fix_kept_to_still_holds_after_its_push",
+        "lib::pulls::ci::comments::a_push_ends_a_request_to_wait_for_main_but_not_the_file_limit_beside_it"
+      ]
+    }
+  ]
+}
