@@ -30,6 +30,7 @@ pub const DIR: &str = ".proofkin/skills";
 pub const SINCE: &str = "0.56.1";
 /// The most of all of a repository's skills that goes into a prompt, in bytes.
 const MAX_TOTAL_BYTES: usize = 128 * 1024;
+const TOO_BIG: &str = "it is over 64 KB; skills go into prompts, keep them short";
 /// Why a skill that would go over [`MAX_TOTAL_BYTES`] is left out.
 const TOO_MUCH: &str = "the repository's skills would be over 128 KB in all";
 /// What the signed output says of a repository skill the requester's skill overrides,
@@ -136,16 +137,15 @@ fn read(path: &Path) -> Result<(String, String)> {
     if !meta.is_file() {
         bail!("it isn't a file (links aren't followed)");
     }
-    // Measured as stored, with LF line endings: a Windows checkout's CRLF don't count, so a
-    // skill that lessons pull requests keep under 64 KB is never left out on Windows alone.
-    // CRLF at most double a file, so one over twice the limit is too big either way.
+    // Checking out LF as CRLF can at most double the file's size.
     if meta.len() > 2 * MAX_SKILL_BYTES {
-        bail!("it is over 64 KB; skills go into prompts, keep them short");
+        bail!(TOO_BIG);
     }
+    // Count LF as the lessons flow does, but keep the checkout's body for the prompt and hash.
     let bytes = std::fs::read(path).context("reading it")?;
     let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count() as u64;
     if bytes.len() as u64 - crlf > MAX_SKILL_BYTES {
-        bail!("it is over 64 KB; skills go into prompts, keep them short");
+        bail!(TOO_BIG);
     }
     let text = String::from_utf8(bytes).context("reading it")?;
     let text = text.trim_start_matches('\u{feff}');
@@ -240,6 +240,28 @@ mod tests {
         let path = root.join(DIR).join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn repository_skill_limit_counts_crlf_as_lf_without_changing_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "---\nname: style\n---\n";
+        let first = "Keep this\rreturn.\n";
+        let rest = "x".repeat(MAX_SKILL_BYTES as usize - header.len() - first.len());
+        for newline in ["\n", "\r\n"] {
+            let body = first.replace('\n', newline) + &rest;
+            let text = header.replace('\n', newline) + &body;
+            put(dir.path(), "style.md", &text);
+            let loaded = load(dir.path());
+            assert!(loaded.left_out.is_empty(), "{:?}", loaded.left_out);
+            assert_eq!(loaded.skills[0].name, "style");
+            assert_eq!(loaded.skills[0].body, body);
+
+            put(dir.path(), "style.md", &(text + "x"));
+            let loaded = load(dir.path());
+            assert!(loaded.skills.is_empty());
+            assert!(loaded.left_out[0].contains("style.md: it is over 64 KB"));
+        }
     }
 
     #[test]

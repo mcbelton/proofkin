@@ -180,8 +180,10 @@ of it:
 
 - A skill is a `.md` file directly in `.proofkin/skills/`. Its name is its front matter's
   `name:`, else its file name, and uses letters, digits, `-`, `_` or `.`.
-- Each is at most 64 KB, and all of a repository's at most 128 KB together; one that has no
-  instructions after its front matter, or a second file with the same name, is left out.
+- Each file is at most 64 KB including front matter, counting each CRLF as one LF so a
+  Windows checkout fits the same limit. The instructions as sent are at most 128 KB
+  together. A file with no instructions after its front matter, or a second file with the
+  same name, is left out.
 - **Links aren't followed**: a link in `.proofkin/skills/` (or `.proofkin` or `skills`
   being one) is left out, so a repository can't bring a file from elsewhere on the peer
   into a prompt.
