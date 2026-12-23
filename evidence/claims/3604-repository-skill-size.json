@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SKILLS-CRLF",
+      "area": "plans",
+      "claim": "The 64 KB limit for a repository skill includes front matter and counts CRLF as LF. Both checkouts load at the limit and are left out one byte over it. The instructions keep their original line endings.",
+      "tests": [
+        "lib::repository_skills::repository_skill_limit_counts_crlf_as_lf_without_changing_the_body"
+      ]
+    }
+  ]
+}
