@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-DONE-AND-RETURN",
+      "area": "inbox",
+      "claim": "Requests marked done leave active counts, stop their follows at the next look and stay listed until retention removes them (#3566). Undo restores each prior state, including who asked again and any snooze still in effect. Chatter leaves them done, but a new direct ask returns them to waiting and records who asked, even when it joins requests.",
+      "tests": [
+        "lib::inbox::requests::marking_requests_done_leaves_the_counts_and_undo_restores_each_prior_state",
+        "lib::inbox::requests::undo_done_restores_the_asker_and_only_snoozes_that_still_hold",
+        "lib::inbox::actions::following::marking_a_request_done_stops_its_follow_before_another_look",
+        "lib::inbox::requests::done_requests_stay_listed_newest_completion_first_until_retention_ends",
+        "lib::inbox::requests::only_a_new_direct_ask_brings_a_done_request_back_and_says_who_asked",
+        "lib::inbox::requests::a_direct_ask_joining_an_open_and_a_done_request_still_brings_it_back"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-API-CLI",
+      "area": "inbox",
+      "claim": "The Inbox bulk API and proofkin inbox accept done and undone for multiple requests, restore each prior state and audit only successful request IDs, never request content (#3566). The API and CLI list who marked requests done and when. GET /api/inbox?state=done lists newest completion first, and search still finds done requests.",
+      "tests": [
+        "inbox::bulk_done_and_undone_restore_each_state_and_audit_only_changed_ids",
+        "inbox::the_done_filter_lists_newest_completion_first_not_newest_ask",
+        "inbox::the_inbox_commands_mark_list_and_undo_done_and_audit_only_changed_ids"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-UI",
+      "area": "inbox",
+      "claim": "Mark done moves one or many requests out of the waiting counts into Done, newest completion first, with who marked each done and when (#3566). Undo restores each successful request's own state. A new direct ask names who asked. Find includes Done even past the first page.",
+      "tests": [
+        "ui::the_inbox_marks_one_or_many_done_and_undo_restores_each_state",
+        "ui::tasks_pane_sections_filter_sort_and_show_find_matches",
+        "ui::the_inbox_find_and_chips_ask_the_agent_and_find_requests_past_the_pages_read"
+      ]
+    }
+  ]
+}

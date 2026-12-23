@@ -1876,6 +1876,142 @@ async fn a_bulk_unsnooze_brings_snoozed_requests_back() {
     agent.shutdown().await;
 }
 
+/// Check the saved lines, not just the fields the audit reader knows how to deserialize.
+fn assert_done_audit(profile: &Profile, from: &str, ids: &[&str]) {
+    let log = std::fs::read_to_string(profile.audit_path()).unwrap();
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry.get("inbox_done").is_some())
+        .collect();
+    assert_eq!(entries.len(), 2, "{log}");
+    for (entry, action) in entries.iter().zip(["done", "undone"]) {
+        assert!(entry["ts_ms"].as_u64().unwrap() > 0);
+        assert_eq!(
+            *entry,
+            json!({
+                "ts_ms": entry["ts_ms"], "inbox_done": action, "from": from,
+                "count": ids.len(), "requests": ids,
+            })
+        );
+    }
+}
+
+#[test]
+fn the_inbox_commands_mark_list_and_undo_done_and_audit_only_changed_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    let seeded = seed(&profile);
+    let home = home.path();
+    let (waiting, new) = (&*seeded.waiting, &*seeded.new);
+
+    let (success, out, err) = inbox(home, "alice", &["done", waiting, "0000aaaa", new]);
+    assert!(!success && err.contains("0000aaaa"), "{err}");
+    assert!(out.contains(&format!("proofkin inbox undone {waiting} --profile alice")));
+    assert!(!ok(home, "alice", &["list"]).contains(waiting));
+    let listed = ok(home, "alice", &["list", "--state", "done"]);
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    for id in [waiting, new] {
+        assert!(
+            listed.contains(&format!("{id}  done by alice at ")),
+            "{listed}"
+        );
+    }
+    let all = ok(home, "alice", &["list", "--all", "--json"]);
+    let all: Value = serde_json::from_str(&all).unwrap();
+    let done = &all["requests"][1];
+    assert_eq!(done["state"], "done");
+    assert_eq!(done["done_by"], "alice");
+    assert!(done["done_at"].is_string());
+
+    ok(home, "alice", &["undone", waiting, new]);
+    assert_eq!(
+        states(&profile, &[waiting, new]),
+        [State::Waiting, State::New]
+    );
+    assert_done_audit(&profile, "command_line", &[waiting, new]);
+}
+
+#[tokio::test]
+async fn bulk_done_and_undone_restore_each_state_and_audit_only_changed_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let marked = bulk(port, &token, "done", &[waiting, "0000aaaa", waiting, new]).await;
+    assert_eq!(marked.status, 200, "{}", marked.body);
+    let results = marked.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[2]["ok"], true);
+    let counted = counts(port, &token).await;
+    assert_eq!(counted["needs_you"], 0);
+    assert_eq!(counted["views"]["done"], 2);
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    let rows = listed.body["requests"].as_array().unwrap();
+    for (id, prior) in [(waiting, "waiting"), (new, "new")] {
+        let row = rows.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(row["state"], "done");
+        assert_eq!(row["done_by"], "alice");
+        assert_eq!(row["prior_state"], prior);
+        chrono::DateTime::parse_from_rfc3339(row["done_at"].as_str().unwrap()).unwrap();
+    }
+    let again = bulk(port, &token, "done", &[waiting]).await;
+    assert_eq!(again.body["results"][0]["ok"], false);
+    let back = bulk(port, &token, "undone", &[waiting, fyi, new]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let results = back.body["results"].as_array().unwrap();
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[2]["ok"], true);
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+    assert_eq!(counts(port, &token).await["needs_you"], 1);
+    assert_done_audit(&profile, "web_ui", &[waiting, new]);
+    let path = "/api/audit?kind=inbox_done&by=you&from=web_ui";
+    let audit = call(port, Some(&token), "GET", path, Value::Null).await;
+    assert_eq!(audit.body["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(audit.body["entries"][0]["inbox_done"], "undone");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_done_filter_lists_newest_completion_first_not_newest_ask() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let earlier = proofkin::runs::unix_now() - 60;
+    Requests::update(&profile, |requests| {
+        requests.done_at(&seeded.new, earlier, &profile.name)
+    })
+    .unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let marked = bulk(port, &token, "done", &[&seeded.fyi]).await;
+    assert_eq!(marked.body["results"][0]["ok"], true);
+    let path = "/api/inbox?state=done";
+    let listed = call(port, Some(&token), "GET", path, Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["total"], 2);
+    let rows = listed.body["items"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], seeded.fyi);
+    assert_eq!(rows[1]["id"], seeded.new);
+    for row in rows {
+        assert_eq!(row["state"], "done");
+        assert_eq!(row["done_by"], "alice");
+        assert!(row["done_at"].is_string());
+    }
+    assert!(rows[0]["done_at"].as_str() > rows[1]["done_at"].as_str());
+    let path = "/api/inbox?q=Budget";
+    let found = call(port, Some(&token), "GET", path, Value::Null).await;
+    assert_eq!(found.body["items"][0]["id"], seeded.new);
+    agent.shutdown().await;
+}
+
 /// `proofkin inbox archive` (#3523) archives one request, then more, and `list --state
 /// archived` lists them; `unarchive` returns each to the state it had. `delete --state ignored`
 /// deletes all the ignored requests and no other, printing how to undo it, and `undelete`

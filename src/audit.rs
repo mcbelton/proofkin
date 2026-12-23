@@ -603,6 +603,7 @@ pub enum AuditRecord {
     InboxRun(Box<InboxRunRecord>),
     InboxAct(Box<InboxActRecord>),
     InboxDelete(Box<InboxDeleteRecord>),
+    InboxDone(Box<InboxDoneRecord>),
 }
 
 /// That this agent's owner changed the name its web UI shows a peer by (#1890, see
@@ -1036,12 +1037,55 @@ pub enum InboxDeleteEvent {
     Undone,
 }
 
+/// Requests the owner marked done or restored (#3566), identified only by their Inbox IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxDoneRecord {
+    pub ts_ms: u64,
+    pub inbox_done: InboxDoneEvent,
+    pub count: usize,
+    pub requests: Vec<String>,
+    pub from: InboxFrom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxDoneEvent {
+    Done,
+    Undone,
+}
+
+impl InboxDoneRecord {
+    pub fn describe(&self) -> String {
+        let action = match self.inbox_done {
+            InboxDoneEvent::Done => "marked",
+            InboxDoneEvent::Undone => "undid marking",
+        };
+        let requests = if self.count == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        let did = format!("{action} {} {requests} done", self.count);
+        self.from.describe(&did, &self.requests)
+    }
+}
+
 /// Where the owner changed their Inbox from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboxFrom {
     WebUi,
     CommandLine,
+}
+
+impl InboxFrom {
+    fn describe(self, did: &str, requests: &[String]) -> String {
+        let from = match self {
+            Self::WebUi => "the web UI",
+            Self::CommandLine => "the command line",
+        };
+        format!("Inbox: you {did} from {from}: {}", requests.join(", "))
+    }
 }
 
 impl InboxDeleteRecord {
@@ -1064,11 +1108,7 @@ impl InboxDeleteRecord {
                 format!("brought back {} deleted {requests}", self.count)
             }
         };
-        let from = match self.from {
-            InboxFrom::WebUi => "the web UI",
-            InboxFrom::CommandLine => "the command line",
-        };
-        format!("Inbox: you {did} from {from}: {}", self.requests.join(", "))
+        self.from.describe(&did, &self.requests)
     }
 }
 
@@ -1732,6 +1772,14 @@ impl AuditLog {
     /// Notes requests the owner deleted from their Inbox, or brought back, by their IDs only
     /// (see [`InboxDeleteRecord`]).
     pub fn record_inbox_delete(&self, mut record: InboxDeleteRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes requests the owner marked done or restored, by their IDs only.
+    pub fn record_inbox_done(&self, mut record: InboxDoneRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

@@ -85,7 +85,7 @@ function needsYouInbox(inbox, counts = null) {
   }
   const out = [];
   for (const r of requests.values()) {
-    if (r.state === "done_elsewhere" || r.state === "ignored" || r.state === "archived" || r.snoozed) continue;
+    if (r.state === "done" || r.state === "done_elsewhere" || r.state === "ignored" || r.state === "archived" || r.snoozed) continue;
     const signOffs = asking.get(r.id);
     const grades = drafts.get(r.id);
     const asked = r.asked_ms ?? null;

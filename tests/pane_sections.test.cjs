@@ -405,9 +405,21 @@ async function inboxDoneElsewhereCases() {
   const done = [1, 2, 3, 4, 5, 6].map((n) => request(`d${n}`, "done_elsewhere", "github", NOW - n * HOUR, {
     done_elsewhere: { reason: "merged", ref: `github.com/acme/app#${n}`, at: "2025-01-31T11:00:00Z" },
   }));
-  drawInbox([REQUESTS[0], ...done]);
+  const finished = request("finished", "done", "teams", NOW, {
+    done_at: "2025-01-31T12:00:00Z", done_by: "work",
+  });
+  drawInbox([REQUESTS[0], ...done, finished]);
   assert.equal(host("inbox").hidden, false);
   assert.equal($("#inbox-filter-count").textContent, "1");
+  assert.equal($("#inbox-done-summary").textContent, "Done (1)");
+  find.set("is:done finished");
+  win.flush();
+  assert.equal($("#inbox-find-status").textContent, "1 match in the Inbox");
+  assert.equal($("#inbox-no-match").hidden, true);
+  assert.equal($("#inbox-done").open, false);
+  assert.equal($("#inbox-done").hidden, false);
+  find.set("");
+  drawInbox([REQUESTS[0], ...done]);
   // Alike, the six fold into one group (#2893), whose rows the find bar reads as the list's own,
   // though folded it draws none of them (#3184).
   assert.equal($("#inbox-list").querySelectorAll("li.inbox-group").length, 1);
