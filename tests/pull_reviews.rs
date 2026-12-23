@@ -10376,6 +10376,92 @@ fn a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round() {
     );
 }
 
+/// A step that waits for main's fix of its only failed test, whose third and last round, a
+/// review round, then declined its thread and pushed nothing.
+async fn waiting_for_main_with_its_rounds_used_up(gh: &Path) -> (Fixture, Run) {
+    let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+    f.fail_ci_named("test");
+    f.state["p0"] = json!([main_test_issue("agents::shared")]);
+    f.state["runs"] = json!([{"id": 123, "head_branch": "main", "status": "in_progress"}]);
+    f.state["jobLog"] = json!("TEST FAILED agents::shared");
+    f.state["conversation"] = (1..=2)
+        .map(|n| {
+            recorded_round(
+                &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                &format!("earlier-{n}"),
+            )
+        })
+        .collect();
+    let run = f.start();
+    wait_for("the wait for main's fix", || {
+        let seen = f.seen.lock().unwrap();
+        seen.iter()
+            .any(|p| p.text.contains("waiting for main's fix"))
+    })
+    .await;
+    f.state["threads"] = json!([thread("human", "writer", "User")]);
+    f.save();
+    wait_for("the last review round", || f.summaries().len() == 1).await;
+    assert_eq!(f.head(), f.signed);
+    f.state["threads"][0]["isResolved"] = json!(true);
+    f.save();
+    f.wait_polls(2).await;
+    (f, run)
+}
+
+#[test]
+fn a_head_waiting_for_main_takes_its_fix_after_review_rounds_used_up_the_budget() {
+    with_fake_gh(
+        "a_head_waiting_for_main_takes_its_fix_after_review_rounds_used_up_the_budget",
+        async |gh| {
+            let (mut f, run) = waiting_for_main_with_its_rounds_used_up(gh).await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["p0"] = json!([]);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("the update with main", || f.head() != f.signed).await;
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                format!("{} {main}", f.signed)
+            );
+            f.finish(run, true).await;
+            let calls = f.reviewer.calls.load(Ordering::SeqCst);
+            assert_eq!(calls, 1, "only the review round");
+            assert!(f.ci_comments().is_empty(), "no counted CI round");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up() {
+    with_fake_gh(
+        "a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up",
+        async |gh| {
+            let (mut f, run) = waiting_for_main_with_its_rounds_used_up(gh).await;
+            f.fail_ci_named("lint");
+            wait_for("the card to ask for a person", || {
+                let seen = f.seen.lock().unwrap();
+                seen.iter().any(|p| {
+                    p.waiting == Some(Waiting::Person)
+                        && p.text.contains(
+                            "its 3 rounds are used up (review rounds 3, CI fixes 0) and `lint`",
+                        )
+                })
+            })
+            .await;
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            let calls = f.reviewer.calls.load(Ordering::SeqCst);
+            assert_eq!(calls, 1, "only the review round");
+            f.shutdown().await;
+        },
+    );
+}
+
 fn main_test_issue(test: &str) -> Value {
     json!({
         "number": 3604, "title": "Windows CI is failing on main", "state": "open",

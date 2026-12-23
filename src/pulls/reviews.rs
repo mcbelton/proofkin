@@ -1160,12 +1160,17 @@ impl MaintenanceRounds {
 
     pub(crate) fn can_fix_ci(&self, head: &str) -> bool {
         let retry = self.ci_retries.get(head);
-        retry.is_some_and(|r| r.requested && !r.done)
-            || (self.loaded
-                && !self.exhausted()
-                && self.ci_heads.len() < MAX_CI_ROUNDS
-                && !self.ci_heads.contains(head)
-                && !retry.is_some_and(|r| r.done))
+        // A head that waits for main's fix takes no round: review rounds can't end its wait.
+        retry.is_some_and(|r| (r.requested || r.main.waiting()) && !r.done)
+            || (self.has_ci_round(head) && !retry.is_some_and(|r| r.done))
+    }
+
+    /// Whether the rounds leave a CI fix that runs its model on `head`, unasked.
+    pub(crate) fn has_ci_round(&self, head: &str) -> bool {
+        self.loaded
+            && !self.exhausted()
+            && self.ci_heads.len() < MAX_CI_ROUNDS
+            && !self.ci_heads.contains(head)
     }
 
     /// Whether failed checks on `head` wait for a person: a CI fix on it gave up, or the rounds

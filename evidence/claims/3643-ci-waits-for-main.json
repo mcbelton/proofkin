@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-MAIN-WAIT-OUTLASTS-ROUNDS",
+      "area": "pull-requests",
+      "claim": "A pull request head that waits for main's fix keeps waiting, and takes the checked newer main once main recovers, after review rounds without a push used up its rounds (#3643). If its failed checks change meanwhile, no model runs without a round left: its card asks for a person.",
+      "tests": [
+        "pull_reviews::a_head_waiting_for_main_takes_its_fix_after_review_rounds_used_up_the_budget",
+        "pull_reviews::a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up"
+      ]
+    },
+    {
+      "id": "PR-CI-MAIN-SAME-FAILURES",
+      "area": "pull-requests",
+      "claim": "A pull request's failed test matches main's whichever of the two logs names its target. A TAP failure that names no test file is never taken for main's, unless it is a subtest of a file that failed or the output of a failed Rust test (#3643).",
+      "tests": [
+        "lib::pulls::ci::a_tap_failure_that_names_no_file_is_never_taken_for_mains",
+        "lib::pulls::ci::main_matches_a_test_whichever_side_names_its_target"
+      ]
+    }
+  ]
+}

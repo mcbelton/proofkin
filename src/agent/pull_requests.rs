@@ -1802,7 +1802,8 @@ impl Inner {
                         let names: Vec<String> =
                             queued.iter().map(|check| check.name.clone()).collect();
                         // Named before its retry record is borrowed from the rounds.
-                        let round = rounds.ci_round();
+                        let mut round = rounds.ci_round();
+                        let mut has_round = rounds.has_ci_round(&head);
                         let reruns = rounds.ci_reruns_on(&head);
                         let retry = if ci_stalled {
                             rounds.ask_ci(&head)
@@ -1813,6 +1814,12 @@ impl Inner {
                         if let Some(wait) = retry.waiting() {
                             report_retry(wait, &mut last_wait, &mut poll_after);
                             continue;
+                        }
+                        has_round |= retry.requested;
+                        if !has_round {
+                            // Only its wait for main's fix brought it here.
+                            round =
+                                format!("update with {}", now.base.as_deref().unwrap_or("main"));
                         }
                         let fixed = self.fix_pull_ci(
                             pulls,
@@ -1829,6 +1836,7 @@ impl Inner {
                             &ask.labels,
                             &reruns,
                             &round,
+                            has_round,
                             merger,
                             retry,
                             &mut statuses,

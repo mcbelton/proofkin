@@ -348,6 +348,15 @@ impl RetryRound {
         }
     }
 
+    /// Ends a CI fix's wait for main, whose failed checks changed: they need a fix of their
+    /// own. Without a round left for it (`has_round`), it needs a person.
+    pub(crate) fn end_main_wait(&mut self, has_round: bool) {
+        self.kept = None;
+        self.main = super::ci::MainFailures::default();
+        self.done = !has_round;
+        self.needs_person = !has_round;
+    }
+
     /// Starts the round's tries over, as a person asked: the work a stopped try kept stays,
     /// for the next try to go on with (#1588).
     pub(crate) fn restart(&mut self) {

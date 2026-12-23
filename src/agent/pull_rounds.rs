@@ -108,6 +108,9 @@ enum CiWork {
     Dropped(String, bool),
 }
 
+const CHANGED_WHILE_WAITING: &str =
+    "the failed checks changed while waiting for main's fix, and no CI fix is left for them";
+
 /// What a pull request task's model changed, staged for its commit.
 struct Staged {
     changed: bool,
@@ -1537,7 +1540,8 @@ impl Inner {
     /// before it waits for a slot, then CI again once it has one (#2086): the checks failing on
     /// its head then, each as the latest attempt of its check run failed, are what it fixes,
     /// with their logs. It doesn't run, and uses none of the step's rounds, once its head moved
-    /// or no check fails there.
+    /// or no check fails there. Without a round left (`has_round`), a head that waited for main's
+    /// fix can still take it, but not run a model.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn fix_pull_ci(
         &self,
@@ -1555,6 +1559,7 @@ impl Inner {
         labels: &[String],
         reruns: &[(String, CiRerun)],
         round: &str,
+        has_round: bool,
         merger: Option<&str>,
         retry: &mut RetryRound,
         statuses: &mut PullStatuses<'_>,
@@ -1603,8 +1608,10 @@ impl Inner {
                     Ok(false) => {}
                 }
             } else if retry.main.waiting() {
-                retry.kept = None;
-                retry.main = MainFailures::default();
+                retry.end_main_wait(has_round);
+                if !has_round {
+                    return Ok(CiWork::WaitingForMain(CHANGED_WHILE_WAITING.to_owned()));
+                }
             }
             report(&format!("{round}: {}", fixing_words(&fixing)));
             statuses
@@ -1701,8 +1708,10 @@ impl Inner {
                 }
                 fixing.clone_from(&names);
                 if retry.main.waiting() && !retry.main.waited_for(&failing) {
-                    retry.main = MainFailures::default();
-                    retry.kept = None;
+                    retry.end_main_wait(has_round);
+                    if !has_round {
+                        return Ok(CiWork::WaitingForMain(CHANGED_WHILE_WAITING.to_owned()));
+                    }
                 }
                 let kept = retry
                     .kept

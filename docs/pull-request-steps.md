@@ -738,7 +738,9 @@ ship after ok pr @alice:shop
   (#3604): waiting for main's fix*. It runs no model, pushes nothing and spends no CI fix.
   Once the matching issues close and the latest push has no pending or failing runs,
   if those same checks still fail on the same attempts, it checks and pushes just the
-  merge of the newer main as below, then waits for CI on that head.
+  merge of the newer main as below, then waits for CI on that head. It does so even if
+  review rounds used up the step's rounds meanwhile; if other checks fail by then, it asks
+  for a person.
   With other failures, the model is told which tests to leave to main and to fix only the
   others. The round's `failing-tests` check leaves out main's tests too.
   The task is to fix the cause and change nothing else, never skipping or deleting a

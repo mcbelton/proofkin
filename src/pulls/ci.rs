@@ -1935,6 +1935,70 @@ fn separate_failure(line: &str) -> bool {
     .any(|marker| line.starts_with(marker))
 }
 
+/// Whether TAP says a test failed: `not ok 2 - handles an empty file`, but not a test it
+/// marks as `# TODO` or `# SKIP`, which fails no run.
+fn tap_failure(line: &str) -> bool {
+    line.strip_prefix("not ok").is_some_and(|rest| {
+        (rest.is_empty() || rest.starts_with(' '))
+            && !rest.rsplit_once(" # ").is_some_and(|(_, directive)| {
+                let directive = directive.to_ascii_uppercase();
+                directive.starts_with("TODO") || directive.starts_with("SKIP")
+            })
+    })
+}
+
+/// The TAP failures in one log that name no test file, so nothing can compare them with
+/// main's. Node prints a failed test's subtests before it, indented further: the test's own
+/// line counts for them. TAP inside a failed Rust test's output is part of that test's failure.
+#[derive(Default)]
+struct TapFailures {
+    unnamed: Vec<usize>,
+    output: Option<RustOutput>,
+}
+
+enum RustOutput {
+    /// cargo test's `---- NAME stdout ----`, up to its list of failures.
+    Cargo,
+    /// Evidence's and nextest's: the lines indented further than their heading.
+    Under(usize),
+}
+
+impl TapFailures {
+    /// Reads log line `line`, whose own text is `text`.
+    fn read(&mut self, line: &str, text: &str, named: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let indent = line
+            .trim_end()
+            .strip_suffix(text)
+            .map_or(0, |before| before.len() - before.trim_end().len());
+        let ended = match self.output {
+            Some(RustOutput::Cargo) => text == "failures:",
+            Some(RustOutput::Under(heading)) => indent <= heading,
+            None => false,
+        };
+        if ended {
+            self.output = None;
+        }
+        if text.starts_with("---- ") && text.ends_with(" stdout ----") {
+            self.output = Some(RustOutput::Cargo);
+        } else if self.output.is_none()
+            && (text.starts_with("TEST FAILED ")
+                || text.starts_with("stdout ───")
+                || text.starts_with("stderr ───"))
+        {
+            self.output = Some(RustOutput::Under(indent));
+        }
+        if self.output.is_none() && tap_failure(text) {
+            self.unnamed.retain(|at| *at <= indent);
+            if !named {
+                self.unnamed.push(indent);
+            }
+        }
+    }
+}
+
 pub(crate) fn nextest_failed(status: &str) -> bool {
     matches!(status, "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL")
         || status.len() > 3
@@ -1947,6 +2011,18 @@ fn short_test(name: &str) -> String {
     name.strip_prefix("tests::")
         .unwrap_or(name)
         .replace("::tests::", "::")
+}
+
+/// Whether two failed tests, each with whether its name includes its target as
+/// [`failed_test`] says, are the same. A name without a target matches that test in any.
+fn same_test(one: (&str, bool), other: (&str, bool)) -> bool {
+    match (one, other) {
+        ((a, true), (b, true)) => a == b,
+        ((a, false), (b, false)) => short_test(a) == short_test(b),
+        ((id, true), (path, false)) | ((path, false), (id, true)) => id
+            .split_once("::")
+            .is_some_and(|(_, test)| test == short_test(path)),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1991,7 +2067,10 @@ impl MainFailures {
         let mut open: BTreeMap<_, _> = ci
             .issues
             .into_iter()
-            .map(|(id, tests)| (MainSource::Issue(id), tests))
+            .map(|(id, tests)| {
+                let tests: Vec<_> = tests.into_iter().map(|test| (test, true)).collect();
+                (MainSource::Issue(id), tests)
+            })
             .collect();
         if !ci.failed_runs.is_empty() {
             let known = Self::compare(logs.clone(), &open);
@@ -2008,8 +2087,7 @@ impl MainFailures {
                         .as_deref()
                         .unwrap_or(&log.text)
                         .lines()
-                        .filter_map(|line| failed_test(&excerpt::own_text(line)))
-                        .map(|(name, _)| name);
+                        .filter_map(|line| failed_test(&excerpt::own_text(line)));
                     open.entry(MainSource::Push(run)).or_default().extend(tests);
                 }
             }
@@ -2019,7 +2097,7 @@ impl MainFailures {
 
     fn compare<'a>(
         logs: impl Iterator<Item = Option<&'a str>>,
-        open: &BTreeMap<MainSource, Vec<String>>,
+        open: &BTreeMap<MainSource, Vec<(String, bool)>>,
     ) -> Self {
         let mut result = Self::default();
         if open.is_empty() {
@@ -2027,9 +2105,13 @@ impl MainFailures {
         }
         for log in logs {
             let mut named = false;
-            for line in log.unwrap_or_default().lines().map(excerpt::own_text) {
-                let Some((name, qualified)) = failed_test(&line) else {
-                    result.unknown |= separate_failure(&line);
+            let mut tap = TapFailures::default();
+            for line in log.unwrap_or_default().lines() {
+                let text = excerpt::own_text(line);
+                let failed = failed_test(&text);
+                tap.read(line, &text, failed.is_some());
+                let Some((name, qualified)) = failed else {
+                    result.unknown |= separate_failure(&text);
                     continue;
                 };
                 if name.len() > 256 {
@@ -2037,13 +2119,12 @@ impl MainFailures {
                     continue;
                 }
                 named = true;
-                let path = short_test(&name);
                 let mut matched = false;
                 for (source, tests) in open {
-                    if tests.iter().any(|test| {
-                        *test == name
-                            || (!qualified && test.split_once("::").is_some_and(|(_, p)| p == path))
-                    }) {
+                    if tests
+                        .iter()
+                        .any(|(test, full)| same_test((test, *full), (&name, qualified)))
+                    {
                         result.sources.insert(*source);
                         matched = true;
                     }
@@ -2055,7 +2136,7 @@ impl MainFailures {
                 }
             }
             // In particular a second failed check with no test names still needs a fix.
-            result.unknown |= !named;
+            result.unknown |= !named || !tap.unnamed.is_empty();
         }
         result
     }
@@ -2402,7 +2483,10 @@ mod tests {
     fn main_matches_whole_test_paths_and_never_hides_another_failed_check() {
         let open = BTreeMap::from([(
             MainSource::Issue(7),
-            vec!["lib::plan::parses".into(), "agents::step".into()],
+            vec![
+                ("lib::plan::parses".into(), true),
+                ("agents::step".into(), true),
+            ],
         )]);
         let log = "test plan::tests::parses ... FAILED\nFAIL [   0.004s] proofkin::agents step";
         assert!(MainFailures::compare([Some(log)].into_iter(), &open).all());
@@ -2420,6 +2504,61 @@ mod tests {
             assert!(!mixed.all());
             assert_eq!(mixed.for_fix(&format!("{log}\n{different}")), different);
         }
+    }
+
+    #[test]
+    fn a_tap_failure_that_names_no_file_is_never_taken_for_mains() {
+        let open = BTreeMap::from([(
+            MainSource::Issue(7),
+            vec![
+                ("tests/shared.test.cjs".into(), true),
+                ("ui::docs_links".into(), true),
+            ],
+        )]);
+        let all = |log: &str| MainFailures::compare([Some(log)].into_iter(), &open).all();
+        let shared = "not ok 1 - tests/shared.test.cjs";
+        assert!(all(shared));
+        assert!(!all(&format!("{shared}\nnot ok 2 - handles an empty file")));
+        assert!(!all(&format!("not ok 1 - handles an empty file\n{shared}")));
+        assert!(all(&format!("{shared}\nnot ok 2 - later # TODO")));
+
+        // A file's subtests come before it, as gh prints them after the job, step and time.
+        let gh = "test\tCheck\t2026-12-22T01:00:00.0Z ";
+        assert!(all(&format!("{gh}    not ok 1 - adds\n{gh}{shared}")));
+        assert!(!all(&format!(
+            "{gh}    not ok 1 - adds\n{gh}not ok 1 - outer\n{gh}{shared}"
+        )));
+
+        // A Rust test that runs Node prints its TAP as the output of its own failure.
+        let evidence = "  TEST FAILED            ui::docs_links\n    not ok 1 - every link";
+        assert!(all(evidence));
+        assert!(!all(&format!("{evidence}\nnot ok 1 - unrelated")));
+        let cargo = "test docs_links ... FAILED\n---- docs_links stdout ----\nnot ok 1 - every \
+                     link\n\nfailures:\n    docs_links";
+        assert!(all(cargo));
+        assert!(!all(&format!("{cargo}\nnot ok 1 - unrelated")));
+    }
+
+    #[test]
+    fn main_matches_a_test_whichever_side_names_its_target() {
+        let shared = |main: &str, pull: &str| {
+            let open = BTreeMap::from([(
+                MainSource::Push(9),
+                main.lines().filter_map(failed_test).collect(),
+            )]);
+            MainFailures::compare([Some(pull)].into_iter(), &open).all()
+        };
+        let cargo = "test plan::tests::parses ... FAILED";
+        for evidence in [
+            "TEST FAILED lib::plan::parses",
+            "FAIL [   0.004s] proofkin plan::tests::parses",
+        ] {
+            assert!(shared(cargo, evidence), "{evidence}");
+            assert!(shared(evidence, cargo), "{evidence}");
+        }
+        assert!(shared(cargo, cargo));
+        assert!(!shared(cargo, "TEST FAILED lib::other::parses"));
+        assert!(!shared("TEST FAILED ui::parses", "TEST FAILED lib::parses"));
     }
 
     /// Issue #1717: the boss's verdict on a ready head's checks counts for nothing a cancelled
