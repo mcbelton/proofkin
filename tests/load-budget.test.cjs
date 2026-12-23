@@ -135,7 +135,11 @@ async function firstCardReads(first) {
   await scrollToCard($("#tasks-h").closest("section"));
   budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
     1, 265_000, ["/api/state"]);
-  assert.ok($("#task-list .task.done .task-details"));
+  assert.ok($("#task-list [data-key]"), "scrolling to Tasks draws its cards");
+  // Just after midnight every finished task is in the folded group for older ones.
+  const done = vm.runInContext("state.tasks", context).findLast((t) => t.plan == null && t.status === "done");
+  const card = context.taskGroupsReveal(`task:${done.id}`);
+  assert.ok(card?.matches(".task.done") && card.querySelector(".task-details"));
 
   from = requests.length;
   await scrollToCard($("#runs-h").closest("section"));

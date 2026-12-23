@@ -1461,7 +1461,7 @@ async function reuseCases() {
   await advance(250);
   const failure = () => $('#factory-list [data-agent="triage"]');
   assert.ok(failure().textContent.includes(reason));
-  assert.ok(!failure().querySelector("button"));
+  assert.deepStrictEqual(failure().querySelectorAll("button").map((b) => b.textContent), ["Dismiss"], "no blueprint to open");
   $("#factory-list").replaceChildren();
   await F.loadFactory();
   assert.ok(failure().textContent.includes(reason));
