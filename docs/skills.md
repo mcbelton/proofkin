@@ -185,7 +185,9 @@ of it:
   the same on every machine, whatever line ends a checkout writes (a Windows checkout with
   `core.autocrlf` included). A skill over the limit is left out of steps, with a note that says
   how many bytes over it is, for example *it is 252 bytes over 64 KB (65,788 of 65,536 bytes,
-  counted with LF line ends)*. The lessons flow measures the same way. Proofkin's own
+  counted with LF line ends)*. A file over twice the limit can't fit with any line ends: it is
+  left out without being read, and the note gives its size as checked out, for example *it is
+  2,147,483,648 bytes, over 64 KB*. The lessons flow measures the same way. Proofkin's own
   `.gitattributes` sets `eol=lf` for `.proofkin/skills/*.md`. The instructions as sent are at
   most 128 KB together. A file with no instructions after its front matter, or a second file
   with the same name, is left out.

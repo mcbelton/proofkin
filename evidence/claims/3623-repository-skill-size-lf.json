@@ -3,11 +3,12 @@
     {
       "id": "REPO-SKILL-SIZE-LF-3623",
       "area": "github",
-      "claim": "Repository skill proposals and the loader count CRLF as LF: a 65,300-byte, 300-line skill loads even on a CRLF checkout, and the signed output says exactly how many bytes an omitted skill exceeds 64 KB by (#3623).",
+      "claim": "Repository skill proposals and the loader count CRLF as LF: a 65,300-byte, 300-line skill loads even on a CRLF checkout, and the signed output says exactly how many bytes an omitted skill exceeds 64 KB by; a file over twice the limit, which can't fit with any line endings, is refused by its size as checked out without being read (#3623).",
       "tests": [
         "lib::repo_skill::a_repository_skill_file_names_its_skill_and_goes_where_the_repository_keeps_it",
         "lib::repository_skills::a_skill_checked_out_with_crlf_line_endings_is_measured_as_stored",
-        "lib::repository_skills::left_out_note_says_how_many_bytes_over_the_limit_with_lf_line_ends"
+        "lib::repository_skills::left_out_note_says_how_many_bytes_over_the_limit_with_lf_line_ends",
+        "lib::repository_skills::a_skill_file_over_twice_the_limit_is_refused_by_its_size_without_being_read"
       ]
     }
   ]

@@ -143,6 +143,14 @@ fn read(path: &Path) -> Result<(String, String)> {
     if !meta.is_file() {
         bail!("it isn't a file (links aren't followed)");
     }
+    // CRLF can at most double a file's size, so a larger one can't fit: refuse it unread.
+    if meta.len() > 2 * MAX_SKILL_BYTES {
+        bail!(
+            "it is {} bytes, over {} KB; skills go into prompts, keep them short",
+            thousands(meta.len()),
+            MAX_SKILL_BYTES / 1024,
+        );
+    }
     // Keep only what could fit, but count to EOF for the exact overage. Overlap chunks
     // by one byte so lf_bytes sees even a CRLF split between reads.
     let mut file = std::fs::File::open(path).context("reading it")?;
@@ -355,9 +363,9 @@ mod tests {
     #[test]
     fn left_out_note_says_how_many_bytes_over_the_limit_with_lf_line_ends() {
         let dir = tempfile::tempdir().unwrap();
-        // With CRLF the file exceeds twice the limit and pairs straddle read buffers.
+        // With CRLF the file is just within twice the limit and pairs straddle read buffers.
         for newline in ["\n", "\r\n"] {
-            let text = format!("x{}", newline.repeat(65_787));
+            let text = "x".repeat(505) + &newline.repeat(65_283);
             put(dir.path(), "over.md", &text);
             let loaded = load(dir.path());
             assert!(loaded.skills.is_empty());
@@ -366,6 +374,34 @@ mod tests {
                 "**Repository skill** left out: .proofkin/skills/over.md: it is 252 bytes over \
                  64 KB (65,788 of 65,536 bytes, counted with LF line ends); skills go into \
                  prompts, keep them short\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skill_file_over_twice_the_limit_is_refused_by_its_size_without_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "notes.md", "");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(DIR).join("notes.md"))
+            .unwrap();
+        for (size, why) in [
+            (
+                2 * MAX_SKILL_BYTES,
+                "it is 65,536 bytes over 64 KB (131,072 of 65,536 bytes, counted with LF line ends)",
+            ),
+            // Only the check before the read gives the size as checked out.
+            (2 * MAX_SKILL_BYTES + 1, "it is 131,073 bytes, over 64 KB"),
+        ] {
+            file.set_len(size).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.skills.is_empty());
+            assert_eq!(
+                loaded.left_out,
+                [format!(
+                    "{DIR}/notes.md: {why}; skills go into prompts, keep them short"
+                )]
             );
         }
     }
