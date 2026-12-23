@@ -116,6 +116,7 @@ const inbox = {
       { id: "r7", state: "triaged", headline: "Graded already", asked_ms: 70 },
       // Archived (#3523): its sign-off waits on no one.
       { id: "r8", state: "archived", headline: "Archived", asked_ms: 80 },
+      { id: "r9", state: "done", headline: "Replied by mail", asked_ms: 90 },
     ],
   },
   runs: [
@@ -125,6 +126,7 @@ const inbox = {
     { request: "r2", proposals: [{ acted: { status: "asking" } }] },
     { request: "r3", proposals: [{ acted: { status: "asking" } }] },
     { request: "r8", proposals: [{ acted: { status: "asking" } }] },
+    { request: "r9", proposals: [{ acted: { status: "asking" } }] },
   ],
 };
 sandbox.fixtures = { tasks, approvals, inbox };

@@ -188,7 +188,7 @@ const kept = (changed, n) => {
   assert.equal(rowOf("b2c3d4e5").querySelector(".inbox-handled"), null, "nothing for a request no handler did anything with");
   select("a1b2c3d4");
   const row = rowOf("a1b2c3d4");
-  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
   assert.equal(words(row.querySelector(".inbox-handled-h")), "What your handlers did");
 
   // ---------- its follows ----------

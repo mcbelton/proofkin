@@ -609,6 +609,11 @@ function paneFind(options = {}) {
       for (const id of e.s.lists) {
         const list = doc.getElementById(id);
         if (list) unmark(list);
+        if (!server && active && list?.inboxDoneMatches) {
+          total += list.inboxDoneMatches;
+          shown += list.inboxDoneMatches;
+          hit = true;
+        }
         const said = server ? list?.getAttribute("data-total") : null;
         if (said !== null && said !== undefined && said !== "") matching = (matching ?? 0) + Number(said);
         for (const card of cards(id)) {

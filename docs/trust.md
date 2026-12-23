@@ -459,11 +459,15 @@ section is the source.
   and handlers' runs, follows and answers, after its 10 minutes to undo, even across an agent
   restart; only hashed refs stay
   until that period ends ([#3523](https://github.com/mcbelton/proofkin/issues/3523);
-  [what Delete removes](inbox.md#archiving-and-deleting-requests)). Chat
+  [what Delete removes](inbox.md#archiving-and-deleting-requests)). A request the owner marks
+  done ([#3566](https://github.com/mcbelton/proofkin/issues/3566)) is kept, with when it was
+  marked done, for the same period, like an archived one
+  ([a request you marked done](inbox.md#a-request-you-marked-done)). Chat
   conversation retention is off by default, and **Settings › Data and retention** sets it
   ([chat conversations](web-ui.md#chat-conversations)).
 - **Audit records without content.** The Inbox's audit lines never carry what a request or a
-  proposal says, and a delete's line has only how many requests and their IDs
+  proposal says, and a delete's, a mark done's and an undo's line has only how many requests
+  and their IDs
   ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)).
   A task's audit record keeps the prompt's SHA-256 and length, not the prompt
   ([audit log](commands.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length

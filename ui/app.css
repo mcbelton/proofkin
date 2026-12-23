@@ -1648,11 +1648,11 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
   .inbox-reading-back { display: inline-flex; margin-bottom: 6px; }
   .inbox-page[data-reading] :is(.inbox-find, .inbox-panel > :not(.inbox-workspace)),
   .inbox-page[data-reading] .inbox-rows > :not(:has(.inbox-reading)),
-  .inbox-page[data-reading] :is(#inbox-list, .inbox-group-rows, #inbox-snoozed-list, #inbox-ignored-list, #inbox-archived-list) > li:not(:has(.inbox-reading)),
+  .inbox-page[data-reading] :is(#inbox-list, .inbox-group-rows, #inbox-snoozed-list, #inbox-done-list, #inbox-ignored-list, #inbox-archived-list) > li:not(:has(.inbox-reading)),
   .inbox-page[data-reading] :is(.inbox-row-open, .inbox-row-line, .inbox-group-head, .inbox-group > .form-error),
   .inbox-page[data-reading] .inbox-more,
   .inbox-page[data-reading] :is(#inbox-ignored, #inbox-archived) > .task-actions,
-  .inbox-page[data-reading] :is(#inbox-snoozed, #inbox-ignored, #inbox-archived) > summary { display: none; }
+  .inbox-page[data-reading] :is(#inbox-snoozed, #inbox-done, #inbox-ignored, #inbox-archived) > summary { display: none; }
 }
 .inbox-request p { margin: 4px 0 0; overflow-wrap: anywhere; }
 /* Like requests folded into one row (#2893): how many, where and what triage said, the fix of
@@ -1717,7 +1717,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-grade-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .inbox-grade-choices .check { min-height: 24px; align-items: center; }
 .inbox-grade-choices .check input { margin-top: 0; }
-.inbox-ignored { margin-top: 10px; }
+:is(.inbox-done, .inbox-ignored) { margin-top: 10px; }
 /* Snoozed requests (#2621): their fold over the Ignored one, the inline Undo a snooze leaves at
    the list's place, the picked time's field, and the Inbox's states: loading, no match with
    Clear filters, and a source that couldn't be read, with Retry. */
@@ -1736,8 +1736,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-how { margin: 0 0 8px; }
 .inbox-how > summary { min-height: 24px; cursor: pointer; font-size: 13px; }
 .inbox-how > p { margin: 4px 0 0; }
-.inbox-ignored > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
-.inbox-ignored > .task-list { margin-top: 8px; }
+:is(.inbox-done, .inbox-ignored) > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
+:is(.inbox-done, .inbox-ignored) > .task-list { margin-top: 8px; }
 /* Archiving and deleting requests (#3523): the Archived fold under Ignored, each fold's Delete
    all, Delete all done elsewhere under the list, and the inline Undo a delete leaves over it. */
 .inbox-archived { margin-top: 10px; }

@@ -1011,6 +1011,23 @@ fn kept(profile: &Profile, id: &str) -> Followed {
     Follows::load(profile).unwrap().get(id).unwrap().clone()
 }
 
+#[tokio::test]
+async fn marking_a_request_done_stops_its_follow_before_another_look() {
+    let acts = Acts::new();
+    let profile = &acts.alice.profile;
+    let followed = widgets_followed(&acts, &[12], json!([])).await;
+    Requests::update(profile, |requests| {
+        requests.done_at(&followed[0].request, NOW + MINUTE, &profile.name)
+    })
+    .unwrap();
+    acts.alice.at(NOW + 2 * MINUTE);
+    let watched = follow(&acts, &Model::new(Vec::new()), &mut listener()).await;
+    assert_eq!((watched.stopped, watched.looks, watched.ran), (1, 0, 0));
+    let stopped = the_follow(profile);
+    assert_eq!(stopped.status, FollowStatus::Stopped);
+    assert_eq!(stopped.why, "you marked its request done");
+}
+
 /// How many times the fake gh ran `gh webhook forward`.
 fn forwards(alice: &Alice) -> usize {
     let forward = |args: &Vec<String>| args.first().is_some_and(|first| first == "webhook");

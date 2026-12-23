@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use proofkin::audit::{InboxDeleteEvent, InboxDoneEvent, InboxFrom};
 use proofkin::inbox::actions::{
     self, ActionKind, ActionPolicy, AutoWhen, Budget, Follow, Followed, Follows, Handler,
     HandlerChange, Handlers, Mode, Policy, Until, Where, assigned_work, builtin, follows,
@@ -14,19 +15,20 @@ use proofkin::settings_history::Origin;
 #[derive(Subcommand)]
 pub(super) enum InboxCommand {
     /// List the Inbox's requests: those waiting for you first, then those not triaged yet,
-    /// then the rest, each asked last first, with its ID, its state, what triage said, when
-    /// and where it was last asked, and what it is about. Nothing acts on them.
+    /// then the rest. Newest first per state, by when you marked it done for done requests,
+    /// or when it was last asked otherwise. Nothing acts on them.
     #[command(after_help = "\
 examples:
   proofkin inbox list --profile alice
   proofkin inbox list --state waiting --profile alice
+  proofkin inbox list --state done --profile alice
   proofkin inbox list --state done-elsewhere --profile alice
   proofkin inbox list --all --json --profile alice")]
     List {
         /// Only the requests in this state.
         #[arg(long, value_enum)]
         state: Option<StateArg>,
-        /// The ignored requests, and those done elsewhere, too.
+        /// Include ignored, archived and done requests, including those done elsewhere.
         #[arg(long)]
         all: bool,
         /// Print the requests, and how often triage was right per kind, as JSON.
@@ -65,6 +67,22 @@ examples:
     /// Have a request triaged again, ignored or not: the agent triages it at its next look.
     Retriage {
         id: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Mark requests done. They leave the counts but stay in `proofkin inbox list --state done`.
+    Done {
+        /// The requests' IDs, as `proofkin inbox list` shows them.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Undo marking requests done: each goes back to the state it had.
+    Undone {
+        /// The requests' IDs, as `proofkin inbox list --state done` shows them.
+        #[arg(required = true)]
+        ids: Vec<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -762,6 +780,7 @@ pub(super) enum StateArg {
     Waiting,
     New,
     Triaged,
+    Done,
     DoneElsewhere,
     Ignored,
     Archived,
@@ -773,6 +792,7 @@ impl StateArg {
             Self::Waiting => State::Waiting,
             Self::New => State::New,
             Self::Triaged => State::Triaged,
+            Self::Done => State::Done,
             Self::DoneElsewhere => State::DoneElsewhere,
             Self::Ignored => State::Ignored,
             Self::Archived => State::Archived,
@@ -928,6 +948,31 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 inbox::triage::EVERY.as_secs() / 60
             );
         }
+        InboxCommand::Done { ids, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let each = inbox::requests::set_done(
+                &profile,
+                &ids,
+                InboxDoneEvent::Done,
+                InboxFrom::CommandLine,
+            )?;
+            print_each(&each, |id| {
+                format!(
+                    "request {id} is done; undo with: proofkin inbox undone {id} --profile {}",
+                    profile.name
+                )
+            })?;
+        }
+        InboxCommand::Undone { ids, profile } => {
+            let profile = owners_profile(&profile.name)?;
+            let each = inbox::requests::set_done(
+                &profile,
+                &ids,
+                InboxDoneEvent::Undone,
+                InboxFrom::CommandLine,
+            )?;
+            print_each(&each, |id| format!("request {id} is no longer marked done"))?;
+        }
         InboxCommand::Archive { ids, profile } => {
             let profile = owners_profile(&profile.name)?;
             let ids: Vec<String> = ids.iter().map(|id| id.trim().to_owned()).collect();
@@ -960,7 +1005,6 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
             state,
             profile,
         } => {
-            use proofkin::audit::{InboxDeleteEvent, InboxFrom};
             let profile = owners_profile(&profile.name)?;
             let now = proofkin::runs::unix_now();
             let state = state.map(StateArg::state);
@@ -994,7 +1038,6 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
             printed?;
         }
         InboxCommand::Undelete { ids, profile } => {
-            use proofkin::audit::{InboxDeleteEvent, InboxFrom};
             let profile = owners_profile(&profile.name)?;
             let ids: Vec<String> = ids.iter().map(|id| id.trim().to_owned()).collect();
             let now = proofkin::runs::unix_now();

@@ -8,7 +8,8 @@
 // the fold says how many hidden characters it holds (#2624). The
 // owner can ignore one, have it triaged again, open it where it was asked and grade its triage
 // (right or wrong kind, right or wrong repository), and sees how often triage was right, per
-// kind: those four are all a request offers itself. An ignored one offers Stop ignoring in the
+// kind. Mark done folds a request under Done, newest completion first, with Undo (#3566).
+// An ignored one offers Stop ignoring in the
 // Ignored fold, and the row it brings back offers Undo in Ignore's place (#2669). One that came
 // back on its own, when someone asked the owner directly again, says who, how and when. One done
 // elsewhere (its pull request merged or closed, its review or assignment gone, #2892) says why
@@ -86,6 +87,8 @@ const inboxState = {
   grading: new Map(),
   /** Whether the ignored requests are shown. */
   ignoredOpen: false,
+  /** Whether the requests marked done are shown (#3566). */
+  doneOpen: false,
   /** Whether the archived requests are shown (#3523). */
   archivedOpen: false,
   /** How long the agent keeps a delete undoable (#3523): the `undo_ms` of its last bulk answer,
@@ -127,7 +130,7 @@ const inboxState = {
   checked: new Set(),
   /** How many requests the toolbar's filters hid at the last draw. */
   filteredOut: 0,
-  /** The bulk action that runs ("ignore", "triage", "archive" or "delete"), or "". */
+  /** The bulk action that runs, or "". */
   bulkBusy: "",
   /** Why the last bulk call failed, in the agent's words. */
   bulkError: "",
@@ -271,11 +274,14 @@ const INBOX_STATES = {
   waiting: { rank: 0, chip: "needs_you", text: "Waits for you" },
   new: { rank: 1, chip: "waiting", text: "Not triaged yet" },
   triaged: { rank: 2, chip: "done", text: "Triaged" },
-  done_elsewhere: { rank: 3, chip: "done", text: "Done elsewhere" },
-  snoozed: { rank: 4, chip: "paused", text: "Snoozed" },
+  done: { rank: 3, chip: "done", text: "Done" },
+  done_elsewhere: { rank: 4, chip: "done", text: "Done elsewhere" },
   ignored: { rank: 5, chip: "skipped", text: "Ignored" },
   archived: { rank: 6, chip: "skipped", text: "Archived" },
+  snoozed: { rank: 7, chip: "paused", text: "Snoozed" },
 };
+
+const INBOX_FOLDS = ["snoozed", "done", "ignored", "archived"];
 
 /** A status chip of the closed set (`key`) and, beside it after a space, `text`, what the inbox
  * says of the item in its own words, where they say more than the chip. */
@@ -325,7 +331,7 @@ const INBOX_GROUP_FOLDED_OVER = 3;
 
 /** Where a group's Ignore all and its Undo, and the bulk actions on the checked requests, send
  * their IDs (#2893): {"action", "ids"}, the action "ignore", "unignore", "triage", "snooze",
- * "unsnooze", "archive", "unarchive", "delete" or "undelete" (#3523), answered {"results":
+ * "unsnooze", "done", "undone", "archive", "unarchive", "delete" or "undelete", answered {"results":
  * [{"id", "ok", "error"}], "undo_ms"}, a result for each ID. A snooze says until when too
  * (#2621): {"until"}, a time to come in milliseconds since the Unix epoch, or "activity" for
  * until there's new activity on the request. A delete takes {"state"} in place of the IDs to
@@ -356,9 +362,9 @@ function inboxUndoMs() {
 const INBOX_LOADING_AFTER_MS = 1000;
 
 /** Whether request `r` is snoozed (#2621): the agent says so with its `snoozed`, { until_ms,
- * at_ms }, while its snooze holds. An ignored or archived one is ignored or archived. */
+ * at_ms }, while its snooze holds. Marking done, ignoring or archiving ends the snooze. */
 function inboxSnoozed(r) {
-  return Boolean(r.snoozed) && r.state !== "ignored" && r.state !== "archived";
+  return Boolean(r.snoozed) && r.state !== "done" && r.state !== "ignored" && r.state !== "archived";
 }
 
 /** Until when request `r` is snoozed, in words: "until 09:00", or "until there's new activity"
@@ -405,7 +411,7 @@ function inboxPaged(info) {
 const INBOX_FIND_MS = 300;
 
 /** The states the agent filters the Inbox's requests by (GET /api/inbox's `state`). */
-const INBOX_FOUND_STATES = ["new", "waiting", "triaged", "done_elsewhere", "ignored", "archived"];
+const INBOX_FOUND_STATES = ["new", "waiting", "triaged", "done", "done_elsewhere", "ignored", "archived"];
 
 /** The toolbar's chips the agent filters by, each as GET /api/inbox's filter of that name. */
 const INBOX_FOUND_CHIPS = ["state", "source", "kind", "grade"];
@@ -533,7 +539,7 @@ function inboxFoundView() {
 
 function inboxViewName(r, together) {
   if (inboxSnoozed(r)) return "snoozed";
-  if (r.state === "archived") return "archived";
+  if (r.state === "done" || r.state === "archived") return r.state;
   if (r.state === "ignored" && !together) return "ignored";
   return "main";
 }
@@ -550,12 +556,15 @@ function inboxPages(sorted, together) {
   const answer = found ? found.answer : inboxState.info;
   const folds = found ? answer?.fold_matches : answer?.views;
   const page = (name) => ({ name, found, requests: [], read: 0 });
-  const pages = { main: page("main"), ignored: page("ignored"), snoozed: page("snoozed"), archived: page("archived") };
+  const pages = { main: page("main") };
+  for (const name of INBOX_FOLDS) pages[name] = page(name);
   for (const r of sorted) pages[inboxViewName(r, together)].requests.push(r);
+  // The toolbar sorts by when requests were asked, not when the owner finished them.
+  pages.done.requests.sort((a, b) => Date.parse(b.done_at) - Date.parse(a.done_at));
   if (!answer || !source.next) return pages;
   for (const r of answer.requests) pages[inboxViewName(r, together)].read += 1;
   pages.main.total = answer.total;
-  for (const name of ["ignored", "snoozed", "archived"]) {
+  for (const name of INBOX_FOLDS) {
     if (name === "ignored" && together) continue;
     const only = inboxState.info.views?.[name] === inboxState.info.total;
     pages[name].total = folds?.[name] ?? (only ? answer.total : pages[name].read);
@@ -583,7 +592,8 @@ function inboxViewPath(path, name) {
   const params = new URLSearchParams(path.split("?")[1]);
   if (name === "main") {
     const states = params.get("state")?.split(",") ?? INBOX_FOUND_STATES;
-    params.set("state", states.filter((s) => s !== "archived" && (s !== "ignored" || inboxIgnoredTogether())).join(","));
+    const together = inboxIgnoredTogether();
+    params.set("state", states.filter((state) => inboxViewName({ state }, together) === "main").join(","));
     params.set("snoozed", "false");
   } else if (name === "snoozed") params.set("snoozed", "true");
   else params.set("state", name);
@@ -637,8 +647,8 @@ function inboxDetailed(r) {
   const key = inboxDetailKey(r);
   const read = inboxState.details.get(r.id);
   if (read && read.key === key) {
-    const { state, snoozed, back, done_elsewhere: elsewhere } = r;
-    return { ...read.request, state, snoozed, back, done_elsewhere: elsewhere };
+    const { state, snoozed, back, done_at, done_by, done_elsewhere } = r;
+    return { ...read.request, state, snoozed, back, done_at, done_by, done_elsewhere };
   }
   if (inboxState.detailFailed.get(r.id) !== key) inboxReadDetail(r);
   return { ...r, places: r.place ? [r.place] : [] };
@@ -930,6 +940,12 @@ function inboxReread() {
 function inboxApply(answer) {
   inboxState.info = answer;
   inboxState.pending = null;
+  // A new direct ask can bring the request back before its inline Undo expires.
+  if ($("#inbox-done-undo")?.firstElementChild) {
+    for (const r of answer.requests) {
+      if (r.state !== "done") undoOffers.get(`inbox-done:${r.id}`)?.end();
+    }
+  }
   const ids = (answer?.requests ?? []).map((r) => r.id);
   const kept = inboxState.seen ? ids.filter((id) => inboxState.seen.has(id)) : [];
   inboxState.seen = new Set(kept.length ? kept : ids);
@@ -1019,9 +1035,7 @@ async function inboxShowMore(list, button) {
   }
 }
 
-/** The requests in the order the agent lists them: those waiting first, then those not triaged
- * yet, then the rest, then those done elsewhere, then those ignored; each group asked last
- * first. */
+/** The requests in state order, newest ask first. The Done fold sorts by completion instead. */
 function inboxSorted(requests) {
   return [...requests].sort(inboxTriageOrder);
 }
@@ -1032,13 +1046,13 @@ function inboxTriageOrder(a, b) {
 }
 
 /** How many of the handlers' proposals wait for the owner: changes to sign off, and practice
- * drafts not graded yet. Those of a request done elsewhere, snoozed (#2621), archived or deleted
+ * drafts not graded yet. Those of a request done here or elsewhere, snoozed, archived or deleted
  * (#3523) don't count. */
 function inboxWaitingAnswers() {
   let signOffs = 0;
   let drafts = 0;
   const done = new Set((inboxState.info?.requests ?? [])
-    .filter((r) => r.state === "done_elsewhere" || r.state === "archived" || inboxSnoozed(r)).map((r) => r.id));
+    .filter((r) => r.state === "done" || r.state === "done_elsewhere" || r.state === "archived" || inboxSnoozed(r)).map((r) => r.id));
   for (const id of inboxState.askedGone ?? []) done.add(id);
   for (const run of inboxState.runs) {
     if (done.has(run.request)) continue;
@@ -1125,6 +1139,11 @@ function renderInbox({ restored = [] } = {}) {
     if (r.state === "done_elsewhere") row.setAttribute("data-find-uncounted", "");
     return row;
   };
+  // With a whole list rather than a page, Find has no server total. Search Done
+  // even when its fold is closed and has no rows in the DOM.
+  const localFind = !searched && inboxFindTest();
+  if (localFind) pages.done.requests = pages.done.requests.filter((r) => !localFind(found(r)));
+  list.inboxDoneMatches = localFind ? pages.done.requests.length : 0;
   // A row or group whose request didn't change is drawn again as the same element (#3184), and
   // only those the list draws are made, unless the find must read them all.
   const used = new Set();
@@ -1156,15 +1175,12 @@ function renderInbox({ restored = [] } = {}) {
   // A fold's first match may be on a later page. Only the panel can count matches for
   // qualifiers the agent doesn't handle.
   const folds = searched?.finding && searched.answer && !searched.keeps ? searched.answer.fold_matches : null;
-  const fold = $("#inbox-ignored");
-  const nap = $("#inbox-snoozed");
-  const shelf = $("#inbox-archived");
-  inboxDrawFold(fold, pages.ignored, used);
-  inboxDrawFold(nap, pages.snoozed, used);
-  inboxDrawFold(shelf, pages.archived, used);
+  const foldLists = inboxFolds();
+  for (const [fold, , name] of foldLists) inboxDrawFold(fold, pages[name], used);
   for (const key of [...inboxState.rows.keys()]) if (!used.has(key)) inboxState.rows.delete(key);
   inboxDrawViewCounts({
     snoozed: pages.snoozed.requests.length,
+    done: pages.done.requests.length,
     ignored: together ? open.filter((r) => r.state === "ignored").length : pages.ignored.requests.length,
     archived: pages.archived.requests.length,
     done_elsewhere: open.filter((r) => r.state === "done_elsewhere").length,
@@ -1173,10 +1189,10 @@ function renderInbox({ restored = [] } = {}) {
   inboxState.filteredOut = view ? Math.max(0, whole - (view.total ?? requests.length)) : requests.length - sorted.length;
   inboxSyncSelection();
   // The agent counts matches in the folds and on pages not read yet, unlike inboxListIds.
-  const listed = requests.some((r) => !inboxSnoozed(r) && r.state !== "ignored" && r.state !== "archived");
-  const filtering = sorted.length < requests.length || Boolean(inboxFindTest());
+  const listed = requests.some((r) => inboxViewName(r, false) === "main");
+  const filtering = sorted.length < requests.length || Boolean(localFind);
   inboxState.noMatch = searched ? !searched.error && searched.answer?.total === 0
-    : listed && filtering && !inboxListIds().shown.length;
+    : listed && filtering && !inboxListIds().shown.length && !pages.done.requests.length;
   inboxDrawStates();
   inboxRove();
   inboxSyncReading(scroll);
@@ -1190,7 +1206,7 @@ function renderInbox({ restored = [] } = {}) {
   // A folded group draws none of its rows (#3184).
   const folded = again ? (inboxRowShows(again) ? null : again.closest("[data-group]"))
     : (kept.attr ?? "data-request") === "data-request" ? inboxListed(kept.id)?.group ?? null : null;
-  const hidden = !again || [fold, nap, shelf].some((f) => f.contains(again) && !f.open) || Boolean(folded);
+  const hidden = !again || foldLists.some(([f]) => f.contains(again) && !f.open) || Boolean(folded);
   const find = (key) => (key ? again.querySelector(`[data-inbox-focus="${key}"]`) : null);
   // A row folded into its group gives focus to the group's toggle.
   const target = folded ? folded.querySelector(".inbox-group-toggle")
@@ -1405,11 +1421,17 @@ const INBOX_BACK_KINDS = {
   assignment: "with a new assignment",
 };
 
-/** Why an ignored request came back, in a line: who asked the owner again, how and when. */
+/** Why a request came back, in a line: who asked the owner again, how and when. */
 function inboxBackWords(back) {
   const how = INBOX_BACK_KINDS[back.kind];
   const when = Number.isFinite(back.at_ms) ? `, ${stamp(back.at_ms)}` : "";
   return `Back: ${back.by || "Someone"} asked you again${how ? ` ${how}` : ""}${when}`;
+}
+
+/** done_at is RFC 3339, unlike asked_ms. */
+function inboxDoneWords(r) {
+  const at = Date.parse(r.done_at);
+  return ["Marked done", r.done_by ? `by ${r.done_by}` : null, Number.isFinite(at) ? stamp(at) : null].filter(Boolean).join(" ");
 }
 
 /** Why a request is done elsewhere, in a line: what became of what it is about, and when
@@ -1456,6 +1478,7 @@ function inboxRow(r, pickable = false) {
     place ? `${place.source_name} in ${place.where}` : null,
     stamp(r.asked_ms),
     `${count} ${count === 1 ? "message" : "messages"}`,
+    r.state === "done" ? inboxDoneWords(r) : null,
   ].filter(Boolean).join(" · ");
   const selected = inboxState.selected === r.id;
   const reason = Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
@@ -1581,7 +1604,7 @@ function inboxGroupRowsAll(li) {
   return live ? live.g.requests.map(live.row) : [...li.querySelectorAll("li[data-request]")];
 }
 
-/** Draws `fold` (Snoozed, Ignored or Archived) a page at a time
+/** Draws `fold` a page at a time
  * (#3184), only while open: closed, it draws none, and opened again, its first
  * page. Its rows are keyed `kind` and each id (see inboxCachedRow), noted in `used`; an Archived
  * row has a checkbox. The selected, keyboard's and checked requests are drawn however far down
@@ -2147,6 +2170,7 @@ const INBOX_BULK_WORDS = {
     busy: "Asking…", ok: "triaged again at the agent's next look", refused: "not triaged again",
     failed: "Couldn't have them triaged again", did: (what) => `Asked to triage ${what} again`,
   },
+  done: { busy: "Marking done…", ok: "marked done", refused: "not marked done", failed: "Couldn't mark them done", did: (what) => `Marked ${what} done` },
   archive: { busy: "Archiving…", ok: "archived", refused: "not archived", failed: "Couldn't archive them", did: (what) => `Archived ${what}` },
   unarchive: { busy: "Unarchiving…", ok: "unarchived", refused: "not unarchived", failed: "Couldn't unarchive them", did: (what) => `Unarchived ${what}` },
   delete: { busy: "Deleting…", ok: "deleted", refused: "not deleted", failed: "Couldn't delete them", did: (what) => `Deleted ${what}` },
@@ -2154,7 +2178,7 @@ const INBOX_BULK_WORDS = {
 
 /** The action that undoes each bulk action the bar's Undo undoes (#2893, #3523). A bulk delete's
  * Undo isn't the bar's: it stays above the list, as each delete's does (inboxOfferDeleteUndo). */
-const INBOX_BULK_UNDO = { ignore: "unignore", archive: "unarchive", unarchive: "archive" };
+const INBOX_BULK_UNDO = { ignore: "unignore", done: "undone", archive: "unarchive", unarchive: "archive" };
 
 /** What hides a row of the list as the Inbox's find bar (ui/pane-find.js, #3523) does, by its
  * text and its record: a test of a row's <li>, or null while the find finds nothing or the page
@@ -2283,6 +2307,7 @@ function inboxSyncSelection() {
     snooze: [$("#inbox-bulk-snooze"), n - a, `Snooze ${these(n - a)}…`],
     ignore: [$("#inbox-bulk-ignore"), n - a, `Ignore ${these(n - a)}`],
     triage: [$("#inbox-bulk-triage"), n - a, `Triage ${n - a} again`],
+    done: [$("#inbox-bulk-mark-done"), n - a, `Mark ${these(n - a)} done`],
     archive: [$("#inbox-bulk-archive"), n - a, `Archive ${these(n - a)}`],
     unarchive: [$("#inbox-bulk-unarchive"), a, `Unarchive ${these(a)}`],
     delete: [$("#inbox-bulk-delete"), n, `Delete ${these(n)}`],
@@ -2340,13 +2365,13 @@ function inboxPickChanged(box) {
   inboxRove();
 }
 
-/** Does `action` ("ignore", "triage", "archive", "unarchive" or "delete") to the checked
+/** Does `action` ("ignore", "triage", "done", "archive", "unarchive" or "delete") to the checked
  * requests the list or the open Archived fold shows that it applies to (see inboxBulkFits), and
  * to no other (#2893, #3523): their IDs in one call (INBOX_BULK_PATH), its button saying so
  * meanwhile. Ignoring or deleting more than one asks first, naming how many, as it settles
  * requests the owner may not have opened. Those done are no longer checked; those refused stay
  * checked, and the bar says what became of each, in the agent's words, with an inline Undo for
- * those ignored, archived or unarchived; those deleted have theirs above the list, focused,
+ * those ignored, marked done, archived or unarchived; those deleted have theirs above the list, focused,
  * which lasts its whole window whatever the bar does next. A failed call says why in the bar.
  * Focus on a button gone, once nothing is checked, goes to what it did. */
 async function inboxBulkAct(action) {
@@ -2397,11 +2422,11 @@ async function inboxBulkAct(action) {
   for (const id of done) {
     inboxState.checked.delete(id);
     inboxState.errors.delete(id);
-    if (action !== "ignore" && action !== "archive") continue;
+    if (action !== "ignore" && action !== "archive" && action !== "done") continue;
     inboxState.grading.delete(id);
     inboxState.unignored.delete(id);
-    // Folded away with the ignored or archived ones, it is no longer the one read.
-    if ((action === "archive" || !together) && inboxState.selected === id) inboxState.selected = null;
+    // Folded away, it is no longer the one read.
+    if ((action !== "ignore" || !together) && inboxState.selected === id) inboxState.selected = null;
   }
   if (action === "delete") inboxDropRequests(done);
   if (results) {
@@ -2423,18 +2448,16 @@ async function inboxBulkAct(action) {
   if (pressed?.hidden && $("#inbox-bulk").contains(pressed)) $("#inbox-bulk-said").focus();
 }
 
-/** The bar's inline Undo of a bulk Ignore or Archive (`action`, #2893, #3523), while it says
- * what it did: stops ignoring or unarchives the requests `ids` it did, in one call
- * (INBOX_BULK_PATH). Those the agent refused stay in it, and its error names them, in the agent's
- * words. Done, the bar says nothing more of it, and focus goes to the first of them back in the
- * list. */
-function inboxOfferBulkUndo(action, ids) {
+/** Undo the successful IDs in one call, retrying only refusals. A single Mark done
+ * leaves its Undo above the list, independent of the selection bar. */
+function inboxOfferBulkUndo(action, ids, single = null) {
   const all = [...ids];
   let left = [...ids];
   const n = ids.length;
   offerUndo({
-    key: "inbox-bulk", host: $("#inbox-bulk-undo"), count: n,
-    what: INBOX_BULK_WORDS[action].did(`${n} ${n === 1 ? "request" : "requests"}`),
+    key: single ? `inbox-done:${single.id}` : "inbox-bulk",
+    host: single ? $("#inbox-done-undo") : $("#inbox-bulk-undo"), count: n,
+    what: INBOX_BULK_WORDS[action].did(single ? `“${single.headline || "No subject"}”` : `${n} ${n === 1 ? "request" : "requests"}`),
     ms: inboxUndoMs(),
     restore: async () => {
       const undo = INBOX_BULK_UNDO[action];
@@ -2445,8 +2468,10 @@ function inboxOfferBulkUndo(action, ids) {
       if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
     },
     undone: () => {
-      inboxState.bulkDone = null;
-      inboxDrawBulkDone();
+      if (!single) {
+        inboxState.bulkDone = null;
+        inboxDrawBulkDone();
+      }
       renderInbox();
       inboxFocusBack(all);
     },
@@ -2484,10 +2509,10 @@ function inboxBulkClose() {
 
 /** Request `r`'s reading pane (#2893), beside the list on a wide panel and under its row on a
  * narrow one: what it is about, whole; who sent its newest message and what Proofkin checked of
- * them, apart from what they wrote; why it came back from the ignored ones, or why it is done
+ * them, apart from what they wrote; why it came back, when it was marked done, or why it is done
  * elsewhere; what they wrote, folded; its triage and why, and the owner's grade; then Open,
  * Ignore (Stop ignoring once ignored, Undo once the owner stopped ignoring it), Triage again,
- * Archive (Unarchive once archived, which offers none of Snooze, Ignore and Triage again), Delete
+ * Mark done (Undo once done), Archive (Unarchive once archived), Delete
  * and Grade…, all it offers itself; then what its handlers did with it. Escape in it goes back to
  * its row. */
 function inboxReading(summary) {
@@ -2495,10 +2520,11 @@ function inboxReading(summary) {
   const id = `inbox-${r.id}`;
   const busy = inboxState.busy.get(r.id);
   const archived = r.state === "archived";
+  const done = r.state === "done";
   const t = r.triage;
   const grading = inboxState.grading.get(r.id);
   // Why a request not triaged yet waits, when the agent's next look can't triage it (#2564).
-  const untriaged = inboxState.info?.untriaged;
+  const untriaged = done ? "Requests marked done aren't triaged." : inboxState.info?.untriaged;
   const lines = t ? [
     el("p", { class: "small" }, ...wholeWords(inboxTriageWords(t))),
     t.why ? el("p", { class: "muted small" }, ...wholeWords(`Why: ${t.why}`)) : null,
@@ -2508,8 +2534,8 @@ function inboxReading(summary) {
       : "Of an earlier version of the request: it is triaged again at the agent's next look." }),
     el("p", { class: "small" }, inboxGradeWords(r.graded)),
   ] : [el("p", { class: "muted small", text: untriaged ?? "Not triaged yet: the agent triages it at its next look." })];
-  // Why an ignored request is back: someone asked the owner directly again (#2669).
-  const back = r.back && r.state !== "ignored" ? el("p", { class: "small inbox-back" }, ...wholeWords(inboxBackWords(r.back))) : null;
+  // Someone asked the owner directly again after they ignored or finished it.
+  const back = r.back && !done && r.state !== "ignored" ? el("p", { class: "small inbox-back" }, ...wholeWords(inboxBackWords(r.back))) : null;
   // Why it no longer waits: its pull request, issue or work item was done elsewhere (#2892).
   const doneElsewhere = r.state === "done_elsewhere" && r.done_elsewhere
     ? el("p", { class: "small" }, ...wholeWords(inboxDoneElsewhereWords(r.done_elsewhere))) : null;
@@ -2533,6 +2559,7 @@ function inboxReading(summary) {
     el("h3", { class: "inbox-reading-h", id: `${id}-heading` }, ...wholeWords(r.headline || "No subject")),
     inboxOrigin(r),
     back,
+    done ? el("p", { class: "small" }, ...wholeWords(inboxDoneWords(r))) : null,
     doneElsewhere,
     inboxBody(r),
     ...lines,
@@ -2543,8 +2570,7 @@ function inboxReading(summary) {
       r.link ? externalLink(r.link, "Open", `Open it in ${r.places.find((p) => p.link === r.link)?.source_name ?? "its source"}`,
         { class: "btn small", "data-icon": "external", "data-inbox-focus": "open" }) : null,
       // Snooze before Ignore (#2621): most of what the owner puts off they mean to come back to.
-      // The agent snoozes no request ignored, done elsewhere or archived.
-      archived || r.state === "ignored" || r.state === "done_elsewhere" ? null : inboxSnoozed(r)
+      archived || done || r.state === "ignored" || r.state === "done_elsewhere" ? null : inboxSnoozed(r)
         ? button("unsnooze", busy === "unsnooze" ? "Stopping…" : "Stop snoozing", {
           "data-inbox-fallback": "snooze", title: "Bring it back from the snoozed ones now, with the other requests",
           onclick: () => inboxUnsnoozeOne(r),
@@ -2554,7 +2580,7 @@ function inboxReading(summary) {
           title: "Put it away until a time you choose, or until there's new activity: Undo brings it back",
           onclick: (e) => inboxSnoozeOne(r, e.currentTarget),
         }),
-      archived ? null : r.state === "ignored"
+      archived || done ? null : r.state === "ignored"
         ? button("unignore", busy === "unignore" ? "Stopping…" : "Stop ignoring", {
           "data-inbox-fallback": "undo", title: "Bring it back from the ignored ones, with the other requests",
           onclick: () => inboxChange(r, "unignore"),
@@ -2568,21 +2594,30 @@ function inboxReading(summary) {
             title: "Leave it: it stays here, ignored, until someone asks you directly again or you stop ignoring it",
             onclick: () => inboxChange(r, "ignore"),
           }),
-      archived ? null : button("retriage", busy === "retriage" ? "Asking…" : "Triage again", {
+      archived || done ? null : button("retriage", busy === "retriage" ? "Asking…" : "Triage again", {
         "data-icon": "refresh", title: "Triage it again at the agent's next look",
         onclick: () => inboxChange(r, "retriage"),
       }),
+      archived ? null : done
+        ? button("undone", busy === "undone" ? "Undoing…" : "Undo", {
+          "data-inbox-fallback": "done", title: "Undo Mark done and restore the state this request had",
+          onclick: () => inboxMoveOne(r, "undone"),
+        })
+        : button("done", busy === "done" ? "Marking done…" : "Mark done", {
+          title: "Keep this finished request under Done until someone asks you directly again",
+          onclick: () => inboxMoveOne(r, "done"),
+        }),
       // Archive keeps it, out of the way, until the owner unarchives it; Delete takes it out of
       // the Inbox, with an inline Undo while the agent keeps it (#3523).
       archived
         ? button("unarchive", busy === "unarchive" ? "Unarchiving…" : "Unarchive", {
           "data-inbox-fallback": "archive", title: "Bring it back from the archived ones, with the other requests",
-          onclick: () => inboxArchiveOne(r, "unarchive"),
+          onclick: () => inboxMoveOne(r, "unarchive"),
         })
         : button("archive", busy === "archive" ? "Archiving…" : "Archive", {
           "data-inbox-fallback": "unarchive",
           title: "Put it away under Archived, out of every count, until you unarchive it or someone asks you directly again",
-          onclick: () => inboxArchiveOne(r, "archive"),
+          onclick: () => inboxMoveOne(r, "archive"),
         }),
       button("delete", busy === "delete" ? "Deleting…" : "Delete", {
         title: `Take it out of the Inbox: Undo brings it back ${undoWindowWords(inboxUndoMs())}, then it is gone for good`,
@@ -2606,9 +2641,7 @@ function inboxReading(summary) {
   return pane;
 }
 
-/** The rows' buttons the arrow keys move between, in the order they show: the list's (a group's
- * toggle, then its rows' while it is open), then the Snoozed, Ignored and Archived folds' while
- * open. */
+/** The rows' buttons the arrow keys move between: the list's, then each open fold's. */
 function inboxRowButtons() {
   return [
     ...inboxListButtons($("#inbox-list")),
@@ -2616,14 +2649,9 @@ function inboxRowButtons() {
   ];
 }
 
-/** The folds under the list, each [its details, its list]: Snoozed (#2621), Ignored, then
- * Archived (#3523). */
+/** The folds under the list, each [its details, its list, its view name]. */
 function inboxFolds() {
-  return [
-    [$("#inbox-snoozed"), $("#inbox-snoozed-list")],
-    [$("#inbox-ignored"), $("#inbox-ignored-list")],
-    [$("#inbox-archived"), $("#inbox-archived-list")],
-  ];
+  return INBOX_FOLDS.map((name) => [$(`#inbox-${name}`), $(`#inbox-${name}-list`), name]);
 }
 
 /** The buttons of list `list`'s rows and groups that show (#2893): not those of a folded
@@ -2669,7 +2697,7 @@ function inboxSelect(id) {
 
 /** Selects request `id` and shows its row, whatever hid it (#2619): one waiting for "N new –
  * show" is drawn, the toolbar's filters and the find are cleared when they hide it, its folded
- * group shows its rows, and the fold it is in (Snoozed, Ignored or Archived, #3523) opens. */
+ * group shows its rows, and the fold it is in opens. */
 function inboxReveal(id) {
   inboxState.seen?.add(id);
   inboxSelect(id);
@@ -2686,10 +2714,9 @@ function inboxReveal(id) {
     inboxSelect(id);
   }
   // A fold draws its rows only while open (#3184).
-  const fold = inboxFolds().find(([f, list]) => !f.open && list?.inboxIds?.has(id))?.[0];
-  const open = { "inbox-snoozed": "snoozedOpen", "inbox-ignored": "ignoredOpen", "inbox-archived": "archivedOpen" }[fold?.id];
-  if (open) {
-    inboxState[open] = true;
+  const name = inboxFolds().find(([f, list]) => !f.open && list?.inboxIds?.has(id))?.[2];
+  if (name) {
+    inboxState[`${name}Open`] = true;
     renderInbox();
   }
 }
@@ -2816,7 +2843,7 @@ function inboxKeep(answer) {
     for (const state of Object.keys(INBOX_STATES)) {
       // Snoozed is no state of the agent's: a snoozed request counts nowhere (#2621), as one
       // done elsewhere doesn't (#2892), nor one archived (#3523).
-      if (state === "done_elsewhere" || state === "snoozed" || state === "archived") continue;
+      if (state === "done" || state === "done_elsewhere" || state === "snoozed" || state === "archived") continue;
       counts[state] = held.requests.filter((x) => x.state === state && !inboxSnoozed(x)).length;
     }
     held.counts = counts;
@@ -2878,29 +2905,27 @@ function inboxFocusAfterIgnore(id, after, summary = "#inbox-ignored-summary", fo
   else $("#inbox-h").focus();
 }
 
-/** Archives request `r` or unarchives it (`what`, #3523), by the bulk route with its one ID: the
- * button says so while it waits, and a refusal shows on its row in the agent's words. Once
- * archived, it folds away under Archived, is no longer the one read, and focus goes to the next
- * request's row, else to the Archived fold's summary. Unarchived, it stays the one read, and
- * focus stays on its pane's Archive. */
-async function inboxArchiveOne(r, what) {
+/** Move one request into Done or Archived, or restore it, through the bulk route.
+ * When it folds away, focus the next row or the destination fold's summary. */
+async function inboxMoveOne(r, what) {
   if (inboxState.busy.has(r.id)) return;
   inboxState.busy.set(r.id, what);
   inboxState.errors.delete(r.id);
   const foldList = inboxFolds().find(([, list]) => list.inboxIds?.has(r.id))?.[1];
   const listed = foldList ? [...foldList.inboxIds] : inboxListIds().all;
   const after = listed.slice(listed.indexOf(r.id) + 1);
-  let archived = false;
+  let destination = null;
   renderInbox();
   try {
     const [result] = await inboxBulk(what, [r.id]);
     if (!result.ok) throw new Error(result.error || "the agent refused it");
-    if (what === "archive") {
-      archived = true;
+    if (what === "archive" || what === "done") {
+      destination = what === "done" ? "done" : "archived";
       inboxState.grading.delete(r.id);
       inboxState.unignored.delete(r.id);
       inboxState.checked.delete(r.id);
       if (inboxState.selected === r.id) inboxState.selected = null;
+      if (what === "done") inboxOfferBulkUndo(what, [r.id], r);
     }
     await inboxReloadAfter(what, [r.id]);
   } catch (err) {
@@ -2909,7 +2934,7 @@ async function inboxArchiveOne(r, what) {
     inboxState.busy.delete(r.id);
     renderInbox();
   }
-  if (archived && listed.includes(r.id)) inboxFocusAfterIgnore(r.id, after, "#inbox-archived-summary", foldList);
+  if (destination && listed.includes(r.id)) inboxFocusAfterIgnore(r.id, after, `#inbox-${destination}-summary`, foldList);
 }
 
 /** Deletes request `r` (#3523), by the bulk route with its one ID, without asking first: Undo
@@ -2965,6 +2990,7 @@ function inboxDropRequests(ids) {
   }
   const gone = (inboxState.askedGone ??= new Set());
   for (const id of ids) {
+    undoOffers.get(`inbox-done:${id}`)?.end();
     for (const kept of [inboxState.checked, inboxState.errors, inboxState.grading, inboxState.unignored, inboxState.details]) {
       kept?.delete(id);
     }
@@ -2979,7 +3005,10 @@ function inboxDropRequests(ids) {
  * not behind "N new – show". A delta may leave it out, and a large Undo can replace the
  * pages read with just the first page (#3555). Read back what is missing from the agent. */
 async function inboxReloadAfter(action, ids) {
-  if (!ids.length || (action !== "undelete" && action !== "unarchive")) return loadInbox();
+  // A request marked from Find may be past the unfiltered pages read. Its delta
+  // belongs in Done immediately, not behind "N new – show" when Find is cleared.
+  if (action === "done") for (const id of ids) inboxState.seen?.add(id);
+  if (!ids.length || !["undelete", "unarchive", "undone"].includes(action)) return loadInbox();
   for (const id of ids) {
     inboxState.askedGone?.delete(id);
     inboxState.seen?.add(id);
@@ -3024,12 +3053,13 @@ function inboxKeepFoundPage(found, page, remove = null) {
   }
 }
 
-/** Read only missing rows, or ones that still show as archived after Unarchive. */
+/** Read only missing rows, or ones still in the fold they just left. */
 async function inboxRestoreRows(action, ids, failed) {
+  const previous = { unarchive: "archived", undone: "done" }[action];
   const missingFrom = (answer) => {
     const missing = new Set(ids);
     for (const r of answer.requests) {
-      if (action !== "unarchive" || r.state !== "archived") missing.delete(r.id);
+      if (r.state !== previous) missing.delete(r.id);
     }
     return missing;
   };
@@ -3038,9 +3068,9 @@ async function inboxRestoreRows(action, ids, failed) {
   // The find and chips have their own pages. Only the agent knows which requests match.
   const found = inboxState.found;
   if (found?.path && found.answer) {
-    // An unarchived request is no longer archived, so a filter on Archived alone can't list it.
+    // A filter on the former state alone can't list a restored request.
     const states = new URLSearchParams(found.path.split("?")[1] ?? "").get("state");
-    const unmatched = action === "unarchive" && states === "archived";
+    const unmatched = states === previous;
     await inboxRestorePages(missingFrom(found.answer), found, unmatched).catch(failed);
   }
   // Use row summaries for a large Undo rather than opening every request's messages.
@@ -3145,9 +3175,8 @@ function inboxDrawViewCounts(listed, together, folds) {
   const views = inboxState.info?.views ?? {};
   const count = (state) => Number.isFinite(views[state]) ? views[state] : listed[state] ?? 0;
   const found = inboxState.found;
-  for (const label of ["Snoozed", "Ignored", "Archived"]) {
-    const state = label.toLowerCase();
-    let text = `${label} (${count(state)})`;
+  for (const state of INBOX_FOLDS) {
+    let text = `${INBOX_STATES[state].text} (${count(state)})`;
     if (found?.finding && found.answer) {
       const onlyView = !found.keeps && views[state] === inboxState.info.total;
       const matches = folds?.[state] ?? (onlyView ? found.answer.total : listed[state]);
@@ -6433,33 +6462,16 @@ function initInboxHandlers() {
 /** Wires the panel's fold and the settings dialog (guarded with the page's other dialogs). */
 function initInbox() {
   // A fold draws its rows only while open (#3184): opening or closing one draws the panel again.
-  const fold = $("#inbox-ignored");
-  fold.addEventListener("toggle", () => {
-    if (!fold.hidden && inboxState.ignoredOpen !== fold.open) {
-      inboxState.ignoredOpen = fold.open;
-      return renderInbox();
-    }
-    inboxSyncReading();
-  });
-  const nap = $("#inbox-snoozed");
-  nap.addEventListener("toggle", () => {
-    if (!nap.hidden && inboxState.snoozedOpen !== nap.open) {
-      inboxState.snoozedOpen = nap.open;
-      return renderInbox();
-    }
-    inboxSyncReading();
-  });
-  const shelf = $("#inbox-archived");
-  shelf.addEventListener("toggle", () => {
-    if (!shelf.hidden && inboxState.archivedOpen !== shelf.open) {
-      inboxState.archivedOpen = shelf.open;
-      // Closed, its checked rows show no more, and are no longer checked.
-      return renderInbox();
-    }
-    inboxSyncSelection();
-    inboxSyncReading();
-  });
-  for (const [, list] of [[null, $("#inbox-list")], ...inboxFolds()]) {
+  for (const [fold, list, name] of [[null, $("#inbox-list")], ...inboxFolds()]) {
+    fold?.addEventListener("toggle", () => {
+      const key = `${name}Open`;
+      if (!fold.hidden && inboxState[key] !== fold.open) {
+        inboxState[key] = fold.open;
+        return renderInbox();
+      }
+      if (name === "archived") inboxSyncSelection();
+      inboxSyncReading();
+    });
     const more = list.nextElementSibling.querySelector("button");
     more.addEventListener("click", () => inboxShowMore(list, more));
     list.addEventListener("keydown", inboxRowKeys);
@@ -6475,6 +6487,7 @@ function initInbox() {
   $("#inbox-bulk-snooze").addEventListener("click", (e) => inboxSnoozeChecked(e.currentTarget));
   $("#inbox-bulk-ignore").addEventListener("click", () => inboxBulkAct("ignore"));
   $("#inbox-bulk-triage").addEventListener("click", () => inboxBulkAct("triage"));
+  $("#inbox-bulk-mark-done").addEventListener("click", () => inboxBulkAct("done"));
   // Archive and Delete (#3523), and Delete all under Ignored, Archived and done elsewhere.
   $("#inbox-bulk-archive").addEventListener("click", () => inboxBulkAct("archive"));
   $("#inbox-bulk-unarchive").addEventListener("click", () => inboxBulkAct("unarchive"));

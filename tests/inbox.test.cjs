@@ -50,7 +50,7 @@ const words = (node) => node.textContent.replace(/\s+/g, " ").trim();
 const panel = $("#inbox-panel");
 const rows = () => $("#inbox-list").querySelectorAll("li.inbox-request");
 const ignoredRows = () => $("#inbox-ignored-list").querySelectorAll("li.inbox-request");
-// Opens fold `id` (#inbox-ignored, -snoozed or -archived), or closes it, as the owner does: a fold
+// Opens fold `id` or closes it, as the owner does: a fold
 // draws its rows only while open (#3184).
 const showFold = async (id, open = true) => {
   $(`#${id}`).open = open;
@@ -230,12 +230,12 @@ async function everything() {
   assert.equal(open.getAttribute("target"), "_blank");
   assert.equal(open.getAttribute("rel"), "noopener");
   assert.equal(open.getAttribute("aria-label"), "Open it in GitHub (opens a new tab)");
-  // Nothing acts: Open, Snooze…, Ignore, Triage again, Archive, Delete and Grade… are all a
+  // Nothing acts: Open, Snooze…, Ignore, Triage again, Mark done, Archive, Delete and Grade… are all a
   // request offers.
-  assert.deepEqual(actions(first), ["Open", "Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
-  assert.deepEqual(actions(second), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
-  assert.deepEqual(actions(third), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete"], "no grade before a triage");
-  assert.deepEqual(actions(ignoredRows()[0]), ["Stop ignoring", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(first), ["Open", "Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(second), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(third), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete"], "no grade before a triage");
+  assert.deepEqual(actions(ignoredRows()[0]), ["Stop ignoring", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
   for (const li of [...rows(), ...ignoredRows()]) {
     const row = readRow(li.dataset.request);
     for (const button of row.querySelector(".inbox-reading").querySelectorAll("button")) {
@@ -754,7 +754,7 @@ async function everything() {
   // Drawn as text from outside: its link says where it goes.
   assert.deepEqual(bodyFold.querySelectorAll("a").map(words), ["Merge (evil.example)"]);
   // Its row offers what every request does, and nothing waits for a sign-off.
-  assert.deepEqual(actions(forged), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(forged), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
   assert.deepEqual(panel.querySelectorAll(".inbox-sign-off, .inbox-answer-buttons"), []);
   assert.equal(words($("#inbox-count")), "1 waiting");
   // A standing the page doesn't know says nothing was checked.
@@ -847,7 +847,7 @@ async function everything() {
   assert.equal(ruleTwelve().length, 1);
   assert.deepEqual(toasts, []);
 
-  console.log("ok: the Inbox panel lists each request with where it was asked, its triage and why, and its state, offers only Open, Snooze…, Ignore, Triage again, Archive, Delete and Grade…, shows how often triage was right per kind, and each connected repository's row shows and changes its Inbox settings; who sent a request shows apart from what they wrote, with their standing, their name in a box of its own, and what they wrote builds no control, loads nothing, shows each link's host and counts its hidden characters on its fold");
+  console.log("ok: the Inbox panel lists each request with where it was asked, its triage and why, and its state, offers only Open, Snooze…, Ignore, Triage again, Mark done, Archive, Delete and Grade…, shows how often triage was right per kind, and each connected repository's row shows and changes its Inbox settings; who sent a request shows apart from what they wrote, with their standing, their name in a box of its own, and what they wrote builds no control, loads nothing, shows each link's host and counts its hidden characters on its fold");
 }
 
 // ---------- done elsewhere (#2892) ----------
@@ -931,7 +931,7 @@ async function doneElsewhere() {
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
   // Its actions are any request's but Snooze…, which the agent refuses for it: only its chip and
   // reason line differ.
-  assert.deepEqual(actions(rowOf(merged.id)), ["Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(rowOf(merged.id)), ["Ignore", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
 
   // Triage again brings it back: it counts again, and says nothing of where it was.
   const release = deferred();
@@ -2359,14 +2359,32 @@ async function serverFind() {
     done_elsewhere: null, snoozed: null, hidden: 0, stamp: "s1",
   });
   const all = Array.from({ length: 60 }, (_, i) => summary(i));
+  all[58] = { ...all[58], headline: "Send the invoice", state: "done", done_at: "2026-12-21T12:30:00Z", done_by: "work" };
   all[59].asked_ms = Date.UTC(2025, 0, 2);
   const page = (items, total, next) => ({
     collection: "inbox", version: 7, since: null, full: true, items, total, next, limit: 50,
-    on: true, counts: { waiting: 58 }, views: { waiting: 58, triaged: 1, ignored: 1 }, tallies: {},
+    on: true, counts: { waiting: 57 }, views: { waiting: 57, triaged: 1, done: 1, ignored: 1 }, tallies: {},
   });
-  answer = (call) => {
+  answer = (call, body) => {
     if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), 60, "c50") };
     if (call === "GET /api/inbox?limit=50&q=signing") return { body: page([all[55]], 1, null) };
+    if (call === "POST /api/inbox/bulk") {
+      assert.deepEqual(body, { action: "done", ids: ["p55"] });
+      all[55] = { ...all[55], state: "done", done_at: "2026-12-22T12:30:00Z", done_by: "work" };
+      return { body: { results: [{ id: "p55", ok: true }] } };
+    }
+    if (call === "GET /api/inbox?limit=50&since=7" || call === "GET /api/inbox?limit=50&q=signing&since=7") {
+      return { body: {
+        collection: "inbox", version: 8, since: 7, full: false, changed: [all[55]], total: call.includes("q=") ? 1 : 60,
+        counts: { waiting: 56 }, views: { waiting: 56, triaged: 1, done: 2, ignored: 1 },
+      } };
+    }
+    if (call === "GET /api/inbox?limit=50&q=send") {
+      return { body: { ...page(all.slice(0, 50), 51, "c50"), fold_matches: { done: 1 } } };
+    }
+    if (call === "GET /api/inbox?limit=50&q=send&state=done" || call === "GET /api/inbox?limit=50&q=invoice&state=done") {
+      return { body: { ...page([all[58]], 1, null), fold_matches: { done: 1 } } };
+    }
     if (call === "GET /api/inbox?limit=50&q=unavailable") return { status: 503, body: { error: "Store busy" } };
     if (call === "GET /api/inbox?limit=50&q=update") {
       return { body: { ...page(all.slice(0, 50), 51, "c50"), fold_matches: { ignored: 1 } } };
@@ -2459,6 +2477,25 @@ async function serverFind() {
   assert.equal(ignoredRows().length, 1);
   assert.equal(document.activeElement, rowButton("p59"));
   await showFold("inbox-ignored", false);
+  find("send");
+  await settled();
+  assert.equal(words($("#inbox-done-summary")), "Done (1) · 1 match");
+  assert.equal($("#inbox-done").hidden, false);
+  assert.equal($("#inbox-more").hidden, true);
+  await showFold("inbox-done");
+  await fire($("#inbox-done-more-show"), "click");
+  assert.equal(requests.at(-1), "GET /api/inbox?limit=50&q=send&state=done");
+  assert.equal(title(rowOf("p58")), "Send the invoice");
+  assert.equal(status(), "51 matches in the Inbox");
+  await showFold("inbox-done", false);
+  find("is:done invoice");
+  await settled();
+  assert.equal(status(), "1 match in the Inbox");
+  assert.equal(noMatch(), false);
+  assert.deepEqual(drawn(), []);
+  await showFold("inbox-done");
+  assert.equal(title(rowOf("p58")), "Send the invoice");
+  await showFold("inbox-done", false);
   // A qualifier matched only on the page must not reuse the plain list's 304 or
   // lose its cursor. Only the last (ignored) request is recent enough.
   find("since:2025-01-01");
@@ -2483,11 +2520,22 @@ async function serverFind() {
   assert.match(words($("#inbox-error")), /Store busy/);
   assert.equal(status(), "", "a read error is not a miss");
   assert.equal(noMatch(), false);
+  find("signing");
+  await settled();
+  const pick = rowOf("p55").querySelector(".inbox-pick");
+  pick.checked = true;
+  await fire(pick, "change");
+  await fire($("#inbox-bulk-mark-done"), "click");
   find("");
+  await settled();
+  await showFold("inbox-done");
+  assert.equal(title(rowOf("p55")), "Rotate the signing key", "marked from Find, not hidden behind N new");
+  assert.equal($("#inbox-fresh-show").hidden, true);
+  await showFold("inbox-done", false);
 
   // The only matches are in a closed fold. Neither the first page nor the whole view's
   // Delete all count is the number the agent found (#3563).
-  let version = 7;
+  let version = 8;
   for (const label of ["Ignored", "Archived", "Snoozed"]) {
     const fold = label.toLowerCase();
     const fields = fold === "snoozed" ? { state: "waiting", snoozed: { until_ms: null } } : { state: fold };
@@ -2691,6 +2739,75 @@ async function inboxPage() {
   console.log("ok: the Inbox has a page of its own at #inbox, which reads it only while it shows; #inbox/<request> selects the request; the keyboard works on it; and a phone shows the list or the request, with Back to the list");
 }
 
+async function markDone() {
+  const earlier = "2026-12-20T12:00:00Z";
+  const later = "2026-12-22T14:00:00Z";
+  const finished = (r, done_at) => ({ ...r, prior_state: r.state, state: "done", done_by: "work", done_at });
+  let listed = [finished(review, earlier), question, notice, fresh];
+  const sent = [];
+  answer = (call, body) => {
+    if (call === "GET /api/inbox?limit=50") return { body: inbox({ requests: listed }) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [
+      { request: question.id, proposals: [{ acted: { status: "practice", graded: false } }] },
+    ] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    assert.equal(call, "POST /api/inbox/bulk");
+    sent.push(body);
+    listed = listed.map((r) => {
+      if (!body.ids.includes(r.id) || r.id === fresh.id) return r;
+      if (body.action === "done") return finished(r, later);
+      return { ...r, state: r.prior_state, prior_state: null, done_at: null, done_by: null };
+    });
+    return { body: { results: body.ids.map((id) => id === fresh.id
+      ? { id, ok: false, error: "Already archived" } : { id, ok: true }) } };
+  };
+  await S.loadInbox();
+  assert.equal(words($("#inbox-count")), "1 waiting · 1 draft to grade");
+  await fire(control(rowOf(question.id), "done"), "click");
+  assert.deepEqual(sent.at(-1), { action: "done", ids: [question.id] });
+  assert.equal(words($("#inbox-count")), "0 waiting");
+  assert.equal(words($("#inbox-done-summary")), "Done (2)");
+  assert.equal(rowOf(question.id), null);
+  await showFold("inbox-done");
+  const doneIds = () => $("#inbox-done-list").children.map((li) => li.dataset.request);
+  assert.deepEqual(doneIds(), [question.id, review.id], "newest completion first, not newest ask");
+  assert.ok(meta(rowOf(question.id)).includes(`Marked done by work at ${Date.parse(later)}`));
+  assert.ok(meta(rowOf(review.id)).includes(`Marked done by work at ${Date.parse(earlier)}`));
+  assert.equal(chip(rowOf(question.id)), "Done");
+  await fire($("#inbox-done-undo [data-undo]"), "click");
+  assert.deepEqual(sent.at(-1), { action: "undone", ids: [question.id] });
+  assert.equal(chip(rowOf(question.id)), "Needs you");
+  assert.equal(words($("#inbox-count")), "1 waiting · 1 draft to grade");
+
+  for (const id of [question.id, fresh.id, notice.id]) {
+    const box = rowOf(id).querySelector(".inbox-pick");
+    box.checked = true;
+    await fire(box, "change");
+  }
+  assert.equal(words($("#inbox-bulk-mark-done")), "Mark 3 requests done");
+  await fire($("#inbox-bulk-mark-done"), "click");
+  assert.deepEqual(sent.at(-1), { action: "done", ids: [question.id, fresh.id, notice.id] });
+  assert.deepEqual([...S.inboxState.checked], [fresh.id]);
+  assert.match(words($("#inbox-bulk-list")), /Already archived/);
+  assert.equal(words($("#inbox-count")), "0 waiting");
+  await fire($("#inbox-bulk-undo [data-undo]"), "click");
+  assert.deepEqual(sent.at(-1), { action: "undone", ids: [question.id, notice.id] });
+  assert.equal(chip(rowOf(question.id)), "Needs you");
+  assert.equal(chip(rowOf(notice.id)), "Done · Triaged");
+  assert.deepEqual(doneIds(), [review.id]);
+
+  await fire(control(rowOf(review.id), "undone"), "click");
+  assert.deepEqual(sent.at(-1), { action: "undone", ids: [review.id] });
+  assert.equal($("#inbox-done").hidden, true);
+  await fire(control(rowOf(review.id), "done"), "click");
+  listed[0] = { ...review, back: { by: "Ana Example", kind: "mention", at_ms: 12345 } };
+  await S.loadInbox();
+  assert.equal($("#inbox-done").hidden, true);
+  assert.equal($("#inbox-done-undo [data-undo]"), null);
+  assert.ok(lines(rowOf(review.id)).includes("Back: Ana Example asked you again in a new @mention, at 12345"));
+  console.log("ok: Mark done moves one or many requests to Done by completion date, Undo restores each state and a new ask names who asked");
+}
+
 // Issue #3523: Archive, Unarchive and Delete in the Inbox. A request's pane archives it into the
 // Archived fold and unarchives it from there; Delete takes it out at once, with an inline Undo
 // for as long as the agent's undo_ms; the bar archives and deletes the checked requests, a delete
@@ -2779,7 +2896,7 @@ async function archiveDelete() {
   assert.equal(words($("#inbox-done-elsewhere-delete")), "Delete all 1 done elsewhere");
   assert.equal($("#inbox-done-elsewhere").hidden, false);
   // Every request offers Archive and Delete.
-  assert.deepEqual(actions(rowOf(question.id)), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete", "Grade…"]);
+  assert.deepEqual(actions(rowOf(question.id)), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete", "Grade…"]);
 
   // Archive, from its pane: it says so while it waits, sends its ID in one bulk call, folds the
   // request under Archived, and focus goes on to the next request's row.
@@ -3413,7 +3530,7 @@ async function closedDrawsNothing() {
 const sections = {
   "done-elsewhere": doneElsewhere, "reading-pane": readingPane, "reading-kept": readingKept, groups, selection, paging, snooze: snoozing, states,
   "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind, page: inboxPage,
-  "archive-delete": archiveDelete, "closed-draws-nothing": closedDrawsNothing,
+  "mark-done": markDone, "archive-delete": archiveDelete, "closed-draws-nothing": closedDrawsNothing,
 };
 const section = sections[process.argv[2]];
 // The Inbox reads only while its page shows (#3182, #3523): each section works on it open.
