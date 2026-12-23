@@ -778,9 +778,16 @@ pub fn request(
             .unwrap_or_else(|| nothing_like(&blueprint)),
         &blueprint,
     );
+    // An import keeps its publisher's version, so its request on a smoke check, which can't
+    // be signed off, gives way to this one.
+    let replaces = import
+        .as_ref()
+        .map(|(_, v)| v.version.as_str())
+        .filter(|v| waits_on_smoke_check(store, name, v));
     let mut used: Vec<Version> = store
         .release_versions(name)?
         .iter()
+        .filter(|v| Some(v.as_str()) != replaces)
         .filter_map(|v| v.parse().ok())
         .collect();
     used.sort();
@@ -894,13 +901,24 @@ pub fn request(
         .save_release(name, &version, &files, |s| {
             s.versions.push(version.clone());
             sort_versions(&mut s.versions);
-            let what = match release.state {
+            let mut what = match release.state {
                 ReleaseState::Released => format!("released {version}"),
                 _ => format!(
                     "asked to release {version}, waiting for {}",
                     waiting.join(", ")
                 ),
             };
+            if replaces.is_some() {
+                what += ", instead of its request on a smoke check";
+                // It rests on this evaluation now, no longer on its publisher's report.
+                if let Some(v) = s
+                    .imported
+                    .as_mut()
+                    .and_then(|o| o.versions.iter_mut().find(|v| v.version == version))
+                {
+                    v.accepted_report = false;
+                }
+            }
             s.changed(&asked.by, what, release.manifest.note.as_deref());
             if release.state == ReleaseState::Released {
                 activate(s, &version);
@@ -986,6 +1004,26 @@ pub(crate) fn is_waiting(store: &FactoryStore, name: &str, version: &str) -> boo
     read_json::<Release>(&dir.join(RELEASE_FILE))
         .is_ok_and(|r| r.is_some_and(|r| r.state == ReleaseState::PendingApproval))
         && verify_dir(&dir, name, version).is_ok_and(|r| !r.pending().is_empty())
+}
+
+/// Whether release `version` of `name` waits for a sign-off it can't get, because it rests
+/// on a smoke check (an older version asked for it), and is otherwise sound: a damaged one
+/// isn't. It is looked for where an interrupted replacement left it too.
+pub(crate) fn waits_on_smoke_check(store: &FactoryStore, name: &str, version: &str) -> bool {
+    if version.parse::<Version>().is_err() {
+        return false;
+    }
+    let mut dir = store.release_dir(name, version);
+    if !dir.exists() {
+        dir = store.replaced_dir(name, version);
+    }
+    read_json::<Release>(&dir.join(RELEASE_FILE))
+        .is_ok_and(|r| r.is_some_and(|r| r.state == ReleaseState::PendingApproval))
+        && report_of_dir(&dir).is_ok_and(|r| r.smoke_check().is_some())
+        // Verifying refuses only a smoke check as a conflict; damage is another error.
+        && verify_dir(&dir, name, version).is_err_and(|e| {
+            crate::factory::refusal_kind(&e) == Some(crate::factory::RefusalKind::Conflict)
+        })
 }
 
 /// Checks the release in `dir` offline: its manifest's hash and signature, every file
@@ -1793,6 +1831,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// Makes release `version` of `name`, waiting for sign-off, rest on a smoke check of 2
+    /// runs per case, as a previous version could leave it: its report signed with
+    /// `reporter`, its manifest with `owner`. Returns both.
+    pub(crate) fn rest_on_smoke_check(
+        store: &FactoryStore,
+        name: &str,
+        version: &str,
+        reporter: &SecretKey,
+        owner: &SecretKey,
+    ) -> (Release, Evaluation) {
+        let mut release = load(store, name, version).unwrap();
+        let mut report = report_of(store, name, version).unwrap();
+        report.repetitions = 2;
+        report.runs.retain(|r| r.repetition <= 2);
+        report.sign("alice", reporter);
+        let dir = store.release_dir(name, version);
+        let bytes = serde_json::to_vec(&report).unwrap();
+        release
+            .manifest
+            .files
+            .insert(REPORT_FILE.into(), sha256_hex(&bytes));
+        std::fs::write(dir.join(REPORT_FILE), bytes).unwrap();
+        release.manifest_sha256 = release.manifest.sha256();
+        let signature = owner.sign(&release.manifest.signed_bytes());
+        release.signature = data_encoding::HEXLOWER.encode(&signature.to_bytes());
+        write_json(&dir.join(RELEASE_FILE), &release).unwrap();
+        (release, report)
+    }
+
     fn approvers(list: &[&str]) -> impl FnOnce(&mut Value) {
         let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
         move |v: &mut Value| v["approvers"] = json!(list)
@@ -1848,23 +1915,9 @@ pub(crate) mod tests {
     #[test]
     fn a_pending_release_from_an_old_smoke_check_cant_be_signed_off() {
         let f = Fixture::new();
-        let mut e = f.evaluated(approvers(&["me"]), false);
-        let mut pending = f.release(&e.id, None).unwrap();
-        // Recreate the signed files a previous version left waiting for approval.
-        e.repetitions = 2;
-        e.runs.retain(|r| r.repetition <= 2);
-        e.sign("alice", &f.owner);
-        let dir = f.store.release_dir(&e.agent, "1.0.0");
-        let bytes = serde_json::to_vec(&e).unwrap();
-        pending
-            .manifest
-            .files
-            .insert(REPORT_FILE.into(), sha256_hex(&bytes));
-        std::fs::write(dir.join(REPORT_FILE), bytes).unwrap();
-        pending.manifest_sha256 = pending.manifest.sha256();
-        let signature = f.owner.sign(&pending.manifest.signed_bytes());
-        pending.signature = data_encoding::HEXLOWER.encode(&signature.to_bytes());
-        write_json(&dir.join(RELEASE_FILE), &pending).unwrap();
+        let e = f.evaluated(approvers(&["me"]), false);
+        f.release(&e.id, None).unwrap();
+        let (pending, e) = rest_on_smoke_check(&f.store, &e.agent, "1.0.0", &f.owner, &f.owner);
 
         assert!(!is_waiting(&f.store, &e.agent, "1.0.0"));
         let yes = own_answer("alice", &f.owner, &pending, &e, true, "ok").unwrap();

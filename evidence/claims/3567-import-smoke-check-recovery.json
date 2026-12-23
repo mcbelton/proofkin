@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-IMPORT-SMOKE-CHECK-RECOVERY",
+      "area": "agent-factory",
+      "claim": "An import that an older version left waiting for sign-off on a smoke check can't be approved on it, but can be evaluated here: once a full evaluation passes, a new request for the same version replaces the old one (#3567).",
+      "tests": [
+        "lib::factory::catalog::a_full_evaluation_replaces_an_imports_request_on_its_publishers_smoke_check",
+        "lib::factory::release::a_pending_release_from_an_old_smoke_check_cant_be_signed_off"
+      ]
+    }
+  ]
+}

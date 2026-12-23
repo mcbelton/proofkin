@@ -653,7 +653,7 @@ fn offered(store: &FactoryStore, owner_id: &str, state: &AgentState) -> Option<O
         && let Some(v) = origin
             .versions
             .iter()
-            .find(|v| !state.versions.contains(&v.version))
+            .find(|v| catalog::unreleased(store, state, v))
     {
         return Some(of_import(store, state, origin, v));
     }

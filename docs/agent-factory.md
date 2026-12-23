@@ -518,7 +518,9 @@ proofkin factory diff fin-analyst 1.1.0 1.2.0
 - A release needs an evaluation that passed the gate for **exactly** its build hash. An
   evaluation with fewer runs per case than the gate names (a 1-run or 2-run smoke check
   by default, see [Evaluation](#7-evaluation)) can't be released, even if an older version
-  marked it passed or asked for sign-off. This doesn't undo an existing release.
+  marked it passed or asked for sign-off. This doesn't undo an existing release. An import
+  still waiting for sign-off on a smoke check can be evaluated here: once a full evaluation
+  passes, a new request for the same version replaces the old one.
 - **Versions** are semantic and never reused. The default is the next patch; new
   requirements or capabilities make it minor; a changed output contract, major. The owner
   may choose a higher one, not a lower one.

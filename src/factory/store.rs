@@ -1299,6 +1299,12 @@ impl FactoryStore {
         self.releases_dir(name).join(version)
     }
 
+    /// Where release `version` of agent `name` is while another takes its place (see
+    /// [`FactoryStore::save_release`]).
+    pub(crate) fn replaced_dir(&self, name: &str, version: &str) -> PathBuf {
+        self.releases_dir(name).join(format!(".{version}.replaced"))
+    }
+
     /// The versions agent `name` has a release folder for, whatever their state.
     pub fn release_versions(&self, name: &str) -> Result<Vec<String>> {
         validate_agent_name(name)?;
@@ -1316,8 +1322,10 @@ impl FactoryStore {
 
     /// Keeps a new release of agent `name` and changes its state with `change` (its
     /// version listed), both under its lock: its folder written whole from `files` (paths in
-    /// it, `/`-separated), then renamed into place. Fails if `version` has a folder, and as
-    /// not found once the agent is gone: one deleted meanwhile isn't made again around it.
+    /// it, `/`-separated), then renamed into place. Fails if `version` has a folder, unless it
+    /// is a request on a smoke check, which nobody can sign off: that one is replaced, and
+    /// put back if this fails. Fails as not found once the agent is gone: one deleted
+    /// meanwhile isn't made again around it.
     pub fn save_release(
         &self,
         name: &str,
@@ -1332,9 +1340,16 @@ impl FactoryStore {
             crate::factory::not_found(format!("the factory has no agent '{name}'"))
         })?;
         let dir = self.release_dir(name, version);
-        if dir.exists() {
+        let replaces = dir.exists();
+        if replaces && !crate::factory::release::waits_on_smoke_check(self, name, version) {
             bail!("{version} is already a release of {name}");
         }
+        let replaced = self.replaced_dir(name, version);
+        let put_back = || {
+            if replaces && !dir.exists() {
+                let _ = rename_dir(&replaced, &dir);
+            }
+        };
         let releases = self.releases_dir(name);
         std::fs::create_dir_all(&releases)
             .with_context(|| format!("creating {}", releases.display()))?;
@@ -1347,15 +1362,25 @@ impl FactoryStore {
                 }
                 std::fs::write(&file, bytes)?;
             }
+            if replaces {
+                if replaced.exists() {
+                    std::fs::remove_dir_all(&replaced)?;
+                }
+                rename_dir(&dir, &replaced)?;
+            }
             rename_dir(&partial, &dir)
         })();
         if written.is_err() {
             let _ = std::fs::remove_dir_all(&partial);
+            put_back();
         }
         written.with_context(|| format!("keeping release {version} of {name}"))?;
         let changed = self.change_state(name, state, change);
         if changed.is_err() {
             let _ = std::fs::remove_dir_all(&dir);
+            put_back();
+        } else if replaced.exists() {
+            let _ = std::fs::remove_dir_all(&replaced);
         }
         changed
     }
