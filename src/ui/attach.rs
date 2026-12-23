@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::attachments::{self, AttachedText, Attachments};
 use crate::knowledge::scope::Scope;
+use crate::workiq::audit::Purpose;
 
 fn refused(e: anyhow::Error) -> ApiError {
     bad_request(crate::runs::one_line(&format!("{e:#}")))
@@ -101,9 +102,11 @@ pub(super) async fn check_link(
 }
 
 #[derive(Deserialize)]
-pub(super) struct FindQuery {
+pub(super) struct M365Query {
     #[serde(default)]
     query: String,
+    #[serde(default)]
+    standin: bool,
 }
 
 /// `GET /api/attachments/m365?query=…`: the Word and PDF files on SharePoint and OneDrive Work
@@ -112,13 +115,16 @@ pub(super) struct FindQuery {
 /// a Work IQ error, is a 400 saying why.
 pub(super) async fn find_m365(
     State(s): State<AppState>,
-    Query(query): Query<FindQuery>,
+    Query(query): Query<M365Query>,
 ) -> Result<Json<Value>, ApiError> {
     let work =
         crate::workiq::context::ClientWork::for_profile(&s.profile_now()).map_err(refused)?;
-    let files = attachments::m365::find(&work, &query.query)
-        .await
-        .map_err(refused)?;
+    let files = if query.standin {
+        attachments::m365::find_in(&work, &query.query, Purpose::StandIn).await
+    } else {
+        attachments::m365::find(&work, &query.query).await
+    }
+    .map_err(refused)?;
     Ok(Json(json!({ "files": files })))
 }
 
@@ -128,13 +134,18 @@ pub(super) async fn find_m365(
 /// label (`unknown` without label information, which no peer may have), never its content.
 pub(super) async fn check_m365(
     State(s): State<AppState>,
+    Query(query): Query<M365Query>,
     Json(body): Json<LinkBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let work =
-        crate::workiq::context::ClientWork::for_profile(&s.profile_now()).map_err(refused)?;
-    let picked = crate::workiq::document::picked(&work, &body.url)
-        .await
-        .map_err(refused)?;
+    let profile = s.profile_now();
+    let work = crate::workiq::context::ClientWork::for_profile(&profile).map_err(refused)?;
+    let picked = if query.standin {
+        let standin = crate::standin::StandIn::load(&profile.standin_path()).map_err(internal)?;
+        attachments::m365::pick_for_standin(&work, &body.url, &standin).await
+    } else {
+        crate::workiq::document::picked(&work, &body.url).await
+    }
+    .map_err(refused)?;
     Ok(Json(json!({
         "file": {
             "name": picked.name,

@@ -77,7 +77,8 @@ assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
 vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
 // Knowledge › Import from Microsoft 365, which Try it's Why opens: its state.
 vm.runInContext(`${statement("let kbImported")}\n${statement("const KB_IMPORT_FIELDS")}`, sandbox, { filename: "app.js" });
-// The page loads ui/markdown.js before ui/standin.js, which draws text from outside with it.
+// Try it's + menu and the renderer for text from outside load before ui/standin.js.
+vm.runInContext(fs.readFileSync(path.join(ui, "menu.js"), "utf8"), sandbox, { filename: "menu.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "markdown.js"), "utf8"), sandbox, { filename: "markdown.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
 // Set up answering here, which each place's row in Where it listens opens.
@@ -3754,7 +3755,7 @@ async function accessibilityCases() {
   assert.equal(document.activeElement, $("#standin-try-asker"));
   audit(dialog);
   inOrder(dialog, "#standin-tab-try", "#standin-panel-try", "#standin-try-asker", "#standin-try-place", "#standin-try-question",
-    "#standin-try-cancel", "#standin-try-submit");
+    "#standin-try-images-add", "#standin-try-cancel", "#standin-try-submit");
   await type("#standin-try-asker", "Adele Vance <adele@contoso.com>");
   await type("#standin-try-question", "When does the payments release ship?");
   await submit("#standin-try-form");

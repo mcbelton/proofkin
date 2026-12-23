@@ -30,6 +30,8 @@ Modes:
   actions       offers only `do_action`, records each call's arguments in
                 <state dir>/actions.jsonl and answers Microsoft Graph's 201 with the
                 message id reply-1, as Work IQ answers a posted Teams message
+  documents     offers `retrieve`, `fetch` and `fetch_blob` for Word files whose names give their
+                sensitivity labels, except Missing.docx, which has no label information
   chat-actions  the owner's chat answers that point to next steps, and the change tools that
                 make them: offers `ask`, `fetch`, `create_entity`, `update_entity` and
                 `do_action`. `ask` answers that Ana asked in the launch chat whether the deck is
@@ -116,6 +118,8 @@ elif MODE == "local-tools":
     TOOL_NAMES = ("accept_eula", "ask", "list_agents", "get_debug_link")
 elif MODE == "actions":
     TOOL_NAMES = ("do_action",)
+elif MODE == "documents":
+    TOOL_NAMES = ("retrieve", "fetch", "fetch_blob")
 elif MODE == "chat-actions":
     TOOL_NAMES = ("ask", "fetch", "create_entity", "update_entity", "do_action")
 elif MODE in ("owner", "owner-sticky"):
@@ -343,6 +347,37 @@ def owner_state():
 
 def entity(status, data=None):
     return {"statusCode": status, "data": data if data is not None else {}}
+
+
+def document_result(tool, arguments):
+    import base64
+    import io
+    import zipfile
+
+    if tool == "retrieve":
+        result = full_result(tool, arguments)
+        files = result["structuredContent"]["application/vnd.ms-workiq.retrieval"]["results"]
+        files[0]["webUrl"] = "https://contoso.sharepoint.com/docs/General.docx"
+        return result
+    path = arguments["entityUrls"][0] if tool == "fetch" else arguments["path"]
+    share = path.split("/shares/u!")[1].split("/")[0]
+    url = base64.urlsafe_b64decode(share + "==").decode()
+    name = url.rsplit("/", 1)[1]
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if tool == "fetch":
+        item = {"name": name, "file": {"mimeType": mime}}
+        if name != "Missing.docx":
+            item["sensitivityLabel"] = {"displayName": name.split(".")[0]}
+        answer = {"results": [entity(200, item)]}
+    else:
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as doc:
+            doc.writestr("word/document.xml",
+                         f"<document><body><p><r><t>Notes in {name}</t></r></p></body></document>")
+        answer = {"statusCode": 200, "blobName": name, "contentType": mime,
+                  "sizeBytes": len(data.getvalue()),
+                  "base64Content": base64.b64encode(data.getvalue()).decode()}
+    return {"content": [], "structuredContent": answer}
 
 
 def owner_fetch(state, path):
@@ -586,6 +621,8 @@ for line in sys.stdin:
             result = chat_result(params.get("name"), arguments, token)
         elif MODE == "actions":
             result = action_result(arguments)
+        elif MODE == "documents":
+            result = document_result(params["name"], arguments)
         elif MODE == "chat-actions":
             result = chat_actions_result(params.get("name"), arguments)
         elif MODE in ("owner", "owner-sticky"):

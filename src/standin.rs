@@ -122,7 +122,8 @@ pub use missing::{Link, Missing, NewTopic};
 pub use reactions::{Emoji, Reactions};
 use responding::indented;
 pub use responding::{
-    AgentRelease, Answerer, Asking, INSTRUCTIONS, MODEL_TIMEOUT, TEMPLATE, Trial, agent_release,
+    AgentRelease, Answerer, Asking, INSTRUCTIONS, MODEL_TIMEOUT, TEMPLATE, Trial, TryFiles,
+    agent_release,
 };
 pub use settings::{Audience, Away, Escalation, GoLive, Limits, parse_cooldown, parse_retention};
 use settings::{duration_secs, person};

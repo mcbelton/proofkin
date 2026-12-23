@@ -3206,18 +3206,19 @@ function standinTryConfidence(trial) {
   return parts;
 }
 
-/** The images Try it asks the model with (#1401): made the first time, in place of
+/** Try it's images and attachments (#1401, #3561): made the first time, in place of
  * #standin-try-images; null on a page without it. Nothing keeps them. */
 function standinTryImages() {
   if (standinTryImages.box) return standinTryImages.box;
   const slot = $("#standin-try-images");
   if (!slot) return null;
-  const box = imageAttacher("standin-try-images");
+  const box = imageAttacher("standin-try-images", { attach: true, standin: true });
   slot.replaceWith(box.node);
   box.watch($("#standin-try-question"));
   box.dropOn($("#standin-try-form"));
   box.onSend(() => standinTry(), "Try without images");
   box.note("Only the model that answers for you sees them; nothing keeps them.");
+  $("#standin-dialog").addEventListener("close", () => box.sent());
   standinTryImages.box = box;
   return box;
 }
@@ -3231,11 +3232,13 @@ async function standinTry() {
     return;
   }
   const sent = images?.payload() ?? [];
+  const attachments = images?.attachments() ?? null;
   const place = $("#standin-try-place")?.value ?? "";
   const body = {
     asker: $("#standin-try-asker").value, question: $("#standin-try-question").value,
     ...(place ? { place: JSON.parse(place) } : {}),
     ...(sent.length ? { images: sent } : {}),
+    ...(attachments ? { attachments } : {}),
   };
   let trial;
   try {

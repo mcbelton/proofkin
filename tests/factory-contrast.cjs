@@ -69,7 +69,7 @@ module.exports = function contrastOf(css, describe) {
         const { color, "background-color": bg, filter } = paint(n, hovered);
         const inherited = colors(n.parentNode, hovered);
         saved.set(n, {
-          fg: color ?? inherited.fg,
+          fg: color && color !== "inherit" ? color : inherited.fg,
           bg: bg && !["none", "transparent"].includes(bg) ? bg : inherited.bg,
           brightness: filter?.startsWith("brightness(") ? Number(filter.slice(11, -1)) : 1,
         });

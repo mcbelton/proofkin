@@ -1,11 +1,11 @@
 // ---------- documents, knowledge topics and links with a message (#1840) ----------
-// The boxes whose message a model answers, but the stand-in's Try it (Chat's Ask an agent, Run
-// task, Plan's draft, Develop, From an idea), attach more than images: imageAttacher(id,
+// The boxes whose message a model answers (Chat's Ask an agent, Run task, Plan's draft, Develop,
+// From an idea and the stand-in's Try it) attach more than images: imageAttacher(id,
 // { attach: true }) gives them a + button (attachmentBox) whose menu offers Image; Document (PDF,
 // Word, Markdown or text, a Proofkin plan's .plan file among text (#2332), by drop and paste
 // too; and a Word or PDF file from Microsoft 365 when Work IQ is signed in); Knowledge topic
-// (one of the profile's); and Link (a GitHub issue, pull request or file of a repository the
-// profile links). The menu works by keyboard (ui/menu.js):
+// (one of the profile's, except in Try it); and Link (a GitHub issue, pull request or file of
+// a repository the profile links). The menu works by keyboard (ui/menu.js):
 // arrow keys move, Enter picks, Escape closes it and focus goes back to the + button. Each
 // attachment shows by name with Remove. The box refuses a document the agent would refuse before
 // anything is sent, saying why: another kind by its name or content, over 10 MB, or a sixth, as
@@ -123,7 +123,7 @@ function attachOtherKind(file) {
  * and the form that picks a topic, a link or a Microsoft 365 file. `image` opens the box's image
  * picker, `files` adds files as a drop does, and `busy` says whether the message is being sent.
  * imageAttacher makes it, and puts its parts in its box. */
-function attachmentBox(id, { image, files, busy }) {
+function attachmentBox(id, { image, files, busy, standin }) {
   const limits = attachLimits();
   const items = [];
   // GET /api/attachments's answer (null until it is read), and the request for it.
@@ -154,12 +154,14 @@ function attachmentBox(id, { image, files, busy }) {
       },
     },
     { key: "m365", text: "Document from Microsoft 365", hint: "A Word or PDF file on SharePoint or OneDrive, found by Work IQ", onclick: () => openPick("m365") },
-    { key: "topic", text: "Knowledge topic", hint: "One of your profile's knowledge topics", onclick: () => openPick("topic") },
+    // An asker can't attach the owner's knowledge topics: that would bypass the place's topics (rule 7).
+    !standin && { key: "topic", text: "Knowledge topic", hint: "One of your profile's knowledge topics", onclick: () => openPick("topic") },
     { key: "link", text: "Link", hint: "A GitHub issue, pull request or file of a repository you link", onclick: () => openPick("link") },
-  ];
+  ].filter(Boolean);
   const wrap = menuButton({
     id: `${id}-add`, label: el("span", { "aria-hidden": "true", text: "+" }), ariaLabel: "Attach to the message",
-    title: "Attach an image, a document, a knowledge topic or a link", items: entries, className: "btn small attach-plus",
+    title: standin ? "Attach an image, a document or a link" : "Attach an image, a document, a knowledge topic or a link",
+    items: entries, className: "btn small attach-plus",
   });
   const button = wrap.querySelector("button");
   button.setAttribute("aria-describedby", `${id}-hint`);
@@ -167,6 +169,7 @@ function attachmentBox(id, { image, files, busy }) {
   const nodes = new Map(entries.map((entry, at) => [entry.key, pop.children[at]]));
   // What the menu offers is read when it first opens: Microsoft 365 shows once Work IQ is known
   // to be signed in. Not known, the rest still works and its forms say why.
+  syncMenu();
   pop.addEventListener("beforetoggle", (e) => {
     if (e.newState === "open") load().catch(() => {});
   });
@@ -209,7 +212,10 @@ function attachmentBox(id, { image, files, busy }) {
       const text = why || entry.hint;
       if (hint.textContent !== text) hint.textContent = text;
     }
-    pop.replaceChildren(...entries.filter((entry) => entry.key !== "m365" || options?.m365).map((entry) => nodes.get(entry.key)));
+    // Don't detach the focused item when the options arrive while the menu is open.
+    const m365 = nodes.get("m365");
+    if (!options?.m365) m365.remove();
+    else if (!pop.contains(m365)) nodes.get("document").after(m365);
   }
 
   const of = (kind) => items.filter((item) => item.kind === kind);
@@ -332,6 +338,7 @@ function attachmentBox(id, { image, files, busy }) {
         const restore = markBusy(primary, "Checking…");
         try {
           const { link } = await api("/api/attachments/link", { method: "POST", body: JSON.stringify({ url }) });
+          if (!pick.contains(primary)) return;
           add({ kind: "link", url, shown: link.name, title: link.title ?? null, told: { source: "link", name: link.name } });
           closePick();
         } catch (err) {
@@ -354,13 +361,16 @@ function attachmentBox(id, { image, files, busy }) {
   }
 
   function m365Form(error) {
+    const path = "/api/attachments/m365";
     const input = el("input", {
       type: "search", id: `${id}-m365-query`, spellcheck: "false", autocomplete: "off", maxlength: "200",
       "aria-describedby": `${id}-m365-hint ${id}-pick-error`,
     });
     const hint = el("span", {
       class: "muted small", id: `${id}-m365-hint`,
-      text: "Work IQ finds Word and PDF files on SharePoint and OneDrive with your account. A labeled file goes to a peer only if its grant covers the label.",
+      text: standin
+        ? "Searches and file reads use the stand-in's Work IQ budget. Only Word and PDF files with labels the stand-in allows can be attached."
+        : "Work IQ finds Word and PDF files on SharePoint and OneDrive with your account. A labeled file goes to a peer only if its grant covers the label.",
     });
     const found = el("ul", { class: "attach-results", id: `${id}-m365-results`, role: "list", "aria-label": "Files found", hidden: true });
     const status = el("p", { class: "muted small", id: `${id}-m365-status`, role: "status" });
@@ -377,13 +387,19 @@ function attachmentBox(id, { image, files, busy }) {
       if (buttonBusy(chooser)) return;
       const restore = markBusy(chooser, "Checking…");
       try {
-        const { file: picked } = await api("/api/attachments/m365", { method: "POST", body: JSON.stringify({ url: file.url }) });
+        const { file: picked } = await api(standin ? `${path}?standin=true` : path, { method: "POST", body: JSON.stringify({ url: file.url }) });
+        if (!pick.contains(chooser)) return;
+        if (documents() >= limits.documents) {
+          error.textContent = "A message carries at most 5 documents.";
+          return;
+        }
         add({ kind: "m365", url: picked.url, shown: picked.name, label: picked.label, told: { source: "document", name: picked.name } });
         closePick();
       } catch (err) {
         error.textContent = err.message;
-        restore();
         chooser.focus();
+      } finally {
+        restore();
       }
     };
     const primary = el("button", {
@@ -400,7 +416,7 @@ function attachmentBox(id, { image, files, busy }) {
         const restore = markBusy(primary, "Searching…");
         status.textContent = "";
         try {
-          const answer = await api(`/api/attachments/m365?query=${encodeURIComponent(query)}`);
+          const answer = await api(`${path}?query=${encodeURIComponent(query)}${standin ? "&standin=true" : ""}`);
           const files = answer.files ?? [];
           found.hidden = !files.length;
           found.replaceChildren(...files.map((file) => {
@@ -444,13 +460,14 @@ function attachmentBox(id, { image, files, busy }) {
       return attachOtherKind(file);
     },
     /** Adds document `file`: "" once added, else why it wasn't. */
-    async take(file) {
+    async take(file, current) {
       const shown = file.name || `Document ${documents() + 1}`;
       if (why) return `${shown} wasn't added: ${why}.`;
       const full = `${shown} wasn't added: a message carries at most 5 documents.`;
       if (documents() >= limits.documents) return full;
       try {
         const read = await documentRead(file, of("document").length + 1);
+        if (!current()) return "";
         if (documents() >= limits.documents) return full;
         add({ kind: "document", ...read, shown: read.clean || shown });
         return "";

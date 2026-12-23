@@ -1,8 +1,7 @@
 // ---------- images with a message (#1401) ----------
 // Every box whose message a model answers (Chat's Ask an agent, Run task, Plan, Develop, From an
-// idea, the stand-in's Try it) takes images with it: Attach image (Image in the + menu of the
-// boxes that attach documents, topics and links too, ui/app/63-attach.js), a paste in its text
-// box or a drop on the box adds them, each a thumbnail with Remove (imageAttacher). The box refuses a
+// idea, the stand-in's Try it) takes images with it: Image in the + menu (ui/app/63-attach.js),
+// a paste in its text box or a drop adds them, each a thumbnail with Remove (imageAttacher). The box refuses a
 // file the agent would refuse before anything is sent, saying why: the agent's limits, checked
 // as src/images.rs checks them, by the file's content rather than its name. It says before
 // sending when the chosen provider or model can't take images (GET /api/images/takes), and
@@ -80,8 +79,8 @@ function imageFilesOf(data) {
  * one of the box's text boxes (watch) and a drop on the box (dropOn) add images too. Its node
  * goes in the box, under its text box. With `attach`, a + button (ui/app/63-attach.js) takes
  * Attach image's place: its menu attaches documents, knowledge topics and links too, and a paste
- * or a drop adds documents as well as images. */
-function imageAttacher(id, { attach = false } = {}) {
+ * or a drop adds documents as well as images. Try it uses the stand-in's attachment rules. */
+function imageAttacher(id, { attach = false, standin = false } = {}) {
   const limits = imageLimits();
   const images = [];
   // What GET /api/images/takes is asked for the box's choice (null: nothing, the agent decides
@@ -95,8 +94,11 @@ function imageAttacher(id, { attach = false } = {}) {
   let without = false;
   let send = null;
   let busy = false;
+  let generation = 0;
   const file = el("input", { type: "file", id: `${id}-file`, accept: limits.accept, multiple: true, hidden: true, tabindex: "-1" });
-  const more = attach ? attachmentBox(id, { image: () => file.click(), files: (picked) => take(picked), busy: () => busy }) : null;
+  const more = attach ? attachmentBox(id, {
+    image: () => file.click(), files: (picked) => take(picked), busy: () => busy, standin,
+  }) : null;
   const add = more ? more.button : el("button", {
     type: "button", class: "btn small image-add", id: `${id}-add`, "aria-describedby": `${id}-hint`,
     onclick: () => file.click(),
@@ -159,11 +161,16 @@ function imageAttacher(id, { attach = false } = {}) {
   /** Adds `files` that keep to the limits; says why each other one wasn't added. With `attach`,
    * a document goes with the documents. */
   async function take(files) {
+    // Closing Try it or sending the message can clear the box during a file read.
+    const started = generation;
+    const current = () => started === generation;
     const refused = [];
     for (const f of files) {
       const route = more ? await more.route(f) : "image";
+      if (!current()) return;
       if (route === "document") {
-        const why = await more.take(f);
+        const why = await more.take(f, current);
+        if (!current()) return;
         if (why) refused.push(why);
         continue;
       }
@@ -177,9 +184,11 @@ function imageAttacher(id, { attach = false } = {}) {
       }
       try {
         const image = await imageRead(f, images.length + 1);
+        if (!current()) return;
         if (images.length >= limits.count) refused.push(`${f.name || "An image"} wasn't added: a message carries at most 5 images.`);
         else images.push(image);
       } catch (err) {
+        if (!current()) return;
         refused.push(err.message);
       }
     }
@@ -303,6 +312,7 @@ function imageAttacher(id, { attach = false } = {}) {
     /** The message was sent: its images went with it, or it went without them; so did what is
      * attached. */
     sent() {
+      generation += 1;
       images.length = 0;
       refusal = "";
       without = false;
@@ -310,8 +320,10 @@ function imageAttacher(id, { attach = false } = {}) {
       more?.clear();
       draw();
     },
-    /** The message was sent and its images stay in the box, to send again (Try it). */
+    /** Try it keeps its images available to retry, but doesn't resend files and links. */
     kept() {
+      generation += 1;
+      more?.clear();
       refusal = "";
       without = false;
       showNotice();

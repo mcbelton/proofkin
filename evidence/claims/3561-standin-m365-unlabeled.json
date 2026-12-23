@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STAND-M365-UNLABELED",
+      "area": "stand-in",
+      "claim": "A Microsoft 365 file Work IQ reports with an empty sensitivity label counts as unlabeled: the stand-in reads it, marked unlabeled, when its labels allow unlabeled, and refuses it before fetching its content when they don't. A file with no label information at all is refused before its content is fetched even when unlabeled is allowed (#3561).",
+      "tests": [
+        "lib::attachments::m365::a_standin_that_allows_unlabeled_reads_a_file_with_an_empty_label",
+        "lib::attachments::m365::a_standin_that_allows_unlabeled_still_refuses_a_file_without_label_information"
+      ]
+    }
+  ]
+}

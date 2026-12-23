@@ -3,8 +3,8 @@
 // menu by keyboard (ui/menu.js), the documents it refuses before anything is sent, a Proofkin
 // plan's .plan file taken as text (#2332), the forms
 // that pick a knowledge topic, a link and a Microsoft 365 file, the requests Run task and
-// Develop send them with (the requests the route step's Rust tests take), Run plan taking images
-// only, a sent message showing them by name, and a plan draft's offers to save one as a
+// Develop send them with, Try it taking everything but knowledge topics (#3561), Run plan taking
+// images only, a sent message showing them by name, and a plan draft's offers to save one as a
 // knowledge topic. On the small fake page of tests/fake-page.cjs with ui/index.html's composer;
 // the agent's answers are played by a fake fetch, which records each request.
 "use strict";
@@ -50,7 +50,7 @@ const sandbox = {
     requests.push(request);
     const route = routes[`${request.method} ${p}`];
     assert.ok(route, `no answer for ${request.method} ${p}`);
-    const { status = 200, body } = route(request);
+    const { status = 200, body } = await route(request);
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
   state: { mode: "task", me: { providers: ["copilot"] }, peers: [], tasks: [], runs: [] },
@@ -485,14 +485,109 @@ async function offerCases() {
   assert.deepEqual(requests, []);
 }
 
+async function standinTryCases() {
+  mount(index, "section", 'class="card" aria-labelledby="standin-h"');
+  for (const id of ["standin-dialog", "standin-gap-dialog", "standin-grade-dialog"]) {
+    mount(index, "dialog", `id="${id}"`);
+  }
+  vm.runInContext(read("standin.js"), sandbox, { filename: "standin.js" });
+  sandbox.standinTryImages();
+  const button = $("#standin-try-images-add");
+  assert.equal(button.textContent, "+");
+  assert.doesNotMatch(button.getAttribute("title"), /topic/i);
+  const pop = $("#standin-try-images-add-menu");
+  const names = () => pop.querySelectorAll(".menu-text").map((n) => n.querySelector("span").textContent);
+  pop.showPopover();
+  assert.deepEqual(names(), ["Image", "Document", "Link"], "Work IQ sign-in isn't known yet");
+  await settle();
+  assert.deepEqual(names(), ["Image", "Document", "Document from Microsoft 365", "Link"]);
+  assert.equal(document.activeElement, pop.querySelector("[role=menuitem]"));
+  pop.hidePopover();
+
+  const form = $("#standin-try-form");
+  const question = $("#standin-try-question");
+  const alert = $("#standin-try-images-error");
+  const list = $("#standin-try-images-attached");
+  const big = Object.assign(new File("big.pdf", pdf), { size: 10 * 1024 * 1024 + 1 });
+  await fire(form, "drop", { dataTransfer: { files: [big, new File("notes.md", markdown)] } });
+  assert.equal(alert.textContent, `big.pdf is larger than 10 MB: ${DOCS}`);
+  const docs = ["two", "three", "four", "five", "six"].map((name) => new File(`${name}.txt`, text));
+  await fire(question, "paste", { clipboardData: { files: docs } });
+  assert.equal(alert.textContent, "six.txt wasn't added: a message carries at most 5 documents.");
+  assert.deepEqual(list.querySelectorAll(".attach-name").map((n) => n.textContent),
+    ["notes.md", "two.txt", "three.txt", "four.txt", "five.txt"]);
+  assert.deepEqual(posted(), [], "both refusals happen before sending");
+
+  // Try it picks files on the stand-in's budget, not the composer's.
+  routes["GET /api/attachments/m365?query=board&standin=true"] = routes["GET /api/attachments/m365?query=board"];
+  const checkFile = "POST /api/attachments/m365?standin=true";
+  let finishCheck;
+  routes[checkFile] = () => new Promise((resolve) => { finishCheck = resolve; });
+  await fire(list.children[4].querySelector("button"), "click");
+  const pick = async (name) => {
+    pop.showPopover();
+    await fire(pop.querySelectorAll("[role=menuitem]")[names().indexOf(name)], "click");
+    await settle();
+  };
+  await pick("Document from Microsoft 365");
+  $("#standin-try-images-m365-query").value = "board";
+  await fire($("#standin-try-images-pick-add"), "click");
+  const choose = $("#standin-try-images-m365-results button");
+  const checking = fire(choose, "click");
+  await fire(question, "paste", { clipboardData: { files: [new File("fifth.txt", text)] } });
+  finishCheck(routes["POST /api/attachments/m365"]());
+  await checking;
+  assert.equal($("#standin-try-images-pick-error").textContent, "A message carries at most 5 documents.");
+  assert.equal(list.children.length, 5, "a concurrent paste took the last slot");
+  assert.deepEqual(requests.filter((r) => r.path.startsWith("/api/attachments/m365")).map((r) => r.path),
+    ["/api/attachments/m365?query=board&standin=true", "/api/attachments/m365?standin=true"]);
+  await fire(list.children[4].querySelector("button"), "click");
+  routes[checkFile] = routes["POST /api/attachments/m365"];
+  await fire(choose, "click");
+  await pick("Link");
+  const link = "https://github.com/acme/shop/issues/7";
+  $("#standin-try-images-link").value = link;
+  await fire($("#standin-try-images-pick-add"), "click");
+  const gif = Buffer.from("GIF89a");
+  await fire(question, "paste", { clipboardData: { files: [new File("chart.gif", gif)] } });
+
+  const asker = "asker@example.com";
+  $("#standin-try-asker").value = asker;
+  question.value = "What does this change?";
+  routes["POST /api/standin/try"] = () => ({ body: {
+    asker: { name: asker }, question: question.value, decision: "quiet", rule: 7,
+    reasons: [], reason: "Off topic", note: "nothing is kept",
+  } });
+  await fire(form, "submit");
+  assert.deepEqual(posted().filter((r) => r.path === "/api/standin/try").map((r) => r.body), [{
+    asker, question: question.value,
+    images: [{ name: "chart.gif", data: base64(gif) }],
+    attachments: {
+      documents: [{ name: "notes.md", data: base64(markdown) },
+        ...docs.slice(0, 3).map(({ name }) => ({ name, data: base64(text) }))],
+      m365: ["https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Board.docx"],
+      links: [link],
+    },
+  }]);
+  assert.equal(sandbox.standinTryImages().attachments(), null, "a new question won't resend the files or link");
+  const slow = new File("cancelled.md", markdown);
+  let finishRead;
+  slow.arrayBuffer = () => new Promise((resolve) => { finishRead = resolve; });
+  const reading = fire(question, "paste", { clipboardData: { files: [slow, docs[0]] } });
+  await settle();
+  await fire($("#standin-dialog"), "close");
+  finishRead(markdown);
+  await reading;
+  assert.equal(sandbox.standinTryImages().attachments(), null);
+  assert.equal(sandbox.standinTryImages().payload().length, 0);
+}
+
 function wiringCases() {
-  // Every box whose message a model answers, but the stand-in's, has the + menu and sends what
-  // is attached; each sent message shows it.
+  // The other boxes have the + menu and send what is attached; each sent message shows it.
   assert.match(take("composerImages"), /imageAttacher\("composer-images", \{ attach: true \}\)/);
   assert.match(take("composerImages"), /\$\("#composer \.input-row"\)\.prepend\(box\.plus\)/);
   assert.match(take("planDraftImages"), /imageAttacher\("plan-draft-images", \{ attach: true \}\)/);
   assert.match(read("idea.js"), /imageAttacher\("idea-images", \{ attach: true \}\)/);
-  assert.match(read("standin.js"), /imageAttacher\("standin-try-images"\)/);
   const submit = take("submitComposer");
   assert.equal(submit.match(/\.\.\.withAttachments,/g).length, 2, "Ask an agent and Run task");
   assert.match(submit, /developSend\(text, images, attachments\)/);
@@ -517,6 +612,7 @@ function wiringCases() {
   await developCases();
   shownCases();
   await offerCases();
+  await standinTryCases();
   wiringCases();
   assert.deepEqual(toasts.filter((t) => t.startsWith("error")), []);
   console.log("ok: documents, knowledge topics and links with a message");

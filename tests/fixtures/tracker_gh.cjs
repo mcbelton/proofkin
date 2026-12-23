@@ -38,6 +38,11 @@ if (args[0] === "auth" && args[1] === "token") {
   console.log("fixture-account");
   process.exit(0);
 }
+if (args[0] === "api" && args.includes("repos/acme/app/contents/dates.md?ref=main")) {
+  const file = Buffer.from("Linked release calendar");
+  console.log(JSON.stringify({ type: "file", size: file.length, encoding: "base64", content: file.toString("base64") }));
+  process.exit(0);
+}
 if (args[0] !== "api" || args[1] !== "graphql") throw new Error(`Unexpected arguments: ${args}`);
 const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));
 const name = query.split(" ")[1].split("(")[0];

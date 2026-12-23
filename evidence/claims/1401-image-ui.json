@@ -3,7 +3,7 @@
     {
       "id": "IMAGES-UI-1",
       "area": "message images",
-      "claim": "Every message box a model answers (Chat's Ask an agent, Run task, Plan, Develop, From an idea, the stand-in's Try it) has Attach image, and takes images pasted in its text box or dropped on it, each shown as a thumbnail named by its file with its own Remove. The box states its limits (PNG, JPEG, GIF or WebP, up to 5 MB each, 5 per message) and, before anything is sent, refuses a file that isn't one of those images by its content, is over 5 MB or would be a sixth, saying why and the limits.",
+      "claim": "Every message box a model answers (Chat's Ask an agent, Run task, Plan, Develop, From an idea, the stand-in's Try it) offers Image in the + menu, and takes images pasted in its text box or dropped on it, each shown as a thumbnail named by its file with its own Remove. The box states its limits (PNG, JPEG, GIF or WebP, up to 5 MB each, 5 per message) and, before anything is sent, refuses a file that isn't one of those images by its content, is over 5 MB or would be a sixth, saying why and the limits.",
       "tests": [
         "ui::message_boxes_attach_images_and_show_the_images_sent_full_size"
       ]

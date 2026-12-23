@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "STAND-ASK-ATTACHMENTS",
+      "area": "stand-in",
+      "claim": "standin ask sends repeated --file and --link attachments to routing as separate data envelopes without changing the question or keeping a stand-in log. It checks the combined --file and --m365 count, local file size, link count and URL formats before remote reads, and refuses unlinked repositories (#3561).",
+      "tests": [
+        "standin::ask_gives_the_model_each_file_and_link_as_data_without_changing_the_question",
+        "standin::ask_checks_file_and_link_limits_before_reading_remote_attachments"
+      ]
+    },
+    {
+      "id": "STAND-ASK-M365",
+      "area": "stand-in",
+      "claim": "The stand-in's Microsoft 365 attachment reader uses its Work IQ budget for both metadata and content, refuses unknown or disallowed labels before fetching content and reads a permitted Word file (#3561).",
+      "tests": [
+        "lib::attachments::m365::standin_files_use_its_budget_and_check_labels_before_fetching_content",
+        "ui::standin_ask_reads_repeated_m365_files_and_refuses_a_disallowed_label"
+      ]
+    }
+  ]
+}

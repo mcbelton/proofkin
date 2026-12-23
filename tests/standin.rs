@@ -1,7 +1,7 @@
 //! `proofkin standin`: the stand-in's configuration in the profile's `standin.json`, the
 //! commands that change it and show it, and `standin ask`, which tries a question on the
 //! answer rules and then the model, run as the binary against a profiles home of their own.
-//! The profiles here are signed in to no provider, so no model is ever reached: a question
+//! Except for a fake bridge, the profiles here are signed in to no provider: a question
 //! the rules leave to the model takes a message, saying why. Teams replies need a stand-in
 //! agent release, so nothing answers in Teams here; the questions in the stand-in's log, for
 //! `log`, `queue` and `retention`, are logged here as the stand-in logs those from Teams and
@@ -1331,6 +1331,140 @@ fn ask_shows_the_decision_its_reason_and_the_reply() {
         ask(home, sam, question, &[]),
         trial(sam, question, "take-message (rule 6)", outside, helped)
     );
+}
+
+#[test]
+fn ask_gives_the_model_each_file_and_link_as_data_without_changing_the_question() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::profile::{CodexAuth, GithubAuth};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    ready_to_ask(home);
+    let mut profile = proofkin::Profile::open_in(&home.join("profiles"), "alice").unwrap();
+    profile.config.codex = Some(CodexAuth::Login);
+    profile.config.github = Some(GithubAuth::Gh {
+        user: "alice".into(),
+        host: "github.com".into(),
+    });
+    profile.save().unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            path: home.join("app"),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let gh = home.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
+    std::fs::write(home.join("gh.cjs"), include_str!("fixtures/tracker_gh.cjs")).unwrap();
+    if cfg!(windows) {
+        std::fs::write(&gh, "@node \"%~dp0gh.cjs\" %*\r\n").unwrap();
+    } else {
+        std::fs::write(&gh, "#!/bin/sh\nexec node \"${0%/*}/gh.cjs\" \"$@\"\n").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bin = home.join("node_modules/@openai/codex/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("codex.js"), "console.log('Logged in')").unwrap();
+    let bridge = home.join("bridge.mjs");
+    std::fs::write(
+        &bridge,
+        r#"import { createInterface } from "node:readline";
+import { writeFileSync } from "node:fs";
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, prompt } = JSON.parse(line);
+  if (prompt?.includes("You route a question")) {
+    writeFileSync(new URL("routing.txt", import.meta.url), prompt);
+  }
+  console.log(JSON.stringify({ id, ok: true, text: '{"topic":"none"}' }));
+}"#,
+    )
+    .unwrap();
+    std::fs::write(home.join("release notes.md"), "First draft").unwrap();
+    std::fs::write(home.join("date.txt"), "Next Friday").unwrap();
+    let link = "https://github.com/acme/app/blob/main/dates.md";
+    let question = "When does the payments release ship?";
+    let out = Command::new(EXE)
+        .current_dir(home)
+        .env("PROOFKIN_HOME", home)
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .env("PROOFKIN_GH", gh)
+        .args(["standin", "ask", "--as", "adele@contoso.com", question])
+        .args(["--file", "release notes.md", "--file", "date.txt"])
+        .args(["--link", link, "--link", link])
+        .args(["--profile", "alice", "--json", "--bridge"])
+        .arg(bridge)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trial: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(trial["question"], question);
+    let prompt = std::fs::read_to_string(home.join("routing.txt"))
+        .unwrap_or_else(|e| panic!("{e}: {trial}"));
+    for (source, text, count) in [
+        ("document:release notes.md", "First draft", 1),
+        ("document:date.txt", "Next Friday", 1),
+        (
+            "link:github.com/acme/app/blob/main/dates.md",
+            "Linked release calendar",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            prompt
+                .matches(&proofkin::boundary::wrap(source, text))
+                .count(),
+            count
+        );
+        assert!(!trial.to_string().contains(text));
+    }
+    assert!(!profile.dir.join("standin").exists());
+}
+
+#[test]
+fn ask_checks_file_and_link_limits_before_reading_remote_attachments() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let file = home.join("notes.txt");
+    std::fs::write(&file, "Notes").unwrap();
+    let file = file.to_str().unwrap();
+    let link = "https://github.com/acme/app/issues/1";
+    let m365 = "https://contoso.sharepoint.com/docs/date.docx";
+    let check = |options: &[&str], why: &str| {
+        let mut args = vec!["ask", "--as", "adele@contoso.com", "When?"];
+        args.extend_from_slice(options);
+        let error = refused(home, &args);
+        assert!(error.contains(why), "{error}");
+    };
+    let mut six = ["--file", file].repeat(4);
+    six.extend(["--m365", m365].repeat(2));
+    check(&six, "6 documents");
+    check(&["--link", link].repeat(6), "6 links");
+    check(
+        &["--link", link, "--link", "not a link"],
+        "isn't a link Proofkin reads",
+    );
+    check(&["--link", link], "isn't a repository this agent links");
+    check(&["--m365", link], "not a SharePoint or OneDrive link");
+    check(&["--m365", m365], "Work IQ");
+    std::fs::write(
+        file,
+        vec![b'x'; proofkin::attachments::MAX_DOCUMENT_BYTES + 1],
+    )
+    .unwrap();
+    check(&["--link", link, "--file", file], "larger than 10 MB");
 }
 
 /// `standin ask --json` gives the same as JSON: the profile, how it was judged, the asker
