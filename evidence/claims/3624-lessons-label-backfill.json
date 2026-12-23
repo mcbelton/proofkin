@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-3624-2",
+      "area": "pull-requests",
+      "claim": "A lessons pull request saved before the boss kept its labels gets its saved base's pr_labels, kept in its record, before the boss asks to merge it or merges it, even when GitHub already says it is ready. Its grace period starts again (issue #3624).",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_saved_without_labels_gets_its_bases_before_it_can_merge"
+      ]
+    }
+  ]
+}

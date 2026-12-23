@@ -61,7 +61,9 @@ use crate::plan::{Plan, StepState, ancestors};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::protocol::{Phase, Progress};
 use crate::pulls::retry::PullRef;
+use crate::repository_skills::lf_bytes;
 use crate::runs::RunRecord;
+use crate::skills::MAX_SKILL_BYTES;
 use crate::store::{FileLock, write_atomic};
 use crate::tracker::{Api, GhApi};
 use crate::worktree::Worktree;
@@ -735,6 +737,7 @@ pub(crate) trait Github: Send + Sync {
     async fn push(&self, repo: &Repo, commit: &str, branch: &str) -> Result<()>;
     /// Opens a pull request from `branch` into `repo`'s branch: its URL.
     async fn open(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<String>;
+    async fn add_labels(&self, repo: &Repo, number: u64, labels: &[String]) -> Result<()>;
     /// Whether lessons pull request `pull` of `repo` is ready for the boss to merge, as plan
     /// pull requests are checked (#2462).
     async fn readiness(&self, repo: &Repo, pull: &LessonsPull) -> Result<Readiness>;
@@ -763,6 +766,37 @@ impl Account {
             creds,
         }
     }
+
+    async fn label_wait(
+        &self,
+        repo: &Repo,
+        pull: &LessonsPull,
+        head: &str,
+        checks: &[Value],
+    ) -> Result<Option<String>> {
+        if pull.labels.is_empty() {
+            return Ok(None);
+        }
+        let labels = self
+            .creds
+            .labels_on(&repo.slug, pull.number, &pull.labels)
+            .await?;
+        if labels.len() != pull.labels.len() {
+            return Ok(Some(format!(
+                "waiting for the pull request labels: add {} on GitHub",
+                pull.labels.join(", ")
+            )));
+        }
+        let workflows = self.creds.labeled_workflows(&repo.slug, &labels).await?;
+        if workflows.is_empty() {
+            return Ok(None);
+        }
+        let runs = self
+            .creds
+            .labeled_runs(&repo.host, &repo.slug, head, &workflows)
+            .await?;
+        Ok(runs.state(checks).lessons_wait())
+    }
 }
 
 #[async_trait::async_trait]
@@ -786,6 +820,10 @@ impl Github for Account {
         self.creds.create_pr(repo, branch, title, body).await
     }
 
+    async fn add_labels(&self, repo: &Repo, number: u64, labels: &[String]) -> Result<()> {
+        self.creds.add_pull_labels(&repo.slug, number, labels).await
+    }
+
     async fn readiness(&self, repo: &Repo, pull: &LessonsPull) -> Result<Readiness> {
         use crate::github::{UnattendedPull, UnattendedSeen};
         let state = self
@@ -801,7 +839,8 @@ impl Github for Account {
         }
         let pr = &data["repository"]["pullRequest"];
         let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
-        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let commit = &pr["commits"]["nodes"][0]["commit"];
+        let rollup = &commit["statusCheckRollup"];
         let failing = ci_failing(rollup);
         let own_failed = own_status_wait(pr);
         match Readiness::before_reviews(pr, &repo.branch) {
@@ -860,10 +899,26 @@ impl Github for Account {
             )
             .await;
         Ok(match checked {
-            Ok(UnattendedPull::Ready { id, ready }) => Readiness::Ready {
-                id,
-                head: ready.head,
-            },
+            Ok(UnattendedPull::Ready { id, ready }) => {
+                // The unattended check reads the head again. Never credit a different head
+                // with the label-triggered runs in the first read's complete rollup.
+                if ready.head != head || commit["oid"] != head || ready.base != repo.branch {
+                    return Ok(Readiness::Waiting(
+                        "the pull request changed while checking it".into(),
+                    ));
+                }
+                let checks = rollup["contexts"]["nodes"]
+                    .as_array()
+                    .context("GitHub didn't list the head's checks")?;
+                if let Some(why) = self.label_wait(repo, pull, &head, checks).await? {
+                    return Ok(Readiness::Waiting(line(&why)));
+                }
+                Readiness::Ready {
+                    id,
+                    head,
+                    passed: passed_checks(checks),
+                }
+            }
             Ok(UnattendedPull::Waiting(why)) => Readiness::Waiting(why),
             Ok(UnattendedPull::Merged | UnattendedPull::Closed) => {
                 Readiness::Waiting("GitHub reports it merged or closed".into())
@@ -966,6 +1021,35 @@ fn own_status_wait(pr: &Value) -> Option<&'static str> {
     })
 }
 
+fn check_name(raw: &str) -> String {
+    crate::hidden::strip(&name(raw))
+        .text
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+/// Name only real successes on the approval card, not skipped jobs or our own status.
+fn passed_checks(checks: &[Value]) -> Vec<String> {
+    let mut passed = BTreeSet::new();
+    for check in checks {
+        let raw = if check["state"] == "SUCCESS" {
+            check["context"].as_str()
+        } else if crate::pulls::ci::check_run_conclusion(check).as_deref() == Some("SUCCESS") {
+            check["name"].as_str()
+        } else {
+            None
+        };
+        if let Some(raw) = raw.filter(|name| !crate::pulls::own_status(name)) {
+            let name = check_name(raw);
+            if !name.trim().is_empty() {
+                passed.insert(name);
+            }
+        }
+    }
+    passed.into_iter().collect()
+}
+
 /// The names of the checks that failed in a head's rollup (`statusCheckRollup`), each on one
 /// line without hidden characters, for its owner, who sees each in a code span: a check with
 /// several runs counts by its best (see [`crate::pulls::head_checks`]), and the boss's own
@@ -976,14 +1060,7 @@ fn failing_checks(rollup: &Value) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|check| check.state == CheckState::Failed && !crate::pulls::own_status(&check.name))
-        .map(|check| {
-            let name = name(&check.name);
-            crate::hidden::strip(&name)
-                .text
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-        })
+        .map(|check| check_name(&check.name))
         .filter(|name| !name.trim().is_empty())
         .collect()
 }
@@ -1078,13 +1155,14 @@ async fn gather_each(
         };
         let number = pull.pull.number;
         match gather(executor, github, profile, repo, pull, run).await {
-            Ok(Some(judged)) if !judged.kept.is_empty() => {
+            Ok(Some(judged)) if !judged.kept.is_empty() || !judged.warning.is_empty() => {
                 let n = judged.kept.len();
                 notice(format!(
                     "Pull request #{number} of {}: kept {n} development lesson{} for its \
-                     development skill",
+                     development skill{}",
                     repo.slug,
-                    if n == 1 { "" } else { "s" }
+                    if n == 1 { "" } else { "s" },
+                    judged.warning
                 ));
             }
             Ok(_) => {}
@@ -1106,6 +1184,8 @@ struct Skill {
     file: String,
     /// Its instructions, without its front matter.
     body: String,
+    /// The whole file, including front matter and line endings, for fitting lesson lines.
+    text: String,
 }
 
 /// What code made of a gathering's lessons: those kept, and the ids of those refused with why.
@@ -1113,6 +1193,7 @@ struct Skill {
 struct Judged {
     kept: Vec<Lesson>,
     refused: Vec<(String, &'static str)>,
+    warning: String,
 }
 
 /// One gathering (see the module's docs): what it kept and refused. None when there was nothing
@@ -1541,6 +1622,10 @@ fn judge(
             }
         }
     }
+    let fit = proposals::fitted(&skill.text, judged.kept);
+    judged.kept = fit.chosen;
+    judged.warning = fit.warning;
+    judged.refused.extend(fit.refused);
     judged
 }
 
@@ -1738,6 +1823,7 @@ fn audit(
             for (id, why) in &judged.refused {
                 origin += &format!("; lesson {id} refused: {why}");
             }
+            origin += &judged.warning;
             (Outcome::Done, None)
         }
         Err(error) => (Outcome::Failed, Some(line(&format!("{error:#}")))),
@@ -1783,7 +1869,8 @@ fn audit(
 async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> {
     let folder = format!("{}/", crate::repository_skills::DIR);
     let listing = git(clone, &["ls-tree", "-z", commit, "--", &folder]).await?;
-    let mut skills = Vec::new();
+    let mut only = None;
+    let mut count = 0;
     for entry in listing.split_terminator('\0') {
         // `<mode> <type> <object>\t<path>`: only files, not links.
         let Some((about, file)) = entry.split_once('\t') else {
@@ -1794,32 +1881,42 @@ async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> 
         if kind != Some("blob") || mode == Some("120000") || !file.ends_with(".md") {
             continue;
         }
-        let text = git(clone, &["show", &format!("{commit}:{file}")]).await?;
-        if text.len() as u64 > crate::skills::MAX_SKILL_BYTES {
-            continue;
-        }
-        let text = text.trim_start_matches('\u{feff}');
+        let raw = git(clone, &["show", &format!("{commit}:{file}")]).await?;
+        let size = lf_bytes(raw.as_bytes());
+        let text = raw.trim_start_matches('\u{feff}');
         let stem = file.rsplit('/').next().unwrap_or(file);
-        let skill_name = crate::skills::front_matter_name(text)
+        let name = crate::skills::front_matter_name(text)
             .unwrap_or_else(|| stem.trim_end_matches(".md").to_owned());
-        let body = crate::skills::parse(text).1.trim();
-        if !body.is_empty() {
-            skills.push(Skill {
-                name: skill_name,
+        let lower = name.to_ascii_lowercase();
+        let skill = if size > MAX_SKILL_BYTES {
+            Err(anyhow!(
+                "Warning: {file} is {size} bytes with LF line endings, over the {MAX_SKILL_BYTES} \
+                 byte limit. Merge or drop old lessons before adding more."
+            ))
+        } else {
+            let body = crate::skills::parse(text).1.trim();
+            if body.is_empty() {
+                continue;
+            }
+            Ok(Skill {
+                name,
                 file: file.to_owned(),
                 body: body.to_owned(),
-            });
+                text: raw,
+            })
+        };
+        // Never fall back to an unrelated skill when the development skill is too large.
+        if lower == "dev" || lower.ends_with("-dev") {
+            return skill.map(Some);
         }
+        count += 1;
+        only = Some(skill);
     }
-    let development = |skill: &Skill| {
-        let lower = skill.name.to_ascii_lowercase();
-        lower == "dev" || lower.ends_with("-dev")
-    };
-    Ok(match skills.iter().position(development) {
-        Some(at) => Some(skills.swap_remove(at)),
-        None if skills.len() == 1 => skills.pop(),
-        None => None,
-    })
+    if count == 1 {
+        only.transpose()
+    } else {
+        Ok(None)
+    }
 }
 
 async fn has_commit(clone: &Path, commit: &str) -> bool {
@@ -2064,9 +2161,10 @@ mod tests {
         pushed: Mutex<BTreeMap<String, String>>,
         /// What it was asked, in order.
         calls: Mutex<Vec<String>>,
-        opened: Mutex<Vec<Opened>>,
+        pub(super) opened: Mutex<Vec<Opened>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
+        pub(super) checks: Mutex<Vec<Value>>,
         /// The checks GitHub names failing on each pull request whose CI fails, `failing` or
         /// `outdated`: one a test doesn't name them for has no CI failure told.
         failing_checks: Mutex<BTreeMap<u64, Vec<String>>>,
@@ -2081,6 +2179,7 @@ mod tests {
     #[derive(Debug, Clone)]
     pub(super) struct Opened {
         pub(super) url: String,
+        pub(super) labels: Vec<String>,
         pub(super) branch: String,
         pub(super) commit: String,
         pub(super) title: String,
@@ -2210,6 +2309,7 @@ mod tests {
             let url = format!("https://github.com/acme/app/pull/{number}");
             opened.push(Opened {
                 url: url.clone(),
+                labels: Vec::new(),
                 branch: branch.to_owned(),
                 commit: commit.unwrap_or_default(),
                 title: title.to_owned(),
@@ -2217,6 +2317,15 @@ mod tests {
             });
             self.set(number, "OPEN", "");
             Ok(url)
+        }
+
+        async fn add_labels(&self, repo: &Repo, number: u64, labels: &[String]) -> Result<()> {
+            assert!(!labels.is_empty());
+            let url = format!("https://{}/{}/pull/{number}", repo.host, repo.slug);
+            let mut opened = self.opened.lock().unwrap();
+            let pull = opened.iter_mut().find(|pull| pull.url == url).unwrap();
+            pull.labels.extend_from_slice(labels);
+            Ok(())
         }
 
         async fn readiness(&self, _repo: &Repo, pull: &LessonsPull) -> Result<Readiness> {
@@ -2229,6 +2338,7 @@ mod tests {
                 Some("ready") => Readiness::Ready {
                     id: format!("PR_{}", pull.number),
                     head: self.branch(&pull.branch).unwrap_or_default(),
+                    passed: passed_checks(&self.checks.lock().unwrap()),
                 },
                 Some("outdated") => {
                     Readiness::Outdated(self.failing_checks.lock().unwrap().get(&pull.number).map(

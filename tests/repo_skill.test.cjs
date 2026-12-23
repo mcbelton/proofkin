@@ -67,7 +67,7 @@ const r = { name: "app", slug: "acme/app" };
 const kept = "---\nname: app-dev\ndescription: How to change app\n---\nRun `make old`.\n";
 const repository = {
   skills: [{ name: "app-dev", file: ".proofkin/skills/app-dev.md", text: kept }],
-  left_out: [".proofkin/skills/big.md: it is over 64 KB; skills go into prompts, keep them short"],
+  left_out: [".proofkin/skills/big.md: it is 252 bytes over 64 KB (65,788 of 65,536 bytes, counted with LF line ends); skills go into prompts, keep them short"],
 };
 const saved = { text: "Run `make check`.", saved_ms: 1000 };
 const draft = {
@@ -108,7 +108,7 @@ const shown = (more = {}) => ({ name: "app", saved, draft: null, repository, ...
   assert.equal(nameBox.value, "app-dev", "the skill the repository keeps");
   assert.equal(
     $("#repo-skill-name-hint").textContent,
-    "The repository has it: the pull request updates .proofkin/skills/app-dev.md. The repository's skills: app-dev. Left out: .proofkin/skills/big.md: it is over 64 KB; skills go into prompts, keep them short.",
+    "The repository has it: the pull request updates .proofkin/skills/app-dev.md. The repository's skills: app-dev. Left out: .proofkin/skills/big.md: it is 252 bytes over 64 KB (65,788 of 65,536 bytes, counted with LF line ends); skills go into prompts, keep them short.",
   );
   assert.equal(box.value, kept);
   assert.equal($("#repo-skill-changes").hidden, false);

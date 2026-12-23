@@ -12,13 +12,14 @@
 //! instructions. The worker's signed output names each one by its hash, and says which it
 //! left out and why.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use crate::boundary::{DIRECTIVE, guard};
 use crate::evidence::sha256_hex;
-use crate::llm::LlmTask;
+use crate::llm::{LlmTask, thousands};
 use crate::profile::validate_name;
 use crate::repo_skill::INSTRUCTIONS;
 use crate::skills::{MAX_SKILL_BYTES, SkillSection, front_matter_name, parse};
@@ -30,7 +31,6 @@ pub const DIR: &str = ".proofkin/skills";
 pub const SINCE: &str = "0.56.1";
 /// The most of all of a repository's skills that goes into a prompt, in bytes.
 const MAX_TOTAL_BYTES: usize = 128 * 1024;
-const TOO_BIG: &str = "it is over 64 KB; skills go into prompts, keep them short";
 /// Why a skill that would go over [`MAX_TOTAL_BYTES`] is left out.
 const TOO_MUCH: &str = "the repository's skills would be over 128 KB in all";
 /// What the signed output says of a repository skill the requester's skill overrides,
@@ -131,21 +131,54 @@ fn skill_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// The file's size counting each CRLF as one LF.
+pub(crate) fn lf_bytes(bytes: &[u8]) -> u64 {
+    let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count() as u64;
+    bytes.len() as u64 - crlf
+}
+
 /// A skill file's name (its front matter's, else its file's) and instructions.
 fn read(path: &Path) -> Result<(String, String)> {
     let meta = std::fs::symlink_metadata(path).context("reading it")?;
     if !meta.is_file() {
         bail!("it isn't a file (links aren't followed)");
     }
-    // Checking out LF as CRLF can at most double the file's size.
+    // CRLF can at most double a file's size, so a larger one can't fit: refuse it unread.
     if meta.len() > 2 * MAX_SKILL_BYTES {
-        bail!(TOO_BIG);
+        bail!(
+            "it is {} bytes, over {} KB; skills go into prompts, keep them short",
+            thousands(meta.len()),
+            MAX_SKILL_BYTES / 1024,
+        );
     }
-    // Count LF as the lessons flow does, but keep the checkout's body for the prompt and hash.
-    let bytes = std::fs::read(path).context("reading it")?;
-    let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count() as u64;
-    if bytes.len() as u64 - crlf > MAX_SKILL_BYTES {
-        bail!(TOO_BIG);
+    // Keep only what could fit, but count to EOF for the exact overage. Overlap chunks
+    // by one byte so lf_bytes sees even a CRLF split between reads.
+    let mut file = std::fs::File::open(path).context("reading it")?;
+    let mut bytes = Vec::new();
+    let mut size = 0;
+    let mut buf = [0; 8192 + 1];
+    loop {
+        let n = file.read(&mut buf[1..]).context("reading it")?;
+        if n == 0 {
+            break;
+        }
+        size += lf_bytes(&buf[..=n]) - 1;
+        if size <= MAX_SKILL_BYTES {
+            bytes.extend_from_slice(&buf[1..=n]);
+        }
+        buf[0] = buf[n];
+    }
+    if size > MAX_SKILL_BYTES {
+        let over = size - MAX_SKILL_BYTES;
+        let unit = if over == 1 { "byte" } else { "bytes" };
+        bail!(
+            "it is {} {unit} over {} KB ({} of {} bytes, counted with LF line ends); \
+             skills go into prompts, keep them short",
+            thousands(over),
+            MAX_SKILL_BYTES / 1024,
+            thousands(size),
+            thousands(MAX_SKILL_BYTES),
+        );
     }
     let text = String::from_utf8(bytes).context("reading it")?;
     let text = text.trim_start_matches('\u{feff}');
@@ -260,7 +293,7 @@ mod tests {
             put(dir.path(), "style.md", &(text + "x"));
             let loaded = load(dir.path());
             assert!(loaded.skills.is_empty());
-            assert!(loaded.left_out[0].contains("style.md: it is over 64 KB"));
+            assert!(loaded.left_out[0].contains("style.md: it is 1 byte over 64 KB"));
         }
     }
 
@@ -288,7 +321,7 @@ mod tests {
         let said = loaded.left_out.join("\n");
         for why in [
             ".proofkin/skills/b-style.md: another file is skill 'style' already",
-            ".proofkin/skills/big.md: it is over 64 KB",
+            ".proofkin/skills/big.md: it is 1 byte over 64 KB",
             ".proofkin/skills/empty.md: it has no instructions",
         ] {
             assert!(said.contains(why), "{said}");
@@ -310,35 +343,66 @@ mod tests {
         assert!(load(&root.join("nowhere")).skills.is_empty());
     }
 
-    /// A skill a Windows checkout wrote with CRLF line endings is measured as stored, with LF:
-    /// one just under 64 KB stays in, as it does on other systems, and one over it with LF
-    /// is still left out.
     #[test]
     fn a_skill_checked_out_with_crlf_line_endings_is_measured_as_stored() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let line = format!("{}\n", "x".repeat(99));
-        let mut text = String::new();
-        while text.len() + line.len() <= MAX_SKILL_BYTES as usize {
-            text.push_str(&line);
-        }
+        let text = format!("{}\n", "x".repeat(217)).repeat(200)
+            + &format!("{}\n", "x".repeat(216)).repeat(100);
+        assert_eq!(text.len(), 65_300);
+        assert_eq!(text.lines().count(), 300);
         let crlf = text.replace('\n', "\r\n");
         assert!(crlf.len() as u64 > MAX_SKILL_BYTES);
-        put(root, "lessons.md", &crlf);
-        put(
-            root,
-            "over.md",
-            &format!("{text}{}\n", "y".repeat(200)).replace('\n', "\r\n"),
-        );
+        put(dir.path(), "lessons.md", &crlf);
 
-        let loaded = load(root);
-        let names: Vec<&str> = loaded.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["lessons"], "{:?}", loaded.left_out);
-        assert_eq!(loaded.left_out.len(), 1, "{:?}", loaded.left_out);
-        assert!(
-            loaded.left_out[0].contains(".proofkin/skills/over.md: it is over 64 KB"),
-            "{:?}",
-            loaded.left_out
-        );
+        let loaded = load(dir.path());
+        assert!(loaded.left_out.is_empty(), "{:?}", loaded.left_out);
+        assert_eq!(loaded.skills[0].name, "lessons");
+        assert_eq!(loaded.skills[0].body, crlf.trim());
+    }
+
+    #[test]
+    fn left_out_note_says_how_many_bytes_over_the_limit_with_lf_line_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        // With CRLF the file is just within twice the limit and pairs straddle read buffers.
+        for newline in ["\n", "\r\n"] {
+            let text = "x".repeat(505) + &newline.repeat(65_283);
+            put(dir.path(), "over.md", &text);
+            let loaded = load(dir.path());
+            assert!(loaded.skills.is_empty());
+            assert_eq!(
+                loaded.apply("Do it", &[], &[]).summary,
+                "**Repository skill** left out: .proofkin/skills/over.md: it is 252 bytes over \
+                 64 KB (65,788 of 65,536 bytes, counted with LF line ends); skills go into \
+                 prompts, keep them short\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skill_file_over_twice_the_limit_is_refused_by_its_size_without_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "notes.md", "");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(DIR).join("notes.md"))
+            .unwrap();
+        for (size, why) in [
+            (
+                2 * MAX_SKILL_BYTES,
+                "it is 65,536 bytes over 64 KB (131,072 of 65,536 bytes, counted with LF line ends)",
+            ),
+            // Only the check before the read gives the size as checked out.
+            (2 * MAX_SKILL_BYTES + 1, "it is 131,073 bytes, over 64 KB"),
+        ] {
+            file.set_len(size).unwrap();
+            let loaded = load(dir.path());
+            assert!(loaded.skills.is_empty());
+            assert_eq!(
+                loaded.left_out,
+                [format!(
+                    "{DIR}/notes.md: {why}; skills go into prompts, keep them short"
+                )]
+            );
+        }
     }
 }

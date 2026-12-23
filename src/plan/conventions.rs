@@ -235,6 +235,17 @@ pub struct Conventions {
     pub text: String,
 }
 
+/// Pull request labels in order, each once, case aside as GitHub tells them apart.
+pub(crate) fn distinct_labels<'a>(given: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for label in given {
+        if !labels.iter().any(|have| have.eq_ignore_ascii_case(label)) {
+            labels.push(label.clone());
+        }
+    }
+    labels
+}
+
 impl Conventions {
     /// Reads conventions text (see the module docs). A key it doesn't know, or a value it
     /// can't use, is refused.
@@ -860,13 +871,7 @@ impl Linked {
         let given = self
             .of_step(step, peers, squads)
             .map(|repo| &repo.conventions.pr_labels);
-        let mut labels: Vec<String> = Vec::new();
-        for label in step.labels.iter().chain(given.into_iter().flatten()) {
-            if !labels.iter().any(|have| have.eq_ignore_ascii_case(label)) {
-                labels.push(label.clone());
-            }
-        }
-        labels
+        distinct_labels(step.labels.iter().chain(given.into_iter().flatten()))
     }
 
     /// The checks of `step` that run whatever it changes: its own (`force=`), then those the

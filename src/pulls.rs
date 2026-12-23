@@ -2892,23 +2892,7 @@ impl PullRequests for ProfilePulls {
             return azure.add_labels(number, labels).await;
         }
         let (repo, creds) = self.linked(share).await?;
-        let endpoint = format!("repos/{}/issues/{number}/labels", repo.slug);
-        let answer = crate::tracker::GhApi::new(creds)
-            .rest("POST", &endpoint, Some(&json!({ "labels": labels })))
-            .await?;
-        let has = |label: &String| {
-            answer.as_array().is_some_and(|all| {
-                all.iter().any(|have| {
-                    have["name"]
-                        .as_str()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(label))
-                })
-            })
-        };
-        if let Some(missing) = labels.iter().find(|label| !has(label)) {
-            bail!("GitHub didn't confirm that it added the label {missing}");
-        }
-        Ok(())
+        creds.add_pull_labels(&repo.slug, number, labels).await
     }
 
     /// On Azure Repos, with the account the repository is connected to (see

@@ -1,3 +1,4 @@
 *.sh text eol=lf
+.proofkin/skills/*.md text eol=lf
 # Vendored files stay byte for byte as published (their SHA-256 is in VENDORED.md).
 vendor/** -text
