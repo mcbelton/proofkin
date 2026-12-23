@@ -366,7 +366,8 @@ repository's next draft doesn't start while its last one still runs.
 **Which CI checks run?** The boss adds the same `pr_labels:` from `.proofkin/plan-conventions.md`
 as a plan's pull request step, reading the branch it starts from each time it opens a pull
 request, including a replacement. When it updates the pull request's branch, it also adds
-any labels the new base calls for that it hadn't requested yet. In Proofkin,
+any labels the new base calls for that it hadn't requested yet. An open pull request saved by
+an earlier version, without labels, gets those of the base it started from. In Proofkin,
 `pr_labels: windows` starts the Windows tests alongside the usual Linux checks. The boss waits
 for the label-triggered workflows to pass on the current commit before asking for approval or
 merging. A skipped workflow doesn't count. If a label couldn't be added, add it on GitHub.

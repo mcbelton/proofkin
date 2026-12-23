@@ -2161,7 +2161,7 @@ mod tests {
         pushed: Mutex<BTreeMap<String, String>>,
         /// What it was asked, in order.
         calls: Mutex<Vec<String>>,
-        opened: Mutex<Vec<Opened>>,
+        pub(super) opened: Mutex<Vec<Opened>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
         pub(super) checks: Mutex<Vec<Value>>,

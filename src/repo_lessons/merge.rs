@@ -474,6 +474,12 @@ pub(super) async fn follow(
         return Ok(Followed::default());
     }
     let readiness = github.readiness(repo, &pull).await?;
+    // One behind its base gets the new base's labels as it is updated.
+    if matches!(readiness, Readiness::Ready { .. } | Readiness::Waiting(_))
+        && let Some(followed) = follow.backfill_labels().await?
+    {
+        return Ok(followed);
+    }
     // Its owner hears of a failed CI whatever the boss does with it next (#2810), once the
     // boss followed it on without an error, which would lose what it said.
     let failed = follow.ci_failed(&readiness);
@@ -488,6 +494,33 @@ pub(super) async fn follow(
 }
 
 impl Follow<'_> {
+    /// Labels a pull request saved without labels, as those opened before the boss kept them
+    /// were, with the ones its base calls for. The readiness just read didn't wait for their
+    /// workflows, so it counts no more. None when there is nothing to add.
+    async fn backfill_labels(&self) -> Result<Option<Followed>> {
+        let (repo, pull) = (self.repo, self.pull);
+        if !pull.labels.is_empty() {
+            return Ok(None);
+        }
+        let labels = pr_labels(repo, &pull.base).await?;
+        if labels.is_empty() {
+            return Ok(None);
+        }
+        Store::update(&self.profile.dir, repo, |store| {
+            let open = store.pull.as_mut();
+            if let Some(open) = open.filter(|open| open.number == pull.number) {
+                open.labels = labels.clone();
+            }
+        })?;
+        self.wait(CHECKING.into())?;
+        let labeled = label_pull(self.github, repo, pull.number, &labels).await;
+        Ok(Some(Followed::said(format!(
+            "Lessons pull request {} of {} was opened without the labels its base calls \
+             for{labeled}",
+            pull.url, repo.slug
+        ))))
+    }
+
     /// Follows it on, once GitHub said how ready it is: `readiness`, with `workers` to repair
     /// it, with the round its owner `asked` for if they did, under merge setting `mode`, which
     /// was `stored` when the boss started to follow it.
@@ -1587,6 +1620,60 @@ mod tests {
             opened(&g, &github, crate::runs::unix_now()).await;
             assert_eq!(github.opened()[0].labels, expected);
             assert_eq!(open_pull(&g).unwrap().labels, expected);
+        }
+    }
+
+    /// A record from before labels were kept has no `labels`: its base's are saved and added
+    /// before the boss asks about it or merges it, though GitHub says it is ready.
+    #[tokio::test]
+    async fn a_lessons_pull_request_saved_without_labels_gets_its_bases_before_it_can_merge() {
+        for state in ["ready", "waiting"] {
+            let g = gathering().await;
+            std::fs::write(
+                g.repo.path.join(crate::plan::conventions::FILE),
+                "---\npr_labels: windows\n---\n",
+            )
+            .unwrap();
+            run_git(&g.repo.path, &["add", "-A"]).await;
+            run_git(&g.repo.path, &["commit", "-q", "-m", "Plan conventions"]).await;
+            let base = run_git(&g.repo.path, &["rev-parse", "HEAD"]).await;
+            let github = FakeGithub::new(&base);
+            let now = crate::runs::unix_now();
+            let branch = opened(&g, &github, now).await;
+            let head = github.branch(&branch).unwrap();
+
+            // As the version before saved it: approved, and ready for longer than the grace.
+            let path = Store::path(&g.profile.dir, &g.repo).unwrap();
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let pull = saved["pull"].as_object_mut().unwrap();
+            assert!(pull.remove("labels").is_some());
+            pull["following"] = serde_json::json!({
+                "ready": [head, now], "asking": head, "approved": head,
+            });
+            std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            github.opened.lock().unwrap()[0].labels.clear();
+            github.ready(31, state);
+
+            let said = tend(&g, &github, MergeMode::Auto, now + 2 * GRACE).await;
+            assert_eq!(
+                said,
+                [format!(
+                    "Lessons pull request {URL} of acme/app was opened without the labels its \
+                     base calls for. Labeled: windows."
+                )],
+                "{state}"
+            );
+            let open = open_pull(&g).unwrap();
+            assert_eq!(open.labels, ["windows"]);
+            assert_eq!((open.following.ready, open.following.asking), (None, None));
+            assert_eq!(github.opened()[0].labels, ["windows"]);
+
+            // Added once; then it is followed as any other, its grace period starting again.
+            let next = tend(&g, &github, MergeMode::Auto, now + 2 * GRACE + 60).await;
+            assert!(next.is_empty(), "{next:?}");
+            assert_eq!(github.opened()[0].labels, ["windows"]);
+            assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
         }
     }
 
