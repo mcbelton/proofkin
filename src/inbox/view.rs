@@ -35,6 +35,7 @@ pub fn state_name(state: State) -> &'static str {
         State::New => "new",
         State::Waiting => "waiting",
         State::Triaged => "triaged",
+        State::Done => "done",
         State::DoneElsewhere => "done_elsewhere",
         State::Ignored => "ignored",
         State::Archived => "archived",
@@ -84,24 +85,29 @@ pub fn state_rank(state: State) -> u8 {
         State::Waiting => 0,
         State::New => 1,
         State::Triaged => 2,
-        State::DoneElsewhere => 3,
-        State::Ignored => 4,
-        State::Archived => 5,
+        State::Done => 3,
+        State::DoneElsewhere => 4,
+        State::Ignored => 5,
+        State::Archived => 6,
     }
 }
 
-/// `requests` as the Inbox lists them: those waiting for the owner first, then those not
-/// triaged yet, then the rest, then those done elsewhere, then those ignored, then those
-/// archived; each group asked last first.
+/// `requests` in state order, newest first within each state. Done uses the time the owner
+/// marked the request done; other states use the time it was last asked.
 pub fn sorted(requests: &[Request]) -> Vec<&Request> {
     let mut sorted: Vec<&Request> = requests.iter().collect();
-    sorted.sort_by_key(|r| (state_rank(r.state), std::cmp::Reverse(r.last_asked())));
+    sorted.sort_by_key(|r| {
+        let at = match (r.state, r.done_at) {
+            (State::Done, Some(at)) => at,
+            _ => r.last_asked(),
+        };
+        (state_rank(r.state), std::cmp::Reverse(at))
+    });
     sorted
 }
 
 /// How many of `requests` are in each state, by its name, as the panel's head and the Inbox's
-/// badge count them: those done elsewhere (#2892), those archived (#3523), and those snoozed at
-/// `now` (#2621), are left out.
+/// badge count them: those done here or elsewhere, archived, or snoozed at `now` are left out.
 pub fn counts(requests: &[Request], now: u64) -> serde_json::Map<String, Value> {
     [State::Waiting, State::New, State::Triaged, State::Ignored]
         .into_iter()
@@ -116,8 +122,8 @@ pub fn counts(requests: &[Request], now: u64) -> serde_json::Map<String, Value> 
 }
 
 /// How many of `requests` each of the Inbox's views lists at `now` (#3523): one per state by
-/// its name, `done_elsewhere` and `archived` among them, and `snoozed`. Each request counts in
-/// one view only: one snoozed in `snoozed` alone, and one archived in `archived` alone. The
+/// its name, including `done`, `done_elsewhere` and `archived`, and `snoozed`. Each request
+/// counts in one view only: one snoozed in `snoozed` alone, one archived in `archived` alone. The
 /// requests deleted, whose delete can still be undone, are no longer among `requests`, and count
 /// in none.
 pub fn views(requests: &[Request], now: u64) -> serde_json::Map<String, Value> {
@@ -125,6 +131,7 @@ pub fn views(requests: &[Request], now: u64) -> serde_json::Map<String, Value> {
         State::Waiting,
         State::New,
         State::Triaged,
+        State::Done,
         State::DoneElsewhere,
         State::Ignored,
         State::Archived,
@@ -335,6 +342,9 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             "kind": back.kind,
             "at_ms": ms(back.at),
         })),
+        "done_at": request.done_at.and_then(rfc3339),
+        "done_by": request.done_by,
+        "prior_state": request.prior_state.map(state_name),
         "done_elsewhere": request.done_elsewhere.as_ref().map(|done| json!({
             "reason": done.reason.name(),
             "ref": done.what,
@@ -560,16 +570,30 @@ fn last_place(request: &Request) -> String {
     }
 }
 
+fn done_words<Tz: TimeZone>(request: &Request, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match (&request.done_by, request.done_at) {
+        (Some(by), Some(at)) => format!("done by {} at {}", plain(by, LINE_CHARS), when(at, tz)),
+        _ => "done".to_owned(),
+    }
+}
+
 /// `request` on one line, as `proofkin inbox list` shows it: its ID, state, what triage said,
 /// when and where it was last asked, and what it is about.
 pub fn line<Tz: TimeZone>(request: &Request, tz: &Tz) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
+    let state = match request.state {
+        State::Done => done_words(request, tz),
+        state => state_name(state).to_owned(),
+    };
     format!(
         "{}  {:<8} {:<10} {}  {}  {}",
         request.id,
-        state_name(request.state),
+        state,
         verdict_words(request),
         when(request.last_asked(), tz),
         last_place(request),
@@ -588,6 +612,7 @@ where
         State::New => "new, to be triaged again",
         State::Waiting => "waiting for you",
         State::Triaged => "triaged, nothing waits",
+        State::Done => &done_words(request, tz),
         State::DoneElsewhere => "done elsewhere",
         State::Ignored => "ignored",
         State::Archived => "archived",

@@ -5,7 +5,7 @@
 //!
 //! The filters, each a comma-separated list of the values it keeps:
 //!
-//! - `state`: `new`, `waiting`, `triaged`, `done_elsewhere`, `ignored`, `archived`;
+//! - `state`: `new`, `waiting`, `triaged`, `done`, `done_elsewhere`, `ignored`, `archived`;
 //! - `snoozed`: `true`, the requests snoozed now, or `false`, the others (the whole answer
 //!   lists them apart);
 //! - `ask`: why the request is the owner's: `mention`, `review_request`, `direct_message`,
@@ -40,10 +40,11 @@ use super::versioned::Reading;
 pub(super) const FILTERS: [&str; 8] = [
     "state", "snoozed", "ask", "verdict", "kind", "repo", "source", "grade",
 ];
-const STATES: [&str; 6] = [
+const STATES: [&str; 7] = [
     "new",
     "waiting",
     "triaged",
+    "done",
     "done_elsewhere",
     "ignored",
     "archived",
@@ -155,8 +156,8 @@ fn searched(request: &Value) -> Vec<&str> {
 /// `request`'s row in a page, from the request as the API shows it (see
 /// [`crate::inbox::view::request_json`]): its `id`, `state`, `revision`, `asked_ms`,
 /// `headline`, `from`, `standing`, `ask`, `item_count`, `link`, `account`, `back`,
-/// `done_elsewhere` and `snoozed` as they are; its newest place (`place`: `source`,
-/// `source_name`, `where`, `link`, `at_ms`); triage's `verdict`, `kind`, `repo`, `model` and
+/// `done_at`, `done_by`, `done_elsewhere` and `snoozed` as they are; its newest place (`place`:
+/// `source`, `source_name`, `where`, `link`, `at_ms`); triage's `verdict`, `kind`, `repo`, `model` and
 /// whether it is `current`, without why; the handler that holds it and since when (`held`,
 /// without why); how many hidden characters its newest text holds (`hidden`, see
 /// [`hidden_count`]), for the row's warning; and a `stamp` of the whole request, which moves
@@ -201,6 +202,8 @@ pub(super) fn summary(request: &Value) -> Value {
             json!({ "handler": held["handler"], "at_ms": held["at_ms"] })
         },
         "back": request["back"],
+        "done_at": request["done_at"],
+        "done_by": request["done_by"],
         "done_elsewhere": request["done_elsewhere"],
         "snoozed": request["snoozed"],
         "hidden": hidden_count(request["text"].as_str().unwrap_or_default()),
@@ -221,12 +224,13 @@ fn stamp(request: &Value) -> String {
 /// requests the query kept, including those beyond this page.
 pub(super) fn body(page: &Page, filters: &Filters, reading: &Reading, listing: &Listing) -> Value {
     let mut kept = Vec::new();
-    let (mut ignored, mut archived, mut snoozed) = (0usize, 0usize, 0usize);
+    let (mut done, mut ignored, mut archived, mut snoozed) = (0usize, 0usize, 0usize, 0usize);
     for (id, request) in &listing.items {
         if !filters.keep(request) || !page.matches(searched(request)) {
             continue;
         }
         match request["state"].as_str() {
+            Some("done") => done += 1,
             Some("ignored") => ignored += 1,
             Some("archived") => archived += 1,
             _ if !request["snoozed"].is_null() => snoozed += 1,
@@ -236,7 +240,7 @@ pub(super) fn body(page: &Page, filters: &Filters, reading: &Reading, listing: &
     }
     let mut body = page.body(reading, kept, summary);
     body["fold_matches"] = json!({
-        "ignored": ignored, "archived": archived, "snoozed": snoozed,
+        "done": done, "ignored": ignored, "archived": archived, "snoozed": snoozed,
     });
     for (field, value) in &listing.fields {
         body[field] = value.clone();
@@ -409,6 +413,8 @@ mod tests {
         let listing = Listing {
             items: [
                 json!({"state": "waiting", "headline": "Review"}),
+                json!({"state": "done", "headline": "Review"}),
+                json!({"state": "done", "headline": "Digest"}),
                 json!({"state": "ignored", "headline": "Review"}),
                 json!({"state": "ignored", "headline": "Digest"}),
                 json!({"state": "archived", "headline": "Review"}),
@@ -423,11 +429,11 @@ mod tests {
             handled: 0,
         };
         let answer = body(&page, &Filters::default(), &reading, &listing);
-        assert_eq!(answer["total"], 4);
+        assert_eq!(answer["total"], 5);
         assert_eq!(answer["items"].as_array().unwrap().len(), 1);
         assert_eq!(
             answer["fold_matches"],
-            json!({"ignored": 1, "archived": 1, "snoozed": 1})
+            json!({"done": 1, "ignored": 1, "archived": 1, "snoozed": 1})
         );
     }
 

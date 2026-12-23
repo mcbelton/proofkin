@@ -109,12 +109,12 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   await fire($("#inbox-ignored"), "toggle");
   assert.equal(backLine(readRow("r6")), null);
   // One back offers Ignore as any other.
-  assert.deepEqual(actions(readRow("r1")), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete"]);
+  assert.deepEqual(actions(readRow("r1")), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete"]);
 
   // ---------- Stop ignoring, and Undo ----------
   // In the Ignored fold, a request offers Stop ignoring, not Ignore.
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);
-  assert.deepEqual(actions(readRow("r6")), ["Stop ignoring", "Triage again", "Archive", "Delete"]);
+  assert.deepEqual(actions(readRow("r6")), ["Stop ignoring", "Triage again", "Mark done", "Archive", "Delete"]);
 
   // A refusal shows on its row, in the agent's words, and it stays ignored.
   answer = () => ({ status: 404, body: { error: "there is no request \"r6\" in the Inbox" } });
@@ -139,11 +139,11 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   assert.equal(words($("#inbox-r6-error")), "");
   assert.deepEqual(ids("#inbox-list"), ["r1", "r2", "r3", "r4", "r5", "r6"]);
   assert.equal($("#inbox-ignored").hidden, true);
-  assert.deepEqual(actions(readRow("r6")), ["Snooze…", "Undo", "Triage again", "Archive", "Delete"]);
+  assert.deepEqual(actions(readRow("r6")), ["Snooze…", "Undo", "Triage again", "Mark done", "Archive", "Delete"]);
   assert.equal(control(readRow("r6"), "ignore"), null);
   assert.equal(document.activeElement, control(readRow("r6"), "undo"));
   // The other requests still offer Ignore.
-  assert.deepEqual(actions(readRow("r5")), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete"]);
+  assert.deepEqual(actions(readRow("r5")), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete"]);
 
   // Undo ignores it again through the ignore route, saying so while it waits.
   release = deferred();
@@ -156,7 +156,7 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   release({ body: changed(digest, { state: "ignored" }) });
   await clicked;
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);
-  assert.deepEqual(actions(readRow("r6")), ["Stop ignoring", "Triage again", "Archive", "Delete"]);
+  assert.deepEqual(actions(readRow("r6")), ["Stop ignoring", "Triage again", "Mark done", "Archive", "Delete"]);
 
   // Undo only follows the owner's own Stop ignoring: brought back and ignored again, then back
   // on a new direct ask, it offers Ignore.
@@ -169,7 +169,7 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
     ? { body: { ...inbox(), requests: all.map((r) => (r.id === "r6" ? { ...r, state: "waiting", back: back("mention") } : r)) } }
     : { body: { runs: [], follows: [] } });
   await S.loadInbox();
-  assert.deepEqual(actions(readRow("r6")), ["Snooze…", "Ignore", "Triage again", "Archive", "Delete"], "back on its own, it offers Ignore");
+  assert.deepEqual(actions(readRow("r6")), ["Snooze…", "Ignore", "Triage again", "Mark done", "Archive", "Delete"], "back on its own, it offers Ignore");
   assert.equal(backLine(readRow("r6")), "Back: Bob Example asked you again in a new @mention, at 1700000000000");
 
   console.log("ok: a request back from the ignored ones says who asked again, how and when, as text; the Ignored fold offers Stop ignoring, and the row it brings back offers Undo in Ignore's place, through the ignore route");

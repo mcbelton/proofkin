@@ -13,6 +13,10 @@
 //! (#2621): it leaves the list until a time, or until something new comes to it, and then comes
 //! back on its own (see [`Snooze`]).
 //!
+//! The owner can mark a request done (#3566, see [`Requests::done`]). It leaves the counts
+//! but stays until its retention ends. Undo restores its own prior state; a new direct ask
+//! brings it back to wait for the owner, as it does an ignored request.
+//!
 //! A request waiting or new whose pull request merged or closed, whose review is no longer
 //! requested of the owner, or whose issue or work item closed or is no longer assigned to them
 //! is done elsewhere (#2892, see [`State::DoneElsewhere`] and [`Requests::done_elsewhere`]): it
@@ -47,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Ask, Item, Ref, Source, cut, redacted};
+use crate::audit::{AuditLog, InboxDoneEvent, InboxDoneRecord, InboxFrom};
 use crate::profile::Profile;
 
 /// The requests' file in the Inbox's folder.
@@ -80,6 +85,8 @@ pub enum State {
     Waiting,
     /// Triage said it is for the owner's information, or needs nothing.
     Triaged,
+    /// The owner marked it done (see [`Requests::done_at`]).
+    Done,
     /// Done elsewhere (#2892): what it is about ended, or no longer asks the owner, as
     /// [`Request::done_elsewhere`] says.
     DoneElsewhere,
@@ -419,7 +426,7 @@ pub struct Held {
     pub why: String,
 }
 
-/// What brought an ignored request back (#2669): a new direct ask (see [`Requests::add`]).
+/// What brought a request back (#2669): a new direct ask (see [`Requests::add`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Back {
     /// Who asked, by name, or by ID when their source gave no name.
@@ -486,10 +493,23 @@ pub struct Request {
     /// Whether a handler handed it over to the owner, who has it now (see [`Held`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
-    /// What brought it back after the owner ignored it, until they ignore it again (see
-    /// [`Back`]).
+    /// What brought it back after it was put away (see [`Back`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<Back>,
+    /// When the owner marked it done, in seconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<u64>,
+    /// The name of the owner's profile that marked it done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_by: Option<String>,
+    /// The state to restore on Undo (see [`Requests::undone_one`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_state: Option<State>,
+    /// What brought it back and any snooze still due if the owner undoes Mark done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_back: Option<Back>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_snooze: Option<Snooze>,
     /// What showed it was done elsewhere, while it is (see [`State::DoneElsewhere`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_elsewhere: Option<DoneElsewhere>,
@@ -577,18 +597,36 @@ impl Request {
         self.items.iter().map(|item| item.seen).max().unwrap_or(0)
     }
 
-    /// Whether it is put away: ignored, done elsewhere, or archived. Triage, a handler's
-    /// hand-over and retention leave it so.
+    /// Whether it is put away: ignored, done here or elsewhere, or archived. Triage,
+    /// a handler's hand-over and retention leave it so.
     pub fn put_away(&self) -> bool {
         matches!(
             self.state,
-            State::Ignored | State::DoneElsewhere | State::Archived
+            State::Ignored | State::Done | State::DoneElsewhere | State::Archived
         )
     }
 
-    /// Whether it is done elsewhere, or archived from there.
+    fn clear_done(&mut self) {
+        self.done_at = None;
+        self.done_by = None;
+        self.prior_state = None;
+        self.prior_back = None;
+        self.prior_snooze = None;
+    }
+
+    fn add_item(&mut self, item: Item) {
+        // Undo must not revive an activity snooze after new chatter.
+        if matches!(self.prior_snooze, Some(Snooze { until: None, .. })) {
+            self.prior_snooze = None;
+        }
+        self.items.push(item);
+        self.changed();
+    }
+
+    /// Whether it is done elsewhere, or the owner put it away from there.
     fn elsewhere(&self) -> bool {
         self.state == State::DoneElsewhere
+            || self.prior_state == Some(State::DoneElsewhere)
             || self
                 .archived
                 .is_some_and(|archived| archived.was == State::DoneElsewhere)
@@ -698,13 +736,14 @@ impl Requests {
     /// Adds `item`. One a request already has (the same ID in the same source) changes
     /// nothing. Otherwise it joins the request that shares a ref with it, or starts one. An
     /// item that shares refs with several requests joins them into the oldest: they were
-    /// about one thing. The merged request is ignored only if all of them were, and archived
-    /// only if all of them were; else it is triaged again. An item that asks the owner directly
-    /// (see [`super::Ask`]) brings an ignored or archived request back: it waits for them, to
+    /// about one thing. Chatter doesn't merge away a request the owner marked done.
+    /// Requests all ignored or all archived stay so; else
+    /// the result is triaged again. An item that asks the owner directly (see [`super::Ask`])
+    /// brings an ignored, done or archived request back: it waits for them, to
     /// be triaged again, and says who asked (see [`Back`]). So does one asked after the read
     /// that moved a request done elsewhere, which then moves again only on what happens after
-    /// it came back (see [`Watch::back`]). Other items leave it ignored, archived, or done
-    /// elsewhere. An item that joins a request ends its snooze until something new comes, and
+    /// it came back (see [`Watch::back`]). Other items leave it put away.
+    /// An item that joins a request ends its snooze until something new comes, and
     /// one that asks directly ends any snooze (see [`Snooze`]). An item of a deleted request,
     /// or one that would join it and doesn't ask the owner directly, is left out (see
     /// [`Gone`]); while the delete can be undone, the latter joins it.
@@ -726,10 +765,19 @@ impl Requests {
         {
             return Added::Deleted;
         }
-        let matched: Vec<usize> = (0..self.requests.len())
+        let mut matched: Vec<usize> = (0..self.requests.len())
             .filter(|&at| self.requests[at].joins(&item))
             .collect();
         let back = Back::of(&item);
+        if back.is_none() && matched.len() > 1 {
+            // Keep each completion and its Undo. Attach chatter to the unfinished work
+            // if any, otherwise to the oldest of the completed requests.
+            let oldest = matched[0];
+            matched.retain(|&at| self.requests[at].state != State::Done);
+            if matched.is_empty() {
+                matched.push(oldest);
+            }
+        }
         let Some((&first, rest)) = matched.split_first() else {
             let keys = lookups(&item);
             if back.is_some() {
@@ -741,8 +789,7 @@ impl Requests {
                 .find(|deleted| deleted.request.joins(&item))
             {
                 // Chatter joins a request whose delete can be undone, to come back with it.
-                deleted.request.items.push(item);
-                deleted.request.changed();
+                deleted.request.add_item(item);
                 return Added::Deleted;
             } else if let Some(gone) = self.gone.iter_mut().find(|gone| gone.has(&keys)) {
                 gone.left_out(&item);
@@ -758,6 +805,11 @@ impl Requests {
                 grades: Vec::new(),
                 held: None,
                 back: None,
+                done_at: None,
+                done_by: None,
+                prior_state: None,
+                prior_back: None,
+                prior_snooze: None,
                 done_elsewhere: None,
                 elsewhere: Watch::default(),
                 context: Default::default(),
@@ -773,8 +825,11 @@ impl Requests {
             merged.push(self.requests.remove(at));
         }
         let request = &mut self.requests[first];
+        // A direct ask can join a done request to an open one. Remember it before the
+        // merge resets their shared state to New.
+        let was_done =
+            request.state == State::Done || merged.iter().any(|r| r.state == State::Done);
         if !merged.is_empty() {
-            // Requests all ignored, or all archived, stay so.
             let put_away = matches!(request.state, State::Ignored | State::Archived)
                 && merged.iter().all(|other| other.state == request.state);
             for other in merged.into_iter().rev() {
@@ -788,8 +843,11 @@ impl Requests {
             if !put_away {
                 request.state = State::New;
                 request.archived = None;
+                request.clear_done();
             }
-            request.done_elsewhere = None;
+            if request.prior_state != Some(State::DoneElsewhere) {
+                request.done_elsewhere = None;
+            }
         }
         // A done-elsewhere request comes back only on an ask made after the read that moved
         // it: the notification of the merge that moved it may ask too.
@@ -799,10 +857,10 @@ impl Requests {
             State::Ignored => true,
             State::DoneElsewhere => after_move,
             State::Archived => !elsewhere || after_move,
-            _ => false,
+            _ => was_done,
         };
         if returns && let Some(back) = back {
-            if elsewhere {
+            if elsewhere || was_done {
                 request.done_elsewhere = None;
                 request.elsewhere.came_back(item.seen);
                 // A new review request or assignment that a read checks asks the owner again,
@@ -816,12 +874,12 @@ impl Requests {
             request.state = State::Waiting;
             request.back = Some(back);
             request.archived = None;
+            request.clear_done();
         }
         if wakes || request.snoozed.as_ref().is_some_and(|s| s.until.is_none()) {
             request.snoozed = None;
         }
-        request.items.push(item);
-        request.changed();
+        request.add_item(item);
         Added::Joined(request.id.clone())
     }
 
@@ -851,8 +909,7 @@ impl Requests {
     }
 
     /// Keeps `triage` for request `id`, with secrets redacted and its texts cut: one that says
-    /// it needs action makes it wait for the owner. An ignored request stays ignored, and one
-    /// done elsewhere stays so.
+    /// it needs action makes it wait for the owner. A request put away stays so.
     pub fn record_triage(&mut self, id: &str, triage: Triage) -> Result<()> {
         let request = self.get_mut(id)?;
         if !request.put_away() {
@@ -883,9 +940,55 @@ impl Requests {
         let request = self.get_mut(id)?;
         request.state = State::Ignored;
         request.back = None;
+        request.clear_done();
         request.done_elsewhere = None;
         request.snoozed = None;
         request.archived = None;
+        Ok(())
+    }
+
+    /// Marks each of `ids` done by `owner` at `now`, as [`Requests::done_at`] does.
+    pub fn done(&mut self, ids: &[String], now: u64, owner: &str) -> Each {
+        each(ids, |id| self.done_at(id, now, owner))
+    }
+
+    /// The owner marks request `id` done at `now` (seconds since the Unix epoch).
+    /// Its snooze is set aside. An archived request must be unarchived first, and a second
+    /// mark must not overwrite what Undo will restore.
+    pub fn done_at(&mut self, id: &str, now: u64, owner: &str) -> Result<()> {
+        let request = self.get_mut(id)?;
+        match request.state {
+            State::Done => bail!("request {id} is done already"),
+            State::Archived => bail!("request {id} is archived"),
+            _ => {}
+        }
+        request.prior_state = Some(request.state);
+        request.done_at = Some(now);
+        request.done_by = Some(owner.to_owned());
+        request.state = State::Done;
+        request.prior_snooze = request.snoozed.take();
+        request.prior_back = request.back.take();
+        Ok(())
+    }
+
+    /// Undoes marking each of `ids` done, as [`Requests::undone_one`] does.
+    pub fn undone(&mut self, ids: &[String]) -> Each {
+        each(ids, |id| self.undone_one(id))
+    }
+
+    /// Restores the state request `id` had when the owner marked it done.
+    pub fn undone_one(&mut self, id: &str) -> Result<()> {
+        let request = self.get_mut(id)?;
+        if request.state != State::Done {
+            bail!("request {id} isn't marked done");
+        }
+        let Some(prior) = request.prior_state else {
+            bail!("request {id} has no state to restore");
+        };
+        request.state = prior;
+        request.snoozed = request.prior_snooze.take();
+        request.back = request.prior_back.take();
+        request.clear_done();
         Ok(())
     }
 
@@ -1019,11 +1122,12 @@ impl Requests {
     /// The owner snoozes request `id` at `now` (#2621), until `until` (seconds since the Unix
     /// epoch), or with none until something new comes to it (see [`Snooze`]): it leaves the
     /// Inbox's list until then. Snoozing it again sets its time again. Fails for a request
-    /// ignored or done elsewhere, or a time not to come.
+    /// put away, or a time not to come.
     pub fn snooze_at(&mut self, id: &str, until: Option<u64>, now: u64) -> Result<()> {
         let request = self.get_mut(id)?;
         match request.state {
             State::Ignored => bail!("request {id} is ignored"),
+            State::Done => bail!("request {id} is done"),
             State::DoneElsewhere => bail!("request {id} is done elsewhere"),
             State::Archived => bail!("request {id} is archived"),
             _ => {}
@@ -1086,8 +1190,8 @@ impl Requests {
         self.retriage_at(id, crate::runs::unix_now())
     }
 
-    /// The owner has request `id` triaged again at `now`, ignored, done elsewhere, archived or
-    /// not: one a handler handed over to them goes back to the handlers (see [`Held`]), and one
+    /// The owner has request `id` triaged again at `now`, put away or not:
+    /// one a handler handed over to them goes back to the handlers (see [`Held`]), and one
     /// done elsewhere comes back as [`Requests::unignore_at`] brings it back.
     pub fn retriage_at(&mut self, id: &str, now: u64) -> Result<()> {
         let request = self.get_mut(id)?;
@@ -1097,6 +1201,7 @@ impl Requests {
         }
         request.triage = None;
         request.state = State::New;
+        request.clear_done();
         request.held = None;
         request.archived = None;
         Ok(())
@@ -1172,8 +1277,8 @@ impl Requests {
 
     /// The handler of the kind `handler` hands request `id` over to the owner at `at`, for
     /// `why`, as its follow does at its bounds or its built-in does with a request it declines:
-    /// it waits for them (unless they ignored it, or it is done elsewhere), and no handler runs
-    /// on it again until they have it triaged again.
+    /// it waits for them (unless put away), and no handler runs on it again until they have
+    /// it triaged again.
     pub fn hold(&mut self, id: &str, handler: &str, at: u64, why: &str) -> Result<()> {
         let request = self.get_mut(id)?;
         if !request.put_away() {
@@ -1349,6 +1454,39 @@ pub fn undo_delete(profile: &Profile, ids: &[String], now: u64) -> Result<Each> 
     Requests::update(profile, |requests| Ok(requests.undo_delete(ids, now)))
 }
 
+/// Marks requests done or restores them, then audits only the IDs that changed.
+pub fn set_done(
+    profile: &Profile,
+    ids: &[String],
+    event: InboxDoneEvent,
+    from: InboxFrom,
+) -> Result<Each> {
+    let each = Requests::update(profile, |requests| {
+        Ok(match event {
+            InboxDoneEvent::Done => requests.done(ids, crate::runs::unix_now(), &profile.name),
+            InboxDoneEvent::Undone => requests.undone(ids),
+        })
+    })?;
+    let requests = successful_ids(&each);
+    if !requests.is_empty() {
+        AuditLog::new(profile.audit_path()).record_inbox_done(InboxDoneRecord {
+            ts_ms: 0,
+            inbox_done: event,
+            count: requests.len(),
+            requests,
+            from,
+        });
+    }
+    Ok(each)
+}
+
+fn successful_ids(each: &Each) -> Vec<String> {
+    each.iter()
+        .filter(|(_, result)| result.is_ok())
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// Notes in `profile`'s audit log the requests of `each` the owner deleted, or brought back
 /// (`event`), from `from`: how many and their IDs, never what they say (see
 /// [`crate::audit::InboxDeleteRecord`]); with `state`, the state all were deleted from. Those
@@ -1356,14 +1494,11 @@ pub fn undo_delete(profile: &Profile, ids: &[String], now: u64) -> Result<Each> 
 pub fn audit_deletes(
     profile: &Profile,
     event: crate::audit::InboxDeleteEvent,
-    from: crate::audit::InboxFrom,
+    from: InboxFrom,
     state: Option<State>,
     each: &Each,
 ) {
-    let done: Vec<String> = (each.iter())
-        .filter(|(_, result)| result.is_ok())
-        .map(|(id, _)| id.clone())
-        .collect();
+    let done = successful_ids(each);
     if done.is_empty() {
         return;
     }
@@ -1375,7 +1510,7 @@ pub fn audit_deletes(
         state: state.map(|state| crate::inbox::view::state_name(state).to_owned()),
         from,
     };
-    crate::audit::AuditLog::new(profile.audit_path()).record_inbox_delete(record);
+    AuditLog::new(profile.audit_path()).record_inbox_delete(record);
 }
 
 /// Removes from `profile`'s Inbox at `now` what is older than the retention period of
@@ -1965,6 +2100,191 @@ mod tests {
     fn new_request(requests: &mut Requests, id: &str, text: &str) -> String {
         let added = requests.add(item(Source::Mail, id, "inbox", text, NOW));
         added.id().to_owned()
+    }
+
+    #[test]
+    fn marking_requests_done_leaves_the_counts_and_undo_restores_each_prior_state() {
+        use crate::inbox::{digest::Digest, view};
+
+        let mut requests = Requests::default();
+        let waiting = new_request(&mut requests, "m1", "AB#1");
+        requests
+            .record_triage(&waiting, triage(Verdict::Act, 0))
+            .unwrap();
+        let triaged = new_request(&mut requests, "m2", "AB#2");
+        requests
+            .record_triage(&triaged, triage(Verdict::Fyi, 0))
+            .unwrap();
+        let new = new_request(&mut requests, "m3", "AB#3");
+        let ignored = new_request(&mut requests, "m4", "AB#4");
+        requests.ignore(&ignored).unwrap();
+        let elsewhere = new_request(&mut requests, "m5", WIDGETS_PR);
+        let gone = Fact {
+            what: WIDGETS_PR.into(),
+            ended: None,
+            dropped: Some(Reason::ReviewNotRequested),
+            asked: false,
+        };
+        assert!(requests.done_elsewhere(&elsewhere, &gone, NOW + 1));
+        let before = requests.clone();
+        let ids = [
+            waiting.clone(),
+            triaged,
+            new,
+            ignored,
+            elsewhere,
+            waiting.clone(),
+        ];
+        let now = NOW + 60;
+        let results = requests.done(&ids, now, "alice");
+        assert_eq!(results.len(), 5);
+        assert!(results.iter().all(|(_, result)| result.is_ok()));
+        assert!(requests.done_at(&waiting, now + 1, "alice").is_err());
+        for request in &requests.requests {
+            assert_eq!(request.state, State::Done);
+            assert_eq!(request.done_at, Some(now));
+            assert_eq!(request.done_by.as_deref(), Some("alice"));
+            assert_eq!(
+                request.prior_state,
+                Some(before.get(&request.id).unwrap().state)
+            );
+            assert!(request.put_away() && !request.needs_triage());
+        }
+        let counts = view::counts(&requests.requests, now);
+        assert!(counts.values().all(|count| *count == 0), "{counts:?}");
+        assert_eq!(view::views(&requests.requests, now)["done"], 5);
+        let digest = |requests| Digest::build(requests, NOW - 1, false, now);
+        assert_eq!(digest(&requests), digest(&Requests::default()));
+
+        let results = requests.undone(&ids);
+        assert!(results.iter().all(|(_, result)| result.is_ok()));
+        assert_eq!(requests, before);
+        assert!(requests.undone_one(&waiting).is_err());
+    }
+
+    #[test]
+    fn undo_done_restores_the_asker_and_only_snoozes_that_still_hold() {
+        let mut requests = Requests::default();
+        let id = new_request(&mut requests, "m1", "AB#1");
+        requests.ignore(&id).unwrap();
+        let mut asked = item(Source::Mail, "m2", "inbox", "AB#1", NOW + 1);
+        asked.ask = Some(Ask::DirectMessage);
+        requests.add(asked);
+        requests.snooze_at(&id, Some(NOW + 60), NOW + 2).unwrap();
+        let before = requests.clone();
+        requests.done_at(&id, NOW + 3, "alice").unwrap();
+        assert!(requests.get(&id).unwrap().snoozed_at(NOW + 4).is_none());
+        requests.undone_one(&id).unwrap();
+        assert_eq!(requests, before);
+
+        requests.snooze_at(&id, None, NOW + 5).unwrap();
+        requests.done_at(&id, NOW + 6, "alice").unwrap();
+        requests.add(item(Source::Teams, "t1", "chat", "AB#1", NOW + 7));
+        requests.undone_one(&id).unwrap();
+        let restored = requests.get(&id).unwrap();
+        assert_eq!(restored.state, State::Waiting);
+        assert!(restored.snoozed_at(NOW + 8).is_none());
+        assert_eq!(restored.back.as_ref().unwrap().by, "Ada");
+    }
+
+    #[test]
+    fn done_requests_stay_listed_newest_completion_first_until_retention_ends() {
+        use crate::inbox::view;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "alice").unwrap();
+        let (first, second) = Requests::update(&profile, |requests| {
+            let first = new_request(requests, "m1", "AB#1");
+            let second = new_request(requests, "m2", "AB#2");
+            requests.snooze_at(&first, None, NOW)?;
+            requests.done_at(&first, NOW + 1, &profile.name)?;
+            requests.done_at(&second, NOW + 2, &profile.name)?;
+            requests.add(item(Source::Teams, "t1", "chat", "AB#1", NOW + 3));
+            Ok((first, second))
+        })
+        .unwrap();
+
+        let mut requests = Requests::load(&profile).unwrap();
+        let listed = view::sorted(&requests.requests);
+        assert_eq!((&listed[0].id, &listed[1].id), (&second, &first));
+        assert!(listed[1].snoozed.is_none());
+        let shown = view::request_json(listed[1], false, None);
+        assert_eq!(shown["state"], "done");
+        assert_eq!(shown["done_by"], "alice");
+        assert_eq!(shown["prior_state"], "new");
+        assert_eq!(shown["text"], "AB#1");
+        assert!(requests.snooze_at(&first, None, NOW + 4).is_err());
+        assert_eq!(requests.prune(NOW + DAY + 1, DAY), 2);
+        assert!(requests.get(&second).is_none());
+        let kept = requests.get(&first).unwrap();
+        assert_eq!((kept.state, kept.done_at), (State::Done, Some(NOW + 1)));
+        assert_eq!(requests.prune(NOW + DAY + 4, DAY), 1);
+        assert!(requests.get(&first).is_none());
+    }
+
+    #[test]
+    fn only_a_new_direct_ask_brings_a_done_request_back_and_says_who_asked() {
+        let mut requests = Requests::default();
+        let id = new_request(&mut requests, "m1", WIDGETS_PR);
+        requests.done_at(&id, NOW + 1, "alice").unwrap();
+        let mut chatter = item(Source::Github, "n1", "widgets", WIDGETS_PR, NOW + 2);
+        chatter.standing_ask = Some(Ask::ReviewRequest);
+        assert_eq!(requests.add(chatter), Added::Joined(id.clone()));
+        let kept = requests.get(&id).unwrap();
+        assert_eq!(kept.state, State::Done);
+        assert!(!kept.needs_triage());
+        assert_eq!(kept.done_at, Some(NOW + 1));
+
+        let mut asked = item(Source::Teams, "t1", "chat", WIDGETS_PR, NOW + 3);
+        asked.sender.name = "Bob".into();
+        asked.ask = Some(Ask::Mention);
+        assert_eq!(requests.add(asked.clone()), Added::Joined(id.clone()));
+        let request = requests.get(&id).unwrap();
+        assert_eq!(request.state, State::Waiting);
+        assert!(request.needs_triage());
+        assert_eq!(
+            request.back,
+            Some(Back {
+                by: "Bob".into(),
+                kind: Ask::Mention,
+                at: NOW + 3,
+            })
+        );
+        assert_eq!(request.done_at, None);
+        assert_eq!(request.done_by, None);
+        assert_eq!(request.prior_state, None);
+        assert!(requests.undone_one(&id).is_err());
+
+        // A source can still report the end of the old review after the new mention.
+        let old = Fact {
+            what: WIDGETS_PR.into(),
+            ended: None,
+            dropped: Some(Reason::ReviewNotRequested),
+            asked: false,
+        };
+        assert!(!requests.done_elsewhere(&id, &old, NOW + 4));
+        requests.done_at(&id, NOW + 4, "alice").unwrap();
+        assert_eq!(requests.add(asked), Added::Seen(id.clone()));
+        assert_eq!(requests.get(&id).unwrap().state, State::Done);
+    }
+
+    #[test]
+    fn a_direct_ask_joining_an_open_and_a_done_request_still_brings_it_back() {
+        let mut requests = Requests::default();
+        let open = new_request(&mut requests, "m1", "AB#1");
+        let done = new_request(&mut requests, "m2", "AB#2");
+        requests.done_at(&done, NOW + 1, "alice").unwrap();
+        let chatter = item(Source::Mail, "m0", "inbox", "AB#1 and AB#2", NOW + 1);
+        assert_eq!(requests.add(chatter), Added::Joined(open.clone()));
+        assert_eq!(requests.get(&done).unwrap().state, State::Done);
+        assert_eq!(requests.get(&open).unwrap().state, State::New);
+        let mut asked = item(Source::Mail, "m3", "inbox", "AB#1 and AB#2", NOW + 2);
+        asked.ask = Some(Ask::DirectMessage);
+        assert_eq!(requests.add(asked), Added::Joined(open.clone()));
+        let request = requests.get(&open).unwrap();
+        assert_eq!(request.state, State::Waiting);
+        assert_eq!(request.back.as_ref().unwrap().by, "Ada");
+        assert!(requests.get(&done).is_none());
     }
 
     /// Archiving takes requests out of every count, keeping what they have (#3523): triage

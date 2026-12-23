@@ -810,13 +810,13 @@ fn asked_at(follow: &Followed) -> u64 {
 }
 
 /// `follow`'s handler and request in `handlers` and `requests`, or why it stops: its handler
-/// was removed, turned off or no longer follows; its request is gone, ignored, handed over
+/// was removed, turned off or no longer follows; its request is gone, put away by the owner, handed over
 /// to the owner, or triaged since as something its handler doesn't handle. A follow-through of
 /// the assigned-work handler follows the plan it started, not its request (see
 /// [`crate::inbox::actions::assigned_work::through`]): a new triage doesn't stop it, nor its
 /// request handed over to the owner by another follow, nor its request leaving the Inbox, as
-/// the retention period removes it, which it goes on without (none); the owner ignoring its
-/// request does.
+/// the retention period removes it, which it goes on without (none); the owner putting its
+/// request away does.
 fn gone<'a>(
     handlers: &'a Handlers,
     requests: &'a Requests,
@@ -840,6 +840,9 @@ fn gone<'a>(
     };
     if request.state == State::Ignored {
         return Err("you ignored its request".to_owned());
+    }
+    if request.state == State::Done {
+        return Err("you marked its request done".to_owned());
     }
     if request.state == State::Archived {
         return Err("you archived its request".to_owned());

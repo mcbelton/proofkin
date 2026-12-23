@@ -1844,11 +1844,12 @@ function auditItem(e) {
       el("span", { class: "task-title", text: e.inbox_act_text ?? `Inbox: the handler ${e.inbox_act}'s ${e.action} on ${e.target}: ${e.status}` }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
-  // Not a task: the owner deleted requests from their Inbox, or brought them back (#3523),
-  // named by their IDs only.
-  if (e.inbox_delete) {
+  // The owner deleted requests, marked them done or undid either, by Inbox ID only.
+  if (e.inbox_delete || e.inbox_done) {
+    const text = e.inbox_delete_text ?? e.inbox_done_text
+      ?? `Inbox: ${e.count} requests ${e.inbox_delete ?? e.inbox_done}: ${(e.requests ?? []).join(", ")}`;
     return el("li", { class: "audit-item" },
-      el("span", { class: "task-title", text: e.inbox_delete_text ?? `Inbox: ${e.count} requests ${e.inbox_delete}: ${(e.requests ?? []).join(", ")}` }),
+      el("span", { class: "task-title", text }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
   if (e.requested_by || e.event) {

@@ -69,9 +69,8 @@ function paneSectionInboxSpec() {
   return {
     // The Inbox is a page of its own (#3523): its toolbar's address is #inbox?….
     id: "inbox", pane: "inbox", prefix: "inbox-", label: "the Inbox", chips,
-    // Done-elsewhere requests show, but count in no count (#2892), and snoozed ones (#2621), and
-    // archived ones (#3523).
-    counted: (r) => r.state !== "done_elsewhere" && r.state !== "archived" && !r.snoozed,
+    // Find includes completed requests, but the unfiltered toolbar counts active work.
+    counted: (r) => r.state !== "done" && r.state !== "done_elsewhere" && r.state !== "archived" && !r.snoozed,
     groups: [
       { param: "source", label: "Source" },
       { param: "state", label: "State" },
