@@ -2811,12 +2811,12 @@ async function standinTryCases() {
   assert.equal(document.activeElement, question);
   assert.equal(requests.length, before, "empty fields need no round trip");
 
-  question.value = "What is the salary band for the widget team lead?";
+  question.value = "Who sets pay and compensation?";
   const warning = 'This question may be about "compensation and pay", a subject the stand-in never answers even with a topic.';
   answer("POST /api/standin/try", {
     asker: megan, question: question.value, decision: "take-message", rule: 7, reasons: [],
     reason: "There are no topics.", note: "nothing is kept",
-    missing: { what: "topics", subject: "salary band widget team", shown: warning, links: [] },
+    missing: { what: "topics", subject: "sets pay compensation", shown: warning, links: [] },
   });
   assert.deepEqual(await writes(submit), [{ method: "POST", path: "/api/standin/try",
     body: { asker: choices[0], question: question.value } }]);

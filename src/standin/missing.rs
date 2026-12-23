@@ -3,7 +3,8 @@
 //! the question, one in answer mode, topics for the place it was asked in, or knowledge about
 //! it in the topic it was routed to. Its words name views of the web UI, which its links let
 //! the page open, and where a topic is missing, it offers one prefilled from the question's
-//! subject unless it may be one the stand-in never answers.
+//! subject, with a warning when the question may be about a subject the stand-in never answers,
+//! and none when the question has all of that subject's words.
 
 use super::listening::{Place, PlaceTopics};
 use super::*;
@@ -108,8 +109,13 @@ impl Missing {
     ) -> Option<Self> {
         let what = judgment.lacking?;
         let subject = subject_of(question, owner);
-        if what == Lacking::Topics
-            && let Some(never) = possible_never(standin, question)
+        let never = (what == Lacking::Topics)
+            .then(|| possible_never(standin, question))
+            .flatten();
+        if let Some(PossibleNever {
+            subject: never,
+            named: true,
+        }) = &never
         {
             return Some(Self {
                 what,
@@ -129,7 +135,7 @@ impl Missing {
                 format!("No topic covers '{subject}': add a topic in {topics}, {with_knowledge}.");
             (shown, vec![TOPICS, IMPORT])
         };
-        let (shown, links) = match what {
+        let (mut shown, links) = match what {
             Lacking::Topics => no_topic(),
             Lacking::Topic => match (&place.name, &place.topics) {
                 (Some(name), PlaceTopics::Picked(_)) => {
@@ -183,6 +189,13 @@ impl Missing {
                 (shown, vec![IMPORT, TOPICS])
             }
         };
+        if let Some(never) = never {
+            shown.push_str(&format!(
+                " This question may be about {:?}: the stand-in never answers that subject, even \
+                 with a topic.",
+                never.subject
+            ));
+        }
         let adds_topic = matches!(what, Lacking::Topics | Lacking::Topic | Lacking::AnswerMode);
         let add_topic = adds_topic.then(|| NewTopic::of(&subject, kb, owner));
         Some(Self {
@@ -195,12 +208,32 @@ impl Missing {
     }
 }
 
-/// Without topics the model doesn't route. For the suggestion alone, look for a subject
-/// word or a common synonym anywhere in the question, not just in its short title.
-fn possible_never(standin: &StandIn, question: &str) -> Option<String> {
+/// A never-answer subject a question may be about (see [`possible_never`]).
+struct PossibleNever {
+    subject: String,
+    /// Whether the question has all of the subject's own words, not only some or a synonym.
+    named: bool,
+}
+
+/// Without topics the model doesn't route. For the suggestion alone, look anywhere in the
+/// question, not just in its short title, for a subject with all its words there, in any order
+/// (rule 5 took the question if they were together), else for one with a word or a common
+/// synonym there. The latter is only a guess: "raise" and "secret" are developers' words too.
+fn possible_never(standin: &StandIn, question: &str) -> Option<PossibleNever> {
     use super::setup::suggestions::words;
 
+    let subjects = standin.never_subjects();
     let mut asked = words(question);
+    let named = subjects.iter().find(|subject| {
+        let own = words(subject);
+        !own.is_empty() && own.is_subset(&asked)
+    });
+    if let Some(subject) = named {
+        return Some(PossibleNever {
+            subject: subject.clone(),
+            named: true,
+        });
+    }
     for group in [
         "compensation pay paid salary wage bonus bonuses raise payroll paycheck payslip remuneration",
         "hr personnel",
@@ -218,10 +251,13 @@ fn possible_never(standin: &StandIn, question: &str) -> Option<String> {
     }
     // "Matters" alone doesn't point to HR, legal or personal matters.
     asked.remove("matter");
-    standin
-        .never_subjects()
+    subjects
         .into_iter()
         .find(|subject| !asked.is_disjoint(&words(subject)))
+        .map(|subject| PossibleNever {
+            subject,
+            named: false,
+        })
 }
 
 impl NewTopic {

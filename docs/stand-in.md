@@ -2582,7 +2582,7 @@ when it closes.
 
 | What is missing | When | What Why says | Go to |
 | --- | --- | --- | --- |
-| `topics` | The stand-in has no topics (rule 7). | "No topic covers '*subject*': add a topic in Topics, with knowledge about it (Knowledge › Import from Microsoft 365)." For a possible never-answer subject, a warning instead (below). | Topics; Knowledge › Import from Microsoft 365, or neither for the warning |
+| `topics` | The stand-in has no topics (rule 7). | "No topic covers '*subject*': add a topic in Topics, with knowledge about it (Knowledge › Import from Microsoft 365)." For a possible never-answer subject, a warning after it, or instead of it (below). | Topics; Knowledge › Import from Microsoft 365, or neither for the warning alone |
 | `answer-mode` | No topic is in answer mode (rule 7), or, in a listed place with its own pick of topics, none of the place's. | "No topic is in answer mode: set one to answer in Topics, or add a topic there that covers '*subject*', with knowledge about it (Knowledge › Import from Microsoft 365)."; in a place with its own pick of topics: "No topic the group chat "Design review" answers from is in answer mode: set one to answer in Topics, or add one there that covers '*subject*', with knowledge about it (Knowledge › Import from Microsoft 365), and pick it for the place in Where it listens." | Topics; Knowledge › Import from Microsoft 365; in that place, Where it listens |
 | `topic` | No topic covers the question: routing picked none, or, in a listed place, none of the place's topics, and it takes a message there. | As for `topics`; in a place with its own pick of topics: "No topic the group chat "Design review" answers from covers '*subject*': add one in Topics, with knowledge about it (Knowledge › Import from Microsoft 365), and pick it for the place in Where it listens." | Topics; Knowledge › Import from Microsoft 365; in that place, Where it listens |
 | `place-topics` | The listed place answers from none of the topics (rule 7). | "The group chat "Design review" answers from none of your topics: pick its topics in Where it listens." | Where it listens |
@@ -2615,11 +2615,19 @@ With no topics, rule 7 takes a message without asking the model to route the que
 Before suggesting a topic, Why checks the whole question for words from your never-answer
 subjects and common synonyms. For example, "What is the salary band for the widget team
 lead?" doesn't contain the full phrase "compensation and pay", but "salary" matches "pay".
-With that default subject, Why replaces **Add a topic…** and the **Go to …** buttons with
-this warning. It doesn't change the decision:
+Such a match is only a guess: "How do I raise a pull request?" matches "pay" too. So Why keeps
+**Add a topic…** and the **Go to …** buttons, and its words end with this warning:
+
+> This question may be about "compensation and pay": the stand-in never answers that subject,
+> even with a topic.
+
+When the question has all of the subject's own words, though not as the phrase rule 5 looks
+for, as in "Who sets pay and compensation?", Why has only this warning, without the buttons:
 
 > This question may be about "compensation and pay", a subject the stand-in never answers
 > even with a topic.
+
+Neither changes the decision.
 
 `POST /api/standin/try` then also has `missing`: `what` (the first column above), `subject`,
 `shown` (the words), `links` (each `{view, label}`, `view` one of `standin-topics`,

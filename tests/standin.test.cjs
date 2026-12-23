@@ -679,7 +679,11 @@ async function tryMissingCases() {
   await submit("#standin-try-form");
   assert.match(words(result), /Takes a message by rule 7/);
   assert.match(words(result.querySelector(".standin-missing")), /may be about "compensation and pay"/);
-  assert.doesNotMatch(words(result), /Add a topic/);
+  assert.ok(result.querySelector(".standin-add-suggested"), "a guess keeps Add a topic…");
+  await type("#standin-try-question", "Who sets pay and compensation?");
+  await submit("#standin-try-form");
+  assert.match(words(result.querySelector(".standin-missing")), /may be about "compensation and pay"/);
+  assert.ok(!result.querySelector(".standin-missing button"), "the subject's own words get only the warning");
 
   await type("#standin-try-question", question);
   await submit("#standin-try-form", "#standin-try-submit", "Trying…");

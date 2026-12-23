@@ -5731,8 +5731,11 @@ mod tests {
         );
     }
 
+    /// With no topics, a question with a word of a never-answer subject, or a synonym, keeps the
+    /// topic Try it offers and its links, with a warning: developers' everyday words match too.
+    /// One with all of the subject's own words gets only the warning.
     #[tokio::test]
-    async fn try_it_with_no_topics_does_not_suggest_a_possible_never_answer_subject() {
+    async fn try_it_with_no_topics_warns_of_a_possible_never_answer_subject() {
         let dir = tempfile::tempdir().unwrap();
         let alice = signed_in_with_topics(dir.path());
         let adele = asker_of("adele@contoso.com");
@@ -5740,14 +5743,22 @@ mod tests {
         let mut standin = StandIn::default();
         standin.add_never("travel plans").unwrap();
         let salary = "What is the salary band for the widget team lead?";
-        for (question, subject) in [
-            (salary, "compensation and pay"),
-            ("What's the PAY-band?", "compensation and pay"),
-            ("How much do team leads get paid?", "compensation and pay"),
-            ("When is the bonus due?", "compensation and pay"),
-            ("Is the team getting a raise?", "compensation and pay"),
-            ("When is the next trip?", "travel plans"),
-            ("Who approves travel?", "travel plans"),
+        let (pay, secrets) = ("compensation and pay", "passwords and secrets");
+        for (question, subject, named) in [
+            (salary, pay, false),
+            ("What's the PAY-band?", pay, false),
+            ("How much do team leads get paid?", pay, false),
+            ("When is the bonus due?", pay, false),
+            ("Is the team getting a raise?", pay, false),
+            ("When is the next trip?", "travel plans", false),
+            ("Who approves travel?", "travel plans", false),
+            ("How do I raise a pull request?", pay, false),
+            ("Is the repo private?", "personal matters", false),
+            ("Where does CI keep its secret?", secrets, false),
+            ("How do I rotate the deploy credential?", secrets, false),
+            ("Who sets pay and compensation?", pay, true),
+            // The subject it names wins over one before it that it may be about.
+            ("Is the plan to travel private?", "travel plans", true),
         ] {
             let trial = standin
                 .ask(&alice, adele.clone(), question, &model.asking())
@@ -5760,20 +5771,41 @@ mod tests {
             );
             let missing = trial.missing.unwrap();
             assert_eq!(missing.what, Lacking::Topics);
-            assert!(missing.shown.contains(subject), "{}", missing.shown);
-            assert!(missing.add_topic.is_none(), "{question}");
-            assert!(missing.links.is_empty(), "{question}");
+            let shown = &missing.shown;
+            if named {
+                let only = format!(
+                    "This question may be about {subject:?}, a subject the stand-in never \
+                     answers even with a topic."
+                );
+                assert_eq!(*shown, only, "{question}");
+                assert!(missing.add_topic.is_none(), "{question}");
+                assert!(missing.links.is_empty(), "{question}");
+            } else {
+                let warning = format!(
+                    " This question may be about {subject:?}: the stand-in never answers that \
+                     subject, even with a topic."
+                );
+                assert!(shown.starts_with("No topic covers '"), "{shown}");
+                assert!(shown.ends_with(&warning), "{shown}");
+                assert!(missing.add_topic.is_some(), "{question}");
+                let views: Vec<&str> = missing.links.iter().map(|link| link.view).collect();
+                assert_eq!(views, ["standin-topics", "knowledge-import"], "{question}");
+            }
         }
 
         let payments = "When does the payments release ship?";
         let trial = standin
             .ask(&alice, adele.clone(), payments, &model.asking())
             .await;
-        assert!(trial.missing.unwrap().add_topic.is_some());
+        let missing = trial.missing.unwrap();
+        assert!(!missing.shown.contains("may be about"), "{}", missing.shown);
+        assert!(missing.add_topic.is_some());
 
-        standin.remove_never("compensation and pay").unwrap();
+        standin.remove_never(pay).unwrap();
         let trial = standin.ask(&alice, adele, salary, &model.asking()).await;
-        assert!(trial.missing.unwrap().add_topic.is_some());
+        let missing = trial.missing.unwrap();
+        assert!(!missing.shown.contains("may be about"), "{}", missing.shown);
+        assert!(missing.add_topic.is_some());
     }
 
     /// When a question takes a message for want of a topic, Try it's missing.subject names the
