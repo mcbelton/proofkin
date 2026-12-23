@@ -19,6 +19,7 @@ pub(crate) fn passed(
     let worker = SecretKey::generate();
     let seeds = Seeds::new();
     let cases = runner::cases(bp, &seeds, &store.evaluation_dir());
+    let repetitions = bp.evals.repetitions();
     let mut e = Evaluation {
         id: format!("ev-20261124-0915{n:02}-{}", bp.name),
         agent: bp.name.clone(),
@@ -34,12 +35,14 @@ pub(crate) fn passed(
             model: Some("gpt-5".into()),
             effort: None,
         }],
-        repetitions: 1,
+        repetitions,
         adversarial: adversarial::VERSION.into(),
         seeds: seeds.clone(),
         thresholds: Thresholds::of(bp),
         prefer: bp.model.prefer,
-        runs: cases.iter().map(|c| EvalRun::new(0, &c.id, 1)).collect(),
+        runs: (1..=repetitions)
+            .flat_map(|n| cases.iter().map(move |c| EvalRun::new(0, &c.id, n)))
+            .collect(),
         cases,
         results: Vec::new(),
         gate: Gate::default(),

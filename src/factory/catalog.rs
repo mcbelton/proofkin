@@ -674,6 +674,9 @@ pub fn import(
         if report.id != m.evaluation || report.state != EvalState::Passed {
             return Err(unprocessable(format!("{what}: its report didn't pass")));
         }
+        if let Some(why) = report.smoke_check() {
+            return Err(conflict(format!("{what}: {why}")));
+        }
         if store.evaluation(&report.id)?.is_none() {
             store.save_evaluation(&report)?;
         }
@@ -796,10 +799,7 @@ pub fn to_evaluate(store: &FactoryStore, name: &str) -> Result<Option<(String, B
             && state.versions.contains(&v.version)
             && release::load(store, name, &v.version).is_ok_and(|r| {
                 !evaluations.iter().any(|e| {
-                    e.build == v.build
-                        && e.id != r.manifest.evaluation
-                        && e.state == EvalState::Passed
-                        && e.canary.is_none()
+                    e.build == v.build && e.id != r.manifest.evaluation && e.passed_for_release()
                 })
             })
     }) else {
@@ -823,7 +823,7 @@ pub fn after_evaluation(
     key: &iroh::SecretKey,
     e: &Evaluation,
 ) -> Result<Option<Release>> {
-    if e.state != EvalState::Passed || e.canary.is_some() {
+    if !e.passed_for_release() {
         return Ok(None);
     }
     let Some(state) = store.state(&e.agent)? else {

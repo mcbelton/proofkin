@@ -16,6 +16,7 @@
 //! evidence is signed by its worker, each output kept matches its hash, and a changed byte
 //! anywhere else breaks the signature.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -258,6 +259,33 @@ impl Thresholds {
             p95_secs: suite.p95_secs.or(blueprint.budgets.timeout_secs),
         }
     }
+
+    /// The smallest fraction the gate names within the supported runs per case.
+    /// Accept a rate written to three decimals (0.667) as well as the exact 2/3.
+    /// Other rates remain percentage thresholds, without an implied run count.
+    fn requirement_fraction(&self) -> Option<(u32, u32)> {
+        for total in 1..=crate::factory::evals::MAX_REPETITIONS {
+            for passed in 0..=total {
+                let rate = f64::from(passed) / f64::from(total);
+                if self.requirement_pass_rate == rate
+                    || self.requirement_pass_rate == (rate * 1000.0).round() / 1000.0
+                {
+                    return Some((passed, total));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn smoke_check(&self, repetitions: u32) -> Option<String> {
+        let (passed, needed) = self.requirement_fraction()?;
+        (repetitions < needed).then(|| {
+            let runs = if repetitions == 1 { "run" } else { "runs" };
+            format!(
+                "smoke check: {repetitions} {runs} per case, can't be released; the gate needs at least {needed} runs per case ({passed} of {needed} per requirement)"
+            )
+        })
+    }
 }
 
 /// One candidate's results.
@@ -459,6 +487,47 @@ impl Evaluation {
             .count()
     }
 
+    /// Only a completed evaluation can fail the release gate on run count. A
+    /// canary or drift watch tests a deployment once, not a build for release.
+    pub(crate) fn smoke_check(&self) -> Option<String> {
+        if self.canary.is_some()
+            || matches!(self.state, EvalState::Running | EvalState::Cancelled)
+            || (self.state == EvalState::Failed && self.error.is_some())
+        {
+            return None;
+        }
+        self.thresholds.smoke_check(self.repetitions)
+    }
+
+    /// An older report's signed verdict alone doesn't establish release eligibility.
+    pub(crate) fn passed_for_release(&self) -> bool {
+        self.state == EvalState::Passed && self.canary.is_none() && self.smoke_check().is_none()
+    }
+
+    fn mark_smoke_check(&mut self, why: String) {
+        self.state = EvalState::Failed;
+        self.recommended = None;
+        self.gate.passed = false;
+        for result in &mut self.results {
+            result.gate.passed = false;
+            result.gate.reasons.insert(0, why.clone());
+        }
+        self.gate.reasons.insert(0, why);
+    }
+
+    /// Older reports could pass with too few runs. Show today's release decision
+    /// without changing the signed record used for verification and JSON export.
+    pub(crate) fn for_display(&self) -> Cow<'_, Self> {
+        if let Some(why) = self.smoke_check()
+            && self.gate.reasons.first() != Some(&why)
+        {
+            let mut shown = self.clone();
+            shown.mark_smoke_check(why);
+            return Cow::Owned(shown);
+        }
+        Cow::Borrowed(self)
+    }
+
     /// Its results, gate and recommendation from its runs, and its state: passed or failed
     /// (by the gate), or cancelled when `cancelled` says why. `multipliers` are the
     /// candidates' cost multipliers, where known.
@@ -520,6 +589,9 @@ impl Evaluation {
             (None, false) => EvalState::Failed,
         };
         self.error = cancelled;
+        if let Some(why) = self.smoke_check() {
+            self.mark_smoke_check(why);
+        }
         self.finished = Some(timestamp(Utc::now()));
     }
 
@@ -575,9 +647,14 @@ impl Evaluation {
                 percent(t.pass_rate)
             ));
         }
+        let requirement_rate = t
+            .requirement_fraction()
+            .map_or(t.requirement_pass_rate, |(passed, total)| {
+                f64::from(passed) / f64::from(total)
+            });
         for (requirement, list) in &requirements {
             let rate = share(list);
-            if rate < t.requirement_pass_rate {
+            if rate < requirement_rate {
                 let passed = list.iter().filter(|r| r.passed).count();
                 gate.reasons.push(format!(
                     "{requirement} passed {passed} of {} runs; the gate needs {}",
@@ -747,7 +824,8 @@ impl Evaluation {
                 c.version, c.worker
             );
         }
-        let verdict = match self.state {
+        let shown = self.for_display();
+        let verdict = match shown.state {
             EvalState::Running => "**RUNNING**".to_owned(),
             EvalState::Passed => "**PASSED**".to_owned(),
             EvalState::Failed => "**FAILED**".to_owned(),
@@ -790,15 +868,15 @@ impl Evaluation {
         text += "## Gate\n\n";
         if self.state == EvalState::Running {
             text += "Not decided yet: it is running.\n\n";
-        } else if self.gate.passed {
+        } else if shown.gate.passed {
             text += "Passed";
-            if let Some(r) = &self.recommended {
+            if let Some(r) = &shown.recommended {
                 text += &format!(": the recommended candidate is **{r}**");
             }
             text += ".\n\n";
         } else {
             text += "Failed:\n\n";
-            for why in &self.gate.reasons {
+            for why in &shown.gate.reasons {
                 text += &format!("- {why}\n");
             }
             text += "\n";
@@ -820,7 +898,7 @@ impl Evaluation {
                 text += "---|";
             }
             text += "---|---|---|---|---|\n";
-            for r in &self.results {
+            for r in &shown.results {
                 text += &format!(
                     "| {} | {} | {} |",
                     r.candidate,
@@ -1001,6 +1079,23 @@ pub(crate) mod tests {
             run.attempts = 1;
             run.finished = Some("2026-11-24T09:20:00Z".into());
         }
+    }
+
+    #[test]
+    fn the_minimum_is_per_case_and_candidate_and_follows_the_requirement_gate() {
+        let mut e = evaluation();
+        finish_runs(&mut e, &[], &[], [1.0, 1.0]);
+        e.thresholds.requirement_pass_rate = 0.75;
+        e.finish(&[], None);
+        assert!(e.gate.reasons[0].contains("3 runs per case, can't be released"));
+        assert!(e.gate.reasons[0].contains("3 of 4"));
+        assert!(e.recommended.is_none());
+
+        e.thresholds.requirement_pass_rate = 0.5;
+        e.repetitions = 2;
+        e.runs.retain(|r| r.repetition <= 2);
+        e.finish(&[], None);
+        assert!(e.gate.passed);
     }
 
     #[test]

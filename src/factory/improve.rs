@@ -1122,6 +1122,7 @@ fn side(
     route: Option<&crate::factory::routing::Route>,
     version: Option<String>,
 ) -> Option<(Side, Vec<(String, Tally)>)> {
+    let e = e.for_display();
     let at = |r: &crate::factory::routing::Route| {
         e.candidates
             .iter()
@@ -1915,6 +1916,17 @@ mod tests {
 
         let compared = compare(&f.store, "fin-analyst", &proposal);
         assert_eq!(compared.active.unwrap().evaluation, failing.id);
+
+        let mut smoke = evaluated.clone();
+        smoke.repetitions = 1;
+        smoke.runs.retain(|r| r.repetition == 1);
+        smoke.sign("alice", &f.owner);
+        f.store.save_evaluation(&smoke).unwrap();
+        let side = compare(&f.store, "fin-analyst", &proposal)
+            .proposal
+            .unwrap();
+        assert_eq!(side.state, EvalState::Failed);
+        assert!(!side.gate);
 
         // Only the counted candidate's gate says whether it passed.
         let at = evaluated

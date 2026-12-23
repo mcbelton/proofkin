@@ -12,7 +12,7 @@ use crate::factory::blueprint::{
     Blueprint, Catalog, Problem, from_value, has_errors, name_problem, summary,
 };
 use crate::factory::evals::check_fixtures;
-use crate::factory::report::{EvalState, Evaluation, RunState};
+use crate::factory::report::{EvalState, Evaluation, RunState, Thresholds};
 use crate::factory::runner::{self, Judges, Planned, Request, Runner};
 use crate::factory::store::{Draft, FactoryStore, Provenance, now};
 use crate::factory::work_view::{self, Ask, BaselineChange};
@@ -1915,6 +1915,7 @@ fn build(profile: &Profile, name: &str) -> Result<()> {
 /// An evaluation in a line: its build and verdict, or how far it got. `running`: an
 /// evaluation runs now (only one does at a time).
 fn evaluation_line(e: &Evaluation, running: bool) -> String {
+    let e = e.for_display();
     let build = &e.build[..12.min(e.build.len())];
     match e.state {
         EvalState::Running if running => {
@@ -1967,12 +1968,17 @@ async fn evaluate(
         .iter()
         .map(|c| runner::parse_candidate(c))
         .collect::<Result<Vec<_>>>()?;
-    let planned = runner::plan(profile, name, &asked, repetitions, None).map_err(|refused| {
-        print_problems(&refused.problems);
-        anyhow!("{}", refused.message)
-    })?;
+    let mut planned =
+        runner::plan(profile, name, &asked, repetitions, None).map_err(|refused| {
+            print_problems(&refused.problems);
+            anyhow!("{}", refused.message)
+        })?;
     let store = FactoryStore::of(profile);
     let resumable = runner::unfinished(&store, name, &planned.build.hash)?;
+    if let Some(e) = &resumable {
+        planned.repetitions = e.repetitions;
+        planned.candidates.clone_from(&e.candidates);
+    }
     let estimate = runner::estimate(
         &planned.blueprint,
         planned.candidates.len(),
@@ -2010,6 +2016,9 @@ async fn evaluate(
             e.done(),
             e.runs.len()
         );
+    }
+    if let Some(why) = Thresholds::of(&planned.blueprint).smoke_check(planned.repetitions) {
+        println!("  {why}");
     }
     let worker = runner::worker_name(&profile.name);
     if !yes {

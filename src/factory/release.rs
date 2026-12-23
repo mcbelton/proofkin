@@ -671,6 +671,13 @@ pub fn request(
             evaluation.id, of.version, of.worker
         )));
     }
+    // Check the count independently: older signed reports could pass with too few runs.
+    if let Some(why) = evaluation.smoke_check() {
+        return Err(conflict(format!(
+            "evaluation {} didn't pass its gate: {why}",
+            evaluation.id
+        )));
+    }
     if evaluation.state != EvalState::Passed {
         let why = if evaluation.gate.reasons.is_empty() {
             format!("it is {}", evaluation.state)
@@ -1129,6 +1136,13 @@ fn verify_files(
     report
         .verify()
         .with_context(|| format!("its report {} doesn't verify", report.id))?;
+    // An older version may already have requested sign-off on a smoke check.
+    // Don't ask for or apply approvals for it. Leave finished releases intact.
+    if release.state == ReleaseState::PendingApproval
+        && let Some(why) = report.smoke_check()
+    {
+        return Err(conflict(format!("evaluation {}: {why}", report.id)));
+    }
     if bundle.is_some() && report.signer_id != m.signer_id {
         bail!("its report isn't signed by its publisher");
     }
@@ -1728,6 +1742,7 @@ pub(crate) mod tests {
             e.id = format!("ev-20261124-0915{:02}-{}", self.n.get(), self.name);
             e.agent = self.name.clone();
             e.build = build.hash.clone();
+            e.thresholds = crate::factory::report::Thresholds::of(&bp);
             e.worker_id = self.worker.public().to_string();
             for (i, run) in e.runs.iter_mut().enumerate() {
                 run.state = RunState::Done;
@@ -1789,6 +1804,102 @@ pub(crate) mod tests {
             crate::factory::refusal_kind(&e).expect("a refusal"),
             format!("{e:#}"),
         )
+    }
+
+    #[test]
+    fn a_smoke_check_cant_be_released_even_if_every_run_passed() {
+        let f = Fixture::new();
+        let mut e = f.evaluated(approvers(&["me"]), false);
+        e.repetitions = 1;
+        e.runs.retain(|r| r.repetition == 1);
+        assert!(e.runs.iter().all(|r| r.passed));
+
+        // Before the minimum was enforced, even this signed report said it passed.
+        e.sign("alice", &f.owner);
+        f.store.save_evaluation(&e).unwrap();
+        let (kind, why) = refusal(f.release(&e.id, None));
+        assert_eq!(kind, crate::factory::RefusalKind::Conflict);
+        assert!(
+            why.contains("1 run per case") && why.contains("3 runs per case"),
+            "{why}"
+        );
+        assert!(e.markdown().contains("smoke check"));
+        assert!(e.markdown().contains("verified"));
+
+        e.finish(&[], None);
+        e.sign("alice", &f.owner);
+        assert_eq!(e.state, EvalState::Failed);
+        assert!(!e.gate.passed && e.recommended.is_none());
+        assert!(
+            e.results
+                .iter()
+                .all(|r| !r.gate.passed && r.pass_rate == 1.0)
+        );
+        let reason = &e.gate.reasons[0];
+        assert!(reason.contains("smoke check: 1 run per case, can't be released"));
+        assert!(reason.contains("2 of 3"));
+        assert!(e.markdown().contains(reason));
+        f.store.save_evaluation(&e).unwrap();
+        let (kind, why) = refusal(f.release(&e.id, None));
+        assert_eq!(kind, crate::factory::RefusalKind::Conflict);
+        assert!(why.contains(reason), "{why}");
+    }
+
+    #[test]
+    fn a_pending_release_from_an_old_smoke_check_cant_be_signed_off() {
+        let f = Fixture::new();
+        let mut e = f.evaluated(approvers(&["me"]), false);
+        let mut pending = f.release(&e.id, None).unwrap();
+        // Recreate the signed files a previous version left waiting for approval.
+        e.repetitions = 2;
+        e.runs.retain(|r| r.repetition <= 2);
+        e.sign("alice", &f.owner);
+        let dir = f.store.release_dir(&e.agent, "1.0.0");
+        let bytes = serde_json::to_vec(&e).unwrap();
+        pending
+            .manifest
+            .files
+            .insert(REPORT_FILE.into(), sha256_hex(&bytes));
+        std::fs::write(dir.join(REPORT_FILE), bytes).unwrap();
+        pending.manifest_sha256 = pending.manifest.sha256();
+        let signature = f.owner.sign(&pending.manifest.signed_bytes());
+        pending.signature = data_encoding::HEXLOWER.encode(&signature.to_bytes());
+        write_json(&dir.join(RELEASE_FILE), &pending).unwrap();
+
+        assert!(!is_waiting(&f.store, &e.agent, "1.0.0"));
+        let yes = own_answer("alice", &f.owner, &pending, &e, true, "ok").unwrap();
+        let err = answer(&f.store, &e.agent, "1.0.0", yes).unwrap_err();
+        assert!(format!("{err:#}").contains("smoke check: 2 runs per case"));
+        assert!(
+            f.store
+                .state(&e.agent)
+                .unwrap()
+                .unwrap()
+                .active_version
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn three_runs_meeting_a_rounded_two_of_three_gate_can_be_released() {
+        let f = Fixture::new();
+        let mut e = f.evaluated(
+            |v| {
+                v["evals"]["thresholds"] =
+                    json!({"pass_rate": 0.8, "requirement_pass_rate": 0.667});
+            },
+            false,
+        );
+        // Both candidates pass 2 of 3 for R1 and all of R2: 5 of 6 overall.
+        for run in &mut e.runs {
+            run.passed = run.case != "E1" || run.repetition != 1;
+        }
+        e.finish(&[], None);
+        assert_eq!(e.state, EvalState::Passed, "{:?}", e.gate);
+        assert_eq!(e.results[0].requirements["R1"], 2.0 / 3.0);
+        e.sign("alice", &f.owner);
+        f.store.save_evaluation(&e).unwrap();
+        assert_eq!(f.release(&e.id, None).unwrap().manifest.evaluation, e.id);
     }
 
     #[test]

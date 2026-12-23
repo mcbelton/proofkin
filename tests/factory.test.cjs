@@ -1,5 +1,5 @@
 // Cases for the agent factory's dialog (ui/factory.js): the Deployments form says why it
-// can't deploy before it sends, Evaluate shows the last evaluation's result, and approving a
+// can't deploy before it sends, smoke checks can't be released, Evaluate shows the last result, and approving a
 // release redraws Deployments; with --list, the card's list of agents; with --catalog, its
 // Agents from peers dialog; with --delete, deleting an agent never released, with its Undo, and
 // pages that follow a deletion; with --accessibility, its WCAG checks. tests/ui.rs runs this with
@@ -498,7 +498,7 @@ const AGENT = `/api/factory/agents/${NAME}`;
 const route = { provider: "copilot", model: "claude-opus-5.5", effort: "max" };
 const release = (version, folders, more = {}) => ({
   version, state: "released", created: "2025-05-02T10:00:00Z", signer: "boss", evaluation: "ev-1",
-  folders, approvals: [], pending: [], ...more,
+  repetitions: 3, folders, approvals: [], pending: [], ...more,
 });
 const agentWith = (more) => ({
   name: NAME, title: "Support triage", state: "active", active_version: "1.0.0",
@@ -517,7 +517,100 @@ const formError = () => $("#fpanel-deployments form .form-error");
 const hint = (tail) => `It works in the folders you tick (and its own data folder). None ticked: ${tail}`;
 const SHARED = [{ name: "reports", access: "read-only" }, { name: "ledger", access: "workspace-write" }];
 
+async function smokeCheckCases() {
+  const cases = ["R1", "R2", "R3"].map((requirement) => ({ requirement }));
+  const evals = { cases, repetitions: 3, thresholds: { requirement_pass_rate: 0.667 } };
+  const draft = { problems: [], blueprint: { evals } };
+  const agent = agentWith({ state: "draft", active_version: null, releases: [] });
+  const why = "smoke check: 1 run per case, can't be released; the gate needs at least 3 runs per case (2 of 3 per requirement)";
+  open(agent, draft, {
+    [`POST ${AGENT}/evaluations`]: { cases: 10, adversarial: 7, repetitions: 1, candidates: 1, runs: 10,
+      tasks: 13, minutes: 5, slots: 1, worker: "eval", smoke_check: why },
+  });
+  await F.refreshFactoryAgent();
+  assert.match($("#fpanel-overview").textContent, /Not evaluated yet/);
+  assert.doesNotMatch($("#fpanel-overview").textContent, /3 runs each/);
+  F.selectFactoryTab("evaluate");
+  const reps = $("#factory-reps");
+  assert.match($("#fpanel-evaluate").textContent, /at least 3 runs per case.*90%.*2 of 3/);
+  assert.doesNotMatch($("#fpanel-evaluate").textContent, /smoke check/i);
+  for (const n of ["2", "1"]) {
+    reps.value = n;
+    await fire(reps, "change");
+    assert.match($("#fpanel-evaluate").textContent, /smoke check.*can't be released.*3 runs per case/i);
+  }
+  assert.deepStrictEqual(posts(), []);
+  await fire($("#factory-estimate-btn"), "click");
+  assert.deepStrictEqual(posts().map((p) => p.body), [{ confirm: false, repetitions: 1 }]);
+  assert.ok($("#factory-estimate").textContent.includes(why));
+  assert.ok(!$("#factory-run").disabled, "a smoke check can still run");
+  reps.value = "3";
+  await fire(reps, "change");
+  assert.ok($("#factory-run").disabled);
+  assert.doesNotMatch($("#fpanel-evaluate").textContent, /smoke check/i);
+  routes[`POST ${AGENT}/evaluations`] = { cases: 10, adversarial: 7, repetitions: 3, candidates: 1, runs: 30,
+    tasks: 39, minutes: 15, slots: 1, worker: "eval" };
+  const pending = fire($("#factory-estimate-btn"), "click");
+  reps.value = "1";
+  await fire(reps, "change");
+  await pending;
+  assert.ok($("#factory-run").disabled, "the old estimate can't enable the new run count");
+  assert.match($("#factory-estimate").textContent, /smoke check/);
+
+  // The evaluation ends while the dialog is open. A deployment's canary isn't its result.
+  const smoke = { id: "ev-2", started: "2026-12-22T10:00:00Z", build: "abc12345", repetitions: 1,
+    state: "failed", gate: { passed: false, reasons: [why] }, done: 10, total: 10 };
+  const canary = { ...smoke, id: "ev-3", canary: { version: "1.0.0" }, repetitions: 2, gate: { passed: true }, state: "passed" };
+  routes[`GET ${AGENT}`] = { ...agent, evaluations: [canary, smoke] };
+  routes["GET /api/factory/evaluations/ev-2"] = { ...smoke, by: "boss", verified: true, reason: why,
+    thresholds: evals.thresholds, candidates: [route], adversarial: "v1", cases: [...cases, ...Array(7).fill({ attack: "test" })],
+    runs: Array(10).fill({ state: "done", passed: true }) };
+  await F.refreshFactoryAgent(false);
+  assert.match($("#factory-report").textContent, /× 1 run × 1 model/);
+  assert.match($("#factory-last").textContent, /1 run per case/);
+  assert.match($("#factory-report").textContent, /smoke check, can't be released.*3 runs per case/i);
+  assert.doesNotMatch($("#factory-report").textContent, /Gate passed/);
+  assert.match($("#fpanel-overview").textContent, /smoke check.*3 cases, 1 run each/i);
+  assert.doesNotMatch($("#fpanel-overview").textContent, /3 runs each/);
+  assert.ok($("#fpanel-releases").textContent.includes(why));
+  assert.strictEqual($("#factory-release-btn"), null);
+  assert.strictEqual($("#factory-rel-eval"), null);
+
+  // An earlier pass is still available, with its own count, not the smoke check's.
+  const passed = { ...smoke, id: "ev-1", state: "passed", repetitions: 4, gate: { passed: true }, done: 40, total: 40 };
+  routes[`GET ${AGENT}`] = agentWith({ evaluations: [smoke, passed], releases: [release("1.0.0", [], { repetitions: 4 })] });
+  routes[`GET /api/factory/drafts/${NAME}`] = { problems: [], blueprint: { evals: { ...evals, cases: cases.slice(1) } } };
+  await F.refreshFactoryAgent(false);
+  assert.deepStrictEqual($("#factory-rel-eval").querySelectorAll("option").map((o) => o.value), ["ev-1"]);
+  assert.match($("#factory-rel-eval").textContent, /4 runs per case/);
+  assert.ok($("#fpanel-releases").textContent.includes(why));
+  assert.match($("#fpanel-overview").textContent, /3 cases, 1 run each.*1\.0\.0.*4 runs per case/);
+  routes["GET /api/factory/evaluations/ev-1"] = { ...routes["GET /api/factory/evaluations/ev-2"],
+    ...passed, reason: null, recommended: route };
+  const pick = $("#factory-report-pick");
+  pick.value = "ev-1";
+  await fire(pick, "change");
+  assert.match($("#factory-report").textContent, /× 4 runs × 1 model.*Gate passed/);
+  assert.match($("#fpanel-overview").textContent, /3 cases, 1 run each.*1\.0\.0.*4 runs per case/);
+  await fire($("#factory-last-open"), "click");
+  assert.match($("#factory-report").textContent, /× 1 run × 1 model/);
+  routes[`GET ${AGENT}`] = agentWith({ evaluations: [passed] });
+  await F.refreshFactoryAgent(false);
+  assert.match($("#factory-last").textContent, /4 runs per case/);
+  assert.match($("#fpanel-overview").textContent, /3 cases, 4 runs each/);
+  assert.doesNotMatch($("#fpanel-releases").textContent, /smoke check/i);
+  assert.ok(posts().every((p) => p.body.confirm === false), "only estimates were sent");
+
+  open(agent, { blueprint: { evals: { repetitions: 3, thresholds: { requirement_pass_rate: 0.75 } } } });
+  F.renderFactoryEvaluate();
+  assert.match($("#fpanel-evaluate").textContent, /3 of 4.*smoke check.*4 runs per case/i);
+  $("#factory-reps").value = "4";
+  await fire($("#factory-reps"), "change");
+  assert.doesNotMatch($("#fpanel-evaluate").textContent, /smoke check/i);
+}
+
 async function deploymentCases() {
+  await smokeCheckCases();
   // No folder to offer, and its release names none: it says so before anything is clicked,
   // and Deploy is disabled; Enter in the form sends nothing either.
   open(agentWith({ choices: { folders: [] } }));
@@ -631,7 +724,7 @@ async function deploymentCases() {
   assert.strictEqual($("#fpanel-releases [data-own-answer]"), null);
   assert.strictEqual(document.activeElement, $("#ftab-releases"));
 
-  console.log("ok: the deploy form says why it can't deploy before it sends, Evaluate shows the last result, and a sign-off redraws Deployments");
+  console.log("ok: the factory distinguishes smoke checks from releasable evaluations, the deploy form says why it can't deploy before it sends, and a sign-off redraws Deployments");
 }
 
 async function listCases() {
@@ -736,7 +829,7 @@ async function listCases() {
   // A confirmed evaluation returns before the first run. The list and dialog follow
   // its progress and the reason it stopped, even with another event in the same batch.
   const advance = factoryClock();
-  const evaluation = { id: "ev-5", started: at, build: "abc", state: "running", running: true, done: 0, total: 3 };
+  const evaluation = { id: "ev-5", started: at, build: "abc", state: "running", running: true, done: 0, total: 3, repetitions: 3 };
   const evaluating = { ...evaluation, name: NAME, state: "evaluating", cases: [], candidates: [route], runs: [] };
   const show = (a) => {
     routes[`GET ${AGENT}`] = a;
@@ -764,6 +857,7 @@ async function listCases() {
   assert.match($("#factory-report").textContent, /gate is decided when it ends/);
   sandbox.applyEvent({ type: "factory", agent: NAME, evaluation: "ev-5", state: "evaluating", done: 2, total: 3 });
   assert.strictEqual(Number($("#factory-progress").value), 2);
+  assert.match($("#factory-progress-text").textContent, /2 of 3 runs done.*3 runs per case/);
   const reason = "the evaluation worker stopped";
   const ended = { ...evaluation, state: "failed", running: false, error: reason, gate: { passed: false, reasons: [] } };
   show(agentWith({ evaluations: [ended] }));
@@ -1179,6 +1273,10 @@ async function reuseCases() {
     covered: [{ need: needs[0], by: "R1", pass_rate: 1 }, { need: needs[1], by: "R2 and R3", pass_rate: 0.9 }],
   };
   const exact = { outcome: "exact", needs, picked: { agent: "ask", version: "1.0.0" }, matches: [ask], offer: "ask 1.0.0 already does this" };
+  const purposeGap = { need: needs[0], why: "only its purpose says it: no requirement, so no eval case, proves it" };
+  const purposeOnly = {
+    outcome: "ambiguous", needs: [needs[0]], matches: [{ ...ask, fit: 0.5, covered: [], gaps: [purposeGap] }],
+  };
   const partly = { ...ask, fit: 2 / 3, gaps: [{ need: "full access", why: "it asks for read-only access, less than full access" }] };
   const signoff = {
     agent: "sum", version: "2.0.0", title: "Summarizer", standing: "needs-approval", publisher: "alice", fit: 1 / 3,
@@ -1186,8 +1284,8 @@ async function reuseCases() {
     evidence: evidence({ evaluation: "ev-a", signer: "alice", here: false }), notes: ["it waits for the owner's sign-off here"],
   };
   const unproven = {
-    agent: "cite", version: "0.3.0", title: "Citer", standing: "needs-evaluation", publisher: "bob", fit: 1 / 3,
-    covered: [{ need: needs[1], by: "R1", pass_rate: 1 }], gaps: [],
+    agent: "cite", version: "0.3.0", title: "Citer", standing: "needs-evaluation", publisher: "bob", fit: 0.5,
+    covered: [{ need: needs[1], by: "R1", pass_rate: 1 }], gaps: [purposeGap, ...partly.gaps],
     evidence: evidence({ evaluation: "ev-b", signer: "bob", here: false, adversarial: { passed: 0, total: 0 }, model: undefined, finished: undefined }),
     notes: ["evaluate it here before it is used (proofkin factory evaluate cite), or accept bob's report on purpose"],
   };
@@ -1254,6 +1352,14 @@ async function reuseCases() {
   assert.strictEqual($("#factory-find-new").textContent, "New agent from this goal");
   assert.ok(!$("#factory-find-new").matches(".primary"), "Find agents stays the one primary button");
 
+  // Purpose alone earns ranking credit, but doesn't cover a need in either dialog.
+  goal.value = needs[0];
+  needsField.value = "";
+  routes["POST /api/factory/matches"] = purposeOnly;
+  await fire($("#factory-find-form"), "submit");
+  assert.match(words(findBox), /Fits 0% of the goal: it covers 0 of 1 need\./);
+  assert.ok(words(findBox).includes(purposeGap.why));
+
   // Ambiguous: the candidates, best first, each with how it stands here (usable, or an import
   // that needs a sign-off or an evaluation here), its gaps and what stands before its use; and
   // what was passed over, with why.
@@ -1267,6 +1373,7 @@ async function reuseCases() {
   assert.deepStrictEqual(badges("sum@2.0.0"), [["Needs your sign-off", "badge busy"], ["From alice", "badge neutral"]]);
   assert.deepStrictEqual(badges("cite@0.3.0"), [["Needs an evaluation here", "badge busy"], ["From bob", "badge neutral"]]);
   assert.match(words(itemOf(findBox, "ask@1.0.0")), /Fits 67% of the goal: it covers 2 of 3 needs\./);
+  assert.match(words(itemOf(findBox, "cite@0.3.0")), /Fits 33% of the goal: it covers 1 of 3 needs\./);
   assert.ok(lines(itemOf(findBox, "ask@1.0.0")).includes("Lacks: full access — it asks for read-only access, less than full access"));
   assert.deepStrictEqual(lines(itemOf(findBox, "sum@2.0.0")), [
     "Covers: Answer the question first — R1",
@@ -1439,9 +1546,11 @@ async function reuseCases() {
   assert.ok(newBox.hidden);
   assert.strictEqual($("#factory-new-offer").textContent, "");
   assert.strictEqual(submit.textContent, "Create draft");
+  routes["POST /api/factory/drafts"] = purposeOnly;
   calls.length = 0;
   await fire($("#factory-new-form"), "submit");
   assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask-fr", template: "researcher", description: "Answer in French, with sources" }]);
+  assert.match(words(newBox), /Fits 0% of the goal: it covers 0 of 1 need\./);
 
   // Reusing a candidate closes New agent and opens it.
   await fire(buttonOf(itemOf(newBox, "ask@1.0.0")), "click");

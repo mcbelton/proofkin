@@ -306,6 +306,117 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     .expect("the template draft is ready");
     let releases = "/api/factory/agents/{name}/releases";
     let first = evaluated(&boss, &key, 1);
+    let store = FactoryStore::of(&boss);
+    let mut smoke = store.evaluation(&first).unwrap().unwrap();
+    smoke.id = "ev-20261124-091500-ask".into();
+    smoke.repetitions = 2;
+    smoke.runs.retain(|r| r.repetition <= 2);
+    let mut stopped = smoke.clone();
+    stopped.state = proofkin::factory::report::EvalState::Running;
+    store.save_evaluation(&stopped).unwrap();
+    let evaluations = "/api/factory/agents/{name}/evaluations";
+    for confirm in [false, true] {
+        let refused = ui
+            .call(
+                "POST",
+                "/api/factory/agents/ask/evaluations",
+                evaluations,
+                json!({ "confirm": confirm, "repetitions": 3 }),
+                409,
+            )
+            .await;
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("Runs per case to 2")
+        );
+    }
+    let estimate = ui
+        .call(
+            "POST",
+            "/api/factory/agents/ask/evaluations",
+            evaluations,
+            json!({ "confirm": false, "repetitions": 2 }),
+            200,
+        )
+        .await;
+    assert_eq!(estimate["repetitions"], 2);
+    let why = estimate["smoke_check"].as_str().unwrap();
+    assert!(why.contains("2 runs per case") && why.contains("3 runs per case"));
+    let preview = std::process::Command::new(EXE)
+        .args(["factory", "evaluate", "ask", "--profile", "boss"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        preview.status.success() && text.contains("x 2 runs x 1 candidate"),
+        "{text}"
+    );
+    assert!(text.contains(why), "{text}");
+
+    // A previous version signed this as passed. Both release entry points must
+    // refuse it, while the displayed verdict still verifies against the original.
+    smoke.sign("boss", &key);
+    store.save_evaluation(&smoke).unwrap();
+    let legacy = ui
+        .call(
+            "GET",
+            &format!("/api/factory/evaluations/{}", smoke.id),
+            "/api/factory/evaluations/{id}",
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(legacy["verified"], true);
+    assert_eq!(legacy["state"], "failed");
+    assert_eq!(legacy["reason"], why);
+    assert_eq!(legacy["results"][0]["gate"]["passed"], false);
+    assert!(legacy["recommended"].is_null());
+    let cli = std::process::Command::new(EXE)
+        .args([
+            "factory",
+            "release",
+            "ask",
+            "--evaluation",
+            &smoke.id,
+            "--profile",
+            "boss",
+        ])
+        .output()
+        .unwrap();
+    let error = String::from_utf8(cli.stderr).unwrap();
+    assert!(!cli.status.success() && error.contains(why), "{error}");
+    let refused = ui
+        .call(
+            "POST",
+            "/api/factory/agents/ask/releases",
+            releases,
+            json!({ "evaluation": smoke.id }),
+            409,
+        )
+        .await;
+    assert!(refused["error"].as_str().unwrap().contains(why));
+
+    smoke.repetitions = 1;
+    smoke.runs.retain(|r| r.repetition == 1);
+    smoke.finish(&[], None);
+    smoke.sign("boss", &key);
+    store.save_evaluation(&smoke).unwrap();
+    let refused = ui
+        .call(
+            "POST",
+            "/api/factory/agents/ask/releases",
+            releases,
+            json!({ "evaluation": smoke.id }),
+            409,
+        )
+        .await;
+    let why = refused["error"].as_str().unwrap();
+    assert!(
+        why.contains("smoke check: 1 run per case") && why.contains("3 runs per case"),
+        "{why}"
+    );
     let report = ui
         .call(
             "GET",
@@ -316,6 +427,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         )
         .await;
     assert_eq!(report["verified"], true);
+    assert_eq!(report["repetitions"], 3);
     assert_eq!(report["results"][0]["pass_rate"], json!(25.0 / 27.0));
 
     // AC-14: a release of a passed evaluation is signed and waits for the owner's sign-off.
@@ -333,6 +445,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         (Some("1.0.0"), Some("pending-approval"))
     );
     assert_eq!(made["pending"][0]["approver"], "me");
+    assert_eq!(made["repetitions"], 3);
     let refused = ui
         .call(
             "POST",
@@ -404,6 +517,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(released["approvals"][0]["approver"], "me");
+    assert_eq!(released["repetitions"], 3);
     assert_eq!(
         released["folders"],
         json!([]),
@@ -749,6 +863,15 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
             )
             .await;
         if shown["active_version"] == "1.0.1" {
+            assert_eq!(shown["releases"][0]["repetitions"], 3);
+            let brief = shown["evaluations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == smoke.id)
+                .unwrap();
+            assert_eq!(brief["repetitions"], 1);
+            assert_eq!(brief["gate"]["passed"], false);
             assert_eq!(
                 shown["deployments"][0]["version"], "1.0.0",
                 "deployed explicitly"

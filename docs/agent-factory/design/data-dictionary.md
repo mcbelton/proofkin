@@ -85,6 +85,7 @@ Rules that apply to every field:
 | EvaluationRequest | confirm | boolean | Yes | Internal | Run only after the owner saw the estimate | Not stored | False returns the estimate; true starts the run |
 | Estimate | cases | integer | Yes | Internal | Show the work an evaluation is | Kept with the evaluation | Cases, adversarial ones included |
 | Estimate | repetitions | integer | Yes | Internal | Show the work an evaluation is | Kept with the evaluation | Runs per case and candidate |
+| Estimate | smoke_check | string | No | Internal | Warn before running a smoke check | Not stored (computed) | Why the runs per case are too few for release |
 | Estimate | candidates | integer | Yes | Internal | Show the work an evaluation is | Kept with the evaluation | Models compared |
 | Estimate | tasks | integer | Yes | Internal | Show the cost before it runs | Kept with the evaluation | cases x repetitions x candidates, plus judge calls |
 | Estimate | minutes | integer | Yes | Internal | Show how long it may take | Kept with the evaluation | From the worker's task slots and the cases' timeouts |
@@ -97,6 +98,7 @@ Rules that apply to every field:
 | Evaluation | build | string, SHA-256 | Yes | Internal | Tie results to exactly one build | As long as the agent | The build hash; a release needs a passing evaluation of the same hash |
 | Evaluation | state | string: evaluating, running, passed, failed or cancelled | Yes | Internal | Show progress and the outcome | As long as the agent | The web job says evaluating while the journal says running; passed means the gate passed for the recommended candidate |
 | Evaluation | reason | string | No | Internal | Explain a failure | From the report | Why it stopped or the first gate failure |
+| Evaluation | repetitions | integer | No | Internal | Show how often each case ran | As long as the agent | Runs per case and candidate in this evaluation |
 | Evaluation | results | array of CandidateResult | Yes | Internal | Compare candidates | As long as the agent (outputs 30 days) | One per candidate |
 | Evaluation | gate | object {passed, reasons} | Yes | Internal | Say whether it may be released, and why not | As long as the agent | Reasons name each threshold missed |
 | Evaluation | recommended | {provider, model, effort} or null | No | Internal | Suggest the model to release | As long as the agent | The cheapest passing candidate, or the preferred one; null when none passed |
@@ -124,6 +126,7 @@ Rules that apply to every field:
 | Release | version | string, semantic version | Yes | Internal | Version the release | Until the agent is purged | Unique per agent; never reused |
 | Release | build | string, SHA-256 | Yes | Internal | Name exactly what is released | Until the agent is purged | The build hash |
 | Release | state | string: pending-approval, released or rejected | Yes | Internal | Show where the release is | Until the agent is purged | released releases are immutable |
+| Release | repetitions | integer | No | Internal | Show how often each case ran for this release | From the release's signed report | Runs per case and candidate, not the draft's default |
 | Release | manifest_sha256 | string, SHA-256 | Yes | Internal | Let anyone verify the release | Until the agent is purged | Hash of release.json, which lists every artifact's hash |
 | Release | signer_id | string, an endpoint id | Yes | Personal | Verify who released it | Until the agent is purged | The owner's public key (ed25519); identifies the owner to peers |
 | Release | approvals | array of {approver, approved, note, at} | Yes | Personal | Prove who accepted the release | Until the agent is purged | Each approver's signed answer, with their note |

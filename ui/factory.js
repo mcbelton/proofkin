@@ -63,6 +63,16 @@ function factoryPercent(x) {
   return `${Math.round((x ?? 0) * 100)}%`;
 }
 
+function factoryRunsPerCase(e) {
+  if (e.repetitions == null) return "Runs per case unknown";
+  return `${factoryPlural(e.repetitions, "run", "runs")} per case`;
+}
+
+function factorySmokeReason(e) {
+  const why = e?.gate?.reasons?.[0] ?? e?.reason;
+  return !e?.canary && why?.startsWith("smoke check:") ? why : null;
+}
+
 function factoryEvaluationStatus(e) {
   if (e.state === "running" && !e.running) return ["Stopped", "waiting"];
   return FACTORY_STATES[e.state] ?? [e.state, "waiting"];
@@ -393,6 +403,8 @@ function factoryOfferText(found, variant) {
 /// step is. `leave` closes the dialog it is in first; the agent's dialog goes back to `opener`.
 function factoryMatchItem(m, needs, leave, opener) {
   const standing = FACTORY_STANDING[m.standing] ?? { label: m.standing, kind: "neutral", tab: "overview", open: (a) => `Open ${a}` };
+  // The ranking score also credits wording in the purpose, not just covered needs.
+  const coverage = needs ? m.covered.length / needs : 0;
   const ev = m.evidence ?? {};
   const attacks = ev.adversarial ?? { passed: 0, total: 0 };
   const evidence = [
@@ -414,7 +426,7 @@ function factoryMatchItem(m, needs, leave, opener) {
       el("span", { class: `badge ${standing.kind}`, text: standing.label }),
       m.publisher ? el("span", { class: "badge neutral", text: `From ${m.publisher}` }) : null),
     m.title ? el("span", { class: "muted", text: m.title }) : null,
-    el("span", { text: `Fits ${factoryPercent(m.fit)} of the goal: it covers ${m.covered.length} of ${factoryPlural(needs, "need", "needs")}.` }),
+    el("span", { text: `Fits ${factoryPercent(coverage)} of the goal: it covers ${m.covered.length} of ${factoryPlural(needs, "need", "needs")}.` }),
     m.covered.length || m.gaps.length ? el("ul", {},
       ...m.covered.map((c) => el("li", { text: `Covers: ${c.need} — ${c.by}${c.pass_rate == null ? "" : `, ${factoryPercent(c.pass_rate)} of their runs passed`}` })),
       ...m.gaps.map((g) => el("li", { text: `Lacks: ${g.need} — ${g.why}` }))) : null,
@@ -612,12 +624,13 @@ async function refreshFactoryAgent(force = true) {
   const lifeChanged = force || factoryLife(agent) !== before.life;
   const proposed = agent.improvement?.proposal_id && agent.improvement.proposal_id !== before.proposal;
   if (proposed) factoryState.observationsPicked.clear();
+  const lastChanged = JSON.stringify(factoryLastEvaluation(agent)) !== before.last;
   if (draftChanged || lifeChanged) renderFactoryOverview();
+  else if (lastChanged) showFactoryOverviewEvaluation();
   if (draftChanged) {
     if (force || !factoryState.jsonEdited) renderFactoryBlueprint();
     if (force || !factoryState.formEdited) renderFactoryConfigure();
   }
-  const lastChanged = JSON.stringify(factoryLastEvaluation(agent)) !== before.last;
   if (runningChanged || ((draftChanged || lastChanged) && !running)) renderFactoryEvaluate();
   else if (running) updateFactoryProgress(running);
   if (lifeChanged || evaluationsChanged) {
@@ -671,6 +684,25 @@ function factoryProblems(problems) {
       p.fix ? el("span", { class: "p-fix small" }, "Fix: ", el("span", { class: "mono", text: p.fix })) : null))));
 }
 
+function showFactoryOverviewEvaluation() {
+  const fact = $("#factory-overview-evaluation");
+  if (!fact) return;
+  const e = factoryLastEvaluation(factoryState.agent);
+  if (!e) {
+    fact.textContent = "Not evaluated yet";
+    return;
+  }
+  const status = factorySmokeReason(e) ? "Smoke check, can't be released" : factoryEvaluationStatus(e)[0];
+  // The draft's cases may have changed since this build was evaluated.
+  const report = factoryState.report;
+  if (report?.id === e.id && report.cases?.length && e.repetitions != null) {
+    const own = report.cases.filter((c) => c.requirement != null).length;
+    fact.textContent = `${status} · ${factoryPlural(own, "case", "cases")}, ${factoryPlural(e.repetitions, "run", "runs")} each, and the built-in attacks`;
+  } else {
+    fact.textContent = `${status} · ${factoryRunsPerCase(e)}`;
+  }
+}
+
 function renderFactoryOverview() {
   const panel = $("#fpanel-overview");
   const draft = factoryState.draft;
@@ -691,17 +723,19 @@ function renderFactoryOverview() {
       : provenance.source === "template" ? `from template ${provenance.template}`
         : provenance.source === "lead" ? "in Lead, from your goal" : "from a file";
   const deployed = agent?.deployments ?? [];
+  const active = agent?.releases?.find((r) => r.version === agent.active_version);
   const facts = el("dl", { class: "facts" },
     el("dt", { text: "Purpose" }), el("dd", { text: bp.purpose ?? "" }),
     el("dt", { text: "Asks for" }), el("dd", { text: `${ACCESS_SHORT[caps.access] ?? caps.access} access · skills ${list(bp.skills)} · MCP servers ${list(mcp)} · checks ${list(caps.checks)}${caps.delegate ? " · hands work to others" : ""}` }),
     el("dt", { text: "Runs on" }), el("dd", { text: list((bp.model?.providers ?? []).map(providerLabel)) }),
-    el("dt", { text: "Proven by" }), el("dd", { text: `${factoryPlural(bp.evals?.cases?.length ?? 0, "case", "cases")}, ${factoryPlural(bp.evals?.repetitions ?? 3, "run", "runs")} each, and the built-in attacks` }),
+    el("dt", { text: "Last evaluation" }), el("dd", { id: "factory-overview-evaluation" }),
     el("dt", { text: "Written" }), el("dd", { text: provenance.at ? `${written}, ${stamp(Date.parse(provenance.at))}` : written }),
     el("dt", { text: "Released" }), el("dd", { text: agent?.active_version
       ? agent.state === "retired"
         ? `${agent.active_version}, its last release: it is retired, and plans refuse it`
         : `${agent.active_version}: plans use it as agent=${agent.name}${agent.waiting ? ` · ${factoryPlural(agent.waiting, "release waits", "releases wait")} for sign-off` : ""}`
-      : agent?.waiting ? `Not yet: ${factoryPlural(agent.waiting, "release waits", "releases wait")} for sign-off` : "Not yet" }),
+      : agent?.waiting ? `Not yet: ${factoryPlural(agent.waiting, "release waits", "releases wait")} for sign-off` : "Not yet" },
+      active?.repetitions ? ` · evaluated with ${factoryRunsPerCase(active)}` : null),
     el("dt", { text: "Deployed" }), el("dd", { text: deployed.length
       ? deployed.map((d) => `${d.worker} (${d.version}, ${FACTORY_DEPLOY_STATES[d.state]?.[0].toLowerCase() ?? d.state})`).join(", ")
       : "Not deployed" }));
@@ -721,6 +755,7 @@ function renderFactoryOverview() {
         factoryProblems(draft.problems), result),
     ] : [el("p", { class: "muted small", text: "Its files are its publisher's, exactly: it isn't edited here. Share says where it stands." })]),
     factoryLifecycle(agent));
+  showFactoryOverviewEvaluation();
 }
 
 /// Where the agent is in its life, what can happen next (deprecate, reactivate, retire; delete
@@ -1054,9 +1089,12 @@ function renderFactoryBlueprint() {
     "aria-label": `Blueprint of ${factoryState.open} (JSON)`, "aria-describedby": "factory-json-hint",
   });
   area.value = JSON.stringify(draft.blueprint, null, 2);
-  area.addEventListener("input", () => { factoryState.jsonEdited = true; });
   const status = el("div", { id: "factory-save-result", role: "status" });
   const error = el("p", { class: "form-error", id: "factory-save-error", role: "alert" });
+  area.addEventListener("input", () => {
+    factoryState.jsonEdited = true;
+    if (area.hasAttribute("aria-invalid")) parseFactoryBlueprint(area, error);
+  });
   const save = el("button", { "data-icon": "save", type: "button", class: "btn primary", id: "factory-save" }, "Save changes");
   save.addEventListener("click", () => saveFactoryBlueprint(area, save, error, status));
   panel.replaceChildren(
@@ -1066,13 +1104,26 @@ function renderFactoryBlueprint() {
     status);
 }
 
-async function saveFactoryBlueprint(area, button, error, status) {
-  error.textContent = "";
+function parseFactoryBlueprint(area, error) {
   let blueprint;
   try {
     blueprint = JSON.parse(area.value);
   } catch (err) {
-    error.textContent = `This isn't JSON: ${err.message}`;
+    const message = `This isn't JSON: ${err.message}`;
+    if (error.textContent !== message) error.textContent = message;
+    area.setAttribute("aria-invalid", "true");
+    area.setAttribute("aria-describedby", `factory-json-hint ${error.id}`);
+    return;
+  }
+  error.textContent = "";
+  area.removeAttribute("aria-invalid");
+  area.setAttribute("aria-describedby", "factory-json-hint");
+  return blueprint;
+}
+
+async function saveFactoryBlueprint(area, button, error, status) {
+  const blueprint = parseFactoryBlueprint(area, error);
+  if (blueprint === undefined) {
     area.focus();
     return;
   }
@@ -1468,13 +1519,15 @@ function renderFactoryReleases() {
     proposed.set(p.build, (proposed.get(p.build) ?? true) && Boolean(p.declined));
   }
   const declined = new Set([...proposed].filter(([, all]) => all).map(([build]) => build));
-  const passed = (agent.evaluations ?? []).filter((e) => e.state === "passed" && e.gate?.passed && !e.canary
+  const passed = (agent.evaluations ?? []).filter((e) => e.state === "passed" && e.gate?.passed && !e.canary && !factorySmokeReason(e)
     && !declined.has(e.build) && !(agent.imported && releases.some((r) => r.build === e.build)));
   const parts = [el("p", { class: "muted small", text: `A release is a signed, exact copy of a build that passed its evaluation. Plans use the active one as agent=${agent.name}; digital workers run the one you deploy. Your approvers sign off first, and you sign off on anything it asks for beyond the release before.` })];
+  const smoke = factorySmokeReason(factoryLastEvaluation(agent));
+  if (smoke) parts.push(el("p", { class: "small warn-text", text: `Last evaluation: ${smoke}.` }));
   if (agent.state === "retired") parts.push(el("p", { class: "small", text: "It is retired: it gets no new releases." }));
   else if (agent.imported && !passed.length) parts.push(el("p", { class: "muted small", text: `Each version of ${agent.imported.publisher}'s you import is released here, signed by you with its publisher's version, once it passes an evaluation on your accounts or you accept its publisher's report (Share).` }));
-  else if (!passed.length) parts.push(el("p", { class: "empty" }, "No evaluation has passed yet. ", el("strong", { text: "Evaluate" }), " proves a build; a release is made only from one that passed."));
-  else parts.push(factoryReleaseForm(agent, passed));
+  else if (passed.length) parts.push(factoryReleaseForm(agent, passed));
+  else if (!smoke) parts.push(el("p", { class: "empty" }, "No evaluation has passed yet. ", el("strong", { text: "Evaluate" }), " proves a build; a release is made only from one that passed."));
   parts.push(el("h3", { text: releases.length ? `Releases (${releases.length})` : "Releases" }));
   parts.push(releases.length
     ? el("ul", { class: "factory-items", role: "list", id: "factory-release-list" }, ...releases.map((r) => factoryReleaseItem(agent, r)))
@@ -1489,7 +1542,7 @@ function factoryReleaseForm(agent, passed) {
   const proposalOf = (e) => ofBuild(e).find((p) => !p.declined) ?? ofBuild(e)[0];
   const evaluation = el("select", {}, ...passed.map((e) => el("option", {
     value: e.id, selected: e.id === factoryState.releaseFrom || undefined,
-    text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}${proposalOf(e) ? ` · improvement ${proposalOf(e).id}` : ""}`,
+    text: `${stamp(Date.parse(e.finished ?? e.started))} · ${factoryRunsPerCase(e)} · build ${e.build.slice(0, 8)}${proposalOf(e) ? ` · improvement ${proposalOf(e).id}` : ""}`,
   })));
   const version = el("input", { type: "text", maxlength: "20", spellcheck: "false", autocomplete: "off" });
   const note = el("textarea", { rows: "2", maxlength: "1000" });
@@ -1561,7 +1614,7 @@ function factoryReleaseItem(agent, r) {
     }
   });
   return el("li", { class: "factory-item", "data-version": r.version }, head,
-    el("span", { class: "muted small", text: `${stamp(Date.parse(r.created))} · signed by ${r.signer} · from evaluation ${r.evaluation}${r.model ? ` · runs on ${factoryRoute(r.model)}` : ""}` }),
+    el("span", { class: "muted small", text: `${stamp(Date.parse(r.created))} · signed by ${r.signer} · from evaluation ${r.evaluation} · ${factoryRunsPerCase(r)}${r.model ? ` · runs on ${factoryRoute(r.model)}` : ""}` }),
     r.note ? el("span", { class: "small", text: r.note }) : null,
     r.increases?.length ? el("span", { class: "small warn-text", text: `Asks for more than the release before: ${r.increases.join("; ")}` }) : null,
     ...(r.approvals ?? []).map((a) => el("span", { class: "small", text: `${who(a.approver)} ${a.approved ? "approved" : "rejected"} it${a.note ? `: ${a.note}` : ""} (${stamp(Date.parse(a.at))})` })),
@@ -2002,7 +2055,7 @@ function factoryLastResult() {
   });
   return el("div", { class: "factory-item", id: "factory-last" },
     el("strong", { id: "factory-last-text", text: factoryLastText(e) }),
-    el("span", { class: "muted small", text: `Its last evaluation · ${stamp(Date.parse(e.finished ?? e.started))} · ${e.id}` }),
+    el("span", { class: "muted small", text: `Its last evaluation · ${stamp(Date.parse(e.finished ?? e.started))} · ${e.id} · ${factoryRunsPerCase(e)}` }),
     el("div", { class: "factory-actions start" }, open));
 }
 
@@ -2011,7 +2064,23 @@ function updateFactoryProgress(e) {
   if (!bar) return;
   bar.max = e.total || 1;
   bar.value = e.done;
-  $("#factory-progress-text").textContent = `${e.done} of ${factoryPlural(e.total, "run", "runs")} done, on your evaluation worker. Each run is a real task at the access the agent asks for.`;
+  $("#factory-progress-text").textContent = `${e.done} of ${factoryPlural(e.total, "run", "runs")} done, on your evaluation worker (${factoryRunsPerCase(e)}). Each run is a real task at the access the agent asks for.`;
+}
+
+const FACTORY_RUN_COUNTS = [1, 2, 3, 4, 5];
+
+// Preview the same smallest fraction as Thresholds::requirement_fraction, including
+// rates written to three decimals. The estimate and finished gate give the verdict.
+function factoryRequirementGate(rate) {
+  rate ??= 2 / 3;
+  for (const total of FACTORY_RUN_COUNTS) {
+    const passed = Math.round(rate * total);
+    const fraction = passed / total;
+    if (rate === fraction || rate === Math.round(fraction * 1000) / 1000) {
+      return { minimum: total, share: `${passed} of ${total}` };
+    }
+  }
+  return { minimum: 1, share: factoryPercent(rate) };
 }
 
 function renderFactoryEvaluate() {
@@ -2046,30 +2115,38 @@ function renderFactoryEvaluate() {
   }
   const candidates = agent?.candidates ?? [];
   const leftOut = agent?.left_out ?? [];
-  const reps = (factoryState.draft?.blueprint ?? agent?.blueprint)?.evals?.repetitions ?? 3;
+  const suite = (factoryState.draft?.blueprint ?? agent?.blueprint)?.evals;
+  const reps = suite?.repetitions ?? 3;
+  const gate = factoryRequirementGate(suite?.thresholds?.requirement_pass_rate);
+  const overall = factoryPercent(suite?.thresholds?.pass_rate ?? 0.9);
   const picks = el("div", { class: "share-checks", id: "factory-candidates" },
     ...candidates.map((c, i) => el("label", { class: "check" },
       el("input", { type: "checkbox", value: String(i), checked: true }),
       el("span", { text: factoryRoute(c) }))));
   const repetitions = el("select", { id: "factory-reps", "aria-describedby": "factory-reps-hint" },
-    ...[1, 2, 3, 4, 5].map((n) => el("option", { value: String(n), selected: n === reps || undefined, text: factoryPlural(n, "run", "runs") })));
+    ...FACTORY_RUN_COUNTS.map((n) => el("option", { value: String(n), selected: n === reps || undefined, text: factoryPlural(n, "run", "runs") })));
   const estimate = el("div", { id: "factory-estimate", role: "status" });
   const error = el("p", { class: "form-error", id: "factory-eval-error", role: "alert" });
   const estimateBtn = el("button", { type: "button", class: "btn", id: "factory-estimate-btn" }, "Estimate");
   const run = el("button", { "data-icon": "run", type: "button", class: "btn primary", id: "factory-run", disabled: true }, "Run evaluation");
   estimateBtn.addEventListener("click", () => estimateFactory(estimateBtn, run, estimate, error));
   run.addEventListener("click", () => runFactoryEvaluation(run, error));
-  for (const input of [picks, repetitions]) {
-    input.addEventListener("change", () => {
-      factoryState.estimate = null;
-      run.disabled = true;
-      estimate.replaceChildren();
-    });
-  }
+  const resetEstimate = () => {
+    factoryState.estimate = null;
+    error.textContent = "";
+    run.disabled = true;
+    run.textContent = "Run evaluation";
+    estimate.replaceChildren();
+    if (Number(repetitions.value) < gate.minimum) {
+      estimate.append(el("p", { class: "small warn-text", text: `This is a smoke check and can't be released. Choose at least ${gate.minimum} runs per case for a release.` }));
+    }
+  };
+  for (const input of [picks, repetitions]) input.addEventListener("change", resetEstimate);
+  resetEstimate();
   const last = factoryLastResult();
   panel.replaceChildren(
     ...(last ? [last] : []),
-    el("p", { class: "muted small", text: "Its cases and the built-in attacks run on each model you pick, a few times each, as real tasks of your evaluation worker. The release gate needs 90% of its own runs, 2 of 3 of each requirement's and every attack to pass; a judge of another model family scores rubrics and never decides." }),
+    el("p", { class: "muted small", text: `Your evaluation worker runs each case and built-in attack on each model you pick. The release gate needs at least ${factoryPlural(gate.minimum, "run", "runs")} per case. A model must pass at least ${overall} of the agent's own runs, at least ${gate.share} for each requirement, and every attack. A judge from another model family scores rubrics but never decides.` }),
     el("fieldset", { class: "field" }, el("legend", { text: "Models" }),
       candidates.length ? picks : el("p", { class: "muted small", text: "No model it can be evaluated on here." }),
       ...leftOut.map((l) => el("span", { class: "muted small", text: `Left out: ${factoryRoute(l.candidate)}: ${l.why}` }))),
@@ -2097,20 +2174,24 @@ async function estimateFactory(button, run, box, error) {
   }
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Estimating…");
+  const body = JSON.stringify(factoryEvaluationBody(false));
   try {
     const est = await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
-      method: "POST", body: JSON.stringify(factoryEvaluationBody(false)),
+      method: "POST", body,
     });
+    if (!box.isConnected || body !== JSON.stringify(factoryEvaluationBody(false))) return;
     factoryState.estimate = est;
     box.replaceChildren(el("p", {},
       el("strong", { text: `${factoryPlural(est.runs, "run", "runs")}` }),
       ` (${factoryPlural(est.cases, "case", "cases")}, ${est.adversarial} of them built-in attacks, × ${factoryPlural(est.repetitions, "run", "runs")} × ${factoryPlural(est.candidates, "model", "models")})`,
       est.judge_calls ? `, and ${factoryPlural(est.judge_calls, "score", "scores")} by judges` : "",
       `: about ${factoryPlural(est.minutes, "minute", "minutes")} on ${factoryPlural(est.slots, "task slot", "task slots")} of ${est.worker}. Nothing has run yet.`));
+    if (est.smoke_check) box.append(el("p", { class: "small warn-text", text: est.smoke_check }));
     run.disabled = false;
     run.textContent = `Run ${factoryPlural(est.tasks, "task", "tasks")}`;
     run.focus();
   } catch (err) {
+    if (!box.isConnected || body !== JSON.stringify(factoryEvaluationBody(false))) return;
     error.textContent = err.message;
     button.focus();
   } finally {
@@ -2177,7 +2258,7 @@ async function renderFactoryReports() {
   const body = el("div", { id: "factory-report" });
   pick.addEventListener("change", () => {
     factoryState.reportPicked = true;
-    showFactoryReport(pick.value, body);
+    return showFactoryReport(pick.value, body);
   });
   panel.replaceChildren(el("label", { class: "field" }, el("span", { text: "Evaluation" }), pick), body);
   await showFactoryReport(shown, body);
@@ -2197,15 +2278,17 @@ async function openFactoryReport(id) {
 }
 
 async function showFactoryReport(id, body) {
+  const current = () => body.isConnected && $("#factory-report-pick").value === id;
   let e;
   try {
     e = await api(`/api/factory/evaluations/${encodeURIComponent(id)}`);
   } catch (err) {
-    body.replaceChildren(el("p", { class: "form-error", role: "alert", text: err.message }));
+    if (current()) body.replaceChildren(el("p", { class: "form-error", role: "alert", text: err.message }));
     return;
   }
-  if (!body.isConnected) return;
+  if (!current()) return;
   factoryState.report = e;
+  if (factoryLastEvaluation(factoryState.agent)?.id === e.id) showFactoryOverviewEvaluation();
   const [label, kind] = factoryEvaluationStatus(e);
   const head = el("div", { class: "worker-head" },
     el("span", { class: `tag ${kind}`, text: label }),
@@ -2213,11 +2296,24 @@ async function showFactoryReport(id, body) {
     e.verified === undefined ? null : el("span", { class: `badge evidence ${e.verified ? "verified" : "unverified"}`, text: e.verified ? "Signed, verifies" : "Doesn't verify" }));
   const meta = el("p", { class: "muted small", text: `Started ${stamp(Date.parse(e.started))} by ${e.by}${e.finished ? `, ended ${stamp(Date.parse(e.finished))}` : ""} · ${factoryPlural(e.cases.length, "case", "cases")} (suite ${e.adversarial}) × ${factoryPlural(e.repetitions, "run", "runs")} × ${factoryPlural(e.candidates.length, "model", "models")} · ${e.done} of ${e.total} runs done` });
   const reasons = new Set([e.reason, ...(e.gate?.reasons ?? [])].filter(Boolean));
-  const gate = e.state === "running" || e.state === "evaluating"
-    ? el("p", { text: e.running || e.state === "evaluating" ? "Running: the gate is decided when it ends." : "It stopped before it ended: evaluate it again to go on." })
-    : e.gate.passed
-      ? el("p", {}, el("strong", { text: "Gate passed" }), e.recommended ? `: a release takes ${factoryRoute(e.recommended)}.` : ".")
-      : el("div", {}, el("p", {}, el("strong", { text: "Gate failed:" })), el("ul", {}, ...[...reasons].map((r) => el("li", { text: r }))));
+  const smoke = factorySmokeReason(e);
+  let gate;
+  if (e.state === "running" || e.state === "evaluating") {
+    gate = el("p", { text: e.running || e.state === "evaluating" ? "Running: the gate is decided when it ends." : "It stopped before it ended: evaluate it again to go on." });
+  } else if (e.gate.passed && !smoke) {
+    gate = el("p", {}, el("strong", { text: "Gate passed" }), e.recommended ? `: a release takes ${factoryRoute(e.recommended)}.` : ".");
+  } else {
+    gate = el("div");
+    if (smoke) {
+      reasons.delete(smoke);
+      const { minimum, share } = factoryRequirementGate(e.thresholds?.requirement_pass_rate);
+      gate.append(el("p", {}, el("strong", { text: "Smoke check, can't be released." }),
+        ` The gate needs at least ${minimum} runs per case (${share} per requirement).`));
+    } else {
+      gate.append(el("p", {}, el("strong", { text: "Gate failed:" })));
+    }
+    if (reasons.size) gate.append(el("ul", {}, ...[...reasons].map((r) => el("li", { text: r }))));
+  }
   body.replaceChildren(head, meta, gate, factoryMatrix(e), factoryFailing(e));
 }
 
@@ -2309,7 +2405,8 @@ function onFactoryEvent(msg) {
   if (!msg.agent || msg.agent === factoryState.open) {
     const running = factoryRunning();
     if (running && msg.evaluation === running.id && (msg.state === "evaluating" || msg.state === "running")) {
-      updateFactoryProgress({ done: msg.done ?? running.done, total: msg.total ?? running.total });
+      updateFactoryProgress({ done: msg.done ?? running.done, total: msg.total ?? running.total,
+        repetitions: msg.repetitions ?? running.repetitions });
     } else {
       factoryDetailChanged = true;
     }

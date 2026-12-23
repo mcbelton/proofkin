@@ -686,11 +686,9 @@ fn passed_here(
     build: &str,
     owner_id: &str,
 ) -> Option<Evaluation> {
-    store
-        .evaluations(name)
-        .ok()?
-        .into_iter()
-        .find(|e| e.build == build && evaluated_here(e, owner_id) && e.verify().is_ok())
+    store.evaluations(name).ok()?.into_iter().find(|e| {
+        e.build == build && e.signer_id == owner_id && e.passed_for_release() && e.verify().is_ok()
+    })
 }
 
 /// Who `approver` is, in a note.
@@ -1796,6 +1794,20 @@ pub(crate) mod tests {
         for run in &mut ours.runs {
             run.evidence = None;
         }
+        let mut smoke = ours.clone();
+        smoke.repetitions = 1;
+        smoke.runs.retain(|r| r.repetition == 1);
+        smoke.sign("dana", &dana_key);
+        dana.save_evaluation(&smoke).unwrap();
+        assert!(
+            catalog::to_evaluate(&dana, "fin-analyst")
+                .unwrap()
+                .is_some()
+        );
+        let found = find(&dana, &dana_id, &wanted).unwrap();
+        assert_eq!(found.matches[0].standing, Standing::NeedsEvaluation);
+        assert!(!found.matches[0].evidence.here);
+
         ours.sign("dana", &dana_key);
         dana.save_evaluation(&ours).unwrap();
         assert!(

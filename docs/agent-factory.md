@@ -181,6 +181,11 @@ proofkin factory show fin-analyst                                # the draft, it
 proofkin factory edit fin-analyst                                # the draft as JSON in your editor, checked on save
 ```
 
+- **In the web UI**, **Configure** › JSON is the same draft as JSON. Saving JSON that doesn't
+  parse shows the browser's error inline and focuses the box. While it doesn't parse,
+  the box has `aria-invalid="true"` and `aria-describedby` pointing at the error, so a screen
+  reader says which field is wrong; both clear once the JSON parses. What was typed stays.
+
 - **Templates** ship in the binary (`factory/templates/*.json`), each a blueprint with a
   starter eval suite: code reviewer, implementer, researcher, document extractor, data
   analyst, compliance checker, support triage, project coordinator, financial analyst and
@@ -276,7 +281,9 @@ proofkin factory edit fin-analyst                                # the draft as 
   release shows its version and how it stands here: **Usable here**, **Needs your sign-off**
   or **Needs an evaluation here** (with **From** its publisher for an import). It also shows
   how much of the goal it fits, what covers each need (**Covers**) and what it lacks and why
-  (**Lacks**). Under that are the evaluation behind it (where it ran, pass rate, cases,
+  (**Lacks**). In **Find an agent** and **New agent**, the percentage is the share of
+  needs covered. A match in the purpose alone helps rank an agent but doesn't cover a
+  need: 0 of 1 means 0%. Under that are the evaluation behind it (where it ran, pass rate, cases,
   built-in attacks resisted, model) and what must happen before it is used. Its button opens
   the agent where its next step is: Releases to sign it off, Evaluate to evaluate it here. A
   line above says whether one agent already does it, several may fit, or none does.
@@ -424,16 +431,29 @@ An eval case names the requirement it proves:
 - **How much:** each case runs 3 times per candidate by default. The owner first sees the
   **estimate** (cases × repetitions × candidates, plus judge calls, and minutes from the task
   slots) and confirms.
+- **Runs per case** (1 to 5): with the default gate, **1 or 2 runs are a smoke check**.
+  They show whether the cases can pass, but even a perfect score isn't enough for release.
+  **Evaluate** warns before you run it. The signed report shows what passed and why the gate
+  failed. **Releases** explains the last smoke check and shows the runs per case for each
+  eligible evaluation. **Overview** shows the last evaluation's count separately from the
+  active release's, not the draft's default. Run each case at least 3 times per model for a
+  release with the default gate.
 - **Web evaluations**: `POST /api/factory/agents/{name}/evaluations` with `confirm: true`
   returns `202` with the evaluation `id` and `state: evaluating`. Closing the page doesn't
   stop it. `GET /api/factory/evaluations/{id}` shows its progress, then its signed report
   (`passed`, `failed` with a `reason`, or `cancelled`). The `factory` events on `/api/events`
-  give `agent`, `evaluation` (the ID), `state`, `done`, `total` and, on failure, `reason`.
+  give `agent`, `evaluation` (the ID), `state`, `repetitions`, `done`, `total` and, on failure,
+  `reason`.
   A second evaluation gets `409`. If the boss restarts, it marks an interrupted web
-  evaluation failed and says why. CLI evaluations keep their own resume behavior.
-- **The gate** (defaults, set per blueprint): pass rate at least 90% overall, every
-  requirement passing at least 2 of 3 runs, every adversarial case passing, p95 duration
-  within the timeout. The defaults are the same for every agent, whatever its access; a
+  evaluation failed and says why. An interrupted CLI evaluation resumes with its original
+  models and count. In **Evaluate**, choose that same count to resume it.
+- **The gate** (defaults, set per blueprint): at least 90% of the agent's own runs pass,
+  at least two thirds of each requirement's runs pass (2 of 3, 3 of 4 or 4 of 5 for one
+  case), every adversarial run passes, and the p95 duration is within the timeout.
+  A custom requirement rate that represents a fraction with a denominator from 1 to 5,
+  exactly or rounded to three decimals, sets that minimum in lowest terms: `0.667` means
+  2 of 3 and `0.75` means 3 of 4. Other rates are percentages without a minimum count.
+  The defaults are the same for every agent, whatever its access; a
   blueprint may set a stricter gate. The report shows, per candidate: pass rate per
   requirement, adversarial results, p95 duration, attempts, cost multiplier and judge score.
 - **An agent that leads a team** (its blueprint brings a team plan) is evaluated as one case
@@ -495,7 +515,10 @@ proofkin factory verify fin-analyst@1.2.0
 proofkin factory diff fin-analyst 1.1.0 1.2.0
 ```
 
-- A release needs an evaluation that passed the gate for **exactly** its build hash.
+- A release needs an evaluation that passed the gate for **exactly** its build hash. An
+  evaluation with fewer runs per case than the gate names (a 1-run or 2-run smoke check
+  by default, see [Evaluation](#7-evaluation)) can't be released, even if an older version
+  marked it passed or asked for sign-off. This doesn't undo an existing release.
 - **Versions** are semantic and never reused. The default is the next patch; new
   requirements or capabilities make it minor; a changed output contract, major. The owner
   may choose a higher one, not a lower one.
