@@ -154,9 +154,10 @@ const INBOX = "/api/inbox?limit=50";
   await load();
   // The Inbox reads only while its page shows (#3523), and the stand-in's lists only while
   // its card is in view (#3182). Show the Inbox beside Settings › Stand-in to read both.
+  // The card is on the page only once Settings is first opened (#3595).
   await settle();
-  page("standinCard().listInView = true");
   navigate("#settings/standin");
+  page("standinCard().listInView = true");
   $("#inbox-page").hidden = false;
   await page("readsShown()");
   await settle();
