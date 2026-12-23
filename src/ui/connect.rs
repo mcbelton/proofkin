@@ -937,9 +937,10 @@ async fn factory_draft(s: &AppState, args: &Value) -> Result<Value, String> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let (code, answer) = super::factory::new_draft(s, body, BY_AGENT)
-        .await
-        .map_err(api_error)?;
+    let (code, answer) =
+        super::factory::new_draft(s, body, super::factory::DraftFor::Mcp(BY_AGENT))
+            .await
+            .map_err(api_error)?;
     if code == axum::http::StatusCode::CREATED {
         s.system(
             "info",
@@ -967,9 +968,8 @@ async fn factory_start(s: &AppState, args: &Value) -> Result<Value, String> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    let (_, value) = super::factory::evaluate(s, &name, body, BY_AGENT)
-        .await
-        .map_err(api_error)?;
+    let (_, value) =
+        super::factory::evaluate(s, &name, body, BY_AGENT, false).map_err(api_error)?;
     Ok(value)
 }
 

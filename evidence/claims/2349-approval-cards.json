@@ -3,7 +3,7 @@
     {
       "id": "UI-APPROVAL-ANSWERS-WAIT-2349",
       "area": "web ui",
-      "claim": "Answering a request for approval from the page (issue #2349), a lead's (POST /api/develop/approvals/{id}) or a peer's (POST /api/approvals/{id}), has the 10-minute limit of requests known to be slow, not 15 s: rejecting a lead's request, or answering a peer's, reaches it, and the agent answers in a task of its own however long that takes. The page still waits a minute on, never cancelling the request, and gets the agent's answer; past 10 minutes it is cancelled and says the browser is waiting for a free connection, as any slow request.",
+      "claim": "Answering a request for approval from the page (issue #2349), a lead's (POST /api/develop/approvals/{id}) or a peer's (POST /api/approvals/{id}), has the 10-minute limit of requests known to be slow, not 15 s: rejecting a lead's request, or answering a peer's, reaches it, and the agent answers in a task of its own however long that takes. The page still waits a minute on, never cancelling the request, and gets the agent's answer; at 10 minutes it cancels the request and says the request took longer than 10 minutes.",
       "tests": [
         "ui::answering_a_request_for_approval_waits_past_15_s_for_the_agents_answer"
       ]

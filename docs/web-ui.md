@@ -148,11 +148,12 @@ lists are drawn a page at a time:
 - **The Lead conversation** draws the 20 messages it read, and **Show earlier** reads the
   next 20.
 
-**A button stays busy, or says the browser is waiting for a free connection**
-([#2020](https://github.com/mcbelton/proofkin/issues/2020)):
+**A button stays busy, or says the request took too long**
+([#2020](https://github.com/mcbelton/proofkin/issues/2020),
+[#3496](https://github.com/mcbelton/proofkin/issues/3496)):
 
-- **Why.** All of a browser's tabs share 6 connections to the agent whose web UI they show,
-  such as the boss, with any other page open on the same address. A request that finds none
+- **Why.** The page can't tell whether the agent is still working or the browser hasn't sent
+  the request yet. All tabs share 6 connections to the same address. A request that finds none
   free waits in the browser, and its button stays busy (*Saving…*) until one is.
 - **A shown tab holds one stream, a hidden tab none.** A shown tab of the web UI keeps one
   live stream open, `GET /api/events`, which carries the private chat's messages too. When the
@@ -163,16 +164,21 @@ lists are drawn a page at a time:
   ([Changes drive the updates](#changes-drive-the-updates-not-a-timer)). A tab opened in the
   background opens its stream once it's shown, and a stream that reconnects after an error
   catches up the same way.
-- **A change with no answer in about 15 s**, such as a save, is cancelled, so the browser never
-  sends it later, and its button comes back with **The browser is waiting for a free connection
-  to Proofkin; close other Proofkin tabs and try again.** Changes known to take longer wait up to
-  10 minutes before they say so: a model drafts, checks or answers, the agent reaches GitHub,
-  Git, Microsoft 365, a tunnel or a peer, it resumes a run (which waits up to 10 s for peers to
-  reconnect, then checks the plan), or the request uploads images. Trying a folder's checks
+- **A change with no answer in about 15 s**, such as a save, gets its button back and says
+  **The request took longer than 15 seconds. Check the result before trying again.**
+  Changes known to take longer wait up to 10 minutes: a model drafts, checks or answers,
+  the agent reaches GitHub, Git, Microsoft 365, a tunnel or a peer, it resumes a run (which
+  waits up to 10 s for peers to reconnect, then checks the plan), or the request uploads
+  images. Trying a folder's checks
   waits as long as the checks run. Until then their buttons stay busy. The page's own reads,
   such as its state and health, have no limit: a busy agent may take longer than 15 s to answer
   them, and the page waits for it.
-- **What to do.** Close the other Proofkin tabs or windows you don't need, then try again.
+- **What to do.** The page cancels the request, but the agent may already have received it.
+  For example, if you see **The draft took longer than 10 minutes**, check the factory's
+  agent list before creating the same draft again.
+- **Agent factory** ([#3496](https://github.com/mcbelton/proofkin/issues/3496)): the page
+  waits for the boss to accept a [background job](agent-factory.md#2-templates-and-drafts),
+  not for the model to finish, so the message names only that wait.
 
 To sign out every tab, run `proofkin open --sign-out --profile me`, even if the agent
 is stopped. It says how many sign-ins it forgot. Removing the profile's

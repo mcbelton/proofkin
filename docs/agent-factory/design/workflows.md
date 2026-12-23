@@ -21,6 +21,10 @@ sequenceDiagram
   UI->>F: createDraft(description, template, name)
   F->>T: The template's blueprint and starter evals
   F->>V: The catalog it may use (skills, topics, folders, MCP names, models)
+  opt Web UI
+    F->>S: Reserve the name as drafting
+    F-->>UI: 202 with name and state
+  end
   loop at most 3 tries
     F->>M: Write a blueprint (schema, catalog, template, description, problems so far)
     M-->>F: A blueprint in a fenced JSON block
@@ -28,6 +32,10 @@ sequenceDiagram
     V-->>F: Problems with fixes, or none
   end
   F->>S: Save the draft with its provenance (model, effort, template, description hash)
+  opt Web UI
+    F-->>UI: factory event (ready, or failed with reason on error)
+    UI->>F: getDraft(name)
+  end
   F-->>UI: The draft and any problems left
   UI-->>O: Edit it as a form, fix what is left
 ```
@@ -71,6 +79,7 @@ sequenceDiagram
   B-->>F: Build hash, agent file, skills, suite with adversarial cases
   F-->>O: Estimate (cases, repetitions, candidates, tasks, minutes)
   O->>F: startEvaluation(confirm=true)
+  F-->>O: 202 evaluating, evaluation ID
   loop each candidate, case and repetition, within the worker's task slots
     R->>W: Task with the build's instructions and the case, over iroh
     W->>P: The task, at the blueprint's access, sandboxed
@@ -197,9 +206,12 @@ sequenceDiagram
   participant R as Eval runner
   participant F as Factory releases
   O->>I: proposeImprovement(cases, note)
+  I-->>O: 202 improving, agent name
   I->>M: Blueprint, failing cases with outputs (redacted), failed task outcomes, the note
   M-->>I: A new draft version
   I->>R: Evaluate it on the suite plus regression cases from the failures
+  I-->>O: factory event, ready with proposal and evaluation IDs
+  O->>I: getImprovement
   R-->>I: Report
   I-->>O: The diff and the report, side by side with the active release
   O->>F: Release it, or discard it

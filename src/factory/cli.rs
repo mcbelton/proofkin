@@ -1052,6 +1052,10 @@ async fn improve(
 ) -> Result<()> {
     let store = FactoryStore::of(profile);
     let material = improve::material(profile, name, cases, note, &[])?;
+    // Asked again when it is kept: this spares the model's work.
+    if let Some(state) = store.state(name)? {
+        state.check_not_improving()?;
+    }
     let catalog = Catalog::of(profile)?.without(name);
     let provider = match using {
         Some(provider) if catalog.providers.contains(&provider) => provider,

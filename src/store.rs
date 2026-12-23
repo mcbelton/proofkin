@@ -78,6 +78,15 @@ impl FileLock {
     /// Waits up to 10 s for the lock on `target`; a lock older than 30 s was left
     /// behind by a crash and is taken over.
     pub fn acquire(target: &Path) -> Result<Self> {
+        Self::acquire_with_wait(target, Duration::from_secs(10))
+    }
+
+    /// A one-time startup recovery must be able to outwait the crashed process's lock.
+    pub(crate) fn acquire_for_recovery(target: &Path) -> Result<Self> {
+        Self::acquire_with_wait(target, STALE + Duration::from_secs(1))
+    }
+
+    fn acquire_with_wait(target: &Path, wait: Duration) -> Result<Self> {
         let mut name = target.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
         let path = target.with_file_name(name);
@@ -88,7 +97,7 @@ impl FileLock {
         // handle has it open) can't be created again until it is gone, and says access
         // denied meanwhile; wait that out briefly, as for a held lock.
         let mut denied = 0;
-        for _ in 0..200 {
+        for _ in 0..wait.as_millis() / 50 {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

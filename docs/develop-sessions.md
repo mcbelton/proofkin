@@ -199,7 +199,7 @@ when the waiting list changes.
 
 Answering a request from the page has the 10-minute limit of requests known to be slow, not
 the 15 seconds of an ordinary one: the page still waits a minute on without cancelling it, and
-past 10 minutes it says the browser is waiting for a free connection.
+at 10 minutes it stops waiting and says **The request took longer than 10 minutes.**
 
 ## Pull requests a message names
 

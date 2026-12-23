@@ -666,6 +666,18 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // The agent factory's releases waiting for sign-offs, deployments for their canary, and
     // watched agents for their failures.
     if profile.config.owner.is_none() {
+        if let Err(e) = proofkin::factory::FactoryStore::of(&profile)
+            .recover_drafts(|name, reason| eprintln!("agent factory: {name}: {reason}"))
+        {
+            eprintln!("could not recover factory drafts: {e:#}");
+        }
+        if let Err(e) = proofkin::factory::FactoryStore::of(&profile).recover_web_work(
+            &profile,
+            |name, status| eprintln!("agent factory: {name}: {status:?}"),
+            |e| eprintln!("agent factory: {}: {}", e.id, e.state),
+        ) {
+            eprintln!("could not recover factory work: {e:#}");
+        }
         let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|name: &str| {
             println!("agent factory: {name} changed (proofkin factory show {name})")
         });

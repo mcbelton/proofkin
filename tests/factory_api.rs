@@ -265,6 +265,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         ("PUT", "/api/factory/agents/ask/budgets"),
         ("PUT", "/api/factory/agents/ask/watch"),
         ("POST", "/api/factory/agents/ask/improvements"),
+        ("GET", "/api/factory/agents/ask/improvements"),
         ("POST", "/api/factory/agents/ask/proposals/pr-1/decline"),
         ("PUT", "/api/factory/agents/ask/publication"),
         ("GET", "/api/factory/catalog"),
@@ -280,9 +281,29 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         drafts,
         drafts,
         json!({ "template": "researcher", "name": "ask" }),
-        201,
+        202,
     )
     .await;
+    tokio::time::timeout(wait(), async {
+        loop {
+            let draft = ui
+                .call(
+                    "GET",
+                    "/api/factory/drafts/ask",
+                    "/api/factory/drafts/{name}",
+                    Value::Null,
+                    200,
+                )
+                .await;
+            if draft["state"] != "drafting" {
+                assert_eq!(draft["state"], "ready", "{draft}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the template draft is ready");
     let releases = "/api/factory/agents/{name}/releases";
     let first = evaluated(&boss, &key, 1);
     let report = ui
@@ -852,7 +873,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
     .unwrap();
     better["instructions"] = json!("Research it, and cite every source with its link.");
     *proposer.answer.lock().unwrap() = format!("```json\n{better:#}\n```");
-    let proposed = ui
+    let started = ui
         .call(
             "POST",
             "/api/factory/agents/ask/improvements",
@@ -861,8 +882,38 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
             202,
         )
         .await;
+    assert_eq!(started, json!({ "name": "ask", "state": "improving" }));
+    let proposed = tokio::time::timeout(wait(), async {
+        loop {
+            let result = ui
+                .call(
+                    "GET",
+                    "/api/factory/agents/ask/improvements",
+                    improvements,
+                    Value::Null,
+                    200,
+                )
+                .await;
+            if result["state"] != "improving" {
+                assert_eq!(result["state"], "ready", "{result}");
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the improvement is ready");
+    let improved = ui
+        .call(
+            "GET",
+            "/api/factory/drafts/ask",
+            "/api/factory/drafts/{name}",
+            Value::Null,
+            200,
+        )
+        .await;
     assert_eq!(
-        proposed["blueprint"]["instructions"],
+        improved["blueprint"]["instructions"],
         "Research it, and cite every source with its link."
     );
     assert_eq!(proposed["proposal"]["basis"], "release 1.0.0");
@@ -1133,6 +1184,14 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         "{refused}"
     );
     publisher.tamper.store(false, Ordering::SeqCst);
+    // A pending web draft reserves its name. A failed one must not hide a later import.
+    let status = FactoryStore::of(&boss)
+        .draft_path("notes")
+        .with_extension("status");
+    std::fs::write(&status, r#"{"state":"drafting"}"#).unwrap();
+    let busy = ui.call("POST", imports, imports, body.clone(), 409).await;
+    assert!(busy["error"].as_str().unwrap().contains("already drafting"));
+    std::fs::write(&status, r#"{"state":"failed","reason":"model stopped"}"#).unwrap();
     let imported = ui.call("POST", imports, imports, body, 201).await;
     assert_eq!(
         imported,

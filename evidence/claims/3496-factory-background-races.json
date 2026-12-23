@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "FAC-BACKGROUND-RESERVED-3496",
+      "area": "agent-factory",
+      "claim": "An agent's name and draft belong to the background job that reserved them. An import checks its name again under the agent's lock before it keeps anything, so one that a draft overtook is refused and leaves no build, fixture or bundle. While the web UI improves an agent, an edit, a declined proposal and an improvement from the CLI are refused and change nothing, and an improvement isn't started from a draft that changed since it was read (issue #3496).",
+      "tests": [
+        "lib::factory::catalog::an_import_leaves_a_name_that_a_draft_took_while_it_was_staged",
+        "lib::factory::improve::only_the_reserved_improvement_changes_the_draft_while_it_runs",
+        "lib::factory::improve::an_improvement_isnt_reserved_once_the_draft_it_read_changed"
+      ]
+    },
+    {
+      "id": "FAC-BACKGROUND-ENDS-3496",
+      "area": "agent-factory",
+      "claim": "Background factory work always ends. The result of a draft or an improvement that can't be saved at once is kept, saved when it can be and then published. An evaluation whose report can't be saved publishes its failure and releases its agent. After a restart, recovery removes the interrupted evaluation's folder before it clears the agent's marker, so a cleanup that fails is tried again, and it makes the release of an import whose evaluation had passed (issue #3496).",
+      "tests": [
+        "ui::a_factory_result_that_cant_be_saved_at_once_is_saved_and_published_later",
+        "ui::a_factory_evaluation_whose_report_cant_be_saved_releases_its_agent",
+        "lib::factory::catalog::recovery_cleans_up_then_releases_the_import_whose_evaluation_passed"
+      ]
+    },
+    {
+      "id": "FAC-BACKGROUND-DISMISS-3496",
+      "area": "agent-factory",
+      "claim": "The owner can dismiss a failed draft from the Agent factory list, or with proofkin factory delete: its status and what the attempt left go at once and its name is free. A draft being written is refused, and a real draft of that name is never removed this way. A canary's progress doesn't reset what the owner chose under Evaluate, and a read of the list that a newer one overtakes leaves the catch-up of the open agent to that one (issue #3496).",
+      "tests": [
+        "lib::factory::store::a_failed_draft_is_dismissed_or_deleted_but_not_one_being_written",
+        "ui::a_failed_factory_draft_keeps_and_publishes_the_model_error_and_can_be_retried",
+        "ui::the_factory_list_opens_each_agent_with_one_button_and_says_what_needs_attention"
+      ]
+    }
+  ]
+}

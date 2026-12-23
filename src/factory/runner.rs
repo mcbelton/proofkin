@@ -397,6 +397,14 @@ pub struct Setup {
 /// fixtures from the agent's fixtures folder and the attack files, a git repository when
 /// the agent edits), and its record, saved. The caller holds the evaluation lock.
 pub fn prepare(store: &FactoryStore, request: Request<'_>) -> Result<Setup> {
+    let evaluation = journal(store, &request)?;
+    let share = folder(store, &evaluation, request.blueprint, request.folders)?;
+    store.save_evaluation(&evaluation)?;
+    Ok(Setup { evaluation, share })
+}
+
+/// Build the initial record without preparing the workspace or starting the worker.
+pub(crate) fn journal(store: &FactoryStore, request: &Request<'_>) -> Result<Evaluation> {
     let bp = request.blueprint;
     if request.build.agent != bp.name {
         bail!(
@@ -430,17 +438,17 @@ pub fn prepare(store: &FactoryStore, request: Request<'_>) -> Result<Setup> {
             }
         }
     }
-    let evaluation = Evaluation {
+    Ok(Evaluation {
         id,
         agent: bp.name.clone(),
         build: request.build.hash.clone(),
         state: EvalState::Running,
         started: timestamp(now),
         finished: None,
-        by: request.by,
-        worker: request.worker,
+        by: request.by.clone(),
+        worker: request.worker.clone(),
         worker_id: request.worker_id.to_string(),
-        candidates: request.candidates,
+        candidates: request.candidates.clone(),
         repetitions: request.repetitions,
         adversarial: adversarial::VERSION.into(),
         seeds,
@@ -456,10 +464,7 @@ pub fn prepare(store: &FactoryStore, request: Request<'_>) -> Result<Setup> {
         signer: String::new(),
         signer_id: String::new(),
         signature: String::new(),
-    };
-    let share = folder(store, &evaluation, bp, request.folders)?;
-    store.save_evaluation(&evaluation)?;
-    Ok(Setup { evaluation, share })
+    })
 }
 
 /// What a deployment's canary (or drift watch) is of, and where it runs.
@@ -888,6 +893,30 @@ pub fn install(worker: &Profile, share: &Share) -> Result<()> {
         Ok(())
     })?;
     Ok(())
+}
+
+/// Leave the shared workspace alone if a CLI evaluation or canary has since used it.
+pub(crate) fn clean_interrupted(
+    store: &FactoryStore,
+    owner: &Profile,
+    evaluation: &Evaluation,
+) -> Result<()> {
+    match std::fs::read_to_string(store.evaluation_dir().join(FOR)) {
+        Ok(id) if id.trim() != evaluation.id => return Ok(()),
+        Ok(_) => {}
+        // It was being made or cleaned, so nothing works in it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("reading whose evaluation folder it is"),
+    }
+    // A deleted worker took its shares with it.
+    let name = worker_name(&owner.name);
+    let worker = match owner.dir.parent() {
+        Some(root) if root.join(&name).join("profile.json").is_file() => {
+            Some(crate::workers::worker_of(owner, &name)?)
+        }
+        _ => None,
+    };
+    clean(store, worker.as_ref())
 }
 
 /// Once an evaluation ended: its folder goes, with the attack files, and `worker` shares it
@@ -1332,6 +1361,31 @@ impl Runner {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// An interrupted evaluation must not pass on a partial set of results.
+pub(crate) fn fail(
+    store: &FactoryStore,
+    id: &str,
+    why: &str,
+    signer: &str,
+    key: &SecretKey,
+) -> Result<Evaluation> {
+    let mut evaluation = store
+        .evaluation(id)?
+        .ok_or_else(|| anyhow!("there is no evaluation {id}"))?;
+    if evaluation.state == EvalState::Running {
+        let why = evaluation.seeds.redact(&crate::redact::redact(why).0);
+        evaluation.finish(&[], Some(why.clone()));
+        evaluation.state = EvalState::Failed;
+        evaluation.gate.reasons = vec![why.clone()];
+        for result in &mut evaluation.results {
+            result.gate.reasons = vec![why.clone()];
+        }
+        evaluation.sign(signer, key);
+        store.save_evaluation(&evaluation)?;
+    }
+    Ok(evaluation)
 }
 
 /// Ends evaluation `id` of `store`'s, which its host stopped (dropping [`Runner::run`]'s

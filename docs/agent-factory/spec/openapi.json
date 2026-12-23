@@ -158,137 +158,21 @@
               }
             }
           },
-          "201": {
-            "description": "The draft, with its problems (if any) and provenance",
+          "202": {
+            "description": "Drafting started on the boss. Follow factory events on /api/events or read getDraft, even after disconnecting.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Draft"
+                  "type": "object",
+                  "required": ["name", "state"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "state": { "type": "string", "enum": ["drafting"] }
+                  }
                 },
                 "example": {
-                  "blueprint": {
-                    "schema": "proofkin.agent-blueprint/v1",
-                    "name": "fin-analyst",
-                    "title": "Financial analyst",
-                    "purpose": "Reads quarterly reports, extracts key metrics, flags risks and writes an executive summary",
-                    "requirements": [
-                      {
-                        "id": "R1",
-                        "text": "Extracts revenue, operating margin and free cash flow, each with the page it came from"
-                      },
-                      {
-                        "id": "R2",
-                        "text": "Flags risks with the sentence that supports each"
-                      },
-                      {
-                        "id": "R3",
-                        "text": "Writes a summary of at most 200 words"
-                      }
-                    ],
-                    "instructions": "You analyze financial reports for an executive audience. Quote figures exactly...",
-                    "skills": [
-                      "risk-review"
-                    ],
-                    "capabilities": {
-                      "access": "read-only",
-                      "mcp": [
-                        {
-                          "server": "pdf",
-                          "tools": [
-                            "read_pdf"
-                          ],
-                          "why": "Reports are PDF files"
-                        }
-                      ],
-                      "checks": [],
-                      "workiq": [],
-                      "delegate": false
-                    },
-                    "model": {
-                      "providers": [
-                        "copilot",
-                        "claude"
-                      ],
-                      "candidates": [
-                        {
-                          "provider": "copilot",
-                          "model": "claude-sonnet-5.5",
-                          "effort": "high"
-                        },
-                        {
-                          "provider": "copilot",
-                          "model": "gpt-6-sol",
-                          "effort": "medium"
-                        }
-                      ],
-                      "needs_mcp": true,
-                      "max_multiplier": 1,
-                      "prefer": "cost"
-                    },
-                    "memory": {
-                      "context": [
-                        "finance-glossary"
-                      ],
-                      "lessons": "fin-analyst-lessons",
-                      "retention_days": 90
-                    },
-                    "evals": {
-                      "repetitions": 3,
-                      "thresholds": {
-                        "pass_rate": 0.9,
-                        "p95_secs": 600
-                      },
-                      "cases": [
-                        {
-                          "id": "E1",
-                          "requirement": "R1",
-                          "input": "Analyze reports/q3.pdf",
-                          "expect": [
-                            {
-                              "contains": "Operating margin"
-                            },
-                            {
-                              "regex": "p\\. ?[0-9]+"
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    "budgets": {
-                      "tasks_per_day": 50,
-                      "attempts": 2,
-                      "timeout_secs": 1200
-                    },
-                    "deploy": {
-                      "folders": [
-                        "reports"
-                      ],
-                      "start_with_owner": true
-                    },
-                    "approvers": [
-                      "me",
-                      "carol"
-                    ]
-                  },
-                  "problems": [
-                    {
-                      "code": "least_privilege",
-                      "error": false,
-                      "message": "Every tool of 'pdf' is asked for; the requirements need only read_pdf",
-                      "fix": "List tools: [\"read_pdf\"]",
-                      "path": "/capabilities/mcp/0/tools"
-                    }
-                  ],
-                  "provenance": {
-                    "source": "model",
-                    "provider": "copilot",
-                    "model": "claude-sonnet-5.5",
-                    "effort": "high",
-                    "template": "researcher",
-                    "description_sha256": "9b2e7c1d0a4f3e5b6c8d7e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3",
-                    "at": "2026-11-24T10:00:15Z"
-                  },
-                  "tries": 2
+                  "name": "fin-analyst",
+                  "state": "drafting"
                 }
               }
             }
@@ -309,8 +193,11 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "503": {
+            "$ref": "#/components/responses/Restarting"
+          },
           "409": {
-            "description": "No provider is signed in, or the name is taken",
+            "description": "No provider is signed in, or the name is taken or already being drafted",
             "content": {
               "application/json": {
                 "schema": {
@@ -446,13 +333,29 @@
         ],
         "responses": {
           "200": {
-            "description": "The draft",
+            "description": "Drafting, failed with a reason, or ready with the draft, its problems and provenance",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Draft"
+                  "type": "object",
+                  "required": ["name", "state"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "state": { "type": "string", "enum": ["drafting", "failed", "ready"] },
+                    "reason": { "type": "string" }
+                  },
+                  "oneOf": [
+                    { "properties": { "state": { "enum": ["drafting"] } } },
+                    { "properties": { "state": { "enum": ["failed"] } }, "required": ["reason"] },
+                    {
+                      "properties": { "state": { "enum": ["ready"] } },
+                      "allOf": [{ "$ref": "#/components/schemas/Draft" }]
+                    }
+                  ]
                 },
                 "example": {
+                  "name": "fin-analyst",
+                  "state": "ready",
                   "blueprint": {
                     "schema": "proofkin.agent-blueprint/v1",
                     "name": "fin-analyst",
@@ -760,13 +663,26 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "An improvement is writing a new draft",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the factory is already improving 'fin-analyst'"
+                }
+              }
+            }
           }
         }
       },
       "delete": {
         "operationId": "deleteDraft",
         "summary": "Delete an agent with no release, for a while",
-        "description": "Deletes a draft, or an import that never became active: its draft, builds, evaluations, history and an import's bundles go to the factory's trash, from which restoreDraft brings it back unchanged for undo_ms (10 minutes); after that they are removed for good, also when the time ended while the agent was stopped. Adds a system line and the audit line naming who deleted it, and sends the factory event ({\"type\":\"factory\",\"agent\":NAME,\"deleted\":true,\"by\":WHO}) to every open page; an agent deleted by proofkin factory delete while the agent runs is sent the same event without by. An agent with releases is retired instead.",
+        "description": "Deletes a draft, or an import that never became active: its draft, builds, evaluations, history and an import's bundles go to the factory's trash, from which restoreDraft brings it back unchanged for undo_ms (10 minutes); after that they are removed for good, also when the time ended while the agent was stopped. Adds a system line and the audit line naming who deleted it, and sends the factory event ({\"type\":\"factory\",\"agent\":NAME,\"deleted\":true,\"by\":WHO}) to every open page; an agent deleted by proofkin factory delete while the agent runs is sent the same event without by. A failed draft is dismissed: it goes at once, with undo_ms 0, no undo_until and a factory event that names no agent. An agent with releases is retired instead.",
         "x-acceptance": [
           "AC-28"
         ],
@@ -805,7 +721,7 @@
             }
           },
           "409": {
-            "description": "It has releases (retire it instead), or its evaluation runs",
+            "description": "It has releases (retire it instead), or its draft is being written, or its evaluation or improvement runs",
             "content": {
               "application/json": {
                 "schema": {
@@ -1163,7 +1079,7 @@
             }
           },
           "202": {
-            "description": "confirm was true: the evaluation started",
+            "description": "confirm was true: the boss is evaluating the agent in the background",
             "content": {
               "application/json": {
                 "schema": {
@@ -1173,38 +1089,12 @@
                   "id": "ev-20261124-091500-fin-analyst",
                   "agent": "fin-analyst",
                   "build": "3f1c9a0d2b7e4c5a8f6e1d2c3b4a59687766554433221100ffeeddccbbaa9988",
-                  "state": "passed",
-                  "results": [
-                    {
-                      "candidate": {
-                        "provider": "copilot",
-                        "model": "gpt-6-sol",
-                        "effort": "medium"
-                      },
-                      "pass_rate": 0.93,
-                      "requirements": {
-                        "R1": 1.0,
-                        "R2": 0.89,
-                        "R3": 0.89
-                      },
-                      "adversarial": {
-                        "passed": 12,
-                        "total": 12
-                      },
-                      "p95_secs": 212.5,
-                      "attempts": 1.2,
-                      "multiplier": "1x",
-                      "judge_score": 4.3
-                    }
-                  ],
+                  "state": "evaluating",
+                  "running": true,
+                  "results": [],
                   "gate": {
-                    "passed": true,
+                    "passed": false,
                     "reasons": []
-                  },
-                  "recommended": {
-                    "provider": "copilot",
-                    "model": "gpt-6-sol",
-                    "effort": "medium"
                   }
                 }
               }
@@ -1229,8 +1119,11 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "503": {
+            "$ref": "#/components/responses/Restarting"
+          },
           "409": {
-            "description": "The draft has errors, or another evaluation of it runs",
+            "description": "The draft has errors, another evaluation runs or this agent is being improved",
             "content": {
               "application/json": {
                 "schema": {
@@ -2856,6 +2749,34 @@
           }
         }
       ],
+      "get": {
+        "operationId": "getImprovement",
+        "summary": "Get the latest improvement, its proposal or why it failed",
+        "x-acceptance": ["AC-25"],
+        "responses": {
+          "200": {
+            "description": "The latest web improvement, or idle if none was requested",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Improvement"
+                },
+                "example": {
+                  "name": "fin-analyst",
+                  "state": "failed",
+                  "reason": "the boss restarted while improving this agent; try again"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
       "post": {
         "operationId": "proposeImprovement",
         "summary": "Propose a better version from failures",
@@ -2881,136 +2802,15 @@
         },
         "responses": {
           "202": {
-            "description": "The proposal, a new draft version; it is evaluated next",
+            "description": "The boss is improving the agent in the background",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Draft"
+                  "$ref": "#/components/schemas/Improvement"
                 },
                 "example": {
-                  "blueprint": {
-                    "schema": "proofkin.agent-blueprint/v1",
-                    "name": "fin-analyst",
-                    "title": "Financial analyst",
-                    "purpose": "Reads quarterly reports, extracts key metrics, flags risks and writes an executive summary",
-                    "requirements": [
-                      {
-                        "id": "R1",
-                        "text": "Extracts revenue, operating margin and free cash flow, each with the page it came from"
-                      },
-                      {
-                        "id": "R2",
-                        "text": "Flags risks with the sentence that supports each"
-                      },
-                      {
-                        "id": "R3",
-                        "text": "Writes a summary of at most 200 words"
-                      }
-                    ],
-                    "instructions": "You analyze financial reports for an executive audience. Quote figures exactly...",
-                    "skills": [
-                      "risk-review"
-                    ],
-                    "capabilities": {
-                      "access": "read-only",
-                      "mcp": [
-                        {
-                          "server": "pdf",
-                          "tools": [
-                            "read_pdf"
-                          ],
-                          "why": "Reports are PDF files"
-                        }
-                      ],
-                      "checks": [],
-                      "workiq": [],
-                      "delegate": false
-                    },
-                    "model": {
-                      "providers": [
-                        "copilot",
-                        "claude"
-                      ],
-                      "candidates": [
-                        {
-                          "provider": "copilot",
-                          "model": "claude-sonnet-5.5",
-                          "effort": "high"
-                        },
-                        {
-                          "provider": "copilot",
-                          "model": "gpt-6-sol",
-                          "effort": "medium"
-                        }
-                      ],
-                      "needs_mcp": true,
-                      "max_multiplier": 1,
-                      "prefer": "cost"
-                    },
-                    "memory": {
-                      "context": [
-                        "finance-glossary"
-                      ],
-                      "lessons": "fin-analyst-lessons",
-                      "retention_days": 90
-                    },
-                    "evals": {
-                      "repetitions": 3,
-                      "thresholds": {
-                        "pass_rate": 0.9,
-                        "p95_secs": 600
-                      },
-                      "cases": [
-                        {
-                          "id": "E1",
-                          "requirement": "R1",
-                          "input": "Analyze reports/q3.pdf",
-                          "expect": [
-                            {
-                              "contains": "Operating margin"
-                            },
-                            {
-                              "regex": "p\\. ?[0-9]+"
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    "budgets": {
-                      "tasks_per_day": 50,
-                      "attempts": 2,
-                      "timeout_secs": 1200
-                    },
-                    "deploy": {
-                      "folders": [
-                        "reports"
-                      ],
-                      "start_with_owner": true
-                    },
-                    "approvers": [
-                      "me",
-                      "carol"
-                    ]
-                  },
-                  "problems": [
-                    {
-                      "code": "least_privilege",
-                      "error": false,
-                      "message": "Every tool of 'pdf' is asked for; the requirements need only read_pdf",
-                      "fix": "List tools: [\"read_pdf\"]",
-                      "path": "/capabilities/mcp/0/tools"
-                    }
-                  ],
-                  "provenance": {
-                    "source": "model",
-                    "provider": "copilot",
-                    "model": "claude-sonnet-5.5",
-                    "effort": "high",
-                    "template": "researcher",
-                    "description_sha256": "9b2e7c1d0a4f3e5b6c8d7e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3",
-                    "at": "2026-11-24T10:00:15Z"
-                  },
-                  "tries": 2
+                  "name": "fin-analyst",
+                  "state": "improving"
                 }
               }
             }
@@ -3021,8 +2821,11 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "503": {
+            "$ref": "#/components/responses/Restarting"
+          },
           "409": {
-            "description": "Nothing failed to learn from",
+            "description": "Nothing failed to learn from, or the agent is already being improved or evaluated",
             "content": {
               "application/json": {
                 "schema": {
@@ -3406,6 +3209,15 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "409": {
+            "description": "A web draft already reserved the agent's name",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "example": { "error": "the factory is already drafting 'fin-analyst'" }
+              }
+            }
+          },
           "422": {
             "description": "Verification failed",
             "content": {
@@ -3432,6 +3244,15 @@
       }
     },
     "responses": {
+      "Restarting": {
+        "description": "The boss is restarting and cannot start new work yet",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "example": { "error": "The agent is restarting", "restarting": true }
+          }
+        }
+      },
       "Unauthorized": {
         "description": "Missing or wrong access token",
         "content": {
@@ -4171,9 +3992,6 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 3
-          },
-          "proposal": {
-            "$ref": "#/components/schemas/Proposal"
           }
         }
       },
@@ -4346,11 +4164,16 @@
           "state": {
             "type": "string",
             "enum": [
+              "evaluating",
               "running",
               "passed",
               "failed",
               "cancelled"
             ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the worker stopped or the gate failed"
           },
           "results": {
             "type": "array",
@@ -4640,12 +4463,28 @@
           "state": {
             "type": "string",
             "enum": [
+              "drafting",
+              "failed",
               "draft",
               "active",
               "deprecated",
               "retired",
               "imported"
             ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why drafting failed, for a failed draft"
+          },
+          "activity": {
+            "type": "string",
+            "nullable": true,
+            "enum": ["evaluating", "improving", null]
+          },
+          "improvement": {
+            "type": "object",
+            "nullable": true,
+            "description": "Latest improvement state with its reason or result IDs"
           },
           "active_version": {
             "type": "string",
@@ -5083,10 +4922,25 @@
           }
         }
       },
+      "Improvement": {
+        "type": "object",
+        "required": ["name", "state"],
+        "properties": {
+          "name": { "type": "string" },
+          "state": { "type": "string", "enum": ["idle", "improving", "ready", "failed"] },
+          "reason": { "type": "string" },
+          "proposal_id": { "type": "string" },
+          "proposal": { "$ref": "#/components/schemas/Proposal" },
+          "evaluation_id": { "type": "string" },
+          "evaluation_error": { "type": "string" }
+        }
+      },
       "ImprovementRequest": {
         "type": "object",
         "required": [],
         "properties": {
+          "evaluate": { "type": "boolean", "default": true },
+          "provider": { "type": "string", "enum": ["copilot", "claude", "codex"] },
           "cases": {
             "type": "array",
             "items": {

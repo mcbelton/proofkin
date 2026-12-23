@@ -135,18 +135,19 @@ async function firstCardReads(first) {
   await scrollToCard($("#tasks-h").closest("section"));
   budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
     1, 265_000, ["/api/state"]);
-  // Which group a done task is in depends on the time of day the fixture was written at: just
-  // after midnight they all ended before today, in a group that starts collapsed (#3184). Open
-  // it then, as the owner would: its cards are drawn from the state read, with nothing more.
-  if (!$("#task-list .task.done .task-details")) {
-    const earlier = $('#task-list [data-group-toggle="ended-earlier"]');
-    assert.ok(earlier, "Tasks lists done work under Ended today or Ended before today");
-    from = requests.length;
+  assert.ok($("#task-list [data-key]"), "scrolling to Tasks draws its cards");
+  // Just after midnight all done tasks may be in the group that starts collapsed (#3184).
+  from = requests.length;
+  const earlier = $('#task-list [data-group-toggle="ended-earlier"]');
+  if (!$("#task-list .task.done .task-details") && earlier?.getAttribute("aria-expanded") === "false") {
     earlier.click();
-    await idle();
-    assert.deepEqual(requests.slice(from).map(endpoint), [], "opening Ended before today reads nothing more");
   }
-  assert.ok($("#task-list .task.done .task-details"), "a done task's card shows its details");
+  // A standalone task may also be past the first page of its group.
+  const done = vm.runInContext("state.tasks", context).findLast((t) => t.plan == null && t.status === "done");
+  const card = context.taskGroupsReveal(`task:${done.id}`);
+  await idle();
+  assert.deepEqual(requests.slice(from).map(endpoint), [], "revealing a done task reads nothing more");
+  assert.ok(card?.matches(".task.done") && card.querySelector(".task-details"), "a done task's card shows its details");
 
   from = requests.length;
   await scrollToCard($("#runs-h").closest("section"));
