@@ -1,6 +1,29 @@
 {
   "claims": [
     {
+      "id": "REPO-LESSONS-3623-1",
+      "area": "pull-requests",
+      "claim": "When gathering and proposing development lessons, Proofkin counts UTF-8 bytes with CRLF counted as LF, including front matter, the Lessons heading and evidence. It warns above 90% of the skill limit and refuses a lesson that would exceed it (#3623).",
+      "tests": [
+        "lib::repo_lessons::proposals::lessons_do_not_warn_below_ninety_percent_even_when_crlf_would_cross_it",
+        "lib::repo_lessons::proposals::lessons_warn_on_a_65300_byte_skill_and_still_propose_what_fits_with_crlf",
+        "lib::repo_lessons::proposals::lessons_refuse_a_line_one_lf_byte_over_the_limit_at_gathering_and_proposal",
+        "lib::repo_lessons::proposals::a_replacement_lessons_proposal_checks_the_new_base_with_crlf"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-3624-1",
+      "area": "pull-requests",
+      "claim": "The boss adds the base commit's plan convention pr_labels to a lessons pull request, including a replacement, and adds new labels on base updates. It waits for label-triggered workflows such as Windows tests to finish and pass on the head, not just skip. The approval card names the checks that passed (issue #3624).",
+      "tests": [
+        "lib::repo_lessons::merge::lessons_pull_requests_get_only_their_base_commits_plan_labels",
+        "lib::repo_lessons::merge::a_lessons_pull_request_in_conflict_is_updated_and_its_lessons_are_not_rejected",
+        "lib::github::labeled::check_runs_of_a_labeled_workflow_or_of_jobs_calling_it_count_and_skipped_ones_dont",
+        "lib::github::labeled::a_labeled_run_that_hasnt_finished_holds_its_passed_checks_while_a_job_needing_them_may_start",
+        "lib::repo_lessons::merge::with_ask_the_boss_asks_its_owner_to_approve_the_merge_and_with_off_it_leaves_it"
+      ]
+    },
+    {
       "id": "REPO-LESSONS-1550-6",
       "area": "pull-requests",
       "claim": "Development lessons are proposed, never applied. Once 5 lessons wait for a linked repository (or the oldest has waited a week), the boss opens one pull request on a new proofkin/lessons-… branch from the repository's branch as GitHub has it now, whose commit changes only the repository's development skill (.proofkin/skills/<its dev skill>.md): a line for each lesson with its evidence (pull request, round, commit) in its ## Lessons section, added when the skill has none. That path is among DEFAULT_NEVER_APPROVE's, so no peer approves it: a person merges it. The owner sees each lesson in it with its link, and while it is open no other lessons pull request opens (issue #1550).",

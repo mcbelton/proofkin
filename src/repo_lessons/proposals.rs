@@ -36,7 +36,10 @@ use super::{
 use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::evidence::sha256_hex;
 use crate::github::{Repo, RepoStore};
+use crate::plan::conventions::{self, Conventions};
 use crate::pulls::PullOutcome;
+use crate::repository_skills::lf_bytes;
+use crate::skills::MAX_SKILL_BYTES;
 use crate::worktree::Worktree;
 use crate::{Profile, Provider};
 
@@ -76,10 +79,16 @@ pub struct LessonsPull {
     pub file: String,
     /// The commit of the repository's branch it starts from.
     pub base: String,
+    /// The labels requested at opening or on a base update, whose workflows must pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// When it was opened.
     pub at_unix: u64,
     /// Its lessons, in the order of their lines.
     pub lessons: Vec<Lesson>,
+    /// The size warning shown with the proposal, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size_warning: String,
     /// The boss's last commit on its branch: its head must hold it to merge (#2462). One
     /// opened before it was kept: its base.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -274,7 +283,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
                 branch: pull.branch.clone(),
                 file: pull.file.clone(),
                 at_unix: pull.at_unix,
-                waiting: Some(following.reason()),
+                waiting: Some(following.reason() + &pull.size_warning),
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
@@ -1188,8 +1197,7 @@ async fn propose(
             crate::repository_skills::DIR
         );
     };
-    let text = git(&repo.path, &["show", &format!("{base}:{}", skill.file)]).await?;
-    let (fresh, left_out) = deduplicated(&store.lessons, &text, &store.rejected);
+    let (fresh, mut left_out) = deduplicated(&store.lessons, &skill.text, &store.rejected);
     if !left_out.is_empty() {
         let gone: HashSet<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
         Store::update(&profile.dir, repo, |store| {
@@ -1201,28 +1209,36 @@ async fn propose(
     if !due(&fresh, now) {
         return Ok(None);
     }
-    let (content, chosen) = fitted(&text, &fresh);
+    let Fit {
+        content,
+        chosen,
+        refused,
+        warning,
+    } = fitted(&skill.text, fresh);
+    // A later base may have room for them. Unlike duplicates, these stay in the queue.
+    left_out.extend(refused);
     if chosen.is_empty() {
-        bail!(
-            "{} is too long to add a lesson to: a skill may have at most {} KB",
-            skill.file,
-            crate::skills::MAX_SKILL_BYTES / 1024
+        let said = format!(
+            "{}: no lessons proposed for {}{warning}",
+            repo.slug, skill.file
         );
+        audit(profile, repo, by, &skill.text, said.clone());
+        return Ok(Some(said));
     }
     let title = format!(
         "Add {} to the skill {}",
         plural(chosen.len(), "development lesson", "development lessons"),
         skill.name
     );
+    let labels = pr_labels(repo, &base).await?;
     let commit = commit_file(profile, repo, &base, &skill.file, &content, &title).await?;
     let branch = format!("{BRANCH}{now}");
     github
         .push(repo, &commit, &branch)
         .await
         .with_context(|| format!("pushing {branch}"))?;
-    let url = github
-        .open(repo, &branch, &title, &description(&skill.file, &chosen))
-        .await?;
+    let body = description(&skill.file, &chosen, &warning);
+    let url = github.open(repo, &branch, &title, &body).await?;
     let number = number_of(&url)
         .with_context(|| format!("GitHub didn't say which pull request it opened: {url}"))?;
     let ids: Vec<String> = chosen.iter().map(|lesson| lesson.id.clone()).collect();
@@ -1232,8 +1248,10 @@ async fn propose(
         branch: branch.clone(),
         file: skill.file.clone(),
         base,
+        labels: labels.clone(),
         at_unix: now,
         lessons: chosen,
+        size_warning: warning.clone(),
         commit: commit.clone(),
         following: Following::opened(),
         repair: None,
@@ -1254,14 +1272,43 @@ async fn propose(
     for (id, why) in &left_out {
         origin += &format!("; lesson {id} left out: {why}");
     }
+    origin += &warning;
     audit(profile, repo, by, &content, origin);
+    let labeled = label_pull(github, repo, number, &labels).await;
     Ok(Some(format!(
         "Opened pull request {url}: it adds {} to {}'s development skill ({}), for its owner to \
-         review",
+         review{warning}{labeled}",
         plural(n, "development lesson", "development lessons"),
         repo.slug,
         skill.file
     )))
+}
+
+pub(super) async fn pr_labels(repo: &Repo, base: &str) -> Result<Vec<String>> {
+    let conventions = Conventions::read_at(&repo.path, base)
+        .await
+        .with_context(|| format!("reading {} on {}", conventions::FILE, repo.branch))?;
+    Ok(conventions.map_or_else(Vec::new, |c| conventions::distinct_labels(&c.pr_labels)))
+}
+
+/// Label only after saving the open pull request: a failed write mustn't open a second one.
+pub(super) async fn label_pull(
+    github: &dyn Github,
+    repo: &Repo,
+    number: u64,
+    labels: &[String],
+) -> String {
+    if labels.is_empty() {
+        return String::new();
+    }
+    match github.add_labels(repo, number, labels).await {
+        Ok(()) => format!(".{}", crate::pulls::labels_text(labels, &[])),
+        Err(error) => format!(
+            ". Couldn't confirm the labels on #{number}: {}. Add {} on GitHub before merging.",
+            line(&format!("{error:#}")),
+            labels.join(", ")
+        ),
+    }
 }
 
 /// Of the lessons `waiting`, those a lessons pull request proposes to the development skill
@@ -1301,21 +1348,65 @@ fn deduplicated(
     (fresh, left_out)
 }
 
-/// The development skill whose file says `text` with as many of `fresh` (at most
-/// [`MAX_PER_PULL`]) as keep it within a skill's size, and those.
-fn fitted(text: &str, fresh: &[Lesson]) -> (String, Vec<Lesson>) {
+pub(super) struct Fit {
+    content: String,
+    pub(super) chosen: Vec<Lesson>,
+    pub(super) refused: Vec<(String, &'static str)>,
+    pub(super) warning: String,
+}
+
+/// Fit the actual Markdown, including the heading and evidence, both when gathering
+/// lessons and when proposing them against the latest base.
+pub(super) fn fitted(text: &str, fresh: Vec<Lesson>) -> Fit {
     let mut content = text.to_owned();
-    let mut chosen: Vec<Lesson> = Vec::new();
-    for lesson in fresh.iter().take(MAX_PER_PULL) {
-        let lines: Vec<String> = chosen.iter().chain([lesson]).map(line_of).collect();
+    let mut chosen = Vec::new();
+    let mut refused = Vec::new();
+    let mut lines = Vec::new();
+    let mut first_over = None;
+    for lesson in fresh.into_iter().take(MAX_PER_PULL) {
+        lines.push(line_of(&lesson));
         let next = with_lessons(text, &lines);
-        if next.len() as u64 > crate::skills::MAX_SKILL_BYTES {
-            break;
+        let size = lf_bytes(next.as_bytes());
+        if size > MAX_SKILL_BYTES {
+            first_over.get_or_insert(size);
+            lines.pop();
+            refused.push((lesson.id, "its line would exceed the skill's byte limit"));
+            continue;
         }
-        chosen.push(lesson.clone());
+        chosen.push(lesson);
         content = next;
     }
-    (content, chosen)
+    let mut warning = size_warning(text, &content);
+    if let Some(size) = first_over {
+        warning += &format!(
+            ". Refused {}: the first would bring the skill to {size} bytes, over the \
+             {MAX_SKILL_BYTES} byte limit. Merge or drop the oldest lessons to make room",
+            plural(refused.len(), "lesson", "lessons")
+        );
+    }
+    Fit {
+        content,
+        chosen,
+        refused,
+        warning,
+    }
+}
+
+pub(super) fn size_warning(text: &str, content: &str) -> String {
+    let current = lf_bytes(text.as_bytes());
+    let proposed = lf_bytes(content.as_bytes());
+    if current.max(proposed) * 10 <= MAX_SKILL_BYTES * 9 {
+        return String::new();
+    }
+    let change = if current == proposed {
+        String::new()
+    } else {
+        format!(", {proposed} with the proposed lessons")
+    };
+    format!(
+        ". Warning: the development skill exceeds 90% of its {MAX_SKILL_BYTES} byte limit \
+         ({current} bytes now{change}, counting CRLF as LF)"
+    )
 }
 
 /// `text`, a development skill's file, with `lines` at the end of its Lessons section, which
@@ -1451,7 +1542,7 @@ pub(super) fn number_of(url: &str) -> Option<u64> {
 
 /// The description of the lessons pull request that adds `lessons` to `file`, the
 /// repository's development skill.
-pub(super) fn description(file: &str, lessons: &[Lesson]) -> String {
+pub(super) fn description(file: &str, lessons: &[Lesson], warning: &str) -> String {
     let pulls: BTreeSet<u64> = lessons
         .iter()
         .flat_map(|lesson| &lesson.evidence)
@@ -1464,7 +1555,7 @@ pub(super) fn description(file: &str, lessons: &[Lesson]) -> String {
          `{SECTION}` section. The boss's model drew {them} from what merged pull requests ({}) \
          had to learn by failing: their CI-fix rounds, their review rounds and the checks their \
          plan's steps fixed between attempts. Each line cites its evidence: the pull request, \
-         the round and that round's commit.\n\n\
+         the round and that round's commit{warning}.\n\n\
          Review {them} as you review code: once merged, every model task in a folder of this \
          repository follows this skill, whichever peer runs it. Edit a line to keep its lesson \
          in your words, or remove it to reject the lesson. A lesson whose line you remove, and \
@@ -1638,6 +1729,141 @@ mod tests {
     /// A week and an hour after `now`: lessons kept since `now` have waited a week.
     fn week_after(now: u64) -> u64 {
         now + WEEK + 3600
+    }
+
+    /// A 300-line skill of `bytes` UTF-8 bytes with LF, committed with CRLF.
+    async fn commit_crlf_skill(g: &Gathering, bytes: usize) -> String {
+        let mut text = String::from("\u{feff}---\nname: app-dev\n---\n");
+        text.push_str(&"Check the caf\u{e9} menu.\n".repeat(296));
+        text.push_str(&"x".repeat(bytes - text.len() - 1));
+        text.push('\n');
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(crlf.len(), bytes + 300);
+        merge_skill(g, crlf.strip_suffix('\n').unwrap()).await
+    }
+
+    async fn crlf_skill(bytes: usize) -> Gathering {
+        let mut g = gathering().await;
+        g.merged = commit_crlf_skill(&g, bytes).await;
+        g
+    }
+
+    fn cents_addition() -> String {
+        format!("\n## Lessons\n\n- {CENTS} (evidence: #12 ci-1 c1c1c1c1c1c1)\n")
+    }
+
+    #[tokio::test]
+    async fn lessons_do_not_warn_below_ninety_percent_even_when_crlf_would_cross_it() {
+        let g = crlf_skill(58_982 - cents_addition().len()).await;
+        let github = FakeGithub::new(&g.merged);
+        let now = week_after(crate::runs::unix_now());
+        let said = learn(&g, &github, 12, &[CENTS], now).await;
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(!said.join("\n").contains("Warning"), "{said:?}");
+        let pull = &github.opened()[0];
+        assert!(!pull.body.contains("Warning"));
+        let text = file_at(&g.repo.path, &pull.commit, SKILL).await.unwrap();
+        assert_eq!(text.replace("\r\n", "\n").len(), 58_982);
+        for entry in g.audit() {
+            assert!(!entry.origin.unwrap().contains("Warning"));
+        }
+
+        // One more LF byte in the proposed line crosses 90%, not yet crossed by the base.
+        let base = file_at(&g.repo.path, &g.merged, SKILL).await.unwrap();
+        let fit = fitted(&base, vec![waiting(1, &format!("{CENTS}!"), 0)]);
+        assert_eq!(fit.content.replace("\r\n", "\n").len(), 58_983);
+        assert!(fit.warning.contains("90%"), "{}", fit.warning);
+        assert!(fit.warning.contains("58983 with the proposed lessons"));
+    }
+
+    #[tokio::test]
+    async fn lessons_warn_on_a_65300_byte_skill_and_still_propose_what_fits_with_crlf() {
+        let g = crlf_skill(65_300).await;
+        let github = FakeGithub::new(&g.merged);
+        let now = week_after(crate::runs::unix_now());
+        let said = learn(&g, &github, 12, &[CENTS], now).await;
+        assert_eq!(said.len(), 2, "{said:?}");
+        let check = |message: &str| {
+            for part in ["Warning", "90%", "65300", "65536"] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert!(message.contains(&(65_300 + cents_addition().len()).to_string()));
+        };
+        for notice in &said {
+            check(notice);
+        }
+        for entry in g.audit() {
+            check(entry.origin.as_deref().unwrap());
+        }
+        let pull = &github.opened()[0];
+        check(&pull.body);
+        let open = listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
+        check(&open.waiting.unwrap());
+        let text = file_at(&g.repo.path, &pull.commit, SKILL).await.unwrap();
+        assert!(text.replace("\r\n", "\n").ends_with(&cents_addition()));
+    }
+
+    #[tokio::test]
+    async fn lessons_refuse_a_line_one_lf_byte_over_the_limit_at_gathering_and_proposal() {
+        let g = crlf_skill(65_537 - cents_addition().len()).await;
+        let github = FakeGithub::new(&g.merged);
+        let now = week_after(crate::runs::unix_now());
+        let said = learn(&g, &github, 12, &[CENTS], now).await;
+        let refused = |message: &str| {
+            for part in ["Refused 1 lesson", "65537", "65536", "Merge or drop"] {
+                assert!(message.contains(part), "{message}");
+            }
+        };
+        assert_eq!(said.len(), 1, "{said:?}");
+        refused(&said[0]);
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+        refused(g.audit()[0].origin.as_deref().unwrap());
+
+        // A lesson gathered on an earlier base is checked again before opening a pull request.
+        let lesson = waiting(1, CENTS, 0);
+        Store::update(&g.profile.dir, &g.repo, |store| store.lessons.push(lesson)).unwrap();
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), now)
+            .await
+            .unwrap();
+        refused(&said[0]);
+        assert!(github.opened().is_empty());
+        assert!(!github.calls().iter().any(|call| call.starts_with("pushed")));
+        assert_eq!(
+            lessons(&g.profile, &g.repo).unwrap(),
+            [waiting(1, CENTS, 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replacement_lessons_proposal_checks_the_new_base_with_crlf() {
+        let g = crlf_skill(58_000).await;
+        let github = FakeGithub::new(&g.merged);
+        let now = week_after(crate::runs::unix_now());
+        learn(&g, &github, 12, &[CENTS], now).await;
+        github.refuse_updates();
+        github.ready(31, "outdated");
+        let exact = 65_536 - cents_addition().len();
+        github.moved(&commit_crlf_skill(&g, exact).await);
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), now + 1)
+            .await
+            .unwrap();
+        assert!(
+            said[0].contains("65536 with the proposed lessons"),
+            "{said:?}"
+        );
+        assert!(github.opened()[1].body.contains("Warning"));
+
+        github.ready(32, "outdated");
+        github.moved(&commit_crlf_skill(&g, exact + 1).await);
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), now + 2)
+            .await
+            .unwrap();
+        assert!(
+            said[0].contains("65537 with the proposed lessons"),
+            "{said:?}"
+        );
+        assert!(said[0].contains("Merge or drop"), "{said:?}");
+        assert_eq!(github.opened().len(), 2);
     }
 
     #[tokio::test]

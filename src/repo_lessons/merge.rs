@@ -39,9 +39,10 @@ use serde::{Deserialize, Serialize};
 
 use super::proposals::{
     BRANCH, By, LessonsPull, REMOVED, Rejected, SECTION, audit, cites, commit_file, description,
-    file_at, headings, lesson_said, number_of, paired, plural, with_lessons,
+    file_at, headings, label_pull, lesson_said, number_of, paired, plural, pr_labels, size_warning,
+    with_lessons,
 };
-use super::{Github, Lesson, Store, development_skill, git, line};
+use super::{Github, Lesson, MAX_SKILL_BYTES, Store, development_skill, git, lf_bytes, line};
 use crate::Profile;
 use crate::github::Repo;
 use crate::worktree::Worktree;
@@ -183,7 +184,11 @@ pub fn set_deps(profile: &Profile, repo: &Repo, on: bool, by: &By, from: &str) -
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Readiness {
     /// It can merge at `head`: `id` is its node ID.
-    Ready { id: String, head: String },
+    Ready {
+        id: String,
+        head: String,
+        passed: Vec<String>,
+    },
     /// Behind its base, or in conflict with it: with its head and the checks GitHub names
     /// failing on it when its CI failed there, which its owner hears of all the same (#2810).
     Outdated(Option<(String, Vec<String>)>),
@@ -292,7 +297,7 @@ impl Following {
             return if self.approved == self.asking {
                 APPROVED
             } else {
-                ASKING
+                self.waiting.as_deref().unwrap_or(ASKING)
             }
             .into();
         }
@@ -532,8 +537,8 @@ impl Follow<'_> {
         if !failing.is_empty() {
             return follow.remove(&head, &lines, &failing).await;
         }
-        let (id, ready) = match readiness {
-            Readiness::Ready { id, head } => (id, head),
+        let (id, ready, passed) = match readiness {
+            Readiness::Ready { id, head, passed } => (id, head, passed),
             Readiness::Outdated(_) => return follow.update(&base, &head, &lines).await,
             Readiness::Repair(needs) if needs.head == head => {
                 return super::repair::needed(profile, repo, pull, workers, asked, &needs, now);
@@ -583,7 +588,7 @@ impl Follow<'_> {
         let asks = mode == MergeMode::Ask || untrusted;
         let why = if asks {
             if pull.following.approved.as_deref() != Some(head.as_str()) {
-                return follow.ask(&head, mode == MergeMode::Auto);
+                return follow.ask(&head, mode == MergeMode::Auto, &passed);
             }
             "its owner approved its merge"
         } else if now < since + GRACE {
@@ -763,6 +768,12 @@ impl Follow<'_> {
         }
         let before = file_at(&repo.path, fork, &pull.file).await?;
         let after = file_at(&repo.path, head, &pull.file).await?;
+        let size = lf_bytes(after.as_bytes());
+        if size > MAX_SKILL_BYTES {
+            return left(&format!(
+                "the development skill would be {size} bytes, over the {MAX_SKILL_BYTES} byte limit"
+            ));
+        }
         let (outside_before, section_before) = split(&before);
         let (outside_after, section_after) = split(&after);
         if outside_before != outside_after {
@@ -925,6 +936,7 @@ impl Follow<'_> {
                 open.lessons
                     .retain(|lesson| !ids.contains(lesson.id.as_str()));
                 open.commit = commit.clone();
+                open.size_warning = size_warning(&content, &content);
                 open.following.ready = None;
                 open.following.asking = None;
                 open.following.waiting =
@@ -986,6 +998,22 @@ impl Follow<'_> {
                 .await;
         }
         let content = with_lessons(&text, &new);
+        let warning = size_warning(&text, &content);
+        if lf_bytes(content.as_bytes()) > MAX_SKILL_BYTES {
+            let reason = format!(
+                "adding the lessons to the new base would exceed the skill's limit{warning}. \
+                 Merge or drop the oldest lessons to make room"
+            );
+            return self.leave(head, &reason).await;
+        }
+        // The new base can start requiring a label while this pull request is open.
+        let mut added = pr_labels(repo, base).await?;
+        added.retain(|label| {
+            !pull
+                .labels
+                .iter()
+                .any(|had| had.eq_ignore_ascii_case(label))
+        });
         let title = format!("Add the lessons of {} to {}", pull.branch, repo.branch);
         let resolved = commit_file(self.profile, repo, base, &pull.file, &content, &title).await?;
         let merged = async {
@@ -1006,13 +1034,17 @@ impl Follow<'_> {
         let merge = match merged {
             Ok(merge) => merge,
             Err(error) => {
-                return self.reopen(base, &resolved, &content, lines, &error).await;
+                return self
+                    .reopen(base, &resolved, &content, lines, &error, &warning)
+                    .await;
             }
         };
         let number = pull.number;
         Store::update(&self.profile.dir, repo, |store| {
             if let Some(open) = store.pull.as_mut().filter(|open| open.number == number) {
                 open.commit = merge.clone();
+                open.labels.extend_from_slice(&added);
+                open.size_warning = warning.clone();
                 open.base = base.to_owned();
                 open.following.ready = None;
                 open.following.asking = None;
@@ -1032,7 +1064,8 @@ impl Follow<'_> {
             self.by,
             &content,
             format!(
-                "development lessons pull request {} of {} updated with {} (commit {}): lessons {}",
+                "development lessons pull request {} of {} updated with {} (commit {}): \
+                 lessons {}{warning}",
                 pull.url,
                 repo.slug,
                 repo.branch,
@@ -1040,9 +1073,10 @@ impl Follow<'_> {
                 ids.join(", ")
             ),
         );
+        let labeled = label_pull(self.github, repo, number, &added).await;
         Ok(Followed::said(format!(
             "Lessons pull request {} of {} was behind {}: the boss updated its branch, keeping \
-             its lines",
+             its lines{warning}{labeled}",
             pull.url, repo.slug, repo.branch
         )))
     }
@@ -1057,6 +1091,7 @@ impl Follow<'_> {
         content: &str,
         lines: &[(usize, String)],
         error: &anyhow::Error,
+        warning: &str,
     ) -> Result<Followed> {
         let (repo, pull, now) = (self.repo, self.pull, self.now);
         let with: HashSet<usize> = lines.iter().map(|(lesson, _)| *lesson).collect();
@@ -1071,6 +1106,7 @@ impl Follow<'_> {
         if branch == pull.branch {
             branch.push_str("-2");
         }
+        let labels = pr_labels(repo, base).await?;
         self.github
             .push(repo, resolved, &branch)
             .await
@@ -1083,10 +1119,8 @@ impl Follow<'_> {
             "Add {} to the skill {name}",
             plural(kept.len(), "development lesson", "development lessons")
         );
-        let url = self
-            .github
-            .open(repo, &branch, &title, &description(&pull.file, &kept))
-            .await?;
+        let body = description(&pull.file, &kept, warning);
+        let url = self.github.open(repo, &branch, &title, &body).await?;
         let number = number_of(&url)
             .with_context(|| format!("GitHub didn't say which pull request it opened: {url}"))?;
         let ids: Vec<String> = kept.iter().map(|lesson| lesson.id.clone()).collect();
@@ -1096,8 +1130,10 @@ impl Follow<'_> {
             branch: branch.clone(),
             file: pull.file.clone(),
             base: base.to_owned(),
+            labels: labels.clone(),
             at_unix: now,
             lessons: kept,
+            size_warning: warning.to_owned(),
             commit: resolved.to_owned(),
             following: Following::opened(),
             repair: None,
@@ -1121,7 +1157,7 @@ impl Follow<'_> {
             content,
             format!(
                 "development lessons pull request {url} of {} (branch {branch}, commit {}, file \
-                 {}): lessons {}; it replaces {}, whose branch couldn't be updated with {}",
+                 {}): lessons {}; it replaces {}, whose branch couldn't be updated with {}{warning}",
                 repo.slug,
                 short(resolved),
                 pull.file,
@@ -1131,9 +1167,10 @@ impl Follow<'_> {
             ),
         );
         let why = line(&format!("{error:#}"));
+        let labeled = label_pull(self.github, repo, number, &labels).await;
         let mut said = vec![format!(
             "Lessons pull request {} of {} couldn't be updated with {} ({why}): the boss opened \
-             {url} with the same lessons, and closes it",
+             {url} with the same lessons, and closes it{warning}{labeled}",
             pull.url, repo.slug, repo.branch
         )];
         let comment = format!(
@@ -1158,9 +1195,13 @@ impl Follow<'_> {
 
     /// Asks its owner to approve its merge at `head`: told once. `untrusted`: it asks because
     /// a lesson's evidence includes a review thread by someone the owner doesn't trust.
-    fn ask(&self, head: &str, untrusted: bool) -> Result<Followed> {
+    fn ask(&self, head: &str, untrusted: bool, passed: &[String]) -> Result<Followed> {
         let told = self.following(|following| {
-            following.waiting = Some(ASKING.into());
+            following.waiting = Some(if passed.is_empty() {
+                ASKING.into()
+            } else {
+                format!("{ASKING}. Checks passed: {}", passed.join(", "))
+            });
             following.asking = Some(head.to_owned());
             following.tell(format!("ask {head}"))
         })?;
@@ -1526,6 +1567,28 @@ mod tests {
     }
 
     const URL: &str = "https://github.com/acme/app/pull/31";
+
+    #[tokio::test]
+    async fn lessons_pull_requests_get_only_their_base_commits_plan_labels() {
+        for (field, expected) in [
+            ("pr_labels: windows", vec!["windows"]),
+            ("checks: ci", vec![]),
+            ("pr_labels: windows, Windows, slow", vec!["windows", "slow"]),
+        ] {
+            let g = gathering().await;
+            let file = g.repo.path.join(crate::plan::conventions::FILE);
+            std::fs::write(&file, format!("---\n{field}\n---\n")).unwrap();
+            run_git(&g.repo.path, &["add", "-A"]).await;
+            run_git(&g.repo.path, &["commit", "-q", "-m", "Plan conventions"]).await;
+            let base = run_git(&g.repo.path, &["rev-parse", "HEAD"]).await;
+            let github = FakeGithub::new(&base);
+            // The boss's reading copy needn't be checked out at the fetched branch.
+            std::fs::write(file, "---\npr_labels: unrelated\n---\n").unwrap();
+            opened(&g, &github, crate::runs::unix_now()).await;
+            assert_eq!(github.opened()[0].labels, expected);
+            assert_eq!(open_pull(&g).unwrap().labels, expected);
+        }
+    }
 
     /// Issue #2810: a lessons pull request whose CI fails tells its owner once per failing
     /// head, naming the failing check and linking the pull request, and the boss doesn't merge
@@ -1921,6 +1984,12 @@ mod tests {
         let github = FakeGithub::new(&g.merged);
         let now = crate::runs::unix_now();
         opened(&g, &github, now).await;
+        *github.checks.lock().unwrap() = vec![
+            serde_json::json!({"context": "proofkin", "state": "SUCCESS"}),
+            serde_json::json!({"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}),
+            serde_json::json!({"name": "windows", "status": "COMPLETED", "conclusion": "SKIPPED"}),
+            serde_json::json!({"name": "test-windows", "status": "COMPLETED", "conclusion": "SUCCESS"}),
+        ];
         github.ready(31, "ready");
         // Off: its owner merges it, however long it is ready.
         assert!(
@@ -1962,7 +2031,10 @@ mod tests {
             .pull_request
             .unwrap();
         assert!(card.asking);
-        assert_eq!(card.waiting.as_deref(), Some(ASKING));
+        assert_eq!(
+            card.waiting.as_deref(),
+            Some("ready: waiting for your approval. Checks passed: test, test-windows")
+        );
         assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
 
         // An approval of another commit than the one the boss asks about, which its card
@@ -2196,7 +2268,12 @@ mod tests {
         let github = FakeGithub::new(&g.merged);
         let now = crate::runs::unix_now();
         let branch = opened(&g, &github, now).await;
-        // The skill changed on main meanwhile.
+        // The skill changed on main meanwhile, and the base now requires Windows tests.
+        std::fs::write(
+            g.repo.path.join(crate::plan::conventions::FILE),
+            "---\npr_labels: windows\n---\n",
+        )
+        .unwrap();
         let skill = run_git(&g.repo.path, &["show", &format!("{}:{SKILL}", g.merged)]).await;
         let main = commit_on_main(&g, &format!("{skill}\nRun `make lint` too.\n")).await;
         github.moved(&main);
@@ -2206,7 +2283,7 @@ mod tests {
             said,
             [format!(
                 "Lessons pull request {URL} of acme/app was behind main: the boss updated its \
-                 branch, keeping its lines"
+                 branch, keeping its lines. Labeled: windows."
             )]
         );
         let head = github.branch(&branch).unwrap();
@@ -2223,9 +2300,16 @@ mod tests {
             (main.as_str(), head.as_str())
         );
         assert_eq!(open.lessons.len(), 5);
+        assert_eq!(open.labels, ["windows"]);
+        assert_eq!(github.opened()[0].labels, ["windows"]);
 
         // When its branch can't be updated, the same lessons go in a new pull request, and
-        // closing this one rejects none of them.
+        // closing this one rejects none of them. Use the new base's labels, not the old ones.
+        std::fs::write(
+            g.repo.path.join(crate::plan::conventions::FILE),
+            "---\npr_labels: windows, slow\n---\n",
+        )
+        .unwrap();
         let again =
             commit_on_main(&g, &format!("{skill}\nRun `make lint` and `make doc`.\n")).await;
         github.moved(&again);
@@ -2236,7 +2320,7 @@ mod tests {
             said[0].starts_with(&format!(
                 "Lessons pull request {URL} of acme/app couldn't be updated with main ("
             )) && said[0].ends_with(&format!(
-                "the boss opened {next} with the same lessons, and closes it"
+                "the boss opened {next} with the same lessons, and closes it. Labeled: windows, slow."
             )),
             "{said:?}"
         );
@@ -2258,6 +2342,7 @@ mod tests {
         );
         assert_eq!(open.lessons.len(), 5);
         let reopened = github.opened()[1].clone();
+        assert_eq!(reopened.labels, ["windows", "slow"]);
         let skill = run_git(
             &g.repo.path,
             &["show", &format!("{}:{SKILL}", reopened.commit)],

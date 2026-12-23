@@ -3,9 +3,11 @@
     {
       "id": "REPO-SKILL-SIZE-LF-3623",
       "area": "github",
-      "claim": "A repository skill is measured as stored, with LF line endings, as lessons pull requests measure it: a Windows checkout's CRLF line endings don't count, so a skill under 64 KB with LF goes into prompts on every system, and one over 64 KB with LF is left out everywhere, saying it is over 64 KB (#3623).",
+      "claim": "Repository skill proposals and the loader count CRLF as LF: a 65,300-byte, 300-line skill loads even on a CRLF checkout, and the signed output says exactly how many bytes an omitted skill exceeds 64 KB by (#3623).",
       "tests": [
-        "lib::repository_skills::a_skill_checked_out_with_crlf_line_endings_is_measured_as_stored"
+        "lib::repo_skill::a_repository_skill_file_names_its_skill_and_goes_where_the_repository_keeps_it",
+        "lib::repository_skills::a_skill_checked_out_with_crlf_line_endings_is_measured_as_stored",
+        "lib::repository_skills::left_out_note_says_how_many_bytes_over_the_limit_with_lf_line_ends"
       ]
     }
   ]

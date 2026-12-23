@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -244,6 +244,8 @@ pub(crate) struct LabeledState<'a> {
     /// adds its check run only then. It keeps them pending, and the boss waits for it as for a
     /// check run that runs.
     pub(crate) settling: bool,
+    /// Lessons wait for the workflow itself, even after a plan's settling time expires.
+    unfinished: bool,
 }
 
 impl<'a> LabeledRuns<'a> {
@@ -383,6 +385,7 @@ impl<'a> LabeledRuns<'a> {
             running,
             missing,
             settling,
+            unfinished: !unfinished.is_empty(),
         }
     }
 }
@@ -414,6 +417,25 @@ fn completed_at(check: &Value) -> Option<DateTime<Utc>> {
 }
 
 impl LabeledState<'_> {
+    /// A lessons pull request waits even when the only runs of a workflow were skipped.
+    pub(crate) fn lessons_wait(&self) -> Option<String> {
+        if let Some(workflow) = self.missing.first() {
+            return Some(format!(
+                "waiting for GitHub checks to start: {} (label: {})",
+                workflow.path,
+                workflow.labels.join(", ")
+            ));
+        }
+        match self.verdict(ChecksVerdict::Passed) {
+            ChecksVerdict::Passed if !self.unfinished => None,
+            ChecksVerdict::Failed(name) => Some(format!("GitHub check {name} failed")),
+            ChecksVerdict::Cancelled(name) => Some(format!("GitHub check {name} was cancelled")),
+            ChecksVerdict::Passed | ChecksVerdict::Pending | ChecksVerdict::NotStarted => {
+                Some("waiting for GitHub checks to finish".into())
+            }
+        }
+    }
+
     /// `verdict`, on the head's checks that count, with theirs: a failed one fails it, a
     /// cancelled one that no other run of its job replaced keeps it from passing (#1717), and
     /// one that hasn't finished keeps a passed verdict pending.
@@ -466,6 +488,33 @@ pub(crate) fn missing_words(missing: &[&LabeledWorkflow], short: &str, waited: D
 }
 
 impl GithubCredentials {
+    /// Add labels without replacing any already on the pull request.
+    pub(crate) async fn add_pull_labels(
+        &self,
+        slug: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<()> {
+        let endpoint = format!("repos/{slug}/issues/{number}/labels");
+        let body = serde_json::json!({ "labels": labels });
+        let answer = GhApi::new(self.clone())
+            .rest("POST", &endpoint, Some(&body))
+            .await?;
+        let has = |label: &String| {
+            answer.as_array().is_some_and(|all| {
+                all.iter().any(|have| {
+                    have["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(label))
+                })
+            })
+        };
+        if let Some(missing) = labels.iter().find(|label| !has(label)) {
+            bail!("GitHub didn't confirm that it added the label {missing}");
+        }
+        Ok(())
+    }
+
     /// Which of `labels`, a pull request step's, pull request `number` of `slug` has, case
     /// aside, as GitHub tells labels apart.
     pub(crate) async fn labels_on(
@@ -668,6 +717,7 @@ mod tests {
         let test = check("test", 1, Some("SUCCESS"));
         let skipped = check("test-windows", 2, Some("SKIPPED"));
         let missing = state(&[test.clone(), skipped.clone()]);
+        assert!(missing.lessons_wait().unwrap().contains("windows.yml"));
         assert_eq!(missing.missing, [&workflows[0]]);
         assert!(!missing.pending && missing.failed.is_none());
         assert_eq!(
@@ -680,6 +730,7 @@ mod tests {
             check("test-windows", 3, None),
         ]);
         assert!(running.missing.is_empty() && running.pending);
+        assert!(running.lessons_wait().is_some());
         assert_eq!(running.running.len(), 1);
         assert_eq!(running.running[0].name(), "test-windows");
         assert_eq!(
@@ -687,12 +738,14 @@ mod tests {
             ChecksVerdict::Pending
         );
         let failed = state(&[test.clone(), check("test-windows", 3, Some("FAILURE"))]);
+        assert!(failed.lessons_wait().is_some());
         assert_eq!(failed.failed.as_deref(), Some("test-windows"));
         assert_eq!(
             failed.verdict(ChecksVerdict::Passed),
             ChecksVerdict::Failed("test-windows".into())
         );
         let passed = state(&[test.clone(), check("test-windows", 3, Some("SUCCESS"))]);
+        assert_eq!(passed.lessons_wait(), None);
         assert!(passed.missing.is_empty() && !passed.pending && passed.failed.is_none());
         // On a later head, ci.yml's job runs it: `windows / test-windows`.
         let called = state(&[test.clone(), check("windows / test-windows", 1, None)]);
@@ -823,6 +876,7 @@ mod tests {
             let late = runs.state_at(checks, at(6));
             assert!(!late.settling && !late.pending, "{checks:?}");
             assert_eq!(late.verdict(ChecksVerdict::Passed), ChecksVerdict::Passed);
+            assert!(late.lessons_wait().is_some(), "{checks:?}");
         }
         // test-windows started: it runs, as any other check run.
         let mut started = own.clone();
@@ -836,6 +890,7 @@ mod tests {
         let found = runs.state_at(&own, at(1));
         assert!(!found.settling && !found.pending);
         assert_eq!(found.verdict(ChecksVerdict::Passed), ChecksVerdict::Passed);
+        assert_eq!(found.lessons_wait(), None);
         let mut skipped = check("test-windows (half 1)", 5, Some("SKIPPED"));
         skipped["completedAt"] = json!(finished);
         let found = runs.state_at(&[test, skipped], at(1));

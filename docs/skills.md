@@ -173,17 +173,22 @@ of it:
 **Repository skill** `implement-change` (`.proofkin/skills/implement-change.md`): SHA-256 `…`, instead of the requester's skill of that name
 **Repository skill** `proofkin-dev` (`.proofkin/skills/proofkin-dev.md`): SHA-256 `…`, which the step names (the requester has no skill of that name)
 **Repository skill** `release-notes` (`.proofkin/skills/release-notes.md`): SHA-256 `…`, not used: the requester's skill of that name overrides it
-**Repository skill** left out: .proofkin/skills/big.md: it is over 64 KB; skills go into prompts, keep them short
+**Repository skill** left out: .proofkin/skills/big.md: it is 252 bytes over 64 KB (65,788 of 65,536 bytes, counted with LF line ends); skills go into prompts, keep them short
 ```
 
 ## Rules for repository skills
 
 - A skill is a `.md` file directly in `.proofkin/skills/`. Its name is its front matter's
   `name:`, else its file name, and uses letters, digits, `-`, `_` or `.`.
-- Each file is at most 64 KB including front matter, counting each CRLF as one LF so a
-  Windows checkout fits the same limit. The instructions as sent are at most 128 KB
-  together. A file with no instructions after its front matter, or a second file with the
-  same name, is left out.
+- Each file is at most 64 KB (65,536 bytes), including front matter. The size is that of the
+  skill's UTF-8 text with LF line ends, counting each CRLF as one LF, so a skill is in or out
+  the same on every machine, whatever line ends a checkout writes (a Windows checkout with
+  `core.autocrlf` included). A skill over the limit is left out of steps, with a note that says
+  how many bytes over it is, for example *it is 252 bytes over 64 KB (65,788 of 65,536 bytes,
+  counted with LF line ends)*. The lessons flow measures the same way. Proofkin's own
+  `.gitattributes` sets `eol=lf` for `.proofkin/skills/*.md`. The instructions as sent are at
+  most 128 KB together. A file with no instructions after its front matter, or a second file
+  with the same name, is left out.
 - **Links aren't followed**: a link in `.proofkin/skills/` (or `.proofkin` or `skills`
   being one) is left out, so a repository can't bring a file from elsewhere on the peer
   into a prompt.
@@ -325,8 +330,16 @@ section (added at the end of the skill when it has none), keeping the file's lin
 - Commit Cargo.lock with every dependency change: CI builds with --locked and fails. (evidence: #12 ci-1 4f2a9c1d7e3b)
 ```
 
-It takes at most 20 lessons, as many as keep the skill within 64 KB; the others wait for the
-next one. A lesson's line renders as plain text and code spans only: link, image and HTML
+It considers up to 20 waiting lessons at a time. The boss counts the whole skill in UTF-8
+bytes with LF line ends, including front matter, the Lessons heading and each line's
+evidence, as [the rules for repository skills](#rules-for-repository-skills) say. If the
+current or proposed skill exceeds 90% of the limit (58,983 bytes or more), the boss warns
+in its notices, audit and pull request. When gathering lessons it refuses a line that
+would put the skill over the limit and suggests merging or dropping old lessons to make
+room. It checks again against the latest branch before opening a pull request. A waiting
+lesson that no longer fits stays in the queue. If none fit, it opens no pull request.
+
+A lesson's line renders as plain text and code spans only: link, image and HTML
 syntax a lesson quotes outside a code span (`[…](…)`, `![…](…)`, `<tag>`) goes in a code span
 before its line is written, so that a lesson about Markdown can't add a live link, image or tag
 to the skill. The model is asked to put code, paths and syntax in code spans itself, and a
@@ -347,6 +360,15 @@ pace is for drafting new lessons. It looks at the open one sooner:
 
 These checks never propose a new batch, even if the pull request has merged or closed. A
 repository's next draft doesn't start while its last one still runs.
+
+**Which CI checks run?** The boss adds the same `pr_labels:` from `.proofkin/plan-conventions.md`
+as a plan's pull request step, reading the branch it starts from each time it opens a pull
+request, including a replacement. When it updates the pull request's branch, it also adds
+any labels the new base calls for that it hadn't requested yet. In Proofkin,
+`pr_labels: windows` starts the Windows tests alongside the usual Linux checks. The boss waits
+for the label-triggered workflows to pass on the current commit before asking for approval or
+merging. A skipped workflow doesn't count. If a label couldn't be added, add it on GitHub.
+The approval card lists the checks GitHub reports as passed.
 
 **No peer approves it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the

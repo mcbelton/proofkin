@@ -27,12 +27,12 @@ use crate::evidence::sha256_hex;
 use crate::factory::draft::{DraftModel, Reading, ask_until};
 use crate::github::{GithubCredentials, Repo};
 use crate::llm::{Access, Executor, LlmTask, Provider};
-use crate::repository_skills::DIR as SKILLS_DIR;
+use crate::repository_skills::{DIR as SKILLS_DIR, lf_bytes};
 use crate::shares::Share;
-use crate::skills::{front_matter_name, parse};
+use crate::skills::{MAX_SKILL_BYTES, front_matter_name, parse};
 
 /// The longest skill, in bytes.
-pub const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_BYTES: usize = MAX_SKILL_BYTES as usize;
 /// The most of one file drafting reads, in bytes.
 const FILE_BYTES: usize = 24 * 1024;
 /// The most of all files drafting reads, in bytes.
@@ -659,11 +659,12 @@ pub fn skill_file(name: &str, text: &str) -> Result<String> {
         bail!("the skill is empty: write its instructions after its front matter");
     }
     let file = format!("{file}\n");
-    if file.len() > MAX_BYTES {
+    let size = lf_bytes(file.as_bytes());
+    if size > MAX_SKILL_BYTES {
         bail!(
             "the skill is {} KB: a skill may have at most {} KB",
-            file.len().div_ceil(1024),
-            MAX_BYTES / 1024
+            size.div_ceil(1024),
+            MAX_SKILL_BYTES / 1024
         );
     }
     Ok(file)
@@ -1378,6 +1379,10 @@ mod tests {
             assert_eq!(format!("{refused:#}"), error, "{text:?}");
         }
         assert!(skill_file("app-dev", &"x".repeat(MAX_BYTES)).is_err());
+        let exact = reviewed.replace('\n', "\r\n") + &"x".repeat(MAX_BYTES - reviewed.len() - 1);
+        let file = skill_file("app-dev", &exact).unwrap();
+        assert_eq!(file.replace("\r\n", "\n").len(), MAX_BYTES);
+        assert!(skill_file("app-dev", &(exact + "x")).is_err());
         let bad = skill_file("../app", "Run it.").unwrap_err();
         assert!(
             format!("{bad:#}").starts_with("the skill's name \"../app\" isn't usable"),
