@@ -136,10 +136,18 @@ fn read(path: &Path) -> Result<(String, String)> {
     if !meta.is_file() {
         bail!("it isn't a file (links aren't followed)");
     }
-    if meta.len() > MAX_SKILL_BYTES {
+    // Measured as stored, with LF line endings: a Windows checkout's CRLF don't count, so a
+    // skill that lessons pull requests keep under 64 KB is never left out on Windows alone.
+    // CRLF at most double a file, so one over twice the limit is too big either way.
+    if meta.len() > 2 * MAX_SKILL_BYTES {
         bail!("it is over 64 KB; skills go into prompts, keep them short");
     }
-    let text = std::fs::read_to_string(path).context("reading it")?;
+    let bytes = std::fs::read(path).context("reading it")?;
+    let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count() as u64;
+    if bytes.len() as u64 - crlf > MAX_SKILL_BYTES {
+        bail!("it is over 64 KB; skills go into prompts, keep them short");
+    }
+    let text = String::from_utf8(bytes).context("reading it")?;
     let text = text.trim_start_matches('\u{feff}');
     let stem = path
         .file_stem()
@@ -278,5 +286,37 @@ mod tests {
             applied.summary
         );
         assert!(load(&root.join("nowhere")).skills.is_empty());
+    }
+
+    /// A skill a Windows checkout wrote with CRLF line endings is measured as stored, with LF:
+    /// one just under 64 KB stays in, as it does on other systems, and one over it with LF
+    /// is still left out.
+    #[test]
+    fn a_skill_checked_out_with_crlf_line_endings_is_measured_as_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let line = format!("{}\n", "x".repeat(99));
+        let mut text = String::new();
+        while text.len() + line.len() <= MAX_SKILL_BYTES as usize {
+            text.push_str(&line);
+        }
+        let crlf = text.replace('\n', "\r\n");
+        assert!(crlf.len() as u64 > MAX_SKILL_BYTES);
+        put(root, "lessons.md", &crlf);
+        put(
+            root,
+            "over.md",
+            &format!("{text}{}\n", "y".repeat(200)).replace('\n', "\r\n"),
+        );
+
+        let loaded = load(root);
+        let names: Vec<&str> = loaded.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["lessons"], "{:?}", loaded.left_out);
+        assert_eq!(loaded.left_out.len(), 1, "{:?}", loaded.left_out);
+        assert!(
+            loaded.left_out[0].contains(".proofkin/skills/over.md: it is over 64 KB"),
+            "{:?}",
+            loaded.left_out
+        );
     }
 }
