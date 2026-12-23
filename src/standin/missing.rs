@@ -3,7 +3,8 @@
 //! the question, one in answer mode, topics for the place it was asked in, or knowledge about
 //! it in the topic it was routed to. Its words name views of the web UI, which its links let
 //! the page open, and where a topic is missing, it offers one prefilled from the question's
-//! subject.
+//! subject, with a warning when the question may be about a subject the stand-in never answers,
+//! and none when the question has all of that subject's words.
 
 use super::listening::{Place, PlaceTopics};
 use super::*;
@@ -99,6 +100,7 @@ impl Missing {
     /// when it lacked nothing the owner can add. The question's subject is never one of the
     /// owner's names (`owner`, see [`subject_of`]), and neither is the topic it offers.
     pub(super) fn of(
+        standin: &StandIn,
         judgment: &Judgment,
         question: &str,
         place: &Place,
@@ -107,6 +109,25 @@ impl Missing {
     ) -> Option<Self> {
         let what = judgment.lacking?;
         let subject = subject_of(question, owner);
+        let never = (what == Lacking::Topics)
+            .then(|| possible_never(standin, question))
+            .flatten();
+        if let Some(PossibleNever {
+            subject: never,
+            named: true,
+        }) = &never
+        {
+            return Some(Self {
+                what,
+                subject,
+                shown: format!(
+                    "This question may be about {never:?}, a subject the stand-in never answers \
+                     even with a topic."
+                ),
+                links: Vec::new(),
+                add_topic: None,
+            });
+        }
         let topics = TOPICS.label;
         let with_knowledge = format!("with knowledge about it ({})", IMPORT.label);
         let no_topic = || {
@@ -114,7 +135,7 @@ impl Missing {
                 format!("No topic covers '{subject}': add a topic in {topics}, {with_knowledge}.");
             (shown, vec![TOPICS, IMPORT])
         };
-        let (shown, links) = match what {
+        let (mut shown, links) = match what {
             Lacking::Topics => no_topic(),
             Lacking::Topic => match (&place.name, &place.topics) {
                 (Some(name), PlaceTopics::Picked(_)) => {
@@ -168,6 +189,13 @@ impl Missing {
                 (shown, vec![IMPORT, TOPICS])
             }
         };
+        if let Some(never) = never {
+            shown.push_str(&format!(
+                " This question may be about {:?}: the stand-in never answers that subject, even \
+                 with a topic.",
+                never.subject
+            ));
+        }
         let adds_topic = matches!(what, Lacking::Topics | Lacking::Topic | Lacking::AnswerMode);
         let add_topic = adds_topic.then(|| NewTopic::of(&subject, kb, owner));
         Some(Self {
@@ -178,6 +206,58 @@ impl Missing {
             add_topic,
         })
     }
+}
+
+/// A never-answer subject a question may be about (see [`possible_never`]).
+struct PossibleNever {
+    subject: String,
+    /// Whether the question has all of the subject's own words, not only some or a synonym.
+    named: bool,
+}
+
+/// Without topics the model doesn't route. For the suggestion alone, look anywhere in the
+/// question, not just in its short title, for a subject with all its words there, in any order
+/// (rule 5 took the question if they were together), else for one with a word or a common
+/// synonym there. The latter is only a guess: "raise" and "secret" are developers' words too.
+fn possible_never(standin: &StandIn, question: &str) -> Option<PossibleNever> {
+    use super::setup::suggestions::words;
+
+    let subjects = standin.never_subjects();
+    let mut asked = words(question);
+    let named = subjects.iter().find(|subject| {
+        let own = words(subject);
+        !own.is_empty() && own.is_subset(&asked)
+    });
+    if let Some(subject) = named {
+        return Some(PossibleNever {
+            subject: subject.clone(),
+            named: true,
+        });
+    }
+    for group in [
+        "compensation pay paid salary wage bonus bonuses raise payroll paycheck payslip remuneration",
+        "hr personnel",
+        "legal lawyer attorney lawsuit",
+        "health medical illness sickness",
+        "personal private",
+        "password passcode credential",
+        "secret confidential",
+        "travel trip",
+    ] {
+        let synonyms = words(group);
+        if !asked.is_disjoint(&synonyms) {
+            asked.extend(synonyms);
+        }
+    }
+    // "Matters" alone doesn't point to HR, legal or personal matters.
+    asked.remove("matter");
+    subjects
+        .into_iter()
+        .find(|subject| !asked.is_disjoint(&words(subject)))
+        .map(|subject| PossibleNever {
+            subject,
+            named: false,
+        })
 }
 
 impl NewTopic {

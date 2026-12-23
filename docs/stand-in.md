@@ -2467,6 +2467,25 @@ a message, makes no stand-in log entry and counts toward no reply limit. **Try a
 on the **Stand-in** card opens it too. Its fields are the asker, **Where it's asked** and
 the question.
 
+**Who asks** ([#3569](https://github.com/mcbelton/proofkin/issues/3569)) takes an address
+alone or with a name, like `Bob Jones <bob@contoso.com>`. With an allow list, the hint says
+how many people are on it: "Your stand-in answers only the 2 people on your allow list."
+Tab from **Who asks** to **Pick from your allow list** and use the arrow keys to fill in
+the asker without typing an address. You can still type any asker. Rule 5 checks for a
+never-answer phrase first. If the question reaches rule 6, the stand-in takes a message
+for anyone not on a set allow list or outside your organization, even a listed person.
+
+`GET /api/standin` gives the list as `audience.allow_people` (`id`, `name`, `email`) and
+its size as `audience.allow_count`. The name defaults to the address or Teams ID. A Teams
+ID without an address counts toward the list but has `email: null` and isn't offered.
+The picker appears only when there's an address to pick.
+
+**Empty fields.** **Try question** shows `Enter who asks, as Name <email>` under **Who asks**
+and `Enter a question` under **Question**. Both errors show together before anything is
+sent, and the dialog keeps what was typed. `POST /api/standin/try` also checks both fields.
+A refusal gives `field` and `error` for the first problem and, when both are wrong,
+`errors.asker` and `errors.question`.
+
 **Attaching to the question** ([#3561](https://github.com/mcbelton/proofkin/issues/3561)).
 People's questions often come with a document or a link ("can you review this doc?", "what
 does this PR change?"), so the box below **Question** has the
@@ -2563,7 +2582,7 @@ when it closes.
 
 | What is missing | When | What Why says | Go to |
 | --- | --- | --- | --- |
-| `topics` | The stand-in has no topics (rule 7). | "No topic covers '*subject*': add a topic in Topics, with knowledge about it (Knowledge › Import from Microsoft 365)." | Topics; Knowledge › Import from Microsoft 365 |
+| `topics` | The stand-in has no topics (rule 7). | "No topic covers '*subject*': add a topic in Topics, with knowledge about it (Knowledge › Import from Microsoft 365)." For a possible never-answer subject, a warning after it, or instead of it (below). | Topics; Knowledge › Import from Microsoft 365, or neither for the warning alone |
 | `answer-mode` | No topic is in answer mode (rule 7), or, in a listed place with its own pick of topics, none of the place's. | "No topic is in answer mode: set one to answer in Topics, or add a topic there that covers '*subject*', with knowledge about it (Knowledge › Import from Microsoft 365)."; in a place with its own pick of topics: "No topic the group chat "Design review" answers from is in answer mode: set one to answer in Topics, or add one there that covers '*subject*', with knowledge about it (Knowledge › Import from Microsoft 365), and pick it for the place in Where it listens." | Topics; Knowledge › Import from Microsoft 365; in that place, Where it listens |
 | `topic` | No topic covers the question: routing picked none, or, in a listed place, none of the place's topics, and it takes a message there. | As for `topics`; in a place with its own pick of topics: "No topic the group chat "Design review" answers from covers '*subject*': add one in Topics, with knowledge about it (Knowledge › Import from Microsoft 365), and pick it for the place in Where it listens." | Topics; Knowledge › Import from Microsoft 365; in that place, Where it listens |
 | `place-topics` | The listed place answers from none of the topics (rule 7). | "The group chat "Design review" answers from none of your topics: pick its topics in Where it listens." | Where it listens |
@@ -2584,17 +2603,36 @@ and a message taken for another reason, such as a never-answer subject, an asker
 organization, or topics in answer mode that only take messages because of their knowledge
 (labels the stand-in's askers may not get, or a knowledge base topic that can't be read).
 
-**Add a topic…** When a topic is what is missing (`topics`, `answer-mode` or `topic`), Why also
+**Add a topic…** When Why suggests a topic (`topics`, `answer-mode` or `topic`), it also
 has **Add a topic…**. It opens the **Topics** tab's form for a new topic, filled in from the
 subject: its name the subject's words in lowercase joined by `-`, leaving out any word of the
 owner's names (empty when that can't be a topic's name), what it covers the subject, and ticked
 the knowledge base topics whose names have every word of the subject. Nothing is saved until
 **Add topic**.
 
+**Possible never-answer subjects** ([#3569](https://github.com/mcbelton/proofkin/issues/3569)).
+With no topics, rule 7 takes a message without asking the model to route the question.
+Before suggesting a topic, Why checks the whole question for words from your never-answer
+subjects and common synonyms. For example, "What is the salary band for the widget team
+lead?" doesn't contain the full phrase "compensation and pay", but "salary" matches "pay".
+Such a match is only a guess: "How do I raise a pull request?" matches "pay" too. So Why keeps
+**Add a topic…** and the **Go to …** buttons, and its words end with this warning:
+
+> This question may be about "compensation and pay": the stand-in never answers that subject,
+> even with a topic.
+
+When the question has all of the subject's own words, though not as the phrase rule 5 looks
+for, as in "Who sets pay and compensation?", Why has only this warning, without the buttons:
+
+> This question may be about "compensation and pay", a subject the stand-in never answers
+> even with a topic.
+
+Neither changes the decision.
+
 `POST /api/standin/try` then also has `missing`: `what` (the first column above), `subject`,
 `shown` (the words), `links` (each `{view, label}`, `view` one of `standin-topics`,
 `standin-listening` and `knowledge-import`, in the order the words name them) and, when a
-topic is missing, `add_topic` (`{name, about, knowledge}`, `name` `null` when the subject
+topic is suggested, `add_topic` (`{name, about, knowledge}`, `name` `null` when the subject
 can't be one). `proofkin standin ask` prints the words on a `missing` row.
 
 `POST /api/standin/try` takes an optional `place`: `{"chat": id}` for a listed group or

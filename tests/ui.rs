@@ -24210,6 +24210,11 @@ fn confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_bef
     settings_cases("dialogs");
 }
 
+#[test]
+fn standin_try_offers_allowed_askers_and_shows_field_errors_and_never_answer_warnings() {
+    settings_cases("standin-try");
+}
+
 /// Issue #2622: an Inbox handler's card, the stand-in's card and each allowlisted peer say who
 /// last changed them, when and from where ("Changed by you yesterday, 09:00 · web UI"), read
 /// when a section with history opens and again after a setting changes. History… lists the kept
@@ -33022,6 +33027,12 @@ async fn the_standin_api_changes_each_setting_as_the_commands_do() {
     );
     let only = "only adele@contoso.com, megan@contoso.com";
     assert_eq!(state["audience"]["shown"], only);
+    assert_eq!(state["audience"]["allow_count"], 2);
+    let allowed = &state["audience"]["allow_people"];
+    assert_eq!(allowed[0]["name"], "adele@contoso.com");
+    assert_eq!(allowed[0]["email"], "adele@contoso.com");
+    assert_eq!(allowed[1]["name"], "Megan Bowen");
+    assert_eq!(allowed[1]["email"], "megan@contoso.com");
     let contact = "Megan Bowen (Teams user megan@contoso.com)";
     assert_eq!(state["escalation"]["shown"], contact);
     assert_eq!(state["limits"]["per_asker_per_day"], 3);
@@ -34246,7 +34257,7 @@ async fn the_standin_setup_flow_suggests_from_its_place_only_on_the_standins_bud
 /// It keeps nothing and counts toward no limit: with a limit of one reply per asker a day, the
 /// same question gets the same answer again and again, the profile's files stay as they were,
 /// with no stand-in log, and the feed doesn't show the question. It refuses an asker without
-/// an email address and an empty question, as `ask` does, naming the field.
+/// an email address and an empty question, naming both fields when both are wrong.
 #[tokio::test]
 async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
     use proofkin::standin::{ASK_NOTE, StandIn, parse_asker};
@@ -34330,10 +34341,30 @@ async fn the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing() {
     let refused = standin_call(port, &token, "POST", try_path, no_address, 400).await;
     let why = parse_asker("Adele Vance").unwrap_err();
     assert_eq!(refused, json!({ "error": why, "field": "asker" }));
+    let who = "Enter who asks, as Name <email>";
+    let what = "Enter a question";
+    let empty = json!({ "asker": " \t", "question": question });
+    let refused = standin_call(port, &token, "POST", try_path, empty, 400).await;
+    assert_eq!(refused, json!({ "error": who, "field": "asker" }));
     let empty = json!({ "asker": "adele@contoso.com", "question": " " });
     let refused = standin_call(port, &token, "POST", try_path, empty, 400).await;
-    let why = "give the question to ask, like \"When does the payments release ship?\"";
-    assert_eq!(refused, json!({ "error": why, "field": "question" }));
+    assert_eq!(refused, json!({ "error": what, "field": "question" }));
+    for (body, asker) in [
+        (json!({ "asker": "", "question": "" }), who),
+        (json!({}), who),
+        (
+            json!({ "asker": "Adele Vance", "question": " " }),
+            why.as_str(),
+        ),
+    ] {
+        let refused = standin_call(port, &token, "POST", try_path, body, 400).await;
+        assert_eq!(refused["field"], "asker");
+        assert_eq!(refused["error"], asker);
+        assert_eq!(
+            refused["errors"],
+            json!({ "asker": asker, "question": what })
+        );
+    }
 
     let after = profile_files(&profile.dir);
     assert_eq!(
