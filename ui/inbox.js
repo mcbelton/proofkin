@@ -715,10 +715,12 @@ async function inboxReadRequests(ids, gone, failed = null) {
 }
 
 /** Adds requests `items` to the pages read and their kept copy, for the Inbox or a search. */
-function inboxAddRequests(items, found = null) {
+function inboxAddRequests(items, found = null, moving = false) {
   keptAppend(found ? found.path : INBOX_LIST_PATH, "requests", items);
-  const pages = found ? [found.answer, found.pending] : [inboxState.info, inboxState.pending];
-  for (const kept of pages.filter(Boolean)) {
+  const pending = found ? found.pending : inboxState.pending;
+  const visible = found ? found.answer : inboxState.info;
+  // Keep the old rows until inboxShowMoves can count the transition in both lists.
+  for (const kept of [moving && pending ? null : visible, pending].filter(Boolean)) {
     kept.requests = keptMerge(kept.requests, { added: items });
   }
   if (!found) for (const r of items) inboxState.seen?.add(r.id);
@@ -835,11 +837,12 @@ function inboxShown() {
  * runs and follows). A digital worker's agent refuses it: the panel stays hidden, and nothing
  * says so. Another failure shows in the panel, in the agent's words. A `live` update (the page's
  * refresh, not the owner's action) changes no row while the pointer or the focus is in the list:
- * its requests wait until both leave it (see inboxCalmEnded). New requests, live or not, wait for
+ * its requests wait until both leave it (see inboxCalmEnded). A move's refresh waits too, except
+ * for the rows the owner moved (inboxReloadAfter). New requests, live or not, wait for
  * "N new – show" (#2893). The first load says the panel is reading once it takes a while
  * (INBOX_LOADING_AFTER_MS), and Retry's (`retry`) says so at once (#2621). While the Inbox's page
  * is closed (#3523), a live update reads nothing: it waits until the page opens (#3182). */
-async function loadInbox({ live = false, retry = false } = {}) {
+async function loadInbox({ live = false, retry = false, moving = false } = {}) {
   if (live && typeof readWhenShown === "function" && !readWhenShown("inbox", $("#inbox-page"), inboxReread)) return;
   const seq = ++inboxState.seq;
   let timer = null;
@@ -882,17 +885,18 @@ async function loadInbox({ live = false, retry = false } = {}) {
     const failed = inboxState.error;
     inboxState.available = true;
     inboxState.error = "";
-    const answer = inboxWithSnoozed(inbox.value);
+    // A move may have updated the collection while this read waited for runs or follows.
+    const answer = inboxWithSnoozed(keptLatest(INBOX_LIST_PATH) ?? inbox.value);
     // A request the agent lists again was brought back, here or elsewhere (#3523).
     for (const r of answer?.requests ?? []) inboxState.askedGone?.delete(r.id);
-    const held = live && inboxState.info && inboxCalmHeld();
+    const held = (live || moving) && inboxState.info && inboxCalmHeld();
     if (held) {
       inboxState.pending = answer;
       // Only the rows wait for the pointer or focus to leave, not a change to "off".
       inboxDrawStates();
     } else inboxApply(answer);
     if (found && inboxState.found === found && searched.status === "fulfilled" && searched.value) {
-      const again = inboxWithSnoozed(searched.value);
+      const again = inboxWithSnoozed(keptLatest(found.path) ?? searched.value);
       if (held) found.pending = again;
       else Object.assign(found, { answer: again, pending: null });
     }
@@ -2445,7 +2449,7 @@ async function inboxBulkAct(action) {
     await inboxReloadAfter(action, done);
   }
   const pressed = document.activeElement;
-  renderInbox();
+  renderInbox({ restored: done });
   if (pressed?.hidden && $("#inbox-bulk").contains(pressed)) $("#inbox-bulk-said").focus();
 }
 
@@ -2465,7 +2469,9 @@ function inboxOfferBulkUndo(action, ids, single = null) {
       const results = await inboxBulk(undo, left);
       const refused = results.filter((x) => !x.ok);
       left = refused.map((x) => x.id);
-      await inboxReloadAfter(undo, results.filter((x) => x.ok).map((x) => x.id));
+      const restored = results.filter((x) => x.ok).map((x) => x.id);
+      await inboxReloadAfter(undo, restored);
+      renderInbox({ restored });
       if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
     },
     undone: () => {
@@ -2929,11 +2935,14 @@ async function inboxMoveOne(r, what) {
       if (what === "done") inboxOfferBulkUndo(what, [r.id], r);
     }
     await inboxReloadAfter(what, [r.id]);
+    if (what === "undone") undoOffers.get(`inbox-done:${r.id}`)?.end();
   } catch (err) {
     inboxState.errors.set(r.id, err.message);
   } finally {
     inboxState.busy.delete(r.id);
-    renderInbox();
+    // Redraw and move focus in the same turn. Otherwise focusout can release
+    // a held update while focus is briefly on the heading instead of the next row.
+    renderInbox({ restored: [r.id] });
   }
   if (destination && listed.includes(r.id)) inboxFocusAfterIgnore(r.id, after, `#inbox-${destination}-summary`, foldList);
 }
@@ -3002,52 +3011,98 @@ function inboxDropRequests(ids) {
   inboxState.shown = inboxShown();
 }
 
+/** Count only the owner's moves, not other changes in the same refresh (#3670).
+ * The visible page may share its count objects with a held or cached page. */
+function inboxCountMoves(page, before, moved, filtered = false) {
+  if (filtered && Number.isFinite(page.total)) page.total += moved.length - before.length;
+  for (const field of filtered ? ["fold_matches"] : ["views", "counts"]) {
+    if (!page[field]) continue;
+    const counts = { ...page[field] };
+    const count = (r, by) => {
+      const view = inboxSnoozed(r) ? "snoozed" : r.state;
+      if (Number.isFinite(counts[view])) counts[view] += by;
+    };
+    for (const r of before) count(r, -1);
+    for (const r of moved) count(r, 1);
+    page[field] = counts;
+  }
+}
+
+/** The bulk route answers only success or refusal per ID. A live read can overtake
+ * the button's refresh, so take the successful rows from the newest kept answer,
+ * even when loadInbox's sequence check discarded the button's read. */
+function inboxShowMoves(ids, found) {
+  const latest = keptLatest(INBOX_LIST_PATH);
+  if (!latest || !inboxState.info) return;
+  const moved = latest.requests.filter((r) => ids.has(r.id));
+  const info = inboxState.info;
+  // The previous row can be on a page read only through Find.
+  const returned = new Set(moved.map((r) => r.id));
+  inboxCountMoves(info, inboxHeldRequests().filter((r) => returned.has(r.id)), moved);
+  info.requests = keptMerge(info.requests, { changed: moved });
+  if (inboxState.pending) inboxState.pending = inboxWithSnoozed(latest);
+  // A move can remove a match from Find without removing it from the Inbox.
+  if (!found?.answer || found !== inboxState.found) return;
+  const searched = keptLatest(found.path);
+  if (!searched) return;
+  const was = found.answer.requests.filter((r) => ids.has(r.id));
+  const matches = searched.requests.filter((r) => ids.has(r.id));
+  inboxCountMoves(found.answer, was, matches, true);
+  found.answer.requests = keptMerge(found.answer.requests, { removed: [...ids], changed: matches });
+  if (found.pending) found.pending = inboxWithSnoozed(searched);
+}
+
 /** Refreshes after a bulk action. A request the owner brought back belongs in the list now,
  * not behind "N new – show". A delta may leave it out, and a large Undo can replace the
  * pages read with just the first page (#3555). Read back what is missing from the agent. */
 async function inboxReloadAfter(action, ids) {
-  // A request marked from Find may be past the unfiltered pages read. Its delta
-  // belongs in Done immediately, not behind "N new – show" when Find is cleared.
-  if (action === "done") for (const id of ids) inboxState.seen?.add(id);
-  if (!ids.length || !["undelete", "unarchive", "undone"].includes(action)) return loadInbox();
+  const moving = ["done", "archive", "undone", "unarchive"].includes(action);
+  if (!ids.length || (!moving && action !== "undelete")) return loadInbox({ moving });
+  const found = inboxState.found;
+  // A move from Find can be past the unfiltered pages read.
   for (const id of ids) {
     inboxState.askedGone?.delete(id);
     inboxState.seen?.add(id);
   }
   inboxState.askedKey = null;
-  await loadInbox();
-  if (!inboxPaged(inboxState.info)) return;
-  const failed = (err) => { inboxState.error = `The Inbox can't be read: ${err.message}`; };
-  await Promise.all([inboxRestoreCounts().catch(failed), inboxRestoreRows(action, ids, failed)]);
-  for (const id of ids) inboxState.seen?.add(id);
+  await loadInbox({ moving });
+  if (inboxPaged(inboxState.info)) {
+    const failed = (err) => { inboxState.error = `The Inbox can't be read: ${err.message}`; };
+    await inboxRestoreRows(action, ids, failed);
+    for (const id of ids) inboxState.seen?.add(id);
+  }
+  if (moving) {
+    inboxShowMoves(new Set(ids), found);
+    if (action === "archive") for (const id of ids) undoOffers.get(`inbox-done:${id}`)?.end();
+  }
   inboxState.shown = inboxShown();
-  renderInbox({ restored: ids });
 }
 
-async function inboxRestoreCounts() {
+async function inboxRestoreCounts(moving) {
   const kept = keptReads().get(INBOX_LIST_PATH);
   const version = kept?.version;
   const counts = await api("/api/inbox/counts");
   if (!inboxState.info || kept?.version !== version) return;
-  inboxKeepCounts(counts);
+  inboxKeepCounts(counts, moving && Boolean(inboxState.pending));
   if (typeof state === "object") state.inboxCounts = counts;
 }
 
 /** Keep the counts with the list too: a 304 must not put back the counts from before Undo.
  * Each request belongs to one view, even when the page reporting them is filtered. */
-function inboxKeepCounts({ views, counts }) {
+function inboxKeepCounts({ views, counts }, held = false) {
   const total = Object.values(views).reduce((n, value) => n + value, 0);
   const kept = keptReads().get(INBOX_LIST_PATH)?.answer;
-  for (const held of [inboxState.info, inboxState.pending, kept].filter(Boolean)) {
-    Object.assign(held, { views, total });
-    if (counts) held.counts = counts;
+  for (const page of [held ? null : inboxState.info, inboxState.pending, kept].filter(Boolean)) {
+    Object.assign(page, { views, total });
+    if (counts) page.counts = counts;
   }
 }
 
 /** Keep the query totals together, including for a subsequent 304. An unarchived row
  * can have stopped matching the filter altogether. */
-function inboxKeepFoundPage(found, page, remove = null) {
-  for (const held of [found.answer, found.pending, keptReads().get(found.path)?.answer].filter(Boolean)) {
+function inboxKeepFoundPage(found, page, remove = null, moving = false) {
+  const visible = moving && found.pending ? null : found.answer;
+  for (const held of [visible, found.pending, keptReads().get(found.path)?.answer].filter(Boolean)) {
     held.total = page.total;
     held.fold_matches = page.fold_matches;
     if (remove?.size) held.requests = held.requests.filter((r) => !remove.has(r.id));
@@ -3057,32 +3112,44 @@ function inboxKeepFoundPage(found, page, remove = null) {
 /** Read only missing rows, or ones still in the fold they just left. */
 async function inboxRestoreRows(action, ids, failed) {
   const previous = { unarchive: "archived", undone: "done" }[action];
+  const destination = { archive: "archived", done: "done" }[action];
   const missingFrom = (answer) => {
     const missing = new Set(ids);
     for (const r of answer.requests) {
-      if (r.state !== previous) missing.delete(r.id);
+      if (destination ? r.state === destination : r.state !== previous) missing.delete(r.id);
     }
     return missing;
   };
-  const missing = missingFrom(inboxState.info);
+  const missing = missingFrom(keptLatest(INBOX_LIST_PATH) ?? inboxState.info);
+  // A move already in the delta carries its counts. Only recover counts for a
+  // missing move or a delete's Undo, which can change the collection's size.
+  const moving = action !== "undelete";
+  const counts = missing.size || !moving ? inboxRestoreCounts(moving).catch(failed) : null;
   const gone = (inboxState.askedGone ??= new Set());
   // The find and chips have their own pages. Only the agent knows which requests match.
   const found = inboxState.found;
   if (found?.path && found.answer) {
-    // A filter on the former state alone can't list a restored request.
-    const states = new URLSearchParams(found.path.split("?")[1] ?? "").get("state");
-    const unmatched = states === previous;
-    await inboxRestorePages(missingFrom(found.answer), found, unmatched).catch(failed);
+    const query = new URLSearchParams(found.path.split("?")[1] ?? "");
+    const states = query.get("state");
+    const unmatched = destination
+      ? (states && !states.split(",").includes(destination)) || query.get("snoozed") === "true"
+      : states === previous;
+    const searched = keptLatest(found.path) ?? found.answer;
+    const missingMatches = missingFrom(searched);
+    // A delta may already have removed every row excluded by the destination filter.
+    if (!unmatched || searched.requests.some((r) => missingMatches.has(r.id))) {
+      await inboxRestorePages(missingMatches, found, unmatched, moving).catch(failed);
+    }
   }
   // Use row summaries for a large Undo rather than opening every request's messages.
-  if (ids.length > INBOX_PAGE) await inboxRestorePages(missing).catch(failed);
+  if (ids.length > INBOX_PAGE) await inboxRestorePages(missing, null, false, moving).catch(failed);
   const wanted = [...missing];
   for (let at = 0; at < wanted.length; at += INBOX_PAGE) {
     let ask = wanted.slice(at, at + INBOX_PAGE);
     for (let tries = 0; ask.length && tries < 3; tries += 1) {
       if (!inboxState.info) return;
       const version = keptReads().get(INBOX_LIST_PATH)?.version;
-      const before = new Map(inboxState.info.requests.map((r) => [r.id, r]));
+      const before = new Map((keptLatest(INBOX_LIST_PATH)?.requests ?? []).map((r) => [r.id, r]));
       const items = await inboxReadRequests(ask, gone, failed);
       const latest = new Map((keptLatest(INBOX_LIST_PATH)?.requests ?? []).map((r) => [r.id, r]));
       const moved = keptReads().get(INBOX_LIST_PATH)?.version !== version;
@@ -3100,15 +3167,16 @@ async function inboxRestoreRows(action, ids, failed) {
           add.push(r);
         }
       }
-      inboxAddRequests(add);
+      inboxAddRequests(add, null, moving);
     }
   }
+  await counts;
 }
 
 /** Recover restored rows without skipping unread rows for Show more. A search may have
  * missed a match on any page, even one already read, so check it from the start. When the
  * search can't match them (`unmatched`), only its first page is read, for its total. */
-async function inboxRestorePages(missing, found = null, unmatched = false) {
+async function inboxRestorePages(missing, found = null, unmatched = false, moving = false) {
   const path = found ? found.path : INBOX_LIST_PATH;
   const list = found ?? inboxState;
   const read = new Set();
@@ -3119,9 +3187,9 @@ async function inboxRestorePages(missing, found = null, unmatched = false) {
     const page = await keptPage(path, cursor ? `${path}&cursor=${encodeURIComponent(cursor)}` : path);
     if (found && inboxState.found !== found) return;
     const items = unmatched ? [] : page.items.filter((r) => missing.delete(r.id) && !inboxState.askedGone?.has(r.id));
-    inboxAddRequests(items, found);
+    inboxAddRequests(items, found, moving);
     if (cursor && list.next === cursor && items.length === page.items.length) list.next = page.next;
-    if (found) inboxKeepFoundPage(found, page, unmatched || !page.next ? missing : null);
+    if (found) inboxKeepFoundPage(found, page, unmatched || !page.next ? missing : null, moving);
     if (unmatched) return;
     cursor = page.next;
   } while (missing.size && cursor && !read.has(cursor));
@@ -3152,8 +3220,9 @@ function inboxOfferDeleteUndo(ids, what, undone = null) {
       }
       const refused = results.filter((x) => !x.ok);
       left = refused.map((x) => x.id);
-      await inboxReloadAfter("undelete", results.filter((x) => x.ok).map((x) => x.id));
-      renderInbox();
+      const restored = results.filter((x) => x.ok).map((x) => x.id);
+      await inboxReloadAfter("undelete", restored);
+      renderInbox({ restored });
       if (refused.length) throw new Error(inboxRefusedWords(refused, "brought back"));
     },
     undone: () => {

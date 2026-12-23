@@ -2367,18 +2367,26 @@ async function serverFind() {
   });
   answer = (call, body) => {
     if (call === "GET /api/inbox?limit=50") return { body: page(all.slice(0, 50), 60, "c50") };
-    if (call === "GET /api/inbox?limit=50&q=signing") return { body: page([all[55]], 1, null) };
+    if (call === "GET /api/inbox?limit=50&q=signing") {
+      const done = all[55].state === "done";
+      return { body: { ...page([all[55]], 1, null), version: done ? 8 : 7, fold_matches: { done: done ? 1 : 0 } } };
+    }
     if (call === "POST /api/inbox/bulk") {
       assert.deepEqual(body, { action: "done", ids: ["p55"] });
       all[55] = { ...all[55], state: "done", done_at: "2026-12-22T12:30:00Z", done_by: "work" };
       return { body: { results: [{ id: "p55", ok: true }] } };
     }
-    if (call === "GET /api/inbox?limit=50&since=7" || call === "GET /api/inbox?limit=50&q=signing&since=7") {
-      return { body: {
-        collection: "inbox", version: 8, since: 7, full: false, changed: [all[55]], total: call.includes("q=") ? 1 : 60,
-        counts: { waiting: 56 }, views: { waiting: 56, triaged: 1, done: 2, ignored: 1 },
-      } };
+    if (call === "GET /api/inbox?limit=50&since=7") {
+      // A full refresh can miss the request that only Find had.
+      return { body: { ...page(all.slice(0, 50), 60, "c50"), version: 8, since: 7,
+        counts: { waiting: 56 }, views: { waiting: 56, triaged: 1, done: 2, ignored: 1 } } };
     }
+    if (call === "GET /api/inbox/requests/p55") return { body: { ...all[55], places: [all[55].place] } };
+    if (call === "GET /api/inbox/counts") {
+      return { body: { counts: { waiting: 56 }, views: { waiting: 56, triaged: 1, done: 2, ignored: 1 } } };
+    }
+    // The search's 304 still has the old state, so the move needs recovery there too.
+    if (call === "GET /api/inbox?limit=50&q=signing&since=7") return { body: null };
     if (call === "GET /api/inbox?limit=50&q=send") {
       return { body: { ...page(all.slice(0, 50), 51, "c50"), fold_matches: { done: 1 } } };
     }
@@ -2525,12 +2533,20 @@ async function serverFind() {
   const pick = rowOf("p55").querySelector(".inbox-pick");
   pick.checked = true;
   await fire(pick, "change");
+  await fire($("#inbox-rows"), "pointerenter");
   await fire($("#inbox-bulk-mark-done"), "click");
+  assert.equal(words($("#inbox-done-summary")), "Done (2) · 1 match");
+  assert.equal(words($("#inbox-count")), "56 waiting");
+  await showFold("inbox-done");
+  assert.match(meta(rowOf("p55")), /Marked done by work at /);
   find("");
   await settled();
   await showFold("inbox-done");
   assert.equal(title(rowOf("p55")), "Rotate the signing key", "marked from Find, not hidden behind N new");
   assert.equal($("#inbox-fresh-show").hidden, true);
+  $("#inbox-h").focus();
+  await fire($("#inbox-rows"), "pointerleave");
+  assert.equal(words($("#inbox-done-summary")), "Done (2)");
   await showFold("inbox-done", false);
 
   // The only matches are in a closed fold. Neither the first page nor the whole view's
@@ -2806,6 +2822,117 @@ async function markDone() {
   assert.equal($("#inbox-done-undo [data-undo]"), null);
   assert.ok(lines(rowOf(review.id)).includes("Back: Ana Example asked you again in a new @mention, at 12345"));
   console.log("ok: Mark done moves one or many requests to Done by completion date, Undo restores each state and a new ask names who asked");
+}
+
+// A collection event can start another read before the button's refresh finishes (#3670).
+async function heldMoves() {
+  const items = Array.from({ length: 122 }, (_, i) => ({
+    ...newsletter, id: `e000${String(i).padStart(4, "0")}`, asked_ms: newsletter.asked_ms - i,
+  }));
+  const [first, next, other] = items;
+  let version = 1;
+  const changedAt = new Map();
+  const change = (r, fields) => {
+    Object.assign(r, fields);
+    changedAt.set(r.id, ++version);
+  };
+  const counts = () => {
+    const views = { ignored: 0, done: 0, archived: 0 };
+    for (const r of items) views[r.state]++;
+    return { views, counts: { ignored: views.ignored } };
+  };
+  let overtake = false;
+  let onRefresh = () => S.loadInbox({ live: true });
+  answer = async (call, body) => {
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    if (call === "GET /api/inbox/counts") return { body: counts() };
+    if (call === "POST /api/inbox/bulk") {
+      assert.deepEqual(body.ids, [first.id]);
+      const state = { done: "done", archive: "archived", undone: "ignored", unarchive: "ignored" }[body.action];
+      change(first, {
+        state, done_by: state === "done" ? "work" : null, done_at: state === "done" ? "2026-12-22T14:00:00Z" : null,
+      });
+      overtake = true;
+      return { body: { results: [{ id: first.id, ok: true }] } };
+    }
+    const page = { collection: "inbox", version, on: true, total: items.length, ...counts() };
+    if (call === "GET /api/inbox?limit=50") return { body: { ...page, full: true, items: items.slice(0, 50), next: items[49].id } };
+    const since = Number(call.match(/^GET \/api\/inbox\?limit=50&since=(\d+)$/)[1]);
+    if (overtake) {
+      overtake = false;
+      await onRefresh();
+    }
+    if (since === version) return { body: null };
+    return { body: { ...page, since, full: false, changed: items.filter((r) => changedAt.get(r.id) > since) } };
+  };
+  await S.loadInbox();
+  await showFold("inbox-ignored");
+  const ignored = () => ignoredRows().map((r) => r.dataset.request);
+  const before = ignored();
+  assert.equal(before.length, 50);
+  await fire($("#inbox-rows"), "pointerenter");
+  change(other, { state: "archived" });
+  await S.loadInbox({ live: true });
+  for (const [action, fold, label] of [["done", "done", "Done"], ["archive", "archived", "Archived"]]) {
+    const button = control(rowOf(first.id), action);
+    button.focus();
+    await fire(button, "click");
+    assert.deepEqual(ignored(), before.slice(1), "only the owner's row moved");
+    assert.equal(document.activeElement, rowButton(next.id));
+    assert.equal(words($("#inbox-ignored-summary")), "Ignored (121)");
+    assert.equal(words($(`#inbox-${fold}-summary`)), `${label} (1)`);
+    await showFold(`inbox-${fold}`);
+    assert.ok($(`#inbox-${fold}-list`).contains(rowOf(first.id)));
+    assert.equal(chip(rowOf(first.id)), action === "done" ? "Done" : "Skipped · Archived");
+    if (action === "done") assert.match(meta(rowOf(first.id)), /Marked done by work at /);
+    const undo = action === "done" ? $("#inbox-done-undo [data-undo]") : control(rowOf(first.id), "unarchive");
+    await fire(undo, "click");
+    assert.deepEqual(ignored(), before);
+    assert.equal(words($("#inbox-ignored-summary")), "Ignored (122)");
+    assert.equal($(`#inbox-${fold}`).hidden, true);
+  }
+  // Unarchive in the bar has its own Undo. Releasing the held update must
+  // keep that last move as well as reveal the other device's archive.
+  await fire(control(rowOf(first.id), "archive"), "click");
+  await showFold("inbox-archived");
+  const box = rowOf(first.id).querySelector(".inbox-pick");
+  box.checked = true;
+  await fire(box, "change");
+  await fire($("#inbox-bulk-unarchive"), "click");
+  assert.deepEqual(ignored(), before);
+  await fire($("#inbox-bulk-undo [data-undo]"), "click");
+  assert.deepEqual(ignored(), before.slice(1));
+  assert.equal(words($("#inbox-archived-summary")), "Archived (1)");
+  $("#inbox-h").focus();
+  await fire($("#inbox-rows"), "pointerleave");
+  assert.deepEqual(ignored(), before.slice(1).filter((id) => id !== other.id));
+  assert.equal(words($("#inbox-archived-summary")), "Archived (2)");
+
+  // The next live read got the old list before the button's delta, but its
+  // runs arrive last. Releasing focus must not put the old list back.
+  let lateRead;
+  let finishRuns;
+  onRefresh = () => {
+    const normal = answer;
+    answer = (call) => call === "GET /api/inbox/runs"
+      ? new Promise((resolve) => { finishRuns = () => resolve({ body: { runs: [] } }); })
+      : { body: null };
+    lateRead = S.loadInbox({ live: true });
+    answer = normal;
+  };
+  const unarchive = control(rowOf(first.id), "unarchive");
+  unarchive.focus();
+  await fire(unarchive, "click");
+  assert.deepEqual(ignored(), before.filter((id) => id !== other.id));
+  assert.equal(document.activeElement, rowOf(first.id).querySelector('[data-inbox-focus="archive"]'));
+  finishRuns();
+  await lateRead;
+  $("#inbox-h").focus();
+  await fire($("#inbox-rows"), "focusout");
+  assert.deepEqual(ignored(), before.filter((id) => id !== other.id));
+  assert.equal(words($("#inbox-archived-summary")), "Archived (1)");
+  console.log("ok: only the owner's moves and Undo show while live Inbox changes wait");
 }
 
 // Issue #3523: Archive, Unarchive and Delete in the Inbox. A request's pane archives it into the
@@ -3530,7 +3657,7 @@ async function closedDrawsNothing() {
 const sections = {
   "done-elsewhere": doneElsewhere, "reading-pane": readingPane, "reading-kept": readingKept, groups, selection, paging, snooze: snoozing, states,
   "server-pages": serverPages, "needs-you": needsYouPaged, "server-find": serverFind, page: inboxPage,
-  "mark-done": markDone, "archive-delete": archiveDelete, "closed-draws-nothing": closedDrawsNothing,
+  "mark-done": markDone, "held-moves": heldMoves, "archive-delete": archiveDelete, "closed-draws-nothing": closedDrawsNothing,
 };
 const section = sections[process.argv[2]];
 // The Inbox reads only while its page shows (#3182, #3523): each section works on it open.
