@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-SKILL-SIZE-LF-3623",
+      "area": "github",
+      "claim": "A repository skill is measured as stored, with LF line endings, as lessons pull requests measure it: a Windows checkout's CRLF line endings don't count, so a skill under 64 KB with LF goes into prompts on every system, and one over 64 KB with LF is left out everywhere, saying it is over 64 KB (#3623).",
+      "tests": [
+        "lib::repository_skills::a_skill_checked_out_with_crlf_line_endings_is_measured_as_stored"
+      ]
+    }
+  ]
+}
