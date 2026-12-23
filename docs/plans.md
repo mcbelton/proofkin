@@ -3074,6 +3074,12 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   with the CLI are picked up within 30 seconds, without a restart.
 - A schedule never overlaps itself: if a run is still going when the next one is due, the
   next one is skipped. A run missed while the agent was off runs **once** when it starts.
+- A scheduled run that goes on after the agent restarts is still its schedule's: the
+  schedule shows it running, Run now and its next due time wait for it, and its result is
+  recorded when it ends, cancelled or failed too. Its result never goes on a schedule that
+  replaced it under the same name. A run kept by an older release, or whose schedule was
+  removed or replaced, goes on as a plain plan: its schedule's last result says
+  `cancelled: the run didn't go on after the restart`.
 - The plan is checked like any other before it runs. If it can't start (say a peer it
   needs is still reconnecting after a restart), it is tried again every 2 minutes for an
   hour, then recorded as **missed** with the reason, and the schedule counts on from then.
@@ -3087,3 +3093,30 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   runs next ("in 3 hours"), its last run's result with a link to the evidence run, and
   **Run now**, **Pause**/**Resume**, **Edit** and **Delete**. Steps of scheduled runs
   appear as tasks, like any plan.
+
+### A scheduled run that was going when the agent restarted
+
+A restart doesn't lose a scheduled run that was in the middle. Like any plan run, it goes
+on after the restart, and the schedule
+takes it back as its own:
+
+- **What you see.** **Tasks** shows the run's steps with the `Schedule` label, as before the
+  restart: the steps that had ended as they ended, the others waiting and then running
+  again. The schedule's row in **Schedules** says **running**, with the run's start time,
+  and links to that run. `proofkin schedule list` shows it as `running` too.
+- **No second run.** While the recovered run is going, the schedule counts as running, as
+  if the agent had never stopped. **Run now** says "already running" and starts nothing,
+  and a due time is skipped, like any run that is still going when the next is due. The
+  schedule is marked running before any run can start, so a due tick right after the
+  restart can't beat the recovery.
+- **The verdict and the evidence.** The row keeps saying **running** until the run ends.
+  Then it shows the run's verdict (`PASS`, `FAIL`, `CANCELLED`, …) and the link to its
+  evidence run, the same as for a run that never restarted. Neither appears earlier,
+  and a recovered run that is still going shows no verdict from before the restart.
+- **A run that can't be recovered.** If the run's record can't be read, its plan no longer
+  parses or checks, or its steps can't go on (the feed says why), the schedule doesn't
+  stay **running** forever. As the agent starts, its entry is released and the last result
+  says `cancelled: the run didn't go on after the restart`, followed by the reason when the
+  run's record named the schedule. The same goes for a run an older release kept, which has
+  no link to its schedule. It has no evidence link, because no evidence run was made. The
+  schedule then runs at its next due time, and **Run now** works again at once.

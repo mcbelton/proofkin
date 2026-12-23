@@ -170,8 +170,8 @@ use plan_runs::{
 };
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
-    show_tracked, start_plan, start_plan_for, start_plan_now, start_plan_with_images, step_view,
-    wait_problems,
+    show_tracked, start_plan, start_plan_for, start_plan_with_images, start_scheduled_plan,
+    step_view, wait_problems,
 };
 use plan_view::{PlanRunView, StepCard};
 use playbooks::{
@@ -2198,7 +2198,8 @@ async fn start_inner(
     // Before the plans resume, so their steps' places in line show from the start (#1839).
     plan_priority::watch_line(&shared);
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
-    stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
+    let resumed = resume_plans(&shared);
+    stopped.steps = stopped.steps.saturating_sub(resumed.tasks);
     retries.restore();
     queued_resume::restore(&shared);
     queued_resume::follow_setting(&shared);
@@ -2209,7 +2210,8 @@ async fn start_inner(
         shared.unsaved.notify_one();
     }
     keep_tasks(&shared);
-    start_scheduler(&shared);
+    // The scheduled runs that went on hold their schedules before any is due again.
+    start_scheduler(&shared, resumed.scheduled, resumed.lost);
     // After the plans resumed: a flow's running plan is one of them.
     ideas::resume(&shared);
     settle_tracked_runs(&shared);
@@ -4012,6 +4014,11 @@ struct PlanProgress {
     /// ([`crate::fix_main::VIA`]). Its record carries it, and so does a run that resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<String>,
+    /// The schedule run that started it, when a schedule did: a run that goes on after a
+    /// restart stays that schedule's (see [`crate::schedule::Scheduler::adopt`]). Older
+    /// checkpoints have none, and their runs are no schedule's after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schedule: Option<crate::schedule::ScheduleLink>,
     /// What its steps' timeouts cut short, and the steps its owner tried again now (#2962):
     /// they run so again after a restart.
     #[serde(default, skip_serializing_if = "crate::plan::Retries::is_empty")]
@@ -4552,6 +4559,65 @@ mod tests {
         assert!(kept.running("check", &StepState::Waiting));
         kept.save(dir.path());
         assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
+
+    /// A run a schedule started keeps that schedule's run in its checkpoint, so it is still
+    /// that schedule's after a restart, even when another schedule runs the same plan. A
+    /// checkpoint an older release kept has none: its origin alone ties it to no schedule.
+    #[test]
+    fn a_scheduled_runs_checkpoint_keeps_its_own_schedule_across_a_restart() {
+        use crate::schedule::ScheduleLink;
+        let dir = tempfile::tempdir().unwrap();
+        let text = "check @worker Report the health of the service";
+        let link = |name: &str, created_unix| ScheduleLink {
+            name: name.into(),
+            created_unix,
+            run_unix: 1_700_000_000,
+        };
+        for (plan, run, schedule) in [
+            (4, "run-a", link("nightly", 100)),
+            (5, "run-b", link("hourly", 100)),
+        ] {
+            PlanProgress {
+                run_id: run.into(),
+                text: text.into(),
+                plan,
+                via: Some(plan_runs::SCHEDULE_VIA.into()),
+                schedule: Some(schedule),
+                ..PlanProgress::default()
+            }
+            .save(dir.path());
+        }
+        let reload = |plan| -> PlanProgress {
+            serde_json::from_slice(&std::fs::read(PlanProgress::path(dir.path(), plan)).unwrap())
+                .unwrap()
+        };
+        let (a, b) = (reload(4), reload(5));
+        assert_eq!(
+            (a.run_id.as_str(), a.schedule),
+            ("run-a", Some(link("nightly", 100)))
+        );
+        assert_eq!(
+            (b.run_id.as_str(), b.schedule),
+            ("run-b", Some(link("hourly", 100)))
+        );
+
+        let legacy = serde_json::json!({
+            "run_id": "run-old",
+            "text": text,
+            "started": 1,
+            "plan": 6,
+            "steps": {},
+            "via": "Schedule",
+        });
+        let legacy: PlanProgress = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.via.as_deref(), Some(plan_runs::SCHEDULE_VIA));
+        assert_eq!(
+            legacy.schedule, None,
+            "no link is made up from its origin or plan"
+        );
+        let unscheduled = serde_json::to_value(PlanProgress::default()).unwrap();
+        assert!(unscheduled.get("schedule").is_none(), "{unscheduled}");
     }
 
     /// Issue #2962: a step tried again now is kept so in the run's checkpoint at once, with the

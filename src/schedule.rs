@@ -369,20 +369,79 @@ pub struct Outcome {
     pub run_id: Option<String>,
 }
 
+/// Which schedule started a plan run, and which of its runs it is: kept with the run, so a run
+/// that goes on after the agent restarts is still that schedule's (see [`Scheduler::adopt`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleLink {
+    pub name: String,
+    /// The schedule's `created_unix`: one removed and added again under its name is another.
+    pub created_unix: i64,
+    /// When the scheduler started this run: the schedule's `last_run_unix` while it runs.
+    pub run_unix: i64,
+}
+
+impl ScheduleLink {
+    /// The run `schedule` is starting, as [`Launch`] is given it.
+    pub fn of(schedule: &Schedule) -> Self {
+        Self {
+            name: schedule.name.clone(),
+            created_unix: schedule.created_unix,
+            run_unix: schedule.last_run_unix.unwrap_or_default(),
+        }
+    }
+
+    fn key(&self) -> (String, i64) {
+        (self.name.clone(), self.created_unix)
+    }
+
+    /// `schedule` is the one that started this run, and still records it as running.
+    fn runs_in(&self, schedule: &Schedule) -> bool {
+        self.is_of(schedule) && schedule.last_result.as_deref() == Some("running")
+    }
+
+    /// `schedule` is the one that started this run, and this run is its last.
+    fn is_of(&self, schedule: &Schedule) -> bool {
+        schedule.name == self.name
+            && schedule.created_unix == self.created_unix
+            && schedule.last_run_unix == Some(self.run_unix)
+    }
+}
+
+/// The last result of a schedule whose run didn't go on as its own after the agent restarted
+/// (see [`Scheduler::release_unheld`]).
+pub const NOT_RESUMED: &str = "cancelled: the run didn't go on after the restart";
+
+/// A run to await, until it ends with its [`Outcome`].
+pub type Run = Pin<Box<dyn Future<Output = Outcome> + Send>>;
+
 /// Starts one schedule's plan: checks it (peers, folders, checks...) and returns
-/// the run to await, or why it can't start now.
-pub type Launch =
-    Arc<dyn Fn(Schedule) -> Result<Pin<Box<dyn Future<Output = Outcome> + Send>>> + Send + Sync>;
+/// the run to await, or why it can't start now. The schedule is given as of this run: its
+/// `last_run_unix` is when it starts (see [`ScheduleLink::of`]).
+pub type Launch = Arc<dyn Fn(Schedule) -> Result<Run> + Send + Sync>;
+
+/// The schedules running now, each by its name and `created_unix`.
+type RunningSet = Arc<Mutex<HashSet<(String, i64)>>>;
 
 /// Removes a schedule from the running set however its run ends (even a panic).
 struct Running {
-    set: Arc<Mutex<HashSet<String>>>,
-    name: String,
+    set: RunningSet,
+    key: (String, i64),
+}
+
+impl Running {
+    /// Holds `link`'s schedule as running, unless it runs already.
+    fn hold(set: &RunningSet, link: &ScheduleLink) -> Option<Self> {
+        let key = link.key();
+        set.lock().unwrap().insert(key.clone()).then(|| Self {
+            set: set.clone(),
+            key,
+        })
+    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.set.lock().unwrap().remove(&self.name);
+        self.set.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -392,7 +451,7 @@ impl Drop for Running {
 pub struct Scheduler {
     path: PathBuf,
     launch: Launch,
-    running: Arc<Mutex<HashSet<String>>>,
+    running: RunningSet,
     changed: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs that fell due before this were missed while the agent was off: their
     /// grace period counts from here, so peers have time to reconnect.
@@ -420,8 +479,15 @@ impl Scheduler {
         &self.path
     }
 
+    /// A run of a schedule named `name` is going, the one of that name now or one it replaced.
     pub fn is_running(&self, name: &str) -> bool {
-        self.running.lock().unwrap().contains(name)
+        self.running.lock().unwrap().iter().any(|(n, _)| n == name)
+    }
+
+    /// A run of `schedule` itself is going (not of one it replaced under its name).
+    pub fn is_running_schedule(&self, schedule: &Schedule) -> bool {
+        let key = (schedule.name.clone(), schedule.created_unix);
+        self.running.lock().unwrap().contains(&key)
     }
 
     /// Checks for due schedules every `tick`, the first time after one `tick` (so
@@ -448,7 +514,7 @@ impl Scheduler {
         };
         let mut started = Vec::new();
         for s in store.schedules.into_iter().filter(|s| s.due(now)) {
-            if self.is_running(&s.name) {
+            if self.is_running_schedule(&s) {
                 continue;
             }
             let name = s.name.clone();
@@ -484,32 +550,90 @@ impl Scheduler {
             .get(name)
             .cloned()
             .with_context(|| format!("no schedule named '{name}'"))?;
-        if self.is_running(name) {
+        if self.is_running_schedule(&schedule) {
             bail!("schedule '{name}' is already running");
         }
         self.start(schedule, &Local::now())
     }
 
-    fn start(&self, schedule: Schedule, now: &DateTime<Local>) -> Result<()> {
-        let name = schedule.name.clone();
-        if !self.running.lock().unwrap().insert(name.clone()) {
-            bail!("schedule '{name}' is already running");
+    /// Takes up `run`, the run `link` names that went on after the agent restarted, before
+    /// ticks or Run now can start the schedule again: the schedule is held as running until
+    /// the run ends, and its verdict is recorded as any run's. Refused, leaving the schedule
+    /// free and the run unrecorded, when the store can't be read or its schedule of that name
+    /// isn't `link`'s or no longer records that run as running (it was removed, replaced or
+    /// its run ended).
+    pub fn adopt(&self, link: &ScheduleLink, run: Run) -> Result<()> {
+        let store = ScheduleStore::load(&self.path)?;
+        if !store.get(&link.name).is_some_and(|s| link.runs_in(s)) {
+            bail!(
+                "schedule '{}' doesn't wait for this run any more",
+                link.name
+            );
         }
-        let guard = Running {
-            set: self.running.clone(),
-            name: name.clone(),
+        let guard = Running::hold(&self.running, link)
+            .with_context(|| format!("schedule '{}' is already running", link.name))?;
+        self.finish(guard, link.clone(), run);
+        self.notify();
+        Ok(())
+    }
+
+    /// Ends the record of each schedule still recorded as running that no run holds, once at
+    /// start after [`Self::adopt`] took up the runs that went on: its run didn't go on after the
+    /// restart as this schedule's (an older release kept it without its link, its record
+    /// couldn't be read or it couldn't go on), so it says so, with why when `lost` has its run.
+    /// It has no evidence run.
+    pub fn release_unheld(&self, lost: &[(ScheduleLink, String)]) {
+        let mut released = false;
+        let result = ScheduleStore::update(&self.path, |store| {
+            for s in &mut store.schedules {
+                if s.last_result.as_deref() != Some("running") || self.is_running_schedule(s) {
+                    continue;
+                }
+                let why = lost.iter().find(|(link, _)| link.is_of(s));
+                s.last_result = Some(match why {
+                    Some((_, why)) => format!("{NOT_RESUMED}: {why}"),
+                    None => NOT_RESUMED.to_owned(),
+                });
+                s.last_run_id = None;
+                released = true;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) if released => self.notify(),
+            Ok(()) => {}
+            Err(e) => eprintln!("could not release the schedules no run holds: {e:#}"),
+        }
+    }
+
+    fn start(&self, mut schedule: Schedule, now: &DateTime<Local>) -> Result<()> {
+        let at = now.timestamp();
+        schedule.last_run_unix = Some(at);
+        let link = ScheduleLink::of(&schedule);
+        let name = schedule.name.clone();
+        let Some(guard) = Running::hold(&self.running, &link) else {
+            bail!("schedule '{name}' is already running");
         };
         let run = (self.launch)(schedule)?;
-        let at = now.timestamp();
-        self.record(&name, |s| {
+        let started = |s: &Schedule| s.created_unix == link.created_unix;
+        if self.save(&name, started, |s| {
             s.last_run_unix = Some(at);
             s.last_result = Some("running".into());
             s.last_run_id = None;
             s.retry_unix = None;
-        });
+        }) {
+            self.notify();
+        }
+        self.finish(guard, link, run);
+        Ok(())
+    }
+
+    /// Awaits `run` (one it started, or one [`Self::adopt`] took up), records its verdict and
+    /// evidence run id on the schedule `link` names if that still records this run as running
+    /// (never on one that replaced it), then frees the schedule and says it changed.
+    fn finish(&self, guard: Running, link: ScheduleLink, run: Run) {
         let this = self.clone();
         tokio::spawn(async move {
-            let _guard = guard;
             use futures_util::FutureExt;
             let outcome = std::panic::AssertUnwindSafe(run)
                 .catch_unwind()
@@ -518,28 +642,51 @@ impl Scheduler {
                     verdict: "cancelled: the run stopped unexpectedly".into(),
                     run_id: None,
                 });
-            this.record(&name, |s| {
-                s.last_result = Some(outcome.verdict);
-                s.last_run_id = outcome.run_id;
-            });
+            this.save(
+                &link.name,
+                |s| link.runs_in(s),
+                |s| {
+                    s.last_result = Some(outcome.verdict);
+                    s.last_run_id = outcome.run_id;
+                },
+            );
+            drop(guard);
+            this.notify();
         });
-        Ok(())
     }
 
     fn record(&self, name: &str, update: impl FnOnce(&mut Schedule)) {
+        if self.save(name, |_| true, update) {
+            self.notify();
+        }
+    }
+
+    /// Changes schedule `name` with `update` when `which` holds for it; false if the store
+    /// couldn't be saved.
+    fn save(
+        &self,
+        name: &str,
+        which: impl FnOnce(&Schedule) -> bool,
+        update: impl FnOnce(&mut Schedule),
+    ) -> bool {
         let result = ScheduleStore::update(&self.path, |store| {
-            if let Some(s) = store.get_mut(name) {
+            if let Some(s) = store.get_mut(name).filter(|s| which(s)) {
                 update(s);
             }
             Ok(())
         });
         match result {
-            Ok(()) => {
-                if let Some(changed) = &self.changed {
-                    changed();
-                }
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("could not record schedule '{name}': {e:#}");
+                false
             }
-            Err(e) => eprintln!("could not record schedule '{name}': {e:#}"),
+        }
+    }
+
+    fn notify(&self) {
+        if let Some(changed) = &self.changed {
+            changed();
         }
     }
 }
@@ -772,5 +919,170 @@ mod tests {
             [7200, 14400, 21600]
         );
         assert!(upcoming("every 1m", &from, 3).is_err());
+    }
+
+    /// A run that went on after a restart holds its own schedule, not another one running the
+    /// same plan, before ticks or Run now can start it again; its end, a cancellation too, is
+    /// recorded on that schedule alone. A link to a schedule that was replaced, or whose run
+    /// already ended, leaves it free; a schedule without one (an older release's run) is free
+    /// too, and at start its record says its run didn't go on after the restart, with why when
+    /// it is known; and a schedule that replaces one keeps its own record when the old run ends.
+    #[tokio::test]
+    async fn a_run_that_went_on_after_a_restart_holds_its_own_schedule_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        let plan = "check @worker Report the health of the service";
+        let ran_unix = Local::now().timestamp() - 2 * 3600;
+        let mut store = ScheduleStore::default();
+        for name in ["nightly", "hourly", "ended", "replaced", "swapped"] {
+            let mut s = Schedule::new(name, "every 1h", plan, "").unwrap();
+            s.created_unix -= 3 * 3600;
+            s.last_run_unix = Some(ran_unix);
+            s.last_result = Some(if name == "ended" {
+                "PASS: 1/1 claims proven".into()
+            } else {
+                "running".into()
+            });
+            store.add(s);
+        }
+        store.save(&path).unwrap();
+        let link = |name: &str| ScheduleLink::of(store.get(name).unwrap());
+
+        let (release, wait) = tokio::sync::watch::channel(false);
+        let ends = |verdict: String, run_id: &str| -> Run {
+            let (mut wait, run_id) = (wait.clone(), run_id.to_owned());
+            Box::pin(async move {
+                wait.wait_for(|go| *go).await.unwrap();
+                Outcome {
+                    verdict,
+                    run_id: Some(run_id),
+                }
+            })
+        };
+        let launches = wait.clone();
+        let launch: Launch = Arc::new(move |s: Schedule| {
+            let mut wait = launches.clone();
+            Ok(Box::pin(async move {
+                wait.wait_for(|go| *go).await.unwrap();
+                Outcome {
+                    verdict: format!("PASS: ran {}", s.name),
+                    run_id: Some(format!("run-{}", s.name)),
+                }
+            }))
+        });
+        let told = Arc::new(Mutex::new(0));
+        let counter = told.clone();
+        let scheduler = Scheduler::new(path.clone(), launch)
+            .on_change(Arc::new(move || *counter.lock().unwrap() += 1));
+
+        let cancelled = "CANCELLED: 0/1 claims proven, 0/1 steps done".to_owned();
+        scheduler
+            .adopt(&link("nightly"), ends(cancelled.clone(), "run-nightly"))
+            .unwrap();
+        assert_eq!(*told.lock().unwrap(), 1, "Schedules are told");
+        let again = scheduler.adopt(&link("nightly"), ends(cancelled.clone(), "run-x"));
+        assert!(again.unwrap_err().to_string().contains("already running"));
+        let ended = scheduler.adopt(&link("ended"), ends("PASS".into(), "run-ended"));
+        assert!(ended.is_err(), "its run ended before the restart");
+        let older = ScheduleLink {
+            created_unix: link("replaced").created_unix - 1,
+            ..link("replaced")
+        };
+        assert!(
+            scheduler
+                .adopt(&older, ends("PASS".into(), "run-old"))
+                .is_err(),
+            "a run of the schedule it replaced"
+        );
+        let earlier = ScheduleLink {
+            run_unix: ran_unix - 3600,
+            ..link("replaced")
+        };
+        assert!(
+            scheduler
+                .adopt(&earlier, ends("PASS".into(), "run-old"))
+                .is_err(),
+            "not its last run"
+        );
+        scheduler
+            .adopt(&link("swapped"), ends("FAIL: stale".into(), "run-stale"))
+            .unwrap();
+        let held = |name: &str| {
+            let store = ScheduleStore::load(&path).unwrap();
+            scheduler.is_running_schedule(store.get(name).unwrap())
+        };
+        assert!(held("nightly") && held("swapped"));
+        assert!(!held("hourly") && !held("ended") && !held("replaced"));
+        // At start, the schedules still recorded as running that no run holds are released,
+        // with why when their run couldn't go on.
+        let why = "its plan no longer reads";
+        scheduler.release_unheld(&[
+            (link("replaced"), why.into()),
+            (link("nightly"), why.into()),
+        ]);
+        let saved = ScheduleStore::load(&path).unwrap();
+        let last = |name: &str| saved.get(name).unwrap().last_result.clone();
+        assert_eq!(last("hourly").as_deref(), Some(NOT_RESUMED));
+        assert_eq!(last("replaced"), Some(format!("{NOT_RESUMED}: {why}")));
+        assert_eq!(last("ended").as_deref(), Some("PASS: 1/1 claims proven"));
+        assert_eq!(
+            last("nightly").as_deref(),
+            Some("running"),
+            "held: not released"
+        );
+        assert_eq!(last("swapped").as_deref(), Some("running"));
+        assert_eq!(
+            saved.get("hourly").unwrap().last_status(),
+            Some("cancelled")
+        );
+        assert!(!held("hourly") && held("nightly"));
+        let err = scheduler.trigger("nightly").unwrap_err().to_string();
+        assert!(err.contains("already running"), "{err}");
+
+        // "swapped" is removed and added again while its old run goes on.
+        ScheduleStore::update(&path, |store| {
+            store.add(Schedule::new("swapped", "every 1h", plan, "").unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!held("swapped") && scheduler.is_running("swapped"));
+        assert_eq!(
+            scheduler.run_due(&Local::now()),
+            ["hourly", "ended", "replaced"],
+            "only the schedules no run holds"
+        );
+        release.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ["nightly", "hourly", "ended", "replaced", "swapped"]
+                .iter()
+                .any(|name| scheduler.is_running(name))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = ScheduleStore::load(&path).unwrap();
+        let nightly = saved.get("nightly").unwrap();
+        assert_eq!(nightly.last_result.as_deref(), Some(cancelled.as_str()));
+        assert_eq!(
+            (nightly.last_status(), nightly.last_run_id.as_deref()),
+            (Some("cancelled"), Some("run-nightly"))
+        );
+        assert_eq!(nightly.last_run_unix, Some(ran_unix));
+        let hourly = saved.get("hourly").unwrap();
+        assert_eq!(
+            (hourly.last_result.as_deref(), hourly.last_run_id.as_deref()),
+            (Some("PASS: ran hourly"), Some("run-hourly"))
+        );
+        let swapped = saved.get("swapped").unwrap();
+        assert_eq!(
+            (
+                swapped.last_result.as_deref(),
+                swapped.last_run_id.as_deref()
+            ),
+            (None, None),
+            "the old run's end isn't the new schedule's"
+        );
     }
 }
