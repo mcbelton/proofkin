@@ -38,7 +38,7 @@ use super::pages::Page;
 use super::standin::{list, object, only, refused, text};
 use super::versioned::Since;
 use super::{ApiError, AppState, Shared, internal};
-use crate::audit::AuditLog;
+use crate::audit::{AuditLog, InboxDeleteEvent, InboxDoneEvent, InboxFrom};
 use crate::inbox::actions::{
     self, ActionKind, ActionPolicy, AutoWhen, Budget, BuiltIn, Edit, Follow, Follows, Grading,
     Handler, HandlerChange, Handlers, ItemText, Planner, Policy, Proposal, Refusal, RuleOfTwo, Run,
@@ -150,7 +150,7 @@ fn off_status(sources: &[Value]) -> Value {
 }
 
 /// The requests, those waiting for the owner first, each with its newest message's sender and
-/// text, not all its messages; how many are in each state (those done elsewhere left out); how
+/// text, not all its messages; how many are in each state (done here or elsewhere left out); how
 /// often triage was right per kind, by the owner's grades; whether the Inbox is on; why a request not triaged yet waits, when the next look can't triage it
 /// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
 /// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts; the
@@ -436,6 +436,7 @@ enum BulkAction {
     /// Until a time, in seconds since the Unix epoch, or until something new comes.
     Snooze(Option<u64>),
     Unsnooze,
+    SetDone(InboxDoneEvent),
     Archive,
     Unarchive,
     Delete,
@@ -444,11 +445,15 @@ enum BulkAction {
 }
 
 /// Acts on the requests a body `{"action": "ignore" | "unignore" | "triage" | "snooze" |
-/// "unsnooze" | "archive" | "unarchive" | "delete" | "undelete", "ids": [...]}` names (#2893),
+/// "unsnooze" | "done" | "undone" | "archive" | "unarchive" | "delete" | "undelete",
+/// "ids": [...]}` names (#2893),
 /// as their single-request routes do: ignores them, stops ignoring them (the Inbox's Undo), or
 /// has them triaged again. `snooze` (#2621) takes them out of the Inbox's list until `until`, a
 /// time to come in milliseconds since the Unix epoch, or `"activity"`, until something new
 /// comes to each; `unsnooze` (its Undo) brings them back.
+///
+/// `done` marks them done by the owner; `undone` restores each request's own prior state.
+/// Both go in the audit log by request ID only.
 ///
 /// `archive` (#3523) moves them to the Archived view, out of every other list and count, and
 /// `unarchive` returns each to the state it had. `delete` takes them out of every list and count
@@ -478,6 +483,8 @@ pub(super) async fn bulk(
         Some("triage") => BulkAction::Triage,
         Some("snooze") => BulkAction::Snooze(snooze_until(fields.get("until"), now_ms())?),
         Some("unsnooze") => BulkAction::Unsnooze,
+        Some("done") => BulkAction::SetDone(InboxDoneEvent::Done),
+        Some("undone") => BulkAction::SetDone(InboxDoneEvent::Undone),
         Some("archive") => BulkAction::Archive,
         Some("unarchive") => BulkAction::Unarchive,
         Some("delete") => BulkAction::Delete,
@@ -485,8 +492,8 @@ pub(super) async fn bulk(
         _ => {
             return Err(refused(
                 "action",
-                "action is ignore, unignore, triage, snooze, unsnooze, archive, unarchive, \
-                 delete or undelete",
+                "action is ignore, unignore, triage, snooze, unsnooze, done, undone, archive, \
+                 unarchive, delete or undelete",
             ));
         }
     };
@@ -524,8 +531,10 @@ pub(super) async fn bulk(
         ));
     }
     let each = match action {
+        BulkAction::SetDone(event) => {
+            inbox::requests::set_done(&profile, &ids, event, InboxFrom::WebUi).map_err(failed)?
+        }
         BulkAction::Delete => {
-            use crate::audit::{InboxDeleteEvent, InboxFrom};
             let each = match state {
                 Some(state) => inbox::requests::delete_in(&profile, state, now),
                 None => inbox::requests::delete(&profile, &ids, now),
@@ -536,7 +545,6 @@ pub(super) async fn bulk(
             each
         }
         BulkAction::Undelete => {
-            use crate::audit::{InboxDeleteEvent, InboxFrom};
             let each = inbox::requests::undo_delete(&profile, &ids, now).map_err(failed)?;
             let (undone, from) = (InboxDeleteEvent::Undone, InboxFrom::WebUi);
             inbox::requests::audit_deletes(&profile, undone, from, None, &each);

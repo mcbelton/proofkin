@@ -41,6 +41,7 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("inbox_run", Kind::InboxRun),
     ("inbox_act", Kind::InboxAct),
     ("inbox_delete", Kind::InboxDelete),
+    ("inbox_done", Kind::InboxDone),
 ];
 
 /// What an entry is about (see [`KINDS`]).
@@ -69,6 +70,7 @@ pub enum Kind {
     InboxRun,
     InboxAct,
     InboxDelete,
+    InboxDone,
 }
 
 impl Kind {
@@ -120,6 +122,15 @@ pub enum Source {
     Schedule,
 }
 
+impl From<super::InboxFrom> for Source {
+    fn from(from: super::InboxFrom) -> Self {
+        match from {
+            super::InboxFrom::WebUi => Self::WebUi,
+            super::InboxFrom::CommandLine => Self::Cli,
+        }
+    }
+}
+
 impl AuditRecord {
     /// When it happened, in Unix milliseconds.
     pub fn ts_ms(&self) -> u64 {
@@ -146,6 +157,7 @@ impl AuditRecord {
             Self::InboxRun(r) => r.ts_ms,
             Self::InboxAct(r) => r.ts_ms,
             Self::InboxDelete(r) => r.ts_ms,
+            Self::InboxDone(r) => r.ts_ms,
         }
     }
 
@@ -175,6 +187,7 @@ impl AuditRecord {
             Self::InboxRun(_) => Kind::InboxRun,
             Self::InboxAct(_) => Kind::InboxAct,
             Self::InboxDelete(_) => Kind::InboxDelete,
+            Self::InboxDone(_) => Kind::InboxDone,
         }
     }
 
@@ -188,7 +201,7 @@ impl AuditRecord {
             Self::PeerReview(_) | Self::PeerApproval(_) | Self::PeerAccount(_) => By::Peer,
             Self::Limits(r) if r.requester.is_some() => By::Peer,
             Self::Pause(_) | Self::Limits(_) | Self::PeerName(_) => By::You,
-            Self::InboxDelete(_) => By::You,
+            Self::InboxDelete(_) | Self::InboxDone(_) => By::You,
             Self::ChatAction(_) | Self::ChatToolAction(_) | Self::ChatMemory(_) => By::You,
             Self::StandIn(_) | Self::InboxCall(_) | Self::InboxRun(_) => By::Boss,
             Self::MergeHold(r) => match r.from {
@@ -235,10 +248,8 @@ impl AuditRecord {
                 Some(Source::WebUi)
             }
             Self::PeerName(_) => Some(Source::WebUi),
-            Self::InboxDelete(r) => Some(match r.from {
-                super::InboxFrom::WebUi => Source::WebUi,
-                super::InboxFrom::CommandLine => Source::Cli,
-            }),
+            Self::InboxDelete(r) => Some(r.from.into()),
+            Self::InboxDone(r) => Some(r.from.into()),
             Self::Conversation(_) | Self::PlanPriority(_) | Self::InboxAct(_) => {
                 Some(match self.by() {
                     By::Boss => Source::Schedule,
@@ -298,6 +309,7 @@ impl AuditRecord {
             Self::InboxRun(r) => r.describe(),
             Self::InboxAct(r) => r.describe(),
             Self::InboxDelete(r) => r.describe(),
+            Self::InboxDone(r) => r.describe(),
         }
     }
 

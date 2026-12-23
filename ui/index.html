@@ -849,7 +849,7 @@
       <details class="inbox-how" id="inbox-how">
         <summary>How the Inbox works</summary>
         <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
-        <p class="muted small">Snooze puts a request aside until later. Archive keeps it under Archived. Delete removes it from the Inbox. Each has Undo: use Unarchive for a single archived request.</p>
+        <p class="muted small">Mark done keeps a finished request under Done with the date you finished it. Snooze puts a request aside until later. Archive keeps it under Archived. Delete removes it from the Inbox. Each has Undo: use Unarchive for a single archived request.</p>
       </details>
       <p class="small pane-find-keep" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>. <span id="inbox-last-checked"></span></p>
       <p class="muted small" id="inbox-loading" role="status"></p>
@@ -871,6 +871,7 @@
           <button type="button" class="btn small" id="inbox-bulk-snooze" title="Put the checked requests the list shows away until a time you choose, or until there's new activity: Undo brings them back">Snooze…</button>
           <button type="button" class="btn small" id="inbox-bulk-ignore" title="Ignore the checked requests the list shows: each stays ignored until someone asks you directly again or you stop ignoring it">Ignore</button>
           <button type="button" class="btn small" id="inbox-bulk-triage" data-icon="refresh" title="Have the checked requests the list shows triaged again at the agent's next look">Triage again</button>
+          <button type="button" class="btn small" id="inbox-bulk-mark-done" title="Mark the checked requests as finished. Undo restores each to the state it had">Mark done</button>
           <button type="button" class="btn small" id="inbox-bulk-archive" title="Put the checked requests the list shows away under Archived, out of every count, until you unarchive them or someone asks you directly again">Archive</button>
           <button type="button" class="btn small" id="inbox-bulk-unarchive" title="Put the checked archived requests back in the list, each in the state it had" hidden>Unarchive</button>
           <button type="button" class="btn small" id="inbox-bulk-delete" title="Delete the checked requests the list shows, with what they said: Undo brings them back for a while, then they are gone for good">Delete</button>
@@ -893,6 +894,7 @@
       <div class="inbox-workspace" id="inbox-workspace">
         <div class="inbox-rows" id="inbox-rows">
           <div class="inbox-deleted" id="inbox-deleted">
+            <div id="inbox-done-undo"></div>
             <div id="inbox-deleted-undo"></div>
             <p class="form-error" id="inbox-deleted-error" role="alert"></p>
           </div>
@@ -914,6 +916,15 @@
             <div class="inbox-more" id="inbox-snoozed-more" hidden>
               <p class="muted small" id="inbox-snoozed-more-count"></p>
               <button type="button" class="btn small" id="inbox-snoozed-more-show" aria-controls="inbox-snoozed-list">Show more</button>
+              <p class="form-error" role="alert"></p>
+            </div>
+          </details>
+          <details class="inbox-done" id="inbox-done" hidden>
+            <summary id="inbox-done-summary">Done</summary>
+            <ol class="task-list" id="inbox-done-list" aria-label="Done requests"></ol>
+            <div class="inbox-more" id="inbox-done-more" hidden>
+              <p class="muted small" id="inbox-done-more-count"></p>
+              <button type="button" class="btn small" id="inbox-done-more-show" aria-controls="inbox-done-list">Show more</button>
               <p class="form-error" role="alert"></p>
             </div>
           </details>
