@@ -963,6 +963,7 @@
   </section>
 
   <section class="settings-page" id="settings" aria-labelledby="settings-title" hidden>
+    <template id="settings-template">
     <div class="settings-top">
       <h1 id="settings-title">Settings</h1>
       <a class="btn small" id="settings-close" href="#" data-icon="back">Back to the conversation</a>
@@ -1689,6 +1690,7 @@
         </section>
       </div>
     </div>
+    </template>
   </section>
 
   <section class="start-page" id="start" aria-labelledby="start-title" hidden>
@@ -1834,6 +1836,7 @@
   </section>
 
   <dialog id="add-dialog" aria-labelledby="add-h">
+  <template>
     <form method="dialog" id="add-form" novalidate>
       <h2 id="add-h">Add a peer to the allowlist</h2>
       <p class="muted small" id="add-intro">Paste the peer's ticket (<span class="mono">p2pa1…</span>) or endpoint id. Both sides must allowlist each other.</p>
@@ -1948,9 +1951,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="invite-dialog" aria-labelledby="invite-h">
+  <template>
     <form method="dialog" id="invite-form" novalidate>
       <h2 id="invite-h">Invite a machine</h2>
       <p class="muted small">Send the one-time join command privately. After joining, the machine can chat with you. You can run tasks with full access in just the folders it sets up for you.</p>
@@ -2008,9 +2013,11 @@
         <button type="button" class="btn primary" id="invite-copy" aria-label="Copy join command" data-icon="copy">Copy</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="schedule-dialog" aria-labelledby="schedule-h" data-discard="this schedule">
+  <template>
     <form method="dialog" id="schedule-form" novalidate>
       <h2 id="schedule-h">Schedule this plan</h2>
       <p class="muted small" id="schedule-desc">This agent runs the plan on its own while it runs, in its local time. Each run is saved under Evidence runs, and a run never overlaps the previous one.</p>
@@ -2064,9 +2071,11 @@
         <button type="submit" class="btn primary" id="schedule-submit" data-icon="schedule">Schedule</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="confirm-dialog" role="alertdialog" aria-labelledby="confirm-h" aria-describedby="confirm-body">
+  <template>
     <form method="dialog" id="confirm-form">
       <h2 id="confirm-h"></h2>
       <p id="confirm-body" class="confirm-body"></p>
@@ -2080,9 +2089,11 @@
         <button type="submit" class="btn primary" id="confirm-ok" value="ok"></button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="cancel-plan-dialog" aria-labelledby="cancel-plan-h" aria-describedby="cancel-plan-impact cancel-plan-waiting">
+  <template>
     <form method="dialog" id="cancel-plan-form">
       <h2 id="cancel-plan-h">Cancel plan?</h2>
       <p id="cancel-plan-impact"></p>
@@ -2101,9 +2112,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="lessons-repair-dialog" data-no-discard-guard aria-labelledby="lessons-repair-h" aria-describedby="lessons-repair-why">
+  <template>
     <div class="lessons-repair-picker">
       <form id="lessons-repair-form" novalidate>
         <h2 id="lessons-repair-h">Address the lessons pull request now</h2>
@@ -2122,9 +2135,11 @@
         </div>
       </form>
     </div>
+  </template>
   </dialog>
 
   <dialog id="lessons-repair-confirm-dialog" role="alertdialog" aria-labelledby="lessons-repair-confirm-h" aria-describedby="lessons-repair-confirm-body lessons-repair-confirm-own">
+  <template>
     <div class="dialog-body">
       <h2 id="lessons-repair-confirm-h">Run this round on a peer that isn't yours?</h2>
       <p id="lessons-repair-confirm-body"></p>
@@ -2135,9 +2150,11 @@
         <button type="button" class="btn primary" id="lessons-repair-confirm-ok">Run this round</button>
       </div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="owner-merge-dialog" role="alertdialog" aria-labelledby="owner-merge-h" aria-describedby="owner-merge-body owner-merge-files owner-merge-then">
+  <template>
     <div class="dialog-body">
       <h2 id="owner-merge-h">Merge as its owner?</h2>
       <div id="owner-merge-details" role="region" aria-label="Change to approve" tabindex="0">
@@ -2150,9 +2167,11 @@
         <button type="button" class="btn primary" id="owner-merge-ok">Merge as owner</button>
       </div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="tools-dialog" class="wide tall" aria-labelledby="tools-dialog-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="tools-dialog-h">Plugins &amp; tools</h2>
@@ -2169,9 +2188,11 @@
       <section role="tabpanel" id="panel-skills" aria-labelledby="tab-skills" class="tab-panel" tabindex="0" hidden></section>
       <section role="tabpanel" id="panel-agents" aria-labelledby="tab-agents" class="tab-panel" tabindex="0" hidden></section>
     </div>
+  </template>
   </dialog>
 
   <dialog id="standin-dialog" class="wide" aria-labelledby="standin-dialog-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="standin-dialog-h">Stand-in</h2>
@@ -2814,9 +2835,11 @@
         </div>
       </section>
     </div>
+  </template>
   </dialog>
 
   <dialog id="standin-setup-dialog" class="wide" aria-labelledby="standin-setup-h" aria-describedby="standin-setup-intro">
+  <template>
     <form id="standin-setup-form" class="tool-form standin-form standin-setup" novalidate aria-labelledby="standin-setup-h">
       <h2 id="standin-setup-h">Set up answering</h2>
       <p class="muted small" id="standin-setup-intro">Six steps, each saved as the <span class="whole-word">Stand-in</span> tab that sets it saves it. Skip this step leaves what a step sets as it is. Cancel leaves the flow at the step it is on: Continue <span class="whole-word">set-up</span>, in the place's row under Where it listens, goes on from there.</p>
@@ -2833,9 +2856,11 @@
         <button type="submit" class="btn primary" id="standin-setup-submit" data-icon="save">Save and continue</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="standin-gap-dialog" aria-labelledby="standin-gap-h" aria-describedby="standin-gap-intro" data-discard="your answer">
+  <template>
     <form id="standin-gap-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-gap-h">Answer and save as FAQ</h2>
       <p class="muted small" id="standin-gap-intro">One answer for the questions of this knowledge gap that still wait for you. It is saved once to the topic as an FAQ entry, so the <span class="whole-word">stand-in</span> answers from it next time, and each question is marked done. Nothing is sent to the askers.</p>
@@ -2859,9 +2884,11 @@
         <button type="submit" class="btn primary" id="standin-gap-submit" data-icon="book">Save as FAQ</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="standin-grade-dialog" aria-labelledby="standin-grade-h" aria-describedby="standin-grade-intro" data-discard="your grade">
+  <template>
     <form id="standin-grade-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-grade-h">Grade the stand-in's answer</h2>
       <p class="muted small" id="standin-grade-intro">It practices where this was asked, so it posted nothing. Your grade counts toward the place's score to go live, and the question becomes one of the place's eval cases. Grading marks it done.</p>
@@ -2907,9 +2934,11 @@
         <button type="submit" class="btn primary" id="standin-grade-submit" data-icon="save">Save grade</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="monitor-dialog" aria-labelledby="monitor-h" data-discard="this monitor">
+  <template>
     <form method="dialog" id="monitor-form" novalidate>
       <h2 id="monitor-h">Add a monitor</h2>
       <p class="muted small">This agent runs a check of one of its folders again and again while it runs, measures availability against your objective, and opens an incident when the check keeps failing. Troubleshooting guides in Knowledge (or the debugging agent) then try to fix it.</p>
@@ -2959,9 +2988,11 @@
         <button type="submit" class="btn primary" id="monitor-submit" data-icon="add">Add monitor</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="squad-dialog" aria-labelledby="squad-h">
+  <template>
     <form method="dialog" id="squad-form" novalidate>
       <h2 id="squad-h">New squad</h2>
       <p class="muted small">A squad is a group of peers. In a plan, <span class="mono">#name</span> runs a step on its least busy online member that can do it: one that runs the step's provider in a folder it shares with you or, for a team step, one whose folder has a team plan. Sign-offs (<span class="mono">approve</span>) go to a person instead: <span class="mono">@name</span>. <span class="mono">#any</span> is built in: every peer on your allowlist, with no squad to make.</p>
@@ -2979,9 +3010,11 @@
         <button type="submit" class="btn primary" data-icon="save">Save squad</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="project-dialog" aria-labelledby="project-h">
+  <template>
     <form method="dialog" id="project-form" novalidate>
       <h2 id="project-h">New project</h2>
       <p class="muted small">A project plans an app's repositories together, such as its web app, API and infrastructure. In a plan, <span class="mono">project: name</span> tracks the run in the project's tracker, and its pull requests merge in the project's order: one in a repository waits until the plan's pull requests in the repositories above it merge.</p>
@@ -3005,9 +3038,11 @@
         <button type="submit" class="btn primary" id="project-submit" data-icon="save">Save project</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="team-dialog" aria-labelledby="team-h">
+  <template>
     <form method="dialog" id="team-form" novalidate>
       <h2 id="team-h">Team plan</h2>
       <p class="muted small" id="team-intro"></p>
@@ -3042,9 +3077,11 @@
         <button type="submit" class="btn primary" id="team-save" data-icon="save">Save team plan</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="share-tasks-dialog" aria-labelledby="share-tasks-h">
+  <template>
     <form method="dialog" id="share-tasks-form" novalidate>
       <h2 id="share-tasks-h">Editing task limit</h2>
       <label class="field">
@@ -3058,9 +3095,11 @@
         <button type="submit" class="btn primary" id="share-tasks-save" data-icon="save">Save task limit</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="peer-name-dialog" aria-labelledby="peer-name-h" aria-describedby="peer-name-intro">
+  <template>
     <form method="dialog" id="peer-name-form" novalidate>
       <h2 id="peer-name-h">Rename peer</h2>
       <p class="muted small" id="peer-name-intro">Its real name is <span class="mono" id="peer-name-real"></span>. Only this page shows the name you give it: nothing changes on the peer, and plans, the allowlist and the audit keep its real name.</p>
@@ -3075,9 +3114,11 @@
         <button type="submit" class="btn primary" id="peer-name-save" data-icon="save">Save name</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="checks-detect-dialog" aria-labelledby="checks-detect-h">
+  <template>
     <form method="dialog" id="checks-detect-form" novalidate>
       <h2 id="checks-detect-h">Checks</h2>
       <p class="muted small">Proofkin proposes checks from this folder's files (its build files and the <span class="mono">run:</span> steps of its CI workflows), each with where it came from. Keep, edit or drop each one: nothing runs until you try or save them.</p>
@@ -3097,9 +3138,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="models-dialog" aria-labelledby="models-h">
+  <template>
     <form method="dialog" id="models-form" novalidate>
       <h2 id="models-h">Models</h2>
       <p class="muted small" id="models-intro"></p>
@@ -3116,9 +3159,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="worker-dialog" aria-labelledby="worker-h">
+  <template>
     <form method="dialog" id="worker-form" novalidate>
       <h2 id="worker-h">New digital worker</h2>
       <p class="muted small">A digital worker is an agent of yours with its own key, allowlist and folders, running on your sign-ins. It shows up as a peer you can give tasks, put in a squad or name in a plan.</p>
@@ -3152,9 +3197,11 @@
         <button type="submit" class="btn primary" id="worker-submit" data-icon="add">Create worker</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="factory-new-dialog" aria-labelledby="factory-new-h">
+  <template>
     <form method="dialog" id="factory-new-form" novalidate>
       <h2 id="factory-new-h">New agent</h2>
       <p class="muted small">An agent is a blueprint: what it is for, what it must do, what it may use, and the cases that prove it. A draft grants nothing: you check and evaluate it before it works.</p>
@@ -3188,9 +3235,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="develop-factory-dialog" aria-labelledby="develop-factory-h" data-discard="this draft">
+  <template>
     <form method="dialog" id="develop-factory-form" novalidate>
       <h2 id="develop-factory-h">Create a draft agent?</h2>
       <p class="muted small">A new agent, prefilled from your words. Creating it adds a draft only, with read-only access: nothing is evaluated, released or deployed, and you check and evaluate it before it works.</p>
@@ -3211,9 +3260,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="factory-find-dialog" class="wide" aria-labelledby="factory-find-h">
+  <template>
     <form method="dialog" id="factory-find-form" novalidate>
       <h2 id="factory-find-h">Find an agent</h2>
       <p class="muted small">The agents here that already do what you need, before you make another: the release that would be used, how much of your goal it covers, the evaluation behind it and why it falls short. Retired agents, and releases that don't verify or that you didn't authorize, are never offered.</p>
@@ -3237,9 +3288,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="factory-agent-dialog" class="wide tall" aria-labelledby="factory-agent-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="factory-agent-h">Agent</h2>
@@ -3278,9 +3331,11 @@
       <section role="tabpanel" id="fpanel-improve" aria-labelledby="ftab-improve" class="tab-panel factory-panel" tabindex="0" hidden></section>
       <section role="tabpanel" id="fpanel-share" aria-labelledby="ftab-share" class="tab-panel factory-panel" tabindex="0" hidden></section>
     </div>
+  </template>
   </dialog>
 
   <dialog id="factory-catalog-dialog" class="wide" aria-labelledby="factory-catalog-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="factory-catalog-h">Agents from peers</h2>
@@ -3297,9 +3352,11 @@
         <ul class="list" role="list" id="factory-catalog-shared"></ul>
       </section>
     </div>
+  </template>
   </dialog>
 
   <dialog id="run-dialog" class="wide" aria-labelledby="run-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="run-h">Evidence run</h2>
@@ -3337,9 +3394,11 @@
       </section>
       <div id="run-report" class="result" tabindex="0"></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="run-stats-dialog" class="wide tall" aria-labelledby="run-stats-h" aria-describedby="run-stats-desc">
+  <template>
     <div class="dialog-body run-stats-body">
       <div class="card-head">
         <h2 id="run-stats-h">Run performance</h2>
@@ -3373,9 +3432,11 @@
       <section role="tabpanel" id="run-stats-panel-members" aria-labelledby="run-stats-tab-members" class="tab-panel run-stats-panel" tabindex="0" hidden></section>
       <div class="run-stats-empty" id="run-stats-empty" hidden></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="graph-dialog" class="wide tall" aria-labelledby="graph-dialog-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="graph-dialog-h">Plan graph</h2>
@@ -3385,9 +3446,11 @@
       </div>
       <div id="graph-dialog-graph"></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="plans-dialog" class="wide tall" aria-labelledby="plans-dialog-h" aria-describedby="plans-dialog-desc">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="plans-dialog-h">Plans</h2>
@@ -3400,9 +3463,11 @@
       <p class="form-error" id="plans-error" role="alert"></p>
       <div id="plans-dialog-view"></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="pull-dialog" aria-labelledby="pull-h" data-discard="this pull request">
+  <template>
     <form method="dialog" id="pull-form" novalidate>
       <h2 id="pull-h">Open a pull request</h2>
       <p class="muted small" id="pull-intro"></p>
@@ -3421,9 +3486,11 @@
         <button type="submit" class="btn primary" id="pull-submit" data-icon="pull-request">Ask to open it</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="resume-dialog" aria-labelledby="resume-h">
+  <template>
     <form method="dialog" id="resume-form" novalidate>
       <h2 id="resume-h">Resume run</h2>
       <p class="muted small" id="resume-intro">A new run of the same plan. The steps that finished are reused with their signed results and work, and get no task; the others run in plan order, and so do the steps after any step done again.</p>
@@ -3442,9 +3509,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="move-dialog" aria-labelledby="move-h" aria-describedby="move-intro">
+  <template>
     <form method="dialog" id="move-form" novalidate>
       <h2 id="move-h">Move step</h2>
       <p class="muted small" id="move-intro">Send a step that hasn't started to another peer or squad. It keeps its folder; the pull request steps that open its branch go with it.</p>
@@ -3468,9 +3537,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="playbook-dialog" class="wide" aria-labelledby="playbook-h">
+  <template>
     <form method="dialog" id="playbook-form" novalidate>
       <h2 id="playbook-h">Start from a playbook</h2>
       <p class="muted small" id="playbook-desc">A playbook is a ready-made plan for one stage of the lifecycle. Pick one to see what it does, then say who does the work and where.</p>
@@ -3494,9 +3565,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="github-dialog" aria-labelledby="github-dialog-h">
+  <template>
     <form method="dialog" id="github-form" novalidate>
       <h2 id="github-dialog-h">Sign in to GitHub</h2>
       <p class="muted small">Pick an account of the GitHub CLI on this machine, or sign in another one below. Its token is fetched from <span class="mono">gh</span> when needed and never stored by Proofkin.</p>
@@ -3517,9 +3590,11 @@
         <button type="submit" class="btn primary" data-icon="sign-in">Sign in</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="gh-flow-dialog" aria-labelledby="gh-flow-h" aria-describedby="gh-flow-what">
+  <template>
     <div class="dialog-body">
       <h2 id="gh-flow-h">Approve on GitHub</h2>
       <p id="gh-flow-what"></p>
@@ -3534,9 +3609,11 @@
         <button type="button" class="btn" id="gh-flow-cancel">Cancel</button>
       </div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="workiq-dialog" aria-labelledby="workiq-dialog-h">
+  <template>
     <form method="dialog" id="workiq-form" novalidate>
       <h2 id="workiq-dialog-h">Sign in to Work IQ</h2>
       <p class="muted small">Through Microsoft's Work IQ CLI on this machine (install it with <span class="mono">npm install -g @microsoft/workiq</span>). The CLI signs in by itself, with its own app, which your organization's admin must have approved, so Proofkin keeps no token. Signing in checks the account with Work IQ right away.</p>
@@ -3563,9 +3640,11 @@
         <button type="submit" class="btn primary" id="workiq-submit" data-icon="sign-in">Sign in</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="workiq-budget-dialog" aria-labelledby="workiq-budget-h">
+  <template>
     <form method="dialog" id="workiq-budget-form" novalidate>
       <h2 id="workiq-budget-h">Work IQ budget</h2>
       <p class="muted small">A Work IQ call over either budget isn't sent: it fails, saying which budget is used up, and the audit file records it as refused.</p>
@@ -3585,9 +3664,11 @@
         <button type="submit" class="btn primary" id="workiq-budget-submit" data-icon="save">Save budget</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="peer-limits-dialog" aria-labelledby="peer-limits-h">
+  <template>
     <form method="dialog" id="peer-limits-form" novalidate>
       <h2 id="peer-limits-h">Machine limits</h2>
       <p class="muted small" id="peer-limits-about">The peer holds work back on its machine past these limits. It keeps them in its own profile and may refuse.</p>
@@ -3634,9 +3715,11 @@
         <button type="submit" class="btn primary" id="peer-limits-submit" data-icon="save">Save limits</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="peer-caps-dialog" aria-labelledby="peer-caps-h">
+  <template>
     <form method="dialog" id="peer-caps-form" novalidate>
       <h2 id="peer-caps-h">Usage caps</h2>
       <p class="muted small">Its tasks run on your model accounts. Past a cap, this agent refuses its new tasks until the next day or month (this machine's calendar), says why, and tells you.</p>
@@ -3674,9 +3757,11 @@
         <button type="submit" class="btn primary" id="peer-caps-submit" data-icon="save">Save caps</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="checks-run-dialog" aria-labelledby="checks-run-h">
+  <template>
     <form method="dialog" id="checks-run-form" novalidate>
       <h2 id="checks-run-h">Run checks</h2>
       <p class="muted small">The peer runs them now in its folder, with no model, one at a time as its check slots allow. Their output shows on the task as it comes, and the result is kept as an evidence run.</p>
@@ -3700,9 +3785,11 @@
         <button type="submit" class="btn primary" id="checks-run-submit" data-icon="run">Run checks</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="kb-import-dialog" aria-labelledby="kb-import-h">
+  <template>
     <form method="dialog" id="kb-import-form" novalidate>
       <h2 id="kb-import-h">Import from Microsoft 365</h2>
       <p class="muted small">Searches your Microsoft 365 with this agent's Work IQ and keeps what it finds as a knowledge topic, which plan steps use with <span class="mono">context=</span>. The topic keeps where it came from: Microsoft 365, with the sensitivity labels of what it kept. So it goes only to peers whose Microsoft 365 grant covers those labels.</p>
@@ -3745,9 +3832,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="repo-dialog" aria-labelledby="repo-h">
+  <template>
     <form method="dialog" id="repo-form" novalidate>
       <h2 id="repo-h">Link a GitHub repository</h2>
       <p class="muted small">It is cloned with your GitHub account and shared with the peers you pick. Each editing task runs on its own branch (<span class="mono">p2p/…</span>), and you open pull requests from them here.</p>
@@ -3768,9 +3857,11 @@
         <button type="submit" class="btn primary" id="repo-submit" data-icon="link">Link</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="repo-new-dialog" aria-labelledby="repo-new-h">
+  <template>
     <form method="dialog" id="repo-new-form" novalidate>
       <h2 id="repo-new-h">New repository</h2>
       <p class="muted small">Made on GitHub with your account, with a starter as its first commit, and linked as a folder with the starter's checks. You confirm its name, visibility and owner before anything is made.</p>
@@ -3847,9 +3938,11 @@
         <button type="button" class="btn primary" id="repo-new-develop">Open Lead</button>
       </div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="repo-connect-dialog" class="wide" aria-labelledby="repo-connect-h">
+  <template>
     <form method="dialog" id="repo-connect-form" novalidate>
       <h2 id="repo-connect-h">Connect a repository</h2>
       <p class="muted small">Brings a repository you have into Proofkin: it is cloned on the digital workers that work on it, and Proofkin finds how to build, test and lint it, drafts its skill, finds its CI and offers a first plan. Each stage says what it found and changes nothing until you OK it.</p>
@@ -3901,9 +3994,11 @@
         <button type="button" class="btn primary" id="repo-connect-ok">OK</button>
       </div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="repo-skill-dialog" class="wide" aria-labelledby="repo-skill-h">
+  <template>
     <form method="dialog" id="repo-skill-form" novalidate>
       <h2 id="repo-skill-h">Learn this repository</h2>
       <p class="muted small">Your model reads the repository read-only: its README, CONTRIBUTING, AGENTS.md, <span class="mono">.github/copilot-instructions.md</span>, its build and CI files and the names in its folder layout, nothing else. From them it drafts a skill: the layout, how to build and test, the conventions and what not to touch. Nothing uses a draft: once you save the skill, the model tasks in this folder follow it, unless their step names skills of its own (<span class="mono">skill=</span>). Or propose it to the repository by pull request, as one of its own skills.</p>
@@ -3948,9 +4043,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="repo-lessons-dialog" class="wide" aria-labelledby="repo-lessons-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="repo-lessons-h">Development lessons</h2>
@@ -3988,9 +4085,11 @@
       </div>
       <div class="repo-lessons-body" id="repo-lessons-list" role="region" aria-label="Lessons" tabindex="0"></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="inbox-repo-dialog" aria-labelledby="inbox-repo-h">
+  <template>
     <form id="inbox-repo-form" novalidate>
       <div class="inbox-repo-head">
       <h2 id="inbox-repo-h">Inbox settings</h2>
@@ -4036,9 +4135,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="inbox-handler-dialog" class="wide" aria-labelledby="inbox-handler-h" data-discard="this handler">
+  <template>
     <form id="inbox-handler-form" class="tool-form inbox-handler-form" novalidate>
       <div class="inbox-handler-dialog-head" id="inbox-handler-dialog-head">
         <h2 id="inbox-handler-h">Add a handler</h2>
@@ -4279,9 +4380,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="inbox-snooze-dialog" aria-labelledby="inbox-snooze-dialog-h">
+  <template>
     <form id="inbox-snooze-form" novalidate>
       <h2 id="inbox-snooze-dialog-h">Snooze</h2>
       <p class="muted small" id="inbox-snooze-what"></p>
@@ -4304,9 +4407,11 @@
         <button type="submit" class="btn primary" id="inbox-snooze-save" disabled>Snooze</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="inbox-assigned-dialog" aria-labelledby="inbox-assigned-dialog-h">
+  <template>
     <form id="inbox-assigned-form" novalidate>
       <h2 id="inbox-assigned-dialog-h">Assigned work settings</h2>
       <p class="muted small">Which issues and Azure Boards work items assigned to you the built-in assigned-work handler takes, and the members that may run their plans. Each of its runs, and each plan it drafts or starts, reads them again.</p>
@@ -4324,9 +4429,11 @@
         <button type="submit" class="btn primary" id="inbox-assigned-save" data-icon="save" disabled>Save changes</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="tracker-dialog" aria-labelledby="tracker-dialog-h">
+  <template>
     <form method="dialog" id="tracker-form" novalidate>
       <h2 id="tracker-dialog-h">Track plan runs</h2>
       <p class="muted small">In a GitHub repository, each plan run gets an issue and each step a sub-issue, assigned to your GitHub account. On the project's board their status follows the run, and pull requests from the steps' branches close them. In an Azure DevOps project, each run gets a work item in its Azure Boards and each step a Task under it, whose state follows the step.</p>
@@ -4348,9 +4455,11 @@
         <button type="submit" class="btn primary" id="tracker-submit" data-icon="link">Link</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="board-add-dialog" aria-labelledby="board-add-h" aria-describedby="board-add-desc">
+  <template>
     <form method="dialog" id="board-add-form" novalidate>
       <h2 id="board-add-h">Add existing issues</h2>
       <p class="small" id="board-add-desc"></p>
@@ -4376,9 +4485,11 @@
         <button type="submit" class="btn primary" id="board-add-submit" data-icon="add">Add</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="repo-account-dialog" aria-labelledby="repo-account-h" aria-describedby="repo-account-desc">
+  <template>
     <form method="dialog" id="repo-account-form" novalidate>
       <h2 id="repo-account-h">Change the account</h2>
       <p class="small" id="repo-account-desc"></p>
@@ -4398,9 +4509,11 @@
         <button type="submit" class="btn primary" id="repo-account-submit">Change account</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="repo-tracker-dialog" aria-labelledby="repo-tracker-h" aria-describedby="repo-tracker-desc">
+  <template>
     <form method="dialog" id="repo-tracker-form" novalidate>
       <h2 id="repo-tracker-h">Change the tracker</h2>
       <p class="small" id="repo-tracker-desc"></p>
@@ -4437,9 +4550,11 @@
         <button type="submit" class="btn primary" id="repo-tracker-submit">Change tracker</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="tracker-items-dialog" class="wide" aria-labelledby="tracker-items-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="tracker-items-h">Board items</h2>
@@ -4472,9 +4587,11 @@
       </section>
       <ul class="tracker-groups" id="tracker-items"></ul>
     </div>
+  </template>
   </dialog>
 
   <dialog id="result-dialog" class="wide tall" aria-labelledby="result-h" aria-describedby="result-desc">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="result-h">Result</h2>
@@ -4487,9 +4604,11 @@
       <p class="muted small" id="result-desc"></p>
       <div class="result-view" id="result-body" tabindex="-1"></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="activity-dialog" class="wide tall" aria-labelledby="activity-h" aria-describedby="activity-desc">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="activity-h">Activity</h2>
@@ -4500,9 +4619,11 @@
       <p class="muted small" id="activity-desc"></p>
       <div class="activity-view" id="activity-body" tabindex="-1"></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="settings-history-dialog" class="wide" aria-labelledby="settings-history-h" aria-describedby="settings-history-desc">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="settings-history-h" tabindex="-1">History</h2>
@@ -4514,9 +4635,11 @@
       <p class="form-error" id="settings-history-error" role="alert"></p>
       <ol class="settings-history-list" id="settings-history-list" aria-labelledby="settings-history-h"></ol>
     </div>
+  </template>
   </dialog>
 
   <dialog id="branch-dialog" class="wide" aria-labelledby="branch-h">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="branch-h">Review changes</h2>
@@ -4533,9 +4656,11 @@
         <button type="button" class="btn primary" id="branch-pr" data-icon="pull-request">Open pull request…</button>
       </div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="pr-dialog" aria-labelledby="pr-h" data-discard="this pull request">
+  <template>
     <form method="dialog" id="pr-form" novalidate>
       <h2 id="pr-h">Open a pull request</h2>
       <p class="muted small" id="pr-desc"></p>
@@ -4553,9 +4678,11 @@
         <button type="submit" class="btn primary" id="pr-submit" data-icon="pull-request">Push and open</button>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="idea-new-dialog" aria-labelledby="idea-new-h" data-discard="this idea">
+  <template>
     <form method="dialog" id="idea-new-form" novalidate>
       <div class="idea-new-head" id="idea-new-head">
         <h2 id="idea-new-h">New from an idea</h2>
@@ -4704,9 +4831,11 @@
         </div>
       </div>
     </form>
+  </template>
   </dialog>
 
   <dialog id="idea-dialog" class="wide" aria-labelledby="idea-h" aria-describedby="idea-summary">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="idea-h" tabindex="-1">From an idea</h2>
@@ -4731,9 +4860,11 @@
       </details>
       <ol class="idea-stages" id="idea-stages" aria-label="Stages"></ol>
     </div>
+  </template>
   </dialog>
 
   <dialog id="image-view-dialog" class="wide image-view" aria-labelledby="image-view-h" aria-describedby="image-view-about">
+  <template>
     <div class="dialog-body">
       <div class="card-head">
         <h2 id="image-view-h">Image</h2>
@@ -4745,9 +4876,11 @@
       <p class="form-error" id="image-view-error" role="alert"></p>
       <div class="image-view-frame"><img id="image-view-img" alt=""></div>
     </div>
+  </template>
   </dialog>
 
   <dialog id="docs-dialog" class="wide tall" aria-labelledby="docs-h" aria-describedby="docs-desc">
+  <template>
     <div class="dialog-body docs-body">
       <div class="card-head">
         <h2 id="docs-h">Documents</h2>
@@ -4813,6 +4946,7 @@
         </section>
       </div>
     </div>
+  </template>
   </dialog>
 
   <p class="visually-hidden" id="undo-status" role="status"></p>

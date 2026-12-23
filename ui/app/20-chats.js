@@ -1869,6 +1869,7 @@ function chatRetentionWords() {
  * changes it), the days field for it, what saving would do, and Save while it would change
  * something. */
 function renderChatRetention() {
+  if (deferUntilSettings(renderChatRetention)) return;
   const r = chatList.retention;
   const { choice, typed, days } = chatRetentionChoice();
   const loaded = Boolean(chatList.settings);
@@ -2034,6 +2035,18 @@ function initChatList() {
     return chatSearch($("#chat-search").value.trim());
   });
   $("#chat-archived").addEventListener("click", chatToggleShelf);
+  whenSettingsReady(initChatSettings);
+  // Scrolled up, a conversation reads its older messages (#2064).
+  const ask = $("#ask-feed");
+  ask.addEventListener("scroll", () => chatFeedScrolled(ask, chat.thread));
+  const shown = $("#private-feed");
+  shown.addEventListener("scroll", () => chatFeedScrolled(shown, chat.privateShown));
+  renderChatList();
+  renderChatRetention();
+  renderChatContextLimit();
+}
+
+function initChatSettings() {
   const retention = $("#chat-retention-form");
   retention.addEventListener("input", chatRetentionInput);
   retention.addEventListener("change", chatRetentionInput);
@@ -2046,12 +2059,4 @@ function initChatList() {
   context.addEventListener("input", chatContextInput);
   context.addEventListener("submit", saveChatContextLimit);
   $("#chat-context-cancel").addEventListener("click", cancelChatContextLimit);
-  // Scrolled up, a conversation reads its older messages (#2064).
-  const ask = $("#ask-feed");
-  ask.addEventListener("scroll", () => chatFeedScrolled(ask, chat.thread));
-  const shown = $("#private-feed");
-  shown.addEventListener("scroll", () => chatFeedScrolled(shown, chat.privateShown));
-  renderChatList();
-  renderChatRetention();
-  renderChatContextLimit();
 }

@@ -163,12 +163,9 @@ Object.defineProperty(document, "activeElement", {
 // ---------- the page ----------
 mount(index, "header", 'class="topbar"');
 mount(index, "div", 'class="layout"');
-mount(index, "section", 'class="settings-page"');
-const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog", "standin-setup-dialog",
-  "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog",
-  "cancel-plan-dialog", "inbox-handler-dialog", "board-add-dialog", "lessons-repair-dialog", "lessons-repair-confirm-dialog",
-  "activity-dialog", "settings-history-dialog", "develop-factory-dialog", "factory-find-dialog", "owner-merge-dialog"];
-for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
+mount(index.replaceAll("{{profile}}", "work-laptop"), "section", 'class="settings-page"');
+const DIALOGS = [...index.matchAll(/<dialog id="([^"]+)"/g)].map(([, id]) => id);
+for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`, { ready: false });
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
 /// statement `$("#id…")…;`, whole, however many lines it takes.
@@ -177,7 +174,7 @@ function wiring(prefixes) {
   const out = [];
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
-    if (!prefixes.some((p) => line.startsWith(`$("#${p}`))) continue;
+    if (!prefixes.some((p) => line.startsWith(`$("#${p}`) || line.startsWith(`onDialogReady("#${p}`))) continue;
     let depth = 0;
     let j = i;
     for (; j < lines.length; j += 1) {
@@ -464,10 +461,11 @@ run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"
 run(statement("const chatList ="), "app.js");
 // Repository accounts and Repository trackers (#2197).
 run(statement("const repoSettings ="), "app.js");
+sandbox.whenSettingsReady(sandbox.initSettingsControls);
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
   "plan-work-off", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
-  "share-tasks-", "workiq-budget-", "confirm-cancel", "cancel-plan-"]).join(eol), "app.js");
+  "share-tasks-", "workiq-budget-", "confirm-dialog", "confirm-cancel", "cancel-plan-dialog", "cancel-plan-"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
@@ -499,6 +497,7 @@ function confirmWith(yes) {
 }
 
 async function loadAll() {
+  go("#settings");
   S.renderMe();
   const keys = ["plans", "merge-freeze", "reviews", "standin", "owner-name", "connect", "tunnel", "chat-settings", "handlers"];
   await Promise.all([S.loadWorkiq(), S.loadWorkers(), ...keys.map(sandbox.settingsRead)]);
@@ -508,10 +507,9 @@ async function loadAll() {
 // ---------- sections ----------
 async function sectionsCases() {
   // The agent serves the page with its profile's name in the commands: here, one with a hyphen.
-  for (const code of document.querySelectorAll("#settings code")) {
-    code.textContent = code.textContent.replaceAll("{{profile}}", "work-laptop");
-  }
+  win.location.hash = "#settings/folders";
   S.initSettings(win);
+  assert.equal($("#settings-folders").hidden, false, "a direct link builds and shows its section");
   // Each word of a command with a hyphen or a slash, the profile's name too, is a .whole-word
   // span of its own (#1676): a line breaks only between words, never pull- / requests, and the
   // command reads, and copies, as typed.
@@ -774,7 +772,11 @@ async function routesCases() {
   const main = $(".layout");
   const opener = $("#settings-open");
   S.initSettings(win);
-  await loadAll();
+  S.renderMe();
+  await S.loadWorkiq();
+  await sandbox.loadPlanSettings();
+  sandbox.showKeepAwake({ mode: "always", status: "holding" });
+  assert.equal($(".settings-section"), null, "shared reads do not build Settings");
   assert.ok(page.hidden && !main.hidden, "the main page shows first");
   assert.equal(opener.hasAttribute("aria-current"), false);
 
@@ -785,6 +787,16 @@ async function routesCases() {
   assert.ok(!page.hidden && main.hidden);
   assert.equal(opener.getAttribute("aria-current"), "page");
   assert.equal(document.activeElement, $("#settings-agent-h"), "focus moves to the section's heading");
+  assert.equal($("#ticket").textContent, me.ticket);
+  assert.equal($("#plan-keep-awake").value, "always", "a newer live value wins before the first visit");
+  assert.match(words($("#workiq")), /ada@contoso.com/);
+  const field = $("#peer-reviews-repo");
+  field.value = "my unfinished edit";
+  go("#");
+  go("#settings");
+  assert.equal($("#peer-reviews-repo"), field);
+  assert.equal(field.value, "my unfinished edit");
+  await loadAll();
 
   // A deep link opens its section, and only it; its link in the list is the current one.
   for (const section of S.SETTINGS_SECTIONS) {
@@ -890,6 +902,8 @@ async function mainCases() {
     "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
     "plan-auto-limits", "plan-delegate-knowledge", "plan-fix-main-first",
     "plan-checks-control"];
+  for (const id of moved) assert.equal(document.getElementById(id), null, `#${id} waits for Settings`);
+  go("#settings/peers");
   for (const id of moved) {
     const node = document.getElementById(id);
     assert.ok(node, `#${id} is on the page`);
@@ -1044,7 +1058,6 @@ async function limitsCases() {
 // ---------- reviews ----------
 async function reviewsCases() {
   S.initSettings(win);
-  S.initPeerReviews();
   go("#settings/agent");
   await tick();
   const card = $('[data-setting="pull-request-reviews"]');
@@ -1226,7 +1239,6 @@ async function proposalsCases() {
 // ---------- approve ----------
 async function approveCases() {
   S.initSettings(win);
-  S.initPeerReviews();
   go("#settings/agent");
   await tick();
   const field = (id) => $(`#peer-reviews-${id}`);
@@ -1330,7 +1342,6 @@ async function approvePolicyCases() {
   reviewsInfo.auto_forbidden_by = "PROOFKIN_APPROVE_AUTO";
   reviewsInfo.people = { carol: "carol-gh" };
   S.initSettings(win);
-  S.initPeerReviews();
   go("#settings/agent");
   await tick();
   const field = (id) => $(`#peer-reviews-${id}`);
@@ -2270,9 +2281,8 @@ async function lessonsRepairCases() {
   const list = $("#lessons-pulls");
   const picker = $("#lessons-repair-dialog");
   const confirm = $("#lessons-repair-confirm-dialog");
-  const submit = $("#lessons-repair-submit");
   // The page sets the dialogs up as it starts.
-  assert.match(app, /initRepoLessons\(\);\s+initLessonsRepair\(\);/, "app.js sets the dialogs up");
+  assert.match(app, /onDialogReady\("#repo-lessons-dialog", initRepoLessons\);\s+initLessonsRepair\(\);/, "app.js sets the dialogs up");
 
   const workers = [
     { name: "laptop", id: "l1", folder: "app", eligible: true, said: "may repair it, sharing app" },
@@ -2321,6 +2331,7 @@ async function lessonsRepairCases() {
   address().focus();
   await fire(address(), "click");
   assert.ok(picker.open, "the picker opens");
+  const submit = $("#lessons-repair-submit");
   assert.equal(words($("#lessons-repair-h")), "Address lessons pull request #31 of ada/app now");
   assert.equal(words($("#lessons-repair-why")), `It waits: ${base.waiting}`);
   const choices = () => $("#lessons-repair-workers").querySelectorAll("label.check");
@@ -2543,7 +2554,8 @@ async function depsCases() {
   // the agent says they changed, and draws them again when the linked repositories change.
   assert.match(app, /lessons: loadLessonsPulls,\s*deps: loadDepsPulls,/, "app.js loads them");
   assert.ok(app.includes('msg.type === "deps") settingRead("deps", loadDepsPulls);'), "and again when they change");
-  assert.match(functions.get("loadGithub"), /github = answer;\s*\/\/[^\n]*\n\s*renderDepsRepos\(\);/);
+  assert.match(functions.get("loadGithub"), /whenSettingsReady\(renderGithubCard\)/);
+  assert.match(functions.get("renderGithubCard"), /renderDepsRepos\(\);/);
   // Settings' search finds the card by the bots' names.
   assert.deepEqual(plain(S.settingsFind("dependabot")), ["merge"]);
   assert.deepEqual(plain(S.settingsFind("renovate")), ["merge"]);
@@ -2704,6 +2716,8 @@ async function depsCases() {
 
 // ---------- digital workers ----------
 async function workersCases() {
+  S.initSettings(win);
+  go("#settings/workers");
   // A worker, running: its Delete asks first, as deleting it can't be undone and reaches its key,
   // allowlist entry, squads and profile (#2672), and the owner types its name to confirm.
   const helper = { name: "helper", id: null, role: "", providers: ["copilot"], folders: [], data_folder: "/data/helper",
@@ -2756,7 +2770,9 @@ async function workersCases() {
 
 // ---------- Stand-in: Try a question ----------
 async function standinTryCases() {
-  const dialog = $("#standin-dialog");
+  S.initSettings(win);
+  go("#settings/standin");
+  const dialog = sandbox.prepareDialog("#standin-dialog");
   const asker = $("#standin-try-asker");
   const question = $("#standin-try-question");
   const list = $("#standin-try-askers");
@@ -2848,7 +2864,9 @@ async function standinTryCases() {
 
 // ---------- dialogs ----------
 async function dialogsCases() {
-  const confirm = $("#confirm-dialog");
+  S.initSettings(win);
+  go("#settings/standin");
+  const confirm = sandbox.prepareDialog("#confirm-dialog");
   const ok = $("#confirm-ok");
   const no = $("#confirm-cancel");
   // An alertdialog, with no words of its own to fall back on: a caller without its own title or
@@ -2885,7 +2903,7 @@ async function dialogsCases() {
   opener.remove();
 
   // A form dialog, unchanged: Escape and its Cancel close it at once.
-  const add = $("#add-dialog");
+  const add = sandbox.prepareDialog("#add-dialog");
   const name = $("#add-name");
   const cancel = $("#add-cancel");
   add.showModal();
@@ -2997,14 +3015,14 @@ async function dialogsCases() {
   note.remove();
 
   // Without a form, input doesn't make Escape ask.
-  const history = $("#settings-history-dialog");
+  const history = sandbox.prepareDialog("#settings-history-dialog");
   history.showModal();
   await fire(history, "input");
   await fire(history, "keydown", { key: "Escape" });
   assert.ok(!history.open && !confirm.open);
 
   // Stand-in saves its tab panels independently. Close is outside all the forms.
-  const standin = $("#standin-dialog");
+  const standin = sandbox.prepareDialog("#standin-dialog");
   const message = $("#standin-away-message");
   const topic = $("#standin-topic-name");
   const escape = () => fire(document.activeElement, "keydown", { key: "Escape" });
@@ -3102,6 +3120,8 @@ async function dialogsCases() {
 
 // ---------- devices (#2622) ----------
 async function devicesCases() {
+  S.initSettings(win);
+  go("#settings/models");
   const card = $('[data-setting="devices"]');
   const box = $("#devices");
   const error = $("#devices-error");
@@ -3134,8 +3154,7 @@ async function devicesCases() {
   assert.match(error.className, /\bform-error\b/);
 
   // Read as Remote access opens, not before: each device the agent lists, in its order.
-  S.initSettings(win);
-  requests.length = 0;
+  assert.deepEqual(deviceRequests(), []);
   assert.equal(words(box), "Loading…");
   go("#settings/access");
   await tick();

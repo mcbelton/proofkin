@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-DIALOGS-ON-FIRST-USE",
+      "area": "web-ui",
+      "claim": "The page starts with each dialog's controls outside the document (#3595). First use puts its heading and controls in the dialog once, and Escape closes each unchanged dialog. Reopening an invite keeps the same input and value, without duplicating effort choices. New agent and the guided New worker open on the name field and Cancel restores focus. Reopening the Inbox handler keeps its form and submits each save once.",
+      "tests": [
+        "ui::the_page_builds_each_dialog_once_on_first_use",
+        "ui::set_up_more_says_whether_digital_workers_exist_and_guides_to_new_worker",
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order"
+      ]
+    }
+  ]
+}

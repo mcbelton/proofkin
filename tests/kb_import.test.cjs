@@ -10,7 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { app, loadApp, statement } = require("./app-loader.cjs");
+const { loadApp, slice, statement } = require("./app-loader.cjs");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 
 const [base, token] = process.argv.slice(2);
@@ -18,14 +18,8 @@ assert.ok(base && token, "usage: kb_import.test.cjs BASE_URL TOKEN");
 
 const ui = path.join(__dirname, "..", "ui");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const found = (re) => {
-  const match = re.exec(app);
-  assert.ok(match, `app.js has ${re}`);
-  return match[0];
-};
 const code = [statement("let kbImported"), statement("const KB_IMPORT_FIELDS =")];
-// What app.js wires up for the dialog when the page starts.
-code.push(found(/^ {2}renderKbImportSources\(\);\r?\n[\s\S]*?^ {2}for \(const id of KB_IMPORT_FIELDS\) \{[\s\S]*?^ {2}\}$/m));
+code.push(slice('$("#kb-import-btn").addEventListener', 'onDialogReady("#pr-dialog"'));
 
 const toasts = [];
 const sandbox = Object.assign(loadApp({}), {

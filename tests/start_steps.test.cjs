@@ -162,5 +162,10 @@ if (section === "workers") {
   show(agentSteps({ here: true, trusted }), peers, trusted);
   assert.equal(statusOf("machines"),
     `Done: This machine (${LIMITS}); workers: builder-one; offline, so running no work now: old-laptop`);
+  mount(index, "dialog", 'id="invite-dialog"');
+  assert.equal($("#invite-open"), null, "Settings hasn't opened yet");
+  $("#start-invite").click();
+  assert.ok($("#invite-dialog").open);
+  assert.equal(document.activeElement, $("#invite-name"));
   console.log("ok: step 4 lists the connected coding peers as workers, the offline ones apart, and no Microsoft 365 digital worker");
 }

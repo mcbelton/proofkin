@@ -44,7 +44,7 @@ mount(index, "aside", 'class="setup-guide" id="setup-guide"');
 mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page" id="settings"');
 mount(index, "section", 'class="start-page" id="start"');
-mount(index, "dialog", 'id="worker-dialog"');
+mount(index, "dialog", 'id="worker-dialog"', { ready: false });
 for (const file of ["tunnel.js", "workers.js", "settings.js", "start.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
@@ -274,15 +274,20 @@ async function main() {
     redraw();
     expectItem("workers", name, false, "None yet", "a worker of yours: its name, the provider it runs on and the folders it may use");
     await openGuide("workers", name, "#settings/workers");
-    // Its own New worker opens its own dialog, which starts by clearing its form.
+    answers.set("/api/workers?accounts=true", {
+      profile: "boss", can_own: true, workers: [], folders: [], signed_in: [],
+    });
+    assert.equal($("#worker-form"), null);
     let resets = 0;
-    $("#worker-form").reset = () => {
-      resets += 1;
-    };
+    sandbox.onDialogReady("#worker-dialog", () => { $("#worker-form").reset = () => { resets += 1; }; });
     listen("#add-worker-btn", "new worker");
     await doStep("workers", 1);
     assert.deepEqual(opened, ["new worker"]);
-    assert.equal(resets, 1, "the Digital workers card's own dialog opens");
+    assert.equal(resets, 1);
+    assert.ok($("#worker-dialog").open, "the Digital workers card's own dialog opens");
+    assert.equal(document.activeElement, $("#worker-name"));
+    await fire($("#worker-cancel"), "click");
+    assert.equal(document.activeElement, $("#add-worker-btn"));
     await doStep("workers", 2);
     assert.equal(document.activeElement, $("#worker-list"));
 

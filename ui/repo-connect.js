@@ -81,6 +81,7 @@ const REPO_CONNECT_STATES = {
 
 /** Opens Connect a repository on its form. `e`'s button gets focus back once it closes. */
 function openRepoConnect(e) {
+  prepareDialog("#repo-connect-dialog");
   repoConnect.seq += 1;
   Object.assign(repoConnect, {
     opener: e?.currentTarget ?? null, offered: null, offeredUrl: "", request: null,
@@ -622,20 +623,22 @@ function onRepoConnectProgress(msg) {
 }
 
 function initRepoConnect() {
-  $("#connect-repo-btn").addEventListener("click", openRepoConnect);
-  $("#repo-connect-form").addEventListener("submit", submitRepoConnect);
-  $("#repo-connect-url").addEventListener("change", loadRepoConnectAccounts);
-  $("#repo-connect-choices").addEventListener("change", syncRepoConnectChoice);
-  $("#repo-connect-cancel").addEventListener("click", () => $("#repo-connect-dialog").close());
-  $("#repo-connect-close").addEventListener("click", () => $("#repo-connect-dialog").close());
-  $("#repo-connect-skip").addEventListener("click", skipRepoConnectStage);
-  $("#repo-connect-ok").addEventListener("click", okRepoConnectStage);
-  $("#repo-connect-dialog").addEventListener("close", () => {
-    // An answer that comes after it closed is dropped.
-    repoConnect.seq += 1;
-    repoConnect.busy = false;
-    const back = repoConnect.opener;
-    repoConnect.opener = null;
-    if (back?.isConnected && !back.hidden) back.focus();
+  whenSettingsReady(() => $("#connect-repo-btn").addEventListener("click", openRepoConnect));
+  onDialogReady("#repo-connect-dialog", () => {
+    $("#repo-connect-form").addEventListener("submit", submitRepoConnect);
+    $("#repo-connect-url").addEventListener("change", loadRepoConnectAccounts);
+    $("#repo-connect-choices").addEventListener("change", syncRepoConnectChoice);
+    $("#repo-connect-cancel").addEventListener("click", () => $("#repo-connect-dialog").close());
+    $("#repo-connect-close").addEventListener("click", () => $("#repo-connect-dialog").close());
+    $("#repo-connect-skip").addEventListener("click", skipRepoConnectStage);
+    $("#repo-connect-ok").addEventListener("click", okRepoConnectStage);
+    $("#repo-connect-dialog").addEventListener("close", () => {
+      // An answer that comes after it closed is dropped.
+      repoConnect.seq += 1;
+      repoConnect.busy = false;
+      const back = repoConnect.opener;
+      repoConnect.opener = null;
+      if (back?.isConnected && !back.hidden) back.focus();
+    });
   });
 }

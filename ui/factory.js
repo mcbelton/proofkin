@@ -116,7 +116,7 @@ async function loadFactory(catchUp = true) {
 }
 
 function renderFactory() {
-  if (!factoryState.loaded) return;
+  if (!factoryState.loaded || deferUntilSettings(renderFactory)) return;
   const list = $("#factory-list");
   // An agent deleted here keeps its place, with its Undo, while that lasts.
   const removed = [...factoryState.removed].filter(([name]) => !factoryState.agents.some((a) => a.name === name))
@@ -279,15 +279,20 @@ function factoryWatchBadge(a) {
 }
 
 // ---------- new agent ----------
-async function openFactoryNew() {
-  $("#factory-new-error").textContent = "";
-  factoryNewOffer(null);
+async function openFactoryNew(prefill) {
   try {
     if (!factoryState.templates) factoryState.templates = (await api("/api/factory/templates")).templates;
   } catch (err) {
     toast(err.message, "error");
     return;
   }
+  prepareDialog("#factory-new-dialog");
+  if (prefill) {
+    $("#factory-description").value = prefill.goal;
+    $("#factory-new-needs").value = prefill.needs.join(", ");
+  }
+  $("#factory-new-error").textContent = "";
+  factoryNewOffer(null);
   const picked = document.querySelector("#factory-templates input:checked")?.value ?? "";
   const option = (value, title, about) => el("label", { class: "factory-template" },
     el("input", { type: "radio", name: "factory-template", value, checked: value === picked || undefined }),
@@ -477,6 +482,7 @@ function factoryNewOffer(found) {
 }
 
 function openFactoryFind() {
+  prepareDialog("#factory-find-dialog");
   $("#factory-find-error").textContent = "";
   $("#factory-find-offer").textContent = "";
   $("#factory-find-matches").replaceChildren();
@@ -515,9 +521,7 @@ async function submitFactoryFind(e) {
       type: "button", class: "btn small", id: "factory-find-new",
       onclick: async () => {
         $("#factory-find-dialog").close();
-        $("#factory-description").value = goal;
-        $("#factory-new-needs").value = needs.join(", ");
-        await openFactoryNew();
+        await openFactoryNew({ goal, needs });
       },
     }, "New agent from this goal")) : null;
     renderFactoryMatches(found, { offer, box, leave: () => $("#factory-find-dialog").close(),
@@ -551,7 +555,7 @@ async function openFactoryAgent(name, opener, tab = "overview") {
   factoryState.releaseFrom = null;
   factoryNotice("");
   try {
-    await refreshFactoryAgent();
+    if (!await refreshFactoryAgent()) return;
   } catch (err) {
     // One deleted meanwhile says so in the card (factoryAgentDeleted).
     if (!err.gone) toast(err.message, "error");
@@ -612,7 +616,8 @@ async function refreshFactoryAgent(force = true) {
     skip ? null : api(`/api/factory/drafts/${enc}`).catch(() => null),
   ]);
   const draft = skip && agent.has_draft ? await api(`/api/factory/drafts/${enc}`).catch(() => null) : fetched;
-  if (factoryState.open !== name || read !== factoryAgentRead) return;
+  if (factoryState.open !== name || read !== factoryAgentRead) return false;
+  prepareDialog("#factory-agent-dialog");
   factoryState.agent = agent;
   factoryState.draft = draft;
   $("#factory-agent-h").replaceChildren(factoryAvatar(agent), agent.title ? `${agent.name} · ${agent.title}` : agent.name);
@@ -652,6 +657,7 @@ async function refreshFactoryAgent(force = true) {
     if (factoryWatching(agent) !== before.watching) renderFactoryWatching();
   }
   if (evaluationsChanged) await renderFactoryReports();
+  return factoryState.open === name && read === factoryAgentRead;
 }
 
 /// What, of the agent, its failure monitoring and observed failures show.
@@ -972,17 +978,18 @@ async function factoryDeletedHere(name, answer) {
   const until = Date.parse(answer.undo_until ?? "");
   const offer = offerUndo({
     key: `factory:${name}`,
-    host: $(`#factory-list [data-agent-removed="${CSS.escape(name)}"]`),
+    // Develop can open an agent before the first visit to Settings.
+    host: $(`#factory-list [data-agent-removed="${CSS.escape(name)}"]`) ?? $("#develop-factory"),
     what: `Deleted ${name}`,
     ms: Number.isNaN(until) ? full : Math.min(full, Math.max(0, until - Date.now())),
     restore: () => api(`/api/factory/drafts/${encodeURIComponent(name)}/restore`, { method: "POST" }),
     undone: async () => {
       factoryState.removed.delete(name);
       await loadFactory().catch(() => renderFactory());
-      (factoryAgentButton(name) ?? $("#factory-new-btn")).focus();
+      (factoryAgentButton(name) ?? $("#factory-new-btn") ?? factoryState.opener)?.focus();
     },
     gone: forget,
-    focusAfter: () => $("#factory-new-btn"),
+    focusAfter: () => $("#factory-new-btn") ?? factoryState.opener,
   });
   const removed = factoryState.removed.get(name);
   if (removed) removed.offer = offer;
@@ -1009,8 +1016,7 @@ async function factoryPurgeLater(agent, button, error) {
 /** Says `text` in the factory's card, where it stays until another agent is opened (a polite
  * status). */
 function factoryNotice(text) {
-  const notice = $("#factory-notice");
-  if (notice) notice.textContent = text;
+  settingReadMessage("#factory-notice", text);
 }
 
 /** Agent `name` left the factory while its dialog was open, or about to open: deleted on
@@ -2453,52 +2459,61 @@ async function refreshOpenFactoryAgent() {
 }
 
 (function initFactory() {
-  $("#factory-new-btn").addEventListener("click", openFactoryNew);
-  $("#factory-new-cancel").addEventListener("click", () => $("#factory-new-dialog").close());
-  $("#factory-new-dialog").addEventListener("close", () => $("#factory-new-btn").focus());
-  $("#factory-new-form").addEventListener("submit", submitFactoryNew);
-  // An offer stands for the goal it was made for: another template or other words ask again.
-  const goalChanged = (e) => {
-    if (factoryState.offered && e.target?.id !== "factory-name") factoryNewOffer(null);
-  };
-  $("#factory-new-form").addEventListener("input", goalChanged);
-  $("#factory-new-form").addEventListener("change", goalChanged);
-  $("#factory-find-btn").addEventListener("click", openFactoryFind);
-  $("#factory-find-cancel").addEventListener("click", () => $("#factory-find-dialog").close());
-  $("#factory-find-dialog").addEventListener("close", () => {
-    if (!$("#factory-agent-dialog").open && !$("#factory-new-dialog").open) $("#factory-find-btn").focus();
+  whenSettingsReady(() => {
+    $("#factory-new-btn").addEventListener("click", () => openFactoryNew());
+    $("#factory-find-btn").addEventListener("click", openFactoryFind);
+    $("#factory-new-dialog").addEventListener("close", () => $("#factory-new-btn").focus());
+    $("#factory-find-dialog").addEventListener("close", () => {
+      if (!$("#factory-agent-dialog").open && !$("#factory-new-dialog").open) $("#factory-find-btn").focus();
+    });
   });
-  $("#factory-find-form").addEventListener("submit", submitFactoryFind);
-  $("#factory-agent-close").addEventListener("click", () => $("#factory-agent-dialog").close());
-  $("#factory-agent-dialog").addEventListener("close", () => {
-    factoryState.open = null;
-    const opener = factoryState.opener;
-    // Back to its item's button; if that's gone, to the card's main action.
-    const again = opener?.isConnected ? opener : factoryAgentButton(factoryState.agent?.name ?? "");
-    (again ?? $("#factory-new-btn")).focus();
+  onDialogReady("#factory-new-dialog", () => {
+    $("#factory-new-cancel").addEventListener("click", () => $("#factory-new-dialog").close());
+    $("#factory-new-form").addEventListener("submit", submitFactoryNew);
+    // An offer stands for the goal it was made for: another template or other words ask again.
+    const goalChanged = (e) => {
+      if (factoryState.offered && e.target?.id !== "factory-name") factoryNewOffer(null);
+    };
+    $("#factory-new-form").addEventListener("input", goalChanged);
+    $("#factory-new-form").addEventListener("change", goalChanged);
   });
-  const tablist = $("#factory-agent-dialog [role=tablist]");
-  tablist.addEventListener("click", (e) => {
-    const tab = e.target.closest("[role=tab]");
-    if (tab) return selectFactoryTab(tab.dataset.tab);
+  onDialogReady("#factory-find-dialog", () => {
+    $("#factory-find-cancel").addEventListener("click", () => $("#factory-find-dialog").close());
+    $("#factory-find-form").addEventListener("submit", submitFactoryFind);
   });
-  tablist.addEventListener("keydown", (e) => {
-    const tabs = [...tablist.querySelectorAll("[role=tab]")];
-    const i = tabs.findIndex((t) => t.dataset.tab === factoryState.tab);
-    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
-    if (next === undefined) return;
-    e.preventDefault();
-    return selectFactoryTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
-  });
-  // Configure: the form or JSON, a radio group (arrow keys move between them).
-  const modes = $("#factory-edit-mode");
-  modes.addEventListener("click", (e) => {
-    const mode = e.target.closest("[role=radio]")?.dataset.mode;
-    if (mode) setFactoryEditMode(mode);
-  });
-  modes.addEventListener("keydown", (e) => {
-    if (!["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"].includes(e.key)) return;
-    e.preventDefault();
-    setFactoryEditMode(factoryState.editMode === "form" ? "json" : "form", true);
+  onDialogReady("#factory-agent-dialog", () => {
+    $("#factory-agent-close").addEventListener("click", () => $("#factory-agent-dialog").close());
+    $("#factory-agent-dialog").addEventListener("close", () => {
+      factoryState.open = null;
+      const opener = factoryState.opener;
+      // Back to its item's button; if that's gone, to the card's main action.
+      if (opener?.isConnected) opener.focus();
+      else if (settingsTemplate()) $("#develop-factory-suggest")?.focus();
+      else (factoryAgentButton(factoryState.agent?.name ?? "") ?? $("#factory-new-btn")).focus();
+    });
+    const tablist = $("#factory-agent-dialog [role=tablist]");
+    tablist.addEventListener("click", (e) => {
+      const tab = e.target.closest("[role=tab]");
+      if (tab) return selectFactoryTab(tab.dataset.tab);
+    });
+    tablist.addEventListener("keydown", (e) => {
+      const tabs = [...tablist.querySelectorAll("[role=tab]")];
+      const i = tabs.findIndex((t) => t.dataset.tab === factoryState.tab);
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      return selectFactoryTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
+    });
+    // Configure: the form or JSON, a radio group (arrow keys move between them).
+    const modes = $("#factory-edit-mode");
+    modes.addEventListener("click", (e) => {
+      const mode = e.target.closest("[role=radio]")?.dataset.mode;
+      if (mode) setFactoryEditMode(mode);
+    });
+    modes.addEventListener("keydown", (e) => {
+      if (!["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+      e.preventDefault();
+      setFactoryEditMode(factoryState.editMode === "form" ? "json" : "form", true);
+    });
   });
 })();

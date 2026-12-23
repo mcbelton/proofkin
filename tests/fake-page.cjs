@@ -16,6 +16,7 @@ class Node {
   replaceWith(...items) {
     const parent = this.parentNode;
     if (!parent) return;
+    items = items.flatMap((item) => item.nodeType === 11 ? item.childNodes : [item]);
     const nodes = items.map((i) => (typeof i === "string" ? new Text(i) : i));
     for (const n of nodes) if (n !== this) n.remove();
     parent.childNodes.splice(parent.childNodes.indexOf(this), 1, ...nodes);
@@ -68,6 +69,7 @@ class Element extends Node {
   constructor(tag) {
     super();
     this.localName = tag.toLowerCase();
+    if (this.localName === "template") Object.defineProperty(this, "content", { value: new DocumentFragment() });
     this.attrs = new Map();
     this.childNodes = [];
     this.listeners = {};
@@ -179,6 +181,10 @@ class Element extends Node {
   }
   append(...items) {
     for (const item of items) {
+      if (item instanceof DocumentFragment) {
+        this.append(...item.childNodes);
+        continue;
+      }
       // A browser would show null or undefined as text: a bug in the page.
       if (item === null || item === undefined) throw new Error(`append(${item}): the page would show "${item}"`);
       const node = typeof item === "string" ? new Text(item) : item;
@@ -329,6 +335,17 @@ class Element extends Node {
     return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
   }
 }
+
+// A template's parsed children belong to a detached fragment, not the template element.
+class DocumentFragment extends Element {
+  constructor() {
+    super("#document-fragment");
+  }
+  get nodeType() {
+    return 11;
+  }
+}
+
 for (const k of ["hidden", "disabled", "open"]) {
   Object.defineProperty(Element.prototype, k, {
     get() {
@@ -464,6 +481,16 @@ const document = {
   createElement: (tag) => new Element(tag),
   createElementNS: (_, tag) => new Element(tag),
   createTextNode: (data) => new Text(data),
+  getElementsByTagName(tag) {
+    const name = tag.toLowerCase();
+    const found = [];
+    const walk = (node) => {
+      if (name === "*" || node.localName === name) found.push(node);
+      for (const child of node.children) walk(child);
+    };
+    walk(html);
+    return found;
+  },
   querySelector: (s) => html.querySelector(s),
   querySelectorAll: (s) => html.querySelectorAll(s),
   getElementById(id) {
@@ -514,9 +541,10 @@ function installPopovers() {
   });
 }
 
-/// Mounts the first `<tag attr...>` of `index` (ui/index.html) in the page's body, with what
-/// it holds, as the browser parses it.
-function mount(index, tag, attr) {
+/// Mounts the first `<tag attr...>` of `index` (ui/index.html). Mounting a single dialog
+/// gives a component test its ready-to-use fields. A page (or a dialog with ready: false)
+/// starts with template contents detached, as in the browser.
+function mount(index, tag, attr, { ready = tag === "dialog" } = {}) {
   const start = index.indexOf(`<${tag} ${attr}`);
   // Its own closing tag: the one that ends as many of its tag as began, nested ones too.
   const tags = new RegExp(`<(/?)${tag}(?=[\\s>])`, "g");
@@ -534,8 +562,9 @@ function mount(index, tag, attr) {
   assert.ok(start >= 0 && end > start, `missing ${tag} ${attr} in index.html`);
   const parents = [body];
   for (const part of index.slice(start, end + close.length).match(/<[^>]+>|[^<]+/g)) {
+    const parent = parents.at(-1).content ?? parents.at(-1);
     if (!part.startsWith("<")) {
-      parents.at(-1).append(part);
+      parent.append(part);
       continue;
     }
     if (part.startsWith("<!")) continue;
@@ -546,10 +575,21 @@ function mount(index, tag, attr) {
     const [, name, attrs] = /^<([a-z0-9-]+)(.*)>$/s.exec(part);
     const node = new Element(name);
     for (const [, key, value] of attrs.matchAll(/([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g)) node.setAttribute(key, value ?? "");
-    parents.at(-1).append(node);
-    if (!["br", "hr", "img", "input", "wbr"].includes(name) && !part.endsWith("/>")) parents.push(node);
+    parent.append(node);
+    if (!["br", "hr", "img", "input", "link", "meta", "wbr"].includes(name) && !part.endsWith("/>")) parents.push(node);
   }
   assert.deepEqual(parents, [body]);
+  if (ready) {
+    const template = body.lastChild.firstElementChild;
+    if (template?.localName === "template") template.replaceWith(template.content);
+  }
 }
 
-module.exports = { Node, Text, Element, document, body, $, fire, newEvent, mount, installPopovers };
+/// For tests of individual cards that don't run the Settings router.
+function mountSettings(index) {
+  mount(index, "section", 'class="settings-page" id="settings"');
+  const template = $("#settings-template");
+  template.replaceWith(template.content);
+}
+
+module.exports = { Node, Text, Element, document, body, $, fire, newEvent, mount, mountSettings, installPopovers };

@@ -38,6 +38,8 @@ async function savePlanSetting(path, options) {
 
 async function loadPlanSettings() {
   planSnapshot.values = null;
+  // Before the first visit only Tasks (Resume) and the feed (Keep awake) use this read.
+  if (settingsTemplate()) return Promise.all([loadAutoResume(), loadKeepAwake()]);
   return Promise.all([loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(),
     loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits()]);
 }
@@ -46,6 +48,7 @@ let autoResumeEnabled;
 let savingAutoResume = false;
 
 function renderAutoResume() {
+  if (deferUntilSettings(renderAutoResume)) return;
   const btn = $("#plan-auto-resume");
   // Busy, it keeps its focus and says "Saving…" (busyButton, #2670).
   btn.disabled = autoResumeEnabled === undefined;
@@ -59,9 +62,9 @@ async function loadAutoResume() {
   try {
     const { enabled } = await planSetting("auto-resume");
     if (!savingAutoResume) autoResumeEnabled = enabled;
-    $("#plan-auto-resume-error").textContent = "";
+    settingReadMessage("#plan-auto-resume-error", "");
   } catch (err) {
-    $("#plan-auto-resume-error").textContent = err.message;
+    settingReadMessage("#plan-auto-resume-error", err.message);
   }
   renderAutoResume();
   // Only a stopped plan with a saved run can offer Resume and say it's off.
@@ -261,11 +264,11 @@ async function loadMergeFreezeSetting() {
   try {
     const { freeze } = await api("/api/plans/merge-freeze");
     if (!savingMergeFreeze) state.mergeFreeze = freeze ?? null;
-    $("#plan-merge-freeze-error").textContent = "";
+    settingReadMessage("#plan-merge-freeze-error", "");
   } catch (err) {
-    $("#plan-merge-freeze-error").textContent = err.message;
+    settingReadMessage("#plan-merge-freeze-error", err.message);
   }
-  renderMergeFreezeSetting();
+  whenSettingsReady(renderMergeFreezeSetting);
   // The pull request steps' cards say every merge is held; paused, Tasks draws on Resume.
   if (!state.tasks.some((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms)) return;
   if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks();
@@ -416,6 +419,7 @@ function renderMergeRules() {
 /** Draws again what the Merging card says of the tasks: how many wait, which are held, and
  * which wait for the base branch's rules. */
 function renderMergeCard() {
+  if (deferUntilSettings(renderMergeCard)) return;
   renderMergeFreezeSetting();
   renderMergeHolds();
   renderMergeRules();
@@ -750,6 +754,7 @@ function lessonsRepairChoice(w, checked) {
  * the workers that may repair it first, the first of them picked, then each other connected
  * peer with the condition it misses. */
 function openLessonsRepair(p, opener) {
+  prepareDialog("#lessons-repair-dialog");
   const pull = p.pull_request;
   Object.assign(lessonsRepair, { pull: p, opener, worker: null, opened: lessonsRepair.opened + 1 });
   $("#lessons-repair-h").textContent = `Address lessons pull request #${pull.number} of ${p.repository} now`;
@@ -783,6 +788,7 @@ async function submitLessonsRepair(e) {
 /** Asks its owner to confirm peer `w`, which isn't theirs, for this round: what it does with
  * it, or Mark yours… on its allowlist entry. */
 function openLessonsRepairConfirm(w) {
+  prepareDialog("#lessons-repair-confirm-dialog");
   const p = lessonsRepair.pull;
   const peer = peerShown(w.name);
   lessonsRepair.worker = w;
@@ -858,11 +864,15 @@ function markLessonsRepairPeerYours() {
 }
 
 function initLessonsRepair() {
-  $("#lessons-repair-form").addEventListener("submit", submitLessonsRepair);
-  $("#lessons-repair-cancel").addEventListener("click", () => $("#lessons-repair-dialog").close());
-  $("#lessons-repair-confirm-cancel").addEventListener("click", () => $("#lessons-repair-confirm-dialog").close());
-  $("#lessons-repair-confirm-ok").addEventListener("click", (e) => startLessonsRepair(lessonsRepair.worker?.name, true, e.currentTarget));
-  $("#lessons-repair-confirm-mark").addEventListener("click", markLessonsRepairPeerYours);
+  onDialogReady("#lessons-repair-dialog", () => {
+    $("#lessons-repair-form").addEventListener("submit", submitLessonsRepair);
+    $("#lessons-repair-cancel").addEventListener("click", () => $("#lessons-repair-dialog").close());
+  });
+  onDialogReady("#lessons-repair-confirm-dialog", () => {
+    $("#lessons-repair-confirm-cancel").addEventListener("click", () => $("#lessons-repair-confirm-dialog").close());
+    $("#lessons-repair-confirm-ok").addEventListener("click", (e) => startLessonsRepair(lessonsRepair.worker?.name, true, e.currentTarget));
+    $("#lessons-repair-confirm-mark").addEventListener("click", markLessonsRepairPeerYours);
+  });
   // Back to the picker's button, or to the row's Address now… (drawn again by then, found by
   // its folder), else the list's heading.
   $("#lessons-repair-confirm-dialog").addEventListener("close", () => {
@@ -1427,6 +1437,10 @@ function keepAwakeAction() {
 }
 
 function renderKeepAwakeControls() {
+  for (const button of document.querySelectorAll("#feed .keep-awake-action")) {
+    renderKeepAwakeButton(button);
+  }
+  if (settingsTemplate()) return;
   const select = $("#plan-keep-awake");
   select.disabled = savingKeepAwake || !keepAwake;
   const unchanged = select.disabled || select.value === keepAwake.mode;
@@ -1437,17 +1451,16 @@ function renderKeepAwakeControls() {
     save.disabled = unchanged;
     save.textContent = "Save";
   }
-  for (const button of document.querySelectorAll("#feed .keep-awake-action")) {
-    renderKeepAwakeButton(button);
-  }
 }
 
 function showKeepAwake(snapshot, reset = false) {
-  const select = $("#plan-keep-awake");
-  if (reset || !keepAwake || select.value === keepAwake.mode) select.value = snapshot.mode;
-  if (!keepAwake) $("#plan-keep-awake-error").textContent = "";
+  if (!keepAwake) settingReadMessage("#plan-keep-awake-error", "");
+  if (!settingsTemplate()) {
+    const select = $("#plan-keep-awake");
+    if (reset || !keepAwake || select.value === keepAwake.mode) select.value = snapshot.mode;
+    $("#plan-keep-awake-status").textContent = keepAwakeText(snapshot);
+  }
   keepAwake = snapshot;
-  $("#plan-keep-awake-status").textContent = keepAwakeText(snapshot);
   renderKeepAwakeControls();
 }
 
@@ -1457,7 +1470,7 @@ async function loadKeepAwake() {
     const snapshot = await planSetting("keep-awake");
     if (keepAwake === before) showKeepAwake(snapshot);
   } catch (err) {
-    if (!keepAwake) $("#plan-keep-awake-error").textContent = err.message;
+    if (!keepAwake) settingReadMessage("#plan-keep-awake-error", err.message);
   }
 }
 
@@ -1842,6 +1855,7 @@ function renderPeerReviewsHow() {
 }
 
 function renderPeerReviews() {
+  if (deferUntilSettings(renderPeerReviews)) return;
   const info = peerReviews;
   const approving = (info?.offers ?? []).some(peerApprovesSomeone);
   $("#peer-reviews-account").textContent = !info ? "Loading…"
@@ -1889,9 +1903,9 @@ function renderPeerReviewsControls() {
 async function loadPeerReviews() {
   try {
     peerReviews = await api("/api/reviews");
-    $("#peer-reviews-error").textContent = "";
+    settingReadMessage("#peer-reviews-error", "");
   } catch (err) {
-    if (!peerReviews) $("#peer-reviews-error").textContent = err.message;
+    if (!peerReviews) settingReadMessage("#peer-reviews-error", err.message);
   }
   renderPeerReviews();
 }

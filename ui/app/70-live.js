@@ -633,7 +633,7 @@ function refreshWhileDelayed() {
 function refreshSlowPanels() {
   if (!token || authLost || document.hidden) return;
   if (sectionShows($("#health"))) Promise.resolve(liveOps()).catch(() => {});
-  if (sectionShows($("#machine-invites"))) loadInvites();
+  if (!settingsTemplate() && sectionShows($("#machine-invites"))) loadInvites();
   onGithubEvent(true);
   onTrackerEvent();
   settingRead("accounts", loadRepoAccounts);
@@ -821,7 +821,54 @@ async function startSession() {
   else connectEvents();
 }
 
+function openInviteDialog() {
+  prepareDialog("#invite-dialog");
+  clearInviteCommand();
+  $("#invite-dialog").showModal();
+  $("#invite-name").focus();
+}
+
+function initSettingsControls() {
+  if (keepAwake) showKeepAwake(keepAwake, true);
+  $("#copy-ticket").addEventListener("click", copyTicket);
+  $("#add-peer-btn").addEventListener("click", () => openAddDialog());
+  $("#invite-open").addEventListener("click", openInviteDialog);
+  $("#add-squad-btn").addEventListener("click", () => openSquadDialog());
+  $("#tracker-btn").addEventListener("click", openTrackerDialog);
+  $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
+  $("#workiq-dialog").addEventListener("close", () => focusWorkiq("sign-in"));
+  $("#workiq-budget-dialog").addEventListener("close", () => focusWorkiq("budget"));
+  $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
+  $("#link-repo-btn").addEventListener("click", openRepoDialog);
+  $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
+  $("#add-project-btn").addEventListener("click", () => openProjectDialog());
+  $("#tools-open").addEventListener("click", () => openTools());
+  $("#plan-auto-resume").addEventListener("click", changeAutoResume);
+  $("#plan-keep-awake-form").addEventListener("submit", changeKeepAwake);
+  $("#plan-keep-awake").addEventListener("change", renderKeepAwakeControls);
+  $("#plan-keep-awake-cancel").addEventListener("click", () => {
+    $("#plan-keep-awake-error").textContent = "";
+    showKeepAwake(keepAwake, true);
+  });
+  $("#agent-limits-form").addEventListener("submit", saveAgentLimits);
+  $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
+  $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
+  initPeerReviews();
+  $("#plan-delegate").addEventListener("click", changeDelegateSetting);
+  $("#plan-merge").addEventListener("click", changeMergeSetting);
+  $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
+  $("#plan-merge-freeze").addEventListener("click", changeMergeFreezeSetting);
+  $("#plan-cancel-ci").addEventListener("click", changeCancelCiSetting);
+  $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
+  $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
+  $("#plan-work-off").addEventListener("click", workOffSetting.change);
+  $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
+  $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
+  $("#plan-fix-main-first").addEventListener("click", fixMainFirstSetting.change);
+}
+
 function init() {
+  whenSettingsReady(initSettingsControls);
   applyTheme();
   initLayout();
   $("#tasks-pane-needs-you").addEventListener("click", needsYouShowPane);
@@ -853,7 +900,7 @@ function init() {
   window.addEventListener("pagehide", () => {
     clearChatLookup();
     showChatContext();
-    if (!$("#invite-result").hidden) {
+    if ($("#invite-dialog").open && !$("#invite-result").hidden) {
       $("#invite-dialog").close();
       clearInviteCommand();
     }
@@ -889,18 +936,19 @@ function init() {
     // In a plan Enter starts a new step; Ctrl/Cmd+Enter runs it.
     if (state.mode === "plan" ? e.ctrlKey || e.metaKey : !e.shiftKey) submitComposer(e);
   });
-  $("#add-squad-btn").addEventListener("click", () => openSquadDialog());
   $("#playbook-pick").addEventListener("click", openPlaybookPicker);
-  $("#playbook-cancel").addEventListener("click", () => $("#playbook-dialog").close());
-  $("#playbook-back").addEventListener("click", () => {
-    setPlaybookStep("pick");
-    $("#playbook-choices input:checked")?.focus();
+  onDialogReady("#playbook-dialog", () => {
+    $("#playbook-cancel").addEventListener("click", () => $("#playbook-dialog").close());
+    $("#playbook-back").addEventListener("click", () => {
+      setPlaybookStep("pick");
+      $("#playbook-choices input:checked")?.focus();
+    });
+    $("#playbook-form").addEventListener("submit", submitPlaybook);
+    $("#playbook-vars").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    // Filled in: on to the plan, to review and run it; otherwise back to the opener.
+    $("#playbook-dialog").addEventListener("close", (e) =>
+      $(e.target.returnValue === "filled" ? "#composer-input" : "#playbook-pick").focus());
   });
-  $("#playbook-form").addEventListener("submit", submitPlaybook);
-  $("#playbook-vars").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  // Filled in: on to the plan, to review and run it; otherwise back to the opener.
-  $("#playbook-dialog").addEventListener("close", (e) =>
-    $(e.target.returnValue === "filled" ? "#composer-input" : "#playbook-pick").focus());
   $("#composer-input").addEventListener("input", () => {
     schedulePlanCheck();
     // An emptied plan no longer comes from a playbook.
@@ -923,176 +971,202 @@ function init() {
   syncEditorModels = planModelChoice("plan-editor-", editor, editorChanged, editingPlan);
   syncPlanKind = planKindChoice("plan-", composer, composerChanged, inPlanMode);
   syncEditorKind = planKindChoice("plan-editor-", editor, editorChanged, editingPlan);
-  $("#tracker-btn").addEventListener("click", openTrackerDialog);
-  $("#tracker-form").addEventListener("submit", submitTracker);
-  for (const id of ["#tracker-repo", "#tracker-tasks-repo"]) $(id).addEventListener("input", syncTrackerFields);
-  $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
-  $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
-  $("#board-add-form").addEventListener("submit", submitBoardAdd);
-  $("#board-add-form").addEventListener("change", (e) => { if (e.target.getAttribute("name") === "board-add-which") { syncBoardAddFields(); countBoardAdd(); } });
-  $("#board-add-numbers").addEventListener("input", boardAddTyped);
-  $("#board-add-cancel").addEventListener("click", () => $("#board-add-dialog").close());
-  $("#board-add-dialog").addEventListener("close", () => { boardAdd.seq += 1; clearTimeout(boardAdd.typing); $("#board-add-btn")?.focus(); });
-  $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
-  wireTrackerItems();
-  $("#link-repo-btn").addEventListener("click", openRepoDialog);
-  $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
-  $("#repo-new-form").addEventListener("submit", submitRepoNew);
-  $("#repo-new-cancel").addEventListener("click", () => $("#repo-new-dialog").close());
-  $("#repo-new-close").addEventListener("click", () => $("#repo-new-dialog").close());
-  $("#repo-new-develop").addEventListener("click", repoNewDevelop);
-  $("#repo-new-idea").addEventListener("click", repoNewIdea);
-  $("#repo-new-starter").addEventListener("change", repoNewStarterHint);
-  $("#repo-new-peer").addEventListener("change", repoNewPeerChanged);
-  $("#repo-new-dialog").addEventListener("close", () => {
-    const back = repoNew.opener;
-    repoNew.opener = null;
-    if (back?.isConnected && !back.hidden) back.focus();
+  onDialogReady("#tracker-dialog", () => {
+    $("#tracker-form").addEventListener("submit", submitTracker);
+    for (const id of ["#tracker-repo", "#tracker-tasks-repo"]) $(id).addEventListener("input", syncTrackerFields);
+    $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
   });
-  $("#repo-form").addEventListener("submit", submitRepo);
-  $("#repo-cancel").addEventListener("click", () => $("#repo-dialog").close());
-  $("#github-form").addEventListener("submit", submitGithubLogin);
-  $("#github-cancel").addEventListener("click", () => $("#github-dialog").close());
-  $("#github-new-btn").addEventListener("click", signInAnother);
-  $("#gh-flow-copy").addEventListener("click", () => ghFlow && copy(ghFlow.code, "Code"));
-  $("#gh-flow-cancel").addEventListener("click", () => $("#gh-flow-dialog").close());
-  $("#gh-flow-dialog").addEventListener("close", ghFlowClosed);
-  $("#workiq-form").addEventListener("submit", submitWorkiqSignIn);
-  $("#workiq-cancel").addEventListener("click", () => $("#workiq-dialog").close());
-  $("#workiq-dialog").addEventListener("close", () => focusWorkiq("sign-in"));
-  $("#workiq-hosted-copy").addEventListener("click", () => copy($("#workiq-hosted-command").textContent, "Command"));
-  $("#workiq-budget-form").addEventListener("submit", submitWorkiqBudget);
-  $("#workiq-budget-cancel").addEventListener("click", () => $("#workiq-budget-dialog").close());
-  $("#workiq-budget-dialog").addEventListener("close", () => focusWorkiq("budget"));
-  $("#peer-limits-form").addEventListener("submit", submitPeerLimits);
-  $("#peer-limits-cancel").addEventListener("click", () => $("#peer-limits-dialog").close());
-  $("#peer-limits-dialog").addEventListener("close", () => {
-    const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
-    if (opener && focusLost()) opener.focus();
+  onDialogReady("#board-add-dialog", () => {
+    $("#board-add-form").addEventListener("submit", submitBoardAdd);
+    $("#board-add-form").addEventListener("change", (e) => { if (e.target.getAttribute("name") === "board-add-which") { syncBoardAddFields(); countBoardAdd(); } });
+    $("#board-add-numbers").addEventListener("input", boardAddTyped);
+    $("#board-add-cancel").addEventListener("click", () => $("#board-add-dialog").close());
+    $("#board-add-dialog").addEventListener("close", () => { boardAdd.seq += 1; clearTimeout(boardAdd.typing); $("#board-add-btn")?.focus(); });
   });
-  $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
-  $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
-  $("#peer-caps-dialog").addEventListener("close", () => {
-    const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
-    if (opener && focusLost()) opener.focus();
+  onDialogReady("#tracker-items-dialog", () => {
+    $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
+    wireTrackerItems();
   });
-  for (const [, id] of PEER_CAPS) {
-    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  $("#checks-run-form").addEventListener("submit", submitChecksRun);
-  $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
-  $("#checks-run-share").addEventListener("change", renderChecksRunList);
-  $("#checks-run-dialog").addEventListener("close", () => {
-    const opener = checksRunPeer && document.getElementById(checksRunPeer.opener);
-    if (opener && focusLost()) opener.focus();
+  onDialogReady("#repo-new-dialog", () => {
+    $("#repo-new-form").addEventListener("submit", submitRepoNew);
+    $("#repo-new-cancel").addEventListener("click", () => $("#repo-new-dialog").close());
+    $("#repo-new-close").addEventListener("click", () => $("#repo-new-dialog").close());
+    $("#repo-new-develop").addEventListener("click", repoNewDevelop);
+    $("#repo-new-idea").addEventListener("click", repoNewIdea);
+    $("#repo-new-starter").addEventListener("change", repoNewStarterHint);
+    $("#repo-new-peer").addEventListener("change", repoNewPeerChanged);
+    $("#repo-new-dialog").addEventListener("close", () => {
+      const back = repoNew.opener;
+      repoNew.opener = null;
+      if (back?.isConnected && !back.hidden) back.focus();
+    });
   });
-  for (const id of Object.values(peerLimitsInputs())) {
-    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  for (const id of ["#workiq-account", "#workiq-per-day", "#workiq-per-run"]) {
-    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  renderKbImportSources();
+  onDialogReady("#repo-dialog", () => {
+    $("#repo-form").addEventListener("submit", submitRepo);
+    $("#repo-cancel").addEventListener("click", () => $("#repo-dialog").close());
+  });
+  onDialogReady("#github-dialog", () => {
+    $("#github-form").addEventListener("submit", submitGithubLogin);
+    $("#github-cancel").addEventListener("click", () => $("#github-dialog").close());
+    $("#github-new-btn").addEventListener("click", signInAnother);
+  });
+  onDialogReady("#gh-flow-dialog", () => {
+    $("#gh-flow-copy").addEventListener("click", () => ghFlow && copy(ghFlow.code, "Code"));
+    $("#gh-flow-cancel").addEventListener("click", () => $("#gh-flow-dialog").close());
+    $("#gh-flow-dialog").addEventListener("close", ghFlowClosed);
+  });
+  onDialogReady("#workiq-dialog", () => {
+    $("#workiq-form").addEventListener("submit", submitWorkiqSignIn);
+    $("#workiq-cancel").addEventListener("click", () => $("#workiq-dialog").close());
+    $("#workiq-hosted-copy").addEventListener("click", () => copy($("#workiq-hosted-command").textContent, "Command"));
+    $("#workiq-account").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  });
+  onDialogReady("#workiq-budget-dialog", () => {
+    $("#workiq-budget-form").addEventListener("submit", submitWorkiqBudget);
+    $("#workiq-budget-cancel").addEventListener("click", () => $("#workiq-budget-dialog").close());
+    for (const id of ["#workiq-per-day", "#workiq-per-run"]) {
+      $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+  });
+  onDialogReady("#peer-limits-dialog", () => {
+    $("#peer-limits-form").addEventListener("submit", submitPeerLimits);
+    $("#peer-limits-cancel").addEventListener("click", () => $("#peer-limits-dialog").close());
+    $("#peer-limits-dialog").addEventListener("close", () => {
+      const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
+      if (opener && focusLost()) opener.focus();
+    });
+    for (const id of Object.values(peerLimitsInputs())) {
+      $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+  });
+  onDialogReady("#peer-caps-dialog", () => {
+    $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
+    $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
+    $("#peer-caps-dialog").addEventListener("close", () => {
+      const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
+      if (opener && focusLost()) opener.focus();
+    });
+    for (const [, id] of PEER_CAPS) {
+      $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+  });
+  onDialogReady("#checks-run-dialog", () => {
+    $("#checks-run-form").addEventListener("submit", submitChecksRun);
+    $("#checks-run-cancel").addEventListener("click", () => $("#checks-run-dialog").close());
+    $("#checks-run-share").addEventListener("change", renderChecksRunList);
+    $("#checks-run-dialog").addEventListener("close", () => {
+      const opener = checksRunPeer && document.getElementById(checksRunPeer.opener);
+      if (opener && focusLost()) opener.focus();
+    });
+  });
   $("#kb-import-btn").addEventListener("click", openKbImport);
-  $("#kb-import-form").addEventListener("submit", submitKbImport);
-  $("#kb-import-cancel").addEventListener("click", () => $("#kb-import-dialog").close());
-  $("#kb-import-dialog").addEventListener("close", () => $("#kb-import-btn").focus());
-  $("#kb-import-sources").addEventListener("change", onKbImportSource);
-  for (const id of KB_IMPORT_FIELDS) {
-    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  $("#pr-form").addEventListener("submit", submitPr);
-  $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
+  onDialogReady("#kb-import-dialog", () => {
+    renderKbImportSources();
+    $("#kb-import-form").addEventListener("submit", submitKbImport);
+    $("#kb-import-cancel").addEventListener("click", () => $("#kb-import-dialog").close());
+    $("#kb-import-dialog").addEventListener("close", () => $("#kb-import-btn").focus());
+    $("#kb-import-sources").addEventListener("change", onKbImportSource);
+    for (const id of KB_IMPORT_FIELDS) {
+      $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+  });
+  onDialogReady("#pr-dialog", () => {
+    $("#pr-form").addEventListener("submit", submitPr);
+    $("#pr-cancel").addEventListener("click", () => $("#pr-dialog").close());
+  });
   // Slow panels read again now and then (#3181): the rest updates on the agent's events.
   opsRefresh = setInterval(refreshSlowPanels, 5 * 60 * 1000);
-  $("#run-close").addEventListener("click", () => $("#run-dialog").close());
-  $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
-  $("#graph-dialog").addEventListener("close", closedGraphDialog);
+  onDialogReady("#run-dialog", () => {
+    $("#run-close").addEventListener("click", () => $("#run-dialog").close());
+  });
+  onDialogReady("#graph-dialog", () => {
+    $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
+    $("#graph-dialog").addEventListener("close", closedGraphDialog);
+  });
   $("#plans-btn").addEventListener("click", (e) => openPlansDialog(e.currentTarget));
-  $("#plans-close").addEventListener("click", () => $("#plans-dialog").close());
-  $("#plans-dialog").addEventListener("close", closedPlansDialog);
+  onDialogReady("#plans-dialog", () => {
+    $("#plans-close").addEventListener("click", () => $("#plans-dialog").close());
+    $("#plans-dialog").addEventListener("close", closedPlansDialog);
+  });
   wireRunStats();
-  $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
-  $("#pull-form").addEventListener("submit", submitPull);
-  $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
-  // Back to the button that opened it (a squad's own, if it is still there).
-  $("#squad-dialog").addEventListener("close", () => {
-    const back = squadOpener?.isConnected ? squadOpener
-      : [...document.querySelectorAll("#squad-list button")].find((b) => b.getAttribute("aria-label") === squadOpener?.getAttribute("aria-label"));
-    (back ?? $("#add-squad-btn")).focus();
+  onDialogReady("#pull-dialog", () => {
+    $("#pull-cancel").addEventListener("click", () => $("#pull-dialog").close());
+    $("#pull-form").addEventListener("submit", submitPull);
   });
-  $("#squad-form").addEventListener("submit", submitSquad);
-  $("#add-project-btn").addEventListener("click", () => openProjectDialog());
-  $("#project-cancel").addEventListener("click", () => $("#project-dialog").close());
-  // Back to the button that opened it (a project's own, if it is still there).
-  $("#project-dialog").addEventListener("close", () => {
-    const back = projectOpener?.isConnected ? projectOpener
-      : [...document.querySelectorAll("#project-list button")].find((b) => b.getAttribute("aria-label") === projectOpener?.getAttribute("aria-label"));
-    (back ?? $("#add-project-btn")).focus();
+  onDialogReady("#squad-dialog", () => {
+    $("#squad-cancel").addEventListener("click", () => $("#squad-dialog").close());
+    // Back to the button that opened it (a squad's own, if it is still there).
+    $("#squad-dialog").addEventListener("close", () => {
+      const back = squadOpener?.isConnected ? squadOpener
+        : [...document.querySelectorAll("#squad-list button")].find((b) => b.getAttribute("aria-label") === squadOpener?.getAttribute("aria-label"));
+      (back ?? $("#add-squad-btn"))?.focus();
+    });
+    $("#squad-form").addEventListener("submit", submitSquad);
   });
-  $("#project-form").addEventListener("submit", submitProject);
-  $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
-  $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
-  $("#share-tasks-form").addEventListener("submit", submitShareTasks);
-  $("#peer-name-cancel").addEventListener("click", () => $("#peer-name-dialog").close());
-  $("#peer-name-dialog").addEventListener("close", closedPeerNameDialog);
-  $("#peer-name-form").addEventListener("submit", submitPeerName);
-  $("#peer-name").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  $("#checks-detect-cancel").addEventListener("click", () => $("#checks-detect-dialog").close());
-  $("#checks-detect-try").addEventListener("click", tryChecksDetect);
-  $("#checks-detect-form").addEventListener("submit", saveChecksDetect);
-  // An answer that comes after it closed changes nothing.
-  $("#checks-detect-dialog").addEventListener("close", () => {
-    checksDetect.open++;
-    focusChecksDetect(checksDetect.folder);
+  onDialogReady("#project-dialog", () => {
+    $("#project-cancel").addEventListener("click", () => $("#project-dialog").close());
+    // Back to the button that opened it (a project's own, if it is still there).
+    $("#project-dialog").addEventListener("close", () => {
+      const back = projectOpener?.isConnected ? projectOpener
+        : [...document.querySelectorAll("#project-list button")].find((b) => b.getAttribute("aria-label") === projectOpener?.getAttribute("aria-label"));
+      (back ?? $("#add-project-btn"))?.focus();
+    });
+    $("#project-form").addEventListener("submit", submitProject);
   });
-  $("#team-cancel").addEventListener("click", () => $("#team-dialog").close());
-  $("#team-form").addEventListener("submit", submitTeamPlan);
-  $("#team-remove").addEventListener("click", removeTeamPlan);
-  $("#team-who").addEventListener("change", showTeamBy);
+  onDialogReady("#share-tasks-dialog", () => {
+    $("#share-tasks-cancel").addEventListener("click", () => $("#share-tasks-dialog").close());
+    $("#share-tasks-form").addEventListener("submit", submitShareTasks);
+  });
+  onDialogReady("#peer-name-dialog", () => {
+    $("#peer-name-cancel").addEventListener("click", () => $("#peer-name-dialog").close());
+    $("#peer-name-dialog").addEventListener("close", closedPeerNameDialog);
+    $("#peer-name-form").addEventListener("submit", submitPeerName);
+    $("#peer-name").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+  });
+  onDialogReady("#checks-detect-dialog", () => {
+    $("#checks-detect-cancel").addEventListener("click", () => $("#checks-detect-dialog").close());
+    $("#checks-detect-try").addEventListener("click", tryChecksDetect);
+    $("#checks-detect-form").addEventListener("submit", saveChecksDetect);
+    // An answer that comes after it closed changes nothing.
+    $("#checks-detect-dialog").addEventListener("close", () => {
+      checksDetect.open++;
+      focusChecksDetect(checksDetect.folder);
+    });
+  });
+  onDialogReady("#team-dialog", () => {
+    $("#team-cancel").addEventListener("click", () => $("#team-dialog").close());
+    $("#team-form").addEventListener("submit", submitTeamPlan);
+    $("#team-remove").addEventListener("click", removeTeamPlan);
+    $("#team-who").addEventListener("change", showTeamBy);
+  });
   $("#clear-tasks-btn").addEventListener("click", clearTasks);
   initTaskClear();
-  $("#plan-auto-resume").addEventListener("click", changeAutoResume);
-  $("#plan-keep-awake-form").addEventListener("submit", changeKeepAwake);
-  $("#plan-keep-awake").addEventListener("change", renderKeepAwakeControls);
-  $("#plan-keep-awake-cancel").addEventListener("click", () => {
-    $("#plan-keep-awake-error").textContent = "";
-    showKeepAwake(keepAwake, true);
-  });
-  $("#agent-limits-form").addEventListener("submit", saveAgentLimits);
-  $("#agent-limits-cancel").addEventListener("click", cancelAgentLimits);
-  $("#agent-limits-reset-boss").addEventListener("click", resetBossLimits);
-  initPeerReviews();
-  $("#plan-delegate").addEventListener("click", changeDelegateSetting);
-  $("#plan-merge").addEventListener("click", changeMergeSetting);
-  $("#plan-merge-queue").addEventListener("click", changeMergeQueueSetting);
-  $("#plan-merge-freeze").addEventListener("click", changeMergeFreezeSetting);
-  $("#plan-cancel-ci").addEventListener("click", changeCancelCiSetting);
-  $("#plan-upgrade-peers").addEventListener("click", upgradePeersSetting.change);
-  $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
-  $("#plan-work-off").addEventListener("click", workOffSetting.change);
-  $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
-  $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
-  $("#plan-fix-main-first").addEventListener("click", fixMainFirstSetting.change);
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
-  $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
-  $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());
-  $("#monitor-form").addEventListener("submit", submitMonitor);
-  $("#monitor-share").addEventListener("change", renderMonitorChecks);
-  $("#monitor-check").addEventListener("change", renderMonitorCommand);
-  $("#monitor-name").addEventListener("input", (e) => {
-    e.target.dataset.typed = "1";
-    e.target.removeAttribute("aria-invalid");
+  onDialogReady("#monitor-dialog", () => {
+    $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
+    $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());
+    $("#monitor-form").addEventListener("submit", submitMonitor);
+    $("#monitor-share").addEventListener("change", renderMonitorChecks);
+    $("#monitor-check").addEventListener("change", renderMonitorCommand);
+    $("#monitor-name").addEventListener("input", (e) => {
+      e.target.dataset.typed = "1";
+      e.target.removeAttribute("aria-invalid");
+    });
   });
   $("#schedule-open").addEventListener("click", () => planTrack.ready() && openScheduleDialog());
-  $("#schedule-cancel").addEventListener("click", () => $("#schedule-dialog").close());
-  $("#schedule-form").addEventListener("submit", submitSchedule);
-  $("#when-repeat").addEventListener("change", syncWhenPicker);
-  for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
-  $("#when-days").addEventListener("change", previewWhen);
-  $("#confirm-cancel").addEventListener("click", () => $("#confirm-dialog").close(""));
-  $("#cancel-plan-back").addEventListener("click", () => $("#cancel-plan-dialog").close());
-  $("#tools-open").addEventListener("click", () => openTools());
+  onDialogReady("#schedule-dialog", () => {
+    $("#schedule-cancel").addEventListener("click", () => $("#schedule-dialog").close());
+    $("#schedule-form").addEventListener("submit", submitSchedule);
+    $("#when-repeat").addEventListener("change", syncWhenPicker);
+    for (const id of ["#when-time", "#when-every", "#when-unit", "#when-custom"]) $(id).addEventListener("input", previewWhen);
+    $("#when-days").addEventListener("change", previewWhen);
+  });
+  onDialogReady("#confirm-dialog", () => {
+    $("#confirm-cancel").addEventListener("click", () => $("#confirm-dialog").close(""));
+  });
+  onDialogReady("#cancel-plan-dialog", () => {
+    $("#cancel-plan-back").addEventListener("click", () => $("#cancel-plan-dialog").close());
+  });
   $("#plan-expand").addEventListener("click", (e) => openPlanEditor(undefined, { opener: e.currentTarget }));
   $("#plan-draft-open").addEventListener("click", (e) => openPlanDraft(e.currentTarget));
   $("#plan-from-issue").addEventListener("click", openTrackerItems);
@@ -1149,56 +1223,59 @@ function init() {
   initChatMemory();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
-  initRepoSkill();
-  initRepoLessons();
+  onDialogReady("#repo-skill-dialog", initRepoSkill);
+  onDialogReady("#repo-lessons-dialog", initRepoLessons);
   initLessonsRepair();
   initRepoAccounts();
   if (typeof initRepoConnect === "function") initRepoConnect();
   if (typeof initInbox === "function") initInbox();
-  $("#result-close").addEventListener("click", () => $("#result-dialog").close());
-  $("#activity-close").addEventListener("click", () => $("#activity-dialog").close());
-  $("#image-view-close").addEventListener("click", () => $("#image-view-dialog").close());
-  initModelsDialog();
-  initBranchReview();
-  initResumeDialog();
-  initMoveDialog();
+  onDialogReady("#result-dialog", () => {
+    $("#result-close").addEventListener("click", () => $("#result-dialog").close());
+  });
+  onDialogReady("#activity-dialog", () => {
+    $("#activity-close").addEventListener("click", () => $("#activity-dialog").close());
+  });
+  onDialogReady("#image-view-dialog", () => {
+    $("#image-view-close").addEventListener("click", () => $("#image-view-dialog").close());
+  });
+  onDialogReady("#models-dialog", initModelsDialog);
+  onDialogReady("#branch-dialog", initBranchReview);
+  onDialogReady("#resume-dialog", initResumeDialog);
+  onDialogReady("#move-dialog", initMoveDialog);
   $("#provider").addEventListener("change", renderTaskOptions);
   $("#target").addEventListener("change", () => { renderShareOptions(); renderModelOptions(); updateComposer(); });
   $("#share").addEventListener("change", () => { renderMcpOptions(); renderCheckOptions(); });
   $("#me-id").addEventListener("click", () => state.me && copy(state.me.id, "Endpoint id"));
-  $("#copy-ticket").addEventListener("click", copyTicket);
-  $("#add-peer-btn").addEventListener("click", () => openAddDialog());
-  $("#add-cancel").addEventListener("click", () => $("#add-dialog").close());
-  // Back to the button that opened it: a peer's Change… (rebuilt by then: found by its label), or Add peer.
-  $("#add-dialog").addEventListener("close", () => {
-    const label = grantOpener?.getAttribute("aria-label");
-    const back = grantOpener?.isConnected ? grantOpener
-      : label ? [...document.querySelectorAll("#trust-list button")].find((b) => b.getAttribute("aria-label") === label) : null;
-    (back ?? $("#add-peer-btn")).focus();
+  onDialogReady("#add-dialog", () => {
+    $("#add-cancel").addEventListener("click", () => $("#add-dialog").close());
+    // Back to the button that opened it: a peer's Change… (rebuilt by then: found by its label), or Add peer.
+    $("#add-dialog").addEventListener("close", () => {
+      const label = grantOpener?.getAttribute("aria-label");
+      const back = grantOpener?.isConnected ? grantOpener
+        : label ? [...document.querySelectorAll("#trust-list button")].find((b) => b.getAttribute("aria-label") === label) : null;
+      (back ?? $("#add-peer-btn"))?.focus();
+    });
+    $("#add-form").addEventListener("submit", submitAdd);
+    $("#add-delegate").addEventListener("change", syncDelegateFields);
+    $("#add-access").addEventListener("change", syncDelegateFields);
+    $("#add-other").addEventListener("change", syncOtherPerson);
+    $("#add-other").addEventListener("change", syncOwnOrOther);
+    $("#add-own").addEventListener("change", syncOwnOrOther);
+    $("#add-m365").addEventListener("change", syncM365Fields);
   });
-  $("#add-form").addEventListener("submit", submitAdd);
-  $("#add-delegate").addEventListener("change", syncDelegateFields);
-  $("#add-access").addEventListener("change", syncDelegateFields);
-  $("#add-other").addEventListener("change", syncOtherPerson);
-  $("#add-other").addEventListener("change", syncOwnOrOther);
-  $("#add-own").addEventListener("change", syncOwnOrOther);
-  $("#add-m365").addEventListener("change", syncM365Fields);
-  $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
-  $("#invite-open").addEventListener("click", () => {
-    clearInviteCommand();
-    $("#invite-dialog").showModal();
-    $("#invite-name").focus();
+  onDialogReady("#invite-dialog", () => {
+    $("#invite-effort").append(...EFFORTS.map((effort) => el("option", { value: effort, text: effort })));
+    $("#invite-cancel").addEventListener("click", () => $("#invite-dialog").close());
+    $("#invite-dialog").addEventListener("close", () => {
+      clearInviteCommand();
+      if (!authLost && !settingsTemplate()) $("#invite-open")?.focus();
+    });
+    $("#invite-add-folder").addEventListener("click", (e) => addInviteRow("folder", e.currentTarget));
+    $("#invite-add-check").addEventListener("click", (e) => addInviteRow("check", e.currentTarget));
+    $("#invite-form").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    $("#invite-form").addEventListener("submit", submitInvite);
+    $("#invite-copy").addEventListener("click", copyInviteCommand);
   });
-  $("#invite-cancel").addEventListener("click", () => $("#invite-dialog").close());
-  $("#invite-dialog").addEventListener("close", () => {
-    clearInviteCommand();
-    if (!authLost) $("#invite-open").focus();
-  });
-  $("#invite-add-folder").addEventListener("click", (e) => addInviteRow("folder", e.currentTarget));
-  $("#invite-add-check").addEventListener("click", (e) => addInviteRow("check", e.currentTarget));
-  $("#invite-form").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  $("#invite-form").addEventListener("submit", submitInvite);
-  $("#invite-copy").addEventListener("click", copyInviteCommand);
   $("#live-pause").addEventListener("click", () => setLivePaused(!live().paused));
   elapsedTicker = setInterval(() => tickTimers(), 1000);
 

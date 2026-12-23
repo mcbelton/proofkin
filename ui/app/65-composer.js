@@ -607,6 +607,7 @@ function setAddMode(peer) {
 
 /** `endpoint`: a peer's endpoint id to start from (one that tried to connect). */
 function openAddDialog(endpoint) {
+  prepareDialog("#add-dialog");
   $("#add-form").reset();
   setAddMode(null);
   grantOpener = null;
@@ -625,6 +626,7 @@ function openAddDialog(endpoint) {
 }
 
 function openGrantDialog(peer, opener) {
+  prepareDialog("#add-dialog");
   $("#add-form").reset();
   setAddMode(peer);
   grantOpener = opener;
@@ -778,7 +780,9 @@ let listedInvites = null;
 let inviteRequest = 0;
 
 async function loadInvites() {
+  if (settingsTemplate()) return;
   const panel = $("#machine-invites");
+  if (!panel) return;
   panel.hidden = !state.me?.can_invite;
   if (panel.hidden || authLost) return;
   const request = ++inviteRequest;

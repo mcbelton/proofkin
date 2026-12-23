@@ -205,6 +205,7 @@ function tunnelFacts(info) {
 }
 
 function renderTunnel() {
+  if (deferUntilSettings(renderTunnel)) return;
   const box = $("#tunnel");
   if (!box) return;
   $("#tunnel-error").textContent = tunnelState.error;

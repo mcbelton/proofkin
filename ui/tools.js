@@ -69,14 +69,19 @@ function showTools(plugins, mcp, skills) {
   tools.skills = skills.skills;
   tools.agents = skills.agents ?? [];
   tools.loaded = true;
-  const offered = mcp.shares.reduce((n, s) => n + s.mcp.length, 0);
+  whenSettingsReady(renderToolsSummary);
+  if ($("#tools-dialog").open) renderTools();
+}
+
+function renderToolsSummary() {
+  const offered = tools.mcp.shares.reduce((n, s) => n + s.mcp.length, 0);
   $("#tools-summary").textContent =
     `${plural(tools.plugins.length, "plugin")} · ${plural(offered, "MCP server")} offered · ${plural(tools.skills.length, "skill")} · ${plural(tools.agents.length, "agent")}`;
-  if ($("#tools-dialog").open) renderTools();
 }
 
 /** Opens Plugins & tools on `tab`; what it returns settles once the lists it loads are drawn. */
 function openTools(tab) {
+  prepareDialog("#tools-dialog");
   buildTools();
   selectTab(tab ?? tools.tab);
   renderTools();
@@ -1274,7 +1279,7 @@ async function removeAgent(name) {
 }
 
 // ---------- wiring ----------
-(function initTools() {
+onDialogReady("#tools-dialog", function initTools() {
   $("#tools-close").addEventListener("click", () => $("#tools-dialog").close());
   $("#tools-dialog").addEventListener("close", () => {
     tools.editing = null;
@@ -1292,4 +1297,4 @@ async function removeAgent(name) {
     e.preventDefault();
     selectTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
   });
-})();
+});

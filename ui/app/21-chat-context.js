@@ -313,6 +313,7 @@ function chatContextTyped() {
 /** The form: the limit (the one saved, until the owner types another), and Save while it would
  * change it. */
 function renderChatContextLimit() {
+  if (deferUntilSettings(renderChatContextLimit)) return;
   const c = chatList.context;
   const loaded = Boolean(chatList.settings);
   const field = $("#chat-context-tokens");

@@ -357,6 +357,7 @@ async function openResumeDialog(runId, opener, details = null) {
       return;
     }
   }
+  prepareDialog("#resume-dialog");
   const refused = run.resume?.refused ?? null;
   Object.assign(resumeDialog, { run: runId, preview: refused ? null : run.resume, choices: {}, opener, queue: null });
   $("#resume-form").reset();
@@ -393,6 +394,7 @@ function resumeDialogMode(queue) {
  * `opener` (its Try again when the run stops): the step, Run it again or Send its work back,
  * and more time for a step its timeout cancelled, sent to `choice.url` once chosen. */
 function openQueuedResumeDialog(t, choice, opener) {
+  prepareDialog("#resume-dialog");
   const steps = resumeQueueSteps(t, state.tasks ?? []);
   Object.assign(resumeDialog, {
     run: choice.run ?? t.retry?.run ?? t.run, preview: null, choices: {}, opener,

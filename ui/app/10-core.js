@@ -119,6 +119,26 @@ function applyTheme() {
 media.addEventListener("change", applyTheme);
 
 // ---------- dialogs ----------
+/// Register the controls' setup without putting them on the page. The shell itself can
+/// already be guarded and checked for .open.
+function onDialogReady(selector, setup) {
+  const body = $(selector).firstElementChild;
+  if (body?.localName === "template") (body.initializers ??= []).push(setup);
+  else setup();
+}
+
+/// Call before filling in a dialog or showing it. Move the template's contents once;
+/// reopening keeps the same fields, their values and their listeners.
+function prepareDialog(selector) {
+  const dialog = $(selector);
+  const body = dialog.firstElementChild;
+  if (body?.localName === "template") {
+    body.replaceWith(body.content);
+    for (const setup of body.initializers ?? []) setup();
+  }
+  return dialog;
+}
+
 /// Asks before something is lost, in the page (never window.confirm). Resolves true when
 /// confirmed. Only an action that is unrecoverable or leads to a merge asks (#2672): a
 /// recoverable one runs at once and offers its Undo (offerUndo). Every caller names its own
@@ -133,7 +153,7 @@ function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false
   if (!title || !confirm) {
     throw new TypeError(`confirmDialog needs its own title and action label (title: ${JSON.stringify(title)}, confirm: ${JSON.stringify(confirm)})`);
   }
-  const dialog = $("#confirm-dialog");
+  const dialog = prepareDialog("#confirm-dialog");
   const opener = document.activeElement;
   $("#confirm-h").textContent = title;
   $("#confirm-body").textContent = body;
@@ -916,6 +936,29 @@ function readsShown() {
  * answering what `read` does; else null, and `read` runs once it shows (#3182). */
 function readShown(key, node, read, inView = false) {
   return readWhenShown(key, node, read, inView) ? read() : null;
+}
+
+function settingsTemplate() {
+  const template = globalThis.document?.getElementById?.("settings-template");
+  return template?.content ? template : null;
+}
+
+/** Settings scripts can run before settings.js. Keep their wiring and just one draw per
+ * renderer on the template until the first visit. Draws read the latest shared state. */
+function deferUntilSettings(draw, key = draw) {
+  const template = settingsTemplate();
+  if (!template) return false;
+  (template.pending ??= new Map()).set(key, draw);
+  return true;
+}
+
+function whenSettingsReady(init, key = init) {
+  if (!deferUntilSettings(init, key)) init();
+}
+
+/** A shared read may fail or recover before its inline error has a place on the page. */
+function settingReadMessage(selector, text) {
+  whenSettingsReady(() => { $(selector).textContent = text; }, selector);
 }
 
 /** Refresh a setting only where it's in use. An event for a hidden section invalidates

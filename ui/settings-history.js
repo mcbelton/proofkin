@@ -157,7 +157,7 @@ function settingsHistoryFillOne(holder) {
 /// read last, then read again.
 function openSettingsHistory(key, name, opener) {
   settingsHistory.open = { key, name, opener };
-  const dialog = $("#settings-history-dialog");
+  const dialog = prepareDialog("#settings-history-dialog");
   $("#settings-history-h").textContent = `History of ${name}`;
   $("#settings-history-error").textContent = "";
   renderSettingsHistoryDialog();
@@ -305,13 +305,15 @@ function settingsHistoryMerge(answer) {
 /// drawn again in its place.
 function initSettingsHistory() {
   const dialog = $("#settings-history-dialog");
-  $("#settings-history-close").addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", () => {
-    const open = settingsHistory.open;
-    if (!open) return;
-    const back = open.opener?.isConnected ? open.opener
-      : [...document.querySelectorAll("[data-history]")].find((h) => h.getAttribute("data-history") === open.key)?.querySelector("[data-history-open]");
-    back?.focus();
+  onDialogReady("#settings-history-dialog", () => {
+    $("#settings-history-close").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      const open = settingsHistory.open;
+      if (!open) return;
+      const back = open.opener?.isConnected ? open.opener
+        : [...document.querySelectorAll("[data-history]")].find((h) => h.getAttribute("data-history") === open.key)?.querySelector("[data-history-open]");
+      back?.focus();
+    });
   });
   settingsHistoryFill();
 }

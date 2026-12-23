@@ -138,6 +138,7 @@ async function standinSetupOpen(kind, place, button) {
     return;
   }
   if (opening !== standinSetup.opening) return;
+  prepareDialog("#standin-setup-dialog");
   Object.assign(standinSetup, {
     flow: null, asked, key, shown: null, suggested: {}, file: null, tried: null, sent: [], offPicked: null,
   });
@@ -1007,14 +1008,16 @@ async function standinSetupClosed() {
 (function initStandinSetup() {
   const dialog = $("#standin-setup-dialog");
   if (!dialog) return;
-  $("#standin-setup-cancel").addEventListener("click", () => dialog.close());
-  $("#standin-setup-skip").addEventListener("click", () => standinSetupSkip());
-  $("#standin-setup-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    return standinSetupSubmit();
-  });
-  dialog.addEventListener("close", () => {
-    standinSetup.closing = standinSetupClosed();
-    return standinSetup.closing;
+  onDialogReady("#standin-setup-dialog", () => {
+    $("#standin-setup-cancel").addEventListener("click", () => dialog.close());
+    $("#standin-setup-skip").addEventListener("click", () => standinSetupSkip());
+    $("#standin-setup-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      return standinSetupSubmit();
+    });
+    dialog.addEventListener("close", () => {
+      standinSetup.closing = standinSetupClosed();
+      return standinSetup.closing;
+    });
   });
 })();

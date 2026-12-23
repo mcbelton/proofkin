@@ -1,13 +1,11 @@
-// A task's live update redraws only its own card in Tasks (#3184), run by tests/ui.rs against a
-// real agent on the performance fixture (e2e/perf/fixture.mjs) at ten times a busy boss's
-// volume (500 finished tasks, #3505):
+// The whole page's element budget (#3184, #3595), run by tests/ui.rs against a real agent on
+// the performance fixture (e2e/perf/fixture.mjs) at today's volume and ten times it:
 //
-//   node tests/task-rows.test.cjs BASE TOKEN
+//   node tests/task-rows.test.cjs SCALE BASE TOKEN
 //
-// The whole page as a browser loads it (tests/whole-page.cjs), each request it sends answered
-// by the agent at BASE, signed in with TOKEN. Once it has drawn the 500 tasks:
-// - the page holds at most 5,000 elements: each Tasks group draws a page of its cards, with
-//   Show more for the rest;
+// After startup the whole document holds at most 5,000 elements, with closed dialogs and
+// Settings unbuilt. At ten times today's volume (500 finished tasks, #3505), also check:
+// - each Tasks group draws a page of its cards, with Show more for the rest;
 // - a task the agent says is running moves to Running, and each progress event of it after
 //   that draws its card again, and only it: every other card in Tasks, and every element of the
 //   list but that card's, stays the same element; a card that has the focus keeps it, and the
@@ -16,21 +14,21 @@
 //   the suite, among other tests, at most 50 ms (#3184's long-task limit), which still catches a
 //   progress event that draws the whole list again;
 // - Show more draws the group's next page.
-// Which cards ended today and which before depends on the time of day the fixture was written
-// at: the test picks its task from the fixture's data, not the cards drawn, and checks nothing
-// that depends on it.
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const { $, EventSource, context, document, idle, load, pageErrors, serveFrom, toasts, useVirtualClock } =
+// As in load-budget.test.cjs, keep the newest tasks out of the collapsed earlier group.
+const hoursAhead = 12 - new Date().getUTCHours();
+process.env.TZ = `Etc/GMT${hoursAhead > 0 ? "-" : "+"}${Math.abs(hoursAhead)}`;
+const { $, EventSource, answer, context, document, idle, load, pageErrors, serveFrom, toasts, useVirtualClock } =
   require("./whole-page.cjs");
 
 const MAX_ELEMENTS = 5000;
 const STRICT = Boolean(process.env.PROOFKIN_STRICT_LOAD_BUDGET);
 const MAX_DRAW_MS = STRICT ? 5 : 50;
 const PROGRESS_EVENTS = 15;
-const [base, token] = process.argv.slice(2);
-assert.ok(base && token, "usage: node tests/task-rows.test.cjs BASE TOKEN");
+const [scale, base, token] = process.argv.slice(2);
+assert.ok(["1", "10"].includes(scale) && base && token, "usage: node tests/task-rows.test.cjs SCALE BASE TOKEN");
 serveFrom(base, token);
 const clock = useVirtualClock(Date.now());
 async function settled() {
@@ -45,6 +43,27 @@ process.on("exit", (code) => {
     process.exitCode = 1;
   }
 });
+
+// --write seeds the files, but only startPerfAgent also connects the fixture's peers and fills
+// the in-memory feed. Include those in the agent's initial snapshot, before any script runs.
+async function seedLiveState() {
+  const { call, feedLines, scaledCounts } = await import("../e2e/perf/fixture.mjs");
+  const state = await call({ origin: base, token }, "GET", "/api/state");
+  const lines = feedLines(scaledCounts(Number(scale)).feed);
+  const limit = state.feed_page.limit;
+  state.feed = lines.slice(-limit).map((line, i) => ({
+    ...line, kind: "system", id: lines.length - limit + i + 1, ts: clock.now() - (limit - i) * 1000,
+  }));
+  Object.assign(state.feed_page, { total: Math.min(lines.length, 500), next: "earlier" });
+  for (const { name, trust, hello, messages = [], online = true } of require("../e2e/agent/peers.json").peers) {
+    const peer = { name, id: name, short: name };
+    state.trusted.push({ ...peer, ...trust, connected: online, shares: [] });
+    if (!online) continue;
+    const load = messages.find((m) => m.type === "load");
+    state.peers.push({ ...peer, ...hello, load, machine: load?.machine, version: state.me.version });
+  }
+  answer("GET /api/state", state);
+}
 
 // The whole page has no layout: the Tasks section comes into view as the browser would say it.
 const watched = new Map();
@@ -77,6 +96,25 @@ function largest() {
     .map(([n, k]) => `#${n.id}: ${k}`)
     .join(", ");
 }
+
+function elementBudget() {
+  const elements = document.getElementsByTagName("*").length;
+  const settings = document.querySelector("#settings");
+  assert.ok(settings?.hidden, "Settings starts hidden");
+  const dialogs = document.querySelectorAll("dialog");
+  assert.ok(dialogs.length >= 66 && dialogs.every((d) => !d.open), "all dialogs start closed");
+  // A template itself counts, but its content isn't in the document.
+  const built = [settings, ...dialogs].filter((node) => node.querySelector(":not(template)") || node.textContent.trim());
+  const problems = [];
+  if (elements > MAX_ELEMENTS) problems.push(`over ${MAX_ELEMENTS} (${largest()})`);
+  if (built.length) {
+    const ids = built.slice(0, 5).map((node) => `#${node.id}`).join(", ");
+    problems.push(`${built.length} bodies built in closed dialogs or Settings: ${ids}${built.length > 5 ? ", ..." : ""}`);
+  }
+  if (problems.length) assert.fail(`at scale ${scale}: ${elements} elements; ${problems.join("; ")}`);
+  return elements;
+}
+
 /** The cards of Tasks drawn, by key. */
 function cards() {
   return new Map($("#task-list").querySelectorAll("[data-key]")
@@ -93,23 +131,57 @@ function running(t, text) {
 }
 
 (async () => {
+  await seedLiveState();
+  // A null check can hide missing wiring. During startup, record even lookups that
+  // don't throw when a form or setting is still in a detached template.
+  const deferred = new Set(document.querySelectorAll("template")
+    .flatMap((template) => template.content.querySelectorAll("[id]").map((node) => node.id)));
+  const early = new Set();
+  const byId = document.getElementById;
+  document.getElementById = (id) => {
+    const node = byId(id);
+    if (!node && deferred.has(id)) early.add(id);
+    return node;
+  };
   await load();
   seq = await vm.runInContext("stateRead", context);
   assert.ok(Number.isFinite(seq), `the page read the state's seq: ${seq}`);
   EventSource.last.open();
   EventSource.last.send({ type: "opened", seq }, "opened");
   await settled();
-  await scrollTo($("#tasks-h").closest("section"));
+  document.getElementById = byId;
+  assert.deepEqual([...early], [], "startup looked for controls before first use");
   const tasks = vm.runInContext("state.tasks", context);
-  assert.equal(tasks.length, 500);
+  assert.equal(tasks.length, scale === "1" ? 56 : 500);
+  assert.deepEqual(pageErrors.map(String), []);
+  assert.deepEqual(toasts().filter((t) => t.includes("error")), [], "the page shows no error");
+  assert.ok($("#feed .sys") && $("#peer-list .peer") && cards().size, "the first view drew the fixture");
+  const elements = elementBudget();
+  if (scale === "1") {
+    // Even hidden elements count. Prove the exact cutoff with the same document and check.
+    const extra = Array.from({ length: 5001 - elements }, () => {
+      const span = document.createElement("span");
+      span.hidden = true;
+      return span;
+    });
+    document.body.append(...extra.slice(1));
+    assert.equal(elementBudget(), 5000);
+    document.body.append(extra[0]);
+    assert.throws(elementBudget, /5001 elements; over 5000/);
+    for (const span of extra) span.remove();
+    console.log(`ok: ${tasks.length} tasks, ${elements} elements after load`);
+    finished = true;
+    process.exit(0);
+  }
+  await scrollTo($("#tasks-h").closest("section"));
 
   // A page of cards a group, the rest behind Show more: the page stays small.
   const drawn = cards();
   assert.ok(drawn.size > 0 && drawn.size < 100, `a page of cards a group, not ${drawn.size}`);
-  const elements = document.querySelectorAll("*").length;
   const listed = $("#task-list").querySelectorAll("*").length;
-  assert.ok(elements <= MAX_ELEMENTS,
-    `at most ${MAX_ELEMENTS} elements on the page, not ${elements} (Tasks' list ${listed}; ${largest()})`);
+  const afterScroll = document.getElementsByTagName("*").length;
+  assert.ok(afterScroll <= MAX_ELEMENTS,
+    `at most ${MAX_ELEMENTS} elements with Tasks in view, not ${afterScroll} (Tasks' list ${listed}; ${largest()})`);
   const more = $("#task-list .window-more:not([hidden])");
   assert.ok(more, "a group with more cards than it draws shows Show more");
   const group = $(`#${more.getAttribute("aria-controls")}`);

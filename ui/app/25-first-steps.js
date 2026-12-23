@@ -386,7 +386,7 @@ function ownerMergeNode(t, planGoing) {
  * dialog, which names its files: resolves true once confirmed. It starts on Cancel, as for any
  * action that leads to a merge. */
 function ownerMergeAsk(t, om) {
-  const dialog = $("#owner-merge-dialog");
+  const dialog = prepareDialog("#owner-merge-dialog");
   const ok = $("#owner-merge-ok");
   const no = $("#owner-merge-cancel");
   const name = mergeHoldName(t);
@@ -1237,7 +1237,7 @@ function drawActivityDialog() {
 function openActivityDialog(id, opener) {
   const t = (state.tasks ?? []).find((task) => task.id === id);
   const name = activityTaskName(t ?? { id });
-  const dialog = $("#activity-dialog");
+  const dialog = prepareDialog("#activity-dialog");
   $("#activity-h").replaceChildren(...wholeWords(`Activity of ${name}`));
   $("#activity-desc").replaceChildren(...wholeWords(`What ${name} did, by round and attempt, the newest first. `
     + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`));
@@ -1788,7 +1788,7 @@ function fencedMarkdown(text) {
 
 /** A task's whole result in a large view, to read, copy or save as a file. */
 function openResultView(t, heading, title, opener) {
-  const dialog = $("#result-dialog");
+  const dialog = prepareDialog("#result-dialog");
   $("#result-h").textContent = heading;
   $("#result-desc").textContent = title;
   $("#result-body").replaceChildren(resultContent(t, `${heading} of ${title}`));
@@ -2434,6 +2434,7 @@ function groupMoveIntro(group) {
 /** Opens the Move dialog for a plan's steps (`{ plan, steps }`) or a peer's
  * (`{ peer, steps }`), #1309. */
 function openGroupMoveDialog(group, opener) {
+  prepareDialog("#move-dialog");
   Object.assign(moveDialog, { task: null, group, opener, busy: false, soFar: null, loading: false, asked: moveDialog.asked + 1 });
   $("#move-h").textContent = group.peer ? `Move ${peerShown(group.peer.name)}'s steps` : `Move plan ${group.plan}'s steps`;
   $("#move-intro").textContent = groupMoveIntro(group);
@@ -2630,6 +2631,7 @@ async function loadMoveSoFar(t) {
 }
 
 function openMoveDialog(t, opener) {
+  prepareDialog("#move-dialog");
   const started = stepStarted(t);
   Object.assign(moveDialog, { task: t, group: null, opener, busy: false, soFar: null, loading: started, asked: moveDialog.asked + 1 });
   $("#move-h").textContent = `Move step ${t.step} of plan ${t.plan}`;
@@ -2888,7 +2890,7 @@ function openGraph(graph, title, opener) {
 /// it takes while hidden (760 px) and then shown in the dialog's box (#1676). Its first step has
 /// the focus, else Close.
 function openGraphDialog() {
-  const dialog = $("#graph-dialog");
+  const dialog = prepareDialog("#graph-dialog");
   if (!dialog.open) dialog.showModal();
   drawGraphDialog();
   planGraph.fit($("#graph-dialog-graph"));
@@ -2958,6 +2960,7 @@ let plansOpener = null;
 /// graph, live, laid out for the dialog's width with its first card focused (else Close); the
 /// focus goes back to `opener` as it closes.
 function openPlansDialog(opener) {
+  prepareDialog("#plans-dialog");
   plansOpener = opener;
   plansSaid("");
   drawPlansDialog();

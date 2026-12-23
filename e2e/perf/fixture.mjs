@@ -388,19 +388,19 @@ export async function call(agent, method, route, body) {
  * Lead session, all its messages, is the one the Lead tab opens first. Returns the agent as
  * startAgent does, with `fixture`, how many of each it has, and `lead`, the Lead session's id.
  */
-export async function startPerfAgent({ quiet = true } = {}) {
+export async function startPerfAgent({ quiet = true, scale = 10 } = {}) {
   let fixture = null;
-  const agent = await startAgent({ quiet, prepare: (profileDir) => { fixture = prepare(profileDir); } });
+  const agent = await startAgent({ quiet, prepare: (profileDir) => { fixture = prepare(profileDir, Date.now(), { scale }); } });
   try {
-    const { added } = await call(agent, "POST", "/api/test/feed", { items: feedLines() });
-    if (added !== COUNTS.feed) throw new Error(`the feed took ${added} lines, not ${COUNTS.feed}`);
+    const { added } = await call(agent, "POST", "/api/test/feed", { items: feedLines(fixture.feed) });
+    if (added !== fixture.feed) throw new Error(`the feed took ${added} lines, not ${fixture.feed}`);
     const { sessions } = await call(agent, "GET", "/api/develop/sessions");
     if (sessions[0]?.id !== LEAD_SESSION) {
       throw new Error(`the page would open Lead session ${sessions[0]?.id ?? "(none)"}, not the fixture's ${LEAD_SESSION}`);
     }
     const lead = await call(agent, "GET", `/api/develop/sessions/${LEAD_SESSION}`);
-    if (lead.messages?.length !== COUNTS.lead_messages) {
-      throw new Error(`the fixture's Lead session has ${lead.messages?.length ?? 0} messages, not ${COUNTS.lead_messages}`);
+    if (lead.messages?.length !== fixture.lead_messages) {
+      throw new Error(`the fixture's Lead session has ${lead.messages?.length ?? 0} messages, not ${fixture.lead_messages}`);
     }
   } catch (err) {
     await agent.stop();

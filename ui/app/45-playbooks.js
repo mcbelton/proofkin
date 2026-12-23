@@ -194,6 +194,7 @@ function openPlaybookPicker() {
     toast("The playbooks are still loading; try again in a moment", "error");
     return;
   }
+  prepareDialog("#playbook-dialog");
   const want = playbooks.some((x) => x.name === state.playbook) ? state.playbook
     : playbooks.some((x) => x.name === playbookPicker.name) ? playbookPicker.name : playbooks[0].name;
   $("#playbook-choices").replaceChildren(...playbooks.map((p) => {
@@ -219,6 +220,7 @@ function openPlaybookFill(name, preset = {}, { before } = {}) {
   if (!playbooks.some((x) => x.name === name)) {
     return playbooks.length ? `There is no playbook ${name} here.` : "The playbooks are still loading; try again in a moment.";
   }
+  prepareDialog("#playbook-dialog");
   before?.();
   if (state.mode !== "plan") document.querySelector('[data-mode="plan"]')?.click();
   playbookPicker.name = name;

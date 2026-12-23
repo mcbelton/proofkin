@@ -323,7 +323,7 @@ function modelsDraft(set, inherit) {
 
 /** Opens the Models dialog for this agent (`worker` null) or one of its digital workers. */
 async function openModelsDialog(worker, opener) {
-  const dialog = $("#models-dialog");
+  const dialog = prepareDialog("#models-dialog");
   Object.assign(modelsDialog, { worker, opener, data: null, provider: null, drafts: {}, saved: {} });
   $("#models-h").textContent = worker ? `Models for ${worker}` : "Models";
   $("#models-intro").textContent = "";

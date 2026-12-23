@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, fire, mount, newEvent } = require("./fake-page.cjs");
+const { Element, Node, document, $, fire, mount, mountSettings, newEvent } = require("./fake-page.cjs");
 const { loadApp, statement } = require("./app-loader.cjs");
 
 const PARTS = ["accounts", "trackers", "plan-check"];
@@ -41,7 +41,7 @@ Element.prototype.reset = function reset() {
   }
 };
 
-mount(index, "section", 'class="settings-page"');
+mountSettings(index);
 mount(index, "dialog", 'id="repo-account-dialog"');
 mount(index, "dialog", 'id="repo-tracker-dialog"');
 mount(index, "textarea", 'id="composer-input"');

@@ -21,7 +21,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, document, $, fire, mount, mountSettings } = require("./fake-page.cjs");
 const { loadApp } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
@@ -147,7 +147,7 @@ const made = (from, ...heads) => requests.slice(from).filter((r) => heads.some((
 // stand-in's card), Settings closed as the page opens; then the scripts that read them.
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
 mount(index, "section", 'class="inbox-page" id="inbox-page"');
-mount(index, "section", 'class="settings-page" id="settings"');
+mountSettings(index);
 for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog"]) {
   mount(index, "dialog", `id="${id}"`);
 }

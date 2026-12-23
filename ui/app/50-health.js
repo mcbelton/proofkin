@@ -195,6 +195,7 @@ function monitorFolder() {
 async function openMonitorDialog() {
   // Fresh: a check may have been added in a terminal since.
   await loadOps({ refresh: true }).catch(() => {});
+  prepareDialog("#monitor-dialog");
   $("#monitor-form").reset();
   $("#monitor-error").textContent = "";
   $("#monitor-name").removeAttribute("aria-invalid");
@@ -293,6 +294,7 @@ function onKbImportSource(e) {
 }
 
 function openKbImport() {
+  prepareDialog("#kb-import-dialog");
   if (kbImported) $("#kb-import-form").reset();
   kbImported = false;
   $("#kb-import-result").replaceChildren();
@@ -436,6 +438,7 @@ function renderSkills() {
 
 /** The run dialog showing other content (a skill or a topic): nothing of a run stays. */
 function runDialogFor(title) {
+  prepareDialog("#run-dialog");
   hideTopicDelete();
   $("#run-h").textContent = title;
   $("#run-verdict").textContent = "";

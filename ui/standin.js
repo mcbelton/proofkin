@@ -251,13 +251,13 @@ function loadStandinInfo({ live = false } = {}) {
     try {
       standinState.info = await api("/api/standin");
     } catch (err) {
-      $("#standin").replaceChildren();
-      $("#standin-card-error").textContent = `Couldn't read the stand-in: ${err.message}`;
+      if (!settingsTemplate()) $("#standin")?.replaceChildren();
+      settingReadMessage("#standin-card-error", `Couldn't read the stand-in: ${err.message}`);
       return false;
     } finally {
       if (standinState.infoReading === read) standinState.infoReading = null;
     }
-    $("#standin-card-error").textContent = "";
+    settingReadMessage("#standin-card-error", "");
     if (live && typeof requestRedraw === "function") requestRedraw("standin");
     else renderStandin();
     return true;
@@ -327,7 +327,7 @@ function standinPollNotes(polls) {
 
 function renderStandin() {
   const info = standinState.info;
-  if (!info) return;
+  if (!info || deferUntilSettings(renderStandin)) return;
   // Its settings changed since they were drawn: their history is read again (#2622). What it
   // read and polled last isn't a setting.
   if (typeof settingsHistoryWatch === "function") {
@@ -389,6 +389,7 @@ async function openStandin(tab, opener) {
     $("#standin-card-error").textContent = `Couldn't read the stand-in: ${err.message}`;
     return;
   }
+  prepareDialog("#standin-dialog");
   $("#standin-card-error").textContent = "";
   standinState.opener = opener;
   renderStandin();
@@ -4717,6 +4718,7 @@ function standinPracticeActions(entry, who, asked) {
 /// Opens the grade dialog for `entry`, from `opener`: the question quoted, the answer the
 /// stand-in would have given, no grade picked, and the topics to save to, its own first.
 function openStandinGrade(entry, opener) {
+  prepareDialog("#standin-grade-dialog");
   standinGrading.entry = entry;
   standinGrading.opener = opener;
   standinGrading.after = null;
@@ -6468,6 +6470,7 @@ function standinGapButton(subject, button) {
 /// questions that still wait, an empty answer, and the topics to save to, the one its
 /// questions were routed to first.
 function openStandinGapAnswer(gap, opener) {
+  prepareDialog("#standin-gap-dialog");
   standinGapAnswering.gap = gap;
   standinGapAnswering.opener = opener;
   const form = $("#standin-gap-form");
@@ -6628,130 +6631,136 @@ async function standinToggle() {
     e.preventDefault();
     return save();
   });
+  whenSettingsReady(() => initStandinSettings(submit));
+  onDialogReady("#standin-dialog", () => {
+    $("#standin-close").addEventListener("click", () => dialog.close());
+    for (const id of ["#standin-general-cancel", "#standin-listening-cancel", "#standin-rules-cancel", "#standin-try-cancel"]) {
+      $(id).addEventListener("click", () => dialog.close());
+    }
+    $("#standin-topic-cancel").addEventListener("click", () => {
+      standinFillTopic(null);
+      $("#standin-topic-name").focus();
+    });
+    const skillSearch = $("#standin-skill-search");
+    // When no knowledge base topic is ticked, the form offers the ways to give the topic some.
+    $("#standin-topic-knowledge-list").addEventListener("change", standinShowKnowledgeNone);
+    $("#standin-knowledge-import").addEventListener("click", standinImportKnowledge);
+    skillSearch.addEventListener("input", standinShowSkills);
+    // Enter searches as typing does: it doesn't add the topic.
+    skillSearch.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") e.preventDefault();
+    });
+    $("#standin-skill-all").addEventListener("click", () => {
+      const all = $("#standin-skill-all").getAttribute("aria-expanded") !== "true";
+      $("#standin-skill-all").setAttribute("aria-expanded", String(all));
+      if (all) skillSearch.value = "";
+      standinShowSkills();
+    });
+    // Its sources: the kind picked shows its fields; Add adds it, or opens the file picker, and
+    // picking a file adds it. Enter in a link or a search adds it: it doesn't save the topic.
+    for (const radio of document.querySelectorAll('input[name="standin-source-kind"]')) {
+      radio.addEventListener("change", () => {
+        standinClearErrors($("#standin-topic-sources"));
+        standinShowSourceKind();
+      });
+    }
+    $("#standin-source-add").addEventListener("click", () => standinAddSource());
+    $("#standin-source-file").addEventListener("change", async () => {
+      const input = $("#standin-source-file");
+      const [picked] = [...(input.files ?? [])];
+      input.value = "";
+      if (!picked) return;
+      standinClearErrors($("#standin-topic-sources"));
+      let file;
+      try {
+        file = await standinSourceFile(picked);
+      } catch (err) {
+        $("#standin-source-error").textContent = err.message;
+        $("#standin-source-add").focus();
+        return;
+      }
+      await standinAddSource(file);
+    });
+    for (const id of ["#standin-source-link", "#standin-source-query"]) {
+      $(id).addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return undefined;
+        e.preventDefault();
+        return standinAddSource();
+      });
+    }
+    dialog.addEventListener("close", () => {
+      clearTimeout(standinState.learnTimer);
+      standinState.learnTimer = null;
+      document.getElementById(standinState.opener)?.focus();
+    });
+    const tablist = $("#standin-tabs");
+    tablist.addEventListener("click", (e) => {
+      const tab = e.target.closest("[role=tab]");
+      if (tab) selectStandinTab(tab.dataset.tab);
+    });
+    tablist.addEventListener("keydown", (e) => {
+      const tabs = [...tablist.querySelectorAll("[role=tab]")];
+      const i = tabs.findIndex((t) => t.dataset.tab === standinState.tab);
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      selectStandinTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
+    });
+    $("#standin-label").addEventListener("input", standinLabelPreview);
+    $("#standin-away-message").addEventListener("input", standinAwayMessageCount);
+    for (const radio of document.querySelectorAll('input[name="standin-audience"]')) {
+      radio.addEventListener("change", standinShowAudience);
+    }
+    $("#standin-mention-add").addEventListener("click", standinAddMentions);
+    // Each form's footer says when it has unsaved changes, as they are typed and picked.
+    for (const [name, changed] of Object.entries(standinUnsaved)) {
+      $(`#standin-${name}-form`).hasUnsavedChanges = () => {
+        if (!standinState.info) return undefined;
+        // A source is saved separately from the topic. A gap prefills its search.
+        return changed() || (name === "topic" && (Boolean($("#standin-source-link").value)
+          || $("#standin-source-query").value !== standinState.sourceQueryFilled
+          || $("#standin-source-from").value !== "all" || $("#standin-source-weekly").checked));
+      };
+    }
+    for (const type of ["input", "change"]) dialog.addEventListener(type, () => standinShowUnsaved());
+    submit("#standin-general-form", standinSaveGeneral);
+    submit("#standin-rules-form", standinSaveRules);
+    submit("#standin-topic-form", standinSaveTopic);
+    submit("#standin-never-form", standinAddNever);
+    submit("#standin-try-form", standinTry);
+    $("#standin-try-askers").addEventListener("change", (e) => {
+      $("#standin-try-asker").value = e.target.value;
+    });
+    $("#standin-try-asker").addEventListener("input", () => {
+      $("#standin-try-askers").value = "";
+    });
+    submit("#standin-listening-form", standinSaveListening);
+    submit("#standin-find-form", standinFind);
+    submit("#standin-learn-form", standinLearnStart);
+    $("#standin-learn-stop").addEventListener("click", standinLearnStop);
+    $("#standin-read-toggle").addEventListener("click", standinToggleReads);
+    $("#standin-learn-topic").addEventListener("change", (e) => {
+      standinState.learnTopic = e.target.value;
+    });
+    $("#standin-try-place").addEventListener("change", renderStandinEvals);
+  });
+})();
+
+function initStandinSettings(submit) {
   $("#standin-toggle").addEventListener("click", () => standinToggle());
   $("#standin-open").addEventListener("click", () => openStandin("general", "standin-open"));
   $("#standin-try-open").addEventListener("click", () => openStandin("try", "standin-try-open"));
   // Settings › Data and retention opens the General tab at the log's retention.
   $("#settings-retention-open")?.addEventListener("click", async () => {
     await openStandin("general", "settings-retention-open");
-    if (dialog.open) $("#standin-retention").focus();
+    if ($("#standin-dialog").open) $("#standin-retention").focus();
   });
-  $("#standin-close").addEventListener("click", () => dialog.close());
-  for (const id of ["#standin-general-cancel", "#standin-listening-cancel", "#standin-rules-cancel", "#standin-try-cancel"]) {
-    $(id).addEventListener("click", () => dialog.close());
-  }
-  $("#standin-topic-cancel").addEventListener("click", () => {
-    standinFillTopic(null);
-    $("#standin-topic-name").focus();
-  });
-  const skillSearch = $("#standin-skill-search");
-  // When no knowledge base topic is ticked, the form offers the ways to give the topic some.
-  $("#standin-topic-knowledge-list").addEventListener("change", standinShowKnowledgeNone);
-  $("#standin-knowledge-import").addEventListener("click", standinImportKnowledge);
-  skillSearch.addEventListener("input", standinShowSkills);
-  // Enter searches as typing does: it doesn't add the topic.
-  skillSearch.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") e.preventDefault();
-  });
-  $("#standin-skill-all").addEventListener("click", () => {
-    const all = $("#standin-skill-all").getAttribute("aria-expanded") !== "true";
-    $("#standin-skill-all").setAttribute("aria-expanded", String(all));
-    if (all) skillSearch.value = "";
-    standinShowSkills();
-  });
-  // Its sources: the kind picked shows its fields; Add adds it, or opens the file picker, and
-  // picking a file adds it. Enter in a link or a search adds it: it doesn't save the topic.
-  for (const radio of document.querySelectorAll('input[name="standin-source-kind"]')) {
-    radio.addEventListener("change", () => {
-      standinClearErrors($("#standin-topic-sources"));
-      standinShowSourceKind();
-    });
-  }
-  $("#standin-source-add").addEventListener("click", () => standinAddSource());
-  $("#standin-source-file").addEventListener("change", async () => {
-    const input = $("#standin-source-file");
-    const [picked] = [...(input.files ?? [])];
-    input.value = "";
-    if (!picked) return;
-    standinClearErrors($("#standin-topic-sources"));
-    let file;
-    try {
-      file = await standinSourceFile(picked);
-    } catch (err) {
-      $("#standin-source-error").textContent = err.message;
-      $("#standin-source-add").focus();
-      return;
-    }
-    await standinAddSource(file);
-  });
-  for (const id of ["#standin-source-link", "#standin-source-query"]) {
-    $(id).addEventListener("keydown", (e) => {
-      if (e.key !== "Enter") return undefined;
-      e.preventDefault();
-      return standinAddSource();
-    });
-  }
-  dialog.addEventListener("close", () => {
-    clearTimeout(standinState.learnTimer);
-    standinState.learnTimer = null;
-    document.getElementById(standinState.opener)?.focus();
-  });
-  const tablist = $("#standin-tabs");
-  tablist.addEventListener("click", (e) => {
-    const tab = e.target.closest("[role=tab]");
-    if (tab) selectStandinTab(tab.dataset.tab);
-  });
-  tablist.addEventListener("keydown", (e) => {
-    const tabs = [...tablist.querySelectorAll("[role=tab]")];
-    const i = tabs.findIndex((t) => t.dataset.tab === standinState.tab);
-    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
-    if (next === undefined) return;
-    e.preventDefault();
-    selectStandinTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
-  });
-  $("#standin-label").addEventListener("input", standinLabelPreview);
-  $("#standin-away-message").addEventListener("input", standinAwayMessageCount);
-  // Settings › This agent › Your name.
   $("#owner-name-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
     return saveOwnerName();
   });
   $("#owner-name")?.addEventListener("input", ownerNameControls);
   $("#owner-name-cancel")?.addEventListener("click", cancelOwnerName);
-  for (const radio of document.querySelectorAll('input[name="standin-audience"]')) {
-    radio.addEventListener("change", standinShowAudience);
-  }
-  $("#standin-mention-add").addEventListener("click", standinAddMentions);
-  // Each form's footer says when it has unsaved changes, as they are typed and picked.
-  for (const [name, changed] of Object.entries(standinUnsaved)) {
-    $(`#standin-${name}-form`).hasUnsavedChanges = () => {
-      if (!standinState.info) return undefined;
-      // A source is saved separately from the topic. A gap prefills its search.
-      return changed() || (name === "topic" && (Boolean($("#standin-source-link").value)
-        || $("#standin-source-query").value !== standinState.sourceQueryFilled
-        || $("#standin-source-from").value !== "all" || $("#standin-source-weekly").checked));
-    };
-  }
-  for (const type of ["input", "change"]) dialog.addEventListener(type, () => standinShowUnsaved());
-  submit("#standin-general-form", standinSaveGeneral);
-  submit("#standin-rules-form", standinSaveRules);
-  submit("#standin-topic-form", standinSaveTopic);
-  submit("#standin-never-form", standinAddNever);
-  submit("#standin-try-form", standinTry);
-  $("#standin-try-askers").addEventListener("change", (e) => {
-    $("#standin-try-asker").value = e.target.value;
-  });
-  $("#standin-try-asker").addEventListener("input", () => {
-    $("#standin-try-askers").value = "";
-  });
-  submit("#standin-listening-form", standinSaveListening);
-  submit("#standin-find-form", standinFind);
-  submit("#standin-learn-form", standinLearnStart);
-  $("#standin-learn-stop").addEventListener("click", standinLearnStop);
-  $("#standin-read-toggle").addEventListener("click", standinToggleReads);
-  $("#standin-learn-topic").addEventListener("change", (e) => {
-    standinState.learnTopic = e.target.value;
-  });
   // Messages: the views, the search and the filter list from the first rows again, the search
   // and the filter read from the server (#3182); Show N more gives focus to the first row it
   // adds.
@@ -6805,28 +6814,31 @@ async function standinToggle() {
   $("#standin-reactions-more").addEventListener("click", (e) =>
     standinBusy(e.currentTarget, "Loading…", () => standinReadReactions(true)));
   $("#standin-jump-digest").addEventListener("click", () => $("#standin-digest").focus());
-  const gapAnswering = $("#standin-gap-dialog");
-  $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
-  submit("#standin-gap-form", standinGapAnswer);
-  gapAnswering.addEventListener("close", () => {
-    standinGapAfter().focus();
-    standinGapAnswering.gap = null;
-    standinGapAnswering.opener = null;
+  onDialogReady("#standin-gap-dialog", () => {
+    const gapAnswering = $("#standin-gap-dialog");
+    $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
+    submit("#standin-gap-form", standinGapAnswer);
+    gapAnswering.addEventListener("close", () => {
+      standinGapAfter().focus();
+      standinGapAnswering.gap = null;
+      standinGapAnswering.opener = null;
+    });
   });
-  const grading = $("#standin-grade-dialog");
-  $("#standin-grade-cancel").addEventListener("click", () => grading.close());
-  for (const radio of document.querySelectorAll('input[name="standin-grade"]')) {
-    radio.addEventListener("change", standinGradeShow);
-  }
-  $("#standin-grade-save").addEventListener("change", standinGradeShow);
-  submit("#standin-grade-form", standinGrade);
-  grading.addEventListener("close", () => {
-    const { entry, opener, after } = standinGrading;
-    const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
-    (after ?? back ?? $("#standin-reader")).focus();
-    standinGrading.entry = null;
-    standinGrading.opener = null;
-    standinGrading.after = null;
+  onDialogReady("#standin-grade-dialog", () => {
+    const grading = $("#standin-grade-dialog");
+    $("#standin-grade-cancel").addEventListener("click", () => grading.close());
+    for (const radio of document.querySelectorAll('input[name="standin-grade"]')) {
+      radio.addEventListener("change", standinGradeShow);
+    }
+    $("#standin-grade-save").addEventListener("change", standinGradeShow);
+    submit("#standin-grade-form", standinGrade);
+    grading.addEventListener("close", () => {
+      const { entry, opener, after } = standinGrading;
+      const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
+      (after ?? back ?? $("#standin-reader")).focus();
+      standinGrading.entry = null;
+      standinGrading.opener = null;
+      standinGrading.after = null;
+    });
   });
-  $("#standin-try-place").addEventListener("change", renderStandinEvals);
-})();
+}

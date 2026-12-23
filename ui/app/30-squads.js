@@ -2,6 +2,7 @@
 /** Settings' squads, each with its members and what each takes: drawn while the list shows,
  * else once it shows again (#2332). */
 function renderSquads() {
+  if (deferUntilSettings(renderSquads)) return;
   const list = $("#squad-list");
   if (deferWhileHidden(list, renderSquads)) return;
   list.replaceChildren();
@@ -73,6 +74,7 @@ function focusShareTasks(name) {
 }
 
 function openShareTasks(share) {
+  prepareDialog("#share-tasks-dialog");
   if (buttonBusy($("#share-tasks-save"))) return;
   taskLimitFolder = share.name;
   $("#share-tasks-h").textContent = `Editing task limit for ${share.name}`;
@@ -143,22 +145,27 @@ function checksDetectBusy(busy, except = null) {
 async function openChecksDetect(folder, opener, onlyIfProposed = false) {
   const dialog = $("#checks-detect-dialog");
   const open = ++checksDetect.open;
-  checksDetect.folder = folder;
-  checksDetect.opener = opener ?? null;
-  checksDetect.rows = [];
-  $("#checks-detect-h").textContent = `Checks of ${folder}`;
-  $("#checks-detect-rows").replaceChildren();
-  $("#checks-detect-worker").replaceChildren();
-  $("#checks-detect-error").textContent = "";
-  $("#checks-detect-status").textContent = "Reading the folder's files…";
-  $("#checks-detect-try").textContent = "Try checks";
-  $("#checks-detect-save").textContent = "Save checks";
-  checksDetectBusy(true);
-  if (!onlyIfProposed && !dialog.open) dialog.showModal();
+  function show() {
+    prepareDialog("#checks-detect-dialog");
+    checksDetect.folder = folder;
+    checksDetect.opener = opener ?? null;
+    checksDetect.rows = [];
+    $("#checks-detect-h").textContent = `Checks of ${folder}`;
+    $("#checks-detect-rows").replaceChildren();
+    $("#checks-detect-worker").replaceChildren();
+    $("#checks-detect-error").textContent = "";
+    $("#checks-detect-status").textContent = "Reading the folder's files…";
+    $("#checks-detect-try").textContent = "Try checks";
+    $("#checks-detect-save").textContent = "Save checks";
+    checksDetectBusy(true);
+    if (!dialog.open) dialog.showModal();
+  }
+  if (!onlyIfProposed) show();
   try {
     const res = await api(`/api/shares/${encodeURIComponent(folder)}/checks/proposed`);
     if (open !== checksDetect.open) return dialog.open;
     if (onlyIfProposed && !res.proposals.length) return false;
+    if (onlyIfProposed) show();
     const count = res.proposals.length;
     checksDetect.rows = [
       ...Object.entries(res.checks ?? {}).map(([name, command]) =>
@@ -174,17 +181,16 @@ async function openChecksDetect(folder, opener, onlyIfProposed = false) {
     $("#checks-detect-status").textContent = count
       ? `Its files propose ${count === 1 ? "1 check" : `${count} checks`} it doesn't have yet.`
       : "Its files propose no checks it doesn't have.";
-    if (!dialog.open) dialog.showModal();
     checksDetect.rows[0]?.keep.focus();
     return true;
   } catch (err) {
     if (open !== checksDetect.open) return dialog.open;
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) show();
     $("#checks-detect-status").textContent = "";
     $("#checks-detect-error").textContent = err.message;
     return true;
   } finally {
-    if (open === checksDetect.open) checksDetectBusy(false);
+    if (open === checksDetect.open && dialog.open) checksDetectBusy(false);
   }
 }
 
@@ -298,6 +304,7 @@ async function saveChecksDetect(e) {
 let teamFolder = null;
 
 function openTeamDialog(share, opener) {
+  prepareDialog("#team-dialog");
   teamFolder = share.name;
   const me = state.me.name;
   $("#team-h").textContent = `Team plan for ${share.name}`;
@@ -460,6 +467,7 @@ let squadEditing = null;
 let squadOpener = null;
 
 function openSquadDialog(squad = null, opener = $("#add-squad-btn")) {
+  prepareDialog("#squad-dialog");
   squadEditing = squad;
   squadOpener = opener;
   $("#squad-form").reset();
@@ -555,6 +563,7 @@ let projectOpener = null;
  * folders linked to each, its tracker, and what to do with it. Drawn while it shows, else once
  * it shows again (#2332). */
 function renderProjects() {
+  if (deferUntilSettings(renderProjects)) return;
   const list = $("#project-list");
   if (!list || deferWhileHidden(list, renderProjects)) return;
   const projects = state.projects ?? [];
@@ -591,6 +600,7 @@ function renderProjects() {
 }
 
 function openProjectDialog(project = null, opener = $("#add-project-btn")) {
+  prepareDialog("#project-dialog");
   projectEditing = project;
   projectOpener = opener;
   $("#project-form").reset();
@@ -706,7 +716,7 @@ function openCancelPlan(task, opener) {
     const pr = pullOf(s);
     return pr ? [`#${pr.number} (${s.step})`] : [];
   });
-  const dialog = $("#cancel-plan-dialog");
+  const dialog = prepareDialog("#cancel-plan-dialog");
   const form = $("#cancel-plan-form");
   const button = $("#cancel-plan-submit");
   const error = $("#cancel-plan-error");
@@ -1040,6 +1050,7 @@ const RUN_STATS_SHELL_CLASSES = { build: "build", test: "test", git: "git", othe
 /** Opens Run performance from `opener` (focus goes back to it as it closes), with the filter
  * its shown answer is of, and asks for that answer again. */
 async function openRunStats(opener) {
+  prepareDialog("#run-stats-dialog");
   runStats.opener = opener ?? null;
   $("#run-stats-since").value = runStats.filter.since;
   $("#run-stats-plan").value = runStats.filter.plan;
@@ -1484,33 +1495,35 @@ function selectRunStatsTab(name, focus = false) {
  * between them; closing it drops an answer still to come, and focus goes back to its opener. */
 function wireRunStats() {
   $("#runs-stats-btn").addEventListener("click", (e) => openRunStats(e.currentTarget));
-  $("#run-stats-close").addEventListener("click", () => $("#run-stats-dialog").close());
-  $("#run-stats-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    return loadRunStats({ since: $("#run-stats-since").value.trim(), plan: $("#run-stats-plan").value.trim() });
-  });
-  for (const id of ["#run-stats-since", "#run-stats-plan"]) {
-    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  const tablist = $("#run-stats-tabs");
-  tablist.addEventListener("click", (e) => {
-    const tab = e.target.closest("[role=tab]");
-    if (tab) selectRunStatsTab(tab.dataset.tab);
-  });
-  tablist.addEventListener("keydown", (e) => {
-    const tabs = [...tablist.querySelectorAll("[role=tab]")];
-    const i = tabs.findIndex((t) => t.dataset.tab === runStats.tab);
-    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
-    if (next === undefined) return;
-    e.preventDefault();
-    selectRunStatsTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
-  });
-  $("#run-stats-dialog").addEventListener("close", () => {
-    runStats.request += 1;
-    runStatsBusy(false);
-    const back = runStats.opener;
-    runStats.opener = null;
-    if (back?.isConnected && !back.hidden) back.focus();
+  onDialogReady("#run-stats-dialog", () => {
+    $("#run-stats-close").addEventListener("click", () => $("#run-stats-dialog").close());
+    $("#run-stats-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      return loadRunStats({ since: $("#run-stats-since").value.trim(), plan: $("#run-stats-plan").value.trim() });
+    });
+    for (const id of ["#run-stats-since", "#run-stats-plan"]) {
+      $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+    const tablist = $("#run-stats-tabs");
+    tablist.addEventListener("click", (e) => {
+      const tab = e.target.closest("[role=tab]");
+      if (tab) selectRunStatsTab(tab.dataset.tab);
+    });
+    tablist.addEventListener("keydown", (e) => {
+      const tabs = [...tablist.querySelectorAll("[role=tab]")];
+      const i = tabs.findIndex((t) => t.dataset.tab === runStats.tab);
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      selectRunStatsTab(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
+    });
+    $("#run-stats-dialog").addEventListener("close", () => {
+      runStats.request += 1;
+      runStatsBusy(false);
+      const back = runStats.opener;
+      runStats.opener = null;
+      if (back?.isConnected && !back.hidden) back.focus();
+    });
   });
 }
 

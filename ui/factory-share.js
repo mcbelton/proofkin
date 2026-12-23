@@ -840,6 +840,7 @@ async function openFactoryCatalog() {
     toast(err.message, "error");
     return;
   }
+  prepareDialog("#factory-catalog-dialog");
   renderFactoryCatalog();
   $("#factory-catalog-dialog").showModal();
   $("#factory-catalog-close").focus();
@@ -853,9 +854,13 @@ function onFactoryCatalogEvent() {
 }
 
 (function initFactoryShare() {
-  $("#factory-catalog-btn").addEventListener("click", openFactoryCatalog);
-  $("#factory-catalog-close").addEventListener("click", () => $("#factory-catalog-dialog").close());
-  $("#factory-catalog-dialog").addEventListener("close", () => {
-    if (!$("#factory-agent-dialog").open) $("#factory-catalog-btn").focus();
+  whenSettingsReady(() => {
+    $("#factory-catalog-btn").addEventListener("click", openFactoryCatalog);
+    $("#factory-catalog-dialog").addEventListener("close", () => {
+      if (!$("#factory-agent-dialog").open) $("#factory-catalog-btn").focus();
+    });
+  });
+  onDialogReady("#factory-catalog-dialog", () => {
+    $("#factory-catalog-close").addEventListener("click", () => $("#factory-catalog-dialog").close());
   });
 })();

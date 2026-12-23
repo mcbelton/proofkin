@@ -390,10 +390,35 @@ async function keptOnClose(page, id, open, { field }, kept, fail, failures) {
   return { failures };
 }
 
+test("first use moves focus into each dialog and Escape returns it to the opener", async ({ signedIn: page }) => {
+  const ids = await page.locator("dialog").evaluateAll((dialogs) => dialogs.map((d) => d.id));
+  expect(ids.length).toBeGreaterThanOrEqual(66);
+  for (const id of ids) {
+    const dialog = page.locator(`#${id}`);
+    expect(await dialog.evaluate((d) => {
+      if (d.firstElementChild?.localName !== "template") return "already built";
+      const opener = document.getElementById("settings-open");
+      opener.focus();
+      window.prepareDialog(`#${d.id}`).showModal();
+      // Check native restoration before a screen's close handler chooses a replacement
+      // for its real opener (which this sweep doesn't use).
+      d.addEventListener("close", () => {
+        d.focusRestored = document.activeElement === opener;
+      }, { capture: true, once: true });
+      return d.contains(document.activeElement) ? "focused" : "focus outside";
+    }), id).toBe("focused");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveJSProperty("focusRestored", true, { timeout: SETTLE });
+    await expect(dialog).toBeHidden();
+  }
+  await expect(page.locator("#settings-template")).toHaveCount(1);
+});
+
 test("rule 9: a form dialog closes at once unchanged, and asks before losing a change", async ({ signedIn: page }, testInfo) => {
   // Every dialog whose content is a form, as guardDialog tells them, opened as it is.
   const ids = await page.evaluate(() => [...document.querySelectorAll("dialog")]
-    .filter((d) => d.id && d.id !== "confirm-dialog" && [...d.children].some((c) => c.localName === "form"))
+    .filter((d) => d.id && d.id !== "confirm-dialog" &&
+      [...(d.firstElementChild?.content ?? d).children].some((c) => c.localName === "form"))
     .map((d) => d.id));
   // The sweep's length grows with the page's form dialogs; one timeout for all of them runs out.
   testInfo.setTimeout(testInfo.timeout + ids.length * PER_FORM_DIALOG);
@@ -403,7 +428,7 @@ test("rule 9: a form dialog closes at once unchanged, and asks before losing a c
   for (const id of ids) {
     const open = () => page.evaluate((i) => {
       document.querySelectorAll("dialog[open]").forEach((d) => d.close());
-      document.getElementById(i).showModal();
+      window.prepareDialog(`#${i}`).showModal();
     }, id);
     const result = await dirtyDismissal(page, id, open);
     if (result.skipped) skipped[id] = result.skipped;

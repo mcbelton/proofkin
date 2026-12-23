@@ -66,7 +66,9 @@ const sandbox = Object.assign(loadApp({}), {
 });
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog", "kb-import-dialog"]) {
+  mount(index, "dialog", `id="${id}"`, { ready: false });
+}
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
@@ -74,7 +76,7 @@ for (const id of ["#standin-dialog", "#standin-setup-dialog", "#standin-gap-dial
 for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guardDialog($(id));
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
-vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
+sandbox.onDialogReady("#confirm-dialog", () => vm.runInContext(confirmCancel, sandbox, { filename: "app.js" }));
 // Knowledge › Import from Microsoft 365, which Try it's Why opens: its state.
 vm.runInContext(`${statement("let kbImported")}\n${statement("const KB_IMPORT_FIELDS")}`, sandbox, { filename: "app.js" });
 // Try it's + menu and the renderer for text from outside load before ui/standin.js.
@@ -759,12 +761,12 @@ async function tryPlaceCases() {
   const question = "When does the payments release ship?";
   const note = ["p", "Judged as if the stand-in were on and you away: nothing is kept, and it counts toward no limit."];
   const why = (trial) => (trial.reasons.length > 1 ? ["ol", clean(trial.reasons.join(" "))] : ["p", clean(trial.reason)]);
-  const result = $("#standin-try-result");
-  const parts = () => result.children.map((n) => [n.localName, words(n)]);
   const tried = async (place) => (await raw("POST", "/api/standin/try", { asker, question, ...(place ? { place } : {}) })).body;
 
   await S.loadStandin();
   await fire($("#standin-try-open"), "click");
+  const result = $("#standin-try-result");
+  const parts = () => result.children.map((n) => [n.localName, words(n)]);
   // Where it's asked offers anywhere not listed, as before, and each place listed; a channel
   // not looked up yet can't be picked.
   assert.equal(words(document.querySelector('label[for="standin-try-place"]')), "Where it's asked");
@@ -2328,11 +2330,11 @@ async function skillsCases() {
   const value = (row) => row.querySelector("input").value;
   const shown = () => rows().filter((r) => !r.hidden).map(value);
   const ticked = () => rows().filter((r) => r.querySelector("input").checked).map(value);
-  const all = $("#standin-skill-all");
 
   await S.loadStandin();
   await fire($("#standin-open"), "click");
   await fire($("#standin-tab-topics"), "click");
+  const all = $("#standin-skill-all");
 
   // A new topic: the skills for answering questions show first, and only they; each says what
   // it does. The others are there to find.
@@ -4150,9 +4152,9 @@ async function learningStopCases() {
   const { audit } = auditing();
   const learnPath = "/api/standin/learn";
   const cap = (text) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
-  const status = $("#standin-learn-status");
   await S.loadStandin();
   await fire($("#standin-open"), "click");
+  const status = $("#standin-learn-status");
   await S.standinState.learnLoading;
   await fire($("#standin-tab-listening"), "click");
   const going = (await raw("GET", learnPath)).body.run;

@@ -88,7 +88,7 @@ async function settingsReads() {
   answer("GET /api/factory/agents", { agents: [] });
   answer("GET /api/factory/catalog", { entries: [] });
   answer("GET /api/plugins", { plugins: [] });
-  answer("GET /api/mcp", { shares: [] });
+  answer("GET /api/mcp", { shares: [], templates: [] });
   answer("GET /api/connect", { on: false });
   answer("GET /api/invites", []);
   answer("GET /api/reviews", { serving: true, offers: [], skills: [], agents: [], peers: [], folders: [] });
@@ -126,8 +126,20 @@ async function settingsReads() {
   });
   answer("GET /api/tracker", { linked: false, signed_in: true, other: [] });
   await expectReads(() => event("github"), ["/api/github"]);
+  // Skills and Develop can open their dialogs before the cards that summarize them exist.
+  await context.openTools("skills");
+  assert.match($("#skill-groups").textContent, /inspect/);
+  $("#tools-dialog").close();
+  await context.loadFactory();
+  await context.factoryDeletedHere("draft", { undo_ms: 60000 });
+  assert.equal(document.activeElement, $("#develop-factory [data-undo]"));
+  assert.equal(document.querySelectorAll(".settings-section").length, 0);
+  assert.equal($("#github"), null, "a live update before the first visit keeps the sections off the page");
   const visit = requests.length;
   await open("#settings", [plans, "/api/profile/name", "/api/reviews"]);
+  assert.match($("#github").textContent, /ada\/app/, "the first visit draws the latest GitHub answer");
+  assert.match($("#tools-summary").textContent, /1 skill/);
+  assert.ok($("#factory-list [data-undo]"), "the factory row picks up the pending Undo");
   await expectReads(() => { event("tunnel"); event("catalog"); event("deps"); }, []);
   await clock.advance(300);
   assert.deepEqual(gets(visit).sort(), [plans, "/api/profile/name", "/api/reviews"]);
