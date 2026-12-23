@@ -32,6 +32,17 @@ const { $, Event, answer, context, document, load, navigate, pageErrors, settle 
   finish({ status: 503, body: { error: "Unavailable" } });
   await next;
 
+  // The stand-in's dialogs are wired even when they are built before Settings.
+  for (const name of ["standin-gap", "standin-grade"]) {
+    const dialog = context.prepareDialog(`#${name}-dialog`);
+    dialog.showModal();
+    $(`#${name}-cancel`).click();
+    await settle(2);
+    assert.ok(!dialog.open, `${name}'s Cancel closes it before Settings is built`);
+  }
+  assert.equal($("#settings").firstElementChild.id, "settings-template");
+  assert.deepEqual(pageErrors, []);
+
   // The invite's select used to be filled at startup. Neither its options nor its
   // listeners should multiply on a second visit.
   navigate("#settings");
@@ -75,7 +86,7 @@ const { $, Event, answer, context, document, load, navigate, pageErrors, settle 
 
   // No other dialog was built. Each setup resolves its accessible name and guards Escape.
   for (const dialog of dialogs) {
-    if (!["invite-dialog", "factory-new-dialog"].includes(dialog.id)) {
+    if (!["invite-dialog", "factory-new-dialog", "standin-gap-dialog", "standin-grade-dialog"].includes(dialog.id)) {
       assert.equal(dialog.firstElementChild.localName, "template", dialog.id);
     }
     const selector = `#${dialog.id}`;

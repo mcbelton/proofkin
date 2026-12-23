@@ -6631,7 +6631,7 @@ async function standinToggle() {
     e.preventDefault();
     return save();
   });
-  whenSettingsReady(() => initStandinSettings(submit));
+  whenSettingsReady(initStandinSettings);
   onDialogReady("#standin-dialog", () => {
     $("#standin-close").addEventListener("click", () => dialog.close());
     for (const id of ["#standin-general-cancel", "#standin-listening-cancel", "#standin-rules-cancel", "#standin-try-cancel"]) {
@@ -6744,9 +6744,36 @@ async function standinToggle() {
     });
     $("#standin-try-place").addEventListener("change", renderStandinEvals);
   });
+  onDialogReady("#standin-gap-dialog", () => {
+    const gapAnswering = $("#standin-gap-dialog");
+    $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
+    submit("#standin-gap-form", standinGapAnswer);
+    gapAnswering.addEventListener("close", () => {
+      standinGapAfter()?.focus();
+      standinGapAnswering.gap = null;
+      standinGapAnswering.opener = null;
+    });
+  });
+  onDialogReady("#standin-grade-dialog", () => {
+    const grading = $("#standin-grade-dialog");
+    $("#standin-grade-cancel").addEventListener("click", () => grading.close());
+    for (const radio of document.querySelectorAll('input[name="standin-grade"]')) {
+      radio.addEventListener("change", standinGradeShow);
+    }
+    $("#standin-grade-save").addEventListener("change", standinGradeShow);
+    submit("#standin-grade-form", standinGrade);
+    grading.addEventListener("close", () => {
+      const { entry, opener, after } = standinGrading;
+      const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
+      (after ?? back ?? $("#standin-reader"))?.focus();
+      standinGrading.entry = null;
+      standinGrading.opener = null;
+      standinGrading.after = null;
+    });
+  });
 })();
 
-function initStandinSettings(submit) {
+function initStandinSettings() {
   $("#standin-toggle").addEventListener("click", () => standinToggle());
   $("#standin-open").addEventListener("click", () => openStandin("general", "standin-open"));
   $("#standin-try-open").addEventListener("click", () => openStandin("try", "standin-try-open"));
@@ -6814,31 +6841,4 @@ function initStandinSettings(submit) {
   $("#standin-reactions-more").addEventListener("click", (e) =>
     standinBusy(e.currentTarget, "Loading…", () => standinReadReactions(true)));
   $("#standin-jump-digest").addEventListener("click", () => $("#standin-digest").focus());
-  onDialogReady("#standin-gap-dialog", () => {
-    const gapAnswering = $("#standin-gap-dialog");
-    $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
-    submit("#standin-gap-form", standinGapAnswer);
-    gapAnswering.addEventListener("close", () => {
-      standinGapAfter().focus();
-      standinGapAnswering.gap = null;
-      standinGapAnswering.opener = null;
-    });
-  });
-  onDialogReady("#standin-grade-dialog", () => {
-    const grading = $("#standin-grade-dialog");
-    $("#standin-grade-cancel").addEventListener("click", () => grading.close());
-    for (const radio of document.querySelectorAll('input[name="standin-grade"]')) {
-      radio.addEventListener("change", standinGradeShow);
-    }
-    $("#standin-grade-save").addEventListener("change", standinGradeShow);
-    submit("#standin-grade-form", standinGrade);
-    grading.addEventListener("close", () => {
-      const { entry, opener, after } = standinGrading;
-      const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
-      (after ?? back ?? $("#standin-reader")).focus();
-      standinGrading.entry = null;
-      standinGrading.opener = null;
-      standinGrading.after = null;
-    });
-  });
 }
