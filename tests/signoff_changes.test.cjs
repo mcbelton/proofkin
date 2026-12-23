@@ -21,6 +21,10 @@ class Node {
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
   set innerHTML(_) { assert.fail("patch markup must stay text"); }
   setAttribute(name, value) { this.attrs[name] = value; }
+  hasAttribute(name) { return Object.hasOwn(this.attrs, name); }
+  querySelectorAll(tag) {
+    return this.children.flatMap((c) => [...(c.tag === tag ? [c] : []), ...c.querySelectorAll(tag)]);
+  }
   addEventListener(name, fn) { (this.listeners[name] ??= []).push(fn); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
