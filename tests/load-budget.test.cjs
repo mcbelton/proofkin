@@ -135,7 +135,18 @@ async function firstCardReads(first) {
   await scrollToCard($("#tasks-h").closest("section"));
   budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
     1, 265_000, ["/api/state"]);
-  assert.ok($("#task-list .task.done .task-details"));
+  // Which group a done task is in depends on the time of day the fixture was written at: just
+  // after midnight they all ended before today, in a group that starts collapsed (#3184). Open
+  // it then, as the owner would: its cards are drawn from the state read, with nothing more.
+  if (!$("#task-list .task.done .task-details")) {
+    const earlier = $('#task-list [data-group-toggle="ended-earlier"]');
+    assert.ok(earlier, "Tasks lists done work under Ended today or Ended before today");
+    from = requests.length;
+    earlier.click();
+    await idle();
+    assert.deepEqual(requests.slice(from).map(endpoint), [], "opening Ended before today reads nothing more");
+  }
+  assert.ok($("#task-list .task.done .task-details"), "a done task's card shows its details");
 
   from = requests.length;
   await scrollToCard($("#runs-h").closest("section"));
