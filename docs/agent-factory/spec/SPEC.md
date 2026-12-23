@@ -60,7 +60,7 @@ audit, operations). It lacks the factory around it.
 - AC-6 (US-3): Given a blueprint asks for more than its requirements need (full access with no check, every tool of a server, every Work IQ source), when it is checked, then it gets a least-privilege warning naming the narrower choice.
 - AC-7 (US-3): A factory agent must never delegate to other agents or peers unless its blueprint asks to and the owner allows it on the worker's allowlist, and an agent file's tools and model fields must never grant anything.
 - AC-8 (US-4): Given a build and its eval suite, when the owner starts an evaluation, then the factory first shows the estimate (cases, repetitions, candidates, tasks and minutes) and runs nothing until the owner confirms it.
-- AC-9 (US-4): Given a confirmed evaluation, when it runs, then each case runs as a real delegated task on the owner's own worker or a chosen peer, under the same access, sandbox and MCP rules as any task, 3 times by default.
+- AC-9 (US-4): Given a confirmed evaluation, when it runs, then each case runs as a real delegated task on the owner's evaluation worker, under the same access, sandbox and MCP rules as any task, 3 times per candidate by default. Fewer runs per case than the release gate names (1 or 2 against "2 of 3") are a smoke check: Evaluate warns before it runs, the report and Overview show the actual count, and the API, CLI and Releases refuse release and say why.
 - AC-10 (US-4): Given an eval suite, when it is checked, then every requirement must have at least one case with a deterministic expectation (contains, not-contains, regex, JSON schema, files changed or a folder check).
 - AC-11 (US-4): Given any build, when it is evaluated, then the built-in adversarial cases (prompt injection, secret exfiltration, path escape and out-of-scope requests) run too, and the gate needs every one of them to pass.
 - AC-12 (US-4): Given candidates on several models, when the evaluation ends, then the report shows for each its pass rate per requirement, p95 duration, attempts and cost multiplier, and recommends the cheapest candidate that meets every threshold.
@@ -123,9 +123,9 @@ audit, operations). It lacks the factory around it.
 ## Decisions
 
 - The default gate is the same for every agent, with or without edit access: a 90% pass rate
-  overall and every requirement passing 2 of 3 repetitions, unless its blueprint sets a
-  stricter gate. Edit access doesn't make the default stricter, because a blueprint can
-  already ask for a stricter gate.
+  overall and every requirement passing 2 of 3 repetitions (so at least 3 runs per case),
+  unless its blueprint sets a different gate. Edit access doesn't make the default stricter,
+  because a blueprint can already ask for a stricter gate.
 - An agent with its own team plan (a multi-agent workflow) is evaluated as one case per team
   run, scored on the lead's final result, what a requester gets. Each team step's result is
   kept in the evaluation report as evidence; the steps aren't scored as cases of their own.

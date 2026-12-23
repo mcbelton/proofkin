@@ -4105,6 +4105,10 @@
             "type": "integer",
             "minimum": 0
           },
+          "smoke_check": {
+            "type": "string",
+            "description": "When there are too few runs per case for release, how many the gate needs and why"
+          },
           "candidates": {
             "type": "integer",
             "minimum": 0
@@ -4174,6 +4178,11 @@
           "reason": {
             "type": "string",
             "description": "Why the worker stopped or the gate failed"
+          },
+          "repetitions": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Runs per case and candidate in this evaluation"
           },
           "results": {
             "type": "array",
@@ -4387,6 +4396,11 @@
               "released",
               "rejected"
             ]
+          },
+          "repetitions": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Runs per case and candidate in the evaluation this release was made from"
           },
           "manifest_sha256": {
             "type": "string",

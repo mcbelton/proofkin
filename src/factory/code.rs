@@ -378,6 +378,10 @@ fn check_report(dir: &Path, report: &mut Report) {
             ));
             continue;
         }
+        if let Some(why) = evaluation.smoke_check() {
+            seen.push(format!("{rel}: evaluation {}: {why}", evaluation.id));
+            continue;
+        }
         if evaluation.state != EvalState::Passed {
             seen.push(format!(
                 "{rel}: evaluation {} {}",
@@ -564,6 +568,15 @@ mod tests {
             passed.text().contains("passed, signed by alice"),
             "{}",
             passed.text()
+        );
+
+        let mut smoke = e.clone();
+        smoke.repetitions = 1;
+        smoke.sign("alice", &key);
+        std::fs::write(&file, serde_json::to_string(&smoke).unwrap()).unwrap();
+        has(
+            &run("agent:report", dir.path()),
+            "smoke check: 1 run per case",
         );
 
         // Changed after it was signed, or of another build: not proof.

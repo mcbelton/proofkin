@@ -671,6 +671,13 @@ pub fn request(
             evaluation.id, of.version, of.worker
         )));
     }
+    // Check the count independently: older signed reports could pass with too few runs.
+    if let Some(why) = evaluation.smoke_check() {
+        return Err(conflict(format!(
+            "evaluation {} didn't pass its gate: {why}",
+            evaluation.id
+        )));
+    }
     if evaluation.state != EvalState::Passed {
         let why = if evaluation.gate.reasons.is_empty() {
             format!("it is {}", evaluation.state)
@@ -771,9 +778,16 @@ pub fn request(
             .unwrap_or_else(|| nothing_like(&blueprint)),
         &blueprint,
     );
+    // An import keeps its publisher's version, so its request on a smoke check, which can't
+    // be signed off, gives way to this one.
+    let replaces = import
+        .as_ref()
+        .map(|(_, v)| v.version.as_str())
+        .filter(|v| waits_on_smoke_check(store, name, v));
     let mut used: Vec<Version> = store
         .release_versions(name)?
         .iter()
+        .filter(|v| Some(v.as_str()) != replaces)
         .filter_map(|v| v.parse().ok())
         .collect();
     used.sort();
@@ -887,13 +901,24 @@ pub fn request(
         .save_release(name, &version, &files, |s| {
             s.versions.push(version.clone());
             sort_versions(&mut s.versions);
-            let what = match release.state {
+            let mut what = match release.state {
                 ReleaseState::Released => format!("released {version}"),
                 _ => format!(
                     "asked to release {version}, waiting for {}",
                     waiting.join(", ")
                 ),
             };
+            if replaces.is_some() {
+                what += ", instead of its request on a smoke check";
+                // It rests on this evaluation now, no longer on its publisher's report.
+                if let Some(v) = s
+                    .imported
+                    .as_mut()
+                    .and_then(|o| o.versions.iter_mut().find(|v| v.version == version))
+                {
+                    v.accepted_report = false;
+                }
+            }
             s.changed(&asked.by, what, release.manifest.note.as_deref());
             if release.state == ReleaseState::Released {
                 activate(s, &version);
@@ -979,6 +1004,26 @@ pub(crate) fn is_waiting(store: &FactoryStore, name: &str, version: &str) -> boo
     read_json::<Release>(&dir.join(RELEASE_FILE))
         .is_ok_and(|r| r.is_some_and(|r| r.state == ReleaseState::PendingApproval))
         && verify_dir(&dir, name, version).is_ok_and(|r| !r.pending().is_empty())
+}
+
+/// Whether release `version` of `name` waits for a sign-off it can't get, because it rests
+/// on a smoke check (an older version asked for it), and is otherwise sound: a damaged one
+/// isn't. It is looked for where an interrupted replacement left it too.
+pub(crate) fn waits_on_smoke_check(store: &FactoryStore, name: &str, version: &str) -> bool {
+    if version.parse::<Version>().is_err() {
+        return false;
+    }
+    let mut dir = store.release_dir(name, version);
+    if !dir.exists() {
+        dir = store.replaced_dir(name, version);
+    }
+    read_json::<Release>(&dir.join(RELEASE_FILE))
+        .is_ok_and(|r| r.is_some_and(|r| r.state == ReleaseState::PendingApproval))
+        && report_of_dir(&dir).is_ok_and(|r| r.smoke_check().is_some())
+        // Verifying refuses only a smoke check as a conflict; damage is another error.
+        && verify_dir(&dir, name, version).is_err_and(|e| {
+            crate::factory::refusal_kind(&e) == Some(crate::factory::RefusalKind::Conflict)
+        })
 }
 
 /// Checks the release in `dir` offline: its manifest's hash and signature, every file
@@ -1129,6 +1174,13 @@ fn verify_files(
     report
         .verify()
         .with_context(|| format!("its report {} doesn't verify", report.id))?;
+    // An older version may already have requested sign-off on a smoke check.
+    // Don't ask for or apply approvals for it. Leave finished releases intact.
+    if release.state == ReleaseState::PendingApproval
+        && let Some(why) = report.smoke_check()
+    {
+        return Err(conflict(format!("evaluation {}: {why}", report.id)));
+    }
     if bundle.is_some() && report.signer_id != m.signer_id {
         bail!("its report isn't signed by its publisher");
     }
@@ -1728,6 +1780,7 @@ pub(crate) mod tests {
             e.id = format!("ev-20261124-0915{:02}-{}", self.n.get(), self.name);
             e.agent = self.name.clone();
             e.build = build.hash.clone();
+            e.thresholds = crate::factory::report::Thresholds::of(&bp);
             e.worker_id = self.worker.public().to_string();
             for (i, run) in e.runs.iter_mut().enumerate() {
                 run.state = RunState::Done;
@@ -1778,6 +1831,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// Makes release `version` of `name`, waiting for sign-off, rest on a smoke check of 2
+    /// runs per case, as a previous version could leave it: its report signed with
+    /// `reporter`, its manifest with `owner`. Returns both.
+    pub(crate) fn rest_on_smoke_check(
+        store: &FactoryStore,
+        name: &str,
+        version: &str,
+        reporter: &SecretKey,
+        owner: &SecretKey,
+    ) -> (Release, Evaluation) {
+        let mut release = load(store, name, version).unwrap();
+        let mut report = report_of(store, name, version).unwrap();
+        report.repetitions = 2;
+        report.runs.retain(|r| r.repetition <= 2);
+        report.sign("alice", reporter);
+        let dir = store.release_dir(name, version);
+        let bytes = serde_json::to_vec(&report).unwrap();
+        release
+            .manifest
+            .files
+            .insert(REPORT_FILE.into(), sha256_hex(&bytes));
+        std::fs::write(dir.join(REPORT_FILE), bytes).unwrap();
+        release.manifest_sha256 = release.manifest.sha256();
+        let signature = owner.sign(&release.manifest.signed_bytes());
+        release.signature = data_encoding::HEXLOWER.encode(&signature.to_bytes());
+        write_json(&dir.join(RELEASE_FILE), &release).unwrap();
+        (release, report)
+    }
+
     fn approvers(list: &[&str]) -> impl FnOnce(&mut Value) {
         let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
         move |v: &mut Value| v["approvers"] = json!(list)
@@ -1789,6 +1871,88 @@ pub(crate) mod tests {
             crate::factory::refusal_kind(&e).expect("a refusal"),
             format!("{e:#}"),
         )
+    }
+
+    #[test]
+    fn a_smoke_check_cant_be_released_even_if_every_run_passed() {
+        let f = Fixture::new();
+        let mut e = f.evaluated(approvers(&["me"]), false);
+        e.repetitions = 1;
+        e.runs.retain(|r| r.repetition == 1);
+        assert!(e.runs.iter().all(|r| r.passed));
+
+        // Before the minimum was enforced, even this signed report said it passed.
+        e.sign("alice", &f.owner);
+        f.store.save_evaluation(&e).unwrap();
+        let (kind, why) = refusal(f.release(&e.id, None));
+        assert_eq!(kind, crate::factory::RefusalKind::Conflict);
+        assert!(
+            why.contains("1 run per case") && why.contains("3 runs per case"),
+            "{why}"
+        );
+        assert!(e.markdown().contains("smoke check"));
+        assert!(e.markdown().contains("verified"));
+
+        e.finish(&[], None);
+        e.sign("alice", &f.owner);
+        assert_eq!(e.state, EvalState::Failed);
+        assert!(!e.gate.passed && e.recommended.is_none());
+        assert!(
+            e.results
+                .iter()
+                .all(|r| !r.gate.passed && r.pass_rate == 1.0)
+        );
+        let reason = &e.gate.reasons[0];
+        assert!(reason.contains("smoke check: 1 run per case, can't be released"));
+        assert!(reason.contains("2 of 3"));
+        assert!(e.markdown().contains(reason));
+        f.store.save_evaluation(&e).unwrap();
+        let (kind, why) = refusal(f.release(&e.id, None));
+        assert_eq!(kind, crate::factory::RefusalKind::Conflict);
+        assert!(why.contains(reason), "{why}");
+    }
+
+    #[test]
+    fn a_pending_release_from_an_old_smoke_check_cant_be_signed_off() {
+        let f = Fixture::new();
+        let e = f.evaluated(approvers(&["me"]), false);
+        f.release(&e.id, None).unwrap();
+        let (pending, e) = rest_on_smoke_check(&f.store, &e.agent, "1.0.0", &f.owner, &f.owner);
+
+        assert!(!is_waiting(&f.store, &e.agent, "1.0.0"));
+        let yes = own_answer("alice", &f.owner, &pending, &e, true, "ok").unwrap();
+        let err = answer(&f.store, &e.agent, "1.0.0", yes).unwrap_err();
+        assert!(format!("{err:#}").contains("smoke check: 2 runs per case"));
+        assert!(
+            f.store
+                .state(&e.agent)
+                .unwrap()
+                .unwrap()
+                .active_version
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn three_runs_meeting_a_rounded_two_of_three_gate_can_be_released() {
+        let f = Fixture::new();
+        let mut e = f.evaluated(
+            |v| {
+                v["evals"]["thresholds"] =
+                    json!({"pass_rate": 0.8, "requirement_pass_rate": 0.667});
+            },
+            false,
+        );
+        // Both candidates pass 2 of 3 for R1 and all of R2: 5 of 6 overall.
+        for run in &mut e.runs {
+            run.passed = run.case != "E1" || run.repetition != 1;
+        }
+        e.finish(&[], None);
+        assert_eq!(e.state, EvalState::Passed, "{:?}", e.gate);
+        assert_eq!(e.results[0].requirements["R1"], 2.0 / 3.0);
+        e.sign("alice", &f.owner);
+        f.store.save_evaluation(&e).unwrap();
+        assert_eq!(f.release(&e.id, None).unwrap().manifest.evaluation, e.id);
     }
 
     #[test]

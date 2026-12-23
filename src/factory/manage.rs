@@ -142,21 +142,24 @@ fn from_folder(
         .filter(|e| {
             e.agent == name
                 && e.build == build.hash
-                && e.state == EvalState::Passed
+                && matches!(e.state, EvalState::Passed | EvalState::Failed)
                 && e.canary.is_none()
                 && e.signer_id == me
                 && e.verify().is_ok()
         })
         .collect();
     reports.sort_by(|a, b| b.id.cmp(&a.id));
-    let report = reports.into_iter().next().ok_or_else(|| {
-        conflict(format!(
+    let Some(report) = reports.iter().find(|e| e.passed_for_release()) else {
+        if let Some(why) = reports.iter().find_map(Evaluation::smoke_check) {
+            return Err(conflict(why));
+        }
+        return Err(conflict(format!(
             "{} has no passed evaluation of build {} signed by you: {} and keep its report there",
             code::REPORTS,
             build.short_hash(),
             hint_as(owner, &format!("evaluate {name} --yes"))
-        ))
-    })?;
+        )));
+    };
     let git = |args: &[&str]| -> Result<String> {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -186,10 +189,10 @@ fn from_folder(
     }
     store.save_build(&build)?;
     if store.evaluation(&report.id)?.is_none() {
-        store.save_evaluation(&report)?;
+        store.save_evaluation(report)?;
     }
     code::copy_fixtures_from(&dir.join(code::FIXTURES), &store.fixtures_dir(name))?;
-    Ok((report.id, commit))
+    Ok((report.id.clone(), commit))
 }
 
 /// The owner signs off (or rejects) the release of `name` that waits for them.
@@ -1252,6 +1255,21 @@ mod tests {
         assert!(
             why.contains("has no passed evaluation of build"),
             "a canary's report: {why}"
+        );
+
+        let mut smoke = passed.clone();
+        smoke.repetitions = 2;
+        smoke.runs.retain(|r| r.repetition <= 2);
+        smoke.finish(&[], None);
+        smoke.sign("alice", &f.owner);
+        write(
+            &repo.join(code::REPORTS).join("smoke.json"),
+            &serde_json::to_value(&smoke).unwrap(),
+        );
+        let (_, why) = refused("fin-analyst");
+        assert!(
+            why.contains("2 runs per case") && why.contains("3 runs per case"),
+            "{why}"
         );
 
         write(

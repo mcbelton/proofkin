@@ -548,7 +548,7 @@ pub fn unfinished(store: &FactoryStore, name: &str, build: &str) -> Result<Optio
     Ok(store
         .evaluations(name)?
         .into_iter()
-        .find(|e| e.state == EvalState::Running && e.build == build))
+        .find(|e| e.state == EvalState::Running && e.canary.is_none() && e.build == build))
 }
 
 /// Gets unfinished `evaluation` ready to run again: its folder as it was if it is still

@@ -674,6 +674,9 @@ pub fn import(
         if report.id != m.evaluation || report.state != EvalState::Passed {
             return Err(unprocessable(format!("{what}: its report didn't pass")));
         }
+        if let Some(why) = report.smoke_check() {
+            return Err(conflict(format!("{what}: {why}")));
+        }
         if store.evaluation(&report.id)?.is_none() {
             store.save_evaluation(&report)?;
         }
@@ -752,8 +755,15 @@ pub fn import_state(store: &FactoryStore, name: &str, version: &str) -> ImportSt
     }
 }
 
+/// Whether version `v` of imported agent `state` has no release here yet, or only a request
+/// for one on a smoke check, which can't be signed off: a full evaluation here replaces it.
+pub(crate) fn unreleased(store: &FactoryStore, state: &AgentState, v: &ImportedVersion) -> bool {
+    !state.versions.contains(&v.version)
+        || release::waits_on_smoke_check(store, &state.name, &v.version)
+}
+
 /// The version of imported agent `name` an evaluation would evaluate: the newest one not
-/// released here yet, with its blueprint and build (from its bundle).
+/// released here yet ([`unreleased`]), with its blueprint and build (from its bundle).
 pub fn pending(store: &FactoryStore, name: &str) -> Result<Option<(String, Build)>> {
     let Some(state) = store.state(name)? else {
         return Ok(None);
@@ -764,7 +774,7 @@ pub fn pending(store: &FactoryStore, name: &str) -> Result<Option<(String, Build
     let Some(v) = origin
         .versions
         .iter()
-        .find(|v| !state.versions.contains(&v.version))
+        .find(|v| unreleased(store, &state, v))
     else {
         return Ok(None);
     };
@@ -796,10 +806,7 @@ pub fn to_evaluate(store: &FactoryStore, name: &str) -> Result<Option<(String, B
             && state.versions.contains(&v.version)
             && release::load(store, name, &v.version).is_ok_and(|r| {
                 !evaluations.iter().any(|e| {
-                    e.build == v.build
-                        && e.id != r.manifest.evaluation
-                        && e.state == EvalState::Passed
-                        && e.canary.is_none()
+                    e.build == v.build && e.id != r.manifest.evaluation && e.passed_for_release()
                 })
             })
     }) else {
@@ -815,15 +822,15 @@ pub fn to_evaluate(store: &FactoryStore, name: &str) -> Result<Option<(String, B
 }
 
 /// After evaluation `e` ended: if it passed for exactly the build of a version of an
-/// imported agent not released here yet, that version becomes active through a local
-/// release (signed with `key`; it may wait for its owner's sign-off). Returns it.
+/// imported agent not released here yet ([`unreleased`]), that version becomes active
+/// through a local release (signed with `key`; it may wait for its owner's sign-off). Returns it.
 pub fn after_evaluation(
     store: &FactoryStore,
     owner: &str,
     key: &iroh::SecretKey,
     e: &Evaluation,
 ) -> Result<Option<Release>> {
-    if e.state != EvalState::Passed || e.canary.is_some() {
+    if !e.passed_for_release() {
         return Ok(None);
     }
     let Some(state) = store.state(&e.agent)? else {
@@ -833,7 +840,7 @@ pub fn after_evaluation(
         .imported
         .as_ref()
         .and_then(|o| o.versions.iter().find(|v| v.build == e.build))
-        .filter(|v| !state.versions.contains(&v.version))
+        .filter(|v| unreleased(store, &state, v))
         .cloned()
     else {
         return Ok(None);
@@ -1401,6 +1408,74 @@ mod tests {
             state.history
         );
         assert!(state.imported.unwrap().versions[0].accepted_report);
+    }
+
+    /// An import accepted on its publisher's smoke check by an older version, and still
+    /// waiting for sign-off: that is never approved, but a full evaluation here replaces it.
+    #[test]
+    fn a_full_evaluation_replaces_an_imports_request_on_its_publishers_smoke_check() {
+        let (f, sent, mut ask) = offered();
+        ask.accept_publisher_report = true;
+        let here = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(here.path().join("factory"));
+        let (key, worker) = (SecretKey::generate(), SecretKey::generate());
+        let (name, version) = ("fin-analyst", "1.0.0");
+        import(&store, "bob", &key, sent, &ask).unwrap();
+        let (stuck, smoke) =
+            release::tests::rest_on_smoke_check(&store, name, version, &f.owner, &key);
+        store.save_evaluation(&smoke).unwrap();
+
+        let approve = |r: &Release, e: &Evaluation| {
+            let yes = release::own_answer("bob", &key, r, e, true, "ok").unwrap();
+            release::answer(&store, name, version, yes)
+        };
+        let (kind, why) = refusal(approve(&stuck, &smoke).unwrap_err());
+        assert_eq!(kind, Some(RefusalKind::Conflict));
+        assert!(why.contains("smoke check: 2 runs per case"), "{why}");
+        let to_run = || to_evaluate(&store, name).unwrap().map(|(v, b)| (v, b.hash));
+        let build = stuck.manifest.build.clone();
+        assert_eq!(to_run(), Some((version.to_owned(), build.clone())));
+        // Stopped while it was being replaced, it is still offered.
+        let dir = store.release_dir(name, version);
+        let aside = store.replaced_dir(name, version);
+        crate::factory::store::rename_dir(&dir, &aside).unwrap();
+        assert_eq!(to_run(), Some((version.to_owned(), build.clone())));
+        crate::factory::store::rename_dir(&aside, &dir).unwrap();
+        // A damaged one isn't replaced: it is left as it is.
+        let agent = dir.join(release::FILES_DIR).join("agent.md");
+        let text = std::fs::read(&agent).unwrap();
+        std::fs::write(&agent, "changed").unwrap();
+        assert_eq!(to_run(), None);
+        std::fs::write(&agent, text).unwrap();
+
+        let failed = evaluated_here(&store, &build, &key, &worker, 1, true);
+        assert!(
+            after_evaluation(&store, "bob", &key, &failed)
+                .unwrap()
+                .is_none()
+        );
+        let passed = evaluated_here(&store, &build, &key, &worker, 2, false);
+        let local = after_evaluation(&store, "bob", &key, &passed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.manifest.version, version);
+        assert_eq!(local.manifest.evaluation, passed.id);
+        assert_eq!(local.manifest.change_why, "its first release");
+        assert_eq!(local.state, ReleaseState::PendingApproval);
+        assert_eq!(
+            release::load(&store, name, version)
+                .unwrap()
+                .manifest_sha256,
+            local.manifest_sha256
+        );
+        assert!(!aside.exists());
+        assert_eq!(store.state(name).unwrap().unwrap().versions, [version]);
+        assert_eq!(to_run(), None, "it rests on its evaluation here now");
+
+        // An answer to the old request isn't one to this.
+        approve(&stuck, &smoke).unwrap_err();
+        approve(&local, &passed).unwrap();
+        assert_eq!(import_state(&store, name, version), ImportState::Active);
     }
 
     /// alice's fin-analyst 1.0.0, published to bob: its bundle, and bob's ask for it.

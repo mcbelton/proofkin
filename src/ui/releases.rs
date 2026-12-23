@@ -51,12 +51,13 @@ pub(super) fn known(store: &FactoryStore, name: &str) -> Result<(), ApiError> {
 
 /// A release as the contract shows it, with what the page shows of it (and the folders its
 /// deployments work in unless they're told others).
-pub(super) fn release_view(store: &FactoryStore, r: &Release) -> Value {
+pub(super) fn release_view(store: &FactoryStore, r: &Release) -> Result<Value, ApiError> {
     let m = &r.manifest;
+    let report = release::report_of(store, &m.agent, &m.version).map_err(internal)?;
     let folders = release::blueprint_of(store, &m.agent, &m.version)
         .map(|bp| bp.deploy.folders)
         .unwrap_or_default();
-    json!({
+    Ok(json!({
         "agent": m.agent,
         "version": m.version,
         "build": m.build,
@@ -77,6 +78,8 @@ pub(super) fn release_view(store: &FactoryStore, r: &Release) -> Value {
         "decided": r.decided,
         "title": m.title,
         "evaluation": m.evaluation,
+        "repetitions": report.repetitions,
+        "eval_summary": release::eval_summary(&report),
         "change": m.change,
         "change_why": m.change_why,
         "previous": m.previous,
@@ -87,7 +90,7 @@ pub(super) fn release_view(store: &FactoryStore, r: &Release) -> Value {
         "origin": m.origin,
         "files": m.files,
         "folders": folders,
-    })
+    }))
 }
 
 /// A deployment as the contract shows it, with whether its worker runs here.
@@ -198,7 +201,7 @@ pub(super) async fn request_release(
         },
     );
     s.send(json!({ "type": "factory", "agent": name }));
-    Ok((StatusCode::ACCEPTED, Json(release_view(&store, &made))))
+    Ok((StatusCode::ACCEPTED, Json(release_view(&store, &made)?)))
 }
 
 pub(super) async fn get_release(
@@ -208,12 +211,9 @@ pub(super) async fn get_release(
     let store = FactoryStore::of(&s.info.profile);
     known(&store, &name)?;
     let found = release::load(&store, &name, &version).map_err(refused)?;
-    let mut view = release_view(&store, &found);
+    let mut view = release_view(&store, &found)?;
     if let Some(previous) = found.manifest.previous.as_deref() {
         view["diff"] = json!(release::diff(&store, &name, previous, &version).unwrap_or_default());
-    }
-    if let Ok(report) = release::report_of(&store, &name, &version) {
-        view["eval_summary"] = json!(release::eval_summary(&report));
     }
     Ok(Json(view))
 }

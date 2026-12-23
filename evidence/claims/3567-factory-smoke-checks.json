@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-SMOKE-CHECKS",
+      "area": "agent-factory",
+      "claim": "A release needs at least as many runs per case and candidate as its requirement gate names (#3567). With a 2 of 3 gate, even a perfect one-run smoke check cannot be released. Evaluate warns before it runs, the report and Overview show what actually ran, and Releases explains the refusal and shows the runs per case of eligible evaluations.",
+      "tests": [
+        "lib::factory::report::the_minimum_is_per_case_and_candidate_and_follows_the_requirement_gate",
+        "lib::factory::release::a_smoke_check_cant_be_released_even_if_every_run_passed",
+        "lib::factory::release::a_pending_release_from_an_old_smoke_check_cant_be_signed_off",
+        "lib::factory::release::three_runs_meeting_a_rounded_two_of_three_gate_can_be_released",
+        "lib::factory::manage::an_agent_kept_as_code_is_released_from_its_folders_commit_and_signed_report",
+        "lib::factory::code::a_passed_verified_report_of_the_folders_build_proves_it",
+        "lib::factory::reuse::an_import_fits_but_needs_local_evaluation_or_approval_and_is_never_picked",
+        "lib::factory::improve::a_comparison_counts_the_releases_model_by_its_gate_and_no_cancelled_baseline",
+        "evaluation::an_evaluation_goes_on_after_its_agent_restarts_and_runs_no_case_twice",
+        "factory_api::owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_ui",
+        "ui::the_factory_list_opens_each_agent_with_one_button_and_says_what_needs_attention",
+        "ui::the_deploy_form_says_why_it_cant_deploy_before_it_sends"
+      ]
+    },
+    {
+      "id": "FACTORY-FIT-AND-JSON",
+      "area": "agent-factory",
+      "claim": "Find and New agent show the percentage of needs covered, without credit for purpose-only matches. After a JSON parse error, Configure focuses the invalid field and links it to the error until the JSON parses (#3570).",
+      "tests": [
+        "ui::factory_find_and_new_agent_offer_the_agents_that_fit_before_a_duplicate",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast"
+      ]
+    }
+  ]
+}

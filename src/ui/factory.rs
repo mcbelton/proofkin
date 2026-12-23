@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, Shared, bad_request, internal};
 use crate::agent::MAX_CONCURRENT_TASKS;
 use crate::factory::blueprint::{Catalog, Problem, from_value, has_errors, name_problem};
-use crate::factory::report::{EvalState, Evaluation};
+use crate::factory::report::{EvalState, Evaluation, Thresholds};
 use crate::factory::routing::Route;
 use crate::factory::runner::{self, Judges, Request, Runner};
 use crate::factory::store::{
@@ -704,9 +704,11 @@ pub(super) fn checked(
 
 /// An evaluation in a line, for lists.
 fn evaluation_brief(e: &Evaluation, running: bool) -> Value {
+    let e = e.for_display();
     json!({
         "id": e.id,
         "build": e.build,
+        "repetitions": e.repetitions,
         "state": e.state,
         "running": running && e.state == EvalState::Running,
         "started": e.started,
@@ -795,10 +797,10 @@ fn agent_json(
             .map(|(version, found)| match found {
                 Ok(r) => super::releases::release_view(store, r),
                 Err(e) => {
-                    json!({ "version": version, "state": "broken", "error": format!("{e:#}") })
+                    Ok(json!({ "version": version, "state": "broken", "error": format!("{e:#}") }))
                 }
             })
-            .collect()
+            .collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
@@ -1040,7 +1042,7 @@ pub(super) fn evaluate(
         )));
     }
     let peer = eval_peer(s);
-    let planned = runner::plan(
+    let mut planned = runner::plan(
         &profile,
         name,
         &body.candidates,
@@ -1054,6 +1056,23 @@ pub(super) fn evaluate(
             bad_request(refused.message)
         }
     })?;
+    // A stopped CLI evaluation resumes its original journal. Don't confirm a
+    // different number of runs from the one the owner chose and estimated.
+    let lock = body
+        .confirm
+        .then(|| store.lock_evaluation())
+        .transpose()
+        .map_err(|e| conflict(format!("{e:#}")))?;
+    let resumable = runner::unfinished(&store, name, &planned.build.hash).map_err(internal)?;
+    if let Some(e) = &resumable {
+        if e.repetitions != planned.repetitions {
+            return Err(conflict(format!(
+                "Evaluation {} stopped before it ended. Set Runs per case to {} to resume it.",
+                e.id, e.repetitions
+            )));
+        }
+        planned.candidates.clone_from(&e.candidates);
+    }
     let slots = peer
         .as_ref()
         .and_then(|p| p.load)
@@ -1068,6 +1087,9 @@ pub(super) fn evaluate(
     );
     if !body.confirm {
         let mut value = json!(estimate);
+        if let Some(why) = Thresholds::of(&planned.blueprint).smoke_check(planned.repetitions) {
+            value["smoke_check"] = json!(why);
+        }
         value["build"] = json!(planned.build.hash);
         value["candidate_routes"] = json!(planned.candidates);
         value["left_out"] = planned
@@ -1082,9 +1104,6 @@ pub(super) fn evaluate(
         conflict("this agent can't run your evaluation worker (a digital worker can't own workers)")
     })?;
     let work = super::new_work(&s.agent, crate::agent::WorkKind::Task)?;
-    let lock = store
-        .lock_evaluation()
-        .map_err(|e| conflict(format!("{e:#}")))?;
     let mut providers: Vec<Provider> = planned.candidates.iter().map(|c| c.provider).collect();
     providers.sort();
     providers.dedup();
@@ -1095,7 +1114,6 @@ pub(super) fn evaluate(
         s.broadcast_peers();
     }
     let folders = profile.shares().map_err(internal)?;
-    let resumable = runner::unfinished(&store, name, &planned.build.hash).map_err(internal)?;
     let evaluation = match resumable {
         Some(e) => e,
         None => runner::journal(
@@ -1280,11 +1298,12 @@ fn evaluation_status(value: &mut Value, e: &Evaluation) {
 }
 
 pub(super) fn evaluation_event(s: &Shared, e: &Evaluation) {
+    let e = e.for_display();
     let mut event = json!({
         "type": "factory", "agent": e.agent, "evaluation": e.id, "state": e.state,
-        "done": e.done(), "total": e.runs.len(),
+        "done": e.done(), "total": e.runs.len(), "repetitions": e.repetitions,
     });
-    evaluation_status(&mut event, e);
+    evaluation_status(&mut event, &e);
     s.send(event);
 }
 
@@ -1292,7 +1311,8 @@ pub(super) fn evaluation_event(s: &Shared, e: &Evaluation) {
 /// its runs' tasks and evidence, passing runs' outputs: `proofkin factory report ID --json`
 /// has the signed record), with its progress and, once ended, whether it verifies.
 pub(super) fn view(e: &Evaluation, running: bool) -> Value {
-    let mut value = serde_json::to_value(e).unwrap_or(Value::Null);
+    let shown = e.for_display();
+    let mut value = serde_json::to_value(&*shown).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
         object.remove("seeds");
         object.remove("signature");
@@ -1314,7 +1334,7 @@ pub(super) fn view(e: &Evaluation, running: bool) -> Value {
     value["running"] = json!(running && e.state == EvalState::Running);
     value["name"] = json!(e.agent);
     if running || e.state != EvalState::Running {
-        evaluation_status(&mut value, e);
+        evaluation_status(&mut value, &shown);
     }
     if e.state != EvalState::Running {
         value["verified"] = json!(e.verify().is_ok());
