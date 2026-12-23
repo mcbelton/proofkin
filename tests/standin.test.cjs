@@ -187,6 +187,16 @@ async function confirming(button, yes, title) {
   await done;
 }
 
+async function discardChanges() {
+  const confirm = $("#confirm-dialog");
+  assert.ok(confirm.open && $("#standin-dialog").open, "it asks before closing");
+  assert.equal($("#confirm-h").textContent, "Discard your changes?");
+  assert.equal(document.activeElement, $("#confirm-cancel"));
+  confirm.returnValue = "ok";
+  confirm.close();
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
 const lastToast = () => toasts.at(-1);
 
 /// The messages Messages lists, as it shows them: each one's ID.
@@ -793,6 +803,7 @@ async function tryPlaceCases() {
 
   assert.deepEqual(toasts, []);
   await fire(document.activeElement, "keydown", { key: "Escape" });
+  await discardChanges();
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, $("#standin-try-open"));
 }
@@ -1159,6 +1170,24 @@ async function digestCases() {
   assert.equal($("#standin-source-add").textContent, "Add search");
   assert.equal($("#standin-source-query").value, gap.subject);
   assert.equal(document.activeElement, $("#standin-source-query"));
+  // Where to look or Refresh it each week changed alone is an edit; as they were, neither is.
+  const from = $("#standin-source-from");
+  const weekly = $("#standin-source-weekly");
+  for (const [field, change, revert] of [
+    [from, () => { from.value = "email"; }, () => { from.value = "all"; }],
+    [weekly, () => { weekly.checked = true; }, () => { weekly.checked = false; }],
+  ]) {
+    field.focus();
+    change();
+    await fire(field, "input");
+    for (const button of ["#standin-topic-cancel", "#standin-close"]) {
+      await confirming($(button), false, "Discard your changes?");
+      assert.ok(dialog.open, `${field.id}: ${button} asks first`);
+      assert.equal(document.activeElement, field);
+    }
+    revert();
+    await fire(field, "input");
+  }
   await fire($("#standin-close"), "click");
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, sourceButton());
@@ -1999,6 +2028,8 @@ async function listeningCases() {
   assert.equal(document.activeElement, $('button[aria-label="Remove mention name Belton"]'));
   assert.equal(textOf("#standin-mention-status"), "BA removed: save changes to stop counting it.");
   assert.equal(textOf("#standin-listening-unsaved"), "Unsaved changes on this tab");
+  await confirming($("#standin-close"), false, "Discard your changes?");
+  assert.ok(dialog.open, "removing a chip without typing still needs saving");
   await type("#standin-mention-names", "belton, Bel A");
   sent = requests.length;
   await fire($("#standin-mention-add"), "click");
@@ -2038,10 +2069,10 @@ async function listeningCases() {
   shown = textOf("#standin");
   assert.ok(shown.includes(`It read, last first: Design review, ${stamp(read[0].at_ms)};`), shown);
 
-  // Cancel drops what wasn't saved: the dialog opens again on what is.
+  // Cancel asks before dropping what wasn't saved: the dialog opens again on what is.
   await choose(modeOf("Design review"), "off");
   await type("#standin-chats-0-brief", "Not saved");
-  await fire($("#standin-listening-cancel"), "click");
+  await confirming($("#standin-listening-cancel"), true, "Discard your changes?");
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, $("#standin-open"));
   await fire($("#standin-open"), "click");
@@ -3406,8 +3437,8 @@ async function sourcesCases() {
   assert.equal(document.activeElement, $("#standin-source-add"));
   assert.equal((await sourcesOf()).length, 20);
 
-  // Cancel goes back to adding a topic.
-  await fire($("#standin-topic-cancel"), "click");
+  // Discarding the edits with the topic's Cancel goes back to adding a topic.
+  await confirming($("#standin-topic-cancel"), true, "Discard your changes?");
   assert.ok(!$("#standin-sources-new").hidden && $("#standin-sources-body").hidden);
 }
 
@@ -3713,8 +3744,9 @@ async function accessibilityCases() {
   for (const id of [`${chatId}-topics`, `${chatId}-off-subject`, `${chatId}-brief`]) $(`${id}-error`).textContent = "the server's words";
   audit(dialog);
 
-  // Escape closes the dialog, and focus goes back to the button that opened it.
+  // Escape asks about the changes on the other tabs before returning to the opener.
   await key("Escape");
+  await discardChanges();
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, $("#standin-open"));
 
@@ -4260,6 +4292,7 @@ async function theKnowledgeFieldOffersAnImportNamedForTheTopicWhenNoneFits() {
   // With no topic in the knowledge base, it says so, and offers the same.
   assert.equal((await raw("DELETE", "/api/kb/payments-release")).status, 200);
   await fire(document.activeElement, "keydown", { key: "Escape" });
+  await discardChanges();
   assert.ok(!dialog.open);
   await openTopics();
   assert.deepEqual(knowledgeOffered(), []);

@@ -74,9 +74,10 @@
 // dialogs:  the confirm dialog (#2565) is an alertdialog with no title or button words of its
 //   own, and a confirmation without its own title or action label throws; an irreversible one
 //   starts on Cancel, any other on its action. A form dialog changed since it opened asks
-//   "Discard …?" before Escape or its Cancel closes it: Keep editing (focused) goes back to the
-//   field, Discard closes it; unchanged, or a dialog that isn't a form, it closes at once. The
-//   tiers (#2672): what can be undone asks nothing; what can't, or leads to a merge, asks.
+//   "Discard …?" before Escape, Cancel or Close, including for forms in tab panels (#3564):
+//   Keep editing (focused) goes back to the field, Discard closes it; unchanged, or with no
+//   form, it closes at once. The tiers (#2672): what can be undone asks nothing; what can't,
+//   or leads to a merge, asks.
 // devices:  Remote access › Signed-in devices (#2622), read as Remote access opens: each device the
 //   agent lists, with its name, how it signed in and when it was first and last seen, "This
 //   device" marked and without a Revoke; Revoke on another asks first (on Cancel, naming it),
@@ -2345,6 +2346,19 @@ async function lessonsRepairCases() {
   await fire(picker, "keydown", { key: "Escape" });
   assert.ok(!picker.open, "Escape closes it");
   assert.equal(document.activeElement, address());
+  // Picking another worker isn't an edit to discard: both still close it at once.
+  for (const dismiss of [
+    () => fire($("#lessons-repair-cancel"), "click"),
+    () => fire(document.activeElement, "keydown", { key: "Escape" }),
+  ]) {
+    await fire(address(), "click");
+    for (const r of radios()) r.checked = r.value === "devbox";
+    radios()[1].focus();
+    await fire(radios()[1], "input");
+    await dismiss();
+    assert.ok(!picker.open && !$("#confirm-dialog").open, "a picked worker closes without asking");
+    assert.equal(document.activeElement, address());
+  }
 
   // A worker of yours starts a round at once, "Starting…" meanwhile; started, the picker closes
   // and the row follows the round as an automatic one, without Address now….
@@ -2806,6 +2820,13 @@ async function dialogsCases() {
   assert.equal(name.value, "office");
   assert.equal(document.activeElement, name);
 
+  const ticket = $("#add-ticket");
+  ticket.focus();
+  await fire(ticket, "keydown", { key: "Escape" });
+  await fire(no, "keydown", { key: "Escape" });
+  assert.ok(add.open && !confirm.open, "Escape cancels only the confirmation");
+  assert.equal(document.activeElement, ticket, "Escape returns to the field the owner left");
+
   // Its Cancel asks too, naming what the dialog's data-discard says; Keep editing goes back to
   // the field last changed.
   add.dataset.discard = "the new peer";
@@ -2867,14 +2888,121 @@ async function dialogsCases() {
   assert.ok(note.open && !confirm.open, "sent, a backdrop click keeps it open");
   await fire(close, "click");
   assert.ok(!note.open && !confirm.open, "sent, it closes at once");
+  // Like Connect a repository: the second stage shows its error outside the original form.
+  note.showModal();
+  await fire(text, "input");
+  await fire(form, "submit");
+  form.hidden = true;
+  note.append(error);
+  error.textContent = "the next stage failed";
+  await fire(note, "keydown", { key: "Escape" });
+  assert.ok(note.open && confirm.open, "a later stage's error is still guarded");
+  confirmWith(true);
+  await tick();
+  assert.ok(!note.open && !confirm.open);
   note.remove();
 
-  // A dialog whose content isn't a form (the stand-in's tabs save each part on their own)
-  // closes on Escape at once, changed or not.
+  // Without a form, input doesn't make Escape ask.
+  const history = $("#settings-history-dialog");
+  history.showModal();
+  await fire(history, "input");
+  await fire(history, "keydown", { key: "Escape" });
+  assert.ok(!history.open && !confirm.open);
+
+  // Stand-in saves its tab panels independently. Close is outside all the forms.
   const standin = $("#standin-dialog");
-  standin.showModal();
-  await fire(standin, "input");
-  await fire(standin, "keydown", { key: "Escape" });
+  const message = $("#standin-away-message");
+  const topic = $("#standin-topic-name");
+  const escape = () => fire(document.activeElement, "keydown", { key: "Escape" });
+  const clickClose = () => {
+    $("#standin-close").focus();
+    return fire($("#standin-close"), "click");
+  };
+  history.showModal();
+  for (const [tab, field, dismiss] of [
+    ["general", message, escape], ["general", message, clickClose],
+    ["topics", topic, escape], ["topics", topic, clickClose],
+  ]) {
+    const open = async () => {
+      await fire($("#standin-open"), "click");
+      await fire($(`#standin-tab-${tab}`), "click");
+      assert.ok(standin.open && shown(field));
+      field.focus();
+    };
+    await open();
+    await dismiss();
+    assert.ok(!standin.open && !confirm.open, `${tab}: unchanged, closes at once`);
+
+    await open();
+    field.value = "away";
+    await fire(field, "input");
+    await dismiss();
+    assert.ok(standin.open && confirm.open, `${tab}: asks first`);
+    assert.equal(words($("#confirm-h")), "Discard your changes?");
+    assert.equal(words(ok), "Discard");
+    assert.equal(words(no), "Keep editing");
+    assert.equal(document.activeElement, no);
+    await fire(no, "click");
+    assert.ok(standin.open && !confirm.open);
+    assert.equal(document.activeElement, field);
+    assert.equal(field.value, "away");
+    await dismiss();
+    confirmWith(true);
+    await tick();
+    assert.ok(!standin.open && !confirm.open, `${tab}: Discard closes`);
+    assert.ok(history.open, "Discard leaves the underlying dialog open");
+  }
+  history.close();
+
+  await fire($("#standin-open"), "click");
+  const original = message.value;
+  message.value = "away";
+  await fire(message, "input");
+  await fire($("#standin-tab-topics"), "click");
+  await fire($("#standin-topic-cancel"), "click");
+  assert.ok(standin.open && !confirm.open, "an unchanged topic's Cancel leaves General alone");
+  await fire(standin, "cancel", { target: $("#standin-source-file") });
+  assert.ok(standin.open && !confirm.open, "cancelling a file picker isn't a dialog dismissal");
+  await fire(standin, "cancel");
+  assert.ok(standin.open && confirm.open, "the browser's close request asks about General");
+  await escape();
+  assert.ok(standin.open && !confirm.open && shown(message));
+  assert.equal(document.activeElement, message);
+  message.value = original;
+  await fire(message, "input");
+  await clickClose();
+  assert.ok(!standin.open && !confirm.open, "reverting to the saved value leaves nothing to discard");
+
+  await fire($("#standin-open"), "click");
+  await fire($("#standin-tab-topics"), "click");
+  topic.value = "payments";
+  await fire(topic, "input");
+  await fire($("#standin-tab-general"), "click");
+  $("#standin-retention").value = "7d";
+  await fire($("#standin-retention"), "input");
+  await fire($("#standin-general-form"), "submit");
+  await clickClose();
+  confirmWith(false);
+  await tick();
+  assert.ok(shown(topic), "Keep editing returns to the unsaved tab");
+  assert.equal(document.activeElement, topic);
+  await fire($("#standin-topic-cancel"), "click");
+  confirmWith(true);
+  await tick();
+  assert.ok(standin.open && !topic.value, "the topic's Cancel resets only its form");
+  await clickClose();
+  assert.ok(!standin.open && !confirm.open, "nothing is left to discard");
+
+  await fire($("#standin-open"), "click");
+  message.value = "away";
+  await fire(message, "input");
+  await clickClose();
+  standin.close();
+  await fire($("#standin-open"), "click");
+  confirmWith(true);
+  await tick();
+  assert.ok(standin.open && !confirm.open, "a late Discard cannot close a new opening");
+  await clickClose();
   assert.ok(!standin.open && !confirm.open);
 }
 

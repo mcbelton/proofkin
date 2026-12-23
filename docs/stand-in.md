@@ -1920,7 +1920,10 @@ and its fields, two to a row where the dialog is wide:
 Each tab still saves on its own, what it saved before. The footer of General, Where it listens
 and Who and limits, with **Cancel** and **Save changes**, stays in view as the tab scrolls, and
 says *Unsaved changes on this tab* while the tab has changes it hasn't saved; the topic form's
-footer says *Unsaved changes to this topic*.
+footer says *Unsaved changes to this topic*. With unsaved edits on any tab, **Close** or
+Escape asks **Discard your changes?** **Keep editing** has focus and takes you back to
+the field. **Discard** closes the dialog. Saving one tab leaves edits on the others alone.
+The topic form's **Cancel** asks only about edits to that topic and resets just that form.
 
 #### The General tab's pickers
 
@@ -2147,7 +2150,7 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   nothing changed. A refused setting shows next to its field in the server's words (a place's
   topics, off-subject setting, brief, thresholds or status next to that field; another error in a
   listed chat, team or channel under the form), keeping what was typed and saving nothing.
-  **Cancel** drops what wasn't saved.
+  **Cancel** asks before dropping unsaved changes.
 - **Add a chat, team or channel**, a section of its own that folds (open when the dialog opens
   with no place listed, folded otherwise), searches the owner's group and meeting chats, or
   their teams

@@ -354,6 +354,10 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       await fire($("#fcfg-add-cand"), "click");
       const row = $("#fcfg-cands").children.at(-1);
       focusIs(row.querySelector("select"));
+      await key("Escape");
+      assert.ok(dialog.open && $("#confirm-dialog").open, "adding a row without typing is still an edit");
+      await fire($("#confirm-cancel"), "click");
+      focusIs(row.querySelector("select"));
       await fire(row.querySelector("button"), "click");
       focusIs($("#fcfg-cands select"));
       const formMode = $('#factory-edit-mode [data-mode=form]');
@@ -418,7 +422,33 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   focusIs($("#ftab-share"));
 
   await F.loadFactory(); // The original opener is now a new node in the same row.
+  await key("Home");
+  await key("ArrowRight");
+  focusIs($("#ftab-blueprint"));
+  const title = $("#fcfg-title");
+  title.focus();
+  title.value = "Revised title";
+  await fire(title, "input");
+  await fire($('#factory-edit-mode [data-mode=json]'), "click");
   await key("Escape");
+  assert.ok(dialog.open && $("#confirm-dialog").open, "Configure's dynamically built form is guarded");
+  focusIs($("#confirm-cancel"));
+  await fire($("#confirm-cancel"), "click");
+  assert.ok(!$("#factory-form-box").hidden, "Keep editing reveals the field even after switching modes");
+  focusIs(title);
+  assert.equal(title.value, "Revised title");
+  await fire($('#factory-edit-mode [data-mode=json]'), "click");
+  const json = $("#factory-json");
+  json.value = "{}";
+  await fire(json, "input");
+  await fire($("#factory-agent-close"), "click");
+  focusIs($("#confirm-cancel"));
+  await fire($("#confirm-cancel"), "click");
+  focusIs(json);
+  await key("Escape");
+  $("#confirm-dialog").returnValue = "ok";
+  $("#confirm-dialog").close();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.ok(!dialog.open);
   const redrawn = $("#factory-list button");
   assert.notEqual(redrawn, opener);

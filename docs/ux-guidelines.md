@@ -427,14 +427,15 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   this, read from the scripts' text: a label with no object ("Turn off", "Undo it") fails.
   Its contract (an `alertdialog`, where focus starts, no generic words) is under
   [Dialogs](#dialogs).
-- **Leaving a changed form dialog:** `guardDialog()` guards every dialog. A dialog whose
-  content is a form, and whose fields changed since it opened or since its form was last
-  sent, or whose send failed (a `.form-error` says why), asks before Escape or its
+- **Leaving a changed form dialog:** `guardDialog()` guards every dialog. If any form,
+  including one in another tab, changed since opening or its last submission, or its
+  submission failed (a `.form-error` says why), the dialog asks before Escape or its
   Cancel or ✕ Close button (`#<name>-cancel`, `#<name>-close`) throws the changes away:
   "Discard <what>?" (the dialog's `data-discard`, else "your changes"), with **Keep
   editing**, which has the focus and goes back to the field, and **Discard**. Unchanged,
   or sent and staying open to show the result, it closes at once. A backdrop click never
-  closes it once something was typed. The plan
+  closes it once something was typed. A dialog that only picks what an action runs on
+  (Address now's worker picker) has `data-no-discard-guard` and never asks. The plan
   editor isn't a form dialog: closing it keeps its text in the composer. The UX check's
   `dialogs` project opens each form dialog and checks both ways.
 - **Settings switches:** an on/off setting is a `<button role="switch">` with
@@ -879,12 +880,13 @@ risk is a queue that hides what matters or looks emptier than it is.
   Cancel; its first focus is inside it and returns to its opener when it closes. At most
   `100vw - 32px` wide and `100vh - 64px` tall, with the body scrolling and the actions in
   view (see [Layout](#layout)).
-- **A form dialog never discards edits silently.** Escape or Cancel on a dialog whose form
+- **A form dialog never discards edits silently.** Escape, Close or Cancel on a dialog whose form
   has **changed** asks "Discard …?" ("Discard this schedule?") with **Keep editing**
   focused, and **Discard** beside it. A dialog with **no changes** closes at once, with no
   question. `guardDialog()` does this for every dialog, so no dialog writes its own, except a
   long form that keeps what was typed when it closes (New from an idea's `askToClose`, see
-  principle 4), which loses nothing. A
+  principle 4), which loses nothing. An action's picker (`data-no-discard-guard`) has no
+  edits to lose, so it never asks. A
   backdrop click closes a dialog with no changes only, and never throws away typing. What
   counts as a change is what the owner typed or chose, not what the page filled in. Why: an
   Escape meant for a menu must not throw away a paragraph. The browser's `beforeunload`

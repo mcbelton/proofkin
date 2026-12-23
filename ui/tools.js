@@ -18,6 +18,8 @@ const tools = {
   /** Plugins whose contents are expanded. */
   open: new Set(),
   built: false,
+  /** Whether the Skills form was typed in since its text was last loaded or emptied. */
+  skillTyped: false,
   /** Its lists have loaded once. */
   loaded: false,
   /** The offer form's fields. */
@@ -983,6 +985,7 @@ function buildSkillsPanel() {
         save.textContent = skillSaveLabel();
       }
     },
+    oninput: () => { tools.skillTyped = true; },
   },
   editing,
   el("div", { class: "form-actions start" }, el("label", { class: "btn small file-btn" }, "Load a SKILL.md or Markdown file…", file)),
@@ -990,6 +993,8 @@ function buildSkillsPanel() {
   instructions,
   error,
   el("div", { class: "form-actions" }, cancel, save));
+  // Undefined leaves it to guardDialog, which knows what was typed since the dialog opened.
+  form.hasUnsavedChanges = () => (tools.skillTyped ? undefined : false);
   $("#panel-skills").replaceChildren(
     el("section", { class: "tool-section" },
       heading,
@@ -1060,6 +1065,7 @@ function skillSaveLabel() {
 function drawSkillEdit() {
   const f = tools.skillForm;
   const edit = tools.skillEdit;
+  tools.skillTyped = false;
   f.name.readOnly = Boolean(edit);
   f.cancel.hidden = !edit;
   f.editing.hidden = !edit;

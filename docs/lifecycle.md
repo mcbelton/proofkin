@@ -485,7 +485,9 @@ An agent's dialog has:
 - **Configure**: its blueprint as a form (title, purpose, requirements, instructions,
   skills, access, MCP servers and tools, checks, Microsoft 365 sources, delegation, models,
   memory, budgets, deploy folders and approvers), with choices from what you have; **JSON**
-  edits all of it, its eval suite too. Both are checked as you save.
+  edits all of it, its eval suite too. Both are checked as you save. With unsaved edits,
+  Escape or **Close** asks before discarding them. **Keep editing** returns to the
+  form or JSON editor where you made the change.
 - **Evaluate** (the estimate first, then live progress; once it ends, what it recommends or
   why it failed, until you start another, with **Open in Evaluations**) and **Evaluations**
   (the gate, each model's results and the failing runs, each with the expectation it
