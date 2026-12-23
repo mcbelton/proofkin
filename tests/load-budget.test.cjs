@@ -136,10 +136,18 @@ async function firstCardReads(first) {
   budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
     1, 265_000, ["/api/state"]);
   assert.ok($("#task-list [data-key]"), "scrolling to Tasks draws its cards");
-  // Just after midnight every finished task is in the folded group for older ones.
+  // Just after midnight all done tasks may be in the group that starts collapsed (#3184).
+  from = requests.length;
+  const earlier = $('#task-list [data-group-toggle="ended-earlier"]');
+  if (!$("#task-list .task.done .task-details") && earlier?.getAttribute("aria-expanded") === "false") {
+    earlier.click();
+  }
+  // A standalone task may also be past the first page of its group.
   const done = vm.runInContext("state.tasks", context).findLast((t) => t.plan == null && t.status === "done");
   const card = context.taskGroupsReveal(`task:${done.id}`);
-  assert.ok(card?.matches(".task.done") && card.querySelector(".task-details"));
+  await idle();
+  assert.deepEqual(requests.slice(from).map(endpoint), [], "revealing a done task reads nothing more");
+  assert.ok(card?.matches(".task.done") && card.querySelector(".task-details"), "a done task's card shows its details");
 
   from = requests.length;
   await scrollToCard($("#runs-h").closest("section"));
