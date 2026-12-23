@@ -449,12 +449,17 @@ function standinShowError(form, err, formError, fields = null) {
     $(formError).textContent = err.message;
     return;
   }
-  $(`#${id}-error`).textContent = err.message;
+  standinMarkError(target, err.message).focus();
+}
+
+/// Marks a field and returns the control to focus once all its form's errors are shown.
+function standinMarkError(target, message) {
+  $(`#${target.id}-error`).textContent = message;
   const group = target.localName === "fieldset";
   // A group's search box (the skills') isn't what is wrong.
   const controls = group ? target.querySelectorAll('input:not([type="search"]), textarea') : [target];
   for (const c of controls) c.setAttribute("aria-invalid", "true");
-  (group ? target.querySelector("input:checked") ?? controls[0] ?? target : target).focus();
+  return group ? target.querySelector("input:checked") ?? controls[0] ?? target : target;
 }
 
 /// Runs `work` with `button` busy and saying `busy` ("Saving…"), as busyButton does (#2670): it
@@ -805,6 +810,7 @@ function standinFillRules() {
   $("#standin-allow").value = info.audience.allow.join(", ");
   $("#standin-deny").value = info.audience.deny.join(", ");
   standinShowAudience();
+  standinFillTryAskers(info.audience);
   $("#standin-labels").value = info.labels.labels.join(", ");
   $("#standin-esc-name").value = info.escalation?.name ?? "";
   $("#standin-esc-user").value = info.escalation?.teams_user ?? "";
@@ -3041,6 +3047,26 @@ async function standinLearnReject(draft, button) {
 
 // ---------- Try it ----------
 
+function standinTryWho({ name, email }) {
+  return email && email !== name ? `${name} <${email}>` : name;
+}
+
+/// Teams IDs without an address count toward the saved list but can't be tried.
+function standinFillTryAskers(audience) {
+  const count = audience.everyone ? 0 : audience.allow_count;
+  const people = count ? audience.allow_people.filter((p) => p.email) : [];
+  const ids = count > people.length ? "Try it needs an email address, not a Teams ID. " : "";
+  standinWords($("#standin-try-allow-hint"), count
+    ? `Your stand-in answers only the ${count} ${count === 1 ? "person" : "people"} on your allow list. ${ids}` : "");
+  const input = $("#standin-try-asker");
+  const select = $("#standin-try-askers");
+  const choices = people.map(standinTryWho);
+  $("#standin-try-askers-field").hidden = !choices.length;
+  select.replaceChildren(el("option", { value: "", text: "Choose a person", disabled: true }),
+    ...choices.map((value) => el("option", { value, text: value })));
+  select.value = choices.includes(input.value) ? input.value : "";
+}
+
 /// Try it's Where it's asked: anywhere not listed, as before, or each chat, team and channel
 /// listed as saved, by what POST /api/standin/try takes as its `place` (as JSON). A channel not
 /// looked up yet can't be picked. What was picked stays picked while it is offered.
@@ -3152,8 +3178,7 @@ function standinAddSuggested(topic) {
 
 function renderStandinTry(trial) {
   const [word, cls] = STANDIN_DECISIONS[trial.decision] ?? [trial.decision, "badge neutral"];
-  const asker = trial.asker.email && trial.asker.email !== trial.asker.name
-    ? `${trial.asker.name} <${trial.asker.email}>` : trial.asker.name;
+  const asker = standinTryWho(trial.asker);
   const sources = trial.sources ?? [];
   const place = trial.place;
   $("#standin-try-result").replaceChildren(...[
@@ -3223,9 +3248,29 @@ function standinTryImages() {
   return box;
 }
 
+function standinTryErrors(errors) {
+  let first;
+  for (const field of ["asker", "question"]) {
+    if (!errors?.[field]) continue;
+    const control = standinMarkError($(`#${STANDIN_FIELDS[field]}`), errors[field]);
+    first ??= control;
+  }
+  first?.focus();
+  return Boolean(first);
+}
+
 async function standinTry() {
   const form = $("#standin-try-form");
   standinClearErrors(form);
+  const asker = $("#standin-try-asker").value;
+  const question = $("#standin-try-question").value;
+  const errors = {};
+  if (!asker.trim()) errors.asker = "Enter who asks, as Name <email>";
+  if (!question.trim()) errors.question = "Enter a question";
+  if (standinTryErrors(errors)) {
+    $("#standin-try-result").replaceChildren();
+    return;
+  }
   const images = standinTryImages();
   if (images?.blocked()) {
     images.point();
@@ -3235,7 +3280,7 @@ async function standinTry() {
   const attachments = images?.attachments() ?? null;
   const place = $("#standin-try-place")?.value ?? "";
   const body = {
-    asker: $("#standin-try-asker").value, question: $("#standin-try-question").value,
+    asker, question,
     ...(place ? { place: JSON.parse(place) } : {}),
     ...(sent.length ? { images: sent } : {}),
     ...(attachments ? { attachments } : {}),
@@ -3249,7 +3294,7 @@ async function standinTry() {
     $("#standin-try-result").replaceChildren();
     // Images the agent refused: the box says so in its words, with Try without images.
     if (images?.failed(err)) images.point();
-    else standinShowError(form, err, "#standin-try-error");
+    else if (!standinTryErrors(err.body?.errors)) standinShowError(form, err, "#standin-try-error");
     return;
   } finally {
     images?.disable(false);
@@ -6693,6 +6738,12 @@ async function standinToggle() {
   submit("#standin-topic-form", standinSaveTopic);
   submit("#standin-never-form", standinAddNever);
   submit("#standin-try-form", standinTry);
+  $("#standin-try-askers").addEventListener("change", (e) => {
+    $("#standin-try-asker").value = e.target.value;
+  });
+  $("#standin-try-asker").addEventListener("input", () => {
+    $("#standin-try-askers").value = "";
+  });
   submit("#standin-listening-form", standinSaveListening);
   submit("#standin-find-form", standinFind);
   submit("#standin-learn-form", standinLearnStart);

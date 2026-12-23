@@ -2758,8 +2758,12 @@
               <div class="field">
                 <label for="standin-try-asker">Who asks</label>
                 <input id="standin-try-asker" type="text" autocomplete="off" aria-describedby="standin-try-asker-hint standin-try-asker-error">
-                <span class="muted small" id="standin-try-asker-hint">A name and an address, like Bob Jones &lt;bob@contoso.com&gt;. Someone outside your organization gets a message taken.</span>
+                <span class="muted small" id="standin-try-asker-hint"><span id="standin-try-allow-hint"></span>A name and an address, like Bob Jones &lt;bob@contoso.com&gt;. Someone outside your organization gets a message taken.</span>
                 <p class="form-error field-error" id="standin-try-asker-error" role="alert"></p>
+              </div>
+              <div class="field" id="standin-try-askers-field" hidden>
+                <label for="standin-try-askers">Pick from your allow list</label>
+                <select id="standin-try-askers"></select>
               </div>
               <div class="field">
                 <label for="standin-try-place">Where it's asked</label>

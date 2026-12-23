@@ -78,6 +78,8 @@
 //   Keep editing (focused) goes back to the field, Discard closes it; unchanged, or with no
 //   form, it closes at once. The tiers (#2672): what can be undone asks nothing; what can't,
 //   or leads to a merge, asks.
+// standin-try: Try a question (#3569) offers the saved allow list, marks both empty fields
+//   locally, and shows the agent's field errors and never-answer explanation.
 // devices:  Remote access › Signed-in devices (#2622), read as Remote access opens: each device the
 //   agent lists, with its name, how it signed in and when it was first and last seen, "This
 //   device" marked and without a Revoke; Revoke on another asks first (on Cancel, naming it),
@@ -122,7 +124,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -2752,6 +2754,98 @@ async function workersCases() {
   assert.deepEqual(await asked, []);
 }
 
+// ---------- Stand-in: Try a question ----------
+async function standinTryCases() {
+  const dialog = $("#standin-dialog");
+  const asker = $("#standin-try-asker");
+  const question = $("#standin-try-question");
+  const list = $("#standin-try-askers");
+  const hint = $("#standin-try-asker-hint");
+  const original = hint.textContent;
+  const result = $("#standin-try-result");
+  const submit = () => fire($("#standin-try-form"), "submit");
+  const open = async (...people) => {
+    if (dialog.open) dialog.close();
+    standinInfo.audience = {
+      everyone: !people.length, allow: people.map((p) => p.id), deny: [],
+      allow_people: people, allow_count: people.length,
+    };
+    await fire($("#standin-try-open"), "click");
+    assert.ok(dialog.open && shown(asker));
+  };
+  const megan = { id: "megan@contoso.com", name: "Megan Bowen", email: "megan@contoso.com" };
+  const adele = { id: "adele@contoso.com", name: "adele@contoso.com", email: "adele@contoso.com" };
+  await open({ id: "teams-id", name: "teams-id", email: null });
+  assert.equal(hint.textContent, `Your stand-in answers only the 1 person on your allow list. Try it needs an email address, not a Teams ID. ${original}`);
+  assert.ok(!shown(list), "a Teams ID alone can't be tried");
+  await open(megan, adele);
+  assert.equal(hint.textContent, `Your stand-in answers only the 2 people on your allow list. ${original}`);
+  assert.equal(document.activeElement, asker);
+  assert.equal(words($(`label[for="${asker.id}"]`)), "Who asks");
+  assert.ok(asker.getAttribute("aria-describedby").split(" ").includes(hint.id));
+  assert.ok(shown(list));
+  assert.equal(words($(`label[for="${list.id}"]`)), "Pick from your allow list");
+  const choices = list.querySelectorAll("option").filter((o) => !o.disabled).map((o) => o.value);
+  assert.deepEqual(choices, ["Megan Bowen <megan@contoso.com>", "adele@contoso.com"]);
+
+  const checkError = (field, message) => {
+    const error = $(`#${field.id}-error`);
+    assert.equal(error.textContent, message);
+    assert.equal(error.getAttribute("role"), "alert");
+    assert.ok(field.getAttribute("aria-describedby").split(" ").includes(error.id));
+    assert.equal(field.getAttribute("aria-invalid"), "true");
+  };
+  question.value = " \n";
+  const before = requests.length;
+  await submit();
+  checkError(asker, "Enter who asks, as Name <email>");
+  checkError(question, "Enter a question");
+  assert.equal(document.activeElement, asker);
+  list.value = choices[0];
+  await fire(list, "change");
+  assert.equal(asker.value, choices[0]);
+  await submit();
+  assert.equal($("#standin-try-asker-error").textContent, "");
+  assert.ok(!asker.hasAttribute("aria-invalid"));
+  checkError(question, "Enter a question");
+  assert.equal(document.activeElement, question);
+  assert.equal(requests.length, before, "empty fields need no round trip");
+
+  question.value = "What is the salary band for the widget team lead?";
+  const warning = 'This question may be about "compensation and pay", a subject the stand-in never answers even with a topic.';
+  answer("POST /api/standin/try", {
+    asker: megan, question: question.value, decision: "take-message", rule: 7, reasons: [],
+    reason: "There are no topics.", note: "nothing is kept",
+    missing: { what: "topics", subject: "salary band widget team", shown: warning, links: [] },
+  });
+  assert.deepEqual(await writes(submit), [{ method: "POST", path: "/api/standin/try",
+    body: { asker: choices[0], question: question.value } }]);
+  assert.ok(!question.hasAttribute("aria-invalid"));
+  assert.equal($("#standin-try-question-error").textContent, "");
+  assert.match(words(result), /by rule 7 Why/);
+  assert.equal(words(result.querySelector(".standin-missing p")), warning);
+  assert.doesNotMatch(words(result), /Add a topic/);
+
+  // Picking doesn't constrain typing. Show both fields in the agent's words if it refuses.
+  asker.value = "Someone Else <else@example.com>";
+  await fire(asker, "input");
+  assert.equal(list.value, "");
+  const errors = { asker: "The asker was refused", question: "The question was refused" };
+  answer("POST /api/standin/try", () => {
+    throw Object.assign(new Error(errors.asker), { body: { field: "asker", error: errors.asker, errors } });
+  });
+  assert.deepEqual(await writes(submit), [{ method: "POST", path: "/api/standin/try",
+    body: { asker: asker.value, question: question.value } }]);
+  checkError(asker, errors.asker);
+  checkError(question, errors.question);
+  assert.equal(result.textContent, "");
+
+  await open();
+  assert.equal(hint.textContent, original);
+  assert.ok(!shown(list));
+  assert.ok(!list.querySelectorAll("option").some((o) => o.value));
+}
+
 // ---------- dialogs ----------
 async function dialogsCases() {
   const confirm = $("#confirm-dialog");
@@ -3876,6 +3970,7 @@ const cases = {
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
   lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,
+  "standin-try": standinTryCases,
   origins: originsCases,
   history: historyCases,
   upgrades: upgradesCases,

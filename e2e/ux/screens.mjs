@@ -1060,10 +1060,23 @@ export const SCREENS = [
     open: async (page) => {
       // A question tried, its result beside it (e2e/ux/standin.mjs): a message taken, with what
       // is missing for an answer and the buttons to add it.
+      const { name, email } = STANDIN_TRIAL.asker;
+      await page.route((url) => url.pathname === "/api/standin", async (route) => {
+        const response = await route.fetch();
+        const info = await response.json();
+        info.audience = {
+          everyone: false, allow: [email], deny: [], shown: `only ${email}`,
+          allow_people: [{ id: email, name, email }], allow_count: 1,
+        };
+        await route.fulfill({ response, json: info });
+      });
       await page.route((url) => url.pathname === "/api/standin/try", (route) => route.fulfill({ json: STANDIN_TRIAL }));
       await openStandin(page, "try");
-      const { name, email } = STANDIN_TRIAL.asker;
-      await page.locator("#standin-try-asker").fill(`${name} <${email}>`);
+      const asker = page.locator("#standin-try-asker");
+      await asker.press("Tab");
+      await expect(page.getByLabel("Pick from your allow list")).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await expect(asker).toHaveValue(`${name} <${email}>`);
       await page.locator("#standin-try-question").fill(STANDIN_TRIAL.question);
       await page.locator("#standin-try-submit").click();
       await expect(page.locator("#standin-try-result .standin-missing button")).toHaveCount(3);

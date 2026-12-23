@@ -642,7 +642,13 @@ async function tryCases() {
 // tests/ui.rs gives the stand-in no topic: a question takes a message, and Why says what is
 // missing for an answer, with a button to each place to add it.
 async function tryMissingCases() {
-  const asker = "Adele Vance <adele@contoso.com>";
+  const asker = "adele@contoso.com";
+  const allowed = await raw("PUT", "/api/standin", {
+    audience: { allow: `${asker}, eve@fabrikam.com` },
+    // A contact name with angle brackets can't be used in Name <email>. Offer the address alone.
+    escalation: { name: "Adele <lead>", teams_user: asker },
+  });
+  assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
   const question = "Where is the Onboarding guide?";
   const trial = (await raw("POST", "/api/standin/try", { asker, question })).body;
   assert.equal(trial.decision, "take-message", JSON.stringify(trial));
@@ -653,12 +659,32 @@ async function tryMissingCases() {
 
   await S.loadStandin();
   await fire($("#standin-try-open"), "click");
-  await type("#standin-try-asker", asker);
+  const result = $("#standin-try-result");
+  const picker = "#standin-try-askers";
+  assert.match(words($("#standin-try-asker-hint")), /only the 2 people on your allow list/);
+  auditing().inOrder(dialog, "#standin-try-asker", picker, "#standin-try-place", "#standin-try-question");
+  await type("#standin-try-question", "What is the salary band for the widget team lead?");
+  await type("#standin-try-asker", "bob@contoso.com");
+  await submit("#standin-try-form");
+  assert.match(words(result), /Takes a message by rule 6 .*isn't on it/);
+  assert.ok(!result.querySelector(".standin-missing"));
+
+  $(picker).focus();
+  await pickFrom(picker, "eve@fabrikam.com");
+  assert.equal(document.activeElement, $(picker));
+  await submit("#standin-try-form");
+  assert.match(words(result), /Takes a message by rule 6 .*outside your organization/);
+  await pickFrom(picker, asker);
+  assert.equal($("#standin-try-asker").value, asker);
+  await submit("#standin-try-form");
+  assert.match(words(result), /Takes a message by rule 7/);
+  assert.match(words(result.querySelector(".standin-missing")), /may be about "compensation and pay"/);
+  assert.doesNotMatch(words(result), /Add a topic/);
+
   await type("#standin-try-question", question);
   await submit("#standin-try-form", "#standin-try-submit", "Trying…");
   // Under Why, before what the asker sees: the server's words, then a button to each view
   // they name, Add a topic… first.
-  const result = $("#standin-try-result");
   const why = result.querySelector(".standin-missing");
   assert.ok(why, "Why says what is missing");
   const at = (text) => result.children.findIndex((n) => n.localName === "h4" && n.textContent === text);

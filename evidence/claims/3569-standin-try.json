@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TRY-ALLOW-3569",
+      "area": "stand-in",
+      "claim": "Try a question (#3569) shows the size of a saved allow list and offers its email addresses in a keyboard-accessible picker without restricting typed askers. Rule 6 still takes a message for an unlisted asker or a listed outsider. Try it and its API report both empty fields together: Enter who asks, as Name <email> and Enter a question. With no topics, a possible never-answer subject such as salary for compensation and pay gets a warning instead of Add a topic, without changing rule 7.",
+      "tests": [
+        "ui::standin_try_offers_allowed_askers_and_shows_field_errors_and_never_answer_warnings",
+        "ui::the_standin_api_changes_each_setting_as_the_commands_do",
+        "ui::the_standin_api_tries_a_question_as_ask_does_and_keeps_nothing",
+        "ui::the_standin_try_it_why_says_what_is_missing_and_opens_where_to_add_it",
+        "lib::standin::responding::try_it_with_no_topics_does_not_suggest_a_possible_never_answer_subject"
+      ]
+    }
+  ]
+}

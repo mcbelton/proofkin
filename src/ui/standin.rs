@@ -122,6 +122,29 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
             "shown": contact.describe(),
         })
     });
+    // The allow list stores addresses or Teams IDs, not display names. As in parse_asker,
+    // use the address itself when the owner hasn't named the person.
+    let allow_people: Vec<Value> = standin
+        .audience
+        .allow
+        .iter()
+        .map(|id| {
+            let name = if let Some(contact) = &standin.escalation
+                && let Some(user) = &contact.teams_user
+                && user.eq_ignore_ascii_case(id)
+                && !contact.name.contains(['<', '>'])
+            {
+                &contact.name
+            } else {
+                id
+            };
+            let email = parse_asker(id)
+                .ok()
+                .filter(|asker| asker.is(id))
+                .and_then(|asker| asker.email);
+            json!({ "id": id, "name": name, "email": email })
+        })
+        .collect();
     let limits = &standin.limits;
     json!({
         "profile": profile.name,
@@ -143,6 +166,8 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
         "audience": {
             "everyone": standin.audience.everyone,
             "allow": standin.audience.allow,
+            "allow_people": allow_people,
+            "allow_count": allow_people.len(),
             "deny": standin.audience.deny,
             "shown": standin.audience.describe(),
         },
@@ -1015,6 +1040,37 @@ pub(super) fn listed_of(value: &Value) -> Result<Listed, ApiError> {
     }
 }
 
+/// Check both fields before reading attachments. Keep the first refusal for clients that
+/// show only one field, and give both messages by field when both are wrong.
+fn try_fields(body: &Map<String, Value>) -> Result<(crate::standin::Asker, String), ApiError> {
+    let required = |field: &str, empty: &str| {
+        let value = match body.get(field) {
+            None => "",
+            Some(Value::String(value)) => value.as_str(),
+            Some(_) => return Err(format!("{field} is text")),
+        };
+        if value.trim().is_empty() {
+            Err(empty.to_owned())
+        } else {
+            Ok(value)
+        }
+    };
+    let asker = required("asker", "Enter who asks, as Name <email>").and_then(parse_asker);
+    let question = required("question", "Enter a question");
+    match (asker, question) {
+        (Ok(asker), Ok(question)) => Ok((asker, question.to_owned())),
+        (Err(asker), Err(question)) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "field": "asker", "error": asker,
+                "errors": { "asker": asker, "question": question },
+            })),
+        )),
+        (Err(why), _) => Err(refused("asker", why)),
+        (_, Err(why)) => Err(refused("question", why)),
+    }
+}
+
 /// Judges `{"asker", "question"}` as `proofkin standin ask` does: as if the stand-in were on
 /// and the owner away, with what answers for the stand-in (its model, or its stand-in agent
 /// release's), on the running agent's executor when it runs that provider (else one started
@@ -1042,21 +1098,7 @@ pub(super) async fn try_question(
         body,
         &["asker", "question", "images", "attachments", "place"],
     )?;
-    let asker = match body.get("asker") {
-        Some(asker) => text("asker", asker)?,
-        None => String::new(),
-    };
-    let asker = parse_asker(&asker).map_err(|e| refused("asker", e))?;
-    let question = match body.get("question") {
-        Some(question) => text("question", question)?,
-        None => String::new(),
-    };
-    if question.trim().is_empty() {
-        return Err(refused(
-            "question",
-            "give the question to ask, like \"When does the payments release ship?\"",
-        ));
-    }
+    let (asker, question) = try_fields(body)?;
     let listed = match body.get("place") {
         None | Some(Value::Null) => None,
         Some(place) => Some(listed_of(place)?),

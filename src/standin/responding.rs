@@ -1338,7 +1338,7 @@ impl Trial {
         let mut owner = vec![owner_name(profile)];
         owner.extend(standin.mention_names.iter().cloned());
         let kb = profile.knowledge();
-        let missing = Missing::of(&judgment, &question.text, place, &kb, &owner);
+        let missing = Missing::of(standin, &judgment, &question.text, place, &kb, &owner);
         Self {
             profile: profile.name.clone(),
             note: if attached.iter().any(|item| item.labels.is_some()) {
@@ -5729,6 +5729,51 @@ mod tests {
             subject("hey belton albert, payments release date?"),
             "payments release date"
         );
+    }
+
+    #[tokio::test]
+    async fn try_it_with_no_topics_does_not_suggest_a_possible_never_answer_subject() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = signed_in_with_topics(dir.path());
+        let adele = asker_of("adele@contoso.com");
+        let model = FakeModel::new(Vec::new());
+        let mut standin = StandIn::default();
+        standin.add_never("travel plans").unwrap();
+        let salary = "What is the salary band for the widget team lead?";
+        for (question, subject) in [
+            (salary, "compensation and pay"),
+            ("What's the PAY-band?", "compensation and pay"),
+            ("How much do team leads get paid?", "compensation and pay"),
+            ("When is the bonus due?", "compensation and pay"),
+            ("Is the team getting a raise?", "compensation and pay"),
+            ("When is the next trip?", "travel plans"),
+            ("Who approves travel?", "travel plans"),
+        ] {
+            let trial = standin
+                .ask(&alice, adele.clone(), question, &model.asking())
+                .await;
+            assert_judged(
+                &trial.judgment,
+                Decision::TakeMessage,
+                7,
+                "the stand-in has no topics yet",
+            );
+            let missing = trial.missing.unwrap();
+            assert_eq!(missing.what, Lacking::Topics);
+            assert!(missing.shown.contains(subject), "{}", missing.shown);
+            assert!(missing.add_topic.is_none(), "{question}");
+            assert!(missing.links.is_empty(), "{question}");
+        }
+
+        let payments = "When does the payments release ship?";
+        let trial = standin
+            .ask(&alice, adele.clone(), payments, &model.asking())
+            .await;
+        assert!(trial.missing.unwrap().add_topic.is_some());
+
+        standin.remove_never("compensation and pay").unwrap();
+        let trial = standin.ask(&alice, adele, salary, &model.asking()).await;
+        assert!(trial.missing.unwrap().add_topic.is_some());
     }
 
     /// When a question takes a message for want of a topic, Try it's missing.subject names the

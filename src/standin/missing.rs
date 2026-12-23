@@ -3,7 +3,7 @@
 //! the question, one in answer mode, topics for the place it was asked in, or knowledge about
 //! it in the topic it was routed to. Its words name views of the web UI, which its links let
 //! the page open, and where a topic is missing, it offers one prefilled from the question's
-//! subject.
+//! subject unless it may be one the stand-in never answers.
 
 use super::listening::{Place, PlaceTopics};
 use super::*;
@@ -99,6 +99,7 @@ impl Missing {
     /// when it lacked nothing the owner can add. The question's subject is never one of the
     /// owner's names (`owner`, see [`subject_of`]), and neither is the topic it offers.
     pub(super) fn of(
+        standin: &StandIn,
         judgment: &Judgment,
         question: &str,
         place: &Place,
@@ -107,6 +108,20 @@ impl Missing {
     ) -> Option<Self> {
         let what = judgment.lacking?;
         let subject = subject_of(question, owner);
+        if what == Lacking::Topics
+            && let Some(never) = possible_never(standin, question)
+        {
+            return Some(Self {
+                what,
+                subject,
+                shown: format!(
+                    "This question may be about {never:?}, a subject the stand-in never answers \
+                     even with a topic."
+                ),
+                links: Vec::new(),
+                add_topic: None,
+            });
+        }
         let topics = TOPICS.label;
         let with_knowledge = format!("with knowledge about it ({})", IMPORT.label);
         let no_topic = || {
@@ -178,6 +193,35 @@ impl Missing {
             add_topic,
         })
     }
+}
+
+/// Without topics the model doesn't route. For the suggestion alone, look for a subject
+/// word or a common synonym anywhere in the question, not just in its short title.
+fn possible_never(standin: &StandIn, question: &str) -> Option<String> {
+    use super::setup::suggestions::words;
+
+    let mut asked = words(question);
+    for group in [
+        "compensation pay paid salary wage bonus bonuses raise payroll paycheck payslip remuneration",
+        "hr personnel",
+        "legal lawyer attorney lawsuit",
+        "health medical illness sickness",
+        "personal private",
+        "password passcode credential",
+        "secret confidential",
+        "travel trip",
+    ] {
+        let synonyms = words(group);
+        if !asked.is_disjoint(&synonyms) {
+            asked.extend(synonyms);
+        }
+    }
+    // "Matters" alone doesn't point to HR, legal or personal matters.
+    asked.remove("matter");
+    standin
+        .never_subjects()
+        .into_iter()
+        .find(|subject| !asked.is_disjoint(&words(subject)))
 }
 
 impl NewTopic {
