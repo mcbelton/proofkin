@@ -1,7 +1,7 @@
 //! Check results on a pull request's head, and GitHub Actions logs for failures (an Azure
 //! Pipelines build's are read in [`crate::azure_repos`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -13,20 +13,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use super::maintenance::KeptRound;
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
 use crate::github::jobs::HeadJobs;
 use crate::github::{GithubCredentials, Repeat, Repo, gh_program, retry_transient};
+use crate::llm::Access;
 use crate::llm::policy::{TEMP_DIR, temp_folder};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::tracker::{Api, GhApi};
 
 mod artifacts;
+mod comments;
 mod evidence;
 mod excerpt;
 mod waiting;
 
 pub(crate) use artifacts::{named_zip, zip_text};
+pub(crate) use comments::CiComments;
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 
 const CHECKS: &str = "(
@@ -1743,7 +1747,12 @@ impl FailedCheck {
     /// worker's check `guidance` and the files the round `saved` (see [`fix_prompt`]).
     #[cfg(test)]
     pub(crate) fn prompt(&self, log: &CiLog, saved: &[SavedFile], guidance: &str) -> String {
-        fix_prompt(&[(self, log, saved)], guidance)
+        fix_prompt(
+            &[(self, log, saved)],
+            guidance,
+            &MainFailures::default(),
+            &CiComments::default(),
+        )
     }
 
     /// What a CI fix's prompt shows of this failed check with its `log` and the files the round
@@ -1880,6 +1889,407 @@ impl FailedCheck {
     }
 }
 
+/// A test named by a failure line, not a mention in an assertion or a passing test.
+/// Evidence ids include the target; cargo test prints only the harness path.
+fn failed_test(line: &str) -> Option<(String, bool)> {
+    let words: Vec<_> = line.split_whitespace().collect();
+    let (name, qualified) = match words.as_slice() {
+        ["TEST", "FAILED", id, ..] => (*id, true),
+        ["test", name, "...", "FAILED", ..] => (*name, false),
+        ["not", "ok", _, "-", file, ..] | ["✖", file, ..]
+            if [".js", ".cjs", ".mjs", ".ts"]
+                .iter()
+                .any(|ext| file.ends_with(ext)) =>
+        {
+            (*file, true)
+        }
+        [status, time, .., binary, name]
+            if nextest_failed(status) && time.starts_with('[') && line.contains("s]") =>
+        {
+            let target = match binary.split_once("::") {
+                Some((_, rest)) if rest.starts_with("bin/") => "bin",
+                Some((_, target)) => target,
+                None => "lib",
+            };
+            return Some((format!("{target}::{}", short_test(name)), true));
+        }
+        _ => return None,
+    };
+    Some((name.to_owned(), qualified))
+}
+
+/// Evidence prints the tests gate (and sometimes its part) for the named failures
+/// themselves. Other gates, missing results and build errors are separate failures.
+fn separate_failure(line: &str) -> bool {
+    if let Some(gate) = line.strip_prefix("GATE FAILED ") {
+        return !matches!(gate.split_whitespace().next(), Some("tests" | "test-part"));
+    }
+    [
+        "ORPHAN TEST ",
+        "ORPHAN LIVE CHECK ",
+        "NO TEST RESULTS ",
+        "error[E",
+        "error: could not compile",
+    ]
+    .iter()
+    .any(|marker| line.starts_with(marker))
+}
+
+/// Whether TAP says a test failed: `not ok 2 - handles an empty file`, but not a test it
+/// marks as `# TODO` or `# SKIP`, which fails no run.
+fn tap_failure(line: &str) -> bool {
+    line.strip_prefix("not ok").is_some_and(|rest| {
+        (rest.is_empty() || rest.starts_with(' '))
+            && !rest.rsplit_once(" # ").is_some_and(|(_, directive)| {
+                let directive = directive.to_ascii_uppercase();
+                directive.starts_with("TODO") || directive.starts_with("SKIP")
+            })
+    })
+}
+
+/// The TAP failures in one log that name no test file, so nothing can compare them with
+/// main's. Node prints a failed test's subtests before it, indented further: the test's own
+/// line counts for them. TAP inside a failed Rust test's output is part of that test's failure.
+#[derive(Default)]
+struct TapFailures {
+    unnamed: Vec<usize>,
+    output: Option<RustOutput>,
+}
+
+enum RustOutput {
+    /// cargo test's `---- NAME stdout ----`, up to its list of failures.
+    Cargo,
+    /// Evidence's and nextest's: the lines indented further than their heading.
+    Under(usize),
+}
+
+impl TapFailures {
+    /// Reads log line `line`, whose own text is `text`.
+    fn read(&mut self, line: &str, text: &str, named: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let indent = line
+            .trim_end()
+            .strip_suffix(text)
+            .map_or(0, |before| before.len() - before.trim_end().len());
+        let ended = match self.output {
+            Some(RustOutput::Cargo) => text == "failures:",
+            Some(RustOutput::Under(heading)) => indent <= heading,
+            None => false,
+        };
+        if ended {
+            self.output = None;
+        }
+        if text.starts_with("---- ") && text.ends_with(" stdout ----") {
+            self.output = Some(RustOutput::Cargo);
+        } else if self.output.is_none()
+            && (text.starts_with("TEST FAILED ")
+                || text.starts_with("stdout ───")
+                || text.starts_with("stderr ───"))
+        {
+            self.output = Some(RustOutput::Under(indent));
+        }
+        if self.output.is_none() && tap_failure(text) {
+            self.unnamed.retain(|at| *at <= indent);
+            if !named {
+                self.unnamed.push(indent);
+            }
+        }
+    }
+}
+
+pub(crate) fn nextest_failed(status: &str) -> bool {
+    matches!(status, "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL")
+        || status.len() > 3
+            && status.starts_with("SIG")
+            && status.chars().all(|c| c.is_ascii_uppercase())
+}
+
+// scripts/evidence.py's short_name, without dropping any other module.
+fn short_test(name: &str) -> String {
+    name.strip_prefix("tests::")
+        .unwrap_or(name)
+        .replace("::tests::", "::")
+}
+
+/// Whether two failed tests, each with whether its name includes its target as
+/// [`failed_test`] says, are the same. A name without a target matches that test in any.
+fn same_test(one: (&str, bool), other: (&str, bool)) -> bool {
+    match (one, other) {
+        ((a, true), (b, true)) => a == b,
+        ((a, false), (b, false)) => short_test(a) == short_test(b),
+        ((id, true), (path, false)) | ((path, false), (id, true)) => id
+            .split_once("::")
+            .is_some_and(|(_, test)| test == short_test(path)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MainSource {
+    Issue(u64),
+    Push(u64),
+}
+
+/// Main's share of this head's failures. Keep the attempts we waited on so that
+/// closing an issue never bypasses a fix for a different job or a new attempt.
+#[derive(Default)]
+pub(crate) struct MainFailures {
+    sources: BTreeSet<MainSource>,
+    left: BTreeSet<String>,
+    other: BTreeSet<String>,
+    unknown: bool,
+    waiting: Vec<FailedCheck>,
+}
+
+impl MainFailures {
+    pub(crate) async fn read(
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+        failures: &[(FailedCheck, CiLog)],
+    ) -> Result<Self> {
+        let logs = failures.iter().map(|(check, log)| {
+            check
+                .on_actions()
+                .then_some(log.whole.as_deref().unwrap_or(&log.text))
+        });
+        if !logs.clone().flatten().any(|log| {
+            log.lines()
+                .any(|line| failed_test(&excerpt::own_text(line)).is_some())
+        }) {
+            return Ok(Self::default());
+        }
+        let ci = retry_transient(Repeat::Safe, || {
+            crate::fix_main::main_ci(creds, repo, closes)
+        })
+        .await?;
+        let mut open: BTreeMap<_, _> = ci
+            .issues
+            .into_iter()
+            .map(|(id, tests)| {
+                let tests: Vec<_> = tests.into_iter().map(|test| (test, true)).collect();
+                (MainSource::Issue(id), tests)
+            })
+            .collect();
+        if !ci.failed_runs.is_empty() {
+            let known = Self::compare(logs.clone(), &open);
+            if known.all() {
+                return Ok(known);
+            }
+            let target = format!("{}/{}", creds.host, repo.slug);
+            for run in ci.failed_runs {
+                let jobs = crate::fix_main::failed_push_jobs(creds, &repo.slug, run).await?;
+                for job in jobs {
+                    let log = failed_job_log(creds, &target, job).await?;
+                    let tests = log
+                        .whole
+                        .as_deref()
+                        .unwrap_or(&log.text)
+                        .lines()
+                        .filter_map(|line| failed_test(&excerpt::own_text(line)));
+                    open.entry(MainSource::Push(run)).or_default().extend(tests);
+                }
+            }
+        }
+        Ok(Self::compare(logs, &open))
+    }
+
+    fn compare<'a>(
+        logs: impl Iterator<Item = Option<&'a str>>,
+        open: &BTreeMap<MainSource, Vec<(String, bool)>>,
+    ) -> Self {
+        let mut result = Self::default();
+        if open.is_empty() {
+            return result;
+        }
+        for log in logs {
+            let mut named = false;
+            let mut tap = TapFailures::default();
+            for line in log.unwrap_or_default().lines() {
+                let text = excerpt::own_text(line);
+                let failed = failed_test(&text);
+                tap.read(line, &text, failed.is_some());
+                let Some((name, qualified)) = failed else {
+                    result.unknown |= separate_failure(&text);
+                    continue;
+                };
+                if name.len() > 256 {
+                    result.unknown = true;
+                    continue;
+                }
+                named = true;
+                let mut matched = false;
+                for (source, tests) in open {
+                    if tests
+                        .iter()
+                        .any(|(test, full)| same_test((test, *full), (&name, qualified)))
+                    {
+                        result.sources.insert(*source);
+                        matched = true;
+                    }
+                }
+                if matched {
+                    result.left.insert(name);
+                } else if result.other.len() < 30 {
+                    result.other.insert(name);
+                }
+            }
+            // In particular a second failed check with no test names still needs a fix.
+            result.unknown |= !named || !tap.unnamed.is_empty();
+        }
+        result
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    pub(crate) fn all(&self) -> bool {
+        !self.left.is_empty() && self.other.is_empty() && !self.unknown
+    }
+
+    pub(crate) fn wait_for(&mut self, failures: Vec<(FailedCheck, CiLog)>) {
+        self.waiting = failures.into_iter().map(|(check, _)| check).collect();
+    }
+
+    pub(crate) fn waited_for(&self, checks: &[FailedCheck]) -> bool {
+        !self.waiting.is_empty()
+            && self.waiting.len() == checks.len()
+            && checks
+                .iter()
+                .all(|c| self.waiting.iter().any(|w| w.same_attempt(c)))
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    pub(crate) async fn still_open(
+        &self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+    ) -> Result<bool> {
+        let ci = crate::fix_main::main_ci(creds, repo, closes).await?;
+        Ok(ci.pending
+            || !ci.failed_runs.is_empty()
+            || self.sources.iter().any(
+                |source| matches!(source, MainSource::Issue(id) if ci.issues.contains_key(id)),
+            ))
+    }
+
+    pub(crate) fn reason(&self) -> String {
+        let sources = self
+            .sources
+            .iter()
+            .map(|source| match source {
+                MainSource::Issue(n) => format!("#{n}"),
+                MainSource::Push(n) => format!("push run {n}"),
+            })
+            .collect::<Vec<_>>();
+        let tests = self.left.iter().cloned().collect::<Vec<_>>();
+        let verb = if self.left.len() == 1 {
+            "fails"
+        } else {
+            "fail"
+        };
+        format!(
+            "{} {verb} on main too ({})",
+            crate::worktree::conflicts_named(&tests),
+            sources.join(", ")
+        )
+    }
+
+    /// Only the pull request's failures select tests to run and to recommend to the model.
+    /// The original diagnostic log, including main's failures, stays intact.
+    pub(crate) fn for_fix<'a>(&self, log: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.left.is_empty() {
+            return log.into();
+        }
+        log.lines()
+            .filter(|line| {
+                !failed_test(&excerpt::own_text(line))
+                    .is_some_and(|(name, _)| self.left.contains(&name))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
+    }
+
+    fn guidance(&self) -> String {
+        if self.left.is_empty() {
+            return String::new();
+        }
+        let mut data = self.reason();
+        if !self.other.is_empty() {
+            let other = self.other.iter().cloned().collect::<Vec<_>>();
+            data += &format!(
+                ".\nOther failing tests: {}",
+                crate::worktree::conflicts_named(&other)
+            );
+        }
+        format!(
+            "\nLeave the tests that fail on main to main's fix. Do not change them or try to \
+             fix their failures here. Fix only the other failures, even if the logs or local \
+             checks also report main's failures.\n{}",
+            crate::boundary::wrap("CI failures compared with main", &data)
+        )
+    }
+}
+
+/// Only an unchanged workspace can fall back to updating the branch, never a failed
+/// model call or a fix that failed its checks.
+#[derive(Debug)]
+pub(crate) struct NoCiChange;
+
+impl std::fmt::Display for NoCiChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the model didn't change any files to fix CI")
+    }
+}
+
+impl std::error::Error for NoCiChange {}
+
+impl KeptRound {
+    /// Ask the CI round's normal checked push to take the latest base directly onto `head`
+    /// (#3606). No model edit, empty fix commit or development fact is needed.
+    pub(crate) fn take_newer_base(
+        head: &str,
+        checks: &str,
+        access: Access,
+        report: String,
+    ) -> Self {
+        Self {
+            head: head.to_owned(),
+            check: Some(checks.to_owned()),
+            merged: None,
+            commit: None,
+            pushed: false,
+            access,
+            status: format!("Updated the branch for CI: {checks}"),
+            report,
+            replies: Vec::new(),
+            fact: None,
+            late: None,
+        }
+    }
+
+    /// The commit on the failed head and any merge on top of it. Without an edit the
+    /// checked merge is the only commit; leaving out the base leaves nothing to push.
+    pub(crate) fn ci_commits(&self) -> Result<(&str, Option<&str>)> {
+        let merge = self.late.as_ref().and_then(|late| late.commit.as_deref());
+        match (self.commit.as_deref(), merge) {
+            (Some(fix), merge) => Ok((fix, merge)),
+            (None, Some(merge)) => Ok((merge, None)),
+            (None, None) => match self.late.as_ref().and_then(|late| late.note.as_deref()) {
+                Some(why) => bail!("{NoCiChange}. {why}"),
+                None => Err(NoCiChange.into()),
+            },
+        }
+    }
+}
+
 /// What a CI fix's prompt shows of one failed check (see [`FailedCheck::shown`]).
 struct ShownCheck {
     /// Where the check ran, and the CLI that reaches it.
@@ -1913,6 +2323,8 @@ pub(crate) const FIX_RULES: &str =
 pub(crate) fn fix_prompt(
     failed: &[(&FailedCheck, &CiLog, &[SavedFile])],
     guidance: &str,
+    main: &MainFailures,
+    comments: &CiComments,
 ) -> String {
     let (title, fix) = match failed.len() {
         1 => (
@@ -1924,6 +2336,7 @@ pub(crate) fn fix_prompt(
             format!("Fix the causes of the {count} failed checks below in this worktree."),
         ),
     };
+    let scope = main.guidance() + &comments.guidance();
     let Shown {
         host,
         cli,
@@ -1933,7 +2346,7 @@ pub(crate) fn fix_prompt(
     crate::boundary::guard(&format!(
         "## {title}
 
-{fix} {FIX_RULES}
+{fix} {FIX_RULES}{scope}
 {guidance}
 Do not commit, push, or reply on {host} yourself.
 `{cli}` and {host} credentials aren't available to you: {read}
@@ -2001,6 +2414,7 @@ pub(crate) fn claims_fix_prompt(
     failed: &[(&FailedCheck, &CiLog, &[SavedFile])],
     fix: &ClaimsFix,
     guidance: &str,
+    comments: &CiComments,
     offered: bool,
     changed: bool,
 ) -> String {
@@ -2032,6 +2446,7 @@ pub(crate) fn claims_fix_prompt(
         read,
         content,
     } = shown_checks(failed);
+    let limits = comments.guidance();
     let findings = crate::boundary::wrap(
         "CI claims gate",
         &format!("What CI's claims gate found:\n{}", fix.findings()),
@@ -2045,7 +2460,7 @@ the id the gate knows it by, give each claim an id no other claim has, and name 
 test no claim names. Change nothing else, and don't delete a claim, or a test a claim cites, to \
 make the gate pass.
 Don't change source or tests to make a claim pass, unless the test a claim cites is really \
-missing: then add the test and cite it.
+missing: then add the test and cite it.{limits}
 {guidance}
 After you finish, the worker checks your fix with the `{CLAIMS_GATE}` check: the claims gate on \
 the claims files, against the tests CI ran, without running any test{added}.{run} Don't run the \
@@ -2063,6 +2478,88 @@ End your answer with one line: Reason: <what failed and what you changed, in one
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_matches_whole_test_paths_and_never_hides_another_failed_check() {
+        let open = BTreeMap::from([(
+            MainSource::Issue(7),
+            vec![
+                ("lib::plan::parses".into(), true),
+                ("agents::step".into(), true),
+            ],
+        )]);
+        let log = "test plan::tests::parses ... FAILED\nFAIL [   0.004s] proofkin::agents step";
+        assert!(MainFailures::compare([Some(log)].into_iter(), &open).all());
+        for problem in [
+            "GATE FAILED   clippy",
+            "ORPHAN TEST   ui::new",
+            "error[E0308]: mismatch",
+        ] {
+            let mixed = format!("{log}\n{problem}");
+            assert!(!MainFailures::compare([Some(mixed.as_str())].into_iter(), &open).all());
+        }
+        let different = "TEST FAILED ui::step\ntest other::tests::parses ... FAILED";
+        for other in [Some("compiler error"), None, Some(different)] {
+            let mixed = MainFailures::compare([Some(log), other].into_iter(), &open);
+            assert!(!mixed.all());
+            assert_eq!(mixed.for_fix(&format!("{log}\n{different}")), different);
+        }
+    }
+
+    #[test]
+    fn a_tap_failure_that_names_no_file_is_never_taken_for_mains() {
+        let open = BTreeMap::from([(
+            MainSource::Issue(7),
+            vec![
+                ("tests/shared.test.cjs".into(), true),
+                ("ui::docs_links".into(), true),
+            ],
+        )]);
+        let all = |log: &str| MainFailures::compare([Some(log)].into_iter(), &open).all();
+        let shared = "not ok 1 - tests/shared.test.cjs";
+        assert!(all(shared));
+        assert!(!all(&format!("{shared}\nnot ok 2 - handles an empty file")));
+        assert!(!all(&format!("not ok 1 - handles an empty file\n{shared}")));
+        assert!(all(&format!("{shared}\nnot ok 2 - later # TODO")));
+
+        // A file's subtests come before it, as gh prints them after the job, step and time.
+        let gh = "test\tCheck\t2026-12-22T01:00:00.0Z ";
+        assert!(all(&format!("{gh}    not ok 1 - adds\n{gh}{shared}")));
+        assert!(!all(&format!(
+            "{gh}    not ok 1 - adds\n{gh}not ok 1 - outer\n{gh}{shared}"
+        )));
+
+        // A Rust test that runs Node prints its TAP as the output of its own failure.
+        let evidence = "  TEST FAILED            ui::docs_links\n    not ok 1 - every link";
+        assert!(all(evidence));
+        assert!(!all(&format!("{evidence}\nnot ok 1 - unrelated")));
+        let cargo = "test docs_links ... FAILED\n---- docs_links stdout ----\nnot ok 1 - every \
+                     link\n\nfailures:\n    docs_links";
+        assert!(all(cargo));
+        assert!(!all(&format!("{cargo}\nnot ok 1 - unrelated")));
+    }
+
+    #[test]
+    fn main_matches_a_test_whichever_side_names_its_target() {
+        let shared = |main: &str, pull: &str| {
+            let open = BTreeMap::from([(
+                MainSource::Push(9),
+                main.lines().filter_map(failed_test).collect(),
+            )]);
+            MainFailures::compare([Some(pull)].into_iter(), &open).all()
+        };
+        let cargo = "test plan::tests::parses ... FAILED";
+        for evidence in [
+            "TEST FAILED lib::plan::parses",
+            "FAIL [   0.004s] proofkin plan::tests::parses",
+        ] {
+            assert!(shared(cargo, evidence), "{evidence}");
+            assert!(shared(evidence, cargo), "{evidence}");
+        }
+        assert!(shared(cargo, cargo));
+        assert!(!shared(cargo, "TEST FAILED lib::other::parses"));
+        assert!(!shared("TEST FAILED ui::parses", "TEST FAILED lib::parses"));
+    }
 
     /// Issue #1717: the boss's verdict on a ready head's checks counts for nothing a cancelled
     /// check run that another run of its job on the head replaced, as a run of windows.yml
@@ -2451,6 +2948,8 @@ mod tests {
                 (&test_check, &test, saved[1].as_slice()),
             ],
             "",
+            &MainFailures::default(),
+            &CiComments::default(),
         );
         let (instructions, data) = prompt
             .split_once("\n### Failed check 1 of 2\n")
@@ -2600,7 +3099,7 @@ mod tests {
                 assert_eq!(saved.unwrap().len(), 1);
                 std::fs::write(wt.path.join("a.txt"), "fixed\n").unwrap();
                 let workspace = crate::llm::policy::Workspace::new(&wt.path).unwrap();
-                wt.stage_pull_changes(&workspace).await.unwrap();
+                wt.stage_pull_changes(&workspace, |_| false).await.unwrap();
                 let tree = wt.resolution_tree().await.unwrap();
                 let files = git(&wt.path, &["ls-tree", "-r", "--name-only", &tree]);
                 assert_eq!(files, "a.txt\n");

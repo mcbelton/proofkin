@@ -1703,6 +1703,7 @@ impl Worktree {
     pub(crate) async fn stage_pull_changes(
         &self,
         workspace: &Workspace,
+        leave_alone: impl Fn(&str) -> bool,
     ) -> Result<(bool, Vec<Markers>)> {
         git(&self.path, &self.hooks, &["read-tree", &self.base]).await?;
         self.stage_without_caches(None).await?;
@@ -1719,18 +1720,40 @@ impl Worktree {
             ],
         )
         .await?;
-        if changes.is_empty() {
-            return Ok((false, Vec::new()));
-        }
+        let mut changed = false;
         let mut raw = changes.split_terminator(char::from(0u8));
         while let Some(header) = raw.next() {
             let path = raw.next().context("git didn't report the changed path")?;
+            if leave_alone(path) {
+                // Restore both copies before checks, including deletions and staged additions.
+                git(
+                    &self.path,
+                    &self.hooks,
+                    &[
+                        "--literal-pathspecs",
+                        "restore",
+                        "--source",
+                        &self.base,
+                        "--staged",
+                        "--worktree",
+                        "--",
+                        path,
+                    ],
+                )
+                .await
+                .with_context(|| format!("leaving {path} unchanged for CI"))?;
+                continue;
+            }
+            changed = true;
             if let Some(reason) = workspace.check_write(path) {
                 bail!("the model cannot change {path}: {reason}");
             }
             if matches!(header.split_whitespace().nth(1), Some("120000" | "160000")) {
                 bail!("the model cannot add a symbolic link or submodule at {path}");
             }
+        }
+        if !changed {
+            return Ok((false, Vec::new()));
         }
         Ok((true, self.index_markers(None).await?))
     }

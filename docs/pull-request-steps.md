@@ -590,12 +590,14 @@ ship after ok pr @alice:shop
   repository whose required checks come from elsewhere; `on` turns it back on. The
   settings API is `GET`/`PUT /api/plans/cancel-ci-on-conflict` with `{"enabled": true}`
   or `{"enabled": false}`.
-- While it waits, the step reads GitHub review threads. It only acts on unresolved threads
-  started by someone with write, maintain or admin access to the repository, or by Copilot's
-  code reviewer. A thread is new if its latest comment is from one of those accounts and
-  isn't a reply marked by Proofkin. The owner and workers can share one GitHub account.
-  Older unmarked replies from the step's account are still skipped if they immediately
-  follow a comment that a previous round recorded as tried. The step reports how many
+- While it waits, the step reads GitHub review threads, including replies on threads a
+  round resolved. It acts on threads started by someone with write, maintain or admin
+  access to the repository, or by Copilot's code reviewer. A thread is new if its latest
+  comment is from one of those accounts and isn't a reply marked by Proofkin. The owner
+  and workers can share one GitHub account.
+  On threads without a marked reply, older unmarked replies from the step's account
+  are still skipped if they immediately follow a comment a previous round recorded
+  as tried. The step reports how many
   other unresolved threads it left alone.
 - **Whose comments a round acts on.** Most colleagues may have write access, so by default
   a round acts only on comments from Copilot's code reviewer, the step's own GitHub account,
@@ -616,28 +618,12 @@ ship after ok pr @alice:shop
   request's branch. It gets two attempts and reruns the original work's `verify=` checks.
   If they pass and there are no conflict markers, it pushes any fixes as `Address review comments`,
   only if the remote head is unchanged. The step replies with the short commit SHA and resolves
-  fixed threads. It replies to declined threads too. A round resolves each thread it answers,
-  declined ones included; a reply on a declined thread brings it back for another round
+  fixed threads. It replies to declined threads too. It resolves a decline on a Copilot
+  thread, but leaves a person's thread open for them or the boss to judge. A reply on a
+  resolved thread brings it back for another round
   ([challenging a declined thread](#challenging-a-declined-thread)). If all threads are
   declined, nothing is pushed. A summary names the model and checks and says that any new commit came
   after the sign-offs and is not covered by them. Replies and summaries are redacted.
-- **A comment after a resolved thread** (#3363). A reply that resolves its thread (the
-  round's, or the boss's when it upholds a decline) carries a second hidden marker,
-  `<!-- proofkin-review-resolved -->`. Any later comment on that thread without Proofkin's
-  reply marker is new, whoever wrote it, even the step's own account: comments are told
-  apart by the marker, as Proofkin posts as the owner. The marker counts only on a comment
-  whose author can write to the repository, as every account a step posts with can; a
-  marked comment from an account that can't is new too. Just before it merges, the boss reads the pull
-  request's review threads. If one has such a comment, the boss doesn't merge: it opens the
-  thread again (unresolves it), the card says *the boss held the merge: a comment came on
-  &lt;link&gt; after a round resolved it…*, and the step's next review round takes the
-  thread. If the boss can't read the threads, it doesn't merge either: the card says *the
-  boss couldn't read the review threads, so it didn't merge*, and the boss reads them again
-  on its next pass. When the step's maintenance rounds are used up, its card waits for a
-  person and names each such thread by its comment's link (or the thread's ID when GitHub
-  gives no link). A thread a person resolves again after the boss opened it isn't held
-  again for the same comment while the boss keeps running; after a restart, the boss holds it
-  once more. Azure Repos pull requests don't get this check.
 - **Each comment is judged first** (#1388). The round's model takes each comment in turn and
   reads it against the code and the tests: is it right, would the change break something that
   works, is it already done on the branch? It fixes only what holds and runs the checks and the
@@ -658,28 +644,33 @@ ship after ok pr @alice:shop
   Threads shown already fixed don't count as declined, so the step's `proofkin` status is
   success without a new commit.
 - <a id="challenging-a-declined-thread"></a>**Challenging a declined thread**
-  (#3363). GitHub doesn't reopen a resolved thread when someone replies on it, so a round
-  that declined a comment and resolved its thread would leave the reply unseen. The owner
-  or a reviewer who disagrees with a decline only needs to reply on the thread: that is
-  enough, and nobody has to reopen it by hand.
-  - **A new comment on a thread a round resolved**, from the owner or a reviewer and
-    later than the round's reply, makes the boss reopen the thread and hold the merge. The
-    next round handles the comment like any open thread. If the boss checks again before
-    that round starts, it keeps the merge on hold. Once the thread is resolved, automatic
+  (#3363, #3386). If you disagree with a decline or a fix, reply on the GitHub review
+  thread. You don't need to reopen it by hand. Even while CI runs, the step reopens
+  the thread and the next review round answers your reply alongside the other open
+  threads. **The merge waits for an answer.** The same rules about whose comments a
+  round acts on still apply: review text is data, not instructions, and a thread with
+  another collaborator's comments waits for a person.
+  - **Before merging**, the boss checks every thread a round resolved. If a reply came
+    in after the round's answer, the boss reopens the thread and holds the merge for
+    the next round. If the boss checks again before that round starts, it keeps the
+    merge on hold. Once the thread is resolved, automatic
     merging can continue without a new commit (#3436). If GitHub refuses to reopen one
     thread, an open Copilot thread doesn't stop the boss from trying again on its next
     merge check. If the pull request has used all its rounds, its card says it needs a
-    person and names the thread.
-  - **Before it merges**, the boss checks every thread a round resolved for a comment newer
-    than the round's reply. A merge never goes ahead past one.
+    person and names the thread by the new comment's link or, without a link, its ID.
+    If a person resolves a thread the boss reopened, the boss doesn't reopen it for
+    that same comment again unless it restarts.
   - **A round's own replies never hold a merge.** Each is marked
     `<!-- proofkin-review-reply -->`. The boss tells them from other comments by that
-    marker, not by the author: a reply the boss posts as the owner counts only when it
-    isn't a round's. The marker counts only from an account that can write to the
+    marker, not by the author: an unmarked reply from the same account counts as new.
+    The marker counts only from an account that can write to the
     repository, so someone without write access can't pass a comment off as a round's
-    reply. A thread whose newest comment is a round's own reply holds nothing.
+    reply. A resolving reply, including the boss upholding a decline, also carries
+    `<!-- proofkin-review-resolved -->`. The step and boss also check older replies
+    with just the first marker, even after reopening the thread.
   - **If the boss can't read the review threads before merging**, it holds the merge and
-    says so on the card. It tries again on its next pass.
+    says so on the card. It tries again on its next pass. This check is for GitHub,
+    not Azure Repos.
 - **Address review comments** (#1388). When the step's handling of its review threads doesn't
   go on by itself (it waits for a person, for example for threads a round declined; its rounds
   are used up or stopped; or the boss's judgment of a decline failed), its card offers
@@ -724,6 +715,34 @@ ship after ok pr @alice:shop
   a pull request labeled `windows`, even when GitHub requires only other checks
   ([the checks a label starts](#labeled-checks)). A cancelled check run isn't a failure: it
   gets no CI-fix round ([cancelled checks](cancelled-checks.md)).
+  **Limits in the conversation** ([#3605](https://github.com/mcbelton/proofkin/issues/3605)).
+  On GitHub the round reads the pull request's visible top-level comments by people who
+  can push. It skips Proofkin's own comments, even from the
+  same account, and ignores quoted lines. These are
+  [limits, not extra permission](trust.md#untrusted-text).
+  Name the path, for example *Please don't change `tests/load-budget.test.cjs`* or
+  *Leave `README.md` alone*. The round restores protected files before checking the
+  remaining edits. A file request holds for every later CI fix too: to lift it, edit,
+  hide or delete the comment. *Wait for main* holds the whole fix, but only when posted
+  since the failed head's commit time: the next push ends it. In that case, or if no edits
+  remain after a file request, the round takes just the checked newer main as below.
+  If it can't, it says *CI needs a person: a comment asks to wait for main*. Its
+  comment links the comments it followed. If the limits change before the push,
+  it stops rather than pushing a fix checked under the old limits.
+  **When a test fails on main too** ([#3643](https://github.com/mcbelton/proofkin/issues/3643)),
+  the agent leaves it to [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
+  For a pull request targeting the default branch, it compares the failed tests in GitHub
+  Actions logs with the repository's open failing-main `P0` issues and the failed jobs
+  of the latest push to that branch. If they explain every failure, the card and a
+  comment name the issue or push run, for example, *`agents::shared` fails on main too
+  (#3604): waiting for main's fix*. It runs no model, pushes nothing and spends no CI fix.
+  Once the matching issues close and the latest push has no pending or failing runs,
+  if those same checks still fail on the same attempts, it checks and pushes just the
+  merge of the newer main as below, then waits for CI on that head. It does so even if
+  review rounds used up the step's rounds meanwhile; if other checks fail by then, it asks
+  for a person.
+  With other failures, the model is told which tests to leave to main and to fix only the
+  others. The round's `failing-tests` check leaves out main's tests too.
   The task is to fix the cause and change nothing else, never skipping or deleting a
   failing test.
   It gets two attempts and reruns the original work's `verify=` checks. If they pass,
@@ -734,8 +753,13 @@ ship after ok pr @alice:shop
   characters, and through the [outbound filter](security-model.md#outbound-markdown), so an image in it
   loads nothing). If the model gave no reason, they say so. They also name the job, model
   and passed checks and say the commit came after the sign-offs.
-  If it can't make a checked fix, it comments
-  `CI needs a person: <job>` and keeps waiting.
+  **If the model changes nothing** ([#3606](https://github.com/mcbelton/proofkin/issues/3606)),
+  the fix may already be on the base branch. If the head lacks commits from that branch,
+  the same CI-fix round checks and pushes just the merge, not an empty `Fix CI` commit.
+  Its comment names the base and commit it took, and the step waits for CI on the new head.
+  It doesn't take a base commit whose CI failed. If there's no newer base to take, or the
+  round otherwise can't make a checked fix, it comments `CI needs a person: <job>` and
+  keeps waiting.
   It reads the failed job's own log as soon as that job ends, even while other jobs of its
   run still go, and sends a test failure to the model at once. While the log can't be read
   yet because the job's run is still in progress, the round waits as long as the run's other

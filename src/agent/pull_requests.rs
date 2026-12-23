@@ -749,6 +749,7 @@ impl Inner {
                     &share,
                     &opened,
                     ask,
+                    &task.issues,
                     &signed,
                     head,
                     &reviewing,
@@ -943,6 +944,7 @@ impl Inner {
                 Some(&base),
                 &on,
                 None,
+                None,
                 pulls.maintenance_check_timeout(),
                 false,
             ))
@@ -1033,6 +1035,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         ask: &PullRequestAsk,
+        closes: &[String],
         signed: &Evidence,
         mut head: String,
         reviewing: &[&str],
@@ -1499,6 +1502,21 @@ impl Inner {
                 // Rounds act only on comments from those the requester and the folder's owner
                 // chose; a person acts on the rest (#1213).
                 if !ask.comments_off {
+                    match rounds.reopen_disputes(snapshot, pulls, &share.name).await {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            poll_after = Duration::ZERO;
+                            continue;
+                        }
+                        Err(error) => {
+                            let note = crate::redact::redact(&format!(
+                                "{error:#}; the step tries again on its next pass"
+                            ))
+                            .0;
+                            report(&mut last_wait, &note, Waiting::Github);
+                            continue;
+                        }
+                    }
                     let asked = plan_reviewers
                         .iter()
                         .map(String::as_str)
@@ -1784,7 +1802,8 @@ impl Inner {
                         let names: Vec<String> =
                             queued.iter().map(|check| check.name.clone()).collect();
                         // Named before its retry record is borrowed from the rounds.
-                        let round = rounds.ci_round();
+                        let mut round = rounds.ci_round();
+                        let mut has_round = rounds.has_ci_round(&head);
                         let reruns = rounds.ci_reruns_on(&head);
                         let retry = if ci_stalled {
                             rounds.ask_ci(&head)
@@ -1796,6 +1815,12 @@ impl Inner {
                             report_retry(wait, &mut last_wait, &mut poll_after);
                             continue;
                         }
+                        has_round |= retry.requested;
+                        if !has_round {
+                            // Only its wait for main's fix brought it here.
+                            round =
+                                format!("update with {}", now.base.as_deref().unwrap_or("main"));
+                        }
                         let fixed = self.fix_pull_ci(
                             pulls,
                             id,
@@ -1804,12 +1829,14 @@ impl Inner {
                             opened,
                             tip,
                             now.base.as_deref(),
+                            closes,
                             &ask.commit,
                             signed,
                             &queued,
                             &ask.labels,
                             &reruns,
                             &round,
+                            has_round,
                             merger,
                             retry,
                             &mut statuses,
@@ -1861,7 +1888,9 @@ impl Inner {
                         }
                         let needs_person = retry.needs_person;
                         let stopped = retry.stops_exhausted();
-                        rounds.end_ci(&head, stopped);
+                        if !retry.main.waiting() {
+                            rounds.end_ci(&head, stopped);
+                        }
                         if needs_person {
                             ci_needs_person = Some(rounds.ci_person_wait(&head, &fixing));
                         }
@@ -3221,6 +3250,7 @@ impl Inner {
                 base,
                 &commit,
                 kept.late.take(),
+                None,
                 pulls.maintenance_check_timeout(),
                 true,
             ))

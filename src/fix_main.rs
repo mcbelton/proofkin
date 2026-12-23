@@ -513,19 +513,90 @@ fn run_of_repo_named(body: &str, repo: &str) -> Option<u64> {
 
 /// The failing tests an issue's text lists (`` - `id` `` lines, as #1877's workflows write
 /// them), those that are test ids only.
-fn failing_tests(body: &str) -> Vec<String> {
-    body.lines()
-        .filter_map(|line| {
-            let id = line.trim().strip_prefix("- `")?.strip_suffix('`')?;
-            let plain = !id.is_empty()
-                && id.len() <= 200
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-'));
-            plain.then(|| id.to_owned())
-        })
-        .take(MAX_TESTS)
-        .collect()
+fn failing_tests(body: &str) -> impl Iterator<Item = String> + '_ {
+    body.lines().filter_map(|line| {
+        let id = line.trim().strip_prefix("- `")?.strip_suffix('`')?;
+        let plain = !id.is_empty()
+            && id.len() <= 200
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-'));
+        plain.then(|| id.to_owned())
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct MainCi {
+    pub(crate) issues: BTreeMap<u64, Vec<String>>,
+    pub(crate) failed_runs: Vec<u64>,
+    pub(crate) pending: bool,
+}
+
+/// The worker doing a CI fix need not be the boss that took the issue. Read the live
+/// list with the folder's account, including breaks still being triaged (#3643).
+pub(crate) async fn main_ci(
+    creds: &crate::github::GithubCredentials,
+    repo: &crate::github::Repo,
+    closes: &[String],
+) -> Result<MainCi> {
+    let gh = Github::new(creds.clone());
+    let mut ci = MainCi::default();
+    for issue in gh.open_p0(&repo.slug).await? {
+        let Some(run) = run_of_repo_named(&issue.body, &repo.slug) else {
+            continue;
+        };
+        if has_label(&issue.labels, FLAKY) {
+            continue;
+        }
+        if issue.bot {
+            // The reporting workflow itself may still be running.
+            if gh
+                .run_if_any(&repo.slug, run)
+                .await?
+                .is_none_or(|r| r.branch != repo.branch)
+            {
+                continue;
+            }
+        } else if !gh.can_push(&repo.slug, &issue.author).await?
+            || gh
+                .failed_run(&repo.slug, &repo.branch, &issue.body)
+                .await?
+                .is_none()
+        {
+            continue;
+        }
+        // As for the merge hold, the pull request fixing main mustn't wait for itself.
+        if closes
+            .iter()
+            .any(|s| hold::names(s, &repo.slug, issue.number))
+        {
+            return Ok(MainCi::default());
+        }
+        if let Some((_, list)) = issue.body.split_once("Failing tests:") {
+            ci.issues
+                .insert(issue.number, failing_tests(list).collect());
+        }
+    }
+    for run in gh.latest_push(&repo.slug, &repo.branch).await? {
+        if run.failed() {
+            ci.failed_runs.push(run.id);
+        }
+        ci.pending |= !run.completed();
+    }
+    Ok(ci)
+}
+
+pub(crate) async fn failed_push_jobs(
+    creds: &crate::github::GithubCredentials,
+    repo: &str,
+    run: u64,
+) -> Result<Vec<u64>> {
+    let (jobs, _) = Github::new(creds.clone()).jobs(repo, run).await?;
+    Ok(jobs
+        .into_iter()
+        .filter(github::Job::failed)
+        .map(|j| j.id)
+        .collect())
 }
 
 /// The jobs an issue's text says GitHub cancelled after they ran past its time limit (#3120):
@@ -926,7 +997,7 @@ impl Intake<'_> {
                 }
                 Source::Person {
                     login: issue.author.clone(),
-                    run: self.failed_run(repo, branch, &issue.body).await?,
+                    run: self.gh.failed_run(repo, branch, &issue.body).await?,
                 }
             }
         };
@@ -955,7 +1026,7 @@ impl Intake<'_> {
             labeled: false,
             rerun: None,
             facts: Some(Break {
-                tests: failing_tests(&issue.body),
+                tests: failing_tests(&issue.body).take(MAX_TESTS).collect(),
                 ..Break::default()
             }),
             cancelled: cancelled_jobs(&issue.body),
@@ -979,17 +1050,18 @@ impl Intake<'_> {
         }
         self.post_take(repo, issue.number, over).await
     }
+}
 
+impl Github {
     /// The run of `repo` that a person's issue text `body` names, if it failed on `branch`, the
     /// default branch: the break the issue shows, also once its failed jobs were re-run since
-    /// (see [`Intake::failed_attempt`]). None when it names none, or one GitHub doesn't have or
+    /// (see [`Github::failed_attempt`]). None when it names none, or one GitHub doesn't have or
     /// that didn't fail there.
     async fn failed_run(&self, repo: &str, branch: &str, body: &str) -> Result<Option<u64>> {
         let Some(id) = run_of_repo_named(body, repo) else {
             return Ok(None);
         };
         let Some(run) = self
-            .gh
             .run_if_any(repo, id)
             .await?
             .filter(|run| run.branch == branch)
@@ -1001,7 +1073,9 @@ impl Intake<'_> {
             .await?
             .map(|_| run.id))
     }
+}
 
+impl Intake<'_> {
     /// Takes taken issue `number` of `repo` as far as it can go now, while this agent acts on it
     /// (see [`takers`]): its triage, its verdict told, and its plan drafted and started. Right
     /// before each act it can't take back, it reads again that it still holds the issue (see
@@ -1100,7 +1174,7 @@ impl Intake<'_> {
         // says.
         let failed = match taken.rerun {
             Some(attempt) => Some(attempt),
-            None => self.failed_attempt(repo, &run, &taken.cancelled).await?,
+            None => self.gh.failed_attempt(repo, &run, &taken.cancelled).await?,
         };
         // What main says now, once read (see [`Intake::main_now`]).
         let mut now: Option<MainNow> = None;
@@ -1173,7 +1247,9 @@ impl Intake<'_> {
             }
         })
     }
+}
 
+impl Github {
     /// The attempt `run` of `repo`, as GitHub gives it at its latest attempt, failed on: its
     /// first attempt that ended failing, none while none did. An attempt that ended cancelled
     /// ended failing too when its issue says GitHub cancelled a job of that attempt after it ran
@@ -1188,7 +1264,6 @@ impl Intake<'_> {
         let timed_out = |attempt: u32| cancelled.iter().any(|c| c.of_attempt(attempt));
         for attempt in 1..run.attempt {
             if self
-                .gh
                 .attempt(repo, run.id, attempt)
                 .await?
                 .ended_failing(timed_out(attempt))
@@ -1200,7 +1275,9 @@ impl Intake<'_> {
             .ended_failing(timed_out(run.attempt))
             .then_some(run.attempt))
     }
+}
 
+impl Intake<'_> {
     /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue `number`,
     /// while this agent still holds it (see [`Intake::still_holds`]): its next attempt answers
     /// the triage once it ends, also when GitHub refuses the re-run because one that another

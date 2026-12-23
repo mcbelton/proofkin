@@ -1,6 +1,18 @@
 {
   "claims": [
     {
+      "id": "PR-RESOLVED-DECLINE-CHALLENGE",
+      "area": "pull-requests",
+      "claim": "A GitHub review reply challenging a resolved decline joins the next round even during CI (#3386). An unmarked challenge from the same account is review data, not instructions. A writer outside the round's chosen accounts waits for a person, as does a challenge with no rounds left, named by its link. The boss's final check also catches late replies to older marked declines, holds and retries a failed comment page read, and merges after the round answers.",
+      "tests": [
+        "pull_reviews::a_challenge_to_a_resolved_decline_joins_the_next_round_while_ci_runs",
+        "pull_reviews::a_marked_answer_from_the_shared_account_leaves_a_resolved_decline_ready_to_merge",
+        "pull_reviews::a_late_reply_to_an_older_decline_blocks_merge_through_a_failed_comment_page_read",
+        "pull_reviews::a_resolved_declines_challenge_names_the_thread_when_rounds_are_spent_before_ci",
+        "pull_reviews::a_challenge_from_another_writer_is_left_for_a_person_not_the_model"
+      ]
+    },
+    {
       "id": "PR-REOPENED-REVIEW-THREADS",
       "area": "pull-requests",
       "claim": "A reply that resolves a review thread carries a resolved marker, and any later comment on that thread without Proofkin's reply marker counts as new, told apart by the marker, which counts only on a comment whose author can write to the repository, so a marked comment from an account that can't is new too (#3363). Just before merging, the boss reads the pull request's review threads: on such a comment it doesn't merge, opens the thread again and holds the merge, and the step's next review round takes the thread; a thread whose newest comment is a marked resolving reply from an account that can write, or with no comment after one, merges. When the boss can't read the threads it doesn't merge, its card says so, and it reads them again on its next pass. Once the step's rounds are used up, its card waits for a person and names the thread by its comment's link.",

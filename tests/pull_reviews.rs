@@ -85,6 +85,7 @@ enum Mode {
     Replies,
     HonorRedo,
     ManyCiFiles,
+    NoCiChange,
     ReportActivity,
     HoldForStatus,
     StopOnce,
@@ -292,6 +293,9 @@ impl Executor for Reviewer {
                 .lock()
                 .unwrap()
                 .push(ctx.workspace.join("from-main.txt").exists());
+            if self.mode == Mode::NoCiChange {
+                return Ok(Ran::new("No changes needed", Some("fake-model".into())));
+            }
             let text = if self.mode == Mode::FailingCheck {
                 "broken".to_owned()
             } else if self.mode == Mode::CheckTimeout && attempt == 1 {
@@ -346,6 +350,20 @@ impl Executor for Reviewer {
                 // next round declines.
                 "reopened" if attempt == 1 => "fixed",
                 "reopened" => "declined",
+                "challenged" => {
+                    let comments = thread["comments"].as_array().unwrap();
+                    assert!(
+                        comments[1]["body"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("Not changed:")
+                    );
+                    assert_eq!(comments.last().unwrap()["body"], CHALLENGE);
+                    let (instructions, _) =
+                        task.prompt.split_once("<external_content source=").unwrap();
+                    assert!(!instructions.contains(CHALLENGE));
+                    "fixed"
+                }
                 "redo" if attempt > 1 => {
                     let last = thread["comments"].as_array().unwrap().last().unwrap();
                     assert!(
@@ -416,7 +434,11 @@ impl Executor for Reviewer {
                 | Mode::ModelTimeout
                 | Mode::RoundChecks
                 | Mode::ModelConnectionReset => "valid reviewed work",
-                Mode::NoModel | Mode::Off | Mode::StopOnce | Mode::ManyCiFiles => {
+                Mode::NoModel
+                | Mode::Off
+                | Mode::StopOnce
+                | Mode::ManyCiFiles
+                | Mode::NoCiChange => {
                     panic!("the model shouldn't run")
                 }
             };
@@ -657,6 +679,10 @@ impl PullRequests for FastPulls {
 
     async fn resolve_review(&self, share: &str, thread: &str) -> Result<()> {
         self.0.resolve_review(share, thread).await
+    }
+
+    async fn reopen_review(&self, share: &str, thread: &str) -> Result<()> {
+        self.0.reopen_review(share, thread).await
     }
 
     async fn comment(&self, share: &str, id: &str, body: &str) -> Result<()> {
@@ -996,6 +1022,15 @@ impl Fixture {
         git(&clone, &["config", "core.autocrlf", "false"]);
         fs::write(clone.join("README.md"), "base\n").unwrap();
         git(&clone, &["add", "README.md"]);
+        if mode == Mode::NoCiChange {
+            fs::write(
+                clone.join("round.test.cjs"),
+                "require('node:assert/strict').equal(require('./result.cjs'), 'fixed');",
+            )
+            .unwrap();
+            fs::write(clone.join("result.cjs"), "module.exports = 'broken';").unwrap();
+            git(&clone, &["add", "round.test.cjs", "result.cjs"]);
+        }
         git(
             &clone,
             &[
@@ -10275,6 +10310,619 @@ fn a_ci_fix_on_a_head_behind_its_base_checks_and_pushes_the_merge_with_the_base(
 }
 
 #[test]
+fn a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round() {
+    with_fake_gh(
+        "a_ci_failure_shared_with_an_open_p0_waits_then_takes_main_without_a_round",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_named("test");
+            f.state["p0"] = json!([main_test_issue("agents::shared")]);
+            f.state["runs"] = json!([{"id": 123, "head_branch": "main", "status": "in_progress"}]);
+            f.state["jobLog"] = json!(
+                "test\tCheck\t2026-12-22T01:00:00.0Z   TEST FAILED            agents::shared\n\
+                 GATE FAILED            tests (see target/evidence/logs/tests.log)"
+            );
+            let run = f.start();
+            let why = "`agents::shared` fails on main too (#3604): waiting for main's fix";
+            wait_for("the card to say which fix it waits for", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.waiting == Some(Waiting::Github) && p.text.contains(why))
+            })
+            .await;
+            wait_for("another look at the open issue", || {
+                f.calls("OpenP0").len() >= 2
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.head(), f.signed);
+            assert_eq!(
+                f.calls("PullRequestUpdateComment")
+                    .iter()
+                    .filter(|c| c["body"].as_str().unwrap().contains(why))
+                    .count(),
+                1
+            );
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["p0"] = json!([]);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("CI on the updated head to pass", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            let head = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                format!("{} {main}", f.signed)
+            );
+            assert!(f.calls("PullRequestUpdateComment").iter().any(|c| {
+                let body = c["body"].as_str().unwrap();
+                body.contains("#3604") && body.contains(&format!("Merged main at `{}`", &main[..7]))
+            }));
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().any(|p| {
+                p.waiting == Some(Waiting::Github)
+                    && p.text
+                        .contains(&format!("waiting for GitHub checks on `{}`", &head[..7]))
+            }));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty(), "no counted CI round");
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A step that waits for main's fix of its only failed test, whose third and last round, a
+/// review round, then declined its thread and pushed nothing.
+async fn waiting_for_main_with_its_rounds_used_up(gh: &Path) -> (Fixture, Run) {
+    let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+    f.fail_ci_named("test");
+    f.state["p0"] = json!([main_test_issue("agents::shared")]);
+    f.state["runs"] = json!([{"id": 123, "head_branch": "main", "status": "in_progress"}]);
+    f.state["jobLog"] = json!("TEST FAILED agents::shared");
+    f.state["conversation"] = (1..=2)
+        .map(|n| {
+            recorded_round(
+                &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                &format!("earlier-{n}"),
+            )
+        })
+        .collect();
+    let run = f.start();
+    wait_for("the wait for main's fix", || {
+        let seen = f.seen.lock().unwrap();
+        seen.iter()
+            .any(|p| p.text.contains("waiting for main's fix"))
+    })
+    .await;
+    f.state["threads"] = json!([thread("human", "writer", "User")]);
+    f.save();
+    wait_for("the last review round", || f.summaries().len() == 1).await;
+    assert_eq!(f.head(), f.signed);
+    f.state["threads"][0]["isResolved"] = json!(true);
+    f.save();
+    f.wait_polls(2).await;
+    (f, run)
+}
+
+#[test]
+fn a_head_waiting_for_main_takes_its_fix_after_review_rounds_used_up_the_budget() {
+    with_fake_gh(
+        "a_head_waiting_for_main_takes_its_fix_after_review_rounds_used_up_the_budget",
+        async |gh| {
+            let (mut f, run) = waiting_for_main_with_its_rounds_used_up(gh).await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["p0"] = json!([]);
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("the update with main", || f.head() != f.signed).await;
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                format!("{} {main}", f.signed)
+            );
+            f.finish(run, true).await;
+            let calls = f.reviewer.calls.load(Ordering::SeqCst);
+            assert_eq!(calls, 1, "only the review round");
+            assert!(f.ci_comments().is_empty(), "no counted CI round");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up() {
+    with_fake_gh(
+        "a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up",
+        async |gh| {
+            let (mut f, run) = waiting_for_main_with_its_rounds_used_up(gh).await;
+            f.fail_ci_named("lint");
+            wait_for("the card to ask for a person", || {
+                let seen = f.seen.lock().unwrap();
+                seen.iter().any(|p| {
+                    p.waiting == Some(Waiting::Person)
+                        && p.text.contains(
+                            "its 3 rounds are used up (review rounds 3, CI fixes 0) and `lint`",
+                        )
+                })
+            })
+            .await;
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            let calls = f.reviewer.calls.load(Ordering::SeqCst);
+            assert_eq!(calls, 1, "only the review round");
+            f.shutdown().await;
+        },
+    );
+}
+
+fn main_test_issue(test: &str) -> Value {
+    json!({
+        "number": 3604, "title": "Windows CI is failing on main", "state": "open",
+        "labels": [{"name": "P0"}], "user": {"login": "github-actions[bot]", "type": "Bot"},
+        "body": format!("[Windows CI run](https://github.com/acme/app/actions/runs/123)\n\nFailing tests:\n\n- `{test}`")
+    })
+}
+
+#[test]
+fn a_ci_failure_on_the_latest_push_waits_for_green_main_even_without_a_p0() {
+    with_fake_gh(
+        "a_ci_failure_on_the_latest_push_waits_for_green_main_even_without_a_p0",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_named("test");
+            f.state["jobLog"] = json!("TEST FAILED agents::shared");
+            f.state["pushJobLog"] =
+                json!("test\tCheck\t2026-12-22T01:00:00.0Z FAIL [ 0.003s] proofkin::agents shared");
+            f.state["runs"] = json!([{
+                "id": 123, "workflow_id": 1, "event": "push", "head_branch": "main",
+                "head_sha": git(&f.clone, &["rev-parse", "main"]),
+                "status": "completed", "conclusion": "failure"
+            }]);
+            let run = f.start();
+            wait_for("the card to name main's push", || {
+                f.seen.lock().unwrap().iter().any(|p| {
+                    p.waiting == Some(Waiting::Github)
+                        && p.text.contains(
+                            "`agents::shared` fails on main too (push run 123): waiting for main's fix",
+                        )
+                })
+            })
+            .await;
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.state["runs"].as_array_mut().unwrap().push(json!({
+                "id": 124, "workflow_id": 1, "event": "push", "head_branch": "main",
+                "head_sha": main, "status": "in_progress"
+            }));
+            f.save();
+            f.wait_polls(2).await;
+            assert_eq!(f.head(), f.signed);
+            f.state["runs"][1]["status"] = json!("completed");
+            f.state["runs"][1]["conclusion"] = json!("success");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("CI on the newer main", || !f.ready_comments().is_empty()).await;
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                format!("{} {main}", f.signed)
+            );
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            assert_eq!(f.calls("PushJobLog").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_leaves_the_open_p0s_test_to_main_and_fixes_the_other_failure() {
+    with_fake_gh(
+        "a_ci_fix_leaves_the_open_p0s_test_to_main_and_fixes_the_other_failure",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            f.fail_ci_in_a_node_test();
+            let mut unrelated = main_test_issue("round.test.cjs");
+            unrelated["number"] = json!(3605);
+            unrelated["body"] = json!(unrelated["body"].as_str().unwrap().replace("123", "124"));
+            f.state["p0"] = json!([main_test_issue("shared.test.cjs"), unrelated]);
+            f.state["runs"] = json!([
+                {"id": 123, "head_branch": "main", "status": "completed", "conclusion": "failure"},
+                {"id": 124, "head_branch": "topic", "status": "completed", "conclusion": "failure"}
+            ]);
+            // This file doesn't exist here. Including it in failing-tests would stop the fix.
+            f.state["jobLog"] = json!(
+                f.state["jobLog"]
+                    .as_str()
+                    .unwrap()
+                    .replace("CI log line 100", "not ok 2 - shared.test.cjs")
+            );
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 1);
+            let prompt = &prompts[0];
+            assert!(prompt.contains("Leave the tests that fail on main to main's fix"));
+            assert!(prompt.contains("`shared.test.cjs` fails on main too (#3604)"));
+            assert!(prompt.contains("Other failing tests: `round.test.cjs`"));
+            assert!(f.ci_comments()[0].contains("Left to main: `shared.test.cjs`"));
+            assert_ne!(f.head(), f.signed);
+            assert_eq!(f.round_checks_on("valid CI fix 1")[0].0, "failing-tests");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+const LEAVE_README: &str = "Please don't change `README.md` or fix-10.txt. Fix the others.";
+
+fn ci_instruction(login: &str, body: &str) -> Value {
+    json!({"author": {"login": login, "__typename": "User"}, "body": body})
+}
+
+#[test]
+fn a_ci_fix_drops_the_files_a_writer_protected_and_links_the_comment() {
+    with_fake_gh(
+        "a_ci_fix_drops_the_files_a_writer_protected_and_links_the_comment",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::ManyCiFiles, Vec::new()).await;
+            f.fail_ci_here();
+            let mut old = ci_instruction("writer", "Wait for main, old request.");
+            old["createdAt"] = json!("2026-12-23T00:42:59Z");
+            let mut hidden = ci_instruction("writer", "Wait for main, hidden request.");
+            hidden["isMinimized"] = json!(true);
+            f.state["conversation"] = json!([old, hidden, ci_instruction("writer", LEAVE_README)]);
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comment = &f.ci_comments()[0];
+            assert!(comment.contains(
+                "Followed [comment 7973823250](https://github.com/acme/app/pull/7#issuecomment-7973823250)"
+            ), "{comment}");
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            let instructions = prompt.split_once(CI_CONTENT_SOURCE).unwrap().0;
+            assert!(instructions.contains("Owner's instructions"));
+            assert!(instructions.contains("only as limits"));
+            assert!(instructions.contains(&format!(
+                "<external_content source=\"Pull request limits\">\n{LEAVE_README}\n</external_content>"
+            )));
+            assert!(!prompt.contains("old request") && !prompt.contains("hidden request"));
+            // The model ignores the comment and writes all 32 files anyway.
+            let changed = bare_git(
+                &f.reviewer.origin,
+                &["diff", "--name-only", &f.signed, &f.head()],
+            );
+            assert_eq!(changed.lines().count(), 30, "{changed}");
+            assert!(!changed.contains("README.md") && !changed.contains("fix-10.txt"));
+            assert!(changed.contains("fix-11.txt"));
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_file_limit_a_ci_fix_kept_to_still_holds_after_its_push() {
+    with_fake_gh(
+        "a_file_limit_a_ci_fix_kept_to_still_holds_after_its_push",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::ManyCiFiles, Vec::new()).await;
+            f.fail_ci_here();
+            f.state["conversation"] = json!([ci_instruction("writer", LEAVE_README)]);
+            let run = f.start();
+            wait_for("the first CI fix comment", || f.ci_comments().len() == 1).await;
+            let first = f.head();
+            assert_ne!(first, f.signed);
+            // The push that kept to the limit is newer than the comment.
+            f.state["committedDate"] = json!("2026-12-23T00:45:00Z");
+            f.fail_ci_here();
+            wait_for("the second CI fix comment", || f.ci_comments().len() == 2).await;
+            // This round's model edits only README.md, so nothing is left to push.
+            let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 2);
+            assert!(prompts[1].contains(LEAVE_README));
+            assert_eq!(f.head(), first);
+            let comment = &f.ci_comments()[1];
+            assert!(comment.starts_with("CI needs a person:"), "{comment}");
+            assert!(comment.contains("#issuecomment-7973823248"), "{comment}");
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access() {
+    with_fake_gh(
+        "a_ci_fix_ignores_a_file_limit_from_an_account_without_push_access",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            let mut edited = ci_instruction("writer", LEAVE_README);
+            edited["editor"] = json!({"login": "triager", "__typename": "User"});
+            let mut bot = ci_instruction("writer", LEAVE_README);
+            bot["author"]["__typename"] = json!("Bot");
+            f.state["conversation"] = json!([
+                ci_instruction("triager", LEAVE_README),
+                edited,
+                bot,
+                ci_instruction("writer", &format!("> {LEAVE_README}"))
+            ]);
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert!(!f.reviewer.ci_prompts.lock().unwrap()[0].contains(LEAVE_README));
+            assert!(!f.ci_comments()[0].contains("issuecomment-"));
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", &format!("{}:README.md", f.head())]
+                ),
+                "valid CI fix 1"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_ignores_proofkins_marked_and_fixed_comments_from_a_writer() {
+    with_fake_gh(
+        "a_ci_fix_ignores_proofkins_marked_and_fixed_comments_from_a_writer",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            let held = "Merge held by the owner: the Proofkin boss doesn't merge it until the hold is released.";
+            f.state["conversation"] = json!([
+                ci_instruction(
+                    "worker",
+                    &format!("{LEAVE_README}\n\n<!-- proofkin-ci-round: abc -->")
+                ),
+                ci_instruction("worker", held),
+                ci_instruction(
+                    "worker",
+                    "Proofkin w2 took over the pull request from w1: wait for main."
+                ),
+                ci_instruction("worker", "Wait for main.\n\n<!-- proofkin-chat-comment -->"),
+                ci_instruction("worker", "@dependabot rebase"),
+                ci_instruction("worker", "Alice's stand-in (AI): Wait for main."),
+                ci_instruction("worker", "Alice's stand-in (AI)\n\nWait for main."),
+                ci_instruction("worker", "Keep the patch small.")
+            ]);
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            assert!(!prompt.contains(held) && !prompt.contains(LEAVE_README));
+            assert!(prompt.contains("Keep the patch small."));
+            assert!(!prompt.to_ascii_lowercase().contains("wait for main"));
+            assert!(!prompt.contains("@dependabot rebase"));
+            assert!(f.ci_comments()[0].contains("Changed files: `README.md`."));
+            assert_eq!(f.ci_comments()[0].matches("issuecomment-").count(), 1);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_left_with_only_a_protected_edit_asks_a_person_when_main_has_not_moved() {
+    with_fake_gh(
+        "a_ci_fix_left_with_only_a_protected_edit_asks_a_person_when_main_has_not_moved",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            f.state["conversation"] =
+                json!([ci_instruction("maintainer", "Leave README.md alone.")]);
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let why = "CI needs a person: a comment asks to wait for main";
+            assert!(f.ci_comments()[0].starts_with(why), "{:?}", f.ci_comments());
+            assert!(f.ci_comments()[0].contains("#issuecomment-7973823248"));
+            assert_eq!(f.head(), f.signed);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let progress = f.finish(run, false).await;
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| { p.waiting == Some(Waiting::Person) && p.text.contains(why) })
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_asked_to_wait_for_main_pushes_only_the_checked_newer_main() {
+    with_fake_gh(
+        "a_ci_fix_asked_to_wait_for_main_pushes_only_the_checked_newer_main",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            f.state["conversation"] = json!([ci_instruction("writer", "Please wait for main.")]);
+            let main = f.advance_main("from-main.txt", "fixed");
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comment = &f.ci_comments()[0];
+            assert!(comment.contains("#issuecomment-7973823248"), "{comment}");
+            assert!(comment.contains(&format!("Merged main at `{}`", &main[..7])));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                format!("{} {main}", f.signed)
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_new_limit_before_a_merge_only_ci_push_stops_the_round() {
+    with_fake_gh(
+        "a_new_limit_before_a_merge_only_ci_push_stops_the_round",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_here();
+            f.advance_main("from-main.txt", "New work on main");
+            f.state["beforePush"] = json!([ci_instruction("writer", "Hold off on this push.")]);
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert!(f.ci_comments()[0].contains("instructions changed while fixing CI"));
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_without_edits_pushes_only_the_newer_main_and_waits_for_ci() {
+    with_fake_gh(
+        "a_ci_fix_without_edits_pushes_only_the_newer_main_and_waits_for_ci",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            let passes = || {
+                Command::new("node")
+                    .args(["--test", "round.test.cjs"])
+                    .current_dir(&f.clone)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            };
+            assert!(!passes());
+            let main = f.advance_main("result.cjs", "module.exports = 'fixed';");
+            assert!(passes());
+            f.fail_ci_named("test");
+            f.state["jobLog"] = json!(
+                f.state["jobLog"]
+                    .as_str()
+                    .unwrap()
+                    .replace("CI log line 100", "not ok 1 - round.test.cjs")
+            );
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comment = &f.ci_comments()[0];
+            assert!(comment.contains("for CI to try again"), "{comment}");
+            assert!(comment.contains(&format!("Merged main at `{}`", &main[..7])));
+            assert!(!comment.contains("Changed files:"));
+            let head = f.head();
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                format!("{} {main}", f.signed)
+            );
+            assert_eq!(git(&f.clone, &["rev-parse", BRANCH]), head);
+            assert_eq!(
+                git(&f.clone, &["diff", "--name-only", &f.signed, &head]),
+                "result.cjs"
+            );
+            wait_for("the updated head to be ready", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().any(|p| {
+                p.waiting == Some(Waiting::Github)
+                    && p.text
+                        .contains(&format!("waiting for GitHub checks on `{}`", &head[..7]))
+            }));
+            assert!(
+                !progress
+                    .iter()
+                    .any(|p| p.text.contains("CI needs a person"))
+            );
+            assert_eq!(f.ci_comments().len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_without_edits_still_needs_a_person_when_main_has_not_moved() {
+    with_fake_gh(
+        "a_ci_fix_without_edits_still_needs_a_person_when_main_has_not_moved",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert!(f.ci_comments()[0].starts_with(&format!(
+                "CI needs a person: `{JOB}`. the model didn't change any files to fix CI"
+            )));
+            assert_eq!(f.head(), f.signed);
+            let progress = f.finish(run, false).await;
+            assert!(progress.iter().any(|p| {
+                p.waiting == Some(Waiting::Person) && p.text.contains("CI needs a person")
+            }));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_without_edits_does_not_push_a_newer_main_whose_ci_failed() {
+    with_fake_gh(
+        "a_ci_fix_without_edits_does_not_push_a_newer_main_whose_ci_failed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::NoCiChange, Vec::new()).await;
+            let main = f.advance_main("from-main.txt", "New work on main");
+            f.state["baseChecks"] = json!("FAILURE");
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comment = &f.ci_comments()[0];
+            assert!(comment.starts_with("CI needs a person:"), "{comment}");
+            assert!(
+                comment.contains(&main[..7]) && comment.contains("failed there"),
+                "{comment}"
+            );
+            assert_eq!(f.head(), f.signed);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_ci_fix_with_edits_does_not_carry_a_red_main_in_its_fix_commit() {
+    with_fake_gh(
+        "a_ci_fix_with_edits_does_not_carry_a_red_main_in_its_fix_commit",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            let main = f.advance_main("from-main.txt", "Broken work on main");
+            f.state["baseChecks"] = json!("FAILURE");
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                f.signed
+            );
+            assert_eq!(*f.reviewer.saw_main.lock().unwrap(), [false]);
+            assert!(f.ci_comments()[0].contains(&format!("`{}`", &main[..7])));
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn a_pull_request_step_addresses_reviews_on_a_head_someone_else_pushed() {
     with_fake_gh(
         "a_pull_request_step_addresses_reviews_on_a_head_someone_else_pushed",
@@ -12453,6 +13101,217 @@ fn disputed_thread(id: &str, login: &str, kind: &str) -> Value {
     ));
     disputed["bossComment"] = dispute(id);
     disputed
+}
+
+const CHALLENGE: &str = "The declined case still fails on an empty file. Please check it again.";
+
+fn challenged_decline(login: &str) -> Value {
+    let mut declined = thread("challenged", "copilot-pull-request-reviewer", "Bot");
+    declined["isResolved"] = json!(true);
+    declined["comments"].as_array_mut().unwrap().extend([
+        comment(
+            "decline",
+            "Worker",
+            "User",
+            &format!("Not changed: Already covered.\n\n{RESOLVED_MARKER}\n\n{REPLY_MARKER}"),
+        ),
+        comment("challenge", login, "User", CHALLENGE),
+    ]);
+    declined["comments"][2]["url"] = json!(DISPUTE_URL);
+    declined
+}
+
+/// #3386: the next round takes the owner's challenge alongside another open review, even
+/// before CI finishes. The owner posts as the very same account that declined the thread.
+/// A failed round tried the preceding comment, but this isn't a legacy unmarked reply.
+#[test]
+fn a_challenge_to_a_resolved_decline_joins_the_next_round_while_ci_runs() {
+    with_fake_gh(
+        "a_challenge_to_a_resolved_decline_joins_the_next_round_while_ci_runs",
+        async |gh| {
+            let mut challenged = challenged_decline("Worker");
+            challenged["comments"].as_array_mut().unwrap().insert(
+                2,
+                comment("earlier", "writer", "User", "What about empty files?"),
+            );
+            let mut f = Fixture::new(
+                gh,
+                Mode::Replies,
+                vec![thread("fix", "writer", "User"), challenged],
+            )
+            .await;
+            f.state["conversation"] = json!([
+                recorded_review_round("challenged-initial"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", "earlier")
+            ]);
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            wait_for("the round's summary", || !f.summaries().is_empty()).await;
+            assert_eq!(
+                f.calls("UnresolveReviewThread"),
+                [json!({"id":"challenged"})]
+            );
+            assert_eq!(f.calls("ReplyToReviewThread").len(), 2);
+            assert_eq!(
+                f.calls("ResolveReviewThread"),
+                [json!({"id":"fix"}), json!({"id":"challenged"})]
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.head()})]);
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Neither a quiet decline nor an already answered challenge needs another round.
+#[test]
+fn a_marked_answer_from_the_shared_account_leaves_a_resolved_decline_ready_to_merge() {
+    with_fake_gh(
+        "a_marked_answer_from_the_shared_account_leaves_a_resolved_decline_ready_to_merge",
+        async |gh| {
+            let mut answered = challenged_decline("Worker");
+            answered["comments"].as_array_mut().unwrap().push(comment(
+                "answer",
+                "Worker",
+                "User",
+                &format!("Not changed: The empty file test covers it.\n\n{REPLY_MARKER}"),
+            ));
+            let mut quiet = declined_thread("quiet", "writer");
+            quiet["isResolved"] = json!(true);
+            let mut f = Fixture::new(gh, Mode::Replies, vec![quiet, answered]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            assert!(f.calls("UnresolveReviewThread").is_empty());
+            assert!(f.calls("BossUnresolveReviewThread").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A reply beyond page one appears only at merge time. The earlier round predates the
+/// second marker. Even a failed read of just that page must hold the merge until an answer.
+#[test]
+fn a_late_reply_to_an_older_decline_blocks_merge_through_a_failed_comment_page_read() {
+    with_fake_gh(
+        "a_late_reply_to_an_older_decline_blocks_merge_through_a_failed_comment_page_read",
+        async |gh| {
+            let mut declined = challenged_decline("maintainer");
+            declined["comments"][1]["body"] =
+                json!(format!("Not changed: Already covered.\n\n{REPLY_MARKER}"));
+            let challenge = declined["comments"].as_array_mut().unwrap().pop().unwrap();
+            declined["bossComment"] = challenge;
+            let mut f = Fixture::new(gh, Mode::Replies, vec![declined]).await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["bossFails"] = json!({"ReviewThreadComments": 1});
+            f.save();
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            run.says("the boss couldn't read the review threads, so it didn't merge")
+                .await;
+            run.says(&format!(
+                "the boss held the merge: a comment came on {DISPUTE_URL}"
+            ))
+            .await;
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            let calls = all_calls(&f);
+            let order = [
+                "BossGithubFailed",
+                "BossReviewThreadComments",
+                "BossUnresolveReviewThread",
+                "ReplyToReviewThread",
+                "ResolveReviewThread",
+                "MergeAttempt",
+            ]
+            .map(|op| first_call(&calls, op));
+            assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.head()})]);
+            assert_ne!(f.head(), f.signed);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_resolved_declines_challenge_names_the_thread_when_rounds_are_spent_before_ci() {
+    with_fake_gh(
+        "a_resolved_declines_challenge_names_the_thread_when_rounds_are_spent_before_ci",
+        async |gh| {
+            let mut declined = challenged_decline("writer");
+            // On a person's legacy thread GitHub drops the only resolution flag
+            // when the worker reopens it. The card must still name the challenge.
+            declined["comments"][0]["author"] = json!({"login": "writer", "__typename": "User"});
+            declined["comments"][1]["body"] =
+                json!(format!("Not changed: Already covered.\n\n{REPLY_MARKER}"));
+            let mut f = Fixture::new(gh, Mode::Replies, vec![declined]).await;
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["conversation"] = json!(
+                (1..=3)
+                    .map(|n| recorded_round(
+                        &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                        &format!("earlier-{n}")
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            let run = f.start();
+            wait_for("the disputed thread to reopen", || {
+                !f.calls("UnresolveReviewThread").is_empty()
+            })
+            .await;
+            f.wait_polls(2).await;
+            f.state["threads"][0]["resolvedAgain"] = json!(true);
+            f.save();
+            f.wait_polls(2).await;
+            let progress = f.finish(run, false).await;
+            assert!(progress.iter().any(|p| {
+                p.waiting == Some(Waiting::Person)
+                    && p.text.contains("maintenance rounds are used up")
+                    && p.text.contains(DISPUTE_URL)
+            }));
+            assert_eq!(f.calls("UnresolveReviewThread").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ready_comments().is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_challenge_from_another_writer_is_left_for_a_person_not_the_model() {
+    with_fake_gh(
+        "a_challenge_from_another_writer_is_left_for_a_person_not_the_model",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![challenged_decline("colleague")]).await;
+            f.state["permissions"]["colleague"] = json!("write");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            let run = f.start();
+            f.wait_polls(3).await;
+            let progress = f.finish(run, false).await;
+            assert!(progress.iter().any(|p| {
+                p.waiting == Some(Waiting::Person)
+                    && p.held_reviews.iter().any(|h| h.authors == ["colleague"])
+            }));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ready_comments().is_empty());
+            f.shutdown().await;
+        },
+    );
 }
 
 /// Issue #3436: the boss checks the same ready head again before the worker sees the thread
