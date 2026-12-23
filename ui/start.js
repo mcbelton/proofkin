@@ -612,7 +612,7 @@ function startInvite(button) {
     await startSettle();
     (button.isConnected ? button : $("#start-invite"))?.focus();
   }, { once: true });
-  $("#invite-open").click();
+  openInviteDialog();
 }
 
 // ---------- 5. what to build ----------

@@ -1995,6 +1995,7 @@ function inboxSnoozeClearErrors() {
 function inboxOpenSnooze(target) {
   const dialog = $("#inbox-snooze-dialog");
   if (!dialog || dialog.open) return;
+  prepareDialog("#inbox-snooze-dialog");
   inboxState.snoozing = target;
   inboxState.snoozeSent = false;
   const n = target.ids.length;
@@ -4626,6 +4627,7 @@ async function addInboxChannelToStandIn(row, button) {
 function openInboxRepo(name, opener) {
   const repo = inboxState.repos?.find((x) => x.name === name);
   if (!repo) return;
+  prepareDialog("#inbox-repo-dialog");
   inboxState.editing = repo;
   inboxState.opener = opener;
   $("#inbox-repo-h").replaceChildren(...wholeWords(`Inbox settings of ${repo.name}`));
@@ -4952,6 +4954,7 @@ async function loadInboxHandlers() {
  * card's control goes back to the same control drawn again, or else to the one it names as its
  * fallback, with the caret where it was in a field. */
 function renderInboxHandlers() {
+  if (deferUntilSettings(renderInboxHandlers)) return;
   const list = $("#inbox-handlers");
   if (!list) return;
   // Whether the assigned-work settings have a handler made from them shows by these.
@@ -5303,6 +5306,7 @@ async function openInboxHandler(kind, opener, builtin = null) {
   if (!answer || (kind && !handler) || buttonBusy(opener)) return;
   const load = () => Promise.all([loadInboxOffer(), inboxState.repos ? null : loadInboxRepos()]);
   await (opener ? busyButton(opener, "Opening…", load) : load());
+  prepareDialog("#inbox-handler-dialog");
   inboxState.handlerEditing = handler;
   inboxState.handlerOpener = opener;
   inboxState.handlerSaved = null;
@@ -6321,6 +6325,7 @@ function inboxAssignedParse(text) {
 function openInboxAssigned(opener) {
   const answer = inboxState.assigned;
   if (!answer) return;
+  prepareDialog("#inbox-assigned-dialog");
   const settings = answer.settings ?? {};
   inboxAssignedClearErrors();
   $("#inbox-assigned-only").checked = Boolean(settings.work_repositories_only);
@@ -6384,78 +6389,84 @@ async function submitInboxAssigned(e) {
 
 /** Wires the assigned-work part and its dialog (guarded with the page's others). */
 function initInboxAssigned() {
-  $("#inbox-assigned-change").addEventListener("click", (e) => openInboxAssigned(e.currentTarget));
-  $("#inbox-assigned-add").addEventListener("click", (e) => addInboxAssignedHandler(e.currentTarget));
-  $("#inbox-assigned-form").addEventListener("submit", submitInboxAssigned);
-  // As the handler dialog's: enabled only once its form is wired (#2563).
-  $("#inbox-assigned-save").disabled = false;
-  $("#inbox-assigned-cancel").addEventListener("click", () => $("#inbox-assigned-dialog").close());
-  for (const id of ["me", "members"]) {
-    $(`#inbox-assigned-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  $("#inbox-assigned-dialog").addEventListener("close", () => {
-    const opener = inboxState.assignedOpener;
-    inboxState.assignedOpener = null;
-    (opener?.isConnected && !opener.hidden ? opener : $("#inbox-assigned-h"))?.focus();
+  whenSettingsReady(() => {
+    $("#inbox-assigned-change").addEventListener("click", (e) => openInboxAssigned(e.currentTarget));
+    $("#inbox-assigned-add").addEventListener("click", (e) => addInboxAssignedHandler(e.currentTarget));
+  });
+  onDialogReady("#inbox-assigned-dialog", () => {
+    $("#inbox-assigned-form").addEventListener("submit", submitInboxAssigned);
+    // As the handler dialog's: enabled only once its form is wired (#2563).
+    $("#inbox-assigned-save").disabled = false;
+    $("#inbox-assigned-cancel").addEventListener("click", () => $("#inbox-assigned-dialog").close());
+    for (const id of ["me", "members"]) {
+      $(`#inbox-assigned-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+    $("#inbox-assigned-dialog").addEventListener("close", () => {
+      const opener = inboxState.assignedOpener;
+      inboxState.assignedOpener = null;
+      (opener?.isConnected && !opener.hidden ? opener : $("#inbox-assigned-h"))?.focus();
+    });
   });
 }
 
 /** Wires Settings › Inbox › Inbox actions and its dialog (guarded with the page's others). */
 function initInboxHandlers() {
-  $("#inbox-handler-add").addEventListener("click", (e) => openInboxHandler(null, e.currentTarget));
-  $("#inbox-handler-form").addEventListener("submit", submitInboxHandler);
-  // Save stays disabled in the page until its form is wired, so it can't close the dialog as if
-  // it had saved (#2563).
-  $("#inbox-handler-save").disabled = false;
-  $("#inbox-handler-cancel").addEventListener("click", () => $("#inbox-handler-dialog").close());
-  $("#inbox-handler-skill-search").addEventListener("input", inboxHandlerShowSkills);
-  $("#inbox-handler-skill-all").addEventListener("click", () => {
-    const button = $("#inbox-handler-skill-all");
-    button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
-    inboxHandlerShowSkills();
-  });
-  $("#inbox-handler-follow").addEventListener("change", inboxHandlerSyncFollow);
-  $("#inbox-handler-until").addEventListener("change", inboxHandlerSyncFollow);
-  $("#inbox-handler-builtin").addEventListener("change", inboxHandlerPickBuiltin);
-  for (const id of ["kind", "about", "instructions", "condition", "every", "for", "runs", "model-calls", "workiq-calls", "looks",
-    "max-lines", "max-files", "reviews", "squad"]) {
-    $(`#inbox-handler-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  $("#inbox-handler-until").addEventListener("change", (e) => e.target.removeAttribute("aria-invalid"));
-  $("#inbox-handler-about").addEventListener("input", (e) => {
-    inboxState.handlerAboutTyped = Boolean(e.target.value.trim());
-  });
-  // The Rule of Two's legs follow what the handler is given (#2668): a policy's note at once, the
-  // agent's legs once the owner pauses. The skill search only finds skills.
-  for (const type of ["input", "change"]) {
-    $("#inbox-handler-form").addEventListener(type, (e) => {
-      if (e.target?.id === "inbox-handler-skill-search") return;
-      inboxHandlerSyncRuleNotes();
-      inboxHandlerRuleLater();
+  whenSettingsReady(() => $("#inbox-handler-add").addEventListener("click", (e) => openInboxHandler(null, e.currentTarget)));
+  onDialogReady("#inbox-handler-dialog", () => {
+    $("#inbox-handler-form").addEventListener("submit", submitInboxHandler);
+    // Save stays disabled in the page until its form is wired, so it can't close the dialog as if
+    // it had saved (#2563).
+    $("#inbox-handler-save").disabled = false;
+    $("#inbox-handler-cancel").addEventListener("click", () => $("#inbox-handler-dialog").close());
+    $("#inbox-handler-skill-search").addEventListener("input", inboxHandlerShowSkills);
+    $("#inbox-handler-skill-all").addEventListener("click", () => {
+      const button = $("#inbox-handler-skill-all");
+      button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
+      inboxHandlerShowSkills();
     });
-  }
-  // Back to the button that opened it, or to the Change… of the handler it saved (or changed,
-  // when the list was drawn again meanwhile).
-  $("#inbox-handler-dialog").addEventListener("close", () => {
-    clearTimeout(inboxState.ruleOfTwoTimer);
-    inboxState.ruleOfTwoSeq += 1;
-    const saved = inboxState.handlerSaved;
-    const opener = inboxState.handlerOpener;
-    const editing = inboxState.handlerEditing?.kind;
-    inboxState.handlerEditing = null;
-    inboxState.handlerOpener = null;
-    inboxState.handlerSaved = null;
-    const change = (kind) => (kind ? document.querySelector(`#inbox-handlers [data-handler="${kind}"] [data-handler-change]`) : null);
-    // Opened from an Inbox group's fix (#2893): back to it, drawn again with what was saved.
-    const group = opener?.closest?.("[data-group]")?.dataset.group;
-    if (group) {
-      renderInbox();
-      const fix = $(`#inbox-list [data-group="${group}"] [data-inbox-focus="fix"]`);
-      (fix ?? $(`#inbox-list [data-row="group:${group}"]`) ?? $("#inbox-h"))?.focus();
-      return;
+    $("#inbox-handler-follow").addEventListener("change", inboxHandlerSyncFollow);
+    $("#inbox-handler-until").addEventListener("change", inboxHandlerSyncFollow);
+    $("#inbox-handler-builtin").addEventListener("change", inboxHandlerPickBuiltin);
+    for (const id of ["kind", "about", "instructions", "condition", "every", "for", "runs", "model-calls", "workiq-calls", "looks",
+      "max-lines", "max-files", "reviews", "squad"]) {
+      $(`#inbox-handler-${id}`).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
     }
-    const target = change(saved) || (opener?.isConnected ? opener : null) || change(editing) || $("#inbox-handler-add");
-    target?.focus();
+    $("#inbox-handler-until").addEventListener("change", (e) => e.target.removeAttribute("aria-invalid"));
+    $("#inbox-handler-about").addEventListener("input", (e) => {
+      inboxState.handlerAboutTyped = Boolean(e.target.value.trim());
+    });
+    // The Rule of Two's legs follow what the handler is given (#2668): a policy's note at once, the
+    // agent's legs once the owner pauses. The skill search only finds skills.
+    for (const type of ["input", "change"]) {
+      $("#inbox-handler-form").addEventListener(type, (e) => {
+        if (e.target?.id === "inbox-handler-skill-search") return;
+        inboxHandlerSyncRuleNotes();
+        inboxHandlerRuleLater();
+      });
+    }
+    // Back to the button that opened it, or to the Change… of the handler it saved (or changed,
+    // when the list was drawn again meanwhile).
+    $("#inbox-handler-dialog").addEventListener("close", () => {
+      clearTimeout(inboxState.ruleOfTwoTimer);
+      inboxState.ruleOfTwoSeq += 1;
+      const saved = inboxState.handlerSaved;
+      const opener = inboxState.handlerOpener;
+      const editing = inboxState.handlerEditing?.kind;
+      inboxState.handlerEditing = null;
+      inboxState.handlerOpener = null;
+      inboxState.handlerSaved = null;
+      const change = (kind) => (kind ? document.querySelector(`#inbox-handlers [data-handler="${kind}"] [data-handler-change]`) : null);
+      // Opened from an Inbox group's fix (#2893): back to it, drawn again with what was saved.
+      const group = opener?.closest?.("[data-group]")?.dataset.group;
+      if (group) {
+        renderInbox();
+        const fix = $(`#inbox-list [data-group="${group}"] [data-inbox-focus="fix"]`);
+        (fix ?? $(`#inbox-list [data-row="group:${group}"]`) ?? $("#inbox-h"))?.focus();
+        return;
+      }
+      const target = change(saved) || (opener?.isConnected ? opener : null) || change(editing) || $("#inbox-handler-add");
+      target?.focus();
+    });
   });
 }
 
@@ -6511,32 +6522,34 @@ function initInbox() {
   });
   // Once the focus has moved: a row drawn again keeps it in the list.
   rows.addEventListener("focusout", () => Promise.resolve().then(inboxCalmEnded));
-  $("#inbox-repo-form").addEventListener("submit", submitInboxRepo);
-  // As the handler dialog's: enabled only once its form is wired (#2563).
-  $("#inbox-repo-save").disabled = false;
-  $("#inbox-repo-cancel").addEventListener("click", () => $("#inbox-repo-dialog").close());
-  $("#inbox-repo-add-channel").addEventListener("click", () => {
-    const row = inboxChannelRow();
-    $("#inbox-repo-channels").append(row);
-    row.inputs.team.focus();
-  });
-  for (const radio of document.querySelectorAll('#inbox-repo-dialog input[name="inbox-repo-items"]')) {
-    radio.addEventListener("change", syncInboxRepoItems);
-  }
-  for (const id of Object.values(INBOX_REPO_FIELDS)) {
-    $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
-  }
-  // Back to the button that opened it: drawn again meanwhile, found by its repository.
-  $("#inbox-repo-dialog").addEventListener("close", () => {
-    const name = inboxState.editing?.name;
-    inboxState.editing = null;
-    const opener = inboxState.opener?.isConnected ? inboxState.opener
-      : [...document.querySelectorAll("#github [data-inbox-settings]")].find((b) => b.dataset.inboxSettings === name);
-    opener?.focus();
+  onDialogReady("#inbox-repo-dialog", () => {
+    $("#inbox-repo-form").addEventListener("submit", submitInboxRepo);
+    // As the handler dialog's: enabled only once its form is wired (#2563).
+    $("#inbox-repo-save").disabled = false;
+    $("#inbox-repo-cancel").addEventListener("click", () => $("#inbox-repo-dialog").close());
+    $("#inbox-repo-add-channel").addEventListener("click", () => {
+      const row = inboxChannelRow();
+      $("#inbox-repo-channels").append(row);
+      row.inputs.team.focus();
+    });
+    for (const radio of document.querySelectorAll('#inbox-repo-dialog input[name="inbox-repo-items"]')) {
+      radio.addEventListener("change", syncInboxRepoItems);
+    }
+    for (const id of Object.values(INBOX_REPO_FIELDS)) {
+      $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
+    }
+    // Back to the button that opened it: drawn again meanwhile, found by its repository.
+    $("#inbox-repo-dialog").addEventListener("close", () => {
+      const name = inboxState.editing?.name;
+      inboxState.editing = null;
+      const opener = inboxState.opener?.isConnected ? inboxState.opener
+        : [...document.querySelectorAll("#github [data-inbox-settings]")].find((b) => b.dataset.inboxSettings === name);
+      opener?.focus();
+    });
   });
   if ($("#inbox-handler-dialog")) initInboxHandlers();
   if ($("#inbox-assigned-dialog")) initInboxAssigned();
-  if ($("#inbox-snooze-dialog")) initInboxSnooze();
+  if ($("#inbox-snooze-dialog")) onDialogReady("#inbox-snooze-dialog", initInboxSnooze);
   // The Inbox's page (#3523): its address opens it, and leaving it closes it.
   if (typeof window !== "undefined") window.addEventListener("hashchange", () => inboxPageApply());
   inboxPageApply();

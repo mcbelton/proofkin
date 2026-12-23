@@ -276,6 +276,7 @@ const docsView = (() => {
   /// Opens the view; with a run, a share, a repo or a project in `preset`, shows its documents
   /// at once.
   function open(preset = {}, from = null) {
+    prepareDialog("#docs-dialog");
     opener = from ?? document.activeElement;
     clearFrame();
     fill(preset);
@@ -364,28 +365,30 @@ const docsView = (() => {
 
   function init() {
     $("#docs-open").addEventListener("click", (e) => open({}, e.currentTarget));
-    $("#docs-form").addEventListener("submit", show);
-    $("#docs-source").addEventListener("change", showSource);
-    $("#docs-close").addEventListener("click", () => dialog().close());
-    $("#docs-full").addEventListener("click", toggleFull);
-    $("#docs-review-toggle").addEventListener("click", toggleReview);
-    setFull(localStorage.getItem(LAYOUT_KEYS.full) === "on");
-    setReviewOpen(localStorage.getItem(LAYOUT_KEYS.review) !== "closed");
-    $("#docs-tab").addEventListener("click", openTab);
-    $("#docs-frame").addEventListener("load", frameLoaded);
-    $("#docs-review-start").addEventListener("click", reviewWithModel);
-    $("#docs-improve").addEventListener("click", improve);
-    $("#docs-findings-all").addEventListener("click", pickAll);
-    $("#docs-findings-list").addEventListener("change", () => {
-      $("#docs-review-error").textContent = "";
+    onDialogReady("#docs-dialog", () => {
+      $("#docs-form").addEventListener("submit", show);
+      $("#docs-source").addEventListener("change", showSource);
+      $("#docs-close").addEventListener("click", () => dialog().close());
+      $("#docs-full").addEventListener("click", toggleFull);
+      $("#docs-review-toggle").addEventListener("click", toggleReview);
+      setFull(localStorage.getItem(LAYOUT_KEYS.full) === "on");
+      setReviewOpen(localStorage.getItem(LAYOUT_KEYS.review) !== "closed");
+      $("#docs-tab").addEventListener("click", openTab);
+      $("#docs-frame").addEventListener("load", frameLoaded);
+      $("#docs-review-start").addEventListener("click", reviewWithModel);
+      $("#docs-improve").addEventListener("click", improve);
+      $("#docs-findings-all").addEventListener("click", pickAll);
+      $("#docs-findings-list").addEventListener("change", () => {
+        $("#docs-review-error").textContent = "";
+      });
+      dialog().addEventListener("close", () => {
+        clearFrame();
+        if (opener?.isConnected) opener.focus();
+        opener = null;
+      });
+      new MutationObserver(followTheme)
+        .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     });
-    dialog().addEventListener("close", () => {
-      clearFrame();
-      if (opener?.isConnected) opener.focus();
-      opener = null;
-    });
-    new MutationObserver(followTheme)
-      .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
   return { open, init, parseAt, improveValues };

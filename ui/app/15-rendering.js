@@ -36,7 +36,6 @@ function renderMe() {
   idChip.textContent = me.short;
   idChip.title = `Endpoint id ${me.id} (click to copy)`;
   idChip.setAttribute("aria-label", `${me.short}: copy endpoint id`);
-  $("#ticket").textContent = me.ticket;
 
   const pill = $("#net-status");
   // While live updates are held back, the pill says so (see showStreamDelayed).
@@ -48,6 +47,19 @@ function renderMe() {
     pill.title = me.relay ? `Home relay: ${me.relay}` : me.network === "local" ? "Direct IP connections only" : "No relay reachable";
   }
 
+  const restartBanner = $("#restart-banner");
+  if (restartBanner) {
+    restartBanner.hidden = !me.restart;
+    const message = $("#restart-message");
+    const said = me.restart?.text ?? "";
+    if (message.textContent !== said) message.textContent = said;
+  }
+  whenSettingsReady(renderMeSettings);
+}
+
+function renderMeSettings() {
+  const me = state.me;
+  $("#ticket").textContent = me.ticket;
   // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
   // Drawn again, a busy button keeps its focus (#2670): Pause, or a host's Remove.
   const focused = document.activeElement;
@@ -89,13 +101,6 @@ function renderMe() {
   // A restart its owner asked for (`proofkin --upgrade`) that waits for it to be idle (#1800).
   // The banner stays while the agent restarts: the state read once it is back clears it.
   if (me.restart) fact("Restart", el("span", { text: me.restart.text }));
-  const restartBanner = $("#restart-banner");
-  if (restartBanner) {
-    restartBanner.hidden = !me.restart;
-    const message = $("#restart-message");
-    const said = me.restart?.text ?? "";
-    if (message.textContent !== said) message.textContent = said;
-  }
   const model = list("#facts-models");
   const shared = list("#facts-shares");
   if (me.providers.length) {
@@ -865,6 +870,7 @@ function peerCard(p, boss) {
 /** Settings' allowlist: each peer that may connect, connected or offline, with what it may do
  * here: drawn while it shows, else once it shows again (#2332). */
 function drawTrustList() {
+  if (deferUntilSettings(drawTrustList)) return;
   const trust = $("#trust-list");
   if (deferWhileHidden(trust, drawTrustList)) return;
   trust.replaceChildren();
@@ -1023,6 +1029,7 @@ const peerNameEdit = { peer: null, opener: null, list: null, busy: false };
 /** Opens the Rename dialog for peer `peer` (#1890): the name it is shown by in the field, empty
  * while it is shown by its real name. */
 function openPeerNameDialog(peer, opener) {
+  prepareDialog("#peer-name-dialog");
   Object.assign(peerNameEdit, {
     peer: { id: peer.id, name: peer.name }, opener, busy: false,
     list: opener?.closest?.("#trust-list") ? "#trust-list" : "#peer-list",
@@ -1734,6 +1741,7 @@ function peerLimitsBody(fields, owner) {
 
 /** Opens the machine limits of a peer that lets this agent control it, as it reports them. */
 function openPeerLimits(peer, opener) {
+  prepareDialog("#peer-limits-dialog");
   const owner = peer.machine?.owner ?? null;
   peerLimitsPeer = { id: peer.id, name: peer.name, opener, owner };
   $("#peer-limits-h").textContent = `Machine limits for ${peerShown(peer.name)}`;
@@ -1944,6 +1952,7 @@ function peerCapsButton(t) {
 
 /** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
 function openPeerCaps(t, opener) {
+  prepareDialog("#peer-caps-dialog");
   peerCapsPeer = { id: t.id, name: t.name, opener };
   $("#peer-caps-h").textContent = `Usage caps for ${peerShown(t.name)}`;
   $("#peer-caps-used").textContent = t.usage
@@ -2014,6 +2023,7 @@ function checksRunButton(peer) {
 
 /** Opens Run checks for a peer: its folders with checks, the first one's checks to pick. */
 function openChecksRun(peer, opener) {
+  prepareDialog("#checks-run-dialog");
   checksRunPeer = { id: peer.id, name: peer.name, opener };
   $("#checks-run-h").textContent = `Run checks on ${peerShown(peer.name)}`;
   $("#checks-run-error").textContent = "";

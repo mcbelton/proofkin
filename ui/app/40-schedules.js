@@ -242,6 +242,7 @@ function openScheduleDialog(edit = null) {
     $("#composer-input").focus();
     return;
   }
+  prepareDialog("#schedule-dialog");
   scheduleEditing = edit;
   $("#schedule-error").textContent = "";
   $("#schedule-h").textContent = edit ? `Edit schedule ${edit.name}` : "Schedule this plan";
@@ -315,6 +316,7 @@ async function submitSchedule(e) {
 async function openRun(id) {
   try {
     const run = await api(`/api/runs/${encodeURIComponent(id)}`);
+    prepareDialog("#run-dialog");
     hideTopicDelete();
     $("#run-h").textContent = `Evidence run ${id}`;
     $("#run-download").hidden = false;
@@ -820,6 +822,7 @@ function planFromWork(runId, work) {
 let pullAsk = null;
 
 function openPullDialog(runId, work, opener) {
+  prepareDialog("#pull-dialog");
   pullAsk = { runId, work };
   $("#pull-form").reset();
   $("#pull-h").textContent = `Open a pull request of step ${work.step}`;

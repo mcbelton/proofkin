@@ -56,13 +56,7 @@ function mountBare(tag) {
   node.removeAttribute("data-mounted");
   return node;
 }
-const headNode = document.createElement("head");
-// Its metas (the version and profile the page reads) and its scripts.
-for (const [, tag, attrs] of /<head>([\s\S]*?)<\/head>/.exec(index)[1].matchAll(/<(meta|link|script) ([^>]*)>/g)) {
-  const node = document.createElement(tag);
-  for (const [, key, value] of attrs.matchAll(/([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g)) node.setAttribute(key, value ?? "");
-  headNode.append(node);
-}
+const headNode = mountBare("head");
 const bodyNode = mountBare("body");
 body.append(...bodyNode.childNodes.slice());
 for (const [k, v] of bodyNode.attrs) body.setAttribute(k, v);

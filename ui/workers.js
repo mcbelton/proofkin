@@ -67,6 +67,7 @@ function workerStatus(w) {
 
 function renderWorkers() {
   if (!workerState.loaded) return;
+  if (deferUntilSettings(renderWorkers)) return;
   // An open availability menu stays put: the list redraws once it closes.
   if (deferWhileMenuOpen([$("#worker-list")], renderWorkers)) return;
   const list = $("#worker-list");
@@ -269,15 +270,16 @@ let workerOpener = null;
 
 async function openWorkerDialog(e) {
   workerOpener = e?.currentTarget ?? null;
-  $("#worker-form").reset();
-  $("#worker-error").textContent = "";
-  $("#worker-providers").replaceChildren();
   try {
     await loadWorkers(true);
   } catch (err) {
     toast(err.message, "error");
     return;
   }
+  prepareDialog("#worker-dialog");
+  $("#worker-form").reset();
+  $("#worker-error").textContent = "";
+  $("#worker-providers").replaceChildren();
   renderWorkerProviders();
   renderWorkerFolders();
   $("#worker-dialog").showModal();
@@ -324,9 +326,11 @@ async function submitWorker(e) {
   });
 }
 
-$("#add-worker-btn").addEventListener("click", openWorkerDialog);
-$("#worker-cancel").addEventListener("click", () => $("#worker-dialog").close());
-$("#worker-dialog").addEventListener("close", () => {
-  (workerOpener?.isConnected ? workerOpener : $("#add-worker-btn")).focus();
+whenSettingsReady(() => $("#add-worker-btn").addEventListener("click", openWorkerDialog));
+onDialogReady("#worker-dialog", () => {
+  $("#worker-cancel").addEventListener("click", () => $("#worker-dialog").close());
+  $("#worker-dialog").addEventListener("close", () => {
+    (workerOpener?.isConnected ? workerOpener : $("#add-worker-btn"))?.focus();
+  });
+  $("#worker-form").addEventListener("submit", submitWorker);
 });
-$("#worker-form").addEventListener("submit", submitWorker);

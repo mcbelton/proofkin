@@ -108,6 +108,31 @@ const OPENINGS = [
   },
 ];
 
+// Unlike the report's peak across screens, the first view has a hard limit with no margin.
+async function checkFirstView(page, agent) {
+  const tasks = await page.evaluate(() => state.tasks.length);
+  expect(tasks).toBeGreaterThanOrEqual(agent.fixture.tasks);
+  await expect(page.locator("#peer-list .peer").first()).toBeAttached();
+  await expect(page.locator("#feed .sys").first()).toBeAttached();
+  const { count, largest } = await page.evaluate(domSize);
+  expect(count, JSON.stringify(largest)).toBeLessThanOrEqual(5000);
+  await expect(page.locator("dialog[open], dialog > :not(template), #settings > :not(template)")).toHaveCount(0);
+}
+
+test("the first view at today's volume holds at most 5,000 elements", async ({ page }) => {
+  const agent = await startPerfAgent({ scale: 1 });
+  try {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.addInitScript(shown);
+    await page.goto(agent.link);
+    await expect(page.locator("#me-name")).toHaveText("boss", { timeout: 120000 });
+    await sleep(INTERACTIVE_QUIET);
+    await checkFirstView(page, agent);
+  } finally {
+    await agent.stop();
+  }
+});
+
 test("the web UI's cost on ten times a busy boss's data, held against its budgets", async ({ page }, testInfo) => {
   const agent = await startPerfAgent();
   try {
@@ -165,6 +190,7 @@ test("the web UI's cost on ten times a busy boss's data, held against its budget
       redraw: coldTrace.redraw,
     };
     const statics = staticSummary(net.staticFiles(from, net.now()));
+    await checkFirstView(page, agent);
     await countElements("the main page, loaded");
 
     // Live updates: a minute with nothing new, then a minute of the stream, each after the page

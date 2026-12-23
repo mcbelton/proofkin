@@ -25,10 +25,12 @@ const developFactoryState = {
 
 function initDevelopFactory() {
   $("#develop-factory-suggest").addEventListener("click", developFactorySuggest);
-  $("#develop-factory-form").addEventListener("submit", developFactoryCreate);
-  $("#develop-factory-cancel").addEventListener("click", () => $("#develop-factory-dialog").close());
-  $("#develop-factory-name").addEventListener("input", () => {
-    $("#develop-factory-name").removeAttribute("aria-invalid");
+  onDialogReady("#develop-factory-dialog", () => {
+    $("#develop-factory-form").addEventListener("submit", developFactoryCreate);
+    $("#develop-factory-cancel").addEventListener("click", () => $("#develop-factory-dialog").close());
+    $("#develop-factory-name").addEventListener("input", () => {
+      $("#develop-factory-name").removeAttribute("aria-invalid");
+    });
   });
 }
 
@@ -338,7 +340,7 @@ function developFactoryDraft(suggestion, opener) {
   if (developFactoryState.busy) return;
   const offer = developFactoryDraftOf(suggestion.offer ?? {});
   developFactoryState.drafting = suggestion;
-  const dialog = $("#develop-factory-dialog");
+  const dialog = prepareDialog("#develop-factory-dialog");
   const name = $("#develop-factory-name");
   name.value = offer.name ?? "";
   name.removeAttribute("aria-invalid");

@@ -240,7 +240,7 @@ function branchStatusNodes(r, b) {
  * commits, the proof a pull request from it would carry, its files and its diff. */
 async function openBranchReview(r, b, opener) {
   Object.assign(branchReview, { repo: r, branch: b, opener });
-  const dialog = $("#branch-dialog");
+  const dialog = prepareDialog("#branch-dialog");
   $("#branch-h").textContent = `Review ${b.name}`;
   $("#branch-desc").textContent = `${b.name} → ${r.branch} in ${r.slug}`;
   const shown = branchStatusNodes(r, b);

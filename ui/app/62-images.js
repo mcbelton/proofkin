@@ -457,7 +457,7 @@ function imageShownList(images, label, idPrefix = null) {
 
 /** Opens image `image` full size over the page; closing it goes back to `opener`. */
 async function openImageView(image, opener) {
-  const dialog = $("#image-view-dialog");
+  const dialog = prepareDialog("#image-view-dialog");
   const img = $("#image-view-img");
   const name = imageName(image);
   const shown = (openImageView.shown = (openImageView.shown ?? 0) + 1);

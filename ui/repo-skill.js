@@ -49,6 +49,7 @@ function repoSkillShows(r) {
  * it, or the draft that waits for review. With `draft` and nothing yet, the model drafts one at
  * once (the offer after linking). */
 async function openRepoSkill(r, opener, { draft = false } = {}) {
+  prepareDialog("#repo-skill-dialog");
   const seq = ++repoSkill.seq;
   Object.assign(repoSkill, {
     repo: r, opener, saved: null, draft: null, repository: { skills: [], left_out: [] }, base: "", loading: true,
@@ -592,6 +593,7 @@ function repoLessonsShows(r) {
 
 /** Opens the development lessons of linked repository `r`, from `opener`. */
 async function openRepoLessons(r, opener) {
+  prepareDialog("#repo-lessons-dialog");
   const seq = ++repoLessons.seq;
   Object.assign(repoLessons, { repo: r, opener, shown: null, loading: true });
   $("#repo-lessons-h").textContent = `Development lessons of ${r.slug}`;

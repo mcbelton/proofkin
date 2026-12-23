@@ -114,4 +114,6 @@ async function toggleConnect() {
   renderConnect();
 }
 
-$("#connect-toggle").addEventListener("click", () => toggleConnect().catch((err) => toast(err.message, "error")));
+whenSettingsReady(() => {
+  $("#connect-toggle").addEventListener("click", () => toggleConnect().catch((err) => toast(err.message, "error")));
+});

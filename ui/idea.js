@@ -580,6 +580,7 @@ function ideaNewRepo(name) {
 }
 
 function openIdeaNew() {
+  prepareDialog("#idea-new-dialog");
   ideaSay("");
   ideaState.peerByHand = false;
   ideaFillPeers();
@@ -970,6 +971,7 @@ async function ideaStart() {
 // ---------- a flow's page ----------
 
 function openIdea(id, opener) {
+  prepareDialog("#idea-dialog");
   ideaState.open = id;
   ideaState.opener = opener ?? null;
   ideaState.errors.clear();
@@ -1243,58 +1245,62 @@ function ideaFlowGraph(f) {
 
 function initIdeas() {
   $("#idea-new-btn").addEventListener("click", openIdeaNew);
-  // Escape and the backdrop ask first while something typed would go out of sight (guardDialog).
-  $("#idea-new-dialog").askToClose = ideaAskClose;
-  $("#idea-new-cancel").addEventListener("click", () => $("#idea-new-dialog").close());
-  $("#idea-new-dialog").addEventListener("close", () => $("#idea-new-btn").focus());
-  $("#idea-new-form").addEventListener("submit", submitIdeaNew);
-  $("#idea-new-back").addEventListener("click", () => {
-    ideaSay("");
-    ideaShowPane(false);
-    $("#idea-new-submit").focus();
-  });
-  // The first stage's plan, checked like any other plan as it is edited.
-  $("#idea-preview-plan").addEventListener("input", () => {
-    clearTimeout(ideaState.planTimer);
-    ideaState.planTimer = setTimeout(() => ideaCheckPlan(), 900);
-  });
-  $("#idea-preview-plan").addEventListener("change", () => ideaCheckPlan());
-  $("#idea-peer").addEventListener("change", (e) => {
-    ideaState.peerByHand = true;
-    ideaRememberPick("peer", e.currentTarget.value);
-    ideaFillFolders();
-    return ideaCheck();
-  });
-  $("#idea-reviewers").addEventListener("change", (e) => {
-    ideaRememberPick("reviewers", e.currentTarget.value);
-    ideaReviewersHint();
-  });
-  $("#idea-folder").addEventListener("change", (e) => {
-    ideaRememberPick("folder", e.currentTarget.value);
-    ideaFillFolders();
-    ideaFollowConventions();
-    return ideaCheck();
-  });
-  for (const radio of document.querySelectorAll('input[name="idea-where"]')) {
-    radio.addEventListener("change", () => {
-      ideaSyncWhere();
+  onDialogReady("#idea-new-dialog", () => {
+    // Escape and the backdrop ask first while something typed would go out of sight (guardDialog).
+    $("#idea-new-dialog").askToClose = ideaAskClose;
+    $("#idea-new-cancel").addEventListener("click", () => $("#idea-new-dialog").close());
+    $("#idea-new-dialog").addEventListener("close", () => $("#idea-new-btn").focus());
+    $("#idea-new-form").addEventListener("submit", submitIdeaNew);
+    $("#idea-new-back").addEventListener("click", () => {
+      ideaSay("");
+      ideaShowPane(false);
+      $("#idea-new-submit").focus();
+    });
+    // The first stage's plan, checked like any other plan as it is edited.
+    $("#idea-preview-plan").addEventListener("input", () => {
+      clearTimeout(ideaState.planTimer);
+      ideaState.planTimer = setTimeout(() => ideaCheckPlan(), 900);
+    });
+    $("#idea-preview-plan").addEventListener("change", () => ideaCheckPlan());
+    $("#idea-peer").addEventListener("change", (e) => {
+      ideaState.peerByHand = true;
+      ideaRememberPick("peer", e.currentTarget.value);
+      ideaFillFolders();
       return ideaCheck();
     });
-  }
-  // Each other choice the check looks at, as soon as it's made.
-  for (const id of ["#idea-reviewers", "#idea-repo", "#idea-repo-starter", "#idea-repo-owner", "#idea-test", "#idea-lint"]) {
-    $(id).addEventListener("change", () => ideaCheck());
-  }
-  $("#idea-close").addEventListener("click", () => $("#idea-dialog").close());
-  $("#idea-pause").addEventListener("click", ideaTogglePause);
-  $("#idea-graph").addEventListener("click", (e) => {
-    const f = ideaOf(ideaState.open);
-    if (f) openGraph(ideaFlowGraph(f), `${f.id}: the flow`, e.currentTarget);
+    $("#idea-reviewers").addEventListener("change", (e) => {
+      ideaRememberPick("reviewers", e.currentTarget.value);
+      ideaReviewersHint();
+    });
+    $("#idea-folder").addEventListener("change", (e) => {
+      ideaRememberPick("folder", e.currentTarget.value);
+      ideaFillFolders();
+      ideaFollowConventions();
+      return ideaCheck();
+    });
+    for (const radio of document.querySelectorAll('input[name="idea-where"]')) {
+      radio.addEventListener("change", () => {
+        ideaSyncWhere();
+        return ideaCheck();
+      });
+    }
+    // Each other choice the check looks at, as soon as it's made.
+    for (const id of ["#idea-reviewers", "#idea-repo", "#idea-repo-starter", "#idea-repo-owner", "#idea-test", "#idea-lint"]) {
+      $(id).addEventListener("change", () => ideaCheck());
+    }
   });
-  $("#idea-dialog").addEventListener("close", () => {
-    ideaState.open = null;
-    const back = ideaState.opener;
-    ideaState.opener = null;
-    (back?.isConnected ? back : $("#idea-new-btn")).focus();
+  onDialogReady("#idea-dialog", () => {
+    $("#idea-close").addEventListener("click", () => $("#idea-dialog").close());
+    $("#idea-pause").addEventListener("click", ideaTogglePause);
+    $("#idea-graph").addEventListener("click", (e) => {
+      const f = ideaOf(ideaState.open);
+      if (f) openGraph(ideaFlowGraph(f), `${f.id}: the flow`, e.currentTarget);
+    });
+    $("#idea-dialog").addEventListener("close", () => {
+      ideaState.open = null;
+      const back = ideaState.opener;
+      ideaState.opener = null;
+      (back?.isConnected ? back : $("#idea-new-btn")).focus();
+    });
   });
 }

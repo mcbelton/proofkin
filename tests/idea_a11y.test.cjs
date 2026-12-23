@@ -18,9 +18,9 @@ const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
-mount(index, "dialog", 'id="idea-new-dialog"');
-mount(index, "dialog", 'id="idea-dialog"');
-mount(index, "dialog", 'id="confirm-dialog"');
+mount(index, "dialog", 'id="idea-new-dialog"', { ready: false });
+mount(index, "dialog", 'id="idea-dialog"', { ready: false });
+mount(index, "dialog", 'id="confirm-dialog"', { ready: false });
 for (const [tag, id] of [["button", "idea-new-btn"], ["span", "ideas-count"], ["ul", "ideas-list"]]) {
   const node = document.createElement(tag);
   node.setAttribute("id", id);
@@ -120,15 +120,15 @@ for (const theme of [":root", ':root[data-theme="dark"]', ":root:not([data-theme
     assert.ok(ratio >= 4.5, `${color} on --surface in ${theme}: ${ratio.toFixed(2)}`);
   }
 }
-for (const id of ["#idea-peer-note", "#idea-folder-note", "#idea-reviewers-note", "#idea-checks-note"]) {
-  assert.ok($(id).className.split(" ").includes("warn-text"), id);
-}
-
 (async () => {
   // Named by its heading, and opened on its first field.
   assert.equal(dialog.getAttribute("aria-labelledby"), "idea-new-h");
-  assert.equal($("#idea-new-h").textContent, "New from an idea");
+  assert.equal($("#idea-new-h"), null);
   await fire($("#idea-new-btn"), "click");
+  assert.equal($("#idea-new-h").textContent, "New from an idea");
+  for (const id of ["#idea-peer-note", "#idea-folder-note", "#idea-reviewers-note", "#idea-checks-note"]) {
+    assert.ok($(id).className.split(" ").includes("warn-text"), id);
+  }
   assert.equal(dialog.open, true);
   assert.equal(document.activeElement, $("#idea-problem"));
 

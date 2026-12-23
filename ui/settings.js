@@ -631,6 +631,7 @@ function settingsApply(hash, focus = true) {
   const page = document.getElementById("settings");
   const main = document.querySelector(".layout");
   const opener = document.getElementById("settings-open");
+  if (route.open) settingsBuild();
   page.hidden = !route.open;
   // The Inbox's page (#3523) hides the panes too.
   if (main) main.hidden = route.open || /^#inbox(?:[/?]|$)/.test(hash ?? "");
@@ -660,10 +661,12 @@ function settingsApply(hash, focus = true) {
   return route;
 }
 
-/// Wires the page: its sections' links, the search box, and the address (`win`: the window,
-/// or a stand-in for it in tests).
-function initSettings(win) {
-  settingsPage.win = win;
+/// Move the sections into the page just once, before showing or focusing any of them.
+function settingsBuild() {
+  const template = settingsTemplate();
+  if (!template) return;
+  template.replaceWith(template.content);
+  for (const init of template.pending?.values() ?? []) init();
   const nav = document.getElementById("settings-nav");
   nav.replaceChildren(...SETTINGS_SECTIONS.map((s) => el("li", {},
     el("a", { href: `#settings/${s.id}`, "data-section": s.id, text: s.name }))));
@@ -696,6 +699,11 @@ function initSettings(win) {
   });
   settingsCommands();
   settingsDecorate();
+}
+
+/// Follow the address, including a direct link to a section on first load.
+function initSettings(win) {
+  settingsPage.win = win;
   win.addEventListener("hashchange", () => settingsApply(win.location.hash));
   settingsApply(win.location.hash, false);
 }

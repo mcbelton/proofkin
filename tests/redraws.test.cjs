@@ -35,7 +35,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, body, $, fire, mount } = require("./fake-page.cjs");
+const { Element, Node, document, body, $, fire, mount, mountSettings } = require("./fake-page.cjs");
 const { loadApp, slice, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
@@ -136,7 +136,7 @@ const sandbox = Object.assign(loadApp({}), {
 });
 mount(index, "aside", 'class="sidebar pane" id="peers-pane"');
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
-mount(index, "section", 'class="settings-page" id="settings"');
+mountSettings(index);
 mount(index, "dialog", 'id="worker-dialog"');
 const status = document.createElement("p");
 status.setAttribute("id", "needs-you-status");

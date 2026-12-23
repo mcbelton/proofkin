@@ -19,7 +19,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, mount } = require("./fake-page.cjs");
+const { Element, Node, document, $, mount, mountSettings } = require("./fake-page.cjs");
 const { app, loadApp, slice, statement } = require("./app-loader.cjs");
 
 const ui = path.join(__dirname, "..", "ui");
@@ -81,7 +81,7 @@ const sandbox = Object.assign(loadApp({}), {
 // that draw in them, as the page loads them (ui/workers.js wires its buttons as it loads).
 mount(index, "aside", 'class="sidebar pane" id="peers-pane"');
 mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
-mount(index, "section", 'class="settings-page" id="settings"');
+mountSettings(index);
 mount(index, "dialog", 'id="worker-dialog"');
 assert.ok($("#settings").hidden, "Settings is closed as the page opens");
 for (const file of ["models.js", "menu.js", "plan-family.js", "task-clear.js", "pane-filter.js", "pane-find.js", "task-groups.js", "layout.js", "workers.js"]) {

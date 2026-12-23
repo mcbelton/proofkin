@@ -147,6 +147,7 @@ function repoSettingsName(row) {
 /** Change an account: the accounts of `row`'s host (the GitHub CLI's, or the Azure CLI's), or a
  * token, the one it uses now picked. `opener` gets the focus back once it closes. */
 function openRepoAccountDialog(row, opener) {
+  prepareDialog("#repo-account-dialog");
   repoSettings.account = { row, opener };
   const azure = row.host === "dev.azure.com";
   $("#repo-account-form").reset();
@@ -339,6 +340,7 @@ function repoTrackerTile(t) {
 /** Change a tracker: its own issues (on Azure Repos, its project's Azure Boards), a GitHub
  * repository's issues, an Azure DevOps project's Azure Boards, or off; the one it has picked. */
 function openRepoTrackerDialog(row, opener) {
+  prepareDialog("#repo-tracker-dialog");
   repoSettings.tracker = { row, opener };
   $("#repo-tracker-form").reset();
   $("#repo-tracker-error").textContent = "";
@@ -433,16 +435,20 @@ function repoSettingsClosed(which) {
 }
 
 function initRepoAccounts() {
-  $("#repo-account-form").addEventListener("submit", submitRepoAccount);
-  $("#repo-account-choices").addEventListener("change", repoAccountChoiceChanged);
-  $("#repo-account-cancel").addEventListener("click", () => $("#repo-account-dialog").close());
-  $("#repo-account-dialog").addEventListener("close", () => repoSettingsClosed("account"));
-  $("#repo-tracker-form").addEventListener("submit", submitRepoTracker);
-  $("#repo-tracker-choices").addEventListener("change", repoTrackerKindChanged);
-  $("#repo-tracker-own-fix").addEventListener("click", () => repoTrackerFix("own"));
-  $("#repo-tracker-off-fix").addEventListener("click", () => repoTrackerFix("off"));
-  $("#repo-tracker-cancel").addEventListener("click", () => $("#repo-tracker-dialog").close());
-  $("#repo-tracker-dialog").addEventListener("close", () => repoSettingsClosed("tracker"));
+  onDialogReady("#repo-account-dialog", () => {
+    $("#repo-account-form").addEventListener("submit", submitRepoAccount);
+    $("#repo-account-choices").addEventListener("change", repoAccountChoiceChanged);
+    $("#repo-account-cancel").addEventListener("click", () => $("#repo-account-dialog").close());
+    $("#repo-account-dialog").addEventListener("close", () => repoSettingsClosed("account"));
+  });
+  onDialogReady("#repo-tracker-dialog", () => {
+    $("#repo-tracker-form").addEventListener("submit", submitRepoTracker);
+    $("#repo-tracker-choices").addEventListener("change", repoTrackerKindChanged);
+    $("#repo-tracker-own-fix").addEventListener("click", () => repoTrackerFix("own"));
+    $("#repo-tracker-off-fix").addEventListener("click", () => repoTrackerFix("off"));
+    $("#repo-tracker-cancel").addEventListener("click", () => $("#repo-tracker-dialog").close());
+    $("#repo-tracker-dialog").addEventListener("close", () => repoSettingsClosed("tracker"));
+  });
 }
 
 /** The privacy guard's plan-check errors (#2197: `tracker_host`, `tracker_readers`) are fixed by

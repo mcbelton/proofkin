@@ -23016,7 +23016,7 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
         "planResumeParts(",
         "resumeCardLine(resume)",
         "renderRunResume(id, run);",
-        "initResumeDialog();",
+        r##"onDialogReady("#resume-dialog", initResumeDialog);"##,
     ] {
         assert!(app.contains(wired), "{wired}");
     }
@@ -24198,6 +24198,19 @@ fn the_held_pull_requests_list_shows_each_hold_and_releases_one_after_asking() {
 #[test]
 fn the_merging_card_lists_the_steps_waiting_for_the_base_branchs_rules_and_the_merge_method() {
     settings_cases("rules");
+}
+
+#[test]
+fn the_page_builds_each_dialog_once_on_first_use() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dialogs.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .output()
+        .expect("node must be installed to run the web UI's dialog tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
 /// Issue #2565: the confirm dialog is an alertdialog with no "Are you sure?" or "OK" of its
@@ -42781,7 +42794,14 @@ async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
     first_view_and_settings_keep_their_budgets(10).await;
 }
 
-/// Issue #3184: on the performance fixture at ten times today's volume (500 finished tasks),
+/// Issues #3184, #3595: at today's volume (56 finished tasks), the whole page after startup
+/// holds at most 5,000 elements, with no bodies built in closed dialogs or hidden Settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_view_keeps_its_element_budget_at_todays_volume() {
+    task_rows_and_element_budget(1).await;
+}
+
+/// Issues #3184, #3595: on the performance fixture at ten times today's volume (500 finished tasks),
 /// the page holds at most 5,000 elements, each Tasks group drawing a page of its cards with Show
 /// more for the rest, and a progress event of a running task draws its card again and only it:
 /// every other card and element of the list stays the same, with the focus and the scroll, in
@@ -42789,11 +42809,16 @@ async fn the_first_view_keeps_its_load_budget_at_ten_times_todays_volume() {
 /// set, as CI's `latency` job runs it alone in a release build; 50 ms in the suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume() {
+    task_rows_and_element_budget(10).await;
+}
+
+async fn task_rows_and_element_budget(scale: u32) {
     let _timed = TIMED.lock().await;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let (_home, agent, port, token) = budget_boss(10).await;
+    let (_home, agent, port, token) = budget_boss(scale).await;
     let out = tokio::process::Command::new("node")
         .arg(root.join("tests/task-rows.test.cjs"))
+        .arg(scale.to_string())
         .arg(format!("http://127.0.0.1:{port}"))
         .arg(&token)
         .output()

@@ -17,6 +17,15 @@ async function loadGithub() {
   if (ask < (loadGithub.shown || 0)) return;
   loadGithub.shown = ask;
   github = answer;
+  // A pending sign-in belongs to the whole page, even before Settings opens.
+  if ((github.account?.user || github.account?.owner) && github.flow?.state === "waiting"
+      && !$("#gh-flow-dialog").open && github.flow.code !== ghFlow?.code) {
+    showGhFlow(github.flow);
+  }
+  whenSettingsReady(renderGithubCard);
+}
+
+function renderGithubCard() {
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
   const fresh = loadGithub.fresh;
@@ -52,11 +61,6 @@ async function loadGithub() {
   if (github.account.user) box.append(el("div", { id: "github-scopes" }));
   renderGithubScopes();
   box.append(githubCopilotReview());
-  // A sign-in still waits for its code (e.g. the page was reloaded): show it again, unless
-  // it is the one just closed here (it reads as waiting until gh is switched back).
-  if (github.flow?.state === "waiting" && !$("#gh-flow-dialog").open && github.flow.code !== ghFlow?.code) {
-    showGhFlow(github.flow);
-  }
   if (!github.serving) box.append(el("p", { class: "muted small", text: "This agent doesn't run peers' tasks (start it with --serve) so linked repositories are for your own use." }));
   // The agent hasn't read the task branches yet: a github event loads the card once it has.
   if (github.state_at_ms === null && github.repos.length) {
@@ -288,6 +292,7 @@ async function deleteBranch(r, b) {
 }
 
 function openGithubLogin() {
+  prepareDialog("#github-dialog");
   $("#github-error").textContent = "";
   const accounts = github?.accounts ?? [];
   // Preselect one: the profile's account, else gh's active one on github.com, else the first.
@@ -372,6 +377,7 @@ async function signInAnother() {
 }
 
 function showGhFlow(flow) {
+  prepareDialog("#gh-flow-dialog");
   ghFlow = flow;
   const grant = flow.kind === "grant";
   $("#gh-flow-h").textContent = grant ? "Grant access on GitHub" : "Sign in to GitHub";
@@ -473,6 +479,7 @@ async function submitGithubLogin(e) {
 }
 
 function openRepoDialog() {
+  prepareDialog("#repo-dialog");
   $("#repo-form").reset();
   $("#repo-error").textContent = "";
   const peers = state.trusted.filter((t) => t.can_delegate);
@@ -563,6 +570,7 @@ function repoNewPeerChanged() {
 
 /** Opens New repository, the form first. `opener` gets focus back once it closes. */
 function openRepoNewDialog(e) {
+  prepareDialog("#repo-new-dialog");
   repoNew.opener = e?.currentTarget ?? null;
   repoNew.made = null;
   $("#repo-new-form").reset();
@@ -686,6 +694,7 @@ function repoNewIdea() {
 
 let prTarget = null;
 async function openPr(r, b) {
+  prepareDialog("#pr-dialog");
   prTarget = { repo: r, branch: b.name };
   $("#pr-desc").textContent = `${b.name} → ${r.branch} in ${r.slug}`;
   // What it would change, and where to look at it first.

@@ -191,10 +191,11 @@ async function openSettings(section) {
 (async () => {
   // As parsed, before any script: the Inbox's dialogs can't be saved, and the repository's
   // form doesn't close its dialog on its own, so nothing is lost until inbox.js wires them.
-  assert.equal($("#inbox-handler-save").disabled, true, "the handler dialog's Save waits for inbox.js");
-  assert.equal($("#inbox-repo-save").disabled, true, "the repository dialog's Save waits for inbox.js");
-  assert.equal($("#inbox-assigned-save").disabled, true, "the assigned-work dialog's Save waits for inbox.js");
-  assert.notEqual($("#inbox-repo-form").getAttribute("method"), "dialog");
+  for (const name of ["handler", "repo", "assigned"]) {
+    const content = $(`#inbox-${name}-dialog`).firstElementChild.content;
+    assert.equal(content.querySelector(`#inbox-${name}-save`).disabled, true, `${name}'s Save waits for inbox.js`);
+    if (name === "repo") assert.notEqual(content.querySelector("#inbox-repo-form").getAttribute("method"), "dialog");
+  }
   await load();
   assert.deepEqual(pageErrors, [], "the page loads without an error it doesn't catch");
   // app.js looks for the functions and values of the scripts after it (inbox.js, standin.js,
@@ -230,6 +231,7 @@ async function openSettings(section) {
   }
   assert.equal($("#inbox-page").hidden, false, "the Inbox's page shows");
   assert.equal($(".layout").hidden, true, "in place of the panes");
+  assert.equal($("#inbox-handler-add"), null, "reading the Inbox's handlers didn't build Settings");
 
   // The Inbox's Ignored fold: opened, it stays open when the Inbox is drawn again, and closed,
   // stays closed. The Inbox is read again on its collection events (#3181), never on a timer:
@@ -314,10 +316,13 @@ async function openSettings(section) {
   // Add a handler…: the dialog opens; its built-in picker, Follow, Until and skill search work;
   // and Save sends the handler, once.
   const dialog = $("#inbox-handler-dialog");
-  const followFields = $("#inbox-handler-follow-fields");
+  assert.equal($("#inbox-handler-form"), null, "Settings did not build the dialog");
+  let form;
   const skillRow = (name) => $("#inbox-handler-skills-list").querySelector(`input[value="${name}"]`).closest("label");
   let sent = await writes(async () => {
     await click(add);
+    form = $("#inbox-handler-form");
+    const followFields = $("#inbox-handler-follow-fields");
     assert.equal(dialog.open, true, "Add a handler… opens its dialog");
     assert.equal($("#inbox-handler-save").disabled, false, "its Save is ready");
     // Start from: a built-in brings its kind and its follow; a kind of your own is typed.
@@ -367,6 +372,7 @@ async function openSettings(section) {
   sent = await writes(async () => {
     await click($('#inbox-handlers [data-handler="review"] [data-handler-change]'));
     assert.equal(dialog.open, true, "Change… opens the dialog");
+    assert.equal($("#inbox-handler-form"), form, "reopening keeps the original form");
     await type($("#inbox-handler-about"), "Someone asks you to review their pull request");
     await click($("#inbox-handler-save"));
   });

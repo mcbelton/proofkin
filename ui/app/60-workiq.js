@@ -15,6 +15,7 @@ async function loadWorkiq() {
 }
 
 function renderWorkiq() {
+  if (deferUntilSettings(renderWorkiq)) return;
   const w = workiq;
   const box = $("#workiq");
   // Rebuilt, the card keeps focus on the button that had it (or the one in its place).
@@ -157,6 +158,7 @@ function workiqHostedCommand() {
 }
 
 function openWorkiqSignIn() {
+  prepareDialog("#workiq-dialog");
   // What was typed stays (a sign-in that failed is tried again as it was).
   $("#workiq-error").textContent = "";
   $("#workiq-account").removeAttribute("aria-invalid");
@@ -204,6 +206,7 @@ async function submitWorkiqSignIn(e) {
 }
 
 function openWorkiqBudget() {
+  prepareDialog("#workiq-budget-dialog");
   const usage = workiq?.usage;
   $("#workiq-budget-error").textContent = "";
   for (const [id, value] of [["#workiq-per-day", usage?.per_day], ["#workiq-per-run", usage?.per_run]]) {
@@ -300,14 +303,18 @@ async function loadTracker() {
   editorTrack.sync();
   syncPlanKind();
   syncEditorKind();
+  // Plan › From an issue… lists the open issues of the tracker's GitHub repository to plan.
+  $("#plan-from-issue").hidden = !tracker.linked || trackerInBoards(tracker.tracker);
+  whenSettingsReady(renderTrackerCard);
+}
+
+function renderTrackerCard() {
   const box = $("#tracker");
   box.replaceChildren();
   const btn = $("#tracker-btn");
   // Linking a GitHub repository needs a GitHub sign-in; an Azure DevOps project doesn't (#1891).
   // Not before the agent read the trackers, so a link isn't made over one it hasn't shown.
   btn.hidden = tracker.state_at_ms === null;
-  // Plan › From an issue… lists the open issues of the tracker's GitHub repository to plan.
-  $("#plan-from-issue").hidden = !tracker.linked || trackerInBoards(tracker.tracker);
   const linked = tracker.linked || Boolean(tracker.tasks);
   btn.textContent = linked ? "Change" : "Link";
   btn.setAttribute("aria-label", linked ? "Change the tracker" : "Link a tracker");
@@ -418,6 +425,7 @@ const boardAdd = { seq: 0, preview: null, counted: null, typing: null, watch: nu
 /** Opens Add existing issues for tracker link `t`, with what was chosen last time, and counts
  * what that adds. */
 function openBoardAddDialog(t) {
+  prepareDialog("#board-add-dialog");
   $("#board-add-desc").textContent = `Puts issues of ${t.repo} on the board ${t.board.title}.`;
   $("#board-add-error").textContent = "";
   syncBoardAddFields();
@@ -654,6 +662,7 @@ function boardProblem(t) {
 }
 
 function openTrackerDialog() {
+  prepareDialog("#tracker-dialog");
   $("#tracker-error").textContent = "";
   const main = tracker?.tracker;
   const tasks = tracker?.tasks;
@@ -791,6 +800,7 @@ const TRACKER_TREE_OPEN = 5;
 const TRACKER_POLL_MS = 1500;
 
 async function openTrackerItems() {
+  prepareDialog("#tracker-items-dialog");
   $("#tracker-items-status").textContent = "";
   $("#tracker-items-filter").value = "";
   $("#tracker-items-closed").checked = localStorage.getItem(TRACKER_CLOSED_KEY) === "shown";

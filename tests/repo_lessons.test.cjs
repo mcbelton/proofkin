@@ -40,7 +40,7 @@ const sandbox = Object.assign(loadApp({}, statement("let github =")), {
   stamp: (ms) => `at ${ms}`,
 });
 vm.runInContext(read("repo-skill.js"), sandbox, { filename: "repo-skill.js" });
-vm.runInContext('initRepoLessons(); guardDialog($("#repo-lessons-dialog"));', sandbox);
+vm.runInContext('onDialogReady("#repo-lessons-dialog", initRepoLessons); guardDialog($("#repo-lessons-dialog"));', sandbox);
 const S = vm.runInContext("({ loadGithub, openRepoLessons })", sandbox);
 
 // ---------- helpers ----------
@@ -129,7 +129,7 @@ const listing = (more = {}) => ({
   assert.equal(list.getAttribute("role"), "region");
   assert.equal(list.getAttribute("tabindex"), "0");
   // The page sets the dialog up with the others.
-  assert.ok(app.includes("initRepoLessons();"), "app.js sets up the lessons dialog");
+  assert.ok(app.includes('onDialogReady("#repo-lessons-dialog", initRepoLessons);'), "app.js sets up the lessons dialog");
 
   // The GitHub card offers Lessons on each linked repository.
   answer = () => ({ body: github });

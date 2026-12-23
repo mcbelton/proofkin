@@ -241,6 +241,7 @@ async function detailsOnOpen() {
   const ms = Date.now() - started;
   const sent = requests.map(({ method, path, status, bytes }) => ({ method, path, status, bytes }));
   budget("First view", sent, MAX_REQUESTS, MAX_BYTES);
+  assert.equal($("#settings .settings-section"), null, "no Settings sections on the first view");
   const tasks = vm.runInContext("state.tasks", context);
   assert.equal(tasks.length, scale === "1" ? 56 : 500);
   assert.ok(tasks.every((t) => t.finished_ms && t.has_output && !("output" in t) && !("prompt" in t)),

@@ -124,6 +124,10 @@ Needs you and the stand-in's Messages, a change to one peer, item or message dra
 row: the others stay as they are, and so do the focus and where the list is scrolled. Needs
 you's **N more** draws its items only once you open it, 25 at a time with **Show N more**.
 
+**Dialogs load on first use** ([#3595](https://github.com/mcbelton/proofkin/issues/3595)).
+The page adds a dialog's controls the first time you open it. Closing and reopening it
+reuses the same form, so fields that kept your input before still do.
+
 **Tasks draws a page of each group, and only the cards that change.** Each group of Tasks
 (Needs you, Running, Waiting, Ended) shows its first 4 cards, with **Show more** for the
 next 4, so the page stays small however many tasks the agent keeps. A collapsed group draws its
@@ -1135,7 +1139,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   updates.
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
-    composer and the tasks. Its sections are **This agent** (name and identity, your name,
+  composer and the tasks. The first visit to Settings builds its sections, including when
+  you follow a link straight to one. They stay on the page for later visits.
+  Its sections are **This agent** (name and identity, your name,
   the ticket, pause, keep awake, limits, upgrades, automatic resume and delegation), **Peers
   and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
@@ -2975,7 +2981,17 @@ new boss and starts its web UI. `tests/load-budget.test.cjs` loads the whole pag
 with the stream opened as the agent opens it. It counts uncompressed response bodies and
 checks for duplicate GETs by path, even with different queries.
 
-After measuring the first view, the test opens the relevant tabs and simulates scrolling
+At both volumes, `tests/task-rows.test.cjs` also checks the **5,000-element** limit after
+startup ([#3184](https://github.com/mcbelton/proofkin/issues/3184),
+[#3595](https://github.com/mcbelton/proofkin/issues/3595)). It adds the fixture's peers and
+newest feed page to the initial state and counts the whole document, including hidden elements
+but not detached template contents. It checks separately that closed dialogs and Settings
+have no bodies built yet, and verifies that adding hidden elements to reach 5,001 fails.
+The Chromium performance check also counts the first view at both volumes with
+`document.getElementsByTagName("*").length`. The 5,000 limit for that view is strict,
+separate from the report's peak across screens.
+
+After measuring the first view, `tests/load-budget.test.cjs` opens the relevant tabs and simulates scrolling
 each card into view by notifying the page's observers. The first reads of Tasks, Needs you
 and the Lead session list already counted in the first view count toward their own limits
 too. Opening Lead reuses that list. The Inbox's page reads nothing until it opens: the test
