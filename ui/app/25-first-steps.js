@@ -480,6 +480,8 @@ function stepRetryChoice(task, progress, runs) {
     }
     // Its CI didn't start on the head: its owner may start it again now (#1367).
     if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
+    // For reviews and CI the agent sets retry only after both budgets are spent.
+    // Counts alone can't say whether this head has a retry left, or a cancelled job needs one.
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
   }
   if (task.status !== "failed" && task.status !== "cancelled") return null;
@@ -802,6 +804,24 @@ function teamResult(t) {
   if (!t.team || !t.output.startsWith("Team run ")) return t.output;
   const at = t.output.indexOf("\n### ");
   return at < 0 ? t.output : t.output.slice(at + 1);
+}
+
+function flakeRerunText(text) {
+  return text.replace(/(re-ran `[^`]+`): it failed only on (a known flake|known flakes):/g,
+    "$1 once without using a CI fix: it failed only on $2:");
+}
+
+/** Keep the agent's two budgets and any extra fixes together, wherever the round or wait
+ * names them. Older agents' progress still reads as it did. */
+function pullProgressParts(text) {
+  const line = flakeRerunText(text);
+  const budgets = line.match(/review rounds \d+ of \d+, CI fixes \d+ of \d+(?:, and \d+ for (?:a review round's head|review rounds' heads))?/);
+  if (!budgets) return progressParts(line);
+  return [
+    ...progressParts(line.slice(0, budgets.index)),
+    el("strong", { class: "round-budgets", text: budgets[0] }),
+    ...progressParts(line.slice(budgets.index + budgets[0].length)),
+  ];
 }
 
 /** A progress line's text, with the pull request it names (a pull request step) as a link. */
@@ -1533,8 +1553,9 @@ function taskNode(t, planGoing = false) {
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
-    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(stepStatusLine(t.progress.text, stepRunsOn(t))),
-      progressTimeNode(t.progress)));
+    const line = stepStatusLine(t.progress.text, stepRunsOn(t));
+    const parts = t.pull_request ? pullProgressParts(line) : progressParts(line);
+    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...parts, progressTimeNode(t.progress)));
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
     // that the time it merges its base branch in doesn't count, until it has merged as long as
     // its timeout (#1943), nor the time its checks run after its model (#2004).
@@ -1732,6 +1753,10 @@ function appendTaskActivity(node, t, log = true) {
     node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
   }
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
+  // The jobs re-run since, and why, once the progress line has moved on from saying so.
+  if (t.status === "running" && t.rerun && !t.progress?.text?.includes(t.rerun)) {
+    node.append(el("p", { class: "task-progress", text: flakeRerunText(t.rerun) }));
+  }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {
     const live = el("pre", { class: "check-live", tabindex: "0", "aria-label": `Output of task #${t.id} so far`, text: t.progress.output });

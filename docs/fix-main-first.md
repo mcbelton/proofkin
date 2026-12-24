@@ -230,6 +230,19 @@ still open once that plan has ended, it gets a plan of its own.
 If a draft or a start fails (no model signed in, a plan that doesn't check out), the feed says
 why once, and the boss tries again 30 minutes later.
 
+## Known flakes in pull request steps
+
+For [pull request steps](pull-request-steps.md#known-flakes) (#3617), the folder's agent
+reads the *Failing tests* lists on open `flaky` issues, even if another agent took them.
+The issue must name a run in this repository and come from a bot or someone who can push.
+Closing the issue removes that source, and so does a pull request that closes it: its own
+failures of that test get a CI fix. The repository's
+[plan conventions](plan-conventions.md#known-flaky-tests) can name more tests with `flaky:`.
+
+If known flakes explain every failure, the step re-runs the workflow's failed jobs once
+before a CI fix, without spending a round, even once the CI fixes are used up. A mixed failure or a failed re-run goes through
+the usual CI fix, whose prompt names the known flakes to leave alone.
+
 ## What pull requests leave to main
 
 Before a [CI fix](pull-request-steps.md) runs a model on a pull request into the default

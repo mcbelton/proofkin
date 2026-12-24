@@ -35,6 +35,7 @@ impl TaskView {
         if let Some(progress) = row.get_mut("progress").and_then(Value::as_object_mut) {
             progress.remove("output");
             progress.remove("last_round");
+            progress.remove("rerun");
         }
         if !self.card.is_empty() {
             // The plan's graph, table and Timeline draw from the card (planGraph.fromTasks), and

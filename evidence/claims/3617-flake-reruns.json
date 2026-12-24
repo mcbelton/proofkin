@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-FLAKE-RERUN-WAITS",
+      "area": "pull-requests",
+      "claim": "A known flake's re-run takes no model slot and no round, even once the CI fixes are used up. While its workflow goes on, or someone else starts it again first, each look reads only that run. It needs a person once the run waits for a deployment approval or outlasts its workflow's timeout, and a run already on a later attempt gets its CI fix without waiting (#3617).",
+      "tests": [
+        "pull_reviews::a_flakes_rerun_waits_for_its_run_without_a_slot_or_another_read_of_its_log",
+        "pull_reviews::a_flakes_rerun_needs_a_person_while_its_run_waits_for_a_deployment_approval",
+        "pull_reviews::a_flake_gets_its_free_rerun_once_the_ci_fixes_are_used_up",
+        "pull_reviews::a_flake_someone_else_reran_gets_its_ci_fix_while_its_run_goes_on",
+        "lib::pulls::ci::flakes::a_flake_rerun_waits_for_its_run_until_its_deadline_or_an_approval"
+      ]
+    },
+    {
+      "id": "PR-CI-FLAKE-MATCHING",
+      "area": "pull-requests",
+      "claim": "A cargo test failure is a known flake only in the target that ran it. A failure known only from the evidence report starts no re-run. Plan conventions that can't be read leave the open flaky issues in force, and an issue the pull request closes names no known flake (#3617).",
+      "tests": [
+        "lib::pulls::ci::flakes::a_cargo_failure_is_a_known_flake_only_in_the_target_that_ran_it",
+        "lib::pulls::ci::flakes::a_flake_known_only_from_the_evidence_report_is_left_alone_but_not_rerun",
+        "pull_reviews::an_open_flaky_issue_still_counts_when_the_plan_conventions_cant_be_read",
+        "pull_reviews::a_flake_whose_issue_the_pull_request_closes_gets_a_ci_fix"
+      ]
+    },
+    {
+      "id": "PR-CI-FLAKES-IN-FIXES",
+      "area": "pull-requests",
+      "claim": "Known flakes select no test for a CI fix to run, and a fix after a restart still leaves alone the ones that prompted the head's re-run (#3617).",
+      "tests": [
+        "lib::pulls::ci::flakes::a_fix_of_mixed_failures_selects_no_test_by_a_known_flake",
+        "lib::pulls::ci::flakes::a_flake_rerun_saved_in_a_comment_restores_the_tests_to_leave_alone",
+        "pull_reviews::after_a_restart_a_ci_fix_still_leaves_the_flakes_its_rerun_saved_alone"
+      ]
+    },
+    {
+      "id": "PR-CI-RETRY-KEPT",
+      "area": "pull-requests",
+      "claim": "Try another round asked for a CI fix stays asked for when the step's look ends before it gets to CI, and is dropped once the head moved (#3614).",
+      "tests": [
+        "lib::agent::pull_requests::a_retry_of_a_ci_fix_outlasts_looks_that_end_before_ci_but_not_its_head"
+      ]
+    }
+  ]
+}

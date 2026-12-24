@@ -47,6 +47,8 @@ pub struct ReviewThreads {
     /// The re-runs of cancelled checks' jobs the step saved in its comments, oldest first
     /// (#1717).
     reruns: Vec<super::reruns::Saved>,
+    /// The re-runs of jobs that failed only on known flakes, saved in its comments too (#3617).
+    flakes: Vec<super::ci::SavedFlakes>,
     /// The GitHub account the threads were read with: the step's own.
     viewer: String,
     /// Every unresolved thread, whoever wrote it, as a conversation the base branch's rules
@@ -820,6 +822,9 @@ pub(super) async fn read_threads(
                 if let Some(saved) = super::reruns::Saved::from_comment(&comment.body) {
                     reviews.reruns.push(saved);
                 }
+                if let Some(saved) = super::ci::SavedFlakes::from_comment(&comment.body) {
+                    reviews.flakes.push(saved);
+                }
             }
             cursor = comments.page_info.next(cursor.as_deref())?;
             if cursor.is_none() {
@@ -1021,6 +1026,9 @@ pub(crate) async fn unresolve(api: &GhApi, thread: &str) -> Result<()> {
 pub(crate) struct ReviewRound {
     id: String,
     tried: Vec<String>,
+    /// The actual tip pushed, including any merge just before the push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pushed: Option<String>,
     /// Why its lessons repair's change was refused and not pushed, as its comment says
     /// (#3188): it answered none of the threads it lists as tried.
     #[serde(skip)]
@@ -1036,6 +1044,20 @@ impl ReviewRound {
             .strip_suffix(" -->")?;
         let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
         let mut round: Self = serde_json::from_slice(&bytes).ok()?;
+        // Older markers kept the push only in the basis immediately before the marker.
+        if round.pushed.is_none() {
+            let mut lines = body.lines().rev();
+            let basis = lines.nth(2).unwrap_or_default();
+            if let Some((base, pushed)) = basis
+                .strip_prefix("Based on commit `")
+                .and_then(|line| line.split_once("`. Pushed commit `"))
+                && let Some((head, _)) = pushed.split_once("`.")
+                && is_commit(base)
+                && is_commit(head)
+            {
+                round.pushed = Some(head.to_owned());
+            }
+        }
         round.refused = lessons_refusal(body);
         (!round.tried.is_empty() && uuid::Uuid::parse_str(&round.id).is_ok()).then_some(round)
     }
@@ -1058,6 +1080,7 @@ fn lessons_refusal(body: &str) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct MaintenanceRounds {
     ids: HashSet<String>,
+    review_heads: HashSet<String>,
     tried: HashSet<String>,
     /// Latest comments already seen on open threads. A person can resolve one by hand.
     seen_open: HashSet<String>,
@@ -1066,9 +1089,10 @@ pub(crate) struct MaintenanceRounds {
     /// The heads whose CI fix a person's Retry started once the rounds were used up (#1680):
     /// each gets one.
     ci_asked: HashSet<String>,
-    /// The failed jobs re-run because they failed for GitHub's reasons, by head and job name:
-    /// each at most once.
+    /// Jobs re-run for GitHub's reasons or known flakes, once per head and job name.
     ci_reruns: HashMap<(String, String), super::ci::CiRerun>,
+    /// Each head's known flakes and their free re-run.
+    pub(crate) flakes: HashMap<String, super::ci::FlakeReruns>,
     /// The jobs of cancelled checks that no other run replaced, re-run once by the step and
     /// again by a person's Retry (#1717): restored from the step's comments after a restart.
     pub(crate) cancelled: super::reruns::CancelledReruns,
@@ -1112,6 +1136,17 @@ impl MaintenanceRounds {
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ready.extend(snapshot.ready.iter().cloned());
         self.cancelled.restore(&snapshot.reruns);
+        for saved in &snapshot.flakes {
+            self.flakes
+                .entry(saved.head.clone())
+                .or_default()
+                .restore(saved);
+            for (job, rerun) in saved.jobs() {
+                self.ci_reruns
+                    .entry((saved.head.clone(), job))
+                    .or_insert(rerun);
+            }
+        }
         self.loaded = true;
     }
 
@@ -1139,6 +1174,9 @@ impl MaintenanceRounds {
 
     fn remember(&mut self, round: &ReviewRound) {
         if self.ids.insert(round.id.clone()) {
+            if let Some(head) = &round.pushed {
+                self.review_heads.insert(head.clone());
+            }
             // A lessons repair round whose change was refused answered none of its threads,
             // though its comment lists them (#3188): the next round tries them again.
             if round.refused.is_none() {
@@ -1154,8 +1192,25 @@ impl MaintenanceRounds {
         self.refused.as_deref()
     }
 
+    pub(crate) fn reviews_exhausted(&self) -> bool {
+        self.ids.len() >= MAX_ROUNDS
+    }
+
+    fn counts(&self) -> RoundCounts {
+        let extra = self.ci_heads.intersection(&self.review_heads).count();
+        RoundCounts {
+            reviews: self.ids.len(),
+            fixes: self.ci_heads.len() - extra,
+            extra,
+        }
+    }
+
+    pub(crate) fn budgets(&self) -> String {
+        self.counts().summary()
+    }
+
     pub(crate) fn exhausted(&self) -> bool {
-        self.ids.len() + self.ci_heads.len() >= MAX_ROUNDS
+        self.reviews_exhausted() && self.counts().fixes >= MAX_CI_ROUNDS
     }
 
     pub(crate) fn can_fix_ci(&self, head: &str) -> bool {
@@ -1168,16 +1223,14 @@ impl MaintenanceRounds {
     /// Whether the rounds leave a CI fix that runs its model on `head`, unasked.
     pub(crate) fn has_ci_round(&self, head: &str) -> bool {
         self.loaded
-            && !self.exhausted()
-            && self.ci_heads.len() < MAX_CI_ROUNDS
             && !self.ci_heads.contains(head)
+            && (self.review_heads.contains(head) || self.counts().fixes < MAX_CI_ROUNDS)
     }
 
-    /// Whether failed checks on `head` wait for a person: a CI fix on it gave up, or the rounds
-    /// are used up, whatever made the head (#1680).
+    /// Whether failed checks on `head` wait for a person, independently of reviews left.
     pub(crate) fn ci_needs_person(&self, head: &str) -> bool {
         self.ci_retries.get(head).map_or_else(
-            || self.ci_heads.contains(head) || (self.loaded && self.exhausted()),
+            || self.loaded && !self.has_ci_round(head),
             |retry| retry.needs_person,
         )
     }
@@ -1185,7 +1238,7 @@ impl MaintenanceRounds {
     /// Whether a person's Retry can start a CI fix on `head`: once the rounds are used up, a
     /// head gets one (#1680).
     pub(crate) fn can_ask_ci(&self, head: &str) -> bool {
-        !self.ci_asked.contains(head)
+        self.exhausted() && self.ci_needs_person(head) && !self.ci_asked.contains(head)
     }
 
     /// A person's Retry of the CI fix on `head`, which waits for a person: its record, asked
@@ -1204,16 +1257,13 @@ impl MaintenanceRounds {
     /// a person pushes a fix once the head's Retry is used; both name the button by its card's
     /// words, [`super::TRY_ANOTHER_ROUND`] (#1680, #2979).
     pub(crate) fn ci_person_wait(&self, head: &str, checks: &[String]) -> String {
-        if !self.exhausted() {
-            return "a person to fix CI".to_owned();
-        }
         let short: String = head.chars().take(7).collect();
-        let (reviews, fixes) = (self.ids.len(), self.ci_heads.len());
-        let used = format!(
-            "its {} rounds are used up (review rounds {reviews}, CI fixes {fixes})",
-            reviews + fixes
-        );
         let named = crate::worktree::conflicts_named(checks);
+        let budgets = self.budgets();
+        if !self.exhausted() {
+            return format!("a person to fix CI on `{short}`: {named} ({budgets})");
+        }
+        let used = format!("its rounds are used up ({budgets})");
         if self.can_ask_ci(head) {
             let failed = if checks.len() == 1 { "failed" } else { "fail" };
             format!(
@@ -1250,7 +1300,7 @@ impl MaintenanceRounds {
         self.ci_reruns.get(&(head.to_owned(), job.to_owned()))
     }
 
-    /// The failed jobs re-run on `head` because they failed for GitHub's reasons, each with
+    /// The failed jobs re-run on `head` for GitHub's reasons or known flakes, each with
     /// its check's name.
     pub(crate) fn ci_reruns_on(&self, head: &str) -> Vec<(String, super::ci::CiRerun)> {
         self.ci_reruns
@@ -1265,18 +1315,23 @@ impl MaintenanceRounds {
             .insert((head.to_owned(), job.to_owned()), rerun);
     }
 
-    /// Which CI fix the next one is, of the most the pull request can still have:
-    /// "CI fix 2 of 2". Review rounds and CI fixes share [`MAX_ROUNDS`].
-    pub(crate) fn ci_round(&self) -> String {
-        let most = MAX_CI_ROUNDS.min(MAX_ROUNDS.saturating_sub(self.ids.len()));
-        round_label("CI fix", self.ci_heads.len() + 1, most)
+    pub(crate) fn ci_round(&self, head: &str) -> String {
+        let mut counts = self.counts();
+        let asked = !self.has_ci_round(head);
+        if !asked {
+            if self.review_heads.contains(head) {
+                counts.extra += 1;
+            } else {
+                counts.fixes += 1;
+            }
+        }
+        counts.label("CI fix", asked)
     }
 
-    /// Which review round the next one is, of the most the pull request can still have:
-    /// "review round 1 of 3".
     pub(crate) fn review_round(&self) -> String {
-        let most = MAX_ROUNDS.saturating_sub(self.ci_heads.len());
-        round_label("review round", self.ids.len() + 1, most)
+        let mut counts = self.counts();
+        counts.reviews += 1;
+        counts.label("review round", self.reviews_exhausted())
     }
 
     pub(crate) fn review_retry(&mut self, threads: &[&ReviewThread]) -> &mut RetryRound {
@@ -1330,12 +1385,17 @@ impl MaintenanceRounds {
                 && !thread.has_prior_reply())
     }
 
-    pub(crate) fn start(&mut self, threads: &[&ReviewThread]) -> ReviewRound {
+    pub(crate) fn start(
+        &mut self,
+        threads: &[&ReviewThread],
+        pushed: Option<String>,
+    ) -> ReviewRound {
         let tried = review_key(threads);
         self.review_retries.remove(&tried);
         let round = ReviewRound {
             id: uuid::Uuid::new_v4().simple().to_string(),
             tried,
+            pushed,
             refused: None,
         };
         self.remember(&round);
@@ -1347,12 +1407,29 @@ pub(crate) fn ci_marker(head: &str) -> String {
     format!("{CI_MARKER}{head} -->")
 }
 
-/// "CI fix 2 of 2", or past the most rounds, one a person asked for: "CI fix 3, asked for".
-fn round_label(what: &str, number: usize, most: usize) -> String {
-    if number <= most {
-        format!("{what} {number} of {most}")
-    } else {
-        format!("{what} {number}, asked for")
+struct RoundCounts {
+    reviews: usize,
+    fixes: usize,
+    extra: usize,
+}
+
+impl RoundCounts {
+    fn summary(&self) -> String {
+        let extra = match self.extra {
+            0 => String::new(),
+            1 => ", and 1 for a review round's head".to_owned(),
+            n => format!(", and {n} for review rounds' heads"),
+        };
+        format!(
+            "review rounds {} of {MAX_ROUNDS}, CI fixes {} of {MAX_CI_ROUNDS}{extra}",
+            self.reviews.min(MAX_ROUNDS),
+            self.fixes.min(MAX_CI_ROUNDS)
+        )
+    }
+
+    fn label(&self, what: &str, asked: bool) -> String {
+        let why = if asked { ", asked for" } else { "" };
+        format!("{what} ({}){why}", self.summary())
     }
 }
 
@@ -1840,14 +1917,60 @@ mod tests {
         }
     }
 
-    /// Issue #1680: once two review rounds and a CI fix used the rounds up, failed checks on a
-    /// head a review round made wait for a person, and say why. A person's Retry starts one
-    /// CI fix there; once it failed, the head waits for a person to push a fix, and another
-    /// Retry starts none. With rounds left, a failed CI fix waits as before, and each Retry
-    /// starts another.
+    fn used_up_rounds() -> MaintenanceRounds {
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&ReviewThreads {
+            rounds: (1..=3)
+                .map(|n| ReviewRound {
+                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                    tried: vec![format!("earlier-{n}")],
+                    pushed: None,
+                    refused: None,
+                })
+                .collect(),
+            ci_heads: vec!["a".repeat(40), "c".repeat(40)],
+            ..ReviewThreads::default()
+        });
+        rounds
+    }
+
+    #[test]
+    fn a_review_heads_ci_fix_is_extra_and_is_remembered_once_after_restart() {
+        let (base, head) = ("a".repeat(40), "b".repeat(40));
+        let thread = thread_by("fix", &[Some("writer")]);
+        let mut live = MaintenanceRounds::default();
+        live.sync(&ReviewThreads::default());
+        let round = live.start(&[&thread], Some(head.clone()));
+        assert!(live.can_fix_ci(&head));
+        live.end_ci(&head, false);
+        assert_eq!(
+            live.budgets(),
+            "review rounds 1 of 3, CI fixes 0 of 2, and 1 for a review round's head"
+        );
+        let old = ReviewRound {
+            pushed: None,
+            ..round
+        };
+        let old_body = format!(
+            "Based on commit `{base}`. Pushed commit `{head}`.\n\n{}",
+            old.marker()
+        );
+        let mut restored = MaintenanceRounds::default();
+        restored.sync(&ReviewThreads {
+            rounds: vec![ReviewRound::from_comment(&old_body).unwrap()],
+            ci_heads: vec![head.clone(), head.clone()],
+            ..ReviewThreads::default()
+        });
+        assert_eq!(restored.budgets(), live.budgets());
+        assert!(!restored.can_fix_ci(&head));
+        restored.end_ci(&base, false);
+        assert!(restored.can_fix_ci(&"c".repeat(40)));
+    }
+
+    /// Issue #1680: after both budgets are spent, a person's Retry starts one CI fix.
     #[test]
     fn once_the_rounds_are_used_up_retry_starts_one_ci_fix_on_any_head() {
-        let (earlier, head) = ("a".repeat(40), "b".repeat(40));
+        let head = "b".repeat(40);
         let test = ["test".to_owned()];
         let fail = |rounds: &mut MaintenanceRounds, head: &str| {
             let retry = rounds.ci_retries.get_mut(head).unwrap();
@@ -1861,44 +1984,34 @@ mod tests {
         left.ci_retries.insert(head.clone(), RetryRound::default());
         fail(&mut left, &head);
         assert!(!left.exhausted() && left.ci_needs_person(&head));
-        assert_eq!(left.ci_person_wait(&head, &test), "a person to fix CI");
-        for _ in 0..2 {
-            assert!(left.can_ask_ci(&head));
-            left.ask_ci(&head);
-            assert!(left.can_fix_ci(&head) && !left.ci_needs_person(&head));
-            fail(&mut left, &head);
-        }
+        assert!(!left.can_ask_ci(&head));
+        assert_eq!(
+            left.ci_person_wait(&head, &test),
+            "a person to fix CI on `bbbbbbb`: `test` (review rounds 0 of 3, CI fixes 1 of 2)"
+        );
 
-        let mut rounds = MaintenanceRounds::default();
-        rounds.sync(&ReviewThreads {
-            rounds: (1..=2)
-                .map(|n| ReviewRound {
-                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
-                    tried: vec![format!("earlier-{n}")],
-                    refused: None,
-                })
-                .collect(),
-            ci_heads: vec![earlier],
-            ..ReviewThreads::default()
-        });
+        let mut rounds = used_up_rounds();
         assert!(rounds.exhausted() && !rounds.can_fix_ci(&head));
         assert!(rounds.ci_needs_person(&head));
         assert_eq!(
             rounds.ci_person_wait(&head, &test),
-            "a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` \
+            "a person: its rounds are used up (review rounds 3 of 3, CI fixes 2 of 2) and `test` \
              failed on `bbbbbbb`; Try another round starts one more CI fix"
         );
         assert!(rounds.can_ask_ci(&head));
         assert!(rounds.ask_ci(&head).requested);
         assert!(rounds.can_fix_ci(&head) && !rounds.ci_needs_person(&head));
-        assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
+        assert_eq!(
+            rounds.ci_round(&head),
+            "CI fix (review rounds 3 of 3, CI fixes 2 of 2), asked for"
+        );
 
         fail(&mut rounds, &head);
         assert!(!rounds.can_fix_ci(&head) && rounds.ci_needs_person(&head));
         assert!(!rounds.can_ask_ci(&head));
         assert_eq!(
             rounds.ci_person_wait(&head, &test),
-            "a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), \
+            "a person to push a fix: its rounds are used up (review rounds 3 of 3, CI fixes 2 of 2), \
              and `test` still fails on `bbbbbbb` after the CI fix Try another round started"
         );
     }
@@ -1908,18 +2021,7 @@ mod tests {
     /// a person pushes a fix once that CI fix failed.
     #[test]
     fn the_used_up_status_names_the_cards_try_another_round_button() {
-        let mut rounds = MaintenanceRounds::default();
-        rounds.sync(&ReviewThreads {
-            rounds: (1..=2)
-                .map(|n| ReviewRound {
-                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
-                    tried: vec![format!("earlier-{n}")],
-                    refused: None,
-                })
-                .collect(),
-            ci_heads: vec!["a".repeat(40)],
-            ..ReviewThreads::default()
-        });
+        let mut rounds = used_up_rounds();
         let head = "b".repeat(40);
         let test = ["test".to_owned()];
         assert!(rounds.exhausted() && rounds.can_ask_ci(&head));
@@ -1952,18 +2054,7 @@ mod tests {
     #[test]
     fn a_ci_fix_retry_started_whose_tries_all_stopped_leaves_the_head_its_retry() {
         let head = "b".repeat(40);
-        let mut rounds = MaintenanceRounds::default();
-        rounds.sync(&ReviewThreads {
-            rounds: (1..=2)
-                .map(|n| ReviewRound {
-                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
-                    tried: vec![format!("earlier-{n}")],
-                    refused: None,
-                })
-                .collect(),
-            ci_heads: vec!["a".repeat(40)],
-            ..ReviewThreads::default()
-        });
+        let mut rounds = used_up_rounds();
         let test = ["test".to_owned()];
         let wait = rounds.ci_person_wait(&head, &test);
         let retry = rounds.ask_ci(&head);
@@ -1973,7 +2064,10 @@ mod tests {
 
         assert!(rounds.ci_needs_person(&head) && rounds.can_ask_ci(&head));
         assert_eq!(rounds.ci_person_wait(&head, &test), wait);
-        assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
+        assert_eq!(
+            rounds.ci_round(&head),
+            "CI fix (review rounds 3 of 3, CI fixes 2 of 2), asked for"
+        );
         rounds.ask_ci(&head);
         assert!(rounds.can_fix_ci(&head) && !rounds.can_ask_ci(&head));
     }
@@ -1988,6 +2082,7 @@ mod tests {
             ReviewRound {
                 id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                 tried: vec![tried.latest().to_owned()],
+                pushed: None,
                 refused: None,
             }
             .marker()
@@ -2069,7 +2164,7 @@ mod tests {
             rounds.kept_threads(),
             Some(vec![fix.clone(), second.clone()])
         );
-        rounds.start(&[&fix, &second]);
+        rounds.start(&[&fix, &second], Some(commit.clone()));
         assert_eq!(rounds.kept_threads(), None);
         assert!(!rounds.kept_push(&commit));
 

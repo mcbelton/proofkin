@@ -1,0 +1,613 @@
+//! Known flakes on a pull request (#3617). Compare whole logs, not the excerpts
+//! shown to the model: a single other failure still needs the usual CI fix.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use data_encoding::BASE64URL_NOPAD;
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use super::{
+    CiLog, CiRerun, FailedCheck, LOG_TRIES, Rerun, excerpt, failed_test, named_failures,
+    short_test, waiting, without_failures,
+};
+use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
+use crate::plan::conventions::{Conventions, FILE};
+use crate::tracker::GhApi;
+
+/// How the last line of the comment that saves a re-run starts (see [`SavedFlakes::comment`]).
+const MARKER: &str = "<!-- proofkin-flake-rerun: ";
+
+#[derive(Clone, Default)]
+pub(crate) struct KnownFlakes {
+    /// Test id to the issues or convention that named it.
+    tests: BTreeMap<String, BTreeSet<String>>,
+    /// The known flakes the logs name, as they name them, less those that name another
+    /// failure too.
+    left: BTreeSet<String>,
+}
+
+impl KnownFlakes {
+    /// The jobs to re-run when `failures` are only known flakes, except those of the issues
+    /// the pull request `closes`.
+    async fn check(
+        &mut self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+        failures: &[(&FailedCheck, &CiLog)],
+    ) -> Result<Vec<(String, CiRerun)>> {
+        let names_a_test = failures.iter().any(|(check, log)| {
+            check.on_actions()
+                && log
+                    .failure_log()
+                    .lines()
+                    .any(|line| failed_test(&excerpt::own_text(line)).is_some())
+        });
+        if self.tests.is_empty() && !names_a_test {
+            return Ok(Vec::new());
+        }
+        let mut known = Self::default();
+        // Conventions that can't be read name no flakes; the open issues still do.
+        if let Some(conventions) = Conventions::read(&repo.path).ok().flatten() {
+            for id in conventions.flaky {
+                known.tests.entry(id).or_default().insert(FILE.to_owned());
+            }
+        }
+        let issues = retry_transient(Repeat::Safe, || {
+            crate::fix_main::flaky_tests(creds, &repo.slug, closes)
+        })
+        .await?;
+        for (number, tests) in issues {
+            for id in tests {
+                known
+                    .tests
+                    .entry(id)
+                    .or_default()
+                    .insert(format!("#{number}"));
+            }
+        }
+        Ok(self.compare(known, failures))
+    }
+
+    fn named(&self, id: &str) -> String {
+        let sources: Vec<_> = self.tests[id].iter().map(String::as_str).collect();
+        format!("`{id}` ({})", sources.join(", "))
+    }
+
+    /// The known tests a failure named `name` is. Cargo test prints a name without its
+    /// target, which the one it said it ran (`target`) completes: a test of the same name in
+    /// another target isn't the flake.
+    fn matching(&self, name: &str, qualified: bool, target: Option<&str>) -> Vec<String> {
+        let ids: Vec<String> = if qualified {
+            vec![name.to_owned()]
+        } else {
+            let short = short_test(name);
+            let full = target.map(|target| format!("{target}::{short}"));
+            let bare = (!short.contains("::")).then_some(short);
+            full.into_iter().chain(bare).collect()
+        };
+        ids.into_iter()
+            .filter(|id| self.tests.contains_key(id))
+            .collect()
+    }
+
+    /// Keep only flakes seen on this head, including the ones that prompted a re-run
+    /// if it now fails differently. A closed issue no longer protects a test.
+    fn compare(
+        &mut self,
+        mut known: Self,
+        failures: &[(&FailedCheck, &CiLog)],
+    ) -> Vec<(String, CiRerun)> {
+        let mut jobs = Vec::new();
+        if known.tests.is_empty() {
+            *self = known;
+            return jobs;
+        }
+        let mut seen = BTreeSet::new();
+        let mut left = BTreeSet::new();
+        let mut other = BTreeSet::new();
+        let mut only_flakes = true;
+        let first_run = failures
+            .first()
+            .and_then(|(check, _)| check.job)
+            .map(|(run, _)| run);
+        for (check, log) in failures {
+            let Some((run, _)) = check.job else {
+                only_flakes = false;
+                continue;
+            };
+            let mut matched = BTreeSet::new();
+            let complete = named_failures(log.failure_log(), |name, qualified, target| {
+                let ids = known.matching(&name, qualified, target);
+                if ids.is_empty() {
+                    only_flakes = false;
+                    other.insert(name);
+                } else {
+                    left.insert(name);
+                    matched.extend(ids);
+                }
+            });
+            // The evidence report lists only the failed tests, not a failed gate beside them.
+            only_flakes &= complete && log.whole.is_some();
+            // GitHub re-runs a workflow's failed jobs together.
+            if only_flakes && first_run == Some(run) {
+                let what = if matched.len() == 1 {
+                    "a known flake"
+                } else {
+                    "known flakes"
+                };
+                let tests = matched
+                    .iter()
+                    .map(|id| known.named(id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (name, mut rerun) = check.reran(format!("only on {what}: {tests}"));
+                rerun.flake = true;
+                jobs.push((name, rerun));
+            }
+            seen.extend(matched);
+        }
+        known
+            .tests
+            .retain(|id, _| seen.contains(id) || self.tests.contains_key(id));
+        known.left = left.difference(&other).cloned().collect();
+        *self = known;
+        if !only_flakes {
+            jobs.clear();
+        }
+        jobs
+    }
+
+    /// Known flakes select no tests to run or to recommend to the model, which leaves them
+    /// alone. The original diagnostic log stays intact.
+    pub(crate) fn for_fix<'a>(&self, log: &'a str) -> Cow<'a, str> {
+        without_failures(log, &self.left)
+    }
+
+    pub(crate) fn guidance(&self) -> String {
+        if self.tests.is_empty() {
+            return String::new();
+        }
+        let tests = self
+            .tests
+            .keys()
+            .map(|id| self.named(id))
+            .collect::<Vec<_>>();
+        format!(
+            "\nLeave these known flaky tests alone. Do not change them, skip them, delete \
+             them, add retries or raise their timeouts, even if they failed again. Look for \
+             the cause in the pull request's changes.\n{}",
+            crate::boundary::wrap("Known flaky tests", &tests.join("\n"))
+        )
+    }
+}
+
+/// What a head's failed checks get for their known flakes.
+pub(crate) enum FlakeRerun {
+    /// No re-run: other tests failed, or the run was re-run before.
+    No,
+    /// GitHub re-runs these jobs.
+    Reran(Vec<(String, CiRerun)>),
+    /// GitHub re-runs them only once their run completes.
+    Waiting(String),
+    /// Their run doesn't complete without a person.
+    Person(String),
+}
+
+/// A re-run to ask GitHub for once the run of the failed `checks` completes.
+struct Pending {
+    checks: Vec<FailedCheck>,
+    jobs: Vec<(String, CiRerun)>,
+    /// Until when it waits, and its workflow's timeout: read once the run is found unfinished.
+    until: Option<(Instant, Duration)>,
+}
+
+impl Pending {
+    /// What it waits for while its run has `status`: a person once it is `past` its deadline.
+    fn wait(&self, status: &str, past: bool, timeout: Duration) -> FlakeRerun {
+        let name = &self.checks[0].name;
+        if status == "waiting" {
+            return FlakeRerun::Person(format!(
+                "a person to approve or reject the deployment the run of failed check `{name}` \
+                 waits for: it re-runs `{name}` once that run completes"
+            ));
+        }
+        if past {
+            let timeout =
+                crate::check_history::span(u64::try_from(timeout.as_millis()).unwrap_or(0));
+            return FlakeRerun::Person(format!(
+                "a person to look at the run of failed check `{name}`, which didn't complete \
+                 within its workflow's timeout ({timeout}): it re-runs `{name}` once that run \
+                 completes"
+            ));
+        }
+        FlakeRerun::Waiting(format!(
+            "waiting for the other jobs to finish before re-running `{name}`"
+        ))
+    }
+}
+
+/// The known flakes of a head and their one free re-run, kept across the step's looks so
+/// that a look at a re-run that waits reads only its run, without a model slot.
+#[derive(Default)]
+pub(crate) struct FlakeReruns {
+    pub(crate) known: KnownFlakes,
+    pending: Option<Pending>,
+    /// The attempts that get no free re-run.
+    judged: Vec<FailedCheck>,
+    /// The looks that found no log of a head no CI fix is left for.
+    looks: u32,
+}
+
+fn same_attempts(one: &[FailedCheck], other: &[FailedCheck]) -> bool {
+    !one.is_empty()
+        && one.len() == other.len()
+        && one
+            .iter()
+            .all(|check| other.iter().any(|o| o.same_attempt(check)))
+}
+
+impl FlakeReruns {
+    pub(crate) fn judged(&self, checks: &[FailedCheck]) -> bool {
+        same_attempts(&self.judged, checks)
+    }
+
+    pub(crate) fn judge(&mut self, checks: &[FailedCheck]) {
+        self.judged = checks.to_vec();
+        self.pending = None;
+    }
+
+    /// A CI fix of `checks` ended: if it couldn't tell whether they are flakes, no later look
+    /// tries to either.
+    pub(crate) fn settle(&mut self, checks: &[FailedCheck]) {
+        if self.judged.is_empty() {
+            self.judge(checks);
+        }
+    }
+
+    pub(crate) fn waits_for(&self, checks: &[FailedCheck]) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| same_attempts(&pending.checks, checks))
+    }
+
+    /// A person's Retry asks for a CI fix now, not for the re-run that waits.
+    pub(crate) fn asked(&mut self) {
+        self.judged = self
+            .pending
+            .take()
+            .map(|pending| pending.checks)
+            .unwrap_or_default();
+    }
+
+    /// The jobs to re-run for `failures`, if they are only known flakes ([`Self::hold`]).
+    pub(crate) async fn classify(
+        &mut self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+        failures: &[(&FailedCheck, &CiLog)],
+    ) -> Result<Vec<(String, CiRerun)>> {
+        self.known.check(repo, creds, closes, failures).await
+    }
+
+    /// `jobs`, of failed `checks`, wait to be re-run ([`Self::rerun`]).
+    pub(crate) fn hold(&mut self, checks: &[FailedCheck], jobs: Vec<(String, CiRerun)>) {
+        let run = |checks: &[FailedCheck]| checks[0].job.map(|(run, _)| run);
+        let until = self
+            .pending
+            .take()
+            .filter(|pending| run(&pending.checks) == run(checks))
+            .and_then(|pending| pending.until);
+        self.pending = Some(Pending {
+            checks: checks.to_vec(),
+            jobs,
+            until,
+        });
+    }
+
+    /// Re-runs the jobs that wait, once their run completed.
+    pub(crate) async fn rerun(
+        &mut self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+    ) -> Result<FlakeRerun> {
+        let Some(pending) = &mut self.pending else {
+            return Ok(FlakeRerun::No);
+        };
+        let first = &pending.checks[0];
+        let status = match first.rerun(repo, creds).await? {
+            Rerun::Started => {
+                let jobs = std::mem::take(&mut pending.jobs);
+                self.pending = None;
+                return Ok(FlakeRerun::Reran(jobs));
+            }
+            Rerun::AlreadyTried => {
+                let checks = std::mem::take(&mut pending.checks);
+                self.judge(&checks);
+                return Ok(FlakeRerun::No);
+            }
+            Rerun::Waiting(status) => status,
+        };
+        let (until, timeout) = match pending.until {
+            Some(until) => until,
+            None => {
+                let (run, _) = first.job.context("this check has no GitHub Actions run")?;
+                let api = GhApi::new(creds.clone());
+                let timeout = waiting::run_timeout(&api, &repo.slug, &run.to_string()).await;
+                *pending
+                    .until
+                    .insert((Instant::now() + timeout + waiting::GRACE, timeout))
+            }
+        };
+        Ok(pending.wait(&status, Instant::now() >= until, timeout))
+    }
+
+    /// The free re-run of `checks` on a head no CI fix is left for. It needs no model, so it
+    /// tries the jobs' own logs once a look, [`LOG_TRIES`] looks at most.
+    pub(crate) async fn rerun_unasked(
+        &mut self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        closes: &[String],
+        checks: &[FailedCheck],
+    ) -> Result<FlakeRerun> {
+        if !self.waits_for(checks) {
+            let mut logs = Vec::new();
+            for check in checks {
+                let Some(log) = check.own_log(repo, creds).await else {
+                    self.looks += 1;
+                    if !check.on_actions() || self.looks >= LOG_TRIES {
+                        self.judge(checks);
+                    }
+                    return Ok(FlakeRerun::No);
+                };
+                logs.push(log);
+            }
+            let failures: Vec<_> = checks.iter().zip(&logs).collect();
+            let jobs = self.classify(repo, creds, closes, &failures).await?;
+            if jobs.is_empty() {
+                self.judge(checks);
+                return Ok(FlakeRerun::No);
+            }
+            self.hold(checks, jobs);
+        }
+        self.rerun(repo, creds).await
+    }
+
+    /// Takes in what the step saved of a re-run before it restarted.
+    pub(crate) fn restore(&mut self, saved: &SavedFlakes) {
+        for (id, sources) in &saved.tests {
+            self.known
+                .tests
+                .entry(id.clone())
+                .or_default()
+                .extend(sources.iter().cloned());
+        }
+    }
+}
+
+/// The re-run of jobs that failed on `head` only on known flakes, as the step saves it on the
+/// pull request: after a restart, a CI fix of what fails next still leaves those tests alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedFlakes {
+    pub(crate) head: String,
+    jobs: Vec<SavedJob>,
+    tests: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedJob {
+    check: String,
+    run: NonZeroU64,
+    job: NonZeroU64,
+    why: String,
+}
+
+impl SavedFlakes {
+    /// The re-run of those of `jobs` that failed only on `known` flakes; none if none did.
+    pub(crate) fn of(head: &str, jobs: &[(String, CiRerun)], known: &KnownFlakes) -> Option<Self> {
+        let jobs: Vec<_> = jobs
+            .iter()
+            .filter(|(_, rerun)| rerun.flake)
+            .filter_map(|(check, rerun)| {
+                let (run, job) = rerun.job?;
+                Some(SavedJob {
+                    check: check.clone(),
+                    run,
+                    job,
+                    why: rerun.why.clone(),
+                })
+            })
+            .collect();
+        (!jobs.is_empty()).then(|| Self {
+            head: head.to_owned(),
+            jobs,
+            tests: known.tests.clone(),
+        })
+    }
+
+    pub(crate) fn jobs(&self) -> impl Iterator<Item = (String, CiRerun)> + '_ {
+        self.jobs.iter().map(|saved| {
+            let rerun = CiRerun {
+                job: Some((saved.run, saved.job)),
+                why: saved.why.clone(),
+                flake: true,
+            };
+            (saved.check.clone(), rerun)
+        })
+    }
+
+    /// The re-run the step's comment `body` saves, in its last line.
+    pub(crate) fn from_comment(body: &str) -> Option<Self> {
+        let encoded = body
+            .lines()
+            .last()?
+            .strip_prefix(MARKER)?
+            .strip_suffix(" -->")?;
+        let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
+        let saved: Self = serde_json::from_slice(&bytes).ok()?;
+        let head = &saved.head;
+        let commit = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+        let plain = |text: &str| !text.trim().is_empty() && !text.contains(char::is_control);
+        let named = saved
+            .jobs
+            .iter()
+            .all(|job| plain(&job.check) && plain(&job.why))
+            && saved.tests.iter().all(|(id, sources)| {
+                crate::fix_main::test_id(id) && sources.iter().all(|source| plain(source))
+            });
+        (commit && named).then_some(saved)
+    }
+
+    /// The step's comment on the pull request that says what it re-ran, `note`, and saves it
+    /// in its last line.
+    pub(crate) fn comment(&self, note: &str) -> String {
+        let json = serde_json::to_vec(self).expect("a re-run serializes");
+        let mut note = note.to_owned();
+        if let Some(first) = note.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        format!("{note}.\n\n{MARKER}{} -->", BASE64URL_NOPAD.encode(&json))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "d38eed2f0c1b2a3948576a6b5c4d3e2f1a0b9c8d";
+
+    fn failed() -> FailedCheck {
+        let mut check = FailedCheck::named("test");
+        check.job = Some((1_u64.try_into().unwrap(), 2_u64.try_into().unwrap()));
+        check
+    }
+
+    fn known(ids: &[&str]) -> KnownFlakes {
+        let sources = BTreeSet::from(["#42".to_owned()]);
+        let tests = ids.iter().map(|id| ((*id).to_owned(), sources.clone()));
+        KnownFlakes {
+            tests: tests.collect(),
+            left: BTreeSet::new(),
+        }
+    }
+
+    fn reruns(log: &str, id: &str) -> bool {
+        let log = CiLog::read(log, "the failed job's log", 1);
+        !KnownFlakes::default()
+            .compare(known(&[id]), &[(&failed(), &log)])
+            .is_empty()
+    }
+
+    #[test]
+    fn a_new_failure_past_the_reports_excerpt_prevents_a_flake_rerun() {
+        let report = format!(
+            "TEST FAILED ui::opens\n{}TEST FAILED ui::new",
+            "    output\n".repeat(200)
+        );
+        let log = CiLog::from_report(&report);
+        assert!(!log.text.contains("ui::new"));
+        let mut flakes = KnownFlakes::default();
+        let jobs = flakes.compare(known(&["ui::opens"]), &[(&failed(), &log)]);
+        assert!(jobs.is_empty());
+        assert!(flakes.guidance().contains("`ui::opens` (#42)"));
+    }
+
+    /// The report omits failed gates, so it can't prove that only a flake failed.
+    #[test]
+    fn a_flake_known_only_from_the_evidence_report_is_left_alone_but_not_rerun() {
+        let log = CiLog::from_report("TEST FAILED ui::opens");
+        let mut flakes = KnownFlakes::default();
+        let jobs = flakes.compare(known(&["ui::opens"]), &[(&failed(), &log)]);
+        assert!(jobs.is_empty());
+        assert!(flakes.guidance().contains("`ui::opens` (#42)"));
+        assert!(reruns("TEST FAILED ui::opens", "ui::opens"));
+    }
+
+    #[test]
+    fn a_cargo_failure_is_a_known_flake_only_in_the_target_that_ran_it() {
+        let ran = |target: &str, name: &str| {
+            format!("     Running {target} (target/debug/deps/x-1)\ntest {name} ... FAILED\n")
+        };
+        for (target, name, id) in [
+            ("tests/agents.rs", "reconnects", "agents::reconnects"),
+            ("tests\\agents.rs", "reconnects", "agents::reconnects"),
+            ("unittests src/lib.rs", "ui::tests::opens", "lib::ui::opens"),
+            ("unittests src/main.rs", "tests::opens", "bin::opens"),
+            ("tests/ui.rs", "reconnects", "reconnects"),
+        ] {
+            assert!(reruns(&ran(target, name), id), "{target}: {name}");
+        }
+        let id = "agents::reconnects";
+        assert!(!reruns(&ran("tests/ui.rs", "reconnects"), id));
+        assert!(!reruns("test reconnects ... FAILED\n", id));
+        // The next target's failures aren't the last one's.
+        let docs = "     Running tests/agents.rs (x)\n   Doc-tests app\n\
+                    test reconnects ... FAILED\n";
+        assert!(!reruns(docs, id));
+    }
+
+    #[test]
+    fn a_fix_of_mixed_failures_selects_no_test_by_a_known_flake() {
+        let log = "TEST FAILED ui::opens\n  output\nTEST FAILED ui::new\n\
+                   Running tests/agents.rs (x)\ntest same ... FAILED\n\
+                   Running tests/ui.rs (x)\ntest same ... FAILED";
+        let read = CiLog::read(log, "the failed job's log", 1);
+        let mut flakes = KnownFlakes::default();
+        let ids = known(&["ui::opens", "agents::same"]);
+        assert!(flakes.compare(ids, &[(&failed(), &read)]).is_empty());
+        // `same` also failed in a target where it is no flake.
+        let kept = log.replace("TEST FAILED ui::opens\n", "");
+        assert_eq!(flakes.for_fix(log), kept);
+    }
+
+    #[test]
+    fn a_flake_rerun_waits_for_its_run_until_its_deadline_or_an_approval() {
+        let pending = Pending {
+            checks: vec![failed()],
+            jobs: Vec::new(),
+            until: None,
+        };
+        let hour = Duration::from_secs(60 * 60);
+        assert!(matches!(
+            pending.wait("in_progress", false, hour),
+            FlakeRerun::Waiting(note) if note.contains("re-running `test`")
+        ));
+        assert!(matches!(
+            pending.wait("in_progress", true, hour),
+            FlakeRerun::Person(why) if why.contains("didn't complete within its workflow's")
+        ));
+        assert!(matches!(
+            pending.wait("waiting", false, hour),
+            FlakeRerun::Person(why) if why.contains("approve or reject the deployment")
+        ));
+    }
+
+    #[test]
+    fn a_flake_rerun_saved_in_a_comment_restores_the_tests_to_leave_alone() {
+        let log = CiLog::read("TEST FAILED ui::opens", "the failed job's log", 1);
+        let mut flakes = KnownFlakes::default();
+        let jobs = flakes.compare(known(&["ui::opens"]), &[(&failed(), &log)]);
+        let saved = SavedFlakes::of(HEAD, &jobs, &flakes).unwrap();
+        let body = saved.comment(&jobs[0].1.note(&jobs[0].0));
+        let said = "Re-ran `test`: it failed only on a known flake: `ui::opens` (#42).";
+        assert_eq!(body.lines().next(), Some(said));
+        let read = SavedFlakes::from_comment(&body).unwrap();
+        assert_eq!(read, saved);
+        let (name, rerun) = read.jobs().next().unwrap();
+        assert_eq!(name, "test");
+        assert!(failed().rerun_pending(&rerun));
+        let mut restored = FlakeReruns::default();
+        restored.restore(&read);
+        assert_eq!(restored.known.guidance(), flakes.guidance());
+        // A re-run for GitHub's reasons protects no test, so it isn't saved.
+        let github = [failed().reran("for GitHub's reasons (Server Error)".to_owned())];
+        assert_eq!(SavedFlakes::of(HEAD, &github, &flakes), None);
+    }
+}

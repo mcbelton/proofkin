@@ -57,6 +57,9 @@ use tokio::time::{sleep, timeout};
 const BRANCH: &str = "p2p/boss/1";
 const CHECK: &str = "keeps-valid-text";
 const JOB: &str = "checks / formatting";
+const FIRST_CI: &str = "CI fix (review rounds 0 of 3, CI fixes 1 of 2)";
+const SECOND_CI: &str = "CI fix (review rounds 0 of 3, CI fixes 2 of 2)";
+const ASKED_CI: &str = "CI fix (review rounds 3 of 3, CI fixes 2 of 2), asked for";
 const CI_CONTENT_SOURCE: &str = r#"<external_content source="GitHub Actions failed job">"#;
 const TEST_WAIT: Duration = Duration::from_secs(120);
 /// A boss wait for checks that ends: long enough that its first look (two `gh` processes,
@@ -1260,6 +1263,10 @@ impl Fixture {
     }
 
     fn delegate(&self) -> Run {
+        self.send(self.pull_task())
+    }
+
+    fn pull_task(&self) -> LlmTask {
         let mut task = LlmTask::new(Provider::Copilot, "Open the pull request").in_share("app");
         task.pull_request = Some(Box::new(PullRequestAsk {
             branch: BRANCH.into(),
@@ -1283,7 +1290,7 @@ impl Fixture {
             supersedes: Vec::new(),
             lessons: None,
         }));
-        self.send(task)
+        task
     }
 
     /// Sends pull request step `task` to the worker, and follows it to its end.
@@ -8311,9 +8318,9 @@ fn a_review_round_fixes_and_declines_threads_and_answers_a_follow_up() {
 }
 
 #[test]
-fn failed_review_checks_offer_retry_and_respect_the_round_limit_on_resume() {
+fn failed_review_checks_offer_address_reviews_and_respect_the_round_limit_on_resume() {
     with_fake_gh(
-        "failed_review_checks_offer_retry_and_respect_the_round_limit_on_resume",
+        "failed_review_checks_offer_address_reviews_and_respect_the_round_limit_on_resume",
         failing_checks_and_round_limit,
     );
 }
@@ -9069,10 +9076,10 @@ fn a_round_that_github_fails_on_every_try_asks_a_person_saying_it_was_githubs_co
                 assert!(body.starts_with(&said), "{body}");
                 assert!(!body.contains(marker), "{body}");
                 let (_, asks) = f
-                    .says_after(ended_at, "you can ask for another round")
+                    .says_after(ended_at, "review rounds 0 of 3, CI fixes 0 of 2")
                     .await;
                 assert_eq!(asks.waiting, Some(Waiting::Person), "{asks:?}");
-                assert!(asks.retry, "{asks:?}");
+                assert!(!asks.retry, "{asks:?}");
                 assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
                 let seen = f.seen.lock().unwrap().clone();
                 let later = seen[before..].iter().filter(|p| p.text.contains(GOES_ON));
@@ -9621,7 +9628,8 @@ fn a_timed_out_model_does_not_consume_a_review_round() {
             assert!(
                 progress.iter().any(|p| {
                     p.text.starts_with(
-                        "review round 1 of 3 · attempt 2 of 2: the model is addressing pull \
+                        "review round (review rounds 1 of 3, CI fixes 0 of 2) · attempt 2 of 2: \
+                         the model is addressing pull \
                          request review comments, after its last run timed out after ",
                     ) && p.text.ends_with(", having changed nothing")
                 }),
@@ -10437,26 +10445,22 @@ fn a_head_waiting_for_main_takes_its_fix_after_review_rounds_used_up_the_budget(
 }
 
 #[test]
-fn a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up() {
+fn a_new_failure_while_waiting_for_main_gets_a_ci_fix_after_three_reviews() {
     with_fake_gh(
-        "a_new_failure_while_waiting_for_main_needs_a_person_once_the_rounds_are_used_up",
+        "a_new_failure_while_waiting_for_main_gets_a_ci_fix_after_three_reviews",
         async |gh| {
             let (mut f, run) = waiting_for_main_with_its_rounds_used_up(gh).await;
             f.fail_ci_named("lint");
-            wait_for("the card to ask for a person", || {
-                let seen = f.seen.lock().unwrap();
-                seen.iter().any(|p| {
-                    p.waiting == Some(Waiting::Person)
-                        && p.text.contains(
-                            "its 3 rounds are used up (review rounds 3, CI fixes 0) and `lint`",
-                        )
-                })
-            })
-            .await;
+            wait_for("the CI fix of lint", || f.ci_comments().len() == 1).await;
+            assert!(f.ci_comments()[0].starts_with("CI needs a person: `lint`"));
+            let (_, card) = f
+                .says_after(0, "`lint` (review rounds 3 of 3, CI fixes 1 of 2)")
+                .await;
+            assert!(!card.retry);
             assert_eq!(f.head(), f.signed);
             f.finish(run, false).await;
             let calls = f.reviewer.calls.load(Ordering::SeqCst);
-            assert_eq!(calls, 1, "only the review round");
+            assert!(calls > 1, "the new failure got a CI fix");
             f.shutdown().await;
         },
     );
@@ -11199,7 +11203,7 @@ fn ci_fix_rounds_say_which_they_are_and_then_wait_for_checks_on_their_push() {
             wait_for("the second CI fix comment", || f.ci_comments().len() == 2).await;
             let second = f.head();
             let progress = f.finish(run, true).await;
-            for (round, pushed) in [("CI fix 1 of 2", &first), ("CI fix 2 of 2", &second)] {
+            for (round, pushed) in [(FIRST_CI, &first), (SECOND_CI, &second)] {
                 // The model's attempt names its round and the failed check, and isn't a wait.
                 let attempt =
                     format!("{round} · attempt 1 of 2: the model is fixing failed check `{JOB}`");
@@ -11249,9 +11253,7 @@ fn a_ci_fix_reports_live_model_activity_until_the_run_ends() {
             let progress = f.finish(run, true).await;
             assert_live_activity(
                 &progress,
-                &format!(
-                    "CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `{JOB}`"
-                ),
+                &format!("{FIRST_CI} · attempt 1 of 2: the model is fixing failed check `{JOB}`"),
             );
             f.shutdown().await;
         },
@@ -11274,7 +11276,8 @@ fn a_review_fix_reports_live_model_activity_until_the_run_ends() {
             let progress = f.finish(run, true).await;
             assert_live_activity(
                 &progress,
-                "review round 1 of 3 · attempt 1 of 2: the model is addressing pull request review comments",
+                "review round (review rounds 1 of 3, CI fixes 0 of 2) · attempt 1 of 2: \
+                 the model is addressing pull request review comments",
             );
             f.shutdown().await;
         },
@@ -11317,7 +11320,7 @@ fn a_failed_ci_fix_needs_a_person_and_is_not_retried_on_that_head() {
             assert!(
                 progress
                     .iter()
-                    .any(|p| { p.retry && p.text.contains("a person to fix CI") })
+                    .any(|p| !p.retry && p.text.contains("a person to fix CI"))
             );
             let comments = f.ci_comments();
             assert!(comments[0].starts_with(&format!("CI needs a person: `{JOB}`")));
@@ -11379,7 +11382,7 @@ async fn ci_fix_reading(gh: &Path, state: Value, source: &str) -> Fixture {
     said[..1].make_ascii_uppercase();
     assert!(comments[0].contains(&format!("{said}. ")), "{comments:?}");
     let progress = f.finish(run, true).await;
-    let note = format!(": CI fix 1 of 2: {source} for failed check `{JOB}` (");
+    let note = format!(": {FIRST_CI}: {source} for failed check `{JOB}` (");
     assert!(
         progress.iter().any(|p| p.text.contains(&note)),
         "{note}: {progress:?}"
@@ -11683,6 +11686,405 @@ fn job_log_with(f: &Fixture, lines: &[&str]) -> Value {
         all[99 + i] = format!("CI log line {}: {line}", 100 + i);
     }
     json!(all.join("\n"))
+}
+
+fn flaky_issue(test: &str) -> Value {
+    let mut issue = main_test_issue(test);
+    issue["labels"] = json!([{"name": "flaky"}]);
+    issue
+}
+
+fn flaky_conventions(f: &Fixture) {
+    fs::create_dir_all(f.clone.join(".proofkin")).unwrap();
+    fs::write(
+        f.clone.join(".proofkin").join("plan-conventions.md"),
+        "---\nflaky: ui::opens, ui::closes\n---\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_open_flaky_issues_only_failure_is_rerun_once_without_spending_a_round() {
+    with_fake_gh(
+        "an_open_flaky_issues_only_failure_is_rerun_once_without_spending_a_round",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.fail_ci_named("test");
+            f.state["flaky"] = json!([flaky_issue("agents::reconnects")]);
+            f.state["jobLog"] = json!("FAIL [ 0.003s] proofkin::agents reconnects");
+            f.state["rerun"] = json!({
+                "checks": [{
+                    "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+                }],
+                "ciRollup": "SUCCESS",
+                "mergeStateStatus": "CLEAN",
+            });
+            let run = f.start();
+            wait_for("the passing re-run", || !f.ready_comments().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            assert!(progress.iter().all(|p| p.pull_round.is_none()));
+            assert!(progress.iter().any(|p| {
+                p.text.contains("review rounds 0 of 3, CI fixes 0 of 2")
+                    && p.last_round.is_none()
+                    && p.rerun.as_deref().is_some_and(|note| {
+                        note.contains("re-ran `test`")
+                            && note.contains("only on a known flake")
+                            && note.contains("`agents::reconnects` (#3604)")
+                    })
+            }));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_different_targets_failure_starts_a_ci_fix_even_if_a_closed_issue_named_it() {
+    with_fake_gh(
+        "a_different_targets_failure_starts_a_ci_fix_even_if_a_closed_issue_named_it",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_named("test");
+            let mut closed = flaky_issue("ui::reconnects");
+            closed["number"] = json!(3605);
+            closed["state"] = json!("closed");
+            f.state["flaky"] = json!([flaky_issue("agents::reconnects"), closed]);
+            f.state["jobLog"] = json!(
+                f.state["jobLog"]
+                    .as_str()
+                    .unwrap()
+                    .replace("CI log line 100", "TEST FAILED ui::reconnects")
+            );
+            let run = f.start();
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert!(f.ci_comments()[0].starts_with("Fixed CI: `test`"));
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_known_flake_failing_again_starts_the_first_ci_fix_with_the_new_log() {
+    with_fake_gh(
+        "a_known_flake_failing_again_starts_the_first_ci_fix_with_the_new_log",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_named("test");
+            flaky_conventions(&f);
+            f.state["flaky"] = json!([flaky_issue("agents::reconnects")]);
+            let mut checks = f.state["checks"].clone();
+            let url = checks[0]["detailsUrl"]
+                .as_str()
+                .unwrap()
+                .replace("713", "714");
+            checks[0]["detailsUrl"] = json!(url);
+            let again = f.state["jobLog"]
+                .as_str()
+                .unwrap()
+                .replace("CI log line 100", "TEST FAILED agents::reconnects (again)");
+            f.state["jobLog"] = json!(
+                "Running tests/agents.rs (target/debug/deps/agents-1)\n\
+                 test reconnects ... FAILED\nTEST FAILED ui::closes"
+            );
+            f.state["rerun"] = json!({"checks": checks, "failedJob": "714", "jobLog": again});
+            let run = f.start();
+            wait_for("the CI fix after the re-run", || {
+                !f.ci_comments().is_empty()
+            })
+            .await;
+            let progress = f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert_eq!(f.calls("FailedJobLog").len(), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert!(f.reviewer.ci_logs.lock().unwrap()[0].contains("(again)"));
+            assert!(progress.iter().any(|p| p.text.starts_with(FIRST_CI)
+                && p.text.contains("the model is fixing")));
+            assert!(f.ci_comments()[0].contains("its re-run failed too"));
+            assert!(f.ci_comments()[0].contains("`agents::reconnects` (#3604)"));
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.rerun.as_deref().is_some_and(|note| {
+                        note.contains("re-ran `test`")
+                            && note.contains("`agents::reconnects` (#3604)")
+                            && note.contains("`ui::closes` (.proofkin/plan-conventions.md)")
+                    }))
+            );
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            assert!(prompt.contains("Leave these known flaky tests alone"));
+            assert!(prompt.contains("`agents::reconnects` (#3604)"));
+            assert!(prompt.contains("`ui::closes` (.proofkin/plan-conventions.md)"));
+            assert!(!prompt.contains("`ui::opens`"));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_mixed_failure_skips_the_rerun_and_tells_the_fix_to_leave_known_flakes_alone() {
+    with_fake_gh(
+        "a_mixed_failure_skips_the_rerun_and_tells_the_fix_to_leave_known_flakes_alone",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_named("test");
+            flaky_conventions(&f);
+            f.state["flaky"] = json!([flaky_issue("agents::reconnects")]);
+            f.state["jobLog"] = json!(
+                f.state["jobLog"]
+                    .as_str()
+                    .unwrap()
+                    .replace("CI log line 100", "TEST FAILED agents::reconnects")
+                    .replace("CI log line 101", "TEST FAILED ui::closes")
+                    .replace("CI log line 102", "TEST FAILED ui::new_failure")
+            );
+            let run = f.start();
+            wait_for("the CI fix of the mixed failure", || {
+                !f.ci_comments().is_empty()
+            })
+            .await;
+            f.finish(run, true).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            let prompts = f.reviewer.ci_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 1);
+            let (rules, log) = prompts[0].split_once(CI_CONTENT_SOURCE).unwrap();
+            assert!(rules.contains("Leave these known flaky tests alone. Do not change them"));
+            assert!(rules.contains("`agents::reconnects` (#3604)"));
+            assert!(rules.contains("`ui::closes` (.proofkin/plan-conventions.md)"));
+            assert!(!rules.contains("`ui::opens`"));
+            assert!(log.contains("TEST FAILED ui::new_failure"));
+            f.shutdown().await;
+        },
+    );
+}
+
+impl Fixture {
+    /// The `test` check failed only on known flake `agents::reconnects`; its re-run passes.
+    fn fail_on_a_flake(&mut self) {
+        self.fail_ci_named("test");
+        self.state["flaky"] = json!([flaky_issue("agents::reconnects")]);
+        self.state["jobLog"] = json!(
+            self.state["jobLog"]
+                .as_str()
+                .unwrap()
+                .replace("CI log line 100", "TEST FAILED agents::reconnects")
+        );
+        self.state["rerun"] = json!({
+            "checks": [{
+                "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+                "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+            }],
+            "ciRollup": "SUCCESS",
+            "mergeStateStatus": "CLEAN",
+        });
+    }
+
+    /// The known flake was re-run once and passed, which took no model and no round.
+    async fn passes_its_free_rerun(&self) {
+        wait_for("the passing re-run", || !self.ready_comments().is_empty()).await;
+        assert_eq!(self.calls("RerunFailedJobs").len(), 1);
+        assert_eq!(self.reviewer.calls.load(Ordering::SeqCst), 0);
+        assert!(self.ci_comments().is_empty());
+    }
+}
+
+/// The re-run needs no model, so it doesn't wait for a slot, and while its run goes on, or
+/// someone else starts it again first, each look reads only that run.
+#[test]
+fn a_flakes_rerun_waits_for_its_run_without_a_slot_or_another_read_of_its_log() {
+    with_fake_gh(
+        "a_flakes_rerun_waits_for_its_run_without_a_slot_or_another_read_of_its_log",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            let held = f.hold_slots().await;
+            f.fail_on_a_flake();
+            f.state["runStatus"] = json!("in_progress");
+            f.state["rerunRefusals"] = json!(1);
+            f.save();
+            let (_, card) = f.says_after(0, "before re-running `test`").await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            f.wait_polls(3).await;
+            assert!(f.calls("RunAttempt").len() > 1);
+            assert!(f.calls("RerunRefused").is_empty());
+
+            f.state["runStatus"] = json!("completed");
+            f.save();
+            f.passes_its_free_rerun().await;
+            assert_eq!(f.calls("RerunRefused").len(), 1);
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            drop(held);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_flakes_rerun_needs_a_person_while_its_run_waits_for_a_deployment_approval() {
+    with_fake_gh(
+        "a_flakes_rerun_needs_a_person_while_its_run_waits_for_a_deployment_approval",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            f.state["runStatus"] = json!("waiting");
+            let run = f.start();
+            let (_, card) = f.says_after(0, "approve or reject the deployment").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(2).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+
+            f.state["runStatus"] = json!("completed");
+            f.save();
+            f.passes_its_free_rerun().await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_flake_gets_its_free_rerun_once_the_ci_fixes_are_used_up() {
+    with_fake_gh(
+        "a_flake_gets_its_free_rerun_once_the_ci_fixes_are_used_up",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            let fixed = [f.reviewer.initial.as_str(), NOT_ON_BRANCH].map(|head| {
+                json!({
+                    "author": {"login": "Worker", "__typename": "User"},
+                    "body": format!("Fixed CI: `test`.\n\n<!-- proofkin-ci-round: {head} -->"),
+                })
+            });
+            f.state["conversation"] = json!(fixed);
+            f.state["ownJobLogs"] = json!([null, "TEST FAILED agents::reconnects"]);
+            let run = f.start();
+            f.passes_its_free_rerun().await;
+            let progress = f.finish(run, true).await;
+            assert_eq!(f.calls("OwnJobLog").len(), 2);
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.rerun.is_some() && p.text.contains("CI fixes 2 of 2")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_open_flaky_issue_still_counts_when_the_plan_conventions_cant_be_read() {
+    with_fake_gh(
+        "an_open_flaky_issue_still_counts_when_the_plan_conventions_cant_be_read",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            fs::create_dir_all(f.clone.join(".proofkin").join("plan-conventions.md")).unwrap();
+            let run = f.start();
+            f.passes_its_free_rerun().await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A pull request that fixes a flaky test must not have its failure taken for the flake.
+#[test]
+fn a_flake_whose_issue_the_pull_request_closes_gets_a_ci_fix() {
+    with_fake_gh(
+        "a_flake_whose_issue_the_pull_request_closes_gets_a_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            f.state["state"] = json!("OPEN");
+            f.save();
+            let mut task = f.pull_task();
+            task.issues = vec!["acme/app#3604".into()];
+            let run = f.send(task);
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            assert!(!prompt.contains("Leave these known flaky tests alone"));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// GitHub gives a run's failed job's log while its other jobs go on. On a second attempt no
+/// re-run is left to wait for.
+#[test]
+fn a_flake_someone_else_reran_gets_its_ci_fix_while_its_run_goes_on() {
+    with_fake_gh(
+        "a_flake_someone_else_reran_gets_its_ci_fix_while_its_run_goes_on",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            f.state["runAttempt"] = json!(2);
+            f.state["runStatus"] = json!("in_progress");
+            let run = f.start();
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert_eq!(f.calls("RunAttempt").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_a_restart_a_ci_fix_still_leaves_the_flakes_its_rerun_saved_alone() {
+    with_fake_gh(
+        "after_a_restart_a_ci_fix_still_leaves_the_flakes_its_rerun_saved_alone",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            let failed = f.state["checks"].clone();
+            let mut running = failed.clone();
+            running[0]["status"] = json!("IN_PROGRESS");
+            running[0]["conclusion"] = Value::Null;
+            f.state["rerun"] = json!({"checks": running});
+            let run = f.start();
+            f.says_after(0, "re-ran `test`").await;
+            f.finish(run, false).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+
+            // The re-run fails on another test, and no longer on the flake.
+            let mut again = failed;
+            let url = again[0]["detailsUrl"]
+                .as_str()
+                .unwrap()
+                .replace("713", "714");
+            again[0]["detailsUrl"] = json!(url);
+            let log = f.state["jobLog"]
+                .as_str()
+                .unwrap()
+                .replace("agents::reconnects", "ui::new_failure");
+            f.state["rerun"] = json!({"checks": again, "failedJob": "714", "jobLog": log});
+            let run = f.start();
+            wait_for("the CI fix after the restart", || {
+                !f.ci_comments().is_empty()
+            })
+            .await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            assert!(prompt.contains("Leave these known flaky tests alone"));
+            assert!(prompt.contains("`agents::reconnects` (#3604)"));
+            assert!(f.ci_comments()[0].contains("its re-run failed too"));
+            f.shutdown().await;
+        },
+    );
 }
 
 #[test]
@@ -12027,11 +12429,11 @@ fn ci_fix_reads_failed_job_log_while_run_continues() {
             );
             let progress = f.finish(run, true).await;
             let waited = format!(
-                ": CI fix 1 of 2: waiting for the log of failed check `{JOB}` while its run's \
+                ": {FIRST_CI}: waiting for the log of failed check `{JOB}` while its run's \
                  other jobs go on (up to the workflow's timeout, 6 h)"
             );
             let read = format!(
-                ": CI fix 1 of 2: read the failed job's own log on the 3rd try for failed check \
+                ": {FIRST_CI}: read the failed job's own log on the 3rd try for failed check \
                  `{JOB}`"
             );
             for note in [waited, read] {
@@ -12090,11 +12492,9 @@ async fn ci_fix_waiting_for_a_slot(
     f.state["jobLog"] = job_log_with(&f, log);
     f.save();
     wait_for("the CI fix to wait for a slot", || {
-        f.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.phase == Phase::Queued && p.text.starts_with("CI fix 1 of 2: waiting for"))
+        f.seen.lock().unwrap().iter().any(|p| {
+            p.phase == Phase::Queued && p.text.starts_with(&format!("{FIRST_CI}: waiting for"))
+        })
     })
     .await;
     assert_eq!(f.calls("FailedJobLog"), [json!({"head": f.signed})]);
@@ -12105,7 +12505,7 @@ async fn ci_fix_waiting_for_a_slot(
 /// check failing there (#2086): it waits for GitHub's checks, as after a push.
 fn no_round_wait(f: &Fixture) -> String {
     format!(
-        "waiting for GitHub checks on `{}` (CI fix 1 of 2 didn't run: no check fails there now)",
+        "waiting for GitHub checks on `{}` ({FIRST_CI} didn't run: no check fails there now)",
         &f.signed[..7]
     )
 }
@@ -12153,7 +12553,7 @@ fn a_re_run_that_passes_while_a_ci_fix_waits_for_a_slot_runs_no_round_and_uses_n
             );
             let progress = f.finish(run, true).await;
             let attempt =
-                format!("CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `{JOB}`");
+                format!("{FIRST_CI} · attempt 1 of 2: the model is fixing failed check `{JOB}`");
             assert!(progress.iter().any(|p| p.text == attempt), "{progress:?}");
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
             f.shutdown().await;
@@ -12208,12 +12608,14 @@ fn a_check_that_fails_while_a_ci_fix_waits_for_a_slot_is_in_its_brief_and_one_th
             assert!(comments[0].starts_with("Fixed CI: `ux`"), "{comments:?}");
             let progress = f.finish(run, true).await;
             for said in [
-                "CI fix 1 of 2: CI changed while the round waited for its slot: fixing failed \
-                 check `ux`",
-                "CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `ux`",
+                format!(
+                    "{FIRST_CI}: CI changed while the round waited for its slot: fixing failed \
+                 check `ux`"
+                ),
+                format!("{FIRST_CI} · attempt 1 of 2: the model is fixing failed check `ux`"),
             ] {
                 assert!(
-                    progress.iter().any(|p| p.text.contains(said)),
+                    progress.iter().any(|p| p.text.contains(&said)),
                     "{said}: {progress:?}"
                 );
             }
@@ -12235,7 +12637,7 @@ fn a_new_head_while_a_ci_fix_waits_for_a_slot_drops_the_round() {
             let moved = f.merge_main_as_contributor();
             drop(held);
             let wait = format!(
-                "waiting for GitHub checks on `{}` (CI fix 1 of 2 didn't run: the pull \
+                "waiting for GitHub checks on `{}` ({FIRST_CI} didn't run: the pull \
                  request's head moved from `{}` while it waited for a slot)",
                 &moved[..7],
                 &f.signed[..7]
@@ -12298,7 +12700,7 @@ fn a_check_still_running_when_a_ci_fix_gets_its_slot_runs_no_round_until_it_fail
             assert!(logs[0].contains("the re-run's failure"), "{logs:?}");
             let progress = f.finish(run, true).await;
             let attempt =
-                format!("CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed check `{JOB}`");
+                format!("{FIRST_CI} · attempt 1 of 2: the model is fixing failed check `{JOB}`");
             assert!(progress.iter().any(|p| p.text == attempt), "{progress:?}");
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
             f.shutdown().await;
@@ -12436,14 +12838,14 @@ fn a_check_that_fails_while_a_ci_fix_waits_for_a_slot_joins_the_queued_check_in_
             let progress = f.finish(run, true).await;
             for said in [
                 format!(
-                    "CI fix 1 of 2: CI changed while the round waited for its slot: fixing \
+                    "{FIRST_CI}: CI changed while the round waited for its slot: fixing \
                      failed checks `{JOB}`, `ux`"
                 ),
                 format!(
-                    "CI fix 1 of 2 · attempt 1 of 2: the model is fixing failed checks \
+                    "{FIRST_CI} · attempt 1 of 2: the model is fixing failed checks \
                      `{JOB}`, `ux`"
                 ),
-                format!("CI fix 2 of 2 · attempt 1 of 2: the model is fixing failed check `{JOB}`"),
+                format!("{SECOND_CI} · attempt 1 of 2: the model is fixing failed check `{JOB}`"),
             ] {
                 assert!(
                     progress.iter().any(|p| p.text.contains(&said)),
@@ -12480,14 +12882,16 @@ fn a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_r
             f.state["runStatuses"] = json!(statuses);
             f.save();
             drop(held);
-            let waiting = "CI fix 1 of 2: waiting for the log of failed check `ux` while its \
-                           run's other jobs go on";
+            let waiting = format!(
+                "{FIRST_CI}: waiting for the log of failed check `ux` while its \
+                           run's other jobs go on"
+            );
             wait_for("the round to wait for `ux`'s log", || {
                 f.seen
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|p| p.text.contains(waiting))
+                    .any(|p| p.text.contains(&waiting))
             })
             .await;
             // It holds no slot while it waits: each of the worker's is taken by a task that
@@ -12553,7 +12957,7 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
             let held = f.hold_slots().await;
             let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
             assert_eq!(status, 200, "{body}");
-            run.says("CI fix 2, asked for: waiting for").await;
+            run.says(&format!("{ASKED_CI}: waiting for")).await;
             let first = actions_check(JOB, 42, 713, true, Some("FAILURE"));
             let passed = actions_check(JOB, 42, 714, true, Some("SUCCESS"));
             f.state["checks"] = json!([first, passed]);
@@ -12562,7 +12966,7 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
             drop(held);
             let short = f.signed[..7].to_owned();
             run.says(&format!(
-                "waiting for GitHub checks on `{short}` (CI fix 2, asked for didn't run: no check \
+                "waiting for GitHub checks on `{short}` ({ASKED_CI} didn't run: no check \
                  fails there now)"
             ))
             .await;
@@ -12589,7 +12993,7 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
                     json!({"head": f.signed, "job": "715"})
                 ]
             );
-            let used = "(review rounds 2, CI fixes 2)";
+            let used = "waiting for a person to push a fix:";
             run.says(used).await;
             let card = {
                 let updates = run.updates.lock().unwrap();
@@ -12600,8 +13004,8 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
                     .clone()
             };
             let pushes = format!(
-                "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
-                 CI fixes 2), and `{JOB}` still fails on `{short}` after the CI fix Try another \
+                "waiting for a person to push a fix: its rounds are used up (review rounds 3 of 3, \
+                 CI fixes 2 of 2), and `{JOB}` still fails on `{short}` after the CI fix Try another \
                  round started"
             );
             assert!(card.text.contains(&pushes), "{}", card.text);
@@ -12644,9 +13048,9 @@ fn a_ci_fix_does_not_overwrite_a_moved_remote_head() {
 }
 
 #[test]
-fn ci_uses_at_most_two_of_the_three_pull_request_maintenance_rounds() {
+fn the_third_review_push_gets_its_own_ci_fix_even_after_both_ci_fixes_and_a_restart() {
     with_fake_gh(
-        "ci_uses_at_most_two_of_the_three_pull_request_maintenance_rounds",
+        "the_third_review_push_gets_its_own_ci_fix_even_after_both_ci_fixes_and_a_restart",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
             f.fail_ci_here();
@@ -12663,24 +13067,74 @@ fn ci_uses_at_most_two_of_the_three_pull_request_maintenance_rounds() {
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
             let second_fix = f.head();
             f.fail_ci_here();
-            f.wait_polls(3).await;
+            let (_, card) = f.says_after(0, "a person to fix CI").await;
+            assert!(card.text.contains("review rounds 0 of 3, CI fixes 2 of 2"));
+            assert!(!card.retry);
             assert_eq!(f.head(), second_fix, "there is no third CI fix");
             assert_eq!(f.calls("FailedJobLog").len(), 2);
 
-            f.state["threads"] = json!([thread("fix", "writer", "User")]);
-            f.save();
-            wait_for("the review in the last shared round", || {
-                f.summaries().len() == 1
-            })
-            .await;
+            for (i, id) in ["fix", "second", "third"].into_iter().enumerate() {
+                let before = f.head();
+                f.state["threads"] = json!([thread(id, "writer", "User")]);
+                f.save();
+                wait_for("a review push", || f.summaries().len() == i + 1).await;
+                assert_ne!(f.head(), before);
+            }
             let review_fix = f.head();
-            assert_ne!(review_fix, second_fix);
-            f.state["threads"] = json!([thread("second", "writer", "User")]);
-            f.save();
-            f.wait_polls(3).await;
-            assert_eq!(f.summaries().len(), 1);
-            assert_eq!(f.head(), review_fix, "three rounds across reviews and CI");
-            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            f.finish(run, false).await;
+            f.fail_ci_here();
+            let run = f.start();
+            wait_for("the review head's extra fix", || f.ci_comments().len() == 3).await;
+            assert!(
+                f.ci_comments()[2].ends_with(&format!("<!-- proofkin-ci-round: {review_fix} -->"))
+            );
+            let fixed = f.head();
+            assert_ne!(fixed, review_fix);
+            f.fail_ci_here();
+            let (_, card) = f
+                .says_after(0, "Try another round starts one more CI fix")
+                .await;
+            assert!(
+                card.text.contains(
+                    "review rounds 3 of 3, CI fixes 2 of 2, and 1 for a review round's head"
+                ),
+                "{}",
+                card.text
+            );
+            assert!(card.retry);
+            assert_eq!(f.head(), fixed, "the extra fix doesn't earn another");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 6);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn try_another_round_is_offered_only_after_both_budgets_are_used() {
+    with_fake_gh(
+        "try_another_round_is_offered_only_after_both_budgets_are_used",
+        async |gh| {
+            let mut f =
+                Fixture::new(gh, Mode::Replies, vec![thread("fix", "writer", "User")]).await;
+            f.state["conversation"] = (1..=3)
+                .map(|n| recorded_round(&format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"), "earlier"))
+                .collect();
+            let run = f.start();
+            let (_, card) = f.says_after(0, "review rounds are used up").await;
+            assert!(card.text.contains("review rounds 3 of 3, CI fixes 0 of 2"));
+            assert!(card.address_reviews && !card.retry);
+            f.fail_ci_here();
+            wait_for("first CI fix", || f.ci_comments().len() == 1).await;
+            let (_, card) = f
+                .says_after(0, "; review rounds 3 of 3, CI fixes 1 of 2")
+                .await;
+            assert!(!card.retry);
+            f.fail_ci_here();
+            wait_for("second CI fix", || f.ci_comments().len() == 2).await;
+            let (_, card) = f.says_after(0, "you can ask for another round").await;
+            assert!(card.text.contains("review rounds 3 of 3, CI fixes 2 of 2"));
+            assert!(card.retry);
             f.finish(run, false).await;
             f.shutdown().await;
         },
@@ -13280,7 +13734,7 @@ fn a_resolved_declines_challenge_names_the_thread_when_rounds_are_spent_before_c
             let progress = f.finish(run, false).await;
             assert!(progress.iter().any(|p| {
                 p.waiting == Some(Waiting::Person)
-                    && p.text.contains("maintenance rounds are used up")
+                    && p.text.contains("review rounds are used up")
                     && p.text.contains(DISPUTE_URL)
             }));
             assert_eq!(f.calls("UnresolveReviewThread").len(), 1);
@@ -13579,7 +14033,7 @@ fn once_the_rounds_are_used_up_a_reopened_thread_waits_for_a_person_named_by_its
             let profile = f.decline_profile(false);
             let run = f.decline_plan(&profile, "", "", RunContext::default());
             let named = format!(
-                "a person to address `README.md:1` (the pull request's maintenance rounds are \
+                "a person to address `README.md:1` (the pull request's review rounds are \
                  used up; a comment came on {DISPUTE_URL} (`README.md:1`) after a round resolved \
                  it)"
             );
@@ -13823,16 +14277,14 @@ fn retry_on_a_step_waiting_for_a_person_works_its_status_out_again() {
     );
 }
 
-/// Issue #1680: a step whose three rounds are used up, by two review rounds and a CI fix on an
-/// earlier head, follows a head no CI fix ran on, as a review round's push, whose check `JOB`
-/// failed. Its boss serves the web UI, for its Retry.
+/// A step with both budgets spent follows a new, non-review head whose check `JOB` failed.
 async fn used_up_rounds_with_failed_checks(gh: &Path, mode: Mode) -> (Fixture, MergePlan, UiApi) {
     let mut f = Fixture::new(gh, mode, Vec::new()).await;
     f.rebind_boss_keeping_steps().await;
     let profile = f.queue_profile(PlanMergeQueue::Off);
     f.fail_ci_here();
     f.state["mergeStateStatus"] = json!("UNSTABLE");
-    let mut conversation: Vec<Value> = (1..=2)
+    let mut conversation: Vec<Value> = (1..=3)
         .map(|n| {
             recorded_round(
                 &format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
@@ -13840,16 +14292,26 @@ async fn used_up_rounds_with_failed_checks(gh: &Path, mode: Mode) -> (Fixture, M
             )
         })
         .collect();
-    conversation.push(json!({
-        "author": {"login": "Worker", "__typename": "User"},
-        "body": format!(
-            "Fixed CI: `{JOB}`.\n\n<!-- proofkin-ci-round: {} -->",
-            f.reviewer.initial
-        ),
-    }));
+    for head in [f.reviewer.initial.as_str(), NOT_ON_BRANCH] {
+        conversation.push(json!({
+            "author": {"login": "Worker", "__typename": "User"},
+            "body": format!("Fixed CI: `{JOB}`.\n\n<!-- proofkin-ci-round: {head} -->"),
+        }));
+    }
     f.state["conversation"] = json!(conversation);
     f.save();
-    let run = f.queue_plan(&profile, "update=off");
+    let run = f.run_merge_plan(
+        &[
+            "track: off",
+            "impl @worker:app Signed work",
+            "ship after impl pr @worker:app update=off",
+        ],
+        RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("boss-merge-test".into()),
+            ..RunContext::default()
+        },
+    );
     let api = UiApi::start(&mut f, &profile).await;
     (f, run, api)
 }
@@ -13858,14 +14320,14 @@ async fn used_up_rounds_with_failed_checks(gh: &Path, mode: Mode) -> (Fixture, M
 /// the card's Try another round button (#2979).
 fn used_up_wait(f: &Fixture) -> String {
     format!(
-        "waiting for a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and \
+        "waiting for a person: its rounds are used up (review rounds 3 of 3, CI fixes 2 of 2) and \
          `{JOB}` failed on `{}`; Try another round starts one more CI fix",
         &f.signed[..7]
     )
 }
 
-/// Issue #1680: without Retry, a step whose rounds are used up starts no CI fix on a head a
-/// review round made, and its card says it waits for a person, how its rounds were used, which
+/// Issue #1680: without Retry, a step whose rounds are used up starts no ordinary CI fix,
+/// and its card says it waits for a person, how its rounds were used, which
 /// check failed on which head, and that Try another round starts one more CI fix. It doesn't
 /// only say it waits for the failed checks to be fixed.
 #[test]
@@ -13901,19 +14363,30 @@ fn without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why
 }
 
 /// Issue #1680: on a step whose rounds are used up, Retry (`POST /api/pr/retry`) starts one
-/// CI fix on the head whose checks failed, though a review round made it: one more than the
-/// rounds allow.
+/// CI fix on the head whose checks failed: one more than the rounds allow.
 #[test]
-fn retry_on_a_head_a_review_round_made_starts_a_ci_fix_once_the_rounds_are_used_up() {
+fn retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up() {
     with_fake_gh(
-        "retry_on_a_head_a_review_round_made_starts_a_ci_fix_once_the_rounds_are_used_up",
+        "retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up",
         async |gh| {
             let (mut f, run, api) = used_up_rounds_with_failed_checks(gh, Mode::Replies).await;
             run.says(&used_up_wait(&f)).await;
+            f.state["threads"] = json!([thread("fix", "writer", "User")]);
+            f.save();
+            wait_for("the card to offer both actions", || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.address_reviews && p.retry && p.text.contains("starts one more CI fix")
+                })
+            })
+            .await;
             let (status, body) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
             assert_eq!(status, 200, "{body}");
-            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
-            run.says(&format!("CI fix 2, asked for: fixing failed check `{JOB}`"))
+            wait_for("the requested round", || {
+                !f.ci_comments().is_empty() || !f.summaries().is_empty()
+            })
+            .await;
+            assert!(f.summaries().is_empty(), "Retry promised a CI fix");
+            run.says(&format!("{ASKED_CI}: fixing failed check `{JOB}`"))
                 .await;
             let comments = f.ci_comments();
             assert!(
@@ -13959,8 +14432,8 @@ fn a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other() {
                 "{comments:?}"
             );
             let used = format!(
-                "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
-                 CI fixes 2), and `{JOB}` still fails on `{}` after the CI fix Try another round \
+                "waiting for a person to push a fix: its rounds are used up (review rounds 3 of 3, \
+                 CI fixes 2 of 2), and `{JOB}` still fails on `{}` after the CI fix Try another round \
                  started",
                 &f.signed[..7]
             );
@@ -14246,7 +14719,7 @@ fn address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_op
             f.save();
             let profile = f.decline_profile(false);
             let run = f.decline_plan(&profile, "", "", RunContext::default());
-            run.says("the pull request's maintenance rounds are used up")
+            run.says("the pull request's review rounds are used up")
                 .await;
             let offered = || {
                 run.updates.lock().unwrap().iter().any(|p| {
@@ -14278,7 +14751,7 @@ fn address_review_comments_on_a_step_waiting_for_a_person_runs_a_round_on_its_op
             );
 
             wait_for("the round's summary", || !f.summaries().is_empty()).await;
-            run.says("review round 4, asked for: addressing 3 review comments")
+            run.says("review round (review rounds 3 of 3, CI fixes 0 of 2), asked for: addressing 3 review comments")
                 .await;
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one round");
             let head = f.head();
@@ -14503,7 +14976,7 @@ async fn failing_checks_and_round_limit(gh: &Path) {
     assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
     let progress = f.finish(run, false).await;
     assert_eq!(check_runs(&progress), 2);
-    assert!(progress.iter().any(|p| p.retry));
+    assert!(progress.iter().any(|p| p.address_reviews && !p.retry));
     assert!(progress.iter().any(|p| {
         p.text
             .contains("review comments need a person: checks failed")
@@ -14550,7 +15023,7 @@ async fn failing_checks_and_round_limit(gh: &Path) {
             p.phase == Phase::PullRequest
                 && p.text.contains("a person to address `src/third.rs:7`")
                 && p.text
-                    .contains("the pull request's maintenance rounds are used up")
+                    .contains("the pull request's review rounds are used up")
         }),
         "{progress:?}"
     );
