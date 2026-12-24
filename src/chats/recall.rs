@@ -357,6 +357,7 @@ pub fn recalled(
 pub enum Asker {
     Model(Audience),
     Peer(String),
+    PeerWithoutQuotes(String),
 }
 
 impl Asker {
@@ -364,6 +365,7 @@ impl Asker {
         match self {
             Self::Model(labels) => Responder::Model { labels },
             Self::Peer(key) => Responder::Peer { key },
+            Self::PeerWithoutQuotes(key) => Responder::PeerWithoutQuotes { key },
         }
     }
 }

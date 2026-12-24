@@ -38,6 +38,8 @@ pub struct RunIndex {
     /// The folder's canonical path, once it exists, to know it by another path.
     canonical: OnceLock<PathBuf>,
     state: Mutex<State>,
+    /// Set under the state lock once the initial read and any early saves are in place.
+    built: OnceLock<()>,
     /// Held while the index is built or follows the folder: one at a time.
     reading: Mutex<()>,
     /// How many run records it read.
@@ -48,7 +50,6 @@ pub struct RunIndex {
 
 #[derive(Default)]
 struct State {
-    built: bool,
     /// Each run by its folder's name.
     runs: BTreeMap<String, Entry>,
     /// Runs saved before the index was built: they replace what the build read.
@@ -161,6 +162,7 @@ impl RunIndex {
             dir: runs_dir.to_path_buf(),
             canonical: OnceLock::new(),
             state: Mutex::default(),
+            built: OnceLock::new(),
             reading: Mutex::new(()),
             reads: AtomicU64::new(0),
             sweep_every_ms: AtomicU64::new(SWEEP_EVERY.as_millis() as u64),
@@ -175,6 +177,13 @@ impl RunIndex {
     /// when one is due (see [`SWEEP_EVERY`]).
     pub fn runs(self: &Arc<Self>) -> Arc<Vec<RunSummary>> {
         self.follow();
+        self.snapshot()
+    }
+
+    /// The same summaries without following the folder or starting a sweep. The web UI
+    /// starts [`Self::build`] at startup; a detail request arriving then waits for it.
+    pub(crate) fn snapshot(&self) -> Arc<Vec<RunSummary>> {
+        self.built.wait();
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
         state
@@ -229,7 +238,7 @@ impl RunIndex {
     /// Reads every run's record, once. It blocks, so callers run it off the async workers.
     pub fn build(&self) {
         let _reading = self.reading.lock().unwrap();
-        if self.state.lock().unwrap().built {
+        if self.built.get().is_some() {
             return;
         }
         let listed = Listed::now(&self.dir);
@@ -256,7 +265,7 @@ impl RunIndex {
         state.listed = Some(listed);
         state.changed();
         state.swept = Some(Instant::now());
-        state.built = true;
+        self.built.set(()).unwrap();
     }
 
     /// Follows the runs folder: drops the runs whose folder went and reads the records of new
@@ -391,7 +400,7 @@ impl RunIndex {
     fn put(&self, name: &str, run: Arc<IndexedRun>) {
         let stamp = self.stamp(name);
         let mut state = self.state.lock().unwrap();
-        if !state.built {
+        if self.built.get().is_none() {
             state.early.insert(name.to_owned(), run);
             return;
         }
@@ -700,6 +709,8 @@ mod tests {
         assert_eq!(ids(&first), ["run-1"]);
         assert!(index.state.lock().unwrap().unreadable.contains("run-2"));
         let reads = index.reads.load(Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&first, &index.snapshot()));
+        assert_eq!(index.records_read(), reads, "a snapshot retries no records");
         let again = index.runs();
         assert!(index.reads.load(Ordering::Relaxed) > reads, "tried again");
         assert!(Arc::ptr_eq(&first, &again), "not sorted again");

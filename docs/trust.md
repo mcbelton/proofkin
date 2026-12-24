@@ -536,6 +536,8 @@ section is the source.
   the labels the owner allows, `General` and `Public` by default ([setup](stand-in.md#setup)).
   Label grants apply on top of knowledge sharing scopes
   ([the scopes](knowledge-sharing.md#1-the-scopes)).
+- **[Quoting a chat answer](#a-quote-in-a-question)** keeps its Microsoft 365 labels.
+  Confirmation doesn't override the label policy ([#3684](https://github.com/mcbelton/proofkin/issues/3684)).
 - **Work repositories and company-managed machines.** Work repositories and Microsoft 365
   content stay on managed machines; a personal or unknown machine gets neither
   ([work repositories and company-managed machines](work-repositories.md),
@@ -567,6 +569,37 @@ section is the source.
   ([Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets),
   [audit, usage and budgets](work-iq.md#9-audit-usage-and-budgets)). The log can be searched
   ([searching evidence runs and the audit log](runs-and-audit-search.md)).
+
+## A quote in a question
+
+**Quote in question** puts an answer, or the part you selected, in your question. An ordinary
+quote can go to a different responder. So can a quote of Microsoft 365 content, unlike a
+follow-up's turns, but only if the label policy allows it
+([#3684](https://github.com/mcbelton/proofkin/issues/3684),
+[#3685](https://github.com/mcbelton/proofkin/issues/3685); what the page shows is in
+[Chat conversations](web-ui.md#chat-conversations)).
+
+- **You choose whether to send it.** The page names the Microsoft 365 labels or says there
+  is no label information. For a peer that isn't yours, it asks once
+  before it sends, naming the peer and the labels. To This agent or one of your own peers, the
+  line under the box is enough.
+- **The agent takes the labels from its own record.** The question names the quoted message;
+  this agent reads that message's sensitivity labels, or that it came from Microsoft 365, from
+  its own record of the conversation. A label or origin the page sends is never used.
+- **The labels decide, not who answered.** This agent's model may see all labels. A peer
+  needn't have answered the turn, but must have follow-ups enabled, run on a managed machine
+  and have a grant for every label or be your digital worker. A grant can't cover missing
+  label information. Work IQ has no label grant: it can get a quote, except of an answer
+  Work IQ gave for another account. The chat memory light model, if set,
+  must allow the labels too. Otherwise nothing is sent: the page says why and lets you send
+  without the quote. A protected question skips shared-notes lookup.
+- **The labels stay with the turn.** The saved question and answer keep them, and so does an
+  answer to a later follow-up that could draw on either. On later
+  follow-ups, the agent checks the peer's grant again before including protected turns in
+  context or recall. See [Quotes in a question](chat-context.md#quotes-in-a-question).
+- **Typed or pasted quotes carry no labels.** Only a quote made by Quote in question, still in
+  the box or brought back there by undo, is tied to a message. Text you type or paste is plain
+  question text, and the policy can't tell what it came from.
 
 ## Showing and posting
 

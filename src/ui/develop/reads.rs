@@ -668,7 +668,7 @@ fn resume_text(r: &PendingResume) -> String {
 }
 
 /// The `get_run` tool: a saved run's summary, verdict and report.
-pub(super) fn get_run(s: &Shared, args: &Value) -> Result<Value> {
+pub(super) async fn get_run(s: &AppState, args: &Value) -> Result<Value> {
     let id = args
         .get("id")
         .and_then(Value::as_str)
@@ -676,7 +676,7 @@ pub(super) fn get_run(s: &Shared, args: &Value) -> Result<Value> {
         .filter(|id| !id.is_empty())
         .context("give the run's id, as in {\"id\": \"...\"}")?;
     crate::profile::validate_name(id).with_context(|| format!("there is no run {id:?}"))?;
-    let details = super::run_details(s, id)?;
+    let details = super::run_details(s, id.to_owned()).await?;
     Ok(json!({
         "summary": details["summary"],
         "verdict": details["verdict"],

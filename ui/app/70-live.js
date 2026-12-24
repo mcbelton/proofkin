@@ -3,6 +3,7 @@ function hasUnsavedText() {
   if ($("#chat-input").value || $("#composer-input").value || $("#develop-input")?.value) return true;
   // The text box, not the copy stored when switching away, owns the active draft.
   for (const [conversation, text] of chat.drafts) if (conversation !== chat.active && text) return true;
+  if (chat.quotedDrafts?.size) return true;
   return Array.from(document.querySelectorAll("dialog[open] :is(input, textarea)")).some(({ type, value }) =>
     value && !["button", "checkbox", "color", "hidden", "image", "radio", "range", "reset", "submit"].includes(type));
 }
@@ -924,8 +925,8 @@ function init() {
     renderChatRecipients();
     updateChatAudience();
   });
-  $("#chat-input").addEventListener("input", () => {
-    if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
+  $("#chat-input").addEventListener("input", (edit) => {
+    if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true, edit?.inputType);
   });
   $("#chat-input").addEventListener("keydown", (press) => {
     const { key: pressed, isComposing, shiftKey } = press;
@@ -1211,7 +1212,7 @@ function init() {
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
+    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
@@ -1221,6 +1222,7 @@ function init() {
   initPlanDraftKeep();
   initChatList();
   initChatMemory();
+  initChatMemorySettings();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   onDialogReady("#repo-skill-dialog", initRepoSkill);

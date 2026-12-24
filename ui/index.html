@@ -232,6 +232,9 @@
             <h2 id="chat-memory-h" tabindex="-1">What this conversation remembers</h2>
             <p class="muted small" id="chat-memory-about">What a light model on this agent noted of it after each answer, each with the turns it comes from. A question takes the items its responder may see.</p>
             <p class="small" id="chat-memory-status" role="status"></p>
+            <button type="button" class="btn small" id="chat-memory-choose" aria-haspopup="dialog" data-icon="select" hidden>Choose a light model…</button>
+            <button type="button" class="btn small" id="chat-memory-panel-off" data-icon="power" hidden>Turn off for all chats</button>
+            <p class="form-error" id="chat-memory-panel-off-error" role="alert"></p>
             <div class="chat-memory-failed" id="chat-memory-failed" hidden>
               <p class="form-error" id="chat-memory-error" role="alert"></p>
               <button type="button" class="btn small" id="chat-memory-retry" data-icon="refresh">Try again</button>
@@ -1634,6 +1637,26 @@
             </div>
             <div class="setting-about"></div>
             <div id="connect"></div>
+          </section>
+        </section>
+        <section class="settings-section" id="settings-chat" aria-labelledby="settings-chat-h">
+          <h2 id="settings-chat-h" tabindex="-1">Chat</h2>
+          <p class="form-error" id="chat-memory-settings-error" role="alert"></p>
+          <section class="card setting" aria-labelledby="setting-chat-memory-model-h" data-setting="chat-memory-model">
+            <div class="card-head"><h3 id="setting-chat-memory-model-h">Light model for chat memory</h3></div>
+            <div class="setting-about"></div>
+            <div class="form-actions start">
+              <button type="button" class="btn small" id="chat-memory-model-change" aria-describedby="setting-chat-memory-model-h" aria-haspopup="dialog" data-icon="edit" disabled>Change…</button>
+              <button type="button" class="btn small" id="chat-memory-off" aria-describedby="setting-chat-memory-model-h" data-icon="power" hidden>Turn off</button>
+            </div>
+            <p class="form-error" id="chat-memory-off-error" role="alert"></p>
+            <div class="settings-history-line" data-history="chat.memory_model" data-history-name="the chat memory model" hidden></div>
+          </section>
+          <section class="card setting" aria-labelledby="setting-chat-memory-chars-h" data-setting="chat-memory-chars">
+            <div class="card-head"><h3 id="setting-chat-memory-chars-h">Chat memory size limit</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" class="btn small" id="chat-memory-chars-change" aria-describedby="setting-chat-memory-chars-h" aria-haspopup="dialog" data-icon="edit" disabled>Change…</button>
+            <div class="settings-history-line" data-history="chat.memory_chars" data-history-name="the chat memory size limit" hidden></div>
           </section>
         </section>
         <section class="settings-section" id="settings-data" aria-labelledby="settings-data-h">
@@ -3638,6 +3661,53 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="workiq-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="workiq-submit" data-icon="sign-in">Sign in</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="chat-memory-model-dialog" aria-labelledby="chat-memory-model-h" data-discard="your light model changes">
+  <template>
+    <form method="dialog" id="chat-memory-model-form" novalidate>
+      <h2 id="chat-memory-model-h">Choose a light model</h2>
+      <div class="field">
+        <label for="chat-memory-model">Model on this agent</label>
+        <select id="chat-memory-model" aria-describedby="chat-memory-model-hint chat-memory-model-error"></select>
+        <p class="muted small" id="chat-memory-model-hint">For all Ask an agent conversations, memory normally sends one short question to this model after each answer. Checking items and rebuilding memory can cost extra questions.</p>
+      </div>
+      <fieldset class="field">
+        <legend>Sensitivity labels the model may read</legend>
+        <p class="muted small" id="chat-memory-all-labels" hidden>This model currently accepts all labels. Saving limits it to the labels you select.</p>
+        <div id="chat-memory-labels"></div>
+        <p class="muted small">Unlabeled allows Microsoft 365 content with no label. The model skips turns with labels you don't allow.</p>
+      </fieldset>
+      <div class="field">
+        <label for="chat-memory-other-labels">Other labels</label>
+        <input type="text" id="chat-memory-other-labels" autocomplete="off" spellcheck="false" aria-describedby="chat-memory-other-hint">
+        <p class="muted small" id="chat-memory-other-hint">Separate your organization's label names with commas.</p>
+      </div>
+      <p class="form-error" id="chat-memory-model-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="chat-memory-model-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="chat-memory-model-save" data-icon="save">Save model</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="chat-memory-chars-dialog" aria-labelledby="chat-memory-chars-h" data-discard="your memory limit changes">
+  <template>
+    <form method="dialog" id="chat-memory-chars-form" novalidate>
+      <h2 id="chat-memory-chars-h">Chat memory size limit</h2>
+      <div class="field narrow">
+        <label for="chat-memory-chars">Characters per conversation</label>
+        <input type="number" id="chat-memory-chars" inputmode="numeric" step="1" aria-describedby="chat-memory-chars-hint chat-memory-chars-error">
+        <p class="muted small" id="chat-memory-chars-hint"></p>
+      </div>
+      <p class="form-error" id="chat-memory-chars-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="chat-memory-chars-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="chat-memory-chars-save" data-icon="save">Save limit</button>
       </div>
     </form>
   </template>
