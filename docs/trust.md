@@ -573,8 +573,9 @@ section is the source.
 ## A quote in a question
 
 **Quote in question** puts an answer, or the part you selected, in your question. An ordinary
-quote can go to a different responder. Quoting Microsoft 365 content doesn't bypass the
-follow-up rules ([#3684](https://github.com/mcbelton/proofkin/issues/3684),
+quote can go to a different responder. So can a quote of Microsoft 365 content, unlike a
+follow-up's turns, but only if the label policy allows it
+([#3684](https://github.com/mcbelton/proofkin/issues/3684),
 [#3685](https://github.com/mcbelton/proofkin/issues/3685); what the page shows is in
 [Chat conversations](web-ui.md#chat-conversations)).
 
@@ -585,10 +586,11 @@ follow-up rules ([#3684](https://github.com/mcbelton/proofkin/issues/3684),
 - **The agent takes the labels from its own record.** The question names the quoted message;
   this agent reads that message's sensitivity labels, or that it came from Microsoft 365, from
   its own record of the conversation. A label or origin the page sends is never used.
-- **The original turn must be allowed.** This agent's model may see all labels. Work IQ must
-  have answered the turn for the same account. A peer must have answered it, have follow-ups
-  enabled, run on a managed machine and have a grant for every label or be your digital
-  worker. A grant can't cover missing label information. The chat memory light model, if set,
+- **The labels decide, not who answered.** This agent's model may see all labels. A peer
+  needn't have answered the turn, but must have follow-ups enabled, run on a managed machine
+  and have a grant for every label or be your digital worker. A grant can't cover missing
+  label information. Work IQ has no label grant: it can get a quote, except of an answer
+  Work IQ gave for another account. The chat memory light model, if set,
   must allow the labels too. Otherwise nothing is sent: the page says why and lets you send
   without the quote. A protected question skips shared-notes lookup.
 - **The labels stay with the turn.** The saved question and answer keep them. On later

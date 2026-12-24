@@ -31,9 +31,11 @@ The agent takes the labels from that answer, ignoring any `quote.labels`. A miss
 deleted answer is a bad request. Microsoft 365 content without label information counts as
 `unknown`, not `unlabeled`.
 
-For a protected quote, the responder must be allowed the original turn under the rules
-above. A peer must also have the labels in its Microsoft 365 grant, or be your digital
-worker, and run on a managed machine with Proofkin 0.56.37 or later. The light model for
+A protected quote can go to a responder that didn't answer the original turn: only the
+quote goes, and follow-ups still leave that turn out. A peer must have follow-ups enabled,
+run on a managed machine with Proofkin 0.56.37 or later, and either have every label in its
+Microsoft 365 grant or be your digital worker. Work IQ never gets a quote of an answer
+Work IQ gave for another account. The light model for
 chat memory, if set, must allow the labels too. Otherwise the agent refuses the question
 before recall or dispatch, with HTTP 400, `code: "quote_withheld"` and an `error` naming
 the recipient and labels. To ask without the quote, remove both its text and `quote`.

@@ -1641,8 +1641,9 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
       naming the peer and the labels. For This agent and your own peers, including digital
       workers, the line is enough.
     - **Confirmation doesn't override policy.** This agent checks the saved answer's labels,
-      not labels supplied by the page. A Microsoft 365 quote must pass the responder's
-      follow-up and label rules and the chat memory light model's label policy.
+      not labels supplied by the page. A Microsoft 365 quote can go to a responder that didn't
+      answer it, if that responder's rules and the chat memory light model's label policy
+      allow it.
       [A quote in a question](trust.md#a-quote-in-a-question) describes who can get it.
     - **Refusals send nothing.** The reason appears under the box. **Send without the quote**
       removes it and sends the rest of your question; if nothing else is in the box,

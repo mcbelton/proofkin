@@ -495,8 +495,10 @@ fn quote_withheld(labels: &[String], who: &str, why: &str) -> ApiError {
     )
 }
 
-/// Check before even looking up context: recall may embed the question. Only a protected
-/// quote needs the turn's audience; quoting an ordinary answer is still explicit sharing.
+/// Check before even looking up context: recall may embed the question. A quote is the owner's
+/// explicit choice to share an answer, so its responder needn't have answered it, as
+/// follow-ups require: its labels decide. Work IQ has no label grant; it never gets an answer
+/// Work IQ gave for another account.
 fn checked_quote(
     app: &Shared,
     quote: Option<&Quote>,
@@ -526,9 +528,17 @@ fn checked_quote(
     if labels.is_empty() {
         return Ok(labels);
     }
-    let who = match to {
-        Responder::Model { .. } => "This agent".to_owned(),
-        Responder::WorkIq { target, .. } => format!("Microsoft 365 ({target})"),
+    match to {
+        Responder::Model { .. } => {}
+        Responder::WorkIq { target, account } => {
+            if answer.account.as_deref().is_some_and(|a| a != *account) {
+                return Err(quote_withheld(
+                    &labels,
+                    &format!("Microsoft 365 ({target})"),
+                    "the answer came for another account",
+                ));
+            }
+        }
         Responder::Peer { key } | Responder::PeerWithoutQuotes { key } => {
             let id = key.parse().map_err(|_| bad_request("Invalid responder."))?;
             let name = app
@@ -539,20 +549,7 @@ fn checked_quote(
             app.agent
                 .check_chat_quote(id, &labels)
                 .map_err(|why| quote_withheld(&labels, &name, why))?;
-            name
         }
-    };
-    if !conversation
-        .seen_by(to)
-        .turns
-        .iter()
-        .any(|turn| turn.ids[1] == answer.id)
-    {
-        return Err(quote_withheld(
-            &labels,
-            &who,
-            "follow-ups don't share this turn with that responder",
-        ));
     }
     if let Some(light) = &settings.memory_model {
         let audience = light.labels();
@@ -1607,14 +1604,15 @@ mod tests {
         let mut body = quoting(&store, &peer.id().to_string(), &["Public", "Confidential"]);
         body["target"] = json!(peer.id().to_string());
         withheld(&app, &body, &["reader", "Confidential", "grant"]).await;
+        let another = iroh::SecretKey::generate().public().to_string();
+        let mut other = quoting(&store, &another, &["Public", "Confidential"]);
+        other["target"] = body["target"].clone();
+        withheld(&app, &other, &["reader", "Confidential", "grant"]).await;
         reader.m365 = Some(M365Grant::from_labels(["public", "confidential"], false).unwrap());
         boss.allow(reader.clone());
         boss.set_follow_ups_carry_turns(peer.id(), false);
         withheld(&app, &body, &["reader", "Confidential", "follow-ups"]).await;
         boss.set_follow_ups_carry_turns(peer.id(), true);
-        let mut other = quoting(&store, "workiq", &["Public"]);
-        other["target"] = body["target"].clone();
-        withheld(&app, &other, &["reader", "Public", "follow-ups"]).await;
         let mut unknown = quoting(&store, &peer.id().to_string(), &[]);
         unknown["target"] = body["target"].clone();
         withheld(
@@ -1660,7 +1658,7 @@ mod tests {
             assert_eq!(calls[1].m365, ["Confidential", "Public"]);
         }
         reader.m365 = None;
-        boss.allow(reader);
+        boss.allow(reader.clone());
         ask_body(&app, follow).await.unwrap();
         until("the follow-up after revocation is kept", || {
             store.get(id).unwrap().unwrap().messages.len() == 8
@@ -1676,8 +1674,54 @@ mod tests {
         let recall = Recall::of(&kept, Asker::PeerWithoutQuotes(peer.id().to_string()));
         assert!(recall.turn(&kept, 1).unwrap().contains("Launch date?"));
         assert!(!recall.turn(&kept, 2).unwrap().contains("Which week?"));
+
+        // The grant decides, not who answered: the peer gets the quote, never the turn.
+        reader.m365 = Some(M365Grant::from_labels(["public", "confidential"], false).unwrap());
+        boss.allow(reader);
+        ask_body(&app, other.clone()).await.unwrap();
+        let id = other["conversation"].as_str().unwrap();
+        until("the answer to another responder's quote is kept", || {
+            store.get(id).unwrap().unwrap().messages.len() == 4
+        })
+        .await;
+        assert_eq!(
+            store.get(id).unwrap().unwrap().messages[3].labels,
+            ["Confidential", "Public"]
+        );
+        {
+            let calls = answers.got.lock().unwrap();
+            assert!(calls[3].prompt.contains("> In May."));
+            assert!(!calls[3].prompt.contains("Launch date?"));
+            assert_eq!(calls[3].m365, ["Confidential", "Public"]);
+        }
         peer.shutdown().await;
         boss.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn work_iq_gets_another_responders_quote_but_not_another_accounts() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, app, profile) =
+            answering_agent(root.path(), Arc::new(Recorder::default()), false).await;
+        let store = Conversations::of(&profile);
+        let body = quoting(&store, "workiq", &["Confidential"]);
+        let quote: Quote = serde_json::from_value(body["quote"].clone()).unwrap();
+        let id = body["conversation"].as_str().unwrap();
+        let mut kept = store.get(id).unwrap().unwrap();
+        let settings = store.settings().unwrap();
+        let to = Responder::WorkIq {
+            target: "workiq:hr",
+            account: "mine",
+        };
+        kept.messages[1].account = Some("mine".into());
+        let labels = checked_quote(&app, Some(&quote), Some(&kept), &to, &settings).unwrap();
+        assert_eq!(labels, ["Confidential"]);
+        kept.messages[1].account = Some("another".into());
+        let (_, Json(error)) =
+            checked_quote(&app, Some(&quote), Some(&kept), &to, &settings).unwrap_err();
+        assert_eq!(error["code"], "quote_withheld");
+        assert!(error["error"].as_str().unwrap().contains("another account"));
+        agent.shutdown().await;
     }
 
     #[tokio::test]
