@@ -8,22 +8,24 @@
 //! tests that need what the sandbox blocks (loopback above all, and on Windows Git's sh.exe,
 //! which a clone, fetch or push over a local path starts) run too. A test named as
 //! `TARGET::NAME` runs only once its target's own list of tests has it, and one test may run
-//! again and again in one call, to show how often it fails (issue #1940). What the model learns
-//! is never evidence: the runtime runs the checks again after the model, and only those runs
-//! count.
+//! again and again in one call, to show how often it fails (issue #1940). Only the server's
+//! own record of a passing check on the identical tree can stand in for a step's check,
+//! never the model's report or a list of tests it picked.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines,
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::changed_tests::{Outcome, Start, Target};
+use crate::changed_tests::{Builds, Outcome, PullRequestCi, Start, Target};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
@@ -512,12 +514,378 @@ impl TaskRuns {
             .extend([RUNS_FILE_ARG.to_owned(), path.to_owned()]);
         Ok(())
     }
+
+    /// Only a model step with a post-model verifier needs records. Keep them alongside
+    /// its private run budget, never in the checkout or in the model's reply.
+    pub(crate) fn record_checks(&self) {
+        if reuse_enabled() {
+            let log = RunLog {
+                keys: std::env::vars_os().map(|(k, _)| env_key(&k)).collect(),
+                checks: Vec::new(),
+                pending: None,
+            };
+            if let Err(error) = log.save(&self.0) {
+                eprintln!("could not enable checks tool records: {error:#}");
+            }
+        }
+    }
+
+    pub(crate) async fn reuse(&self, dir: &Path, check: ToolCheck<'_>) -> Option<CheckResult> {
+        if !reuse_enabled() || !check.eligible() {
+            return None;
+        }
+        let log = RunLog::load(&self.0)?;
+        if log.pending.as_deref() == Some(check.name()) {
+            return None;
+        }
+        let run = log
+            .checks
+            .into_iter()
+            .rev()
+            .find(|r| r.result.name == check.name())?;
+        if !run.complete
+            || !run.result.passed
+            || run.result.exit_code != Some(0)
+            || run.result.fails_without_change
+            || run.result.timed_out_to_ci
+            || run.result.command != crate::redact::redact(check.command()).0
+            || run.before.is_none()
+            || run.before != run.after
+            || run.before != check.snapshot(&self.0, dir).await
+        {
+            return None;
+        }
+        Some(
+            run.result
+                .reused(chrono::DateTime::from_timestamp(run.at, 0)?),
+        )
+    }
 }
 
 impl Drop for TaskRuns {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("checks.json"));
     }
+}
+
+fn reuse_enabled() -> bool {
+    crate::profile::env_setting("REUSE_TOOL_CHECKS").as_deref() != Some("0")
+}
+
+fn env_key(key: &std::ffi::OsStr) -> std::ffi::OsString {
+    if cfg!(windows) {
+        key.to_ascii_uppercase()
+    } else {
+        key.to_owned()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RunLog {
+    // Only names, never the worker's environment values.
+    keys: BTreeSet<std::ffi::OsString>,
+    checks: Vec<ToolRun>,
+    pending: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ToolRun {
+    at: i64,
+    complete: bool,
+    before: Option<String>,
+    after: Option<String>,
+    result: CheckResult,
+}
+
+impl RunLog {
+    fn load(path: &Path) -> Option<Self> {
+        let bytes = match std::fs::read(path.with_extension("checks.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("could not read checks tool records: {e}");
+                return None;
+            }
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|e| eprintln!("invalid checks tool records: {e}"))
+            .ok()
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        crate::store::write_atomic_private(
+            &path.with_extension("checks.json"),
+            &serde_json::to_vec(self)?,
+        )
+    }
+}
+
+/// Only these two calls run the same check as the step verifier. In particular, a
+/// named-test build, a claims gate and a perf run without its baseline aren't candidates.
+pub(crate) enum ToolCheck<'a> {
+    Command(&'a str, &'a str),
+    Changed(&'a Start<'a>, Option<PullRequestCi>),
+}
+
+impl ToolCheck<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Command(name, _) => name,
+            Self::Changed(..) => CHANGED,
+        }
+    }
+
+    fn command(&self) -> &str {
+        match self {
+            Self::Command(_, command) => command,
+            Self::Changed(..) => "built-in changed",
+        }
+    }
+
+    fn eligible(&self) -> bool {
+        match self {
+            Self::Command(name, command) => {
+                !crate::spec::is_built_in(name)
+                    && !name.eq_ignore_ascii_case(crate::pulls::CLAIMS_CHECK)
+                    && !matches!(*name, CLAIMS_GATE | crate::perf::CHECK)
+                    && !command.to_ascii_lowercase().contains("evidence.py")
+            }
+            Self::Changed(..) => true,
+        }
+    }
+
+    async fn snapshot(&self, task: &Path, dir: &Path) -> Option<String> {
+        self.fingerprint(task, dir)
+            .await
+            .map_err(|e| eprintln!("cannot reuse check {}: {e:#}", self.name()))
+            .ok()
+    }
+
+    async fn fingerprint(&self, task: &Path, dir: &Path) -> Result<String> {
+        let mut hash = Sha256::new();
+        field(&mut hash, VERSION.as_bytes());
+        field(&mut hash, task.as_os_str().as_encoded_bytes());
+        field(&mut hash, dir.as_os_str().as_encoded_bytes());
+        field(&mut hash, self.name().as_bytes());
+        let command = match self {
+            Self::Command(_, command) => *command,
+            Self::Changed(start, ci) => {
+                field(&mut hash, start.commit.as_bytes());
+                for path in [start.prefix, start.repo, start.root] {
+                    field(&mut hash, path.as_os_str().as_encoded_bytes());
+                }
+                hash.update([u8::from(ci.is_some())]);
+                field(
+                    &mut hash,
+                    &serde_json::to_vec(&ci.and_then(|c| c.suite_millis))?,
+                );
+                "cargo test"
+            }
+        };
+        field(&mut hash, command.as_bytes());
+        check_inputs(&mut hash, dir, command).await?;
+        // A share may be one package of a workspace. Its checks can also build the
+        // other packages, which a plain `ls-files` from the share would omit.
+        let head =
+            crate::changed_tests::git(dir, &["rev-parse", "--show-toplevel", "--verify", "HEAD"])
+                .await?;
+        let mut lines = head.lines();
+        let (Some(root), Some(_), None) = (lines.next(), lines.next(), lines.next()) else {
+            anyhow::bail!("Git did not report the checkout and commit");
+        };
+        let root = PathBuf::from(root);
+        ensure!(root.is_absolute(), "invalid checkout path");
+        field(&mut hash, head.as_bytes());
+        let files = crate::changed_tests::git(
+            &root,
+            &[
+                "ls-files",
+                "-tz",
+                "--stage",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || hash_files(hash, &root, &files)).await?
+    }
+}
+
+fn field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+/// Fingerprint the environment the child actually inherits, including PATH, flags
+/// and overrides. A rustup proxy can select a different toolchain at the same path.
+async fn check_inputs(hash: &mut Sha256, dir: &Path, command: &str) -> Result<()> {
+    use tokio::process::Command;
+
+    let mut env: BTreeMap<_, _> = std::env::vars_os().map(|(k, v)| (env_key(&k), v)).collect();
+    crate::evidence::removed_from_checks(|key| {
+        env.remove(&env_key(key));
+    });
+    hash.update((env.len() as u64).to_le_bytes());
+    for (key, value) in env {
+        field(hash, key.as_encoded_bytes());
+        field(hash, value.as_encoded_bytes());
+    }
+    let path = std::env::var_os("PATH").context("no search path")?;
+    let program = command.split_whitespace().next().context("empty command")?;
+    if let Some(file) = crate::check_tools::find_program(&path, program) {
+        let file = file.canonicalize()?;
+        field(hash, file.as_os_str().as_encoded_bytes());
+        let meta = file.metadata()?;
+        hash.update(meta.len().to_le_bytes());
+        hash.update(
+            meta.modified()?
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+                .to_le_bytes(),
+        );
+    } else {
+        ensure!(program == "echo", "cannot identify the check program");
+    }
+    if matches!(program, "cargo" | "rustc") {
+        let override_name = command
+            .split_whitespace()
+            .nth(1)
+            .filter(|s| s.starts_with('+'));
+        let mut tools: Vec<(&str, &[&str])> = vec![("cargo", &["-Vv"]), ("rustc", &["-Vv"])];
+        if command.contains("clippy") {
+            tools.push(("clippy-driver", &["--version"]));
+        }
+        if command.contains("fmt") {
+            tools.push(("rustfmt", &["--version"]));
+        }
+        if command.contains("nextest") {
+            // Installed apart from the toolchain. Cargo finds the one the check runs.
+            tools.push(("cargo", &["nextest", "--version"]));
+        }
+        for (tool, args) in tools {
+            let mut cmd = Command::new(tool);
+            crate::evidence::check_environment(&mut cmd);
+            cmd.current_dir(dir)
+                .args(override_name)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let version = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await??;
+            ensure!(
+                version.status.success() && !version.stdout.is_empty(),
+                "no version from {tool} {}",
+                args.join(" ")
+            );
+            field(hash, &version.stdout);
+        }
+    }
+    Ok(())
+}
+
+/// The count and these records share a lifetime but not a file: a crash while a
+/// check is running must neither refund its call nor resurrect an earlier pass.
+async fn recorded<T>(
+    path: Option<&Path>,
+    dir: &Path,
+    check: ToolCheck<'_>,
+    run: impl Future<Output = (CheckResult, T)>,
+    complete: impl FnOnce(&T) -> bool,
+) -> (CheckResult, T) {
+    let Some((path, mut log)) = path
+        .filter(|_| reuse_enabled() && check.eligible())
+        .and_then(|path| Some((path, RunLog::load(path)?)))
+    else {
+        return run.await;
+    };
+    // A previous server could have been stopped in the middle of a check.
+    if let Some(interrupted) = log.pending.replace(check.name().to_owned()) {
+        log.checks.retain(|r| r.result.name != interrupted);
+    }
+    if let Err(error) = log.save(path) {
+        eprintln!("could not invalidate a checks tool record: {error:#}");
+        let _ = std::fs::remove_file(path.with_extension("checks.json"));
+        return run.await;
+    }
+    let extras = std::env::vars_os()
+        .map(|(k, _)| k)
+        // changed's own Git reads also inherit GIT_*: a difference must prevent reuse.
+        .filter(|k| {
+            !log.keys.contains(&env_key(k)) && !env_key(k).to_string_lossy().starts_with("GIT_")
+        })
+        .collect();
+    crate::evidence::TOOL_EXTRAS
+        .scope(extras, async {
+            let before = check.snapshot(path, dir).await;
+            let (result, other) = run.await;
+            let at = chrono::Utc::now().timestamp();
+            let after = check.snapshot(path, dir).await;
+            log.pending = None;
+            log.checks.push(ToolRun {
+                at,
+                complete: complete(&other),
+                before,
+                after,
+                result: result.clone(),
+            });
+            if let Err(error) = log.save(path) {
+                eprintln!("could not save checks tool record: {error:#}");
+            }
+            (result, other)
+        })
+        .await
+}
+
+/// Use Git only to enumerate paths, not to hash the index, apply clean filters or
+/// decide from file dates which contents to trust. Unrepresentable or special files
+/// (including submodules and links) mean we must run the check again.
+fn hash_files(mut hash: Sha256, dir: &Path, files: &str) -> Result<String> {
+    use std::io::Read;
+
+    ensure!(
+        !files.contains(char::REPLACEMENT_CHARACTER),
+        "non-UTF-8 Git paths"
+    );
+    let mut buffer = vec![0; 64 * 1024];
+    for entry in files.split_terminator('\0') {
+        field(&mut hash, entry.as_bytes());
+        let path = match entry.strip_prefix("? ") {
+            Some(path) => path,
+            None => entry.split_once('\t').context("invalid Git entry")?.1,
+        };
+        ensure!(
+            !entry.starts_with("H 160000 ") && !entry.starts_with("H 120000 "),
+            "submodule or symbolic link: {path}"
+        );
+        let path = dir.join(path);
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && entry.starts_with("H ") => {
+                hash.update([0]);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(meta.is_file(), "not a regular file: {}", path.display());
+        hash.update([1, u8::from(meta.permissions().readonly())]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hash.update(meta.permissions().mode().to_le_bytes());
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let mut contents = Sha256::new();
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            contents.update(&buffer[..n]);
+        }
+        hash.update(contents.finalize());
+    }
+    Ok(data_encoding::HEXLOWER.encode(&hash.finalize()))
 }
 
 /// How many runs the task's file at `path` counts ([`TaskRuns`]): none before the first.
@@ -791,9 +1159,11 @@ pub fn sandbox_guidance(offers: &Offers) -> Option<String> {
         "Your shell runs in a sandbox that blocks loopback and other network access, so tests \
          that need them fail there. Run those through the `{TOOL}` tool instead, outside the \
          sandbox: {changed}tests you name (at most {MAX_TESTS} a call). Each call is one of its \
-         {MAX_RUNS} runs in this task. On Windows the sandbox also stops Git's sh.exe, which a \
-         git clone, fetch or push over a local path starts, so tests that do those fail in your \
-         shell too: run them through the tool.{by_target} To check a flaky test, give it alone \
+         {MAX_RUNS} runs in this task. After your last edit, name all tests across targets in \
+         one `{TOOL}` call, not one call per target. On Windows the sandbox also stops Git's \
+         sh.exe, which a git clone, fetch or push over a local path starts, so tests that do \
+         those fail in your shell too: run them through the tool.{by_target} To check a flaky \
+         test, give it alone \
          with repeat N, and the tool runs it up to {MAX_REPEAT} times in a row in one call."
     ))
 }
@@ -873,7 +1243,7 @@ impl TestCommand {
         names: impl IntoIterator<Item = &'a str>,
     ) -> Vec<String> {
         let mut argv = self.with(&[]);
-        argv.extend(target_args(target));
+        argv.extend(target.arguments());
         argv.extend(["--".to_owned(), "--exact".to_owned()]);
         argv.extend(names.into_iter().map(str::to_owned));
         argv
@@ -882,7 +1252,7 @@ impl TestCommand {
     /// The command that lists the tests of `target`, one `NAME: test` line each, running none.
     fn list(&self, target: &Target) -> Vec<String> {
         let mut argv = self.words.clone();
-        argv.extend(target_args(target));
+        argv.extend(target.arguments());
         argv.extend(["--".to_owned(), "--list".to_owned()]);
         argv
     }
@@ -974,15 +1344,6 @@ fn in_target(dir: &Path, name: &str) -> Option<(Target, String)> {
         _ => return None,
     };
     Some((target, rest.to_owned()))
-}
-
-/// The arguments of `cargo test` that pick `target`.
-fn target_args(target: &Target) -> Vec<String> {
-    match target {
-        Target::Lib => vec!["--lib".to_owned()],
-        Target::Bins => vec!["--bins".to_owned()],
-        Target::Test(name) => vec!["--test".to_owned(), name.clone()],
-    }
 }
 
 /// `target` in an answer.
@@ -1243,6 +1604,10 @@ impl Checks {
 
     /// The reply to JSON-RPC message `message`, if it takes one (notifications don't).
     pub async fn handle(&mut self, message: &Value) -> Option<Value> {
+        self.handle_with(message, &mut Builds::default()).await
+    }
+
+    async fn handle_with(&mut self, message: &Value, builds: &mut Builds) -> Option<Value> {
         let id = message.get("id")?.clone();
         let method = message["method"].as_str().unwrap_or_default();
         let result = match method {
@@ -1262,7 +1627,7 @@ impl Checks {
             }
             "ping" => json!({}),
             "tools/list" => self.tools(),
-            "tools/call" => self.call(&message["params"]).await,
+            "tools/call" => self.call(&message["params"], builds).await,
             _ => {
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -1333,6 +1698,12 @@ impl Checks {
             description += &format!(
                 " Instead of a check's name, give tests (at most {MAX_TESTS}) to run: {what}. It says how each test went. It runs outside your sandbox, which blocks loopback and other network access, and on Windows Git's sh.exe, which a git clone, fetch or push over a local path starts: run the tests that need them here."
             );
+            description +=
+                " After your last edit, name all tests in one call, not one call per target.";
+            description += " For a plan review, check once: name the claims' tests and tests of files you changed. Skip tests earlier steps passed on files you didn't change; the runtime checks the final tree and CI runs the suite.";
+            if rust {
+                description += " Cargo builds the targets together. A call that arrives during this task's build waits for it and reuses matching targets.";
+            }
             if self.offers.by_target() {
                 description += " Name a Rust test in a target as TARGET::NAME, as the claims do: pull_reviews::NAME for a test in tests/pull_reviews.rs, lib::MODULE::NAME for a unit test (with or without its tests module), bin::NAME for a binary's. The tool lists that target's tests first, refuses a name it doesn't list, and runs the others in one run of the target each.";
             }
@@ -1344,8 +1715,9 @@ impl Checks {
             }
         }
         description += &format!(
-            " Use it to find mistakes while you work. Each call is one run: at most {MAX_RUNS} in this task, each up to {}; only the runs after you finish count.{deps}",
-            crate::pulls::duration_words(self.timeout)
+            " It reports build and run time separately. Each call is one run: at most {MAX_RUNS} in this task, each up to {} per timed phase. The worker may reuse a passing check on the identical final tree, never named tests or claims.{deps} {}",
+            crate::pulls::duration_words(self.timeout),
+            crate::evidence::DOCS_ONLY_GUIDANCE,
         );
         if !self.left_out.is_empty() {
             description += &format!(" It can't run, and left out: {}.", self.left_out.join("; "));
@@ -1527,7 +1899,7 @@ impl Checks {
         Ok(named)
     }
 
-    async fn call(&mut self, params: &Value) -> Value {
+    async fn call(&mut self, params: &Value, builds: &mut Builds) -> Value {
         let said = |text: String, error: bool| json!({ "content": [{ "type": "text", "text": text }], "isError": error });
         if params["name"].as_str() != Some(TOOL) {
             return said(format!("there is no tool {}", params["name"]), true);
@@ -1591,7 +1963,9 @@ impl Checks {
                 &mut count,
             )
             .await;
-            let how = how_it_went(DEPS, &r, waited);
+            let mut timing = Builds::default();
+            timing.record_run(&r.output, r.millis, waited);
+            let how = how_it_went(DEPS, &r, &timing);
             if !r.passed {
                 return said(
                     format!(
@@ -1608,6 +1982,7 @@ impl Checks {
             }
             first = format!("{}\n{how}; it ran first, as {why}\n\n", output_of(&r));
         }
+        let began = std::time::Instant::now();
         let (r, waited) = match &asked {
             // The tests a model names: how each went, then what the runs that failed printed.
             Asked::Tests(named) => {
@@ -1618,13 +1993,14 @@ impl Checks {
                     rust.as_ref(),
                     named,
                     timeout,
+                    builds,
                     &mut count,
                 )
                 .await;
                 return said(
                     format!(
                         "{first}{}; {} of {MAX_RUNS} runs left\n{}",
-                        ran.head(),
+                        ran.head(builds),
                         MAX_RUNS - self.runs,
                         ran.body()
                     ),
@@ -1641,13 +2017,14 @@ impl Checks {
                     test,
                     *times,
                     timeout,
+                    builds,
                     &mut count,
                 )
                 .await;
                 return said(
                     format!(
                         "{first}{}; {} of {MAX_RUNS} runs left\n{}",
-                        ran.head(),
+                        ran.head(builds),
                         MAX_RUNS - self.runs,
                         ran.body()
                     ),
@@ -1658,20 +2035,29 @@ impl Checks {
             // leaving to CI what it does: a pass on fewer tests than it selected says so (#2790).
             Asked::Changed => {
                 let ci = self.offers.changed_ci(self.slots.as_ref().ok());
-                let (r, skipped) = crate::changed_tests::run_reporting(
+                let run = crate::changed_tests::run_reporting(
                     &self.dir,
                     self.offers.start(),
                     ci,
                     timeout,
                     &self.env,
+                    builds,
                     &mut count,
+                );
+                let start = self.offers.start().expect("changed was offered");
+                let (r, skipped) = recorded(
+                    runs_file.filter(|_| self.env.is_empty() && timeout == RUN_TIMEOUT),
+                    &self.dir,
+                    ToolCheck::Changed(&start, ci),
+                    run,
+                    |skipped| skipped.all_passed,
                 )
                 .await;
                 if let Some((subset, not_run)) = subset_of(&skipped) {
                     return said(
                         format!(
                             "{first}{}, but ran a subset: {subset}; {} of {MAX_RUNS} runs left\n\n{}\n\n{not_run}",
-                            how_it_went(&r.name, &r, None),
+                            how_it_went(&r.name, &r, builds),
                             MAX_RUNS - self.runs,
                             output_of(&r)
                         ),
@@ -1719,27 +2105,59 @@ impl Checks {
                 (r, None)
             }
             Asked::Check(name) => {
-                crate::evidence::run_check_in(
+                let run = crate::evidence::run_check_in(
                     self.slots.as_ref(),
                     name,
                     &self.checks[name],
                     &self.dir,
                     timeout,
                     &mut count,
+                );
+                recorded(
+                    runs_file.filter(|_| timeout == RUN_TIMEOUT),
+                    &self.dir,
+                    ToolCheck::Command(name, &self.checks[name]),
+                    run,
+                    |_| true,
                 )
                 .await
             }
         };
+        if !matches!(asked, Asked::Changed) {
+            builds.record_check(&self.dir, began, &r, waited);
+        }
         said(
             format!(
                 "{first}{}; {} of {MAX_RUNS} runs left\n\n{}",
-                how_it_went(&r.name, &r, waited),
+                how_it_went(&r.name, &r, builds),
                 MAX_RUNS - self.runs,
                 output_of(&r)
             ),
             !r.passed,
         )
     }
+}
+
+/// The time a call spent building and running, with waits outside those times.
+fn times(builds: &Builds) -> String {
+    let mut text = format!(
+        "built in {}; ran in {}",
+        crate::check_history::span(builds.build_ms),
+        crate::check_history::span(builds.run_ms)
+    );
+    if let Some((wait, _)) = &builds.waited {
+        text += &format!("; waited {:.1} s for this task's build", wait.as_secs_f64());
+        if builds.reused {
+            text += " and reused its result";
+        }
+    }
+    if let Some(wait) = builds.slot_wait {
+        text += &format!(
+            "; waited {:.1} s for a check slot on this machine",
+            wait.as_secs_f64()
+        );
+    }
+    text
 }
 
 /// How the tests a call named went: what it says of each, in the order they were named, and
@@ -1751,34 +2169,13 @@ struct NamedRun {
     /// A test it names as `TARGET::NAME` isn't in its target's list, so none ran.
     refused: bool,
     runs: usize,
-    millis: u64,
-    waited: Option<Duration>,
     failed_runs: Vec<String>,
 }
 
 impl NamedRun {
-    /// Counts run `result`, which waited `waited` for a check slot.
-    fn add(&mut self, result: &CheckResult, waited: Option<Duration>) {
-        self.runs += 1;
-        self.millis += result.millis;
-        if let Some(waited) = waited {
-            self.waited = Some(self.waited.unwrap_or_default() + waited);
-        }
-    }
-
-    /// How long its runs waited for check slots, as an answer says it.
-    fn waited_words(&self) -> String {
-        self.waited.map_or_else(String::new, |d| {
-            format!(
-                "; waited {:.1} s for a check slot on this machine",
-                d.as_secs_f64()
-            )
-        })
-    }
-
     /// Whether every test passed, in how many runs and how long, and how long they waited for
     /// check slots.
-    fn head(&self) -> String {
+    fn head(&self, builds: &Builds) -> String {
         let runs = match self.runs {
             1 => "1 run".to_owned(),
             n => format!("{n} runs"),
@@ -1790,11 +2187,7 @@ impl NamedRun {
         } else {
             "failed"
         };
-        format!(
-            "{TESTS} {how} ({runs}, {:.1} s){}",
-            self.millis as f64 / 1000.0,
-            self.waited_words()
-        )
+        format!("{TESTS} {how} ({runs}, {})", times(builds))
     }
 
     /// How each test went, then the end of what each failed run printed.
@@ -1868,10 +2261,12 @@ async fn list_tests(
     deadline: std::time::Instant,
     progress: &mut impl FnMut(CheckProgress),
     ran: &mut NamedRun,
+    builds: &mut Builds,
 ) -> Result<BTreeSet<String>, String> {
     let argv = rust.list(target);
     let (result, output, waited) = run_argv(slots, dir, env, &argv, deadline, progress).await;
-    ran.add(&result, waited);
+    ran.runs += 1;
+    builds.record_run(&output, result.millis, waited);
     if result.passed {
         return Ok(listed_names(&output));
     }
@@ -1905,7 +2300,54 @@ async fn resolve_in_targets(
     deadline: std::time::Instant,
     progress: &mut impl FnMut(CheckProgress),
     ran: &mut NamedRun,
+    builds: &mut Builds,
 ) -> Result<Vec<Option<(Target, String)>>, Vec<String>> {
+    // Listing the first target with Cargo would otherwise build it alone. An unqualified
+    // name needs the default set, not just the other tests' explicitly named targets.
+    if let Some(rust) = rust
+        && named.iter().any(|test| !matches!(test, Named::Node(_)))
+    {
+        let mut targets = BTreeSet::new();
+        for test in named {
+            match test {
+                Named::Rust(_) => {
+                    targets.clear();
+                    break;
+                }
+                Named::InTarget { target, .. } => {
+                    targets.insert(target.clone());
+                }
+                Named::Target { target, .. } => {
+                    targets.insert(Target::Test(target.clone()));
+                }
+                Named::Node(_) => {}
+            }
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let result = builds
+            .build(
+                slots,
+                TESTS,
+                dir,
+                env,
+                &rust.words,
+                &targets.into_iter().collect::<Vec<_>>(),
+                left,
+                progress,
+            )
+            .await;
+        if !result.passed {
+            ran.failed_runs.push(format!(
+                "$ {}\n{}",
+                result.command,
+                why_it_failed(&result.output)
+            ));
+            let why = result
+                .stop_reason()
+                .unwrap_or_else(|| "build failed".to_owned());
+            return Err(vec![format!("didn't run: {why}"); named.len()]);
+        }
+    }
     let mut lists: BTreeMap<Target, Result<BTreeSet<String>, String>> = BTreeMap::new();
     let mut found = vec![None; named.len()];
     let mut why: Vec<Option<String>> = vec![None; named.len()];
@@ -1935,8 +2377,10 @@ async fn resolve_in_targets(
         let mut result = None;
         for (in_target, asked, loose) in &tried {
             if !lists.contains_key(in_target) {
-                let listed =
-                    list_tests(slots, dir, env, rust, in_target, deadline, progress, ran).await;
+                let listed = list_tests(
+                    slots, dir, env, rust, in_target, deadline, progress, ran, builds,
+                )
+                .await;
                 lists.insert(in_target.clone(), listed);
             }
             match &lists[in_target] {
@@ -2001,12 +2445,13 @@ async fn run_named(
     rust: Option<&TestCommand>,
     named: &[Named],
     timeout: Duration,
+    builds: &mut Builds,
     progress: &mut impl FnMut(CheckProgress),
 ) -> NamedRun {
     let deadline = std::time::Instant::now() + timeout;
     let mut ran = NamedRun::default();
     let resolved = match resolve_in_targets(
-        slots, dir, env, rust, named, deadline, progress, &mut ran,
+        slots, dir, env, rust, named, deadline, progress, &mut ran, builds,
     )
     .await
     {
@@ -2075,7 +2520,8 @@ async fn run_named(
             continue;
         }
         let (result, output, waited) = run_argv(slots, dir, env, argv, deadline, progress).await;
-        ran.add(&result, waited);
+        ran.runs += 1;
+        builds.record_run(&output, result.millis, waited);
         let outcomes = match rust {
             Some(rust) if tests.iter().any(|(_, key)| key.is_some()) => rust.outcomes(&output),
             _ => BTreeMap::new(),
@@ -2140,7 +2586,7 @@ impl LoopRun {
 
     /// Whether the loop passed, failed or stopped, its counts, its slowest run, and how long it
     /// took and waited for check slots.
-    fn head(&self) -> String {
+    fn head(&self, builds: &Builds) -> String {
         let how = if self.passed() {
             "passed"
         } else if self.failures > 0 {
@@ -2152,14 +2598,13 @@ impl LoopRun {
             format!(", the slowest {:.1} s (run {run})", millis as f64 / 1000.0)
         });
         format!(
-            "loop of `{}` {how}: {} of {} runs, {} passed, {} failed{slowest} ({:.1} s in all){}",
+            "loop of `{}` {how}: {} of {} runs, {} passed, {} failed{slowest} ({})",
             self.test,
             self.made,
             self.asked,
             self.passes,
             self.failures,
-            self.ran.millis as f64 / 1000.0,
-            self.ran.waited_words()
+            times(builds)
         )
     }
 
@@ -2194,6 +2639,7 @@ async fn run_loop(
     test: &Named,
     times: u64,
     timeout: Duration,
+    builds: &mut Builds,
     progress: &mut impl FnMut(CheckProgress),
 ) -> LoopRun {
     let deadline = std::time::Instant::now() + timeout;
@@ -2218,6 +2664,7 @@ async fn run_loop(
         deadline,
         progress,
         &mut run.ran,
+        builds,
     )
     .await
     {
@@ -2248,7 +2695,7 @@ async fn run_loop(
             break;
         }
         let (result, output, waited) = run_argv(slots, dir, env, &argv, deadline, progress).await;
-        run.ran.add(&result, waited);
+        builds.record_run(&output, result.millis, waited);
         if result.exit_code.is_none() {
             run.stopped = Some(if result.output.trim().starts_with("timed out after ") {
                 format!(
@@ -2336,21 +2783,15 @@ fn why_it_failed(output: &str) -> String {
 
 /// How a run of check `name` went: whether it passed, its exit code and time, and how long
 /// it waited for a check slot on this machine if it did.
-fn how_it_went(name: &str, r: &CheckResult, waited: Option<Duration>) -> String {
+fn how_it_went(name: &str, r: &CheckResult, builds: &Builds) -> String {
     let how = match r.exit_code {
         Some(code) => format!("exit code {code}"),
         None => "it timed out or couldn't start".to_owned(),
     };
-    let waited = waited.map_or_else(String::new, |d| {
-        format!(
-            "; waited {:.1} s for a check slot on this machine",
-            d.as_secs_f64()
-        )
-    });
     format!(
-        "check {name} {} ({how}, {:.1} s){waited}",
+        "check {name} {} ({how}, {})",
         if r.passed { "passed" } else { "failed" },
-        r.millis as f64 / 1000.0
+        times(builds)
     )
 }
 
@@ -2438,14 +2879,27 @@ pub async fn serve_on(
 ) -> Result<()> {
     let mut lines = BufReader::new(reader).lines();
     let mut waiting = VecDeque::new();
+    // This server serves one task in one workspace. Only share a build with requests
+    // read during it, never with a later call (which may follow another edit).
+    let mut completed: Vec<crate::changed_tests::Build> = Vec::new();
     loop {
-        let message = match waiting.pop_front() {
+        let (message, arrived) = match waiting.pop_front() {
             Some(message) => message,
-            None => match read_message(&mut lines).await? {
-                Some(message) => message,
-                None => return Ok(()),
-            },
+            None => {
+                completed.clear();
+                let Some(message) = read_message(&mut lines).await? else {
+                    return Ok(());
+                };
+                (message, std::time::Instant::now())
+            }
         };
+        let mut builds = Builds::default();
+        if let Some(build) = completed
+            .iter()
+            .find(|b| b.began <= arrived && arrived <= b.ended)
+        {
+            builds.waited = Some((build.ended - arrived, build.clone()));
+        }
         let reply = match message {
             Ok(message) => {
                 let token = &message["params"]["_meta"]["progressToken"];
@@ -2456,7 +2910,7 @@ pub async fn serve_on(
                     tokio::time::interval_at(Instant::now() + PROGRESS_INTERVAL, PROGRESS_INTERVAL);
                 tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 let mut progress = 0u64;
-                let handling = server.handle(&message);
+                let handling = server.handle_with(&message, &mut builds);
                 tokio::pin!(handling);
                 loop {
                     tokio::select! {
@@ -2465,7 +2919,7 @@ pub async fn serve_on(
                         next = read_message(&mut lines) => {
                             let Some(next) = next? else { return Ok(()) };
                             if let Some(id) = next.as_ref().ok().and_then(cancelled_request) {
-                                waiting.retain(|message| {
+                                waiting.retain(|(message, _)| {
                                     message.as_ref().ok().and_then(|message| message.get("id"))
                                         != Some(id)
                                 });
@@ -2474,7 +2928,7 @@ pub async fn serve_on(
                                     break None;
                                 }
                             } else {
-                                waiting.push_back(next);
+                                waiting.push_back((next, std::time::Instant::now()));
                             }
                         }
                         _ = tick.tick(), if report => {
@@ -2505,6 +2959,7 @@ pub async fn serve_on(
                 "error": { "code": -32700, "message": format!("Parse error: {e}") },
             })),
         };
+        completed.append(&mut builds.completed);
         if let Some(reply) = reply {
             writer.write_all(format!("{reply}\n").as_bytes()).await?;
             writer.flush().await?;
@@ -2532,7 +2987,7 @@ fn cancelled_request(message: &Value) -> Option<&Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::DuplexStream;
 
@@ -2557,7 +3012,7 @@ mod tests {
             "params": { "name": TOOL, "arguments": { "name": name } } })
     }
 
-    async fn call(server: &mut Checks, name: &str) -> Value {
+    pub(crate) async fn call(server: &mut Checks, name: &str) -> Value {
         let message = check_request(3, name);
         server.handle(&message).await.unwrap()["result"].clone()
     }
@@ -2566,6 +3021,12 @@ mod tests {
     async fn the_model_runs_the_steps_checks_while_it_works_a_few_times() {
         let dir = tempfile::tempdir().unwrap();
         let mut server = checks(dir.path());
+        let home = tempfile::tempdir().unwrap();
+        let runs = TaskRuns::in_folder(home.path()).unwrap();
+        std::fs::write(dir.path().join("tracked"), "work").unwrap();
+        committed(dir.path());
+        runs.record_checks();
+        server = server.counting_in(runs.0.clone());
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": { "protocolVersion": "2025-03-26" } });
         let reply = server.handle(&init).await.unwrap();
@@ -2600,13 +3061,37 @@ mod tests {
             text.starts_with("check lint failed (exit code 3, ") && text.contains("broken"),
             "{text}"
         );
+        let verify = |name| ToolCheck::Command(name, &server.checks[name]);
+        let result = runs.reuse(dir.path(), verify("test")).await.unwrap();
+        assert!(result.output.trim_end().ends_with("all good"));
+        let different_env = crate::evidence::TOOL_EXTRAS
+            .scope(vec!["PATH".into()], runs.reuse(dir.path(), verify("test")))
+            .await;
+        assert!(different_env.is_none());
+        assert!(runs.reuse(dir.path(), verify("lint")).await.is_none());
+        assert!(
+            runs.reuse(dir.path(), ToolCheck::Command("test", "echo different"))
+                .await
+                .is_none()
+        );
+        let other = TaskRuns::in_folder(home.path()).unwrap();
+        assert!(other.reuse(dir.path(), verify("test")).await.is_none());
+        // Even a successful claims command is never evidence from the tool.
+        server.checks.insert("claims".into(), "echo pass".into());
+        assert_eq!(call(&mut server, "claims").await["isError"], false);
+        assert!(
+            runs.reuse(dir.path(), ToolCheck::Command("claims", "echo pass"))
+                .await
+                .is_none()
+        );
+        server.checks.remove("claims");
         let unknown = call(&mut server, "deploy").await;
         assert_eq!(
             unknown["content"][0]["text"],
             "there is no check \"deploy\"; this step's checks are: lint, test"
         );
         // Runs are counted: an unknown check isn't one.
-        for _ in 2..MAX_RUNS {
+        for _ in 3..MAX_RUNS {
             call(&mut server, "test").await;
         }
         let spent = call(&mut server, "test").await;
@@ -3409,8 +3894,38 @@ mod tests {
             "Node.js test files under tests/ (.test.cjs, .test.mjs), each with node --test",
             "outside your sandbox, which blocks loopback and other network access",
             "Each call is one run: at most 10 in this task",
+            "After your last edit, name all tests in one call, not one call per target",
+            "For a plan review, check once: name the claims' tests and tests of files you changed",
+            "Skip tests earlier steps passed on files you didn't change",
+            "Cargo builds the targets together",
+            "reports build and run time separately",
+            "plan steps and pull request rounds",
+            "since the last passing check touch only documentation (`docs/**` or `*.md`)",
+            "don't run tests or claims again",
         ] {
             assert!(told.contains(part), "{part}: {told}");
+        }
+
+        // #3800: check the actual conventions as the drafter sees them.
+        use crate::plan::conventions::{Conventions, Linked, RepoConventions};
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "proofkin".into(),
+                repo: "mcbelton/proofkin".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse(include_str!("../.proofkin/plan-conventions.md"))
+                    .unwrap(),
+                missing_docs: Vec::new(),
+            }],
+            ..Linked::default()
+        };
+        let prompt = linked.prompt_text(&crate::plan::SquadStore::default());
+        for part in [
+            "every review step's prompt: Make all edits first. Check once after your last edit",
+            "the claims' tests and the tests of the files you changed in one `run_check` call",
+            "Skip tests earlier steps already passed on files you didn't change",
+        ] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
         }
 
         let offers = offered(dir.path(), "abc123", None);
@@ -3813,6 +4328,89 @@ mod tests {
         vec![("CARGO_TARGET_DIR".to_owned(), target)]
     }
 
+    /// #3800: hold the real two-target build open until the server has read another
+    /// request for one of its targets. The second call runs its own (different) test.
+    #[tokio::test]
+    async fn a_call_during_a_multi_target_build_waits_and_reuses_it() {
+        let (dir, target) = named_tests_workspace();
+        let root = dir.path();
+        write_files(
+            root,
+            &[(
+                "build.rs",
+                r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    std::fs::write("building", "").unwrap();
+    while !std::path::Path::new("continue").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}"#,
+            )],
+        );
+        let mut server = checks(root).with_offers(offered(root, "abc", Some("cargo test")));
+        server.env = cargo_target(target.path());
+        let slots = CheckSlots {
+            home: target.path().join("home"),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        let together = slots.history(TESTS, "cargo test --lib --test api --no-run");
+        let lib = slots.history(TESTS, "cargo test --lib --no-run");
+        let api = slots.history(TESTS, "cargo test --test api --no-run");
+        server.slots = Ok(slots);
+        let (mut input, reader) = tokio::io::duplex(1);
+        let (writer, output) = tokio::io::duplex(4096);
+        let client = async move {
+            let request = |id: u32, tests: &[&str]| {
+                json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+                       "params":{"name":TOOL, "arguments":{"tests":tests}}})
+            };
+            send(&mut input, request(1, &["api::answers", "lib::passes"])).await;
+            while !root.join("building").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            send(&mut input, request(2, &["lib::fails"])).await;
+            // With a one-byte pipe this can't complete until the second newline was read.
+            input.write_all(b" ").await.unwrap();
+            std::fs::write(root.join("continue"), "").unwrap();
+            let mut replies = BufReader::new(output).lines();
+            for id in 1..=2 {
+                let line = replies.next_line().await.unwrap().unwrap();
+                let reply: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["id"], id, "{reply}");
+                let result = &reply["result"];
+                let text = text_of(result);
+                assert_eq!(result["isError"], id == 2, "{text}");
+                assert!(
+                    text.contains("built in ") && text.contains("; ran in "),
+                    "{text}"
+                );
+                if id == 1 {
+                    assert!(text.contains("`api::answers`: passed"), "{text}");
+                    assert!(text.contains("`lib::passes`: passed"), "{text}");
+                    let build = together.typical_millis().expect("one combined build");
+                    assert!(build > 0 && !text.contains("built in 0.0 s;"), "{text}");
+                } else {
+                    assert!(
+                        text.contains("for this task's build and reused its result"),
+                        "{text}"
+                    );
+                    assert!(text.contains("`lib::fails`: failed"), "{text}");
+                    assert!(text.contains("8 of 10 runs left"), "{text}");
+                    assert_eq!(lib.typical_millis(), None, "{text}");
+                    assert_eq!(api.typical_millis(), None, "{text}");
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(180), async {
+            tokio::join!(serve_on(reader, writer, server), client)
+        })
+        .await
+        .expect("the build and both calls finish");
+        result.unwrap();
+    }
+
     /// Issue #1768: the tests a model names run and the answer says how each went: a Rust test
     /// by its full name with the folder's test command and an exact filter, a tests/NAME.rs
     /// file as its target, and a Node.js test file with node --test. A call passes only when
@@ -3919,6 +4517,51 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Failed: `tests::fails`."), "{text}");
+        assert!(
+            text.contains("built in ") && text.contains("; ran in "),
+            "{text}"
+        );
+
+        // Only an actual changed run, on the same base and under the same CI policy.
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            FIXTURE_LIB.replace("42\n", "40 + 2\n"),
+        )
+        .unwrap();
+        let runs = TaskRuns::in_folder(target.path()).unwrap();
+        runs.record_checks();
+        server = server.counting_in(runs.0.clone());
+        server.env.clear();
+        let start = offered(dir, &base, Some("cargo test"));
+        server = server.with_offers(start.clone());
+        let start = start.start().unwrap();
+        let changed = || ToolCheck::Changed(&start, None);
+        let named = call_with(&mut server, json!({"tests": ["lib::passes"]})).await;
+        assert_eq!(named["isError"], false, "{named}");
+        assert!(runs.reuse(dir, changed()).await.is_none());
+        let passed = call(&mut server, CHANGED).await;
+        assert_eq!(passed["isError"], false, "{passed}");
+        let reused = runs.reuse(dir, changed()).await.unwrap();
+        assert!(
+            reused.passed && reused.output.contains("`tests::passes`"),
+            "{reused:?}"
+        );
+        let ci = ToolCheck::Changed(&start, Some(PullRequestCi::default()));
+        assert!(runs.reuse(dir, ci).await.is_none());
+        let moved = Start {
+            commit: "another",
+            ..start
+        };
+        assert!(
+            runs.reuse(dir, ToolCheck::Changed(&moved, None))
+                .await
+                .is_none()
+        );
+        server.offers.changed_ci = true;
+        let deferred = call(&mut server, CHANGED).await;
+        assert!(text_of(&deferred).contains("left to CI:"), "{deferred}");
+        let ci = ToolCheck::Changed(&start, Some(PullRequestCi::default()));
+        assert!(runs.reuse(dir, ci).await.is_none());
     }
 
     /// Runs git with `args` in `dir`, as a test's author, and what it printed.
@@ -3942,6 +4585,66 @@ mod tests {
         git_at(dir, &["add", "-A"]);
         git_at(dir, &["commit", "-q", "-m", "start"]);
         git_at(dir, &["rev-parse", "HEAD"])
+    }
+
+    pub(crate) fn step_tool(
+        dir: &Path,
+        home: &Path,
+        commands: BTreeMap<String, String>,
+    ) -> (TaskRuns, Checks) {
+        let base = committed(dir);
+        let runs = TaskRuns::in_folder(home).unwrap();
+        runs.record_checks();
+        let server = Checks::new(dir.to_owned(), commands)
+            .counting_in(runs.0.clone())
+            .with_offers(offered(dir, &base, None));
+        (runs, server)
+    }
+
+    #[tokio::test]
+    async fn a_check_in_a_package_is_not_reused_after_a_workspace_edit() {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let package = repo.path().join("package");
+        write_files(repo.path(), &[("package/file", "a"), ("shared", "b")]);
+        committed(repo.path());
+        let runs = TaskRuns::in_folder(home.path()).unwrap();
+        runs.record_checks();
+        let mut server = checks(&package).counting_in(runs.0.clone());
+        assert_eq!(call(&mut server, "test").await["isError"], false);
+        let check = || ToolCheck::Command("test", &server.checks["test"]);
+        assert!(runs.reuse(&package, check()).await.is_some());
+        std::fs::write(repo.path().join("shared"), "c").unwrap();
+        assert!(runs.reuse(&package, check()).await.is_none());
+    }
+
+    /// Cargo aliases outside the checkout stand in for two versions of the test runner, so
+    /// the test needs no cargo-nextest: Cargo, rustc and the checkout stay the same.
+    #[tokio::test]
+    async fn another_nextest_changes_the_fingerprint_of_only_the_checks_that_run_it() {
+        let outside = tempfile::tempdir().unwrap();
+        let repo = outside.path().join("repo");
+        write_files(&repo, &[("file", "a")]);
+        committed(&repo);
+        let snapshots = async |runner: &str| {
+            let alias = format!("[alias]\nnextest = \"{runner}\"\n");
+            write_files(outside.path(), &[(".cargo/config.toml", &alias)]);
+            let of = async |command| {
+                ToolCheck::Command("test", command)
+                    .snapshot(outside.path(), &repo)
+                    .await
+            };
+            (of("cargo nextest run").await, of("cargo test").await)
+        };
+        let (nextest, test) = snapshots("fmt").await;
+        assert!(nextest.is_some() && test.is_some());
+        assert_eq!(snapshots("fmt").await, (nextest.clone(), test.clone()));
+        let (other_nextest, same_test) = snapshots("clippy").await;
+        assert!(other_nextest.is_some());
+        assert_ne!(other_nextest, nextest);
+        assert_eq!(same_test, test);
+        // A runner that can't say its version is never taken for the same one.
+        assert_eq!(snapshots("no-such-runner").await, (None, test));
     }
 
     /// Issue #2790: a worker gives the tool of a task whose work goes to a pull request whose CI

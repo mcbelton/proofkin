@@ -1,5 +1,5 @@
 //! Evidence about delegated work that doesn't rest on the model's word: the checks
-//! the worker's runtime ran after the model finished (owner-defined commands such
+//! the worker's runtime ran or verified on the final tree (owner-defined commands such
 //! as `cargo test`, with their exit codes and output), the git commit it made, or
 //! a team member's approval. Every record is signed with the producing agent's
 //! identity key, so the requester, and anyone it later shares a run report with,
@@ -18,6 +18,7 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
+use crate::changed_tests::{BUILDING, RUNNING, build_argv};
 use crate::check_cost::Meter;
 use crate::check_slots::{CheckSlots, SlotWait};
 use crate::factory::routing::Fallback;
@@ -41,6 +42,9 @@ pub(crate) const WORKER_CHECK_GUIDANCE: &str = concat!(
     "lockfiles) to make this worker's checks pass, unless the task or the review thread asks ",
     "for it. If a check can't run on this worker, say so.",
 );
+pub(crate) const DOCS_ONLY_GUIDANCE: &str = "Exception for plan steps and pull request rounds: if your edits since the last passing \
+     check touch only documentation (`docs/**` or `*.md`), don't run tests or claims again. \
+     The runtime's checks and CI cover the rest.";
 
 pub fn sha256_hex(data: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(data))
@@ -101,8 +105,31 @@ const CI_DECIDES: &str = ", so the pull request's CI decides";
 /// Why a check that timed out doesn't count against the change (#2790).
 const TIMED_OUT_TO_CI: &str = "it timed out on this worker after the model finished, and the \
                                pull request's CI runs the folder's tests, so that CI decides";
+pub(crate) const CLAIMS_BUILD_TO_CI: &str =
+    "the claims' tests didn't build in time on this worker; CI decides";
+
+const REUSED: &str = "reused the checks tool's run at ";
 
 impl CheckResult {
+    /// Keep provenance in the signed output, not a new wire field which an older verifier
+    /// would discard. Keep the command, exit code, elapsed time, cost and output intact.
+    pub(crate) fn reused(mut self, at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.output = format!(
+            "{REUSED}{} UTC on this tree\n{}",
+            at.format("%H:%M:%S"),
+            self.output
+        );
+        self
+    }
+
+    pub(crate) fn reuse_note(&self) -> Option<&str> {
+        let line = self.output.lines().next()?;
+        let time = line
+            .strip_prefix(REUSED)?
+            .strip_suffix(" UTC on this tree")?;
+        (self.passed && chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").is_ok()).then_some(line)
+    }
+
     pub(crate) fn blocks(&self, defer_to_ci: bool) -> bool {
         !(self.passed || defer_to_ci && (self.fails_without_change || self.timed_out_to_ci))
     }
@@ -124,6 +151,26 @@ impl CheckResult {
     /// ([`CheckResult::timed_out_for_ci`]).
     pub fn deferred(&self) -> bool {
         self.fails_anyway() || self.timed_out_for_ci()
+    }
+
+    fn claims_timeout_phase(&self) -> Option<&str> {
+        if self.name != crate::pulls::CLAIMS_CHECK || !claims_runs_tests(&self.command) {
+            return None;
+        }
+        let timeout = self.timeout_message()?;
+        timeout.split_once("s ").map(|(_, part)| part)
+    }
+
+    fn claims_timeout(&self) -> Option<&'static str> {
+        match self.claims_timeout_phase()? {
+            BUILDING => Some("timed out building the tests"),
+            RUNNING => Some("timed out running the tests"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn claims_build_timeout(&self) -> bool {
+        self.claims_timeout_phase() == Some(BUILDING)
     }
 
     /// Leaves check changed to the pull request's CI when it timed out (#2790), on a step whose
@@ -165,11 +212,15 @@ impl CheckResult {
 
     /// "exit 1 in 1230.3s".
     pub fn outcome(&self) -> String {
+        let reused = self
+            .reuse_note()
+            .map(|note| format!("passed ({note}), "))
+            .unwrap_or_default();
         format!(
-            "{} in {:.1}s",
+            "{reused}{} in {:.1}s",
             self.exit_code
                 .map(|code| format!("exit {code}"))
-                .unwrap_or_else(|| "no exit code".into()),
+                .unwrap_or_else(|| self.claims_timeout().unwrap_or("no exit code").into()),
             self.millis as f64 / 1000.0
         )
     }
@@ -179,6 +230,9 @@ impl CheckResult {
     /// to that CI. None for other checks.
     pub fn warning(&self, deferred: bool) -> Option<String> {
         if self.timed_out_for_ci() {
+            if self.claims_build_timeout() {
+                return Some(CLAIMS_BUILD_TO_CI.to_owned());
+            }
             return Some(TIMED_OUT_TO_CI.to_owned());
         }
         let ci = if deferred { CI_DECIDES } else { "" };
@@ -201,28 +255,31 @@ impl CheckResult {
         )
     }
 
+    /// The worker's one-line timeout, without the separate claims timing measurements.
+    fn timeout_message(&self) -> Option<&str> {
+        let output = self.output.trim();
+        if self.passed || self.exit_code.is_some() || output.contains('\n') {
+            return None;
+        }
+        let rest = output.strip_prefix("timed out after ")?;
+        let seconds = rest.split_once(' ').map_or(rest, |(secs, _)| secs);
+        seconds.strip_suffix('s')?.parse::<u64>().ok()?;
+        Some(
+            output
+                .split_once("; claims build: ")
+                .map_or(output, |(msg, _)| msg),
+        )
+    }
+
     /// A check the machine couldn't finish, not a check that found a problem in the work.
     pub(crate) fn stop_reason(&self) -> Option<String> {
         if self.passed {
             return None;
         }
-        let output = self.output.trim();
-        // "timed out after 776s", or with the part that timed out after it on the same line,
-        // such as check changed's "timed out after 776s running the tests".
-        if self.exit_code.is_none()
-            && output
-                .strip_prefix("timed out after ")
-                .filter(|rest| !rest.contains('\n'))
-                .and_then(|rest| {
-                    rest.split_once(' ')
-                        .map_or(rest, |(secs, _)| secs)
-                        .strip_suffix('s')
-                })
-                .is_some_and(|secs| secs.parse::<u64>().is_ok())
-        {
-            return Some(format!("check {} {output}", self.name));
+        if let Some(timeout) = self.timeout_message() {
+            return Some(format!("check {} {timeout}", self.name));
         }
-        let output = output.to_ascii_lowercase();
+        let output = self.output.trim().to_ascii_lowercase();
         let why = if [
             "no space left on device",
             "not enough space on the disk",
@@ -427,9 +484,8 @@ pub struct Evidence {
     pub attempts: u32,
     #[serde(default)]
     pub checks: Vec<CheckResult>,
-    /// Checks its requester left to the pull request's CI, which the worker didn't run (see
-    /// [`crate::llm::LlmTask::left_to_ci`]); absent when there were none, so other records
-    /// sign as before.
+    /// Checks left to the pull request's CI without running their tests, including claims
+    /// whose build timed out. Absent when there were none, so other records sign as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
     /// Checks the worker didn't run because the step's change touches none of their files
@@ -622,6 +678,20 @@ impl Evidence {
         self.checks.iter().all(|c| c.passed)
     }
 
+    /// Keep the signed build attempt as well as naming the check whose tests never ran.
+    pub(crate) fn record_step_checks(&mut self, checks: Vec<CheckResult>, mut left: Vec<String>) {
+        for check in &checks {
+            if check.timed_out_for_ci()
+                && check.claims_build_timeout()
+                && !left.contains(&check.name)
+            {
+                left.push(check.name.clone());
+            }
+        }
+        self.checks = checks;
+        self.left_to_ci = left;
+    }
+
     /// Markdown summary appended to a task's output.
     pub fn summary(&self) -> String {
         self.summary_deferring(false)
@@ -640,11 +710,13 @@ impl Evidence {
             );
             for c in &self.checks {
                 text += &format!(
-                    "- {} `{}`: {} ({}, {:.1}s){}\n",
+                    "- {} `{}`: {}{} ({}, {:.1}s){}\n",
                     c.mark(),
                     c.name,
                     if c.passed {
                         "passed"
+                    } else if let Some(timeout) = c.claims_timeout() {
+                        timeout
                     } else if c.timed_out_to_ci {
                         "timed out"
                     } else if c.fails_without_change {
@@ -652,6 +724,9 @@ impl Evidence {
                     } else {
                         "FAILED"
                     },
+                    c.reuse_note()
+                        .map(|note| format!(" ({note})"))
+                        .unwrap_or_default(),
                     c.exit_code
                         .map(|code| format!("exit {code}"))
                         .unwrap_or_else(|| "no exit code".into()),
@@ -1090,7 +1165,18 @@ async fn run_check_with_output(
             let home = slots.ok().map(|slots| slots.home.as_path());
             // What antivirus uses while it runs, for the profile whose folder it runs in.
             let watch = crate::work_folders::antivirus::Watch::begin(home, dir).await;
-            let check = run_check_command(name, command, dir, timeout, keep, options);
+            let check = async {
+                if name == crate::pulls::CLAIMS_CHECK
+                    && options.program.is_none()
+                    && claims_runs_tests(command)
+                    && dir.join("Cargo.toml").is_file()
+                {
+                    return Box::pin(run_claims(command, dir, timeout, keep, options)).await;
+                }
+                run_check_command(name, command, dir, timeout, keep, options)
+                    .await
+                    .0
+            };
             let (result, overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
@@ -1102,9 +1188,7 @@ async fn run_check_with_output(
                     .await;
             }
             let waited = slot.and_then(|slot| slot.waited);
-            history
-                .record(result.millis, result.exit_code.is_some(), overrun)
-                .await;
+            history.record_result(&result, overrun).await;
             (result, waited)
         }
         Err(e) => (
@@ -1121,6 +1205,115 @@ async fn run_check_with_output(
     }
 }
 
+/// Only prebuild for the Rust evidence harness, not an arbitrary owner command called
+/// `claims`, an id check or a gate matching saved results.
+fn claims_runs_tests(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    matches!(words.next(), Some("python" | "python3" | "py"))
+        && words.next().is_some_and(|script| {
+            script.replace('\\', "/").trim_start_matches("./") == "scripts/evidence.py"
+        })
+        && words.all(|arg| matches!(arg, "--no-gates" | "--cargo-test"))
+}
+
+/// Keep one slot and one history entry, but give the build and the original claims
+/// command a full limit each. Cargo still checks freshness when the harness runs.
+async fn run_claims(
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    keep: fn(&str) -> String,
+    options: &CheckOptions,
+) -> CheckResult {
+    let name = crate::pulls::CLAIMS_CHECK;
+    let inherited = |key: &str| {
+        let mut value = std::env::var_os(key);
+        removed_from_checks(|removed| {
+            if removed.eq_ignore_ascii_case(key) {
+                value = None;
+            }
+        });
+        value
+    };
+    let cargo = inherited("PROOFKIN_CARGO")
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cargo".to_owned());
+    let mut build = CheckOptions {
+        program: Some(build_argv(&[cargo, "test".into(), "--locked".into()], &[])),
+        env: options.env.clone(),
+        live: options.live.clone(),
+        ..Default::default()
+    };
+    // Match scripts/evidence.py: a running Windows agent may hold the debug exe open.
+    if cfg!(windows) && inherited("CARGO_TARGET_DIR").is_none() {
+        let target = dir.join("target");
+        build.env.push((
+            "CARGO_TARGET_DIR".into(),
+            target.join("evidence/cargo-target").display().to_string(),
+        ));
+        if inherited("CARGO_BUILD_BUILD_DIR").is_none() {
+            build
+                .env
+                .push(("CARGO_BUILD_BUILD_DIR".into(), target.display().to_string()));
+        }
+    }
+    let (built, timed_out) = run_check_command(name, command, dir, timeout, keep, &build).await;
+    let build_ms = built.millis;
+    let (mut result, timed_out, part) = if built.passed {
+        let (mut ran, timed_out) =
+            run_check_command(name, command, dir, timeout, keep, options).await;
+        ran.millis += build_ms;
+        // A partial measurement cannot qualify the whole check for the quick lane.
+        ran.cost = built.cost.zip(ran.cost).map(|(build, run)| CheckCost {
+            peak_memory: build
+                .peak_memory
+                .zip(run.peak_memory)
+                .map(|(a, b)| a.max(b)),
+            cpu_millis: build
+                .cpu_millis
+                .zip(run.cpu_millis)
+                .map(|(a, b)| a.saturating_add(b)),
+        });
+        (ran, timed_out, RUNNING)
+    } else {
+        (built, timed_out, BUILDING)
+    };
+    let run_ms = result.millis - build_ms;
+    let times = format!("claims build: {build_ms}ms; tests: {run_ms}ms");
+    if timed_out {
+        result.output += &format!(" {part}; {times}");
+    } else {
+        result.output = format!("{times}\n{}", result.output);
+    }
+    result
+}
+
+tokio::task_local! {
+    /// The provider and the MCP transport can add variables (including the server's
+    /// queue settings). Don't give those to a check on behalf of the worker.
+    pub(crate) static TOOL_EXTRAS: Vec<std::ffi::OsString>;
+}
+
+pub(crate) fn removed_from_checks(mut remove: impl FnMut(&std::ffi::OsStr)) {
+    for var in INHERITED_CREDENTIAL_VARS {
+        remove(var.as_ref());
+    }
+    let _ = TOOL_EXTRAS.try_with(|extras| {
+        for key in extras {
+            remove(key);
+        }
+    });
+}
+
+pub(crate) fn check_environment(cmd: &mut Command) {
+    removed_from_checks(|key| {
+        cmd.env_remove(key);
+    });
+}
+
+/// Return whether our deadline expired separately: process output must not be able to
+/// turn a failed build into a timeout left to CI.
 async fn run_check_command(
     name: &str,
     command: &str,
@@ -1128,7 +1321,7 @@ async fn run_check_command(
     timeout: Duration,
     keep: fn(&str) -> String,
     options: &CheckOptions,
-) -> CheckResult {
+) -> (CheckResult, bool) {
     let started = Instant::now();
     let mut cmd = match &options.program {
         Some(argv) => program(argv),
@@ -1139,14 +1332,13 @@ async fn run_check_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for var in INHERITED_CREDENTIAL_VARS {
-        cmd.env_remove(var);
-    }
+    check_environment(&mut cmd);
     for (key, value) in &options.env {
         cmd.env(key, value);
     }
     let live = options.live.as_ref();
     let mut cost = None;
+    let mut timed_out = false;
     let (exit_code, output) = match Running::start(&mut cmd) {
         Err(e) => (None, format!("could not start the check: {e}")),
         Ok(mut running) => {
@@ -1189,6 +1381,7 @@ async fn run_check_command(
                 Err(_) => {
                     running.stop().await;
                     cost = running.finish();
+                    timed_out = true;
                     (None, format!("timed out after {}s", timeout.as_secs()))
                 }
             }
@@ -1203,7 +1396,7 @@ async fn run_check_command(
         keep,
     );
     result.cost = cost;
-    result
+    (result, timed_out)
 }
 
 /// Reads `stream` to its end into `into`, sending its whole lines to `live` as they come, and
@@ -1248,6 +1441,11 @@ fn check_result(
     keep: fn(&str) -> String,
 ) -> CheckResult {
     // Redact before clipping; do not let a secret cut in half slip through.
+    let mut output = keep(&crate::redact::redact(output).0);
+    // A command's own output isn't a provenance note.
+    if output.starts_with(REUSED) {
+        output.insert(0, ' ');
+    }
     CheckResult {
         name: name.to_owned(),
         command: crate::redact::redact(command).0,
@@ -1256,7 +1454,7 @@ fn check_result(
         fails_without_change: false,
         timed_out_to_ci: false,
         millis,
-        output: keep(&crate::redact::redact(output).0),
+        output,
         cost: None,
     }
 }
@@ -2337,7 +2535,10 @@ mod tests {
     #[test]
     fn signed_evidence_verifies_and_detects_tampering() {
         let key = SecretKey::generate();
-        let signed = record(&key).sign("all good", &key);
+        let mut evidence = record(&key);
+        let check = evidence.checks.remove(0);
+        evidence.checks.push(check.reused(chrono::Utc::now()));
+        let signed = evidence.sign("all good", &key);
         signed.verify(&key.public(), "all good").unwrap();
         signed.verify_self("all good").unwrap();
 
@@ -2345,6 +2546,11 @@ mod tests {
         let json = serde_json::to_string(&signed).unwrap();
         let back: Evidence = serde_json::from_str(&json).unwrap();
         back.verify(&key.public(), "all good").unwrap();
+        let note = back.checks[0].reuse_note().unwrap();
+        assert!(back.summary().contains(note));
+        let mut fresh = back.clone();
+        fresh.checks[0].output = "ok".into();
+        assert!(fresh.verify_self("all good").is_err(), "reuse is signed");
 
         assert!(
             signed.verify(&key.public(), "all good!").is_err(),

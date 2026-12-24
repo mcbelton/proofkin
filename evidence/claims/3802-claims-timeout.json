@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "QUICK-CHECKS-3797",
+      "area": "checks",
+      "claim": "A light check starts with every slot held when the median of five finished runs is under the cutoff, or three have CPU below it and peak memory below 1 GiB, including slotted runs. A quick overrun still makes the next run wait (#3797).",
+      "tests": [
+        "lib::check_slots::fmt_with_one_slow_run_starts_while_builds_hold_every_slot",
+        "lib::check_slots::light_slotted_runs_make_a_check_quick_even_with_a_slow_median",
+        "lib::check_slots::a_check_with_a_slow_run_in_its_last_five_waits",
+        "lib::check_slots::an_overrunning_quick_check_makes_the_next_run_wait"
+      ]
+    },
+    {
+      "id": "TOOL-CHECKS-3798",
+      "area": "checks",
+      "claim": "A step records reuse of its own tool's passing checks only for matching inputs and the same checkout before, after and at verification. Neither named tests nor a selection left to CI count as a changed run for reuse (#3798).",
+      "tests": [
+        "lib::agent::tasks::a_step_reuses_fmt_and_clippy_only_on_the_tree_the_tool_checked",
+        "lib::checks_mcp::a_check_in_a_package_is_not_reused_after_a_workspace_edit",
+        "lib::checks_mcp::check_changed_runs_through_the_tool_on_the_workspace_as_it_is_now",
+        "lib::checks_mcp::the_model_runs_the_steps_checks_while_it_works_a_few_times",
+        "lib::evidence::signed_evidence_verifies_and_detects_tampering"
+      ]
+    },
+    {
+      "id": "TOOL-BUILD-3800",
+      "area": "checks",
+      "claim": "The tool builds named targets together, reports build and run times separately, and shares a successful build with a call received during it. Reviews are guided to check once after editing; docs-only edits after a pass need no model rerun (#3800).",
+      "tests": [
+        "lib::checks_mcp::a_call_during_a_multi_target_build_waits_and_reuses_it",
+        "lib::checks_mcp::the_tool_lists_check_changed_and_named_test_runs_where_the_folder_can_run_them"
+      ]
+    },
+    {
+      "id": "CLAIMS-TIMEOUT-3802",
+      "area": "checks",
+      "claim": "The claims check builds its test binaries with a separate time limit. A build timeout skips the base comparison and leaves the tests to pull request CI where it runs them, never counting a local pass. A timeout running the tests after a successful build still compares with the starting commit (#3802).",
+      "tests": [
+        "lib::agent::pull_rounds::a_claims_build_timeout_leaves_the_tests_to_ci_without_running_the_base",
+        "lib::agent::pull_rounds::a_claims_test_timeout_after_building_still_runs_the_base"
+      ]
+    }
+  ]
+}

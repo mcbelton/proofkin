@@ -1,9 +1,9 @@
 # Check time and timeouts
 
-Issue [#2004](https://github.com/mcbelton/proofkin/issues/2004). After a step's model
-finishes, the runtime on its member runs the step's checks, and it runs them again after each
-later attempt. On a busy machine that takes a while: `changed` alone can take 7 minutes, and
-fmt and clippy 3 more. On 2026-12-10 a review with `timeout=60m` whose model finished its
+Issue [#2004](https://github.com/mcbelton/proofkin/issues/2004). After each model attempt,
+the runtime on its member runs the step's checks or [reuses a verified pass on the same
+tree](#a-check-the-model-already-ran). On a busy machine that takes a while: `changed` alone
+can take 7 minutes, and fmt and clippy 3 more. On 2026-12-10 a review with `timeout=60m` whose model finished its
 first attempt in about 45 minutes was cancelled at the hour while the runtime ran its checks:
 its finished work was thrown away, its plan failed, and a plan waiting for it waited for a
 person. So the time the runtime's checks take counts apart from a step's `timeout=`, as the
@@ -19,7 +19,8 @@ model:
   [plan conventions](plan-conventions.md) add), such as fmt, clippy and changed, after each
   attempt's model;
 - a failed check run again on the commit the step started from, to see whether it fails
-  without the change;
+  without the change (not a claims check whose build timed out,
+  [below](#the-claims-checks-build-and-tests));
 - the wait for a check slot on the member's machine, or for its memory, disk space or
   processors, before a check starts;
 - a pull request step's round: its checks after its model. In a round that merges its base
@@ -45,8 +46,9 @@ have worked an hour, 80 minutes after it started.
 ## Their own limits
 
 The time the checks take counts apart with no limit of the timeout's, unlike merge time:
-each check keeps its own limit on its member (30 minutes a run for a step's checks), and a
-check that runs out of time stops the task without using an attempt. So a step whose model
+each check keeps its own limit on its member (30 minutes a run for a step's checks; the claims
+check's build and its tests get 30 minutes each, [below](#the-claims-checks-build-and-tests)),
+and a check that runs out of time stops the task without using an attempt. So a step whose model
 finishes within its `timeout=` isn't cancelled while its checks run, however long they take.
 Like a wait in a queue, a wait for a check slot or for the machine's resources has no limit.
 The boss counts them apart too when it estimates how long a step should take, to place it
@@ -94,6 +96,42 @@ of time: *timed out after 1800s building the tests* or *timed out after 776s run
 tests*. Either is a `changed` timeout, left to the pull request's CI as above; a build error
 still fails the check.
 
+## The claims check's build and tests
+
+Issue [#3802](https://github.com/mcbelton/proofkin/issues/3802). The claims check
+(`python scripts/evidence.py --no-gates`, or with `--cargo-test`) builds the claims' test
+binaries first, as `changed` does: one `cargo test --locked --no-run` in the folder, then
+the original command. The build and the tests each get their own limit
+(30 minutes for a step's checks), so a slow build no longer uses up the time the tests need.
+Before, one limit covered both, and a claims check that ran out of time while building then
+ran the same slow build again on the base commit and learned nothing: 60 minutes of a
+126-minute review. This applies to the claims check as the runtime and the `run_check` tool
+run it, on a folder with a `Cargo.toml`; a command of another kind that an owner calls
+`claims` runs as before. Cargo still checks freshness when the original command runs, so the
+test runner can use the built binaries.
+
+The result says which part ran out of time, in the card, the run report and the Proof:
+*timed out building the tests* or *timed out running the tests*. Its output includes the
+two times (`claims build: 412000ms; tests: 38000ms`), which the [tool's report](#what-run_check-reports)
+and the run's timings read, and the check's time is their sum.
+
+- **A build that times out doesn't run the base.** Building the starting commit wouldn't
+  tell us whether a test failed. Where a step allows timeouts to go to a pull
+  request whose CI runs the folder's tests, the check says *the claims' tests didn't build in
+  time on this worker; CI decides* (⚠️), the step doesn't fail on it, and its record lists
+  `claims` as left to the pull request's CI, with the build attempt kept in its signed
+  evidence. The pull request step then signs the merged head's CI, which decides the step's
+  claims, as for a [`changed` that times out](#when-changed-would-take-too-long). A review
+  round's comment says so too. Without that CI, or in a CI-fix round, the timeout still
+  blocks the attempt, with no base run.
+- **Tests that time out after a successful build, or that fail, still run the base**, as
+  [before](evidence-driven-development.md#checks-that-fail-without-the-change): that shows
+  whether the change made a test hang or fail. A build that fails with an error (an exit code)
+  is a failure the change may have caused, so it compares with the base too.
+
+A claims check is never [reused](#a-check-the-model-already-ran) from the tool's earlier run:
+it runs again after the model, on the final tree.
+
 ## A timeout while its checks run
 
 A member that doesn't say it runs a step's checks, only its words show it (*running check
@@ -111,3 +149,129 @@ while its model works fails as before.
 
 A restart of the boss while the step runs again starts its clock over, as for any step, with
 the timeout the plan gives it.
+
+## Quick checks
+
+Issue [#3797](https://github.com/mcbelton/proofkin/issues/3797). A check that is light skips
+the machine's queue for check slots and starts at once. Before, fmt, which needs about 14 s of
+CPU and 0.5 GB, waited 12.7 and 20.7 minutes in two steps behind builds that held every slot,
+because one run of 31 s on a loaded machine ended its quick lane for its next five runs. The
+rule measured how busy the machine was, not how heavy the check is. Now a check counts as
+quick by its own typical cost.
+
+The workers and the `run_check` tool keep, for each check name and command, the last five runs
+on the machine (`check-slots/durations.json`). A check is quick when it has five runs, all
+finished and none an overrun, and **either**:
+
+- **the median of the five runs' times is under `quick_secs`** (30 seconds; that is, at least
+  three of the five), or
+- **its CPU time (`cpu_millis` in the cost the check records) is under `quick_secs` and its
+  peak memory is under 1 GiB**, in the same way, for at least three of the five.
+
+So one slow run on a busy machine no longer takes a light check out of the quick lane: fmt
+runs of 14, 23, 18, 25 and 45 s stay quick. A check whose median is over 30 s, and whose cost
+isn't light, still waits for a slot. A run with no measurement of its CPU or memory never
+counts as light by cost. Runs that took a slot count too, so a check can qualify by cost
+even if it has always waited behind builds.
+
+An overrun still counts: a quick check still running after 60 seconds is recorded as slow
+right away, so its next run takes a slot, and the check stays out of the quick lane until five
+later runs have pushed that one out of its history. Set `PROOFKIN_CHECK_SLOTS_QUICK_SECS` in a
+worker's environment to change the 30-second cutoff, for both rules; `0` makes every check
+take a slot ([check slots](accounts-and-profiles.md)).
+
+A check that waits for a slot says how long it waited, as before: the card says *waiting for
+a check slot on this machine (3 checks running)* while it waits, and a `run_check` result says
+how long the wait was, apart from the time the command ran. A quick check shows no wait.
+
+## What `run_check` reports
+
+Issue [#3800](https://github.com/mcbelton/proofkin/issues/3800). In 23 sessions of the office
+workers, a model's turns took 15% of the time and its `run_check` calls 80%: a call that named
+a few tests took 10 to 30 minutes, nearly all of it building, and a review that checked one
+call at a time waited for each build in turn. The tool now shows where the time goes and
+builds once.
+
+- **Build and run time, apart.** Each result says *built in 16 min; ran in 21 s*, with the
+  number of runs (*tests passed (2 runs, ...)*). The build is the time of the test binaries'
+  build (`cargo test --no-run`) or of a build-only check such as clippy; the run is the time
+  of the tests. The time a call waited for a check slot (*waited 4.2 s for a check slot on
+  this machine*) or for another call's build is shown apart, and in neither time. A check
+  whose output doesn't say how long its build took shows its whole time as the run.
+- **One build for the tests a call names.** A call that names Rust tests from several targets
+  builds all those targets in one `cargo test --no-run`, so Cargo builds them in parallel,
+  then lists and runs each target's tests. Its tool description tells the model to name every
+  test in one call, after its last edit, rather than one call per target.
+- **Overlapping calls share a successful test build.** The tool handles calls in order.
+  When it reads another request during a build in the same workspace, it reports the wait:
+  *waited 38.2 s for this task's build and reused its result*. With the same Cargo command,
+  it prebuilds only missing targets. It still lists and runs the requested tests, and Cargo
+  checks freshness. A failed build isn't reused.
+- **Review steps check once.** This repository's plan conventions
+  (`.proofkin/plan-conventions.md`, see [plan conventions](plan-conventions.md)) tell the
+  drafter to put this in every review
+  step's prompt: make all edits first, then check once, with one `run_check` call naming the
+  claims' tests and the tests of the files the review changed, across all targets. A review
+  doesn't run again the tests that earlier steps' checks passed on files it didn't change:
+  the runtime checks the final tree after it, and the pull request's CI runs the whole suite.
+- **Documentation only since a pass.** The worker's prompts and the tool tell the model in
+  both plan steps and pull request rounds not to run tests or claims again if it has edited
+  only `docs/**` or `*.md` since the last passing check. This changes what the model asks
+  for, not which checks the runtime or CI requires.
+
+The runtime records separate times when Cargo reports the split or the
+[claims runner](#the-claims-checks-build-and-tests) measures it.
+
+## A check the model already ran
+
+Issue [#3798](https://github.com/mcbelton/proofkin/issues/3798). A model runs its checks with
+`run_check` on purpose, to fix a failure in the same session. The runtime then ran the same
+checks on the same tree again: a review's last edit at minute 6, clippy (742.7 s) and fmt by
+the tool on that tree, then fmt, clippy and `changed` again by the runtime. Reviews spent a
+median of 7.5 minutes (p90 22.5) in the runtime's checks over 10 days. The tool is Proofkin's
+own process, which the worker starts outside the model's sandbox and which runs the check
+commands as the runtime does, so its passing result on a tree is as good as the runtime's on
+that tree, as long as the tree is the same and didn't change while the check ran.
+
+For a model step's checks (`verify=`) after its model, the runtime reuses a passing result of
+the task's own tool when **all** of these hold:
+
+- The tool kept a record of the run in a file in Proofkin's home, which the model's sandbox
+  can't write, for the task: the model's own report is never evidence.
+- The run passed (exit code 0), finished, wasn't left to CI and didn't fail without the
+  change.
+- The tool fingerprinted the workspace before the check started and again when it ended, and
+  the two match. The fingerprint covers the checkout's commit and index entries and the
+  contents of tracked and non-ignored untracked files, including sibling packages. It reads
+  the files themselves, not cached contents or file dates. A link, a submodule, a special
+  file or an unreadable input means the check runs again.
+- Right before the runtime would run the check, it fingerprints the workspace again, and it
+  is the same. It also has to be the same check command, the same environment the check
+  inherits (including `PATH`, flags and overrides, so a toolchain another `rustup` proxy
+  selects counts), the same `cargo-nextest` version for a check that runs it, the same
+  Proofkin version and the same folder. A check that ran before can change the tree, such as
+  `deps` updating `Cargo.lock`, so the runtime looks again before each check.
+
+Anything else runs as before: a failed run, a different tree, a check the tool didn't run.
+Not reused, ever:
+
+- tests the model named, the claims check, the claims gate and `perf`;
+- a built-in check other than `changed`. `changed` is reused only when the tool ran `changed`
+  itself from the same starting commit with the same CI policy and all its selected tests
+  passed. An empty selection, a subset or tests left to CI don't qualify.
+
+The record and the card say so, with the time of the tool's run: *clippy: passed (reused the
+checks tool's run at 14:02:11 UTC on this tree)*, in the run report, the step's result and the
+Proof. The note is the first line of the check's signed output, so the signed evidence says it
+too; the check keeps its command, exit code, time and output from the tool's run. The time it
+took is already in the model's session, so the step's timings don't count it again as a check
+after the model. A pull request's own rounds, which have no tool record, run their checks as
+before.
+
+Set `PROOFKIN_REUSE_TOOL_CHECKS=0` in the worker's environment to turn this off: every check
+runs again after the model.
+
+The evidence is as strong, because a reused result still counts only for the identical tree:
+hashed before and after its run, and again after the model; the same command and environment;
+run by Proofkin's worker outside the sandbox, not reported by the model. A tree that changed
+after the tool's run, or during it, makes the runtime run the check again.

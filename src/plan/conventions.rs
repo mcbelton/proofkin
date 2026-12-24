@@ -2851,8 +2851,8 @@ mod tests {
     }
 
     /// This repository's own plan conventions (issue #1394): steps on #devboxes, checks in
-    /// CI, `verify=fmt,clippy` on each step, waits on overlapping work, and only the tests a
-    /// step adds or changes.
+    /// CI, `verify=fmt,clippy` on each step, waits on overlapping work, and only the tests an
+    /// implementation step adds or changes.
     #[test]
     fn this_repositorys_plan_conventions_read_as_its_owner_plans() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2864,7 +2864,10 @@ mod tests {
         assert_eq!(read.verify, ["fmt", "clippy"]);
         assert!(read.wait_on_overlap);
         assert!(
-            read.text.contains("only the tests it adds or changes"),
+            read.text.contains(
+                "Implementation steps run only the tests they add or change, by name, never the \
+                 whole suite."
+            ),
             "{}",
             read.text
         );

@@ -205,10 +205,9 @@ pub(super) struct CheckBaseline<'a> {
     pub(super) pull_request_ci: bool,
     /// The step's or round's pull request's CI runs the folder's tests ([`ci_runs_tests`]).
     pub(super) tests_in_ci: bool,
-    /// A check changed that times out is left to that CI too, with `tests_in_ci`: a step's
-    /// requester asks for it ([`crate::llm::LlmTask::timeouts_to_ci`]), and a review round
-    /// does it (#3365). The check then doesn't block the step or round (see
-    /// [`crate::evidence::CheckResult::leave_timeout_to_ci`]).
+    /// With `tests_in_ci`, leave a changed timeout or a claims build timeout to CI.
+    /// A step's requester asks for it ([`crate::llm::LlmTask::timeouts_to_ci`]), and a
+    /// review round does it (#3365, #3802).
     pub(super) timeouts_to_ci: bool,
     pub(super) comparisons: &'a mut CheckComparisons,
     /// In a CI fix's round: the checks of the tests CI's log names, and why they plainly fail
@@ -223,6 +222,16 @@ pub(super) struct CheckBaseline<'a> {
 }
 
 impl CheckBaseline<'_> {
+    /// A second build can't tell us whether the change broke a test. Don't consult or
+    /// populate the per-task comparison cache either: a later attempt may reach the tests.
+    pub(super) fn needs_comparison(&self, result: &mut CheckResult) -> bool {
+        if !result.claims_build_timeout() {
+            return true;
+        }
+        result.timed_out_to_ci = self.defer_to_ci && self.tests_in_ci && self.timeouts_to_ci;
+        false
+    }
+
     pub(super) async fn compare(
         &mut self,
         worktrees_dir: &Path,
@@ -4022,6 +4031,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             Some(rules) => format!("{guidance} {rules}"),
             None => guidance,
         };
+        // Said before the external content of the round's prompt, which nothing of ours follows.
+        let docs_only = crate::evidence::DOCS_ONLY_GUIDANCE;
+        let guidance = format!("{guidance}\n{docs_only}");
         let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
@@ -4034,6 +4046,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(note) = &merge_note {
                     ask += &format!(" {note}");
                 }
+                ask += &format!("\n\n{docs_only}");
                 let prompt = crate::evidence::merge_prompt(&ask, &named);
                 (
                     prompt,
@@ -4801,17 +4814,22 @@ fn kept_for_next_try(here: Option<&PullAsks>, why: &str, files: Option<usize>) -
 /// request's CI (#3365, see [`CheckResult::timed_out_for_ci`]): "`changed` timed out on this
 /// worker; CI decides." None if none was.
 fn timed_out_note(results: &[CheckResult]) -> Option<String> {
-    let names: Vec<String> = results
+    let (builds, others): (Vec<_>, Vec<_>) = results
         .iter()
         .filter(|r| r.timed_out_for_ci())
-        .map(|r| r.name.clone())
-        .collect();
-    (!names.is_empty()).then(|| {
-        format!(
+        .partition(|r| r.claims_build_timeout());
+    let mut notes = Vec::new();
+    if !builds.is_empty() {
+        notes.push(format!("{}.", crate::evidence::CLAIMS_BUILD_TO_CI));
+    }
+    if !others.is_empty() {
+        let names: Vec<_> = others.iter().map(|r| r.name.clone()).collect();
+        notes.push(format!(
             "{} timed out on this worker; CI decides.",
             conflicts_named(&names)
-        )
-    })
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 #[cfg(test)]
@@ -6359,6 +6377,176 @@ mod tests {
     const HANG: &str = r#"std::fs::write("started", "").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(600));"#;
 
+    /// Run the real claims command on a one-test crate. Only the changed checkout hangs,
+    /// either in its build script or in the test; the starting commit passes.
+    async fn claims_timeout(build: bool) -> (CheckResult, Vec<String>, CheckComparisons) {
+        let repo = crate::worktree::tests::repo().await;
+        let dir = repo.path();
+        for folder in ["scripts", "evidence", "src"] {
+            std::fs::create_dir(dir.join(folder)).unwrap();
+        }
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"claims_timeout\"\nversion = \"0.1.0\"\n[workspace]\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 3\n[[package]]\nname = \"claims_timeout\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "#[test]\nfn smoke() {}\n"),
+            (
+                "scripts/evidence.py",
+                include_str!("../../scripts/evidence.py"),
+            ),
+            (
+                "evidence/claims.json",
+                r#"{"claims":[{"id":"T","area":"a","claim":"Smoke","tests":["lib::smoke"]}]}"#,
+            ),
+        ] {
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        crate::worktree::tests::commit_all(dir, &dir.join("hooks"), "passing claims").await;
+        let (base, prefix) = Worktree::check_base(dir).await.unwrap();
+        let (file, function) = if build {
+            ("build.rs", "fn main()")
+        } else {
+            ("src/lib.rs", "#[test]\nfn smoke()")
+        };
+        std::fs::write(dir.join(file), format!("{function} {{ {HANG} }}")).unwrap();
+
+        let mut share = ci_share(&["claims"]);
+        share.path = dir.to_owned();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let command = format!("{python} scripts/evidence.py --no-gates --cargo-test");
+        let name = "claims".to_owned();
+        share.checks.insert(name.clone(), command.clone());
+        let (agent, _events) = crate::agent::Agent::bind(crate::agent::tests::local_peer("w1"))
+            .await
+            .unwrap();
+        let mut comparisons = CheckComparisons::default();
+        let timeout = Duration::from_secs(60);
+        let requester = SecretKey::generate().public();
+        let checks = [(&name, Some(&command))];
+        let check = agent.inner.run_task_checks(
+            &requester,
+            1,
+            dir,
+            &checks,
+            (1, 1),
+            timeout,
+            None,
+            Some(CheckBaseline {
+                share: &share,
+                start: Some((&base, &prefix)),
+                defer_to_ci: true,
+                pull_request_ci: true,
+                tests_in_ci: ci_runs_tests(&share, dir, &[]),
+                timeouts_to_ci: true,
+                comparisons: &mut comparisons,
+                caused: None,
+                limit_from_history: false,
+                message: None,
+            }),
+        );
+        let (mut results, notes) = {
+            tokio::pin!(check);
+            tokio::select! {
+                done = &mut check => panic!("claims ended before the sleep: {done:?}"),
+                () = async {
+                    while !dir.join("started").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {
+                    tokio::time::pause();
+                    tokio::time::advance(timeout).await;
+                    tokio::time::resume();
+                    check.await
+                }
+            }
+        };
+        agent.shutdown().await;
+        (results.remove(0), notes, comparisons)
+    }
+
+    #[tokio::test]
+    async fn a_claims_build_timeout_leaves_the_tests_to_ci_without_running_the_base() {
+        if check_slots::private_home().await.is_none() {
+            return;
+        }
+        let (result, notes, mut comparisons) = claims_timeout(true).await;
+        assert!(comparisons.is_empty() && notes.is_empty(), "{notes:?}");
+        assert!(!result.passed && !result.fails_without_change);
+        assert!(result.timed_out_for_ci() && !result.blocks(true));
+        assert_eq!(
+            result.stop_reason().as_deref(),
+            Some("check claims timed out after 60s building the tests")
+        );
+        let line = result.line(true);
+        assert!(line.contains("timed out building the tests"), "{line}");
+        assert!(
+            line.contains("the claims' tests didn't build in time on this worker; CI decides"),
+            "{line}"
+        );
+        assert_eq!(
+            crate::llm::timing::check_split(&result.output, result.millis),
+            Some((result.millis, 0))
+        );
+        let key = SecretKey::generate();
+        let mut record = Evidence::new(EvidenceKind::Task, "w1", key.public(), key.public(), 1);
+        record.record_step_checks(vec![result.clone()], Vec::new());
+        assert_eq!(record.left_to_ci, ["claims"]);
+        assert!(!record.checks_passed());
+        let summary = record.summary_deferring(true);
+        assert!(
+            summary.contains("timed out building the tests"),
+            "{summary}"
+        );
+        let signed = record.sign(&summary, &key);
+        signed.verify_self(&summary).unwrap();
+        assert_eq!(
+            timed_out_note(&signed.checks).as_deref(),
+            Some("the claims' tests didn't build in time on this worker; CI decides.")
+        );
+
+        let share = ci_share(&[]);
+        let mut strict = result;
+        let baseline = CheckBaseline {
+            share: &share,
+            start: None,
+            defer_to_ci: true,
+            pull_request_ci: false,
+            tests_in_ci: false,
+            timeouts_to_ci: true,
+            comparisons: &mut comparisons,
+            caused: None,
+            limit_from_history: false,
+            message: None,
+        };
+        assert!(!baseline.needs_comparison(&mut strict));
+        assert!(strict.blocks(true), "no CI runs these tests");
+        strict.exit_code = Some(1);
+        assert!(baseline.needs_comparison(&mut strict), "a build failure");
+    }
+
+    #[tokio::test]
+    async fn a_claims_test_timeout_after_building_still_runs_the_base() {
+        if check_slots::private_home().await.is_none() {
+            return;
+        }
+        let (result, notes, comparisons) = claims_timeout(false).await;
+        assert_eq!(comparisons.len(), 1);
+        assert_eq!(notes, ["claims passes on this worker without the change"]);
+        assert!(result.blocks(true) && !result.deferred(), "{result:?}");
+        assert_eq!(
+            result.stop_reason().as_deref(),
+            Some("check claims timed out after 60s running the tests")
+        );
+        assert!(result.line(true).contains("timed out running the tests"));
+        let (build, run) = crate::llm::timing::check_split(&result.output, result.millis).unwrap();
+        assert!(build > 0 && run > 0, "{result:?}");
+    }
+
     /// A review round on `PRRT_1` whose only check is `changed`, running the test it added.
     async fn changed_round(body: &'static str, ci: &[&str]) -> Result<VerifiedPullTask> {
         let repo = crate::worktree::tests::repo().await;
@@ -7474,6 +7662,10 @@ mod tests {
             panic!("one model run: {seen:?}");
         };
         assert!(!prompt.contains(crate::checks_mcp::TOOL), "{prompt}");
+        assert!(
+            prompt.contains(crate::evidence::DOCS_ONLY_GUIDANCE),
+            "{prompt}"
+        );
         drop(wt);
         fx.agent.shutdown().await;
     }

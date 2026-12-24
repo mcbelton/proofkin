@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TOOL-CHECKS-NEXTEST-3798",
+      "area": "checks",
+      "claim": "The fingerprint for reusing the checks tool's passing run includes the cargo-nextest version for a check that runs it: another version, or one that can't be read, makes the runtime run the check again (#3798).",
+      "tests": [
+        "lib::checks_mcp::another_nextest_changes_the_fingerprint_of_only_the_checks_that_run_it"
+      ]
+    }
+  ]
+}

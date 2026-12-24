@@ -8,6 +8,7 @@ use iroh::EndpointId;
 use tokio::sync::oneshot;
 
 use super::approvals::{ApprovalAsk, CHANGES_ASKED};
+use super::check_run::StepChecks;
 use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests, suite_millis};
 use super::quota::{QuotaReached, StepKey};
 use super::slots::WaitKind;
@@ -15,9 +16,9 @@ use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspac
 use crate::audit::{AuditEntry, Outcome, QuestionFailure};
 use crate::authorship;
 use crate::evidence::{
-    CHECK_TIMEOUT, CheckComparisons, CheckProgress, CheckResult, Evidence, EvidenceKind, GitCommit,
-    MAX_ATTEMPTS, WORKER_CHECK_GUIDANCE, retry_prompt_with_ci, run_built_in_reporting,
-    run_check_reporting, sha256_hex,
+    CHECK_TIMEOUT, CheckComparisons, CheckProgress, CheckResult, DOCS_ONLY_GUIDANCE, Evidence,
+    EvidenceKind, GitCommit, MAX_ATTEMPTS, WORKER_CHECK_GUIDANCE, retry_prompt_with_ci,
+    run_built_in_reporting, sha256_hex,
 };
 use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
@@ -1275,7 +1276,7 @@ impl Inner {
     ) -> (Vec<CheckResult>, Vec<String>) {
         let mut perf = Vec::new();
         self.run_task_checks_with(
-            id, task_id, workspace, checks, attempt, timeout, lock, baseline, &mut perf,
+            id, task_id, workspace, checks, attempt, timeout, lock, baseline, &mut perf, None,
         )
         .await
     }
@@ -1294,8 +1295,14 @@ impl Inner {
         lock: Option<&str>,
         mut baseline: Option<CheckBaseline<'_>>,
         perf: &mut Vec<crate::perf::PerfReport>,
+        runs: Option<&crate::checks_mcp::TaskRuns>,
     ) -> (Vec<CheckResult>, Vec<String>) {
         perf.clear();
+        let verify = StepChecks {
+            runs,
+            dir: workspace,
+            timeout,
+        };
         let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
         let mut notes = Vec::new();
@@ -1390,11 +1397,7 @@ impl Inner {
                     perf.push(measured);
                     result
                 }
-                Some(command) => {
-                    run_check_reporting(name, command, workspace, timeout, report)
-                        .await
-                        .0
-                }
+                Some(command) => verify.command(name, command, report).await,
                 None if is_deps(name) => {
                     crate::evidence::refresh_cargo_lock(workspace, lock, timeout, report).await
                 }
@@ -1421,8 +1424,7 @@ impl Inner {
                             suite_millis: suite_millis(b.share),
                         }
                     });
-                    let mut result =
-                        crate::changed_tests::run(workspace, start, ci, timeout, &[], report).await;
+                    let mut result = verify.changed(start, ci, report).await;
                     // There, one that times out doesn't fail the step either: that CI decides.
                     if let Some(b) = baseline.as_ref() {
                         changed_timeout(&mut result, b.tests_in_ci, b.timeouts_to_ci);
@@ -1463,8 +1465,11 @@ impl Inner {
             if !result.passed
                 && name.as_str() != crate::perf::CHECK
                 && let (Some(command), Some(baseline)) = (command, baseline.as_mut())
+                && baseline.needs_comparison(&mut result)
             {
-                if let Some(previous) = results.iter().find(|r| r.name == result.name && !r.passed)
+                if let Some(previous) = results
+                    .iter()
+                    .find(|r| r.name == result.name && !r.passed && !r.claims_build_timeout())
                 {
                     result.fails_without_change = previous.fails_without_change;
                 } else {
@@ -1482,6 +1487,14 @@ impl Inner {
                 "failed"
             } else {
                 "failed, left to pull request CI"
+            };
+            let how = match result.reuse_note() {
+                Some(note) => {
+                    let status = format!("{how} ({note})");
+                    checking(format!("{name}: {status}"));
+                    status
+                }
+                None => how.to_owned(),
             };
             self.log_event(
                 id,
@@ -1661,8 +1674,8 @@ impl Inner {
         } else {
             None
         };
-        // The model may run those checks itself while it works; they run again after it,
-        // and only those runs count (see crate::checks_mcp). With full access, it may also run
+        // The model may run those checks itself while it works. Only a verified pass on
+        // this tree counts (see crate::checks_mcp). With full access, it may also run
         // check changed on its work as it is, and tests it names: outside its sandbox, as the
         // checks after it run, so the tests that need loopback run too (#1768).
         let commands: Vec<(String, String)> = checks
@@ -1726,9 +1739,9 @@ impl Inner {
                 manifests.as_deref(),
                 &offers,
             )?;
-            task_runs
-                .insert(crate::checks_mcp::TaskRuns::new()?)
-                .count_in(&mut server)?;
+            let runs = task_runs.insert(crate::checks_mcp::TaskRuns::new()?);
+            runs.count_in(&mut server)?;
+            runs.record_checks();
             // A server that fails to start gives the model no tool: its prompt doesn't promise
             // one, and its progress and result say why.
             if let Some(why) = crate::checks_mcp::probe(&server).await {
@@ -1912,7 +1925,8 @@ impl Inner {
             };
             crate::boundary::guard(&format!(
                 "The worker runs these checks after you finish: {}.
-{WORKER_CHECK_GUIDANCE}{tool}{join}
+{WORKER_CHECK_GUIDANCE}{tool}
+{DOCS_ONLY_GUIDANCE}{join}
 
 Your task:
 {own}",
@@ -2498,6 +2512,7 @@ Your task:
                     lock.as_deref(),
                     Some(baseline),
                     &mut perf_reports,
+                    task_runs.as_ref(),
                 )
                 .await;
             // Check deps may have updated Cargo.lock after the split: a check that touches it
@@ -2540,6 +2555,7 @@ Your task:
                             lock.as_deref(),
                             Some(baseline),
                             &mut Vec::new(),
+                            task_runs.as_ref(),
                         )
                         .await;
                     checked.extend(more);
@@ -2753,9 +2769,8 @@ Your task:
             .partition(|used| !used.labels.is_empty());
         evidence.context.extend(labeled);
         evidence.attempts = used;
-        evidence.checks = results;
+        evidence.record_step_checks(results, left_to_ci);
         evidence.perf = perf_reports;
-        evidence.left_to_ci = left_to_ci;
         evidence.not_affected = not_affected;
         evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
@@ -3215,6 +3230,104 @@ fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_step_reuses_fmt_and_clippy_only_on_the_tree_the_tool_checked() {
+        use crate::checks_mcp::tests::{call, step_tool};
+
+        // The ignored log counts actual executions without itself changing that tree.
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        std::fs::write(dir.join(".gitignore"), "/calls\n").unwrap();
+        std::fs::write(dir.join("tracked"), "work").unwrap();
+        let commands = BTreeMap::from([
+            ("fmt".to_owned(), "echo fmt >> calls".to_owned()),
+            ("clippy".to_owned(), "echo clippy >> calls".to_owned()),
+        ]);
+        let mut offered = commands.clone();
+        let writes = "echo edited >> tracked";
+        offered.insert("writes".to_owned(), writes.to_owned());
+        let (runs, mut tool) = step_tool(dir, home.path(), offered);
+        std::fs::write(dir.join("new file"), "new").unwrap();
+        for name in commands.keys() {
+            assert_eq!(call(&mut tool, name).await["isError"], false);
+        }
+        let (agent, _events) = Agent::bind(crate::agent::tests::local_peer("worker"))
+            .await
+            .unwrap();
+        let checks: Vec<_> = commands.iter().map(|(n, c)| (n, Some(c))).collect();
+        let id = agent.id();
+        let (results, _) = agent
+            .inner
+            .run_task_checks_with(
+                &id,
+                1,
+                dir,
+                &checks,
+                (1, 1),
+                CHECK_TIMEOUT,
+                None,
+                None,
+                &mut Vec::new(),
+                Some(&runs),
+            )
+            .await;
+        agent.shutdown().await;
+        assert_eq!(results.len(), 2);
+        let calls = || {
+            std::fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(calls(), 2);
+        let key = iroh::SecretKey::generate();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "worker", key.public(), id, 1);
+        evidence.checks = results;
+        let summary = evidence.summary();
+        let record = evidence.sign(&summary, &key);
+        record.verify_self(&summary).unwrap();
+        for check in &record.checks {
+            assert!(
+                summary.contains(&format!(
+                    "`{}`: passed (reused the checks tool's run at ",
+                    check.name
+                )),
+                "{summary}"
+            );
+            assert!(check.line(false).contains(" UTC on this tree"));
+        }
+        let verify = StepChecks {
+            runs: Some(&runs),
+            dir,
+            timeout: CHECK_TIMEOUT,
+        };
+        for (file, name) in [("tracked", "fmt"), ("new file", "clippy")] {
+            let path = dir.join(file);
+            let old = std::fs::read(&path).unwrap();
+            std::fs::write(&path, vec![b'x'; old.len()]).unwrap();
+            let fresh = verify.command(name, &commands[name], |_| {}).await;
+            assert!(fresh.passed && fresh.reuse_note().is_none());
+            std::fs::write(&path, old).unwrap();
+        }
+        assert_eq!(calls(), 4);
+        // Neither endpoint is enough by itself: try first with the post-check
+        // contents, then restore the pre-check contents and verify again.
+        assert_eq!(call(&mut tool, "writes").await["isError"], false);
+        let fresh = verify.command("writes", writes, |_| {}).await;
+        assert!(fresh.passed && fresh.reuse_note().is_none());
+        let tracked = std::fs::read_to_string(dir.join("tracked")).unwrap();
+        assert_eq!(tracked.matches("edited").count(), 2);
+        std::fs::write(dir.join("tracked"), "work").unwrap();
+        let fresh = verify.command("writes", writes, |_| {}).await;
+        assert!(fresh.passed && fresh.reuse_note().is_none());
+        assert!(
+            std::fs::read_to_string(dir.join("tracked"))
+                .unwrap()
+                .contains("edited")
+        );
+    }
 
     /// Issue #2974: a fan-in's result names only the checks that ran on its joined work. A
     /// `changed` that passed by leaving its whole selection to the pull request's CI ran no
