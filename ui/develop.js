@@ -68,7 +68,7 @@ const developState = {
   cancelling: false,
   // A plan request's check, by request id: its result, or its error.
   checks: new Map(),
-  // An issue's state on GitHub, by "owner/repo#N": true (open), false (closed) or null (asking).
+  // An issue's title and state on GitHub, by "owner/repo#N", or null while asking.
   issues: new Map(),
   // The feed's messages as drawn: their keys, and what each was drawn from.
   drawn: new Map(),
@@ -363,8 +363,8 @@ function developResult(text) {
   return { repo: string("repo"), number: number("number"), url: string("url"), title: string("title"), plan: number("plan") };
 }
 
-/** What a session made: the issues it filed and the plans it ran, from its tool calls (its
- * own, acting on its own, and the changes the owner approved), each once. */
+/** For agents that don't send `made`: the issues filed and plans run in the loaded
+ * messages' tool calls, each once. */
 function developMade(messages) {
   const issues = new Map();
   const plans = new Map();
@@ -734,7 +734,7 @@ async function developEarlier(session, button) {
     const oldest = session.messages[0].at;
     session.messages = [...page.messages.filter((m) => m.at < oldest), ...session.messages];
     session.next = page.next;
-    renderDevelopMade();
+    if (session.made === undefined) renderDevelopMade();
     renderDevelopFeed();
     if (focus) {
       const first = $("#develop-feed").querySelectorAll(".develop-msg")[before];
@@ -1457,21 +1457,21 @@ function developWatchBody(session, form) {
 /** Chips for the issues the session filed (to GitHub, with their state) and the plans it ran
  * (to their card in Tasks, with their status). */
 function renderDevelopMade() {
-  const made = developMade(developState.open?.messages?.map(developFullMessage));
-  const box = $("#develop-made");
-  box.hidden = !made.issues.length && !made.plans.length;
-  const issues = made.issues.map((issue) => {
+  const issueChip = (issue) => {
     const key = `${issue.repo ?? ""}#${issue.number}`;
     if (!developState.issues.has(key) && issue.repo) developIssueState(issue.repo, issue.number);
-    const open = developState.issues.get(key);
+    const summary = developState.issues.get(key);
+    const open = summary?.open;
+    const title = issue.title || summary?.title;
     const words = open === true ? "open" : open === false ? "closed" : "";
-    const label = `Issue #${issue.number}${issue.title ? `, ${issue.title}` : ""}, on GitHub`;
+    const label = `Issue #${issue.number}${title ? `, ${title}` : ""}, on GitHub`;
+    const url = issue.url ?? (issue.repo ? `https://github.com/${issue.repo}/issues/${issue.number}` : null);
     return el("li", { class: "develop-chip" },
-      issue.url ? externalLink(issue.url, `#${issue.number}`, label) : el("span", { text: `#${issue.number}` }),
-      issue.title ? el("span", { class: "develop-chip-title", text: issue.title }) : null,
+      url ? externalLink(url, `#${issue.number}`, label) : el("span", { text: `#${issue.number}` }),
+      title ? el("span", { class: "develop-chip-title", text: title }) : null,
       words ? el("span", { class: `badge ${open ? "ok" : "neutral"}`, text: words }) : null);
-  });
-  const plans = made.plans.map(({ plan }) => {
+  };
+  const planChip = ({ plan }) => {
     const status = developPlanStatus(plan, state.tasks);
     const gone = status === "gone";
     const steps = gone ? [] : state.tasks.filter((t) => t.plan === plan);
@@ -1483,8 +1483,20 @@ function renderDevelopMade() {
       gone ? el("span", { class: "muted small", text: "cleared from Tasks" }) : statusNode(status),
       // Its steps rolled up in words, shown, not only on hover: "1 running · 1 done".
       gone ? null : el("span", { class: "muted small", text: statusRollUp(steps.map(statusOfTask))?.text ?? "" }));
-  });
-  $("#develop-made-list").replaceChildren(...issues, ...plans);
+  };
+  const session = developState.open;
+  const chips = [];
+  if (session?.made !== undefined) {
+    for (const item of session.made) {
+      if (item.kind === "issue") chips.push(issueChip(item));
+      if (item.kind === "plan") chips.push(planChip(item));
+    }
+  } else {
+    const made = developMade(session?.messages?.map(developFullMessage));
+    chips.push(...made.issues.map(issueChip), ...made.plans.map(planChip));
+  }
+  $("#develop-made").hidden = !chips.length;
+  $("#develop-made-list").replaceChildren(...chips);
 }
 
 /** Asks GitHub (through the tracker) whether issue `number` is open, once a page. */
@@ -1494,7 +1506,7 @@ async function developIssueState(repo, number) {
   try {
     const res = await api(`/api/tracker/issues/${number}?repo=${encodeURIComponent(repo)}`);
     if (!res.issue) return;
-    developState.issues.set(key, Boolean(res.issue.open));
+    developState.issues.set(key, { open: res.issue.open, title: res.issue.title });
     renderDevelopMade();
   } catch {
     // Its state stays unsaid.
@@ -1573,7 +1585,7 @@ async function developToggleMessage(session, row, button) {
   if (details.get(row.at) !== detail) return;
   detail.open = !detail.open;
   const focus = document.activeElement === button;
-  renderDevelopMade();
+  if (developState.open?.made === undefined) renderDevelopMade();
   renderDevelopFeed();
   if (focus) $(`#develop-message-${row.at}`)?.focus();
 }

@@ -86,6 +86,16 @@ The pane above the text box has:
   open session it is saved at once and applies from the lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
+  It comes from the session itself, not from its loaded messages, so it shows as soon as
+  the session opens, without **Show message**, and counts the same plans and issues as
+  **Follow-through**. The server keeps the session's `made` list, oldest first, as it
+  files issues with `file_issue` and starts plans. These include `run_plan`, plans kept
+  with `run_plan_after` once they start, release plans and resumed runs. For older
+  sessions the server rebuilds the list from stored tool results and the runs saved
+  in **Follow-through**, which include plans that started later. `GET /api/develop/sessions/{id}`
+  sends it as `made` on every page of messages, as an array of `{"kind":"plan","plan":N}`
+  and `{"kind":"issue","repo":"owner/repo","number":N}` entries. You don't need to load
+  earlier pages or open individual messages.
 - **Suggest an agent for this work**, once you've described the work in a message: your
   Factory's agent that fits it, by the factory's reuse rules (#3046), comes as a card in the
   conversation, with its release and what it covers, and **Use…** (which asks first, then
@@ -424,8 +434,9 @@ themes).
 
 A lead wakes on what it made, without polling and without you asking: a session follows
 the plans it ran (and runs resumed from them), their steps and the pull requests they
-open, the issues it filed, and the issues its runs are tracked on. What happens to them
-comes through the agent's own event flow:
+open, the issues it filed, and the issues its runs are tracked on. The counts match
+**What it made**: an existing issue used to track a run still wakes the lead but doesn't
+count as an issue it filed. What happens to them comes through the agent's own event flow:
 
 - a pull request opened, its CI failed or passed, or a maintenance round (conflicts,
   review threads) finished;
@@ -452,7 +463,8 @@ lead's answer; it counts in the day's turns like any turn.
 **Pause follow-through** stops the wakes for that session and drops what waits;
 **Resume follow-through** takes it up again. What waits, and when the lead last woke, is
 kept in the session's file, so it wakes after a restart. A session follows at most 50
-runs and 100 issues, the oldest let go first. A session at its message limit pauses its
+runs and 100 issues, the oldest let go first. The counts and chips still include earlier
+work that no longer wakes the lead. A session at its message limit pauses its
 follow-through, and the activity feed says so.
 
 The Follow-through group follows [docs/ux-guidelines.md](ux-guidelines.md) like the

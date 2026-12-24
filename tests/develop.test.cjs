@@ -1163,7 +1163,9 @@ async function keptCases() {
   const started = { role: "event", at_ms: 700, text: "", events: [{
     kind: "plan_started", text: "The plan you kept with run_plan_after started as plan 41 (run r41): issue acme/api#5 closed as completed.", at_ms: 690,
   }] };
-  D.developShow(view({ id: "k1", messages: [...kept, started] }));
+  D.developShow(view({ id: "k1", messages: [...kept, started], made: [{ kind: "plan", plan: 41 }] }));
+  assert.ok(!$("#develop-made").hidden);
+  assert.match($("#develop-made-list").textContent, /^Plan 41/, "the plan run_plan_after started");
   const plan41 = tasksCard("plan-41");
   await fire(show(), "click");
   assert.equal(document.activeElement, plan41);
@@ -1201,6 +1203,62 @@ async function mentionCases() {
   D.developShow(view({ id: "m1", messages: named, mentions_repo: "acme/web" }));
   assert.deepEqual(links(), [[issue(2325), issue(12)], [issue(2325), issue(12)]], "numbers of another repository");
   sandbox.markdownShown.chat = fake;
+}
+
+async function pagedMadeCases() {
+  const path = "/api/develop/sessions/paged";
+  const latest = owner("Ran plan 3569.", 300, { at: 20, tool_calls: 1 });
+  const messages = [latest, ...Array.from({ length: 19 }, (_, i) => lead("Working", 200 - i, { at: 19 - i }))];
+  const made = [{ kind: "issue", repo: "mcbelton/proofkin", number: 3603 }, { kind: "plan", plan: 3569 }];
+  const session = { id: "paged", limit: 20, total: 21, made, follow: { plans: 1, issues: 1 } };
+  const tracker = "/api/tracker/issues/3603?repo=mcbelton%2Fproofkin";
+  routes = {
+    [`GET ${path}?limit=20`]: () => ({ body: view({ ...session, next: "older", messages }) }),
+    [`GET ${path}?limit=20&cursor=older`]: () => ({ body: view({ ...session, next: null,
+      messages: [owner("Filed #3603.", 100, { at: 0, tool_calls: 1 })] }) }),
+    [`GET ${path}/messages/20`]: () => ({ body: { ...latest, tools: [
+      { name: "run_plan", arguments: {}, result: JSON.stringify({ plan: 3569 }) },
+    ] } }),
+    [`GET ${tracker}`]: () => ({ body: { issue: { number: 3603, title: "Restart safely", open: true } } }),
+  };
+  sandbox.state.tasks = ["running", "waiting", "done", "done", "done", "done"]
+    .map((status, id) => ({ id, plan: 3569, status }));
+  const chips = $("#develop-made-list");
+  const checkMade = () => {
+    assert.ok(!$("#develop-made").hidden);
+    assert.equal(chips.children.length, 2);
+    const [issue, plan] = chips.children;
+    assert.equal(issue.querySelector("a").textContent, "#3603");
+    assert.equal(issue.querySelector("a").getAttribute("href"), "https://github.com/mcbelton/proofkin/issues/3603");
+    assert.ok(button(plan, "Plan 3569"));
+    assert.equal(plan.querySelector(".status").textContent, "Running");
+    assert.equal(plan.children.at(-1).textContent, "1 running · 1 waiting · 4 done");
+  };
+  const from = requests.length;
+  await D.developOpen("paged");
+  checkMade();
+  assert.equal($("#develop-follow-now").textContent, "Following 1 plan and 1 issue.");
+  await tick();
+  assert.deepEqual(requests.slice(from).map((r) => r.path), [`${path}?limit=20`, tracker]);
+  assert.equal(chips.querySelector(".badge").textContent, "open");
+  assert.equal(chips.querySelector(".develop-chip-title").textContent, "Restart safely");
+  assert.equal(chips.querySelector("a").getAttribute("aria-label"), "Issue #3603, Restart safely, on GitHub (opens a new tab)");
+  await fire(button(feed, "Show earlier"), "click");
+  assert.ok($("#develop-message-0"));
+  checkMade();
+  await fire($("#develop-message-20"), "click");
+  assert.equal($("#develop-message-20").getAttribute("aria-expanded"), "true");
+  checkMade();
+
+  // Only an older agent that omits made uses the cached full message.
+  const page = view({ id: "paged", limit: 20, messages: [latest] });
+  D.developShow({ ...page, made: [] });
+  assert.ok($("#develop-made").hidden);
+  assert.equal(chips.children.length, 0);
+  D.developShow(page);
+  assert.equal(chips.children.length, 1);
+  assert.ok(button(chips, "Plan 3569"));
+  sandbox.state.tasks = [];
 }
 
 async function pageCases() {
@@ -1440,6 +1498,7 @@ async function peerCases() {
   await mentionCases();
   wiringCases();
   await modeSwitchCases();
+  await pagedMadeCases();
   await pageCases();
   console.log("ok: the Develop tab's sessions, conversation, approvals, plan editing, follow-through, what it made, the new tools' cards, the release tools' cards, the plans its lead drafts, the plans waiting to start, Show in Tasks for a kept plan, pull requests named as such and the mode switch it is in");
 })().catch((err) => {
