@@ -1,6 +1,21 @@
 {
   "claims": [
     {
+      "id": "REPO-LESSONS-3682-1",
+      "area": "pull-requests",
+      "claim": "Above 90% of its LF byte limit, the development skill gets one lessons compaction pull request with the repository's labels and reasons for each merged or dropped lesson. It waits for checks and the owner's approval even under auto. A smaller proposal that misses the 80% target says why. While open, even lessons too large for the old skill wait for fitting after merge. Declining preserves the queue; the feed names the earliest retry time and another offer needs both a new size refusal and seven days since close (#3682).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_full_skill_gets_one_compaction_then_queued_lessons_after_owner_approval",
+        "lib::repo_lessons::proposals::a_smaller_compaction_above_target_explains_the_shortfall_and_can_be_declined",
+        "lib::repo_lessons::proposals::an_open_compaction_queues_even_lessons_that_only_fit_after_it_merges",
+        "lib::repo_lessons::proposals::a_compaction_flushes_even_the_last_small_batch_of_waiting_lessons",
+        "lib::repo_lessons::proposals::only_the_development_skill_above_the_lf_margin_gets_a_compaction",
+        "lib::repo_lessons::proposals::a_reopened_compaction_is_not_duplicated_or_merged_by_the_boss",
+        "lib::repo_lessons::proposals::a_declined_compaction_needs_both_a_new_size_refusal_and_seven_days_after_close",
+        "lib::repo_lessons::compaction::a_compaction_must_save_lf_bytes_and_account_for_the_original_lessons"
+      ]
+    },
+    {
       "id": "REPO-LESSONS-3623-1",
       "area": "pull-requests",
       "claim": "When gathering and proposing development lessons, Proofkin counts UTF-8 bytes with CRLF counted as LF, including front matter, the Lessons heading and evidence. It warns above 90% of the skill limit and refuses a lesson that would exceed it (#3623).",

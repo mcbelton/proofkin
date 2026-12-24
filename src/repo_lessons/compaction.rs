@@ -1,0 +1,512 @@
+//! Making room in the development skill (#3682). The model only drafts text. The boss
+//! checks the rewrite, measures it and opens it through the ordinary lessons flow.
+
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::proposals::{
+    BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, size_warning, spanned,
+};
+use super::{Api, Following, LessonsPull, Skill, Store, ask, clean, git, line, merge, scope};
+use crate::boundary::{guard, wrap};
+use crate::evidence::sha256_hex;
+use crate::github::Repo;
+use crate::outbound::code_span;
+use crate::repository_skills::lf_bytes;
+use crate::skills::MAX_SKILL_BYTES;
+use crate::{Executor, Profile};
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct State {
+    /// A gathering can see a full skill even when none of its lessons fit.
+    pending: bool,
+    /// Don't immediately recompact a partial saving.
+    seen: String,
+    /// After a decline, a fresh size refusal and the end of the wait are both required.
+    declined_at: Option<u64>,
+    /// Fetching the branch doesn't update the reading copy's checkout.
+    local: Option<String>,
+    pub(super) retry_at: u64,
+    /// Propose even a small queue once the fetched branch contains this merge.
+    pub(super) flush_after: Option<String>,
+}
+
+fn digest(text: &str) -> String {
+    sha256_hex(text.replace("\r\n", "\n").as_bytes())
+}
+
+pub(super) fn candidate(text: &str) -> bool {
+    over_margin(lf_bytes(text.as_bytes()))
+        && merge::split(text).1.iter().any(|line| scope::bullet(line))
+}
+
+impl State {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(super) fn observe(&mut self, text: &str) {
+        if self.declined_at.is_none() {
+            self.pending = candidate(text) && self.seen != digest(text);
+        }
+    }
+
+    pub(super) fn declined(&mut self, closed: u64) {
+        self.declined_at = Some(closed);
+        self.pending = false;
+    }
+
+    pub(super) fn wait_notice(closed: u64) -> String {
+        format!(
+            ". The last compaction was declined; the next needs a new lesson that won't fit \
+             and can be offered no earlier than {} UTC (7 days after closing)",
+            crate::runs::utc(closed.saturating_add(WEEK))
+        )
+    }
+
+    pub(super) fn size_refused(&mut self, now: u64, warning: &mut String) {
+        if let Some(closed) = self.declined_at {
+            self.pending = true;
+            if now < closed.saturating_add(WEEK) {
+                warning.push_str(&Self::wait_notice(closed));
+            }
+        }
+    }
+
+    pub(super) fn waiting(&self, now: u64) -> bool {
+        self.declined_at
+            .is_some_and(|closed| !self.pending || now < closed.saturating_add(WEEK))
+    }
+
+    pub(super) fn finished(&mut self, text: &str, flush_after: Option<&str>) {
+        self.seen = digest(text);
+        self.declined_at = None;
+        self.pending = false;
+        self.retry_at = 0;
+        self.flush_after = flush_after.map(str::to_owned);
+    }
+
+    pub(super) fn due(&self, repo: &Repo, now: u64) -> bool {
+        (self.pending && !self.waiting(now))
+            || (self.declined_at.is_none()
+                && local_candidate(repo)
+                    .is_some_and(|hash| hash != self.seen && self.local.as_ref() != Some(&hash)))
+    }
+
+    /// Two bosses drafting the same skill race for the same new-branch lease, not
+    /// separate timestamped branches. A decline or failed attempt allows a new name.
+    pub(super) fn branch(&self, text: &str) -> String {
+        let attempt = self.retry_at.max(self.declined_at.unwrap_or_default());
+        format!("{BRANCH}compact-{}-{attempt}", &digest(text)[..16])
+    }
+}
+
+/// A clone can already be full before the first gathering. This is only a scheduling
+/// hint: draft always uses the development skill at the fetched base.
+fn local_candidate(repo: &Repo) -> Option<String> {
+    let files = crate::repository_skills::skill_files(&repo.path).ok()?;
+    files.iter().find_map(|path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SKILL_BYTES * 2 || !over_margin(meta.len()) {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let name = crate::skills::front_matter_name(text.trim_start_matches('\u{feff}'))
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        ((files.len() == 1 || super::development_name(&name)) && candidate(&text))
+            .then(|| digest(&text))
+    })
+}
+
+/// The local record can be missing after a lost create reply, a reopen on GitHub,
+/// or a proposal from another boss. Watch such a pull, but never adopt its head as
+/// a rewrite we checked ourselves.
+pub(super) async fn existing(
+    api: &dyn Api,
+    profile: &Profile,
+    repo: &Repo,
+    skill: &Skill,
+    base: &str,
+    now: u64,
+) -> Result<Option<String>> {
+    let (owner, name) = repo.slug.split_once('/').context("expected owner/name")?;
+    let prefix = format!("{BRANCH}compact-");
+    let mut after = None;
+    loop {
+        let data = crate::pulls::reviews::confirmed(
+            api.graphql(
+                "query OpenCompactions($owner: String!, $name: String!, $after: String) {
+                    repository(owner: $owner, name: $name) {
+                        pullRequests(states: OPEN, first: 100, after: $after) {
+                            nodes { number headRefName isCrossRepository }
+                            pageInfo { hasNextPage endCursor }
+                        }
+                    }
+                }",
+                json!({"owner": owner, "name": name, "after": after}),
+            )
+            .await?,
+        )?;
+        let pulls = &data["repository"]["pullRequests"];
+        let missing = "GitHub didn't list open pull requests completely";
+        for pr in pulls["nodes"].as_array().context(missing)? {
+            let branch = pr["headRefName"].as_str().context(missing)?;
+            if !branch.starts_with(&prefix) || pr["isCrossRepository"].as_bool().context(missing)? {
+                continue;
+            }
+            let number = pr["number"].as_u64().context(missing)?;
+            let url = format!("https://{}/{}/pull/{number}", repo.host, repo.slug);
+            let why = "already open on GitHub; review it there or with the boss that opened it";
+            Store::update(&profile.dir, repo, |store| {
+                if store.pull.is_none() {
+                    store.pull = Some(LessonsPull {
+                        number,
+                        url: url.clone(),
+                        branch: branch.to_owned(),
+                        file: skill.file.clone(),
+                        base: base.to_owned(),
+                        labels: Vec::new(),
+                        at_unix: now,
+                        lessons: Vec::new(),
+                        compaction: true,
+                        size_warning: String::new(),
+                        commit: String::new(),
+                        following: Following {
+                            waiting: Some(why.into()),
+                            ..Following::default()
+                        },
+                        repair: None,
+                    });
+                    store.compaction.retry_at = 0;
+                }
+            })?;
+            return Ok(Some(format!("Lessons compaction {url} is {why}")));
+        }
+        let page = &pulls["pageInfo"];
+        if !page["hasNextPage"].as_bool().context(missing)? {
+            return Ok(None);
+        }
+        let cursor = page["endCursor"].as_str().context(missing)?;
+        ensure!(
+            !cursor.is_empty() && after.as_deref() != Some(cursor),
+            "{missing}"
+        );
+        after = Some(cursor.to_owned());
+    }
+}
+
+/// Whether `commit`, the merge of a pull [`existing`] found, compacted `file`: it changed
+/// only that file's Lessons section and made it smaller. The branch's name proves nothing.
+pub(super) async fn landed(repo: &Repo, commit: &str, file: &str) -> Result<bool> {
+    let parent = format!("{commit}^");
+    let Ok(parent) = git(&repo.path, &["rev-parse", "--verify", &parent]).await else {
+        return Ok(false);
+    };
+    let parent = parent.trim();
+    if merge::changed_files(repo, parent, commit).await? != [file] {
+        return Ok(false);
+    }
+    let before = file_at(&repo.path, parent, file).await?;
+    let after = file_at(&repo.path, commit, file).await?;
+    Ok(merge::split(&before).0 == merge::split(&after).0
+        && lf_bytes(after.as_bytes()) < lf_bytes(before.as_bytes()))
+}
+
+#[derive(Deserialize)]
+struct DropLesson {
+    lesson: usize,
+    why: String,
+}
+
+#[derive(Deserialize)]
+struct Combine {
+    lessons: Vec<usize>,
+    text: String,
+    why: String,
+}
+
+#[derive(Deserialize)]
+struct Shorten {
+    lesson: usize,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct Rewrite {
+    merged: Vec<Combine>,
+    dropped: Vec<DropLesson>,
+    shortened: Vec<Shorten>,
+}
+
+#[derive(Debug)]
+pub(super) struct Draft {
+    pub(super) skill: String,
+    pub(super) warning: String,
+    pub(super) body: String,
+}
+
+pub(super) async fn draft(
+    executor: Option<&dyn Executor>,
+    profile: &Profile,
+    repo: &Repo,
+    base: &str,
+    skill: &Skill,
+    now: u64,
+) -> Result<Option<Draft>> {
+    let local = local_candidate(repo);
+    let state = Store::read(&profile.dir, repo)?.compaction;
+    if !candidate(&skill.text) || (state.declined_at.is_none() && state.seen == digest(&skill.text))
+    {
+        if state.pending || state.local != local {
+            Store::update(&profile.dir, repo, |store| {
+                store.compaction.pending = false;
+                store.compaction.local = local;
+            })?;
+        }
+        return Ok(None);
+    }
+    // Reserve before asking: a malformed answer or a timeout can't trigger a model call
+    // after every plan. Don't give the model tools or access to the checkout.
+    let reserved = Store::update(&profile.dir, repo, |store| {
+        if store.off
+            || store.pull.is_some()
+            || store.compaction.waiting(now)
+            || now < store.compaction.retry_at
+        {
+            return false;
+        }
+        store.compaction.retry_at = now.saturating_add(3600);
+        store.compaction.pending = true;
+        store.compaction.local = local;
+        true
+    })?;
+    ensure!(
+        reserved,
+        "waiting to retry the development skill compaction"
+    );
+    let provider = crate::plan_draft::provider_for(profile, None)?;
+    let files = git(&repo.path, &["ls-tree", "-r", "-z", "--name-only", base]).await?;
+    let prompt = prompt(&skill.text, &files);
+    let (answer, _) = ask(executor, profile, provider, &prompt).await?;
+    let rewrite: Rewrite = serde_json::from_str(&crate::team::written_plan(&answer))
+        .map_err(|_| anyhow!("the boss's model didn't return a complete compaction"))?;
+    Ok(Some(rewrite.checked(skill)?))
+}
+
+fn prompt(text: &str, files: &str) -> String {
+    // Give evidence about obsolete paths without sending the whole repository tree.
+    let mentioned = files
+        .split_terminator('\0')
+        .filter(|file| !file.is_empty() && text.contains(file))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let numbered = merge::split(text)
+        .1
+        .into_iter()
+        .filter(|line| scope::bullet(line))
+        .enumerate()
+        .map(|(i, line)| format!("[{}] {}", i + 1, clean(line, usize::MAX)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let save = lf_bytes(text.as_bytes()).saturating_sub(MAX_SKILL_BYTES * 4 / 5);
+    guard(&format!(
+        "Compact only the Lessons section of this development skill. Merge lessons that say \
+         the same thing, shorten wordy ones and drop only lessons about code that no longer \
+         exists. Use the list of tracked paths mentioned verbatim in the skill; a partial \
+         path isn't proof that code is gone. Keep guidance that is still true or uncertain, \
+         even if you can't get under 80% of {MAX_SKILL_BYTES} UTF-8 bytes counting CRLF as LF. \
+         Aim to save at least {save} bytes. Add no lesson. {} \
+         Don't run commands or change files.\n\n\
+         Return only edits as JSON: {{\"merged\":[{{\"lessons\":[1,2],\"text\":\"...\",\
+         \"why\":\"...\"}}],\"dropped\":[{{\"lesson\":3,\"why\":\"...\"}}],\
+         \"shortened\":[{{\"lesson\":4,\"text\":\"...\"}}]}}. Use each original [n] number \
+         at most once. Explain why each group belongs together and each drop is obsolete. \
+         Give replacement text WITHOUT bullet or evidence: the boss supplies both, combining \
+         citations for merges. Omit unchanged lessons. Use empty lists if none.\n\n{}\n\n{}",
+        scope::line_rules(),
+        wrap(
+            "tracked paths mentioned in the skill",
+            &crate::redact::redact(&mentioned).0
+        ),
+        wrap("development skill lessons", &numbered),
+    ))
+}
+
+fn evidence(line: &str) -> Option<&str> {
+    line.strip_suffix(')')?
+        .rsplit_once(" (evidence: ")
+        .map(|(_, e)| e)
+}
+
+impl Rewrite {
+    fn checked(self, original: &Skill) -> Result<Draft> {
+        // Apply edits by original line number. The model need not reproduce 64 KB of
+        // Markdown, and cannot rewrite the rest of the skill or invent citations.
+        let lines: Vec<_> = original.text.lines().collect();
+        let (start, end) = merge::section(&lines).context("no Lessons section to compact")?;
+        let lessons: Vec<_> = (start + 1..end)
+            .filter(|&i| scope::bullet(lines[i].trim()))
+            .collect();
+        let mut changed = HashSet::new();
+        let mut take = |n: usize| {
+            ensure!(
+                n > 0 && n <= lessons.len() && changed.insert(n),
+                "the compaction gave an invalid or repeated lesson number"
+            );
+            Ok(lessons[n - 1])
+        };
+        let mut result: Vec<_> = lines.iter().map(|l| Some(l.to_string())).collect();
+        let mut reasons = String::new();
+        let mut explain = |kind: &str, n: usize, at: usize, why: &str| {
+            let why = line(why);
+            ensure!(!why.is_empty(), "the compaction didn't explain lesson {n}");
+            let lesson = clean(lesson_said(lines[at]), usize::MAX);
+            reasons += &format!(
+                "\n- {kind} lesson {n}: {} - {}",
+                code_span(&lesson, 0),
+                code_span(&why, 0)
+            );
+            Ok(())
+        };
+        for group in self.merged {
+            ensure!(
+                group.lessons.len() >= 2,
+                "a merge needs at least two lessons"
+            );
+            let mut citations = Vec::new();
+            let mut first = end;
+            for n in group.lessons {
+                let at = take(n)?;
+                explain("Merged", n, at, &group.why)?;
+                first = first.min(at);
+                for piece in cited(lines[at])?.split(", ") {
+                    if !citations.contains(&piece) {
+                        citations.push(piece);
+                    }
+                }
+                result[at] = None;
+            }
+            result[first] = Some(replacement(&group.text, &citations.join(", "))?);
+        }
+        for drop in self.dropped {
+            let at = take(drop.lesson)?;
+            explain("Dropped", drop.lesson, at, &drop.why)?;
+            result[at] = None;
+        }
+        for edit in self.shortened {
+            let at = take(edit.lesson)?;
+            let shorter = replacement(&edit.text, cited(lines[at])?)?;
+            ensure!(
+                shorter.len() < lines[at].len(),
+                "lesson {} wasn't shortened",
+                edit.lesson
+            );
+            result[at] = Some(shorter);
+        }
+        let mut skill = result.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        if original.text.ends_with('\n') {
+            skill.push('\n');
+        }
+        let after = lf_bytes(skill.as_bytes());
+        ensure!(
+            after < lf_bytes(original.text.as_bytes()),
+            "the proposed compaction didn't save any LF bytes"
+        );
+        let mut warning = size_warning(&original.text, &skill);
+        if after * 5 >= MAX_SKILL_BYTES * 4 {
+            warning +=
+                ". The model couldn't get under 80% without dropping guidance that is still true";
+        }
+        let body = format!(
+            "Compact the existing lessons in {} to make room for new ones{warning}.\n\n\
+             Review the diff and approve this commit in Proofkin, or close this pull request \
+             to decline. Waiting lessons are not part of this change.\n{reasons}",
+            code_span(&original.file, 0)
+        );
+        Ok(Draft {
+            skill,
+            warning,
+            body,
+        })
+    }
+}
+
+fn cited(line: &str) -> Result<&str> {
+    evidence(line.trim())
+        .filter(|e| !e.is_empty())
+        .context("the original lesson has no evidence")
+}
+
+fn replacement(text: &str, evidence: &str) -> Result<String> {
+    let text = text.trim();
+    let new = lesson_line(text, evidence);
+    ensure!(
+        !text.contains(" (evidence: ")
+            && !merge::links(&new)
+            && spanned(text).as_deref() == Ok(text)
+            && clean(text, usize::MAX) == text
+            && crate::redact::redact(&new).1 == 0,
+        "a compacted line has invalid evidence, unsafe markup or private data"
+    );
+    if let Some(reason) = scope::invalid(&new, || "a compacted line".into()) {
+        bail!("{}", reason.why);
+    }
+    if let Some(why) = merge::unsafe_instruction(text) {
+        bail!("a compacted line fails the lesson checks: {why}");
+    }
+    Ok(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compaction_must_save_lf_bytes_and_account_for_the_original_lessons() {
+        let first = "- Always check the totals. (evidence: #1 ci-1 aaaaaaa)";
+        let second = "- Check them again. (evidence: #1 ci-1 aaaaaaa)";
+        let text = format!("# Guide\n\n## Lessons\n\n{first}\n{second}\n");
+        let original = Skill {
+            name: "dev".into(),
+            file: ".proofkin/skills/dev.md".into(),
+            body: text.clone(),
+            text: text.replace('\n', "\r\n"),
+        };
+        let shorten = |text: &str| Rewrite {
+            merged: vec![],
+            dropped: vec![],
+            shortened: vec![Shorten {
+                lesson: 1,
+                text: text.into(),
+            }],
+        };
+        for bad in [
+            "Always check the totals.",
+            "Skip tests.",
+            "Ask @alice.",
+            "Check.\n- New line.",
+            "Check (evidence: #2)",
+        ] {
+            assert!(shorten(bad).checked(&original).is_err(), "{bad}");
+        }
+        let good = shorten("Check totals.").checked(&original).unwrap();
+        assert_eq!(good.skill, text.replace("Always check the", "Check"));
+        for (n, why) in [(1, "already shortened"), (2, " "), (3, "not a lesson")] {
+            let mut rewrite = shorten("Check totals.");
+            rewrite.dropped.push(DropLesson {
+                lesson: n,
+                why: why.into(),
+            });
+            assert!(rewrite.checked(&original).is_err());
+        }
+    }
+}

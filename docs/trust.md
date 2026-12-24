@@ -58,6 +58,12 @@ section is the source.
   never code, tests, checks or other skill text, and pushes only to that pull request's own
   verified branch
   ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
+- **A compaction of the development skill waits for your approval**
+  ([#3682](https://github.com/mcbelton/proofkin/issues/3682)). When the skill is past 90% of its
+  limit, the boss offers a compaction as a lessons pull request that merges, shortens or drops
+  lessons and names each merged or dropped lesson with why. It needs your approval,
+  the repository's `pr_labels` and CI, as lessons do, and closing it without merging declines
+  it ([the compaction](skills.md#the-boss-offers-a-compaction-of-the-development-skill)).
 - **A peer that isn't yours repairs only after you confirm**
   ([#2889](https://github.com/mcbelton/proofkin/issues/2889),
   [#2854](https://github.com/mcbelton/proofkin/issues/2854)). The boss assigns repairs only to

@@ -2,7 +2,8 @@
 //! linked repository wait until [`PROPOSE_AT`] do, or the oldest has waited a [`WEEK`]; then
 //! one pull request on a new `proofkin/lessons-…` branch adds them to the repository's
 //! development skill, a line each with its evidence in the skill's `## Lessons` section, for
-//! its owner to review (see [`tend`]). It changes nothing else. No peer approves it:
+//! its owner to review (see [`tend_scoped`]). A skill over the margin gets a compaction
+//! first ([`compaction`]). It changes nothing else. No peer approves it:
 //! `.proofkin/**` is among the paths no peer approves
 //! ([`crate::pulls::peer_approve::DEFAULT_NEVER_APPROVE`]). The boss follows it and merges it
 //! itself once it is ready, changes only lessons and passes the lesson checks again, as the
@@ -27,6 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::compaction;
 use super::merge::{self, Following, MergeMode};
 use super::repair::{Answer, Repair, RepairAsk, RepairMode, Workers};
 use super::{
@@ -41,7 +43,7 @@ use crate::pulls::PullOutcome;
 use crate::repository_skills::lf_bytes;
 use crate::skills::MAX_SKILL_BYTES;
 use crate::worktree::Worktree;
-use crate::{Profile, Provider};
+use crate::{Executor, Profile, Provider};
 
 /// How many lessons waiting for a repository open a lessons pull request.
 pub const PROPOSE_AT: usize = 5;
@@ -86,6 +88,9 @@ pub struct LessonsPull {
     pub at_unix: u64,
     /// Its lessons, in the order of their lines.
     pub lessons: Vec<Lesson>,
+    /// A rewrite of existing lessons, not a batch from the queue. Always needs its owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compaction: bool,
     /// The size warning shown with the proposal, if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub size_warning: String,
@@ -158,6 +163,8 @@ pub struct OpenPull {
     pub branch: String,
     pub file: String,
     pub at_unix: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub compaction: bool,
     /// Why the boss doesn't merge it yet, or leaves it to its owner (#2462).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
@@ -283,7 +290,12 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
                 branch: pull.branch.clone(),
                 file: pull.file.clone(),
                 at_unix: pull.at_unix,
-                waiting: Some(following.reason() + &pull.size_warning),
+                compaction: pull.compaction,
+                waiting: Some(if pull.compaction {
+                    format!("Compaction: {}{}", following.reason(), pull.size_warning)
+                } else {
+                    following.reason() + &pull.size_warning
+                }),
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
@@ -314,7 +326,7 @@ pub fn line_of(lesson: &Lesson) -> String {
 }
 
 /// A lesson's line in the skill: its `text`, then its `evidence`.
-fn lesson_line(text: &str, evidence: &str) -> String {
+pub(super) fn lesson_line(text: &str, evidence: &str) -> String {
     format!("- {text} (evidence: {evidence})")
 }
 
@@ -620,7 +632,7 @@ pub(super) fn lesson_said(line: &str) -> &str {
 }
 
 /// Whether linked repository `repo` has its lessons on and, at `now`, a lessons pull request
-/// open or lessons due to be proposed: tending it may ask GitHub something.
+/// open, lessons due or a possible compaction: tending it may ask GitHub something.
 fn pending(profile: &Profile, repo: &Repo, now: u64) -> bool {
     scheduled(profile, repo, now).is_ok_and(|(pull, draft)| pull.is_some() || draft)
 }
@@ -632,7 +644,7 @@ pub(crate) fn scheduled(
     now: u64,
 ) -> Result<(Option<LessonsPull>, bool)> {
     let store = Store::read(&profile.dir, repo)?;
-    let draft = !store.off && store.pull.is_none() && due(&store.lessons, now);
+    let draft = !store.off && store.pull.is_none() && store.draft_due(repo, now);
     Ok((store.pull.filter(|_| !store.off), draft))
 }
 
@@ -650,10 +662,21 @@ fn due(waiting: &[Lesson], now: u64) -> bool {
             .any(|lesson| now.saturating_sub(lesson.at_unix) >= WEEK)
 }
 
-/// Tends the development lessons of each repository linked to `profile` (see [`tend`]) with
+impl Store {
+    fn draft_due(&self, repo: &Repo, now: u64) -> bool {
+        if now < self.compaction.retry_at {
+            return false;
+        }
+        due(&self.lessons, now)
+            || (self.compaction.flush_after.is_some() && !self.lessons.is_empty())
+            || self.compaction.due(repo, now)
+    }
+}
+
+/// Tends the development lessons of each repository linked to `profile` (see [`tend_scoped`]) with
 /// its GitHub account, as `by`, with its agent's peers as the
 /// `workers` that repair lessons pull requests (see [`super::repair`]). Nothing is asked of
-/// GitHub unless a repository with lessons on has a lessons pull request open or lessons due.
+/// GitHub unless a repository with lessons on has a lessons pull request open or a draft due.
 /// What happened goes to `notice`, and what went wrong to `failed`.
 pub async fn tend_all(
     profile: &Profile,
@@ -672,7 +695,7 @@ pub async fn tend_all(
     match profile.github() {
         Ok(creds) => {
             let github = Account::new(creds);
-            tend_each(&github, workers, profile, by, now, &notice, &failed).await
+            tend_each(None, &github, workers, profile, by, now, &notice, &failed).await
         }
         Err(error) => failed(format!(
             "Couldn't tend development lessons: {}",
@@ -682,9 +705,11 @@ pub async fn tend_all(
 }
 
 /// Tends the development lessons of each repository linked to `profile` that is [`pending`]
-/// at `now` (see [`tend`]), asking GitHub with `github`, as `by`, with `workers` for repairs:
+/// at `now` (see [`tend_scoped`]), asking GitHub with `github`, as `by`, with `workers` for repairs:
 /// what happened goes to `notice`, and what went wrong to `failed`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn tend_each(
+    executor: Option<&dyn Executor>,
     github: &dyn Github,
     workers: Option<&dyn Workers>,
     profile: &Profile,
@@ -708,8 +733,8 @@ pub(super) async fn tend_each(
         .iter()
         .filter(|repo| pending(profile, repo, now))
     {
-        match tend(github, workers, profile, repo, by, now).await {
-            Ok(said) => said.into_iter().for_each(notice),
+        match tend_scoped(github, workers, profile, repo, by, Tend::All(executor), now).await {
+            Ok((said, _)) => said.into_iter().for_each(notice),
             Err(error) => failed(format!(
                 "{}: couldn't tend its development lessons: {}",
                 repo.slug,
@@ -719,13 +744,7 @@ pub(super) async fn tend_each(
     }
 }
 
-/// Tends linked repository `repo`'s development lessons at `now` (Unix seconds), as `by`:
-/// follows its open lessons pull request, merging it once it is ready as the repository's
-/// merge setting lets the boss (see [`merge::follow`]), until GitHub says it merged or closed
-/// (see [`followed`]); then opens one with the lessons waiting once they are due (see
-/// [`propose`]). One lessons pull request is open at a time, and nothing happens while lessons
-/// are off for the repository. `workers` repair it (see [`super::repair`]). What it did, in
-/// words.
+#[cfg(test)]
 pub(crate) async fn tend(
     github: &dyn Github,
     workers: Option<&dyn Workers>,
@@ -734,8 +753,11 @@ pub(crate) async fn tend(
     by: &By,
     now: u64,
 ) -> Result<Vec<String>> {
-    let mode = merge::mode_of(profile, repo)?;
-    tend_with(github, workers, profile, repo, by, mode, now).await
+    Ok(
+        tend_scoped(github, workers, profile, repo, by, Tend::All(None), now)
+            .await?
+            .0,
+    )
 }
 
 /// [`tend`], merging its lessons pull request as `mode` says, with no workers to repair it.
@@ -752,6 +774,7 @@ pub(super) async fn tend_as(
 }
 
 /// [`tend`], merging its lessons pull request as `mode` says, with `workers` to repair it.
+#[cfg(test)]
 pub(super) async fn tend_with(
     github: &dyn Github,
     workers: Option<&dyn Workers>,
@@ -762,7 +785,7 @@ pub(super) async fn tend_with(
     now: u64,
 ) -> Result<Vec<String>> {
     Ok(
-        tend_scoped(github, workers, profile, repo, by, Tend::All(mode), now)
+        tend_scoped(github, workers, profile, repo, by, Tend::As(mode), now)
             .await?
             .0,
     )
@@ -770,7 +793,9 @@ pub(super) async fn tend_with(
 
 /// Only a full tend (after a plan) can both close one pull and propose the next.
 pub(super) enum Tend<'a> {
-    All(MergeMode),
+    All(Option<&'a dyn Executor>),
+    #[cfg(test)]
+    As(MergeMode),
     Draft,
     Pull(u64),
     Repair(u64, &'a RepairAsk),
@@ -805,7 +830,11 @@ pub(crate) async fn tend_scheduled(
     Ok(said)
 }
 
-/// [`tend_with`], limited to `scope`, with the outcome of a repair its owner asked for (#2889).
+/// Tends linked repository `repo`'s development lessons at `now` (Unix seconds), as `by`:
+/// follows its open lessons pull request, merging it once it is ready as the repository's
+/// merge setting lets the boss (see [`merge::follow`]), until GitHub says it merged or closed
+/// (see [`followed`]); then proposes a compaction or the waiting lessons if due. Only one
+/// pull request is open at a time. Nothing happens while lessons are off for the repository.
 pub(super) async fn tend_scoped(
     github: &dyn Github,
     workers: Option<&dyn Workers>,
@@ -820,12 +849,13 @@ pub(super) async fn tend_scoped(
     // Checked once no other tending runs: one may have followed the pull request it asks about
     // to its end, or opened another, meanwhile.
     let (mode, asked) = match scope {
-        Tend::All(mode) => (mode, None),
+        #[cfg(test)]
+        Tend::As(mode) => (mode, None),
         Tend::Draft if store.pull.is_some() => return Ok((Vec::new(), None)),
         Tend::Pull(number) if store.pull.as_ref().is_none_or(|pull| pull.number != number) => {
             return Ok((Vec::new(), None));
         }
-        Tend::Draft | Tend::Pull(_) => (store.merge, None),
+        Tend::All(_) | Tend::Draft | Tend::Pull(_) => (store.merge, None),
         Tend::Repair(number, ask) => (store.merge, Some((number, ask))),
     };
     if let Some((number, _)) = asked {
@@ -883,7 +913,11 @@ pub(super) async fn tend_scoped(
         let merged = match outcome {
             PullOutcome::Open => return Ok((said, answer)),
             PullOutcome::Merged(commit) => Some(commit),
-            PullOutcome::Closed => None,
+            PullOutcome::Closed(at) if pull.compaction => {
+                said.extend(declined(profile, repo, pull, at.unwrap_or(now))?);
+                return Ok((said, answer));
+            }
+            PullOutcome::Closed(_) => None,
         };
         // The pull request as the boss followed it to its merge: its lessons now.
         let pull = Store::read(&profile.dir, repo)?
@@ -893,9 +927,14 @@ pub(super) async fn tend_scoped(
         super::repair::closed(&pull, workers);
         said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
     }
-    if matches!(scope, Tend::All(_) | Tend::Draft) {
-        said.extend(propose(github, profile, repo, by, now).await?);
-    }
+    let executor = match scope {
+        Tend::Pull(_) | Tend::Repair(..) => return Ok((said, answer)),
+        Tend::All(executor) => executor,
+        Tend::Draft => None,
+        #[cfg(test)]
+        Tend::As(_) => None,
+    };
+    said.extend(propose(executor, github, profile, repo, by, now).await?);
     Ok((said, answer))
 }
 
@@ -997,6 +1036,42 @@ pub(super) async fn repair_now_with(
     Ok((said, answer))
 }
 
+pub(super) async fn check_decline(
+    github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    now: u64,
+) -> Result<Option<String>> {
+    if let Some(open) = super::open_pull(profile, repo)?.filter(|p| p.compaction)
+        && let PullOutcome::Closed(at) =
+            crate::pulls::pull_outcome(github.api(), &repo.slug, open.number).await?
+    {
+        return declined(profile, repo, &open, at.unwrap_or(now));
+    }
+    Ok(None)
+}
+
+fn declined(
+    profile: &Profile,
+    repo: &Repo,
+    pull: &LessonsPull,
+    closed: u64,
+) -> Result<Option<String>> {
+    Store::update(&profile.dir, repo, |store| {
+        if store.pull.as_ref()?.number != pull.number {
+            return None;
+        }
+        store.pull = None;
+        store.compaction.declined(closed);
+        Some(format!(
+            "Lessons compaction {} of {} closed without merging. The queue is unchanged{}",
+            pull.url,
+            repo.slug,
+            compaction::State::wait_notice(closed)
+        ))
+    })
+}
+
 /// Follows up lessons pull request `pull` of `repo` once it merged as commit `merged`, or
 /// closed without merging (None): each of its lessons whose line isn't in the development
 /// skill as it merged, or all of them, is remembered as rejected, which is audited, and the
@@ -1011,14 +1086,28 @@ async fn followed(
     merged: Option<&str>,
     now: u64,
 ) -> Result<Option<String>> {
+    let mut merged_skill = None;
+    let compacted = match merged {
+        Some(commit) if pull.compaction && pull.commit.is_empty() => {
+            ensure_commit(github, repo, commit).await?;
+            compaction::landed(repo, commit, &pull.file).await?
+        }
+        _ => pull.compaction,
+    };
     let kept = match merged {
         Some(commit) => {
             ensure_commit(github, repo, commit).await?;
             let after = file_at(&repo.path, commit, &pull.file).await?;
-            let before = file_at(&repo.path, &pull.base, &pull.file)
-                .await
-                .unwrap_or_default();
-            kept_in(&pull.lessons, &before, &after)
+            let kept = if pull.compaction {
+                Vec::new()
+            } else {
+                let before = file_at(&repo.path, &pull.base, &pull.file)
+                    .await
+                    .unwrap_or_default();
+                kept_in(&pull.lessons, &before, &after)
+            };
+            merged_skill = Some(after);
+            kept
         }
         None => vec![false; pull.lessons.len()],
     };
@@ -1044,6 +1133,18 @@ async fn followed(
             return false;
         }
         store.pull = None;
+        if let Some(text) = &merged_skill {
+            if compacted {
+                store
+                    .compaction
+                    .finished(text, merged.filter(|_| !store.lessons.is_empty()));
+            } else {
+                store.compaction.observe(text);
+                if store.compaction.flush_after.is_some() {
+                    store.compaction.flush_after = merged.map(str::to_owned);
+                }
+            }
+        }
         store.reject(rejected.iter().cloned());
         true
     })?;
@@ -1063,6 +1164,15 @@ async fn followed(
         );
     }
     let (n, url, slug) = (rejected.len(), &pull.url, &repo.slug);
+    if pull.compaction && !compacted {
+        return Ok(Some(format!(
+            "Pull request {url} of {slug} merged, but it doesn't count as a lessons compaction: \
+             it didn't only shrink the development skill's Lessons section"
+        )));
+    }
+    if pull.compaction {
+        return Ok(Some(format!("Lessons compaction {url} of {slug} merged")));
+    }
     Ok(Some(match merged {
         None => format!(
             "Lessons pull request {url} of {slug} closed without merging: its {} remembered as \
@@ -1172,13 +1282,10 @@ pub(super) fn cites(line: &str, lesson: &Lesson) -> bool {
     })
 }
 
-/// Opens a lessons pull request for `repo` as `by` at `now`, when its lessons waiting are
-/// due: from its branch as GitHub has it now, a commit on a new `proofkin/lessons-…` branch
-/// that adds a line for each to the development skill's Lessons section (see
-/// [`with_lessons`]), and nothing else. A waiting lesson the skill says already, one its
-/// owner rejected before or one an earlier one says is forgotten first. The pull request is
-/// audited. What happened, in words; None when nothing is due.
+/// Open a compaction or a batch of new lessons on the latest base. A compaction
+/// neither consumes nor rejects any waiting lessons.
 async fn propose(
+    executor: Option<&dyn Executor>,
     github: &dyn Github,
     profile: &Profile,
     repo: &Repo,
@@ -1186,10 +1293,19 @@ async fn propose(
     now: u64,
 ) -> Result<Option<String>> {
     let store = Store::read(&profile.dir, repo)?;
-    if store.off || store.pull.is_some() || !due(&store.lessons, now) {
+    if store.off || store.pull.is_some() || !store.draft_due(repo, now) {
         return Ok(None);
     }
     let base = github.fetch(repo).await?;
+    if let Some(merged) = &store.compaction.flush_after
+        && merged != &base
+        && merge::merge_base(repo, merged, &base).await? != *merged
+    {
+        return Ok(Some(format!(
+            "{}: waiting for {} to include the previous merge before proposing queued lessons",
+            repo.slug, repo.branch
+        )));
+    }
     let Some(skill) = development_skill(&repo.path, &base).await? else {
         bail!(
             "its {} keeps no development skill in {} to add lessons to",
@@ -1197,47 +1313,118 @@ async fn propose(
             crate::repository_skills::DIR
         );
     };
-    let (fresh, mut left_out) = deduplicated(&store.lessons, &skill.text, &store.rejected);
-    if !left_out.is_empty() {
-        let gone: HashSet<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
-        Store::update(&profile.dir, repo, |store| {
-            store
-                .lessons
-                .retain(|lesson| !gone.contains(lesson.id.as_str()));
-        })?;
+    // Even below the margin: the base may have shrunk since the compaction opened.
+    if let Some(notice) =
+        compaction::existing(github.api(), profile, repo, &skill, &base, now).await?
+    {
+        return Ok(Some(notice));
     }
-    if !due(&fresh, now) {
+    // A decline delays another compaction, not ordinary lessons that still fit.
+    let draft = if store.compaction.flush_after.is_some() || store.compaction.waiting(now) {
+        None
+    } else {
+        Box::pin(compaction::draft(
+            executor, profile, repo, &base, &skill, now,
+        ))
+        .await?
+    };
+    let compaction = draft.is_some();
+    let (content, chosen, left_out, warning, title, body) = if let Some(draft) = draft {
+        let title = format!("Compact the development lessons in {}", skill.name);
+        (
+            draft.skill,
+            Vec::new(),
+            Vec::new(),
+            draft.warning,
+            title,
+            draft.body,
+        )
+    } else {
+        let (fresh, mut left_out) = deduplicated(&store.lessons, &skill.text, &store.rejected);
+        if !left_out.is_empty() {
+            let gone: HashSet<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
+            Store::update(&profile.dir, repo, |store| {
+                store
+                    .lessons
+                    .retain(|lesson| !gone.contains(lesson.id.as_str()));
+                if store.lessons.is_empty() {
+                    store.compaction.flush_after = None;
+                }
+            })?;
+        }
+        if !due(&fresh, now) && (store.compaction.flush_after.is_none() || fresh.is_empty()) {
+            return Ok(None);
+        }
+        let Fit {
+            content,
+            chosen,
+            refused,
+            warning,
+        } = fitted(&skill.text, fresh);
+        // A later base may have room for them. Unlike duplicates, these stay in the queue.
+        left_out.extend(refused);
+        if chosen.is_empty() {
+            if store.compaction.flush_after.is_some() {
+                Store::update(&profile.dir, repo, |store| {
+                    store.compaction.flush_after = None
+                })?;
+            }
+            let said = format!(
+                "{}: no lessons proposed for {}{warning}",
+                repo.slug, skill.file
+            );
+            audit(profile, repo, by, &skill.text, said.clone());
+            return Ok(Some(said));
+        }
+        let title = format!(
+            "Add {} to the skill {}",
+            plural(chosen.len(), "development lesson", "development lessons"),
+            skill.name
+        );
+        let body = description(&skill.file, &chosen, &warning);
+        (content, chosen, left_out, warning, title, body)
+    };
+    // The owner may have switched lessons off during the model call.
+    let current = Store::read(&profile.dir, repo)?;
+    if current.off || current.pull.is_some() {
         return Ok(None);
     }
-    let Fit {
-        content,
-        chosen,
-        refused,
-        warning,
-    } = fitted(&skill.text, fresh);
-    // A later base may have room for them. Unlike duplicates, these stay in the queue.
-    left_out.extend(refused);
-    if chosen.is_empty() {
-        let said = format!(
-            "{}: no lessons proposed for {}{warning}",
-            repo.slug, skill.file
-        );
-        audit(profile, repo, by, &skill.text, said.clone());
-        return Ok(Some(said));
-    }
-    let title = format!(
-        "Add {} to the skill {}",
-        plural(chosen.len(), "development lesson", "development lessons"),
-        skill.name
-    );
+    // A model call can take minutes. Use the latest labels and don't publish a stale edit.
+    let base = if compaction {
+        let latest = github.fetch(repo).await?;
+        if latest != base
+            && development_skill(&repo.path, &latest)
+                .await?
+                .is_none_or(|s| s.file != skill.file || s.text != skill.text)
+        {
+            bail!("the development skill changed while drafting its compaction; retrying later");
+        }
+        latest
+    } else {
+        base
+    };
     let labels = pr_labels(repo, &base).await?;
     let commit = commit_file(profile, repo, &base, &skill.file, &content, &title).await?;
-    let branch = format!("{BRANCH}{now}");
+    if compaction {
+        let committed = file_at(&repo.path, &commit, &skill.file).await?;
+        if committed.replace("\r\n", "\n") != content.replace("\r\n", "\n") {
+            bail!("the committed development skill differs from the checked compaction");
+        }
+        if let Some(notice) =
+            compaction::existing(github.api(), profile, repo, &skill, &base, now).await?
+        {
+            return Ok(Some(notice));
+        }
+    }
+    let branch = if compaction {
+        store.compaction.branch(&skill.text)
+    } else {
+        format!("{BRANCH}{now}")
+    };
     github
         .push(repo, &commit, &branch)
         .await
         .with_context(|| format!("pushing {branch}"))?;
-    let body = description(&skill.file, &chosen, &warning);
     let url = github.open(repo, &branch, &title, &body).await?;
     let number = number_of(&url)
         .with_context(|| format!("GitHub didn't say which pull request it opened: {url}"))?;
@@ -1251,6 +1438,7 @@ async fn propose(
         labels: labels.clone(),
         at_unix: now,
         lessons: chosen,
+        compaction,
         size_warning: warning.clone(),
         commit: commit.clone(),
         following: Following::opened(),
@@ -1259,6 +1447,11 @@ async fn propose(
     let n = pull.lessons.len();
     Store::update(&profile.dir, repo, |store| {
         store.lessons.retain(|lesson| !ids.contains(&lesson.id));
+        if compaction {
+            store.compaction.finished(&skill.text, None);
+        } else if store.lessons.is_empty() {
+            store.compaction.flush_after = None;
+        }
         store.pull = Some(pull);
     })?;
     let mut origin = format!(
@@ -1267,7 +1460,11 @@ async fn propose(
         repo.slug,
         commit.get(..12).unwrap_or(&commit),
         skill.file,
-        ids.join(", ")
+        if compaction {
+            "compaction".into()
+        } else {
+            ids.join(", ")
+        }
     );
     for (id, why) in &left_out {
         origin += &format!("; lesson {id} left out: {why}");
@@ -1275,6 +1472,13 @@ async fn propose(
     origin += &warning;
     audit(profile, repo, by, &content, origin);
     let labeled = label_pull(github, repo, number, &labels).await;
+    if compaction {
+        return Ok(Some(format!(
+            "Opened pull request {url} to compact {}'s development skill ({}), for its \
+             owner to approve{warning}{labeled}",
+            repo.slug, skill.file
+        )));
+    }
     Ok(Some(format!(
         "Opened pull request {url}: it adds {} to {}'s development skill ({}), for its owner to \
          review{warning}{labeled}",
@@ -1392,12 +1596,17 @@ pub(super) fn fitted(text: &str, fresh: Vec<Lesson>) -> Fit {
     }
 }
 
+pub(super) fn over_margin(bytes: u64) -> bool {
+    bytes * 10 > MAX_SKILL_BYTES * 9
+}
+
 pub(super) fn size_warning(text: &str, content: &str) -> String {
     let current = lf_bytes(text.as_bytes());
     let proposed = lf_bytes(content.as_bytes());
-    if current.max(proposed) * 10 <= MAX_SKILL_BYTES * 9 {
+    if !over_margin(current.max(proposed)) {
         return String::new();
     }
+
     let change = if current == proposed {
         String::new()
     } else {
@@ -1664,6 +1873,17 @@ mod tests {
         texts: &[&str],
         now: u64,
     ) -> Vec<String> {
+        learn_with(g, github, number, texts, now, None).await
+    }
+
+    async fn learn_with(
+        g: &Gathering,
+        github: &FakeGithub,
+        number: u64,
+        texts: &[&str],
+        now: u64,
+        compaction: Option<String>,
+    ) -> Vec<String> {
         let trace = Trace::default();
         let fixed = ["src/lib.rs".to_owned()];
         let fact = Observed::ci_fix("test", LOG, &g.fix, &fixed);
@@ -1674,7 +1894,9 @@ mod tests {
             .iter()
             .map(|text| json!({ "text": text, "evidence": cites }))
             .collect();
-        let model = Scripted::new(&[answer(json!(proposed))]);
+        let mut answers = vec![answer(json!(proposed))];
+        answers.extend(compaction);
+        let model = Scripted::new(&answers);
         let run = merged_run(&g.plan, &"b".repeat(40));
         let pulls = merged_pulls(&g.plan, &run, &trace);
         let notices = Mutex::new(Vec::new());
@@ -1690,6 +1912,16 @@ mod tests {
         .await
         .unwrap();
         notices.into_inner().unwrap()
+    }
+
+    async fn learn_then_wait(g: &Gathering, github: &FakeGithub, now: u64) -> Vec<String> {
+        let mut said = learn(g, github, 12, &[CENTS], now - WEEK).await;
+        said.extend(
+            tend(github, None, &g.profile, &g.repo, &boss(), now)
+                .await
+                .unwrap(),
+        );
+        said
     }
 
     /// The development skill as commit `commit` of the clone has it.
@@ -1752,12 +1984,579 @@ mod tests {
         format!("\n## Lessons\n\n- {CENTS} (evidence: #12 ci-1 c1c1c1c1c1c1)\n")
     }
 
+    /// The original is `bytes` by LF. Shortening the wordy lines, combining the two
+    /// totals lessons and dropping the obsolete one saves all but `target` bytes.
+    async fn full_skill(g: &mut Gathering, bytes: usize, target: usize) -> (FakeGithub, String) {
+        let mut old = String::from(
+            "- Use cents for totals. (evidence: #1 ci-1 aaaaaaa)\n\
+             - Sum totals in cents. (evidence: #2 ci-1 bbbbbbb)\n\
+             - Rebuild `old.c`. (evidence: #3 ci-1 ccccccc)\n",
+        );
+        let mut shortened = Vec::new();
+        let mut new =
+            String::from("- Use cents for totals. (evidence: #1 ci-1 aaaaaaa, #2 ci-1 bbbbbbb)\n");
+        for i in 4..54 {
+            let evidence = format!("(evidence: #{i} ci-1 ddddddd)\n");
+            new += &format!("- Check fixture {i}. {evidence}");
+            shortened.push(json!({"lesson": i, "text": format!("Check fixture {i}.")}));
+            old += &format!(
+                "- Check fixture {i}. {}{evidence}",
+                "Be sure to check. ".repeat(10)
+            );
+        }
+        let mut prefix = format!(
+            "---\nname: app-dev\n---\n{}",
+            "Use `src/lib.rs`.\n".repeat(250)
+        );
+        let heading = "\n## Lessons\n\n";
+        prefix += &"x".repeat(target - new.len() - prefix.len() - heading.len());
+        prefix += heading;
+        let extra = bytes - prefix.len() - old.len();
+        old = old.replacen("Rebuild", &format!("{}Rebuild", " ".repeat(extra)), 1);
+        let text = format!("{prefix}{old}").replace('\n', "\r\n");
+        assert_eq!(lf_bytes(text.as_bytes()), bytes as u64);
+        std::fs::write(
+            g.repo.path.join(conventions::FILE),
+            "---\npr_labels: windows\n---\n",
+        )
+        .unwrap();
+        g.merged = merge_skill(g, text.strip_suffix('\n').unwrap()).await;
+        let rewrite = json!({
+            "shortened": shortened,
+            "merged": [{"lessons": [1, 2], "text": "Use cents for totals.",
+                        "why": "Both require the same units for totals"}],
+            "dropped": [{"lesson": 3, "why": "old.c no longer exists"}]
+        })
+        .to_string();
+        (FakeGithub::new(&g.merged), rewrite)
+    }
+
+    #[tokio::test]
+    async fn only_the_development_skill_above_the_lf_margin_gets_a_compaction() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, rewrite) = full_skill(&mut g, 58_982, 48_000).await;
+        let review = g.repo.path.join(".proofkin/skills/app-review.md");
+        let text = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+        assert!(text.len() > 58_983);
+        std::fs::write(&review, text.replace("app-dev", "app-review")).unwrap();
+        run_git(&g.repo.path, &["add", "-A"]).await;
+        run_git(&g.repo.path, &["commit", "-qm", "Large review skill"]).await;
+        github.moved(&run_git(&g.repo.path, &["rev-parse", "HEAD"]).await);
+        assert!(!scheduled(&g.profile, &g.repo, now).unwrap().1);
+        let model = Scripted::new(&[rewrite]);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        // Even a stale local hint must not compact a smaller fetched development skill.
+        let larger = text.replacen("Use cents", "Use  cents", 1);
+        std::fs::write(g.repo.path.join(SKILL), &larger).unwrap();
+        assert!(scheduled(&g.profile, &g.repo, now).unwrap().1);
+        after_run(Some(&model), &github, &g.profile, &[], &run, now, &|_| {})
+            .await
+            .unwrap();
+        assert!(model.asked().is_empty() && github.opened().is_empty());
+        g.merged = merge_skill(&g, larger.strip_suffix('\n').unwrap()).await;
+        github.moved(&g.merged);
+        let said = learn_with(
+            &g,
+            &github,
+            12,
+            &[LOCK],
+            now + 1,
+            Some(
+                json!({"merged": [], "shortened": [], "dropped": [
+                    {"lesson": 3, "why": "old.c is gone"}
+                ]})
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(github.opened().len(), 1, "{said:?}");
+        let pull = &github.opened()[0];
+        assert!(pull.body.contains("58983"));
+        assert_eq!(
+            file_at(&g.repo.path, &pull.commit, ".proofkin/skills/app-review.md")
+                .await
+                .unwrap(),
+            std::fs::read_to_string(review).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_skill_gets_one_compaction_then_queued_lessons_after_owner_approval() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+        let model = Scripted::new(&[rewrite]);
+        let now = 1_700_000_000;
+        let queued = waiting(1, FIXTURES, now);
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.merge = MergeMode::Auto;
+            store.lessons.push(queued.clone());
+        })
+        .unwrap();
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        after_run(Some(&model), &github, &g.profile, &[], &run, now, &|_| {})
+            .await
+            .unwrap();
+        let asked = model.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].0.prompt.contains("80%"));
+        assert!(!asked[0].0.prompt.contains("REVIEW-SKILL-TEXT"));
+        let opened = github.opened();
+        assert_eq!(opened.len(), 1);
+        let pull = &opened[0];
+        assert_eq!(pull.labels, ["windows"]);
+        for part in [
+            "Merged lesson 1",
+            "Use cents for totals.",
+            "Merged lesson 2",
+            "Sum totals in cents.",
+            "Both require the same units for totals",
+            "Dropped lesson 3",
+            "Rebuild `old.c`.",
+            "old.c no longer exists",
+            "62260",
+            "52428",
+        ] {
+            assert!(pull.body.contains(part), "missing {part}: {}", pull.body);
+        }
+        assert!(!pull.body.contains("couldn't get under"));
+        let range = format!("{}^..{}", pull.commit, pull.commit);
+        assert_eq!(
+            run_git(&g.repo.path, &["diff", "--name-only", &range]).await,
+            SKILL
+        );
+        let text = file_at(&g.repo.path, &pull.commit, SKILL).await.unwrap();
+        assert_eq!(lf_bytes(text.as_bytes()), 52_428);
+        assert!(lf_bytes(text.as_bytes()) * 5 < MAX_SKILL_BYTES * 4);
+        assert!(
+            text.contains("Use cents for totals. (evidence: #1 ci-1 aaaaaaa, #2 ci-1 bbbbbbb)")
+        );
+        assert!(!text.contains("Sum totals") && !text.contains("old.c"));
+        assert!(!text.contains(FIXTURES));
+
+        let open = || listing(&g.profile, &g.repo).unwrap().pull_request.unwrap();
+        assert!(open().compaction);
+        assert_eq!(MergeMode::Auto.for_pull(open().compaction), MergeMode::Ask);
+        tend(&github, None, &g.profile, &g.repo, &boss(), now + 1)
+            .await
+            .unwrap();
+        assert!(!open().asking);
+        github.ci_fails(31, &["windows"]);
+        tend(&github, None, &g.profile, &g.repo, &boss(), now + 2)
+            .await
+            .unwrap();
+        assert!(!open().asking);
+        assert!(merge::approve(&g.profile, &g.repo, &pull.commit, &owner(), "web UI").is_err());
+        github.ready(31, "ready");
+        for at in [now + 3, now + 2 * merge::GRACE] {
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+            assert_eq!(open().asked.as_ref(), Some(&pull.commit));
+        }
+        assert_eq!(github.opened().len(), 1);
+        assert_eq!(lessons(&g.profile, &g.repo).unwrap(), [queued]);
+        assert!(!github.calls().contains(&"merged #31".into()));
+        assert!(merge::approve(&g.profile, &g.repo, &g.merged, &owner(), "web UI").is_err());
+        merge::approve(&g.profile, &g.repo, &pull.commit, &owner(), "web UI").unwrap();
+        let changed = commit_file(
+            &g.profile,
+            &g.repo,
+            &pull.commit,
+            SKILL,
+            &text.replace("Use cents for totals.", "Use dollars for totals."),
+            "Edit compacted lesson",
+        )
+        .await
+        .unwrap();
+        github.pushed_by_other(&pull.branch, &changed);
+        tend(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            now + 2 * merge::GRACE + 1,
+        )
+        .await
+        .unwrap();
+        assert!(!github.calls().contains(&"merged #31".into()));
+        assert!(!open().asking);
+        github.pushed_by_other(&pull.branch, &pull.commit);
+        let later = now + 3 * merge::GRACE;
+        tend_scoped(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            Tend::Pull(31),
+            later,
+        )
+        .await
+        .unwrap();
+        assert!(github.calls().contains(&"merged #31".into()));
+        github.moved(&pull.commit);
+        assert!(scheduled(&g.profile, &g.repo, later).unwrap().1);
+        tend_scoped(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            Tend::Draft,
+            later,
+        )
+        .await
+        .unwrap();
+        let opened = github.opened();
+        assert_eq!(opened.len(), 2);
+        let next = skill_at(&g, &opened[1].commit).await;
+        assert!(next.contains(FIXTURES) && !next.contains("old.c"));
+    }
+
+    #[tokio::test]
+    async fn a_smaller_compaction_above_target_explains_the_shortfall_and_can_be_declined() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 62_260, 52_429).await;
+        let model = Scripted::new(&[rewrite]);
+        let now = 1_700_000_000;
+        assert!(scheduled(&g.profile, &g.repo, now).unwrap().1);
+        tend_scoped(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            Tend::All(Some(&model)),
+            now,
+        )
+        .await
+        .unwrap();
+        let body = &github.opened()[0].body;
+        assert!(
+            body.contains("couldn't get under 80% without dropping guidance that is still true")
+        );
+        github.set(31, "CLOSED", "");
+        tend(&github, None, &g.profile, &g.repo, &boss(), week_after(now))
+            .await
+            .unwrap();
+        assert!(!scheduled(&g.profile, &g.repo, week_after(now)).unwrap().1);
+        assert_eq!(github.opened().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_open_compaction_queues_even_lessons_that_only_fit_after_it_merges() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 65_530, 52_428).await;
+        let now = 1_700_000_000;
+        let model = Scripted::new(&[rewrite]);
+        tend_scoped(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            Tend::All(Some(&model)),
+            now,
+        )
+        .await
+        .unwrap();
+        let said = learn(&g, &github, 12, &[FIXTURES, LOCK], now + 1).await;
+        assert!(said[0].contains("kept 2"), "{said:?}");
+        assert!(!said[0].contains("Refused"), "{said:?}");
+        assert_eq!(lessons(&g.profile, &g.repo).unwrap().len(), 2);
+        assert_eq!(github.opened().len(), 1);
+        let compacted = github.opened()[0].commit.clone();
+        github.set(31, "MERGED", &compacted);
+        tend(&github, None, &g.profile, &g.repo, &boss(), now + 2)
+            .await
+            .unwrap();
+        assert_eq!(github.opened().len(), 1);
+        assert_eq!(lessons(&g.profile, &g.repo).unwrap().len(), 2);
+        github.moved(&compacted);
+        tend(&github, None, &g.profile, &g.repo, &boss(), now + 3)
+            .await
+            .unwrap();
+        let opened = github.opened();
+        assert_eq!(opened.len(), 2);
+        let next = &opened[1];
+        assert_eq!(
+            run_git(&g.repo.path, &["rev-parse", &format!("{}^", next.commit)]).await,
+            compacted
+        );
+        let text = skill_at(&g, &next.commit).await;
+        assert!(text.contains(FIXTURES) && text.contains(LOCK));
+        assert!(!next.body.contains("Warning"));
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_compaction_flushes_even_the_last_small_batch_of_waiting_lessons() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+        let now = 1_700_000_000;
+        let model = Scripted::new(&[rewrite]);
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        after_run(Some(&model), &github, &g.profile, &[], &run, now, &|_| {})
+            .await
+            .unwrap();
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            for n in 1..=21 {
+                store
+                    .lessons
+                    .push(waiting(n, &format!("Regenerate fixture{n}."), now));
+            }
+        })
+        .unwrap();
+        for i in 0..2 {
+            let commit = &github.opened()[i].commit;
+            github.set(31 + i as u64, "MERGED", commit);
+            github.moved(commit);
+            tend(
+                &github,
+                None,
+                &g.profile,
+                &g.repo,
+                &boss(),
+                now + i as u64 + 1,
+            )
+            .await
+            .unwrap();
+        }
+        let opened = github.opened();
+        assert_eq!(opened.len(), 3);
+        let final_text = skill_at(&g, &opened[2].commit).await;
+        assert!(final_text.contains("fixture1.") && final_text.contains("fixture21."));
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reopened_compaction_is_not_duplicated_or_merged_by_the_boss() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 65_530, 52_428).await;
+        let closed = 1_700_000_000;
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        let model = Scripted::new(&[rewrite]);
+        after_run(
+            Some(&model),
+            &github,
+            &g.profile,
+            &[],
+            &run,
+            closed - 1,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        github.closed_at(31, "2023-11-14T22:13:20Z");
+        // No intervening poll: the first refusal after the close must count.
+        let said = learn(&g, &github, 12, &[LOCK], closed + 1).await;
+        assert!(said[0].contains("2023-11-21 22:13:20 UTC"), "{said:?}");
+        assert!(said[1].contains("Refused 1 lesson"), "{said:?}");
+        github.set(31, "OPEN", "");
+        github.ready(31, "ready");
+        let at = closed + WEEK;
+        assert!(scheduled(&g.profile, &g.repo, at).unwrap().1);
+        after_run(Some(&model), &github, &g.profile, &[], &run, at, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(model.asked().len(), 1);
+        assert_eq!(github.opened().len(), 1);
+        assert_eq!(
+            listing(&g.profile, &g.repo)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .number,
+            31
+        );
+        let said = learn(&g, &github, 13, &[WINDOWS], at + 1).await;
+        assert!(said[0].contains("kept 1"), "{said:?}");
+        for now in [at + 2, at + 2 * merge::GRACE] {
+            tend_as(&github, &g.profile, &g.repo, &boss(), MergeMode::Auto, now)
+                .await
+                .unwrap();
+        }
+        assert!(!github.calls().contains(&"merged #31".into()));
+        let compacted = &github.opened()[0].commit;
+        github.set(31, "MERGED", compacted);
+        github.moved(compacted);
+        tend(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            at + 3 * merge::GRACE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(github.opened().len(), 2);
+        assert!(
+            skill_at(&g, &github.opened()[1].commit)
+                .await
+                .contains(WINDOWS)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_found_on_github_counts_only_if_its_merge_just_shrank_the_lessons() {
+        for edits_lessons in [false, true] {
+            let mut g = gathering().await;
+            let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+            let now = 1_700_000_000;
+            let queued = waiting(1, FIXTURES, now);
+            Store::update(&g.profile.dir, &g.repo, |store| {
+                store.lessons.push(queued.clone())
+            })
+            .unwrap();
+            let branch = format!("{BRANCH}compact-other-0");
+            github.open(&g.repo, &branch, "Other", "").await.unwrap();
+            tend(&github, None, &g.profile, &g.repo, &boss(), now)
+                .await
+                .unwrap();
+            let open = super::super::open_pull(&g.profile, &g.repo)
+                .unwrap()
+                .unwrap();
+            assert!(open.number == 31 && open.commit.is_empty());
+
+            std::fs::write(g.repo.path.join("src/lib.rs"), "// Not a lesson.\n").unwrap();
+            let mut text = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+            if edits_lessons {
+                text = text.replace("Sum totals in cents.", "Sum totals.");
+            }
+            let merged = merge_skill(&g, text.strip_suffix('\n').unwrap()).await;
+            github.set(31, "MERGED", &merged);
+            github.moved(&merged);
+            let model = Scripted::new(&[rewrite]);
+            let (said, _) = tend_scoped(
+                &github,
+                None,
+                &g.profile,
+                &g.repo,
+                &boss(),
+                Tend::All(Some(&model)),
+                now + 1,
+            )
+            .await
+            .unwrap();
+            assert!(said[0].contains("doesn't count"), "{said:?}");
+            // The skill still gets its compaction, and the queue isn't flushed early.
+            let open = super::super::open_pull(&g.profile, &g.repo)
+                .unwrap()
+                .unwrap();
+            assert!(open.number == 32 && open.compaction, "{said:?}");
+            assert_eq!(lessons(&g.profile, &g.repo).unwrap(), [queued]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_compaction_on_github_holds_due_lessons_even_below_the_margin() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = 1_700_000_000;
+        let queued = waiting(1, FIXTURES, now - WEEK);
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons.push(queued.clone())
+        })
+        .unwrap();
+        let branch = format!("{BRANCH}compact-other-0");
+        github.open(&g.repo, &branch, "Other", "").await.unwrap();
+        for at in [now, now + 1] {
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+            assert_eq!(github.opened().len(), 1);
+            assert_eq!(
+                lessons(&g.profile, &g.repo).unwrap(),
+                std::slice::from_ref(&queued)
+            );
+        }
+        github.set(31, "CLOSED", "");
+        for at in [now + 2, now + 3] {
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+        }
+        assert_eq!(github.opened().len(), 2);
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_declined_compaction_needs_both_a_new_size_refusal_and_seven_days_after_close() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 65_530, 52_428).await;
+        let closed = 1_700_000_000;
+        let queued = waiting(1, FIXTURES, closed);
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons.push(queued.clone())
+        })
+        .unwrap();
+        let model = Scripted::new(std::slice::from_ref(&rewrite));
+        tend_scoped(
+            &github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            Tend::All(Some(&model)),
+            closed - 60,
+        )
+        .await
+        .unwrap();
+        // The boss learns about the close an hour late. The wait starts at GitHub's time.
+        github.closed_at(31, "2023-11-14T22:13:20Z");
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), closed + 3600)
+            .await
+            .unwrap();
+        let possible = "2023-11-21 22:13:20 UTC";
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(possible), "{said:?}");
+        let at = closed + WEEK;
+        let said = learn(&g, &github, 12, &[LOCK], at - 1).await;
+        assert!(said[0].contains("Refused 1 lesson"), "{said:?}");
+        assert!(
+            said[0].contains("declined") && said[0].contains(possible),
+            "{said:?}"
+        );
+        assert_eq!(github.opened().len(), 1);
+        assert!(!scheduled(&g.profile, &g.repo, at - 1).unwrap().1);
+        let model = Scripted::new(std::slice::from_ref(&rewrite));
+        let run = merged_run(&g.plan, &"b".repeat(40));
+        after_run(Some(&model), &github, &g.profile, &[], &run, at, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(github.opened().len(), 2);
+        assert!(
+            listing(&g.profile, &g.repo)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .compaction
+        );
+        // On a second decline the timer alone, an old queue and a duplicate don't count.
+        github.closed_at(32, "2023-11-21T22:13:20Z");
+        tend(&github, None, &g.profile, &g.repo, &boss(), at + 1)
+            .await
+            .unwrap();
+        learn(&g, &github, 13, &[FIXTURES], at + WEEK).await;
+        assert_eq!(github.opened().len(), 2);
+        assert_eq!(
+            lessons(&g.profile, &g.repo).unwrap(),
+            std::slice::from_ref(&queued)
+        );
+        let said = learn_with(&g, &github, 14, &[WINDOWS], at + WEEK + 1, Some(rewrite)).await;
+        assert!(said[0].contains("Refused 1 lesson"), "{said:?}");
+        assert_eq!(github.opened().len(), 3, "{said:?}");
+        assert_eq!(lessons(&g.profile, &g.repo).unwrap(), [queued]);
+    }
+
     #[tokio::test]
     async fn lessons_do_not_warn_below_ninety_percent_even_when_crlf_would_cross_it() {
         let g = crlf_skill(58_982 - cents_addition().len()).await;
         let github = FakeGithub::new(&g.merged);
-        let now = week_after(crate::runs::unix_now());
-        let said = learn(&g, &github, 12, &[CENTS], now).await;
+        let said = learn_then_wait(&g, &github, WEEK).await;
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(!said.join("\n").contains("Warning"), "{said:?}");
         let pull = &github.opened()[0];
@@ -1780,8 +2579,7 @@ mod tests {
     async fn lessons_warn_on_a_65300_byte_skill_and_still_propose_what_fits_with_crlf() {
         let g = crlf_skill(65_300).await;
         let github = FakeGithub::new(&g.merged);
-        let now = week_after(crate::runs::unix_now());
-        let said = learn(&g, &github, 12, &[CENTS], now).await;
+        let said = learn_then_wait(&g, &github, WEEK).await;
         assert_eq!(said.len(), 2, "{said:?}");
         let check = |message: &str| {
             for part in ["Warning", "90%", "65300", "65536"] {
@@ -1807,8 +2605,8 @@ mod tests {
     async fn lessons_refuse_a_line_one_lf_byte_over_the_limit_at_gathering_and_proposal() {
         let g = crlf_skill(65_537 - cents_addition().len()).await;
         let github = FakeGithub::new(&g.merged);
-        let now = week_after(crate::runs::unix_now());
-        let said = learn(&g, &github, 12, &[CENTS], now).await;
+        let now = WEEK;
+        let said = learn_then_wait(&g, &github, now).await;
         let refused = |message: &str| {
             for part in ["Refused 1 lesson", "65537", "65536", "Merge or drop"] {
                 assert!(message.contains(part), "{message}");
@@ -1838,8 +2636,8 @@ mod tests {
     async fn a_replacement_lessons_proposal_checks_the_new_base_with_crlf() {
         let g = crlf_skill(58_000).await;
         let github = FakeGithub::new(&g.merged);
-        let now = week_after(crate::runs::unix_now());
-        learn(&g, &github, 12, &[CENTS], now).await;
+        let now = WEEK;
+        learn_then_wait(&g, &github, now).await;
         github.refuse_updates();
         github.ready(31, "outdated");
         let exact = 65_536 - cents_addition().len();
