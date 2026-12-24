@@ -528,6 +528,7 @@ index 3456789..4567890 100644
                     false,
                     Some(steps),
                     Some(review),
+                    None,
                 ),
             )
             .await
@@ -605,6 +606,7 @@ index 3456789..4567890 100644
                 false,
                 Some(steps(signed(agent.id(), &base, PATCH))),
                 Some(review(&ctx)),
+                None,
             ),
         )
         .await
@@ -659,6 +661,7 @@ index 3456789..4567890 100644
                 false,
                 Some(steps(state)),
                 Some(review(&ctx)),
+                None,
             );
             tokio::pin!(pending);
             assert!(futures_util::poll!(&mut pending).is_pending());
