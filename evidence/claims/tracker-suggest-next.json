@@ -3,7 +3,7 @@
     {
       "id": "TRACKER-SUGGEST-REFRESH",
       "area": "tracker",
-      "claim": "Suggest next (#3613) returns the warm ranking on the POST handler's first poll without waiting for a ten-second model. Concurrent requests for the same tracker, named or implicit, share one refresh; GET polls without starting work. A failed refresh keeps the last good suggestions and timestamp with an error that clears on success. Suggestions and their together lists exclude issues taken by running plans, active steps and open pull requests, including those reported only by the board.",
+      "claim": "Suggest next (#3613) returns the warm ranking on the POST handler's first poll without waiting for a ten-second model. Concurrent requests for the same tracker, named or implicit, share one refresh; GET polls without starting work. A failed refresh keeps the last good suggestions and timestamp with an error that clears on success. Suggestions and their together lists exclude issues taken by running plans, active steps and open pull requests, including those reported only by the board. Work a restart interrupted doesn't count as active.",
       "tests": [
         "lib::ui::github::suggest::concurrent_posts_join_one_ten_second_model_and_polls_never_start_one",
         "lib::ui::github::suggest::post_serves_the_last_ranking_before_refresh_and_keeps_it_on_failure",

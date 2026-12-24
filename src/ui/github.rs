@@ -1076,6 +1076,7 @@ async fn suggest_next(s: &AppState, requested: Option<&str>) -> Result<suggest::
         .map_or(0, |d| d.as_secs());
     let mut ready = tracker::ready_items(&items, board, &config.repo, &running, now);
     let mut answer = suggest::Answer::new(&profile, &config, &read, notes);
+    suggest::reconcile_pulls(s, &profile).await;
     let busy = answer.busy(s);
     ready.retain(|item| !busy.contains(item.repo.as_deref(), item.number));
     answer.ready = ready.len();

@@ -110,9 +110,10 @@ The model gives up to 3 suggestions, best first. Each is a few short bullets:
   together with it.
 
 An item already being worked on is not suggested: one that a running plan or step names, or
-one that an open pull request closes. Proofkin checks again before saving and on every
-read, using the boss's current work and the latest board data it has, not a new GitHub
-request.
+one that an open pull request closes. A refresh first asks the repository's host whether the
+pull requests that finished steps left open have since merged or closed; one it can't read
+counts as open. Proofkin checks again before saving and on every read, using the boss's
+current work and the latest board data it has, not a new GitHub request.
 
 **Suggest next never drafts or submits anything.** Each suggestion has **Draft with a
 model…**, which opens the draft dialog filled in with that item and target, for you to read

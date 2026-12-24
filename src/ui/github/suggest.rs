@@ -2,13 +2,26 @@
 //! callers see the previous ranking, minus anything the boss has since taken on.
 
 use super::*;
+use crate::github::PullState;
 use crate::plan::NamedIssue;
+use crate::pulls::retry::PullRef;
+use futures_util::future::BoxFuture;
+
+/// How long a refresh waits to learn where finished steps' pull requests are now, and how
+/// many it asks about at once.
+const PULLS_WAIT: Duration = Duration::from_secs(20);
+const PULLS_AT_ONCE: usize = 8;
 
 type Board = Option<String>;
 type Ranking = Cached<Result<Answer, String>>;
+type ReadPull = dyn Fn(Profile, PullRef) -> BoxFuture<'static, Result<PullState>> + Send + Sync;
 
 #[derive(Default)]
-pub(in crate::ui) struct Suggestions(Mutex<HashMap<Board, Ranking>>);
+pub(in crate::ui) struct Suggestions {
+    rankings: Mutex<HashMap<Board, Ranking>>,
+    /// Reads where a pull request is now (tests set a fake).
+    read_pull: std::sync::OnceLock<Box<ReadPull>>,
+}
 
 #[derive(Deserialize)]
 pub(in crate::ui) struct RequestBoard {
@@ -41,7 +54,7 @@ impl RequestBoard {
 
 impl Suggestions {
     pub(super) fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.rankings.lock().unwrap().clear();
     }
 }
 
@@ -52,7 +65,7 @@ pub(in crate::ui) async fn tracker_suggest(
     let board = body.key(&s.info.profile)?;
     let last = s
         .suggestions
-        .0
+        .rankings
         .lock()
         .unwrap()
         .entry(board.clone())
@@ -68,7 +81,7 @@ pub(in crate::ui) async fn last_suggestions(
     let board = query.key(&s.info.profile)?;
     let last = s
         .suggestions
-        .0
+        .rankings
         .lock()
         .unwrap()
         .get(&board)
@@ -93,6 +106,74 @@ fn kept(s: &AppState, board: Board) -> Ranking {
         answer.filter(&s);
         Ok(answer)
     })
+}
+
+/// Where `pull` is now, as its repository's account reads it.
+async fn read_pull(profile: Profile, pull: PullRef) -> Result<PullState> {
+    let (host, slug) = pull
+        .repository()
+        .with_context(|| format!("{} isn't a pull request's address", pull.url))?;
+    let account = crate::pulls::merge_host(&profile, &host, &slug).await?;
+    if let Some(github) = account.github()
+        && !github.host.eq_ignore_ascii_case(&host)
+    {
+        bail!("this agent isn't signed in to GitHub on {host}");
+    }
+    // Only its number is needed: the head just tells who merged it.
+    let ready = crate::protocol::ReadyPullRequest {
+        url: pull.url,
+        number: pull.number,
+        head: String::new(),
+        base: String::new(),
+        base_commit: String::new(),
+        without_ci: None,
+    };
+    account.pull_state(&slug, &ready).await
+}
+
+/// A finished step no longer follows the pull request it left open. Before a ranking
+/// excludes its issues, ask whether it merged or closed since. One that can't be read
+/// stays open. Only a background refresh calls this: it waits for the network.
+pub(super) async fn reconcile_pulls(s: &Shared, profile: &Profile) {
+    let mut left_open: HashMap<String, (PullRef, Vec<u64>)> = HashMap::new();
+    for task in s.tasks.lock().unwrap().iter().filter(|t| t.finished()) {
+        if let (Some(pull), Some(seen)) = (&task.pull, &task.card.pull)
+            && seen.state == plan_view::PullState::Open
+        {
+            left_open
+                .entry(pull.url.clone())
+                .or_insert_with(|| (pull.clone(), Vec::new()))
+                .1
+                .push(task.id);
+        }
+    }
+    let read = s
+        .suggestions
+        .read_pull
+        .get_or_init(|| Box::new(|profile, pull| Box::pin(read_pull(profile, pull))));
+    let reads = futures_util::StreamExt::for_each_concurrent(
+        futures_util::stream::iter(left_open.into_values()),
+        PULLS_AT_ONCE,
+        |(pull, tasks)| async move {
+            let state = match read(profile.clone(), pull.clone()).await {
+                Ok(PullState::Merged { .. }) => plan_view::PullState::Merged,
+                Ok(PullState::Closed) => plan_view::PullState::Closed,
+                Ok(PullState::Open) | Err(_) => return,
+            };
+            for id in tasks {
+                s.update_task(id, |t| {
+                    // It may have been tried again during the read.
+                    if t.finished()
+                        && t.pull.as_ref() == Some(&pull)
+                        && let Some(seen) = &mut t.card.pull
+                    {
+                        seen.state = state;
+                    }
+                });
+            }
+        },
+    );
+    let _ = tokio::time::timeout(PULLS_WAIT, reads).await;
 }
 
 fn show(
@@ -176,16 +257,12 @@ impl Answer {
             }
         }
         for task in s.tasks.lock().unwrap().iter() {
-            let active =
-                task.finished_ms.is_none() || task.plan.is_some_and(|p| plans.contains(&p));
+            // Not `finished_ms`: a task a restart interrupted has none.
+            let active = !task.finished() || task.plan.is_some_and(|p| plans.contains(&p));
             let open = task.pull.is_some()
-                && task
-                    .card
-                    .pull
-                    .as_ref()
-                    .map_or(task.finished_ms.is_none(), |pull| {
-                        pull.state == plan_view::PullState::Open
-                    });
+                && task.card.pull.as_ref().map_or(!task.finished(), |pull| {
+                    pull.state == plan_view::PullState::Open
+                });
             if active || open {
                 for issue in task
                     .issue
@@ -461,11 +538,82 @@ mod tests {
             stored,
             "a read only filters its own copy"
         );
+        // A restart leaves an interrupted task cancelled, without a finish time.
+        let mut stopped = crate::ui::tests::task(18, "cancelled", Some(8));
+        stopped.issue = Some(tracker::IssueRef {
+            number: 1,
+            url: "https://github.com/acme/app/issues/1".into(),
+        });
+        stopped.pull = Some(PullRef {
+            number: 31,
+            url: "https://github.com/acme/code/pull/31".into(),
+        });
+        s.tasks.lock().unwrap().push(stopped);
+        assert_eq!(poll(&boss).await, stored, "interrupted work isn't active");
+        s.tasks.lock().unwrap().pop();
         // No local task: another person's open pull request now closes #1.
         tracker::item_cache()
             .suggestion_board(&s.info.profile, 36133, true)
             .await;
         assert_eq!(poll(&boss).await["suggestions"], json!([picks[1]]));
+        boss.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refresh_frees_the_issues_of_pull_requests_closed_since_their_step_ended() {
+        use plan_view::PullState::{Closed, Open};
+
+        let (boss, model, ticks) = warm_boss(36134).await;
+        let s = &boss.server.shared;
+        let reads = Arc::new(AtomicU64::new(0));
+        let asked = reads.clone();
+        let fake: Box<ReadPull> = Box::new(move |_, pull| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match pull.number {
+                    31 => Ok(PullState::Closed),
+                    32 => bail!("GitHub is down"),
+                    _ => Ok(PullState::Open),
+                }
+            })
+        });
+        assert!(s.suggestions.read_pull.set(fake).is_ok());
+        for (id, status) in [(1, "failed"), (2, "cancelled"), (3, "failed")] {
+            let mut ship = crate::ui::tests::task(id, status, Some(8));
+            ship.finished_ms = Some(1);
+            ship.pull_request = true;
+            ship.pull = Some(PullRef {
+                number: 30 + id,
+                url: format!("https://github.com/acme/code/pull/{}", 30 + id),
+            });
+            ship.card.pull = Some(plan_view::PullSeen {
+                state: Open,
+                ..Default::default()
+            });
+            ship.card.closes = vec![format!("acme/app#{id}")];
+            s.tasks.lock().unwrap().push(ship);
+        }
+        poll(&boss).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "a poll asks GitHub nothing"
+        );
+        assert_eq!(boss.post(PATH, json!({})).await.0, 200);
+        model.started.notified().await;
+        let done = finish(&boss, &ticks).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(done["ready"], 1);
+        let picks = done["suggestions"].as_array().unwrap();
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0]["item"], 1);
+        assert_eq!(picks[0]["target"]["together"], json!([]));
+        let seen: Vec<_> = {
+            let tasks = s.tasks.lock().unwrap();
+            let states = tasks.iter().map(|t| t.card.pull.as_ref().unwrap().state);
+            states.collect()
+        };
+        assert_eq!(seen, [Closed, Open, Open], "an unread one stays open");
         boss.agent.shutdown().await;
     }
 }
