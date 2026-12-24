@@ -235,6 +235,26 @@ function renderMarkdown(text, refs = {}) {
   return mdBlocks(text, refs, root);
 }
 
+// Quote in question puts numbered web addresses at the end of each quote. Resolve only a
+// complete set within that block, then use the usual inline link rendering and host checks.
+function mdQuotedLinks(lines) {
+  const split = lines.lastIndexOf(">");
+  if (split < 1 || split === lines.length - 1) return null;
+  const links = new Map();
+  for (const line of lines.slice(split + 1)) {
+    const ref = /^> \[(\d+)\]: (https?:\/\/[^\s()<>"]+)$/.exec(line);
+    if (!ref || links.has(ref[1])) return null;
+    links.set(ref[1], ref[2]);
+  }
+  const body = lines.slice(0, split).join("\n").replace(/\[([^\]\n]+)\]\[(\d+)\]/g, (match, label, n) => {
+    const url = links.get(n);
+    if (!url) return match;
+    links.delete(n);
+    return `[${label}](${url})`;
+  });
+  return links.size ? null : body;
+}
+
 /// The blocks of Markdown `text`, appended to `root`.
 function mdBlocks(text, refs, root) {
   const join = refs.breaks ? "\n" : " ";
@@ -243,7 +263,10 @@ function mdBlocks(text, refs, root) {
   let listType = null;
   let para = [];
   const flushPara = () => {
-    if (para.length) root.append(mdEl("p", {}, inlineMd(para.join(join), refs)));
+    if (para.length) {
+      const quoted = refs.breaks && para.every((line) => line.startsWith(">")) ? mdQuotedLinks(para) : null;
+      root.append(mdEl("p", {}, inlineMd(quoted ?? para.join(join), refs)));
+    }
     para = [];
   };
   const endList = () => { list = null; listType = null; };

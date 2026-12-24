@@ -1,7 +1,7 @@
 //! The history of changes to a profile's settings (#2622): its Inbox handlers' policies, its
-//! stand-in's instructions and its allowlist. Each change says who made it, when, from where
-//! (the web UI, the CLI, a peer or Proofkin on its own) and the setting's value before and
-//! after. Each setting keeps its last [`KEEP`] changes; the 21st drops the oldest.
+//! stand-in's instructions, chat memory and its allowlist. Each change says who made it, when,
+//! from where (the web UI, the CLI, a peer or Proofkin on its own) and the setting's value
+//! before and after. Each setting keeps its last [`KEEP`] changes; the 21st drops the oldest.
 //!
 //! The stores record their own changes as they save them, still holding their own lock, so
 //! two changes to one setting are recorded in the order they were made. A change can be
@@ -187,7 +187,7 @@ pub struct History {
     pub next: u64,
     /// Each setting's changes, by its key: `standin.FIELD` and `standin.brief.PLACE` for the
     /// stand-in, `handler.KIND.policies` for an Inbox handler, `peer.ID` for an allowlisted
-    /// peer.
+    /// peer, `chat.FIELD` for chat memory.
     #[serde(default)]
     pub settings: BTreeMap<String, Vec<Change>>,
 }
@@ -333,6 +333,12 @@ impl History {
 /// What `setting` is, as the web UI names it: "Stand-in: away message", "Inbox handler
 /// deploy: policies", "Allowlist: laptop".
 fn label(setting: &str, changes: &[Change]) -> String {
+    if setting == "chat.memory_chars" {
+        return "Chat: memory size limit".into();
+    }
+    if setting == "chat.memory_model" {
+        return "Chat: memory model".into();
+    }
     if let Some(field) = setting.strip_prefix("standin.brief.") {
         let (kind, place) = field.split_once('.').unwrap_or((field, ""));
         return format!("Stand-in: brief for {kind} {place}");

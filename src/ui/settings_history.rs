@@ -1,6 +1,6 @@
 //! The web UI's API for the settings history (#2622, see [`crate::settings_history`]): each
-//! change to the Inbox handlers' policies, the stand-in's settings and instructions, and the
-//! allowlist, with who made it, when and from where, and Restore previous value.
+//! change to the Inbox handlers' policies, the stand-in's settings and instructions, chat
+//! memory and the allowlist, with who made it, when and from where, and Restore previous value.
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::peers::{ShellConsentNeeded, check_repo_grant, granted_shares, trust_edit_error};
 use super::{ApiError, AppState, ConfirmAsYou, bad_request, internal};
+use crate::chats::Conversations;
 use crate::inbox::actions::{builtin, handlers};
 use crate::profile::Profile;
 use crate::settings_history::{Change, History, NotRestorable, Origin};
@@ -39,6 +40,12 @@ fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(failed)?;
     let trust = profile.trust().map_err(failed)?;
     let mut current = crate::standin::history::values(&standin);
+    current.extend(
+        Conversations::of(profile)
+            .settings()
+            .map_err(failed)?
+            .history_values(),
+    );
     current.extend(trust.setting_values());
     current.extend(handlers::Handlers::load(profile).map_err(failed)?.values());
     // A change that still holds is listed as not restorable all the same where its restore
@@ -107,7 +114,9 @@ pub(super) async fn restore(
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let setting = body.setting.trim().to_owned();
-    if setting.starts_with("standin.") {
+    if matches!(setting.as_str(), "chat.memory_model" | "chat.memory_chars") {
+        restore_chat(&s, &profile, &setting, body.change).await?;
+    } else if setting.starts_with("standin.") {
         crate::standin::history::restore(&profile, &setting, body.change, Origin::web_ui())
             .map_err(not_restored)?;
     } else if let Some(kind) = setting
@@ -132,6 +141,37 @@ pub(super) async fn restore(
         ));
     }
     listed(&s.profile_now(), Some(&setting)).map(Json)
+}
+
+async fn restore_chat(
+    s: &AppState,
+    profile: &Profile,
+    setting: &str,
+    id: u64,
+) -> Result<(), ApiError> {
+    let store = Conversations::of(profile);
+    let previous = |current: &crate::chats::Settings| -> anyhow::Result<Value> {
+        let history = History::load(&History::path(&profile.dir))?;
+        let values = current.history_values();
+        Ok(history
+            .restorable(setting, id, &values[setting])?
+            .before
+            .clone())
+    };
+    if setting == "chat.memory_model" {
+        let target = previous(&store.settings().map_err(failed)?).map_err(not_restored)?;
+        super::chats::check_memory_model(s, &target).await?;
+    }
+    // A change may have been saved while the provider listed its models.
+    store
+        .update_settings(&Origin::web_ui().restoring(id), |current| {
+            let before = previous(&current)?;
+            let field = setting.trim_start_matches("chat.");
+            current.changed(json!({ (field): before }))
+        })
+        .map_err(not_restored)?;
+    s.send(json!({ "type": "chats" }));
+    Ok(())
 }
 
 /// A refused restore: 404 when the history no longer has the change, 409 when the setting

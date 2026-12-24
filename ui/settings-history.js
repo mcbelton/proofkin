@@ -1,11 +1,12 @@
 // Proofkin web UI: the settings history (#2622) in Settings. Each Inbox handler's policies, the
-// stand-in's settings and instructions, and each allowlisted peer show their last change in
+// stand-in's settings and instructions, chat memory and each allowlisted peer show their last change in
 // words ("Changed by you yesterday, 09:00 · web UI"), with History…, which lists the setting's
 // changes the agent keeps (its last 20) and offers Restore previous value on the change that
 // still holds; on any other it says why not. Uses app.js helpers: $, el, api, busyButton,
 // confirmAsYou, confirmDialog, showRequestError, stamp and toast. The cards that show a change
 // (ui/inbox.js, ui/standin.js, ui/index.html's stand-in card and app.js's allowlist) call
-// settingsHistoryHolder and settingsHistoryWatch only when this script is on the page.
+// settingsHistoryHolder and settingsHistoryWatch only when this script is on the page, as chat
+// memory's saves call settingsHistoryChanged.
 "use strict";
 
 /// The history as the agent last answered it (`answer`), whether a card changed since
@@ -47,6 +48,12 @@ function settingsHistoryWatch(key, value) {
   const before = settingsHistory.seen.get(key);
   settingsHistory.seen.set(key, now);
   if (before !== undefined && before !== now) settingsHistory.stale = true;
+}
+
+/// Notes that a setting was saved here, so the history is read again even when the value its card
+/// draws stays the same.
+function settingsHistoryChanged() {
+  settingsHistory.stale = true;
 }
 
 /// The changes of setting `key`, or of each setting under it when it ends in "." (the
@@ -408,6 +415,11 @@ async function restoreSettingsHistory(item, button) {
   renderSettingsHistoryDialog();
   settingsHistoryFill();
   toast(`Restored the previous value of ${item.label}`);
+  if (item.setting.startsWith("chat.")) {
+    chatList.settingsRevision++;
+    loadChatSettings().then(settingsRefresh);
+    loadChatMemory();
+  }
   if (item.setting.startsWith("standin.") && typeof loadStandin === "function") loadStandin().catch(() => {});
   if (item.setting.startsWith("handler.") && typeof loadInboxHandlers === "function") loadInboxHandlers().catch(() => {});
   $("#settings-history-h").focus();

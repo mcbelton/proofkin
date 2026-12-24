@@ -547,6 +547,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     its source: data, from which no step is made.
 
   For model responders, **Look up context in peers' shared notes** is on by default.
+  A question quoting Microsoft 365 content skips the preview and lookup, even when ticked.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
   peers it would ask. The responder, model and reasoning choices stay in place as you type.
   The last preview for the responder stays visible, marked **Updating…**, and the button
@@ -610,8 +611,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `"repeats": <its task ID>`), without looking up context in peers' notes. The new task's
   card links back to the question it asks again, and the old card says **Asked again (#N)**
   and offers it no more. A question sent with images says to ask it again from **Chat**,
-  since its images aren't sent again from Tasks. Plan steps, running tasks and answered
-  questions have no **Ask again**: a plan's steps go on with **Resume…**.
+  since its images aren't sent again from Tasks. For a question carrying a Microsoft 365
+  quote, quote the answer again in **Chat** so the agent can check it again. Plan steps,
+  running tasks and answered questions have no **Ask again**: a plan's steps go on with
+  **Resume…**.
   **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
   ones stay). Those that failed, timed out or lost contact stay alike until you clear them: a
   task that ended so, and a plan whose newest run has such a step (see below), so you can
@@ -951,7 +954,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   and run without it**, or **Refuse and stop step**, which asks first
   ([more](knowledge-sharing.md#4-approval-beyond-the-scope)).
 - **Evidence runs**: every plan run, and every task kept as evidence, with what it was
-  about and its verdict. Open one to read its report (claims, checks, commits, signatures)
+  about and its verdict. Open one and the dialog shows **Loading the run…** right away,
+  with the title, verdict and step counts it already knows. Opening it again while it loads
+  shares the same request. If the read fails, the dialog says why and offers **Try again**.
+  Read its report (claims, checks, commits, signatures)
   and a fresh signature check, or **Download** its `run.json` for anyone to verify
   (`proofkin runs verify --file`). Its work can go in a pull request from there
   ([after the run](pull-request-steps.md)), or a new
@@ -1155,7 +1161,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   providers**, **GitHub and the tracker** (with how pull requests merge, and
   [projects](plans.md#projects-an-app-of-several-repositories)), **Work IQ and
   notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
-  the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents)
+  the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents), **Chat**
   and **Data and retention**. Each section links to its own address, such as
   `#settings/github` or `#settings/workiq`, which you can bookmark or share with your other
   tabs. The cards this page names (the GitHub card, the Tracker card, the Work IQ card,
@@ -1338,8 +1344,10 @@ read reflects the change.
 
 Proofkin keeps a history of each change to an [Inbox](inbox.md#inbox) handler's policies (its actions
 with their policies, and when `auto` acts), a [stand-in](stand-in.md#stand-in) setting or its
-instructions (including each place's brief), and what an allowlisted peer may do
-([#2622](https://github.com/mcbelton/proofkin/issues/2622)). Each change says who made it
+instructions (including each place's brief), what an allowlisted peer may do
+([#2622](https://github.com/mcbelton/proofkin/issues/2622)), and the chat memory model and size
+limit (`chat.memory_model` and `chat.memory_chars`, [#3683](https://github.com/mcbelton/proofkin/issues/3683)).
+Each change says who made it
 (you, a peer by its name, or Proofkin itself), when, from where (the web UI, the CLI, a peer
 or automatic), and the value before and after. Each setting keeps its last 20 changes, with no
 time limit: the 21st drops the oldest, and none is dropped for its age. A save that changes
@@ -1365,7 +1373,7 @@ each with whether it can be restored now and why not (`?setting=KEY` lists one s
 answers that setting's history, or `409` with why it was refused (`404` for a change the
 history no longer keeps). Both answer only the owner's web UI session.
 
-In **Settings**, each Inbox handler's card, the stand-in's card and each allowlisted peer
+In **Settings**, the two chat memory cards, each Inbox handler's card, the stand-in's card and each allowlisted peer
 say who changed them last, when and from where, such as "Changed by you yesterday, 09:00 ·
 web UI". **History…** next to it lists that setting's kept changes, newest first, each with
 the value before and after (for a group of values, one line per value that changed). A
@@ -1563,6 +1571,12 @@ ranking with bm25's. See [Recall](chat-index.md#recall) and
   from, which shows that turn in the conversation. It says how many characters of the limit
   they take and whether an update is running or behind, and, with no items, why (no light
   model named, nothing noted yet, all forgotten, or a memory that can't be read).
+- **Choose a light model…** turns on memory updates for all Ask an agent conversations
+  when you save a model and the sensitivity labels it may read. **General** and **unlabeled**
+  start checked. An update normally asks that model one short question after an answer;
+  checking items and rebuilding memory can take more. In **Settings › Chat** (`#settings/chat`),
+  **Change…** edits the model and labels or the memory size limit. **Turn off** there or
+  **Turn off for all chats** in the panel stops updates and keeps what was already remembered.
 - **Edit** gives an item your words, on one line, secrets redacted, and its kind: it still
   cites the messages it cited, so it goes to the responders it went to, and no later update
   changes its words. **Pin** sends it with each question as a pinned item, to the responders
@@ -1622,7 +1636,40 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
     turns came from Microsoft 365", or, asking this agent, "Follow-ups to This agent include
     this conversation's latest turns that fit its context, whoever answered them". To bring an
     answer along, **Quote in question** under it copies it into
-    the question box as a quote, which you send as part of your question.
+    the question box as a quote, which you send as part of your question
+    ([#3684](https://github.com/mcbelton/proofkin/issues/3684),
+    [#3685](https://github.com/mcbelton/proofkin/issues/3685)):
+    - **What it quotes.** The text you have selected inside that answer; with nothing selected,
+      the whole answer. Pressing it again with that quote already in the box adds nothing: it
+      moves the caret there. The box grows to show the quote and the caret, up to about 12 rows,
+      then scrolls, and the caret is after the quote, ready for your question.
+    - **Links read short.** A quoted web link reads `[text][1]`, with its address on a
+      reference line at the end of the quote (`[1]: https://…`), so the box isn't mostly address.
+      The responder still gets the address, and **Preview** shows the quote as it will be read.
+    - **A quote keeps where it came from.** Made this way, it remembers which message it came
+      from and that message's sensitivity labels, or that it came from Microsoft 365 without
+      label information. Editing around the quote or trimming part of it keeps its source;
+      removing it forgets the source, and undo brings both back. Text you type or paste by hand
+      has none. You can quote several parts of one answer per question, not parts of different
+      answers; words already quoted from one answer aren't quoted again from another.
+    - **A quote stays in its conversation.** Open another one, and a draft with a quote waits
+      where you left it, for when you come back. A draft without one stays in the box.
+    - **The line under the box** names the responder and the Microsoft 365 content, for
+      example "Your question quotes Microsoft 365 content labeled Confidential: boss-eval
+      gets it if allowed." Sending it to another person's peer asks once for confirmation,
+      naming the peer and the labels. For This agent and your own peers, including digital
+      workers, the line is enough.
+    - **Confirmation doesn't override policy.** This agent checks the saved answer's labels,
+      not labels supplied by the page. A Microsoft 365 quote can go to a responder that didn't
+      answer it, if that responder's rules and the chat memory light model's label policy
+      allow it.
+      [A quote in a question](trust.md#a-quote-in-a-question) describes who can get it.
+    - **Refusals send nothing.** The reason appears under the box. **Send without the quote**
+      removes it and sends the rest of your question; if nothing else is in the box,
+      **Remove the quote** just clears it. When your edits leave it unclear where the quote
+      ends, there is no button: remove the quote yourself. If an accepted question carrying a
+      Microsoft 365 quote fails or is stopped, quote the answer again instead of using
+      **Try again**, which a question without a quote keeps.
   - **Follow-ups may carry this conversation's turns with it**, in a peer's **Change…** on the
     allowlist (`follow_ups` in `PUT /api/trust/{id}`), is on by default for every peer, your
     own and another person's alike. Turned off, that peer gets only your question, also after
@@ -1672,7 +1719,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | --- | --- |
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
-| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](work-iq.md#next-steps-from-an-answer), which has their routes). |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `context_labels` (a question's, of the earlier turns it was asked with), `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](work-iq.md#next-steps-from-an-answer), which has their routes). |
 | `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld` (see [Receipts](chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
@@ -1689,11 +1736,13 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `POST /api/chat/conversations/{id}/memory/items/{item}/keep` | Keep this: in a knowledge topic, `{"to": "topic", "topic": "launch-notes"}`, with `scope` (`private`, `own`, `peers` with `peers` and `squads`, or `any`) to set its sharing, or in your decisions, `{"to": "decisions"}`. The line it writes names the conversation and the messages the item cites by their ids; the item records where it went, and an audit line says so by ids. 400 where it can't go ([details](conversation-memory.md#keep-this)). Answers the panel, with `kept` (`topic`, `at_ms`). |
 | `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
 | `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived, through the search index ([details](chat-index.md)): every word of `q`, each as the start of a word. `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
-| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, and `settings.memory_chars`, the working memory's limit, left out while it is the default 2,000 characters, and `settings.memory_model`, the light model that updates the working memories, left out while none is named, and `settings.embedding_model`, the local embedding model recall uses, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
+| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, `settings.memory_chars`, the working memory's limit in characters (default 2,000), `settings.memory_model`, the light model that updates the working memories (`null` while off), and `settings.embedding_model`, the local embedding model recall uses, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
 | `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`; the working memory's limit, `{"memory_chars": N}`, from 500 to 20,000 characters, or the default, `{"memory_chars": null}`; the light model on this agent that updates the working memories, `{"memory_model": {"provider": "copilot", "model": "...", "labels": [...]}}` (`model` and `labels` optional), or none, `{"memory_model": null}` ([details](chat-memory.md#the-light-model)); the local embedding model recall fuses with bm25, `{"embedding_model": {"url": "http://127.0.0.1:11434/v1/embeddings", "model": "..."}}` (its URL on this machine), or none, `{"embedding_model": null}` ([details](chat-index.md#embeddings)). A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
 
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
-starts a new one without it. Its answer names the `conversation`, and the
+starts a new one without it. For a [quote](chat-context.md#quotes-in-a-question) it takes
+`"quote": {"message": "<answer id>"}`; a policy refusal returns HTTP 400 with
+`"code": "quote_withheld"` and the reason in `error`. Its answer names the `conversation`, and the
 `archived_conversation` archived to make room, if one was. A private message's item names its
 `conversation`. A message to every peer (`POST /api/chat`) or a private one
 (`POST /api/private-chat`) may carry a `send_id`, a ULID the page makes once per message: sent

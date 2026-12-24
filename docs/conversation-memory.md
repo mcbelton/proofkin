@@ -36,7 +36,7 @@ purged, and the search index follows. No peer gets any of them.
 | `chats/<conversation>/memory.json` | The working memory, written whole and atomically by each save. |
 | `chats/<conversation>/memory-updates.jsonl` | A line for each update or rebuild of the working memory: how far it was behind, how long it took, what the faithfulness check rejected, and what keeping the size limit merged and dropped, by ids, never a message's text. |
 | `chats/index.db` | The search index of the conversations at hand and archived, which recall reads; made anew from the turn logs when it is missing or corrupt. |
-| `chats/settings.json` | Among the chat settings: the context limit (`context_tokens`), the working memory's limit (`memory_chars`), the light model that updates it (`memory_model`) and the embedding model recall may use (`embedding_model`), each set through `POST /api/chat/settings`. |
+| `chats/settings.json` | Set the context limit (`context_tokens`) in Settings › Data and retention, and the working memory's limit (`memory_chars`) and light model (`memory_model`) in Settings › Chat. The panel also lets you turn updates on or off. `POST /api/chat/settings` sets all three and the embedding model recall may use (`embedding_model`). |
 
 Outside the `chats` folder, forgetting, restoring and keeping an item each write a line in the
 profile's `audit.jsonl`, by ids ([Forget, restore and the audit
@@ -64,7 +64,8 @@ without carrying every turn.
   (`pending`).
 - **A light model on this agent makes it.** Once an answer is kept and shown, an update of its
   conversation's memory is queued, and the answer never waits for it. The update runs on this
-  agent with the light model you name in the chat settings (`memory_model`: one of this
+  agent with the light model you name in the chat settings (`memory_model`, set in the panel's
+  **Choose a light model…** or Settings › Chat: one of this
   agent's providers, its model, and the sensitivity labels it may get), never on a peer or on
   Work IQ. **With none named, nothing is updated**: a conversation with no working memory yet
   gets none, and one it has stays as last saved. The light model is sent the items it may see
@@ -225,10 +226,18 @@ opens. Showing it changes nothing. From the top, it has:
   update has yet to read it again, with **Unmark**.
 - **Show forgotten items (N)**: the items you forgot, each with **Restore**.
 
-When there are no items, it says why: no light model is named (name one as `memory_model` in
-the chat settings), nothing is remembered yet, you forgot every item, or the memory can't be
-read and the next update makes it again from the conversation. A read that fails says why, in
-the agent's words, with **Try again**.
+When there are no items, it says why: no light model is named, memory is off, nothing is
+remembered yet, you forgot every item, or the memory can't be read and the next update makes it
+again from the conversation. With none named it offers **Choose a light model…**: it lists this
+agent's models, a fast, cheap one first (for example a Haiku, Luna, Flash or Mini model), with
+the sensitivity labels it may read (**General** and **unlabeled** by default), then **Save
+model**. An update normally asks one short question after each answer. Checking proposed items
+and rebuilding memory can cost extra questions. The next answer's update can fill the panel.
+**Turn off for all chats** stops updates in one click; the panel then says memory is off and
+why, and a memory already saved stays as last saved. In **Settings › Chat**, **Change…**
+changes the model, labels or size limit (`memory_chars`). A refused choice,
+such as a model this agent doesn't have, shows in the agent's words in the form. A read that
+fails says why, in the agent's words, with **Try again**.
 
 Each change answers with the panel as it is then, and tells your other pages by the
 conversation's id. A refusal shows in the agent's words under the item, in the form, or under
@@ -509,10 +518,13 @@ In PowerShell, set the variable first: `$env:PROOFKIN_WRITE_EVALS = "1"`, run th
 Where the build departs from the design, or settles what it left open:
 
 - **Nothing is remembered until you name a light model.** Updates need a light model on this
-  agent named as `memory_model` in the chat settings: there is no default, and the page has no
-  field for it yet (`POST /api/chat/settings` sets it). Until then conversations have no
-  working memory, the panel says so, and a question's context is its latest turns with recall's
-  excerpts. Corrections wait for it too: a mark changes no item by itself.
+  agent named as `memory_model`: there is no default, and none is chosen for you. Name one in
+  the panel's empty state (**Choose a light model…**) or in **Settings › Chat** (the light model
+  or **Off**, and the size limit, each with **Change…**); `POST /api/chat/settings` is the API
+  way. Each change is in the [settings history](web-ui.md#settings-history). Until then
+  conversations have no working memory, the panel says so, and a question's context is its
+  latest turns with recall's excerpts. Corrections wait for it too: a mark changes no item by
+  itself.
 - **Recall weighs the question's own words above the rest of its query.** Phase 4 ranked every
   word of the query (the question, the memory's entities, the last turn) alike. On the eval
   set, the many words of a long last turn then outranked the question's few, and recall@3 was

@@ -165,6 +165,8 @@ pub enum Responder<'a> {
     Model { labels: &'a Audience },
     /// A peer's agent, by its key: the turns it answered.
     Peer { key: &'a str },
+    /// The peer can still see its own answers, but not turns carrying protected quotes.
+    PeerWithoutQuotes { key: &'a str },
     /// A Microsoft 365 responder (`workiq`, or `workiq:<agent id>`): the turns it answered for
     /// `account` (see [`super::account_key`]).
     WorkIq { target: &'a str, account: &'a str },
@@ -175,7 +177,7 @@ impl Responder<'_> {
     pub fn voice(&self) -> Voice {
         match self {
             Self::Model { .. } => Voice::Model,
-            Self::Peer { .. } => Voice::Peer,
+            Self::Peer { .. } | Self::PeerWithoutQuotes { .. } => Voice::Peer,
             Self::WorkIq { .. } => Voice::WorkIq,
         }
     }
@@ -191,8 +193,15 @@ impl Responder<'_> {
             }
         };
         match *self {
-            Self::Peer { key } if by == key => Ok(()),
-            Self::Peer { .. } => Err(another()),
+            Self::PeerWithoutQuotes { key }
+                if by == key && protected_labels(question).next().is_some() =>
+            {
+                Err(Why::Labels {
+                    labels: protected_labels(question).map(str::to_owned).collect(),
+                })
+            }
+            Self::Peer { key } | Self::PeerWithoutQuotes { key } if by == key => Ok(()),
+            Self::Peer { .. } | Self::PeerWithoutQuotes { .. } => Err(another()),
             Self::WorkIq { target, .. } if by != target => Err(another()),
             Self::WorkIq { account, .. } if answer.account.as_deref() != Some(account) => {
                 Err(Why::Account)
@@ -224,7 +233,7 @@ impl Responder<'_> {
         }
         let by = audience.responder.as_deref().unwrap_or_default();
         match *self {
-            Self::Peer { key } => by == key,
+            Self::Peer { key } | Self::PeerWithoutQuotes { key } => by == key,
             Self::WorkIq { target, account } => {
                 by == target && audience.account.as_deref() == Some(account)
             }
@@ -238,9 +247,22 @@ impl Responder<'_> {
 
 /// The sensitivity labels of what `message` holds: [`UNKNOWN`] for Microsoft 365 content
 /// without label information.
-pub(super) fn labels_of(message: &Message) -> impl Iterator<Item = &str> {
+pub(crate) fn labels_of(message: &Message) -> impl Iterator<Item = &str> {
     let unknown = (message.m365 && message.labels.is_empty()).then_some(UNKNOWN);
-    message.labels.iter().map(String::as_str).chain(unknown)
+    message
+        .labels
+        .iter()
+        .map(|label| match label.trim() {
+            // A Work IQ citation records the display text, not the policy key.
+            "no label information" | "" => UNKNOWN,
+            name => name,
+        })
+        .chain(unknown)
+}
+
+/// The labels of what `question` quotes and of the earlier turns it was asked with.
+fn protected_labels(question: &Message) -> impl Iterator<Item = &str> {
+    labels_of(question).chain(question.context_labels.iter().map(String::as_str))
 }
 
 /// How a pack speaks to its responder: what its earlier turns are called, and where their
@@ -555,6 +577,55 @@ pub struct Pack {
 }
 
 impl Conversation {
+    /// The labels of the Microsoft 365 content in the earlier turns `responder` may see: a pack,
+    /// summary or recall tool reply can carry it into the answer. A peer's own answers don't
+    /// count, as it gets back only what it wrote (see [`Conversation::context_holds_unknown`]).
+    pub(crate) fn context_quote_labels(&self, responder: &Responder<'_>) -> Vec<String> {
+        let peer = matches!(
+            responder,
+            Responder::Peer { .. } | Responder::PeerWithoutQuotes { .. }
+        );
+        let mut labels: Vec<_> = self
+            .visible_turns(responder)
+            .flat_map(|(question, answer)| {
+                let answer = (!peer).then_some(answer);
+                protected_labels(question).chain(answer.into_iter().flat_map(labels_of))
+            })
+            .map(str::to_owned)
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    }
+
+    /// Whether an earlier answer `responder` may see holds Microsoft 365 content without label
+    /// information, so its next answer may too.
+    pub(crate) fn context_holds_unknown(&self, responder: &Responder<'_>) -> bool {
+        self.visible_turns(responder)
+            .any(|(_, answer)| labels_of(answer).any(|label| label == UNKNOWN))
+    }
+
+    /// The messages of the turns `responder` may see: each question with its answer.
+    fn visible_turns<'a>(
+        &'a self,
+        responder: &Responder<'_>,
+    ) -> impl Iterator<Item = (&'a Message, &'a Message)> {
+        let visible: HashSet<_> = self
+            .seen_by(responder)
+            .turns
+            .into_iter()
+            .map(|turn| turn.seq)
+            .collect();
+        self.messages
+            .iter()
+            .enumerate()
+            .filter(move |(_, m)| m.role == Role::Answer && visible.contains(&m.seq))
+            .filter_map(|(at, answer)| {
+                let (_, question) = self.question_before(at, answer.task?)?;
+                Some((question, answer))
+            })
+    }
+
     /// What `responder` may see of it, decided per message: each turn (a question with the
     /// answer it got; never one that got only word of why none came, nor one whose question or
     /// answer the owner deleted), oldest first, and those withheld from it, with why.

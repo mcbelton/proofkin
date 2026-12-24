@@ -1,7 +1,10 @@
 // ---------- chat conversations ----------
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
-  ask: null, lookup: null, lookupTexts: new Map(),
+  ask: null, quotes: [], quoteDraft: "", lookup: null, lookupTexts: new Map(),
+  // The quotes each text of the draft had, by that text, so undo and redo bring them back with it;
+  // and the drafts with quotes left in other Ask conversations, by the conversation's id.
+  quoteStates: new Map(), quotedDrafts: new Map(),
   m365: { account: null, agents: [] },
   // Ask an agent's conversation (#1744): kept conversation `id`, as the agent answers with it
   // (`conversation`, with the pages of its messages read so far), or a new one (both null); its
@@ -166,9 +169,50 @@ async function loadChatWorkiqAgents() {
   if (!authLost && chat.m365 === list && state.mode === "chat" && chat.active === "ask") renderChatAsk();
 }
 
+/** Shows `thread` in Ask an agent. A quote belongs to its conversation, so a draft with one waits
+ * there; any other draft stays in the box. */
+function switchAskThread(thread) {
+  const input = $("#chat-input");
+  const open = chat.active === "ask";
+  let draft = open ? input.value : chat.drafts.get("ask") ?? "";
+  if (open) chatQuestionQuotes(input);
+  const left = draft;
+  if (chat.quotes?.length) {
+    chat.quotedDrafts.set(chat.thread.id, { draft, quotes: chat.quotes, states: chat.quoteStates });
+    draft = "";
+    $("#chat-error").textContent = "";
+  }
+  chat.quotes = [];
+  chat.quoteStates = new Map();
+  chat.thread = thread;
+  const kept = chat.quotedDrafts?.get(thread.id);
+  if (kept) {
+    chat.quotedDrafts.delete(thread.id);
+    // What was typed meanwhile goes after it, so the quotes keep their places.
+    draft = draft.trim() ? `${kept.draft}${kept.draft.endsWith("\n\n") ? "" : "\n\n"}${draft}` : kept.draft;
+    chat.quotes = kept.quotes;
+    chat.quoteStates = kept.states;
+  }
+  chat.quoteDraft = chat.quotes.length ? draft : "";
+  if (draft === left) return;
+  if (open) {
+    input.value = draft;
+    sizeChatQuestion(input);
+  } else if (draft) chat.drafts.set("ask", draft);
+  else chat.drafts.delete("ask");
+}
+
+/** Clears the box once its question `text`, asked in `thread`, was taken. With a quote, it waits
+ * in its conversation when another was opened meanwhile. */
+function clearSentQuestion(input, thread, text) {
+  const kept = chat.quotedDrafts.get(thread.id);
+  if (chat.thread.id !== thread.id && kept?.draft.trim() === text) chat.quotedDrafts.delete(thread.id);
+  else input.value = "";
+}
+
 /** Starts a new Ask an agent conversation: the one that was open stays kept, in the list. */
 function resetAskConversation() {
-  chat.thread = { id: null, conversation: null, turns: [] };
+  switchAskThread({ id: null, conversation: null, turns: [] });
   renderAskConversation();
 }
 
@@ -250,7 +294,8 @@ function askTurnsOf(conversation) {
     const target = answer?.by ?? (live?.workiq ? live.target : null) ?? conversation.with?.target ?? null;
     turns.push({
       task, target, name: askTurnName(conversation, answer, live), kept: true, m365: Boolean(answer?.m365),
-      question: question.id ?? null, answer: answer?.id ?? null, receipt: answer?.receipt ?? null,
+      question: question.id ?? null, protectedQuestion: Boolean(question.m365 || question.labels?.length),
+      answer: answer?.id ?? null, labels: answer?.labels ?? [], receipt: answer?.receipt ?? null,
     });
   });
   return turns;
@@ -267,7 +312,7 @@ function askThreadFrom(thread, conversation) {
     const was = drawn.get(turn.task.id);
     return was ? Object.assign(was, {
       task: turn.task, name: turn.name, target: turn.target, kept: true, m365: turn.m365, question: turn.question,
-      answer: turn.answer, receipt: turn.receipt,
+      protectedQuestion: turn.protectedQuestion, answer: turn.answer, labels: turn.labels, receipt: turn.receipt,
     }) : turn;
   });
   const ids = new Set(kept.map((t) => t.task.id));
@@ -307,7 +352,7 @@ async function chatReloadThread() {
  * when it can answer now. */
 async function chatOpenAsk(id) {
   if (chat.thread.id !== id) {
-    chat.thread = { id, conversation: null, turns: [] };
+    switchAskThread({ id, conversation: null, turns: [] });
     renderAskConversation();
   }
   if (chat.active === "ask") updateChatAudience();
@@ -335,6 +380,12 @@ function chatPickResponder(conversation) {
   renderChatAsk();
 }
 
+function chatTurnHoldsM365(turn) {
+  const by = turn.target ?? "";
+  return turn.m365 || turn.labels?.length > 0 || turn.task.workiq || isWorkiqResponder(by)
+    || state.peers?.some((p) => p.id === by && p.chat_workiq);
+}
+
 /** What a follow-up to peer `target` carries of the Ask conversation `thread` (#2061), as the
  * agent decides it: whether the peer answered turns there (`own`), which go with it unless the
  * owner turned that off for it on the allowlist (`carry`), and whether other responders answered
@@ -349,10 +400,7 @@ function chatFollowUp(thread, target) {
       continue;
     }
     follow.others = true;
-    const by = turn.target ?? "";
-    if (turn.m365 || turn.task.workiq || isWorkiqResponder(by) || state.peers?.some((p) => p.id === by && p.chat_workiq)) {
-      follow.m365 = true;
-    }
+    if (chatTurnHoldsM365(turn)) follow.m365 = true;
   }
   return follow;
 }
@@ -448,7 +496,8 @@ function askTurnNode(turn, announce = false) {
     Object.assign(turn.view, { who, said, sep, step, heard, partial, stop, shown: null, status: null });
     showAskProgress(turn);
   } else if (task.status === "done") {
-    node.append(askAnswerNode(task));
+    const answer = askAnswerNode(task);
+    node.append(answer);
     // What went with its question (#2064).
     const context = chatReceiptNode(turn);
     if (context) node.append(context);
@@ -458,9 +507,13 @@ function askTurnNode(turn, announce = false) {
     if (task.output || correction) {
       node.append(el("div", { class: "task-actions" }, task.output ? el("button", {
         "data-icon": "chat",
-        type: "button", class: "btn small", title: "Copy this answer into the question box, as a quote",
+        // A live task can finish before the conversation supplies the answer's id and labels.
+        type: "button", class: "btn small", disabled: !turn.answer,
+        title: turn.answer ? "Quote the selected text or the whole answer in the question box" : "Waiting for the saved answer",
         id: task.id == null ? null : `ask-quote-${task.id}`,
-        onclick: () => quoteInQuestion(task.output),
+        // Don't let the button take the selection before click reads it.
+        onmousedown: (event) => { if (event.button === 0) event.preventDefault(); },
+        onclick: () => quoteInQuestion(turn, answer.querySelector(".md")),
       }, "Quote in question") : null, correction));
     }
     const marking = chatMemoryMarkError(turn);
@@ -479,7 +532,9 @@ function askTurnNode(turn, announce = false) {
     node.append(el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }));
     const context = chatReceiptNode(turn);
     if (context) node.append(context);
-    if (retry) {
+    if (retry && protectedChatQuestion(turn)) {
+      node.append(el("p", { class: "muted small", text: "To ask again, quote the answer again in Chat." }));
+    } else if (retry) {
       node.append(el("div", { class: "task-actions" }, el("button", {
         "data-icon": "refresh",
         type: "button", class: "btn small", title: "Ask this question again",
@@ -491,17 +546,223 @@ function askTurnNode(turn, announce = false) {
   return node;
 }
 
-/** Quote in question (#2061): answer `text` as a Markdown quote in the question box, after what
- * is typed there, the caret after it, to bring it along to whoever is asked next. */
-function quoteInQuestion(text) {
+/** Only a selection wholly inside this answer counts, not its sources or another turn. */
+function selectedAnswerText(answer, selection) {
+  if (!selection || selection.isCollapsed || !answer?.contains(selection.anchorNode)
+      || !answer.contains(selection.focusNode)) return "";
+  const text = selection.toString();
+  let from = 0;
+  let quoted = "";
+  // A rendered link includes the destination host, but not the address needed to follow it.
+  for (const link of answer.querySelectorAll("a.md-link")) {
+    if (!selection.containsNode(link, true)) continue;
+    const host = link.querySelector(".md-host").textContent;
+    const label = link.textContent.slice(0, -host.length);
+    let at = text.indexOf(link.textContent, from);
+    // The selection may end at the label, before the host the page added.
+    if (at < 0 && text.endsWith(label)) at = text.length - label.length;
+    if (at < from) continue;
+    quoted += `${text.slice(from, at)}[${label}](${link.getAttribute("href")})`;
+    from = at + label.length;
+    if (text.startsWith(host, from)) from += host.length;
+  }
+  return (quoted + text.slice(from)).trim();
+}
+
+/** Keep the addresses out of the prose but inside the same quoted block (#3685). */
+function questionQuote(text) {
+  const links = [];
+  // Don't give a reference already in the answer a new destination.
+  const taken = new Set(Array.from(text.matchAll(/\]\[(\d+)\]/g), (match) => match[1]));
+  let number = 1;
+  const body = text.trim().replace(/`[^`]*`|(?<!!)\[([^\]\n]+)\]\((https?:\/\/[^\s()<>"]+)\)/g,
+    (match, label, url) => {
+      if (!url) return match;
+      while (taken.has(String(number))) number++;
+      links.push(`[${number}]: ${url}`);
+      return `[${label}][${number++}]`;
+    });
+  const lines = body.split(/\r?\n/);
+  if (links.length) lines.push("", ...links);
+  return lines.map((line) => line.trim() ? `> ${line}` : ">").join("\n");
+}
+
+function sizeChatQuestion(input) {
+  input.rows = Math.max(2, input.value.split("\n", 12).length);
+  // Count soft wraps too, once the box is visible (focus switches Preview back to Write).
+  if (input.rows < 12 && input.clientHeight && input.scrollHeight > input.clientHeight) {
+    const line = parseFloat(getComputedStyle(input).lineHeight);
+    input.rows = Math.min(12, input.rows + Math.ceil((input.scrollHeight - input.clientHeight) / line));
+  }
+}
+
+function chatQuoteAt(text, block) {
+  return `\n\n${text}\n\n`.indexOf(`\n\n${block}\n\n`);
+}
+
+/** Remembers the quotes of the draft as it is now, for undo and redo. */
+function rememberChatQuotes() {
+  const { quoteStates: states, quoteDraft: draft } = chat;
+  states.delete(draft);
+  states.set(draft, chat.quotes.map((quote) => ({ ...quote })));
+  if (states.size > 200) states.delete(states.keys().next().value);
+}
+
+/** Undo or redo brought back a text of the draft: its quotes come back with it. */
+function restoreChatQuotes(input) {
+  const quotes = chat.quoteStates.get(input.value);
+  if (!quotes) return false;
+  chat.quotes = quotes.map((quote) => ({ ...quote }));
+  chat.quoteDraft = input.value;
+  return true;
+}
+
+/** Track the inserted ranges, not just exact text: fixing a space or trimming a passage
+ * doesn't make the rest public. Replacing a whole range forgets it, even on a later paste. */
+function chatQuestionQuotes(input) {
+  if (!chat.quotes?.length) return [];
+  const before = chat.quoteDraft;
+  const after = input.value;
+  if (before === after) return chat.quotes;
+  let from = 0;
+  const shift = after.length - before.length;
+  // At a deletion, the following quote may start with the same words as the removed one.
+  const caret = input.selectionStart;
+  const limit = caret >= shift && after.slice(caret) === before.slice(caret - shift) ? caret : after.length;
+  while (from < limit && before[from] === after[from]) from++;
+  let end = before.length;
+  while (end > from && end + shift > from && before[end - 1] === after[end + shift - 1]) end--;
+  // Only what replaced a passage can still hold it, never the same words elsewhere.
+  const typed = after.slice(from, end + shift);
+  chat.quotes = chat.quotes.filter((quote) => {
+    const stop = quote.start + quote.block.length;
+    if (end <= quote.start) quote.start += shift;
+    else if (from < stop) {
+      const head = from < quote.start;
+      const tail = end > stop;
+      // Bold or italic around a selection keeps its words: find them inside the marks.
+      const raw = before.slice(Math.max(from, quote.start), Math.min(end, stop));
+      const replaced = typed.includes(raw) ? raw : raw.replace(/^\*+|\*+$/g, "");
+      const words = replaced.match(/[\p{L}\p{N}]+/gu) ?? [];
+      if (from <= quote.start && end >= stop) {
+        const at = words.length ? typed.indexOf(replaced) : -1;
+        if (at < 0) return false;
+        quote.start = from + at;
+        quote.block = replaced;
+        return true;
+      }
+      let until = tail ? from : stop + shift;
+      if (head) quote.start = end + shift;
+      if ((head || tail) && words.length) {
+        const at = head ? typed.lastIndexOf(replaced) : typed.indexOf(replaced);
+        if (at >= 0) {
+          if (head) quote.start = from + at;
+          else until = from + at + replaced.length;
+        } else if (words.some((word) => word.length > 2 && typed.includes(word))) {
+          // Some of it is left, but where it ends isn't known: count all of it as quoted.
+          if (head) quote.start = from;
+          else until = end + shift;
+          quote.uncertain = true;
+        }
+      }
+      quote.block = after.slice(quote.start, until);
+      if (!quote.block.replace(/^>\s?/gm, "").trim()) return false;
+    }
+    return true;
+  });
+  chat.quoteDraft = chat.quotes.length ? after : "";
+  if (chat.quotes.length) rememberChatQuotes();
+  return chat.quotes;
+}
+
+/** Append one whole quote after the draft, or return to the one already there. */
+function quoteInQuestion(turn, answer) {
   const input = $("#chat-input");
-  if (composerBusy || input.readOnly) return;
-  const quote = String(text).trim().split(/\r?\n/).map((line) => (line.trim() ? `> ${line}` : ">")).join("\n");
-  const typed = input.value.replace(/\s+$/, "");
-  input.value = `${typed ? `${typed}\n\n` : ""}${quote}\n\n`;
+  if (composerBusy || input.readOnly || !turn.answer) return;
+  const selection = document.getSelection?.();
+  const selected = selectedAnswerText(answer, selection);
+  // Focusing the box clears the page selection. A second press at that caret still means it.
+  const quotes = chatQuestionQuotes(input);
+  const last = turn.selectedQuote;
+  const repeat = last && document.activeElement === input && (!selection || selection.isCollapsed)
+    && input.selectionStart === input.selectionEnd
+    && input.value.slice(0, input.selectionStart).endsWith(`${last}\n\n`);
+  const quote = selected ? questionQuote(selected) : repeat ? last : questionQuote(turn.task.output);
+  const same = quotes.filter((q) => q.block === quote);
+  const existing = same.find((q) => q.message === turn.answer);
+  const at = existing?.start ?? same[0]?.start ?? chatQuoteAt(input.value, quote);
+  // One passage has one source: the same words from another answer would add a second, unseen.
+  if (!existing && at >= 0 && quotes.some((q) => q.message !== turn.answer
+      && at < q.start + q.block.length && q.start < at + quote.length)) {
+    $("#chat-error").textContent = "Your question already quotes these words from another answer. Remove that quote to quote this one.";
+    return;
+  }
+  turn.selectedQuote = selected || repeat ? quote : null;
+  if (at < 0) {
+    const typed = input.value.trimEnd();
+    input.value = `${typed ? `${typed}\n\n` : ""}${quote}\n\n`;
+  }
+  if (!existing) {
+    const start = at < 0 ? input.value.length - quote.length - 2 : at;
+    chat.quotes.push({ start, block: quote, message: turn.answer, labels: turn.labels ?? [], m365: chatTurnHoldsM365(turn) });
+    chat.quoteDraft = input.value;
+    rememberChatQuotes();
+    $("#chat-error").textContent = "";
+  }
+  const end = at < 0 ? input.value.length : at + quote.length;
+  const caret = end + (input.value.startsWith("\n\n", end) ? 2 : input.value.startsWith("\n", end) ? 1 : 0);
   input.focus();
-  input.setSelectionRange?.(input.value.length, input.value.length);
-  if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
+  sizeChatQuestion(input);
+  input.setSelectionRange(caret, caret);
+  if (caret === input.value.length) input.scrollTop = input.scrollHeight;
+  if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
+}
+
+function chatQuoteNeedsConfirmation(chosen, quote) {
+  if (!quote?.m365 || chosen.workiq || chosen.target === "local") return false;
+  const peer = state.trusted.find((t) => t.id === chosen.target);
+  return peer?.other_person || !(peer?.own_peer ?? peer?.own);
+}
+
+/** The agent refused the whole question. Only the owner can send the remaining text. */
+function offerWithoutQuote(err, quotes, thread, responder) {
+  const input = $("#chat-input");
+  const error = $("#chat-error");
+  const before = input.value;
+  const current = () => !authLost && state.mode === "chat" && chat.active === "ask" && chat.thread === thread
+    && $("#chat-responder").value === responder;
+  if (!current()) return;
+  // An edit left it unclear where a quote ends: only the owner can tell what of it to remove.
+  if (quotes.some((quote) => quote.uncertain)) {
+    error.textContent = `${err.message} Remove the quote from your question to send the rest.`;
+    return;
+  }
+  let draft = before;
+  for (const { start, block } of [...quotes].sort((a, b) => b.start - a.start)) {
+    draft = draft.slice(0, start) + draft.slice(start + block.length).replace(/^\n{1,2}/, "");
+  }
+  draft = draft.trim();
+  error.textContent = err.message;
+  const send = el("button", {
+    type: "button", class: "btn small", "data-icon": draft ? "send" : "trash",
+    text: draft ? "Send without the quote" : "Remove the quote",
+    onclick: () => {
+      if (!current() || composerBusy || input.value !== before || !send.isConnected) return;
+      input.value = draft;
+      chat.quotes = [];
+      chat.quoteDraft = "";
+      error.textContent = "";
+      input.focus();
+      sizeChatQuestion(input);
+      renderChatAsk();
+      if (!input.value) return;
+      // A checked lookup needs a new preview for the question without the quote.
+      if (chat.lookup && !chat.lookup.result) {
+        chat.lookup.onReady = () => { if (current() && input.value === draft) return submitComposer(); };
+      } else return submitComposer();
+    },
+  });
+  error.append(" ", send);
 }
 
 /** The status line's words for the tool summary a running answer's progress carries (#2757),
@@ -742,10 +1003,14 @@ async function stopAsk(turn) {
   }
 }
 
+function protectedChatQuestion(turn) {
+  return turn.protectedQuestion || turn.task.chat?.quote_labels?.length;
+}
+
 /** Try again: asks Microsoft 365 the question once more, in the same conversation, which keeps
  * the turn that ended too. */
 function retryWorkiqAsk(turn) {
-  if (authLost) return;
+  if (authLost || protectedChatQuestion(turn)) return;
   if (pendingWorkiqTurn()) {
     $("#chat-error").textContent = "Microsoft 365 is still answering a question. Wait for it, or stop it.";
     return;
@@ -792,13 +1057,17 @@ function renderChatAsk() {
   const pending = m365 && Boolean(pendingWorkiqTurn());
   // An archived conversation is read only: restored from the list, it goes on.
   const archived = Boolean(chat.thread.conversation?.archived_ms);
+  const quotes = chatQuestionQuotes($("#chat-input"));
+  // The ask API names one source message, never just the last of several.
+  const mixed = quotes.some((q) => q.message !== quotes[0].message);
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
   model.parentElement.hidden = effort.parentElement.hidden = m365;
   $("#chat-lookup-options").hidden = m365 || authLost;
-  $("#chat-lookup").disabled = busy;
-  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: !archived && (m365 || pick.valid), pending } : null;
+  $("#chat-lookup").disabled = busy || quotes.some((q) => q.m365);
+  const canAsk = !archived && !mixed && (m365 || pick?.valid);
+  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk, pending } : null;
   if (m365) {
     cancelChatLookup();
     showChatLookup("");
@@ -820,7 +1089,8 @@ function renderChatAsk() {
   if (hint.textContent !== status) hint.replaceChildren(...wholeWords(status));
   hint.hidden = !status;
   const note = $("#chat-audience");
-  const audience = chatAskAudience({ targets, chosen, key, m365, pick, archived });
+  const audience = mixed ? "Quote only one answer per question. Remove the other quotes before sending."
+    : chatAskAudience({ targets, chosen, key, m365, pick, archived, source: quotes[0] });
   if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
 }
 
@@ -830,16 +1100,19 @@ function renderChatAsk() {
  * how to bring another responder's answer along when one stays here. This agent's model gets
  * every answered turn, whoever answered it, as its label policy allows all on the owner's own
  * agent. Either gets the latest of its turns that fit its context's token budget (#2064). */
-function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
+function chatAskAudience({ targets, chosen, key, m365, pick, archived, source }) {
   const thread = chat.thread;
   if (archived) return "This conversation is archived: restore it in the list of conversations to go on.";
+  const choose = pick && !pick.valid ? " Choose an available model and reasoning level." : "";
+  if (chosen && source?.m365) {
+    return `Your question quotes ${chatMemoryLabelWords(source.labels)}: ${chosen.name} gets it if allowed.${choose}`;
+  }
   if (m365) {
     return "Uses your Work IQ sign-in. Follow-ups include recent turns until you start a new conversation. No peer receives them.";
   }
   if (chosen) {
-    const choose = pick.valid ? "" : " Choose an available model and reasoning level.";
     const shown = " Its answer shows here and under Tasks.";
-    const quote = " To bring an answer along, use Quote in question under it.";
+    const quote = source ? "" : " To bring an answer along, use Quote in question under it.";
     const follow = chatFollowUp(thread, chosen.target);
     if (!follow.own && !follow.others) return `Send only your question to ${chosen.name}.${shown}${choose}`;
     if (chosen.target === "local") {
@@ -865,7 +1138,18 @@ function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
   return "Choose one responder. The question is not sent to your chat conversations.";
 }
 
-function updateChatQuestion(typing = false) {
+function updateChatQuestion(typing = false, edit = "") {
+  const input = $("#chat-input");
+  const undone = /^history(Undo|Redo)$/.test(edit) && restoreChatQuotes(input);
+  if (typing && (undone || chat.quotes?.length)) {
+    const count = undone ? -1 : chat.quotes.length;
+    $("#chat-error").textContent = "";
+    if (chatQuestionQuotes(input).length !== count) {
+      sizeChatQuestion(input);
+      return renderChatAsk();
+    }
+  }
+  if (!input.value && input.rows !== 2) input.rows = 2;
   const { responder, target, m365, canAsk, pending } = chat.ask ?? {};
   const { ready, pending: checking } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
   const send = $("#send-btn");
@@ -900,6 +1184,11 @@ function showChatLookup(message, updating = false, problem = "") {
 }
 
 function updateChatLookup(responder, target, typing) {
+  if (chat.quotes?.some((q) => q.m365)) {
+    cancelChatLookup();
+    showChatLookup("Shared notes aren't searched for a question quoting Microsoft 365 content.");
+    return { ready: true, pending: false };
+  }
   const checked = $("#chat-lookup").checked;
   const prompt = $("#chat-input").value.trim();
   if (!checked || !prompt || !target || authLost) {
@@ -927,7 +1216,10 @@ function updateChatLookup(responder, target, typing) {
       } catch (error) {
         preview.error = error.message;
       }
-      if (chat.lookup === preview) updateChatQuestion();
+      if (chat.lookup === preview) {
+        updateChatQuestion();
+        if (preview.result) preview.onReady?.();
+      }
     }, 400);
   }
   const { result, error } = chat.lookup;
@@ -1037,6 +1329,8 @@ function chooseChat(key, conversation = null) {
     chat.active = key;
     showChatContext();
     input.value = chat.drafts.get(key) ?? "";
+    if (key === "ask") sizeChatQuestion(input);
+    else input.rows = 2;
     $("#chat-error").textContent = "";
   }
   chatShowPrivate(key, conversation);
@@ -1142,6 +1436,7 @@ const chatList = {
   // Its context limit's form (#2064): the tokens typed (null: the limit saved), whether it saves,
   // and its error.
   context: { typed: null, saving: false, error: "" },
+  settingsError: "", settingsRevision: 0, memorySaving: false,
 };
 const CHAT_BUSY = {
   pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
@@ -1283,12 +1578,13 @@ async function loadChats() {
   chatList.loading = (async () => {
     do {
       chatList.again = false;
+      const revision = chatList.settingsRevision;
       try {
         const list = await api("/api/chat/conversations");
         if (authLost) return;
         chatList.conversations = list.conversations ?? [];
         chatList.kept = list.kept ?? null;
-        if (list.settings) chatList.settings = list.settings;
+        if (list.settings && revision === chatList.settingsRevision) chatList.settings = list.settings;
         if (list.limits) chatList.limits = list.limits;
         chatList.listError = "";
         if (!chatList.loaded) {
@@ -1304,6 +1600,7 @@ async function loadChats() {
       renderChatList();
       renderChatRetention();
       renderChatContextLimit();
+      renderChatMemorySettings();
     } while (chatList.again && !authLost);
   })();
   try {
@@ -1324,7 +1621,7 @@ function chatOpenAnswering() {
   if (chat.thread.id !== null || chat.thread.turns.length) return;
   const answering = chatList.conversations.find((c) => c.with?.kind === "ask" && c.answering);
   if (!answering) return;
-  chat.thread = { id: answering.id, conversation: null, turns: [] };
+  switchAskThread({ id: answering.id, conversation: null, turns: [] });
   chatReloadThread();
 }
 
@@ -1348,6 +1645,7 @@ function onChatsEvent(msg) {
     if (chat.privateShown?.id === id) chatReloadPrivate();
   } else {
     loadChatSettings();
+    loadChatMemory();
   }
   loadChats();
 }
@@ -1538,7 +1836,7 @@ function chatReopen(view) {
     updateChatAudience();
     return;
   }
-  chat.thread = { id: view.id, conversation: null, turns: [] };
+  switchAskThread({ id: view.id, conversation: null, turns: [] });
   askThreadFrom(chat.thread, view);
   if (chat.active === "ask") updateChatAudience();
   else chooseChat("ask");
@@ -1678,6 +1976,7 @@ async function chatDelete(id) {
   }
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
+  dropDeletedDrafts(chatList.undo);
   const undo = { ids: [id], title, ms: deleted.undo_ms ?? CHAT_UNDO_MS, wasOpen, undoing: false, error: "" };
   undo.timer = setTimeout(() => chatUndoGone(undo), undo.ms);
   chatList.undo = undo;
@@ -1687,9 +1986,15 @@ async function chatDelete(id) {
   chatFocus("undo");
 }
 
+/** The quoted drafts waiting in deleted conversations go once `undo` can't bring those back. */
+function dropDeletedDrafts(undo) {
+  for (const id of undo?.ids ?? []) chat.quotedDrafts.delete(id);
+}
+
 /** Deletion `undo` can't be undone any more: its Undo goes. */
 function chatUndoGone(undo) {
   if (chatList.undo !== undo) return;
+  dropDeletedDrafts(undo);
   const had = $("#chat-undo").contains(document.activeElement);
   chatList.undo = null;
   renderChatList();
@@ -1816,20 +2121,39 @@ async function chatLoadShelf(quiet = false) {
 }
 
 // ---------- Settings › Data and retention: chat conversations ----------
-/** Loads the owner's chat settings (their retention and context limit), as the agent keeps them,
- * for Settings › Data and retention. */
+/** Loads retention, context and memory for Settings › Data and retention and Settings › Chat. */
 async function loadChatSettings() {
+  const revision = chatList.settingsRevision;
   try {
     const answer = await api("/api/chat/settings");
-    if (authLost) return;
+    if (authLost || revision !== chatList.settingsRevision) return;
     chatList.settings = answer.settings ?? null;
+    chatList.settingsError = "";
     if (answer.limits) chatList.limits = answer.limits;
   } catch (err) {
-    if (authLost) return;
+    if (authLost || revision !== chatList.settingsRevision) return;
+    chatList.settingsError = err.message;
     chatList.retention.error = err.message;
   }
   renderChatRetention();
   renderChatContextLimit();
+  renderChatMemorySettings();
+}
+
+/** Takes the agent's `answer` to a save of `changes`, sent at settings revision `revision`. When
+ * another save or restore ended meanwhile, either answer may be the older: this one gives only
+ * what it changed, and the settings are read again. */
+async function chatSettingsSaved(revision, changes, answer) {
+  const overlapped = revision !== chatList.settingsRevision;
+  // A list or settings read begun before this save must not put the old values back.
+  chatList.settingsRevision++;
+  if (answer.settings && !overlapped) chatList.settings = answer.settings;
+  else {
+    const saved = Object.entries(changes).map(([key, value]) => [key, answer.settings?.[key] ?? value]);
+    chatList.settings = { ...chatList.settings, ...Object.fromEntries(saved) };
+  }
+  if (answer.limits) chatList.limits = answer.limits;
+  if (overlapped) await loadChatSettings();
 }
 
 /** The most days the retention may be, as the agent says. */
@@ -1961,9 +2285,10 @@ async function saveChatRetention(submit) {
   r.error = "";
   renderChatRetention();
   try {
-    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify({ retention_days: days }) });
-    chatList.settings = answer.settings ?? { retention_days: days };
-    if (answer.limits) chatList.limits = answer.limits;
+    const changes = { retention_days: days };
+    const revision = chatList.settingsRevision;
+    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify(changes) });
+    await chatSettingsSaved(revision, changes, answer);
     Object.assign(r, { choice: null, days: null, due: null, dueFor: null, saving: false });
     const deleted = answer.deleted ?? [];
     if (deleted.length) chatRetentionDeleted(deleted);
@@ -1988,6 +2313,7 @@ function chatRetentionDeleted(ids) {
   for (const id of ids) chatForget(id);
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
+  dropDeletedDrafts(chatList.undo);
   const undo = {
     ids, title: null, ms: chatList.kept?.undo_ms ?? CHAT_UNDO_MS, wasOpen: ids.includes(open) ? open : null,
     undoing: false, error: "",
@@ -1996,7 +2322,7 @@ function chatRetentionDeleted(ids) {
   chatList.undo = undo;
   undo.offer = offerUndo({
     key: "chat-retention",
-    host: $("#chat-retention-form"),
+    host: $("#chat-retention-form") ?? el("div"),
     what: `${nOf(ids.length, "conversation")} deleted by the retention`,
     ms: undo.ms,
     restore: async () => {
@@ -2006,11 +2332,20 @@ function chatRetentionDeleted(ids) {
     },
     focusAfter: () => $("#chat-retention-on"),
   });
+  // Deleted before the first visit to Settings (a save from the chat): its form takes the Undo then.
+  deferUntilSettings(() => {
+    const node = undoOffered("chat-retention");
+    if (node) $("#chat-retention-form").append(node);
+  }, "chat-retention-undo");
 }
 
 /** The session ended: the page forgets the owner's conversations (private chat is the owner's
  * alone). */
 function forgetChatList() {
+  chat.quotes = [];
+  chat.quoteDraft = "";
+  chat.quoteStates.clear();
+  chat.quotedDrafts.clear();
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
   clearTimeout(chatList.searchTimer);

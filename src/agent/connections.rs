@@ -747,6 +747,7 @@ impl Inner {
         held: Option<&[u64]>,
         as_sent: impl Fn(&LlmTask) -> bool,
     ) {
+        let trust = self.trust.lock().unwrap();
         let peers = self.peers.lock().unwrap();
         // A newer connection sends them.
         let Some(handle) = peers.get(&peer).filter(|handle| handle.conn_id == conn_id) else {
@@ -768,6 +769,14 @@ impl Inner {
                     return false;
                 };
                 if let Message::TaskRequest { task, origin, .. } = &request {
+                    if task.question_only
+                        && !task.m365.is_empty()
+                        && let Err(why) =
+                            self.check_chat_quote(&trust, peer, Some(handle), &task.m365)
+                    {
+                        failing.insert(*task_id, why.to_owned());
+                        return true;
+                    }
                     if !as_sent(task) {
                         // Closing the reply fails the request rather than running it with
                         // different settings after a reconnect to an older version.
@@ -801,6 +810,7 @@ impl Inner {
             })
             .collect();
         drop(peers);
+        drop(trust);
         if back {
             self.renew_grace(peer, conn_id);
         }

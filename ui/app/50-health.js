@@ -436,12 +436,19 @@ function renderSkills() {
   if (skills.length && !shown.length) list.append(paneSectionNone());
 }
 
-/** The run dialog showing other content (a skill or a topic): nothing of a run stays. */
+/** Reset the shared dialog before showing a run, a skill or a topic. */
 function runDialogFor(title) {
-  prepareDialog("#run-dialog");
+  const dialog = prepareDialog("#run-dialog");
+  dialog.runLoad = null;
+  dialog.removeAttribute("aria-describedby");
   hideTopicDelete();
   $("#run-h").textContent = title;
   $("#run-verdict").textContent = "";
+  $("#run-verdict").removeAttribute("data-pass");
+  $("#run-tracked").hidden = true;
+  $("#run-tracked").replaceChildren();
+  $("#run-pulls").hidden = true;
+  $("#run-pulls").replaceChildren();
   $("#run-resume").hidden = true;
   $("#run-resume").replaceChildren();
   $("#run-signatures").replaceChildren();
@@ -454,6 +461,8 @@ function runDialogFor(title) {
   $("#run-perf").hidden = true;
   $("#run-perf-view").replaceChildren();
   $("#run-download").hidden = true;
+  $("#run-report").removeAttribute("aria-busy");
+  $("#run-report").replaceChildren();
 }
 
 async function openSkill(name) {

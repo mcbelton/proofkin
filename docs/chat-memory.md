@@ -96,8 +96,9 @@ you said it again.
 ## Its size limit
 
 The memory's items may hold at most 2,000 characters unless you set another limit, from 500 to
-20,000 (`memory_chars` in `chats/settings.json`, through `POST /api/chat/settings`, which
-changes only the settings its body names). An item takes the characters of its line as a
+20,000 (`memory_chars` in `chats/settings.json`). Set it in **Settings › Chat**, where the
+limit shows with **Change…**, or through `POST /api/chat/settings`, which changes only the
+settings its body names. An item takes the characters of its line as a
 question's context shows it (`Fact, resolved: …`); a forgotten item takes none.
 
 Each save keeps the memory within the limit. When it would go over:
@@ -223,20 +224,42 @@ and the memory covers past them.
 
 ### The light model
 
-`memory_model` in `chats/settings.json`, set through `POST /api/chat/settings`, names it:
+`memory_model` in `chats/settings.json` names it. There is no default: no light model is chosen
+for you, and until you name one nothing is updated. There are two places on the page, and the
+API:
+
+- **The panel's empty state.** While none is named, [What it remembers](conversation-memory.md#the-panel-what-this-conversation-remembers)
+  offers **Choose a light model…**. It lists this agent's models, a fast, cheap one first (for
+  example a Haiku, Luna, Flash or Mini model), and the sensitivity labels it may read, **General**
+  and **unlabeled** by default. Choose a model and labels, then **Save model**. The next
+  answer's update can fill the panel.
+- **Settings › Chat** shows the light model (or **Off**) and the memory's size limit
+  (`memory_chars`), each with **Change…**, as for the context limit. **Turn off** stops updates
+  without removing items already remembered. A model this agent doesn't have is refused, in the
+  agent's words.
+- **The API**, `POST /api/chat/settings`:
 
 ```json
 {"memory_model": {"provider": "copilot", "model": "gpt-5-mini", "labels": ["General", "unlabeled"]}}
 ```
 
 - `provider`: one of this agent's providers (`copilot`, `claude` or `codex`);
-- `model`: its model; left out, the provider's default;
+- `model`: a model this agent allows and the provider offers. `GET /api/models` groups
+  models by provider under `listed`. For a provider that doesn't list models, use a name
+  configured as allowed or as the default. Leave `model` out to use the provider's default;
 - `labels`: the sensitivity labels it may get (`unlabeled` for content without a label); left
   out, every label, as this agent's model may get. Microsoft 365 content without label
   information goes only when it is left out.
 
 It runs read-only, as a question only, in an empty folder, for at most two minutes a prompt. No
-peer can be named; `{"memory_model": null}` turns updates off.
+peer can be named. An update normally asks the light model one short question after each
+answer. Checking proposed items and rebuilding memory can cost additional questions.
+
+Turning it off is one click: **Turn off for all chats** in the panel or **Turn off** in
+Settings › Chat (through the API,
+`{"memory_model": null}`). Updates stop, a memory already saved stays as last saved, and the
+panel then says memory is off and why. Each change of `memory_model` or `memory_chars` is
+recorded in the [settings history](web-ui.md#settings-history).
 
 ### What each update records
 
@@ -291,5 +314,6 @@ The later phases of [#2062](https://github.com/mcbelton/proofkin/issues/2062) bu
   and an eval set holds what a question carries to gates in every test run. See
   [Conversation memory](conversation-memory.md).
 
-The page doesn't offer editing or deleting a message, the update records, nor the
-`memory_chars` and `memory_model` settings, yet: the routes above do.
+The page doesn't offer editing or deleting a message, nor the update records, yet: the routes
+above do. The `memory_chars` and `memory_model` settings are on the page, as
+[above](#the-light-model).

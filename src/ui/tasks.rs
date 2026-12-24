@@ -337,8 +337,9 @@ pub(super) fn start_task_with(
     // [`LlmTask::m365`]) from the start, so a squad's placement skips the members whose machines
     // aren't company-managed, as it does a plan step's (#2311), and moves it to none of them.
     let labels = crate::attachments::labels(&attached);
-    if !chat {
-        task.m365 = labels.clone();
+    match &asked {
+        Some(ask) => task.m365 = ask.labels(),
+        None => task.m365.clone_from(&labels),
     }
     enum Route {
         Local(Arc<dyn Executor>),
@@ -533,7 +534,7 @@ pub(super) fn start_task_with(
             return Err(bad_request(why));
         }
         if chat && !runners.is_empty() && !labels.is_empty() {
-            // A peer answers a question without Microsoft 365 context: it would refuse it.
+            // A protected quote isn't permission to send Microsoft 365 attachments.
             return Err(bad_request(
                 "a peer answers a question without Microsoft 365 content, and an attachment \
                  holds some: ask this agent with it, or send it to the peer as a task",
