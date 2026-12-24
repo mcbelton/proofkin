@@ -753,7 +753,10 @@ const PR_REVIEW = {
     follow: { until: "pull-request-merged", every_mins: 30, for_hours: 168, max_runs: 10 }, settings: {},
     allowed_actions: null, auto_only_when_away: false,
   };
-  const REPO_QUESTION = asked("repo-question", "A question someone asks you in Teams or in mail about one of your repositories", ["reply", "reply-mail"]);
+  const REPO_QUESTION = {
+    ...asked("repo-question", "A question someone asks you in Teams or in mail about one of your repositories", ["reply", "reply-mail"]),
+    settings: { send_conversation: false },
+  };
   const STATUS_QUESTION = asked("status-question", "A question about where something of one of your repositories stands", ["reply", "reply-mail"]);
   const BUILD_FAILURE = asked("build-failure", "A build or a check that failed on a pull request you opened yourself", ["plan"]);
   const BUILTINS = [{ ...PR_REVIEW, allowed_actions: null, auto_only_when_away: false }, ASSIGNED, REPO_QUESTION, STATUS_QUESTION, BUILD_FAILURE];
@@ -791,6 +794,8 @@ const PR_REVIEW = {
     assert.equal(words($("#inbox-handler-auto-away")), "This built-in handler acts on its own only while you are away, even at Always.");
     assert.equal($("#inbox-handler-follow").checked, false);
     assert.equal($("#inbox-handler-pr-review").hidden, true);
+    // Only a repository question's handler has the setting that sends its conversation (#3053).
+    assert.equal($("#inbox-handler-repo-question").hidden, builtin !== REPO_QUESTION);
   }
   for (const action of ["reply", "reply-mail"]) {
     await pick(startFrom, "repo-question");
@@ -850,6 +855,43 @@ const PR_REVIEW = {
   await fire($("#inbox-handler-cancel"), "click");
   assert.equal(dialog.open, false);
   assert.deepEqual(requests, []);
+
+  // ---------- sending a question's conversation to its answering task (#3053) ----------
+  // Off until the owner ticks it; ticked, it is sent and shown again by Change…; a refusal
+  // naming it shows under it; and unticked, it goes back to its default.
+  const sendConversation = $("#inbox-handler-send-conversation");
+  const sentSettings = () => requests.splice(0).map((call) => JSON.parse(call.slice(call.indexOf("{"))).settings);
+  await fire($("#inbox-handler-add"), "click");
+  await pick(startFrom, "repo-question");
+  assert.equal(sendConversation.checked, false);
+  assert.equal(words(sendConversation.closest("label")), "Send the question's conversation to the answering task");
+  requests.length = 0;
+  answer = () => ({ status: 400, body: { error: "send_conversation is true or false", field: "settings.send_conversation" } });
+  await fire(form, "submit");
+  assert.deepEqual(sentSettings(), [{ send_conversation: null }]);
+  assert.equal(dialog.open, true);
+  assert.equal(words($("#inbox-handler-send-conversation-error")), "Send_conversation is true or false.");
+  sendConversation.checked = true;
+  const asking = {
+    ...fixer, kind: "repo-question", builtin: "repo-question", about_shown: REPO_QUESTION.about,
+    actions: REPO_QUESTION.actions, settings: { send_conversation: true },
+  };
+  answer = () => ({ body: { handler: asking, notice: null, handlers: handlers([live, asking], { builtins: BUILTINS }) } });
+  await fire(form, "submit");
+  assert.deepEqual(sentSettings(), [{ send_conversation: true }]);
+  assert.equal(dialog.open, false);
+  answer = picking;
+  await fire(button("repo-question", "change"), "click");
+  assert.equal($("#inbox-handler-repo-question").hidden, false);
+  assert.equal(sendConversation.checked, true);
+  sendConversation.checked = false;
+  requests.length = 0;
+  answer = () => ({ body: { handler: { ...asking, settings: {} }, notice: null, handlers: handlers([live], { builtins: BUILTINS }) } });
+  await fire(form, "submit");
+  assert.deepEqual(sentSettings(), [{ send_conversation: null }]);
+  assert.equal(dialog.open, false);
+  toasts.length = 0;
+
   answer = () => ({ body: handlers([live], { builtins: [PR_REVIEW] }) });
   await S.loadInboxHandlers();
   requests.length = 0;

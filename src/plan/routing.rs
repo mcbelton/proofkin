@@ -20,7 +20,7 @@ use super::{
     KeptWork, Plan, Recipients, RunContext, SentStep, SentWork, SquadStore, Step, StepRoute,
     StepState, Target,
 };
-use crate::agent::{Agent, ApprovalSteps, Delivered, PeerGone, PeerInfo, PeerPaused};
+use crate::agent::{Agent, ApprovalSteps, Delivered, PeerGone, PeerInfo, PeerPaused, SendCheck};
 use crate::check_history::CheckHistory;
 use crate::llm::LlmTask;
 use crate::protocol::{Phase, Progress};
@@ -432,11 +432,13 @@ pub(super) async fn unless_moved(
 /// agent stops again, and a task doesn't keep this agent from restarting while it waits. A
 /// pull request step's (`pull`: the run's pauses, and the stop that hands on a round in
 /// progress) goes as [`pausing_rounds`] says. Its task's peer tells `clock` when the task runs
-/// there (see [`StepClock::at_member`]), and the run's `ledger` what it does.
+/// there (see [`StepClock::at_member`]), and the run's `ledger` what it does. `resend` tells
+/// whether it may still be sent to that peer (see [`super::own_peer::send_check`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
     sent: SentStep,
+    resend: Option<SendCheck>,
     progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
     retro: &crate::retro::Trace,
     ledger: &crate::run_ledger::Ledger,
@@ -454,7 +456,7 @@ pub(super) fn rejoin(
     let work: Work = match (sent.work, peer) {
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent
-                .rejoin_task(peer, sent.task_id, *task, origin)
+                .rejoin_checked_task(peer, sent.task_id, *task, origin, resend)
                 .keeping_logs();
             // It doesn't keep this agent from restarting again while it waits (#1800).
             agent.keep_through_restart(sent.task_id);
@@ -491,7 +493,15 @@ pub(super) fn rejoin(
             };
             Box::pin(async move {
                 agent
-                    .ask_approval(approver, task_id, &ask, true, approval_steps, review)
+                    .ask_approval(
+                        approver,
+                        task_id,
+                        &ask,
+                        true,
+                        approval_steps,
+                        review,
+                        resend,
+                    )
                     .await
             })
         }
@@ -606,6 +616,12 @@ pub(super) fn fresh_recipients(agent: &Agent, ctx: &RunContext) -> Recipients {
     }
 }
 
+/// [`fresh_recipients`], with who is the owner's own as their profile tells at this moment too
+/// (see [`super::own_peer::as_now`]): for what goes only to the owner's own peers.
+pub(super) fn own_recipients(agent: &Agent, ctx: &RunContext) -> Recipients {
+    super::own_peer::as_now(agent.trusted(), &ctx.recipients, ctx.owner_profile.as_ref())
+}
+
 /// A stopped squad step needs another member, not merely a connected squad.
 pub(crate) fn check_resume_members(
     plan: &Plan,
@@ -684,7 +700,14 @@ pub(super) fn pick_peer(
     let recipients = kept
         .filter(|work| !work.labels.is_empty())
         .map(|_| fresh_recipients(agent, ctx));
-    let leaves_out = |p: &PeerInfo| left_out(step, p, ctx, kept, recipients.as_ref());
+    // By the allowlist and the owner's profile as they are now, a step for the owner's own
+    // peer goes to no one else's (`pin=own`, #3053), nor does one that comes after it.
+    let own = (step.pin.own || carries.own).then(|| own_recipients(agent, ctx));
+    let leaves_out = |p: &PeerInfo| {
+        own.as_ref()
+            .and_then(|recipients| super::own_peer::refusal(step, p, recipients, squads))
+            .or_else(|| left_out(step, p, ctx, kept, recipients.as_ref()))
+    };
     if let Target::Peer(name) = &step.target
         && let Some(peer) = all.iter().find(|p| &p.name == name)
         && let Some(why) = leaves_out(peer)
@@ -731,7 +754,7 @@ pub(super) fn pick_peer(
     );
     // Never on a member whose machine isn't company-managed, for work that stays on managed
     // machines (#2311).
-    let recipients = fresh_recipients(agent, ctx);
+    let recipients = own.clone().unwrap_or_else(|| fresh_recipients(agent, ctx));
     let kept_off = super::managed::kept_off(step, &peers, squads, &recipients, carries);
     let chosen = super::managed::around(step, &peers, squads, &kept_off, |peers| {
         super::absences::around(peers, &leaving, |peers| {
@@ -1005,6 +1028,7 @@ fn squad_pick(
         wakes,
         // Work IQ is Microsoft 365 content, which its model reads there (#2311).
         &super::managed::Carries {
+            own: false,
             m365: !task.m365.is_empty() || step.uses_workiq_tools(),
             work: None,
         },
@@ -1138,6 +1162,10 @@ mod tests {
         };
         let plain = RunContext::default();
         assert_eq!(pick(review, &plain, None).unwrap().peer.name, "w1");
+        let own = &Plan::parse("answer @w1:app pin=own Answer it")
+            .unwrap()
+            .steps[0];
+        assert_eq!(pick(own, &plain, None).unwrap().peer.name, "w1");
         let kept = |patch: Option<&str>| StepRoute {
             kept: Some(KeptWork {
                 patch: patch.map(Into::into),
@@ -1173,6 +1201,28 @@ mod tests {
             assert_eq!(format!("{error:#}"), why);
             assert!(!error.is::<PeerGone>(), "{error:#}");
         }
+        // Another person's by the allowlist as it is when the step is sent (#3053).
+        let trusted = agent.trusted();
+        let mut others = trusted.get_by_name("w1").unwrap().clone();
+        others.own = false;
+        let w1 = others.id;
+        agent.allow(others);
+        assert_eq!(
+            format!("{:#}", pick(own, &plain, None).unwrap_err()),
+            "w1 isn't your own peer, and pin=own keeps the step on one of yours"
+        );
+        assert_eq!(pick(review, &plain, None).unwrap().peer.name, "w1");
+        // The owner's own as the plan started, but not by their profile as it is now.
+        let mut changed = RunContext::default();
+        changed.recipients.own.peers.push(w1);
+        assert_eq!(pick(own, &changed, None).unwrap().peer.name, "w1");
+        let home = tempfile::tempdir().unwrap();
+        changed.owner_profile =
+            Some(crate::profile::Profile::open_in(home.path(), "alice").unwrap());
+        assert_eq!(
+            format!("{:#}", pick(own, &changed, None).unwrap_err()),
+            "w1 isn't your own peer, and pin=own keeps the step on one of yours"
+        );
         agent.shutdown().await;
     }
 }
