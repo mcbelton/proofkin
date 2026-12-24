@@ -45082,6 +45082,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "checkboxes, not buttons",
         ),
         (
+            "ui/app/35-plan-settings.js",
+            "fields.disabled = true;",
+            "the release settings' fields while they save, not buttons: Save is busy and has the focus",
+        ),
+        (
             "ui/app/40-schedules.js",
             "if (box) { box.checked = false; box.disabled = true; }",
             "a fix filed already: a checkbox that no longer applies",
