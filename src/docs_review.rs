@@ -391,13 +391,6 @@ pub fn parse(text: &str) -> Review {
     review
 }
 
-/// The findings of [`REVIEW`] in `docs` (the Documents view's documents), if it is there.
-pub fn findings_in(docs: &crate::docs::Documents) -> Vec<Finding> {
-    docs.get(REVIEW)
-        .map(|text| parse(text).findings)
-        .unwrap_or_default()
-}
-
 /// The built-in check `review:findings`: [`REVIEW`] says which documents it reviewed (each
 /// in the folder), and each finding has a valid severity, where it is (a reviewed document),
 /// what should change and a suggestion; its Diagrams section covers every reviewed document

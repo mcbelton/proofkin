@@ -139,8 +139,8 @@ mod workiq;
 
 pub use compress::MIN_COMPRESS_BYTES;
 use documents::{
-    create_preview, docs_sandbox_file, is_capability, open_documents, preview_file, preview_index,
-    preview_root,
+    create_preview, docs_sandbox_file, is_capability, open_document, open_documents, preview_file,
+    preview_index, preview_root,
 };
 use github::{
     GithubLoginBody, add_to_board, board_add_state, cancel_github_flow, github_copilot_review,
@@ -2850,6 +2850,7 @@ async fn start_inner(
         .route("/api/pr/approvals", post(pull_request_approvals))
         .route("/api/previews", post(create_preview))
         .route("/api/documents", post(open_documents))
+        .route("/api/documents/open", post(open_document))
         .route("/api/approvals/{id}", post(answer_approval))
         .route("/api/approvals/{id}/changes", get(approval_changes))
         .route("/api/ops", get(ops_state))

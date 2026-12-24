@@ -22300,12 +22300,141 @@ fn buttons_with_an_icon_name_one_the_stylesheet_draws() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// The Documents view (#1040) lists a shared design package's documents, README first,
-/// and serves them only inside the documents sandbox: an opaque origin (no
-/// allow-same-origin) with no network, under its own content security policy. The page
-/// that asked gets their paths, never their text; in the sandbox's page the text is inert
-/// JSON data, so markup in a document can't end its element. The reader's files come from
-/// /docs-sandbox/ under the same policy, and nothing else does.
+async fn documents_post(port: u16, token: Option<&str>, path: Option<&str>) -> Response {
+    let mut body = json!({"share": "app"});
+    let route = if let Some(path) = path {
+        body["path"] = json!(path);
+        "/api/documents/open"
+    } else {
+        "/api/documents"
+    };
+    request(
+        port,
+        "POST",
+        route,
+        &format!("127.0.0.1:{port}"),
+        token,
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn documents_open_individually_up_to_two_mib_regardless_of_their_total_size() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    std::fs::create_dir(app.path().join("docs")).unwrap();
+    let limit = 2 * 1024 * 1024;
+    let files = [
+        ("README.md", "a".repeat(limit - 1)),
+        ("docs/more.md", "é".repeat(100)),
+    ];
+    for (path, text) in &files {
+        std::fs::write(app.path().join(path), text).unwrap();
+    }
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    shares.add("app", app.path(), Access::ReadOnly).unwrap();
+    agent.set_shares(shares);
+    let listed = documents_post(port, Some(&token), None).await.json();
+    assert_eq!(listed["limit_bytes"], limit);
+    assert_eq!(listed["total"], 2);
+    assert_eq!(listed["left_out"], json!([]));
+    assert_eq!(listed["documents"].as_array().unwrap().len(), 2);
+    for (i, (path, text)) in files.into_iter().enumerate() {
+        assert_eq!(
+            listed["documents"][i],
+            json!({"path": path, "bytes": text.len(), "too_large": false})
+        );
+        let opened = documents_post(port, Some(&token), Some(path)).await;
+        assert_eq!(opened.status, 200);
+        assert_eq!(
+            opened.json(),
+            json!({"path": path, "bytes": text.len(), "text": text})
+        );
+    }
+    for size in [limit, limit + 1] {
+        std::fs::write(app.path().join("README.md"), vec![b'x'; size]).unwrap();
+        let listed = documents_post(port, Some(&token), None).await.json();
+        assert_eq!(
+            listed["documents"][0],
+            json!({"path": "README.md", "bytes": size, "too_large": size > limit})
+        );
+        let opened = documents_post(port, Some(&token), Some("README.md")).await;
+        assert_eq!(opened.status, 200);
+        if size == limit {
+            assert_eq!(opened.json()["text"].as_str().unwrap().len(), limit);
+        } else {
+            assert_eq!(
+                opened.json(),
+                json!({"path": "README.md", "bytes": size, "too_large": true})
+            );
+        }
+    }
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn documents_open_past_400_but_only_for_listed_paths_with_current_access() {
+    let home = tempfile::tempdir().unwrap();
+    let app = home.path().join("app");
+    std::fs::create_dir_all(app.join("docs")).unwrap();
+    std::fs::write(home.path().join("secret.md"), "outside").unwrap();
+    std::fs::write(app.join("notes.md"), "not listed").unwrap();
+    std::fs::write(app.join("README.md"), "first").unwrap();
+    for i in 0..401 {
+        std::fs::write(app.join(format!("docs/{i:03}.md")), "body").unwrap();
+    }
+    let oversized = 2 * 1024 * 1024 + 1;
+    std::fs::write(app.join("docs/400.md"), vec![b'x'; oversized]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.path().join("secret.md"), app.join("docs/000-link.md"))
+        .unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    shares.add("app", &app, Access::ReadOnly).unwrap();
+    agent.set_shares(shares);
+    let listed = documents_post(port, Some(&token), None).await.json();
+    assert_eq!(listed["total"], 402);
+    assert_eq!(listed["documents"].as_array().unwrap().len(), 402);
+    assert_eq!(listed["left_out"], json!([]));
+    assert_eq!(listed["documents"][400]["path"], "docs/399.md");
+    assert_eq!(
+        listed["documents"][401],
+        json!({"path": "docs/400.md", "bytes": oversized, "too_large": true})
+    );
+    let opened = documents_post(port, Some(&token), Some("docs/399.md")).await;
+    assert_eq!(opened.json()["text"], "body");
+    let large = documents_post(port, Some(&token), Some("docs/400.md")).await;
+    assert_eq!(large.json(), listed["documents"][401]);
+    let denied = documents_post(port, None, Some("README.md")).await;
+    assert_eq!(denied.status, 401);
+    for path in [
+        "notes.md",
+        "docs/missing.md",
+        "docs/000-link.md",
+        "docs/../README.md",
+        "docs/../../secret.md",
+        r"docs\..\..\secret.md",
+        "/README.md",
+        app.join("README.md").to_str().unwrap(),
+    ] {
+        let denied = documents_post(port, Some(&token), Some(path)).await;
+        assert_eq!(denied.status, 404, "{path}: {}", denied.body);
+        assert!(denied.json()["error"].is_string());
+    }
+    agent.set_shares(ShareStore::with_data(home.path().join("data")));
+    let list = documents_post(port, Some(&token), None).await;
+    let open = documents_post(port, Some(&token), Some("README.md")).await;
+    assert_eq!(list.status, 400);
+    assert_eq!(open.status, list.status);
+    assert_eq!(open.json(), list.json());
+    agent.shutdown().await;
+}
+
+/// The Documents view (#1040) lists a shared design package's documents, README first.
+/// The sandbox and its scripts have their own content security policy. Neither the
+/// list nor the sandbox page contains the documents' text.
 #[tokio::test]
 async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in_the_sandbox() {
     let home = tempfile::tempdir().unwrap();
@@ -22373,7 +22502,7 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| p.as_str().unwrap())
+        .map(|p| p["path"].as_str().unwrap())
         .collect();
     assert_eq!(paths[0], "README.md", "{paths:?}");
     assert_eq!(paths[1], "spec/SPEC.md", "{paths:?}");
@@ -22390,7 +22519,7 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
         !paths.iter().any(|p| p.starts_with("prototype/")),
         "{paths:?}"
     );
-    // Their text reaches only the sandbox.
+    // Only an authenticated open returns text.
     assert!(!made.body.contains("steal()"), "{}", made.body);
     assert!(!made.body.contains("Member"), "{}", made.body);
 
@@ -22422,7 +22551,7 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
     }
     assert!(!page.headers.contains("allow-same-origin"));
     assert!(page.headers.contains("x-content-type-options: nosniff"));
-    // The documents are data, and the only scripts are the reader's.
+    // The index is data, and the only scripts are the reader's.
     assert!(
         page.body
             .contains(r#"<script type="application/json" id="docs-data">"#)
@@ -22438,13 +22567,14 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
     }
     assert!(!page.body.contains("<script>steal()"));
     assert!(!page.body.contains("<img src=x"));
+    assert!(!page.body.contains("steal()") && !page.body.contains("M[Member]:::actor"));
+    assert!(page.body.contains("design/architecture.md"));
+    let opened = documents_post(port, Some(token), Some("README.md")).await;
     assert!(
-        page.body
-            .contains(r"\u003c/script\u003e\u003cscript\u003esteal()")
-    );
-    assert!(
-        page.body.contains("M[Member]:::actor"),
-        "Mermaid source as data"
+        opened.json()["text"]
+            .as_str()
+            .unwrap()
+            .contains("<script>steal()")
     );
 
     for (file, kind) in [
@@ -22638,7 +22768,8 @@ async fn the_documents_view_answers_the_reviews_findings_with_their_documents() 
         answer["documents"]
             .as_array()
             .unwrap()
-            .contains(&serde_json::json!("review/ai-review.md"))
+            .iter()
+            .any(|d| d["path"] == "review/ai-review.md")
     );
     let findings = answer["findings"].as_array().unwrap();
     let summary: Vec<(&str, &str, &str)> = findings

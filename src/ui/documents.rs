@@ -148,14 +148,36 @@ pub(super) struct DocumentsBody {
     project: Option<String>,
 }
 
-/// Opens the Documents view of a run's result, a shared folder, a linked repository or a
-/// project (see [`crate::docs`]): returns its sandbox's address, what it shows and the
-/// documents' paths, with the findings of a model's review among them. The documents' text
-/// goes only to the sandbox.
+#[derive(Deserialize)]
+pub(super) struct OpenDocumentBody {
+    #[serde(flatten)]
+    source: DocumentsBody,
+    path: String,
+}
+
+pub(super) async fn open_document(
+    State(s): State<AppState>,
+    Json(body): Json<OpenDocumentBody>,
+) -> Result<Json<Value>, ApiError> {
+    documents(&s, body.source, Some(&body.path)).await
+}
+
 pub(super) async fn open_documents(
     State(s): State<AppState>,
     Json(body): Json<DocumentsBody>,
 ) -> Result<Json<Value>, ApiError> {
+    documents(&s, body, None).await
+}
+
+/// Rebuild the same authorized index for both routes. A requested path selects an
+/// entry in that index; it is never used to build a filesystem path or a GitHub ref.
+async fn documents(
+    s: &Shared,
+    body: DocumentsBody,
+    open: Option<&str>,
+) -> Result<Json<Value>, ApiError> {
+    let patches;
+    let api;
     let (docs, title, source) = if let Some(run) = &body.run {
         validate_name(run).map_err(|_| bad_request("invalid run"))?;
         if let Some(step) = &body.step {
@@ -168,12 +190,12 @@ pub(super) async fn open_documents(
             Some(step) => vec![step.clone()],
             None => record.steps.iter().map(|st| st.step.id.clone()).collect(),
         };
-        let patches: Vec<String> = steps
+        patches = steps
             .iter()
             .filter_map(|step| {
                 std::fs::read_to_string(dir.join(run).join(format!("{step}.patch"))).ok()
             })
-            .collect();
+            .collect::<Vec<_>>();
         let source = match &body.step {
             Some(step) => format!("run {run}, step {step}"),
             None => format!("run {run}"),
@@ -193,10 +215,11 @@ pub(super) async fn open_documents(
             .ok_or_else(|| bad_request(format!("this agent shares no folder '{name}'")))?;
         let docs = tokio::task::spawn_blocking(move || crate::docs::from_dir(&path))
             .await
+            .map_err(internal)?
             .map_err(internal)?;
         (docs, name.clone(), format!("shared folder {name}"))
     } else if let Some(name) = &body.repo {
-        let (repo, creds) = linked(&s, name)?;
+        let (repo, creds) = linked(s, name)?;
         let branch = body
             .branch
             .as_deref()
@@ -207,7 +230,7 @@ pub(super) async fn open_documents(
             (None, Some(branch)) => crate::docs::At::Branch(branch.to_owned()),
             (None, None) => crate::docs::At::Branch(repo.branch.clone()),
         };
-        let api = crate::tracker::GhApi::new(creds);
+        api = crate::tracker::GhApi::new(creds);
         let (docs, label) = crate::docs::from_github(&api, &repo.slug, &at)
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -223,7 +246,7 @@ pub(super) async fn open_documents(
         let creds = profile
             .github()
             .map_err(|e| bad_request(format!("{e:#}")))?;
-        let api = crate::tracker::GhApi::new(creds);
+        api = crate::tracker::GhApi::new(creds);
         let (mut repos, mut labels, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for slug in &project.repos {
             let branch = linked
@@ -247,36 +270,74 @@ pub(super) async fn open_documents(
         if !unread.is_empty() {
             source += &format!(" (not read: {})", unread.join("; "));
         }
-        (crate::docs::combine(&repos), name.clone(), source)
+        (crate::docs::combine(repos), name.clone(), source)
     } else {
         return Err(bad_request(
             "give a run, a shared folder, a linked repository with a branch or pull request, \
              or a project",
         ));
     };
-    let paths: Vec<&str> = crate::docs::ordered(&docs)
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
-    if paths.is_empty() {
+    if let Some(path) = open {
+        let Some(doc) = docs.get(path) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "that document is not listed" })),
+            ));
+        };
+        let bytes = doc.bytes;
+        if doc.too_large() {
+            return Ok(Json(
+                json!({ "path": path, "bytes": bytes, "too_large": true }),
+            ));
+        }
+        let text = doc
+            .text()
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        return Ok(Json(json!({ "path": path, "bytes": bytes, "text": text })));
+    }
+    if docs.is_empty() {
         return Err(bad_request(crate::docs::NONE_HERE));
     }
-    let site = crate::docs::site(&title, &source, &docs);
+    // Only the review is needed for the findings the owner can pick from (#1041).
+    let review = docs.get(crate::docs_review::REVIEW);
+    let has_review = review.is_some();
+    let mut findings = Vec::new();
+    if let Some(doc) = review
+        && !doc.too_large()
+    {
+        let text = doc
+            .text()
+            .await
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        findings = crate::docs_review::parse(&text)
+            .findings
+            .iter()
+            .map(crate::docs_review::Finding::json)
+            .collect();
+    }
+    let documents: Vec<_> = crate::docs::ordered(docs)
+        .into_iter()
+        .map(
+            |(path, doc)| json!({ "path": path, "bytes": doc.bytes, "too_large": doc.too_large() }),
+        )
+        .collect();
+    let mut answer = json!({
+        "title": title,
+        "source": source,
+        "documents": documents,
+        "total": documents.len(),
+        "limit_bytes": crate::docs::MAX_BYTES,
+        "left_out": [],
+        "review": crate::docs_review::REVIEW,
+        "findings": findings,
+    });
+    let site = crate::docs::site(&title, &answer);
     let cap = s
         .previews
         .add_with_policy(site, crate::docs::DOCS_CSP)
         .ok_or_else(|| internal("the documents' page is missing"))?;
-    // A model's review (#1041): its findings, as text, for the owner to pick from.
-    let findings: Vec<Value> = crate::docs_review::findings_in(&docs)
-        .iter()
-        .map(crate::docs_review::Finding::json)
-        .collect();
-    Ok(Json(json!({
-        "url": format!("/preview/{cap}/"),
-        "title": title,
-        "source": source,
-        "documents": paths,
-        "review": docs.contains_key(crate::docs_review::REVIEW),
-        "findings": findings,
-    })))
+    answer["url"] = json!(format!("/preview/{cap}/"));
+    answer["review"] = json!(has_review);
+    Ok(Json(answer))
 }
