@@ -1,7 +1,7 @@
 // ---------- chat conversations ----------
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
-  ask: null, lookup: null, lookupTexts: new Map(),
+  ask: null, quotes: [], quoteDraft: "", lookup: null, lookupTexts: new Map(),
   m365: { account: null, agents: [] },
   // Ask an agent's conversation (#1744): kept conversation `id`, as the agent answers with it
   // (`conversation`, with the pages of its messages read so far), or a new one (both null); its
@@ -250,7 +250,8 @@ function askTurnsOf(conversation) {
     const target = answer?.by ?? (live?.workiq ? live.target : null) ?? conversation.with?.target ?? null;
     turns.push({
       task, target, name: askTurnName(conversation, answer, live), kept: true, m365: Boolean(answer?.m365),
-      question: question.id ?? null, answer: answer?.id ?? null, receipt: answer?.receipt ?? null,
+      question: question.id ?? null, protectedQuestion: Boolean(question.m365 || question.labels?.length),
+      answer: answer?.id ?? null, labels: answer?.labels ?? [], receipt: answer?.receipt ?? null,
     });
   });
   return turns;
@@ -267,7 +268,7 @@ function askThreadFrom(thread, conversation) {
     const was = drawn.get(turn.task.id);
     return was ? Object.assign(was, {
       task: turn.task, name: turn.name, target: turn.target, kept: true, m365: turn.m365, question: turn.question,
-      answer: turn.answer, receipt: turn.receipt,
+      protectedQuestion: turn.protectedQuestion, answer: turn.answer, labels: turn.labels, receipt: turn.receipt,
     }) : turn;
   });
   const ids = new Set(kept.map((t) => t.task.id));
@@ -335,6 +336,12 @@ function chatPickResponder(conversation) {
   renderChatAsk();
 }
 
+function chatTurnHoldsM365(turn) {
+  const by = turn.target ?? "";
+  return turn.m365 || turn.labels?.length > 0 || turn.task.workiq || isWorkiqResponder(by)
+    || state.peers?.some((p) => p.id === by && p.chat_workiq);
+}
+
 /** What a follow-up to peer `target` carries of the Ask conversation `thread` (#2061), as the
  * agent decides it: whether the peer answered turns there (`own`), which go with it unless the
  * owner turned that off for it on the allowlist (`carry`), and whether other responders answered
@@ -349,10 +356,7 @@ function chatFollowUp(thread, target) {
       continue;
     }
     follow.others = true;
-    const by = turn.target ?? "";
-    if (turn.m365 || turn.task.workiq || isWorkiqResponder(by) || state.peers?.some((p) => p.id === by && p.chat_workiq)) {
-      follow.m365 = true;
-    }
+    if (chatTurnHoldsM365(turn)) follow.m365 = true;
   }
   return follow;
 }
@@ -448,7 +452,8 @@ function askTurnNode(turn, announce = false) {
     Object.assign(turn.view, { who, said, sep, step, heard, partial, stop, shown: null, status: null });
     showAskProgress(turn);
   } else if (task.status === "done") {
-    node.append(askAnswerNode(task));
+    const answer = askAnswerNode(task);
+    node.append(answer);
     // What went with its question (#2064).
     const context = chatReceiptNode(turn);
     if (context) node.append(context);
@@ -458,9 +463,13 @@ function askTurnNode(turn, announce = false) {
     if (task.output || correction) {
       node.append(el("div", { class: "task-actions" }, task.output ? el("button", {
         "data-icon": "chat",
-        type: "button", class: "btn small", title: "Copy this answer into the question box, as a quote",
+        // A live task can finish before the conversation supplies the answer's id and labels.
+        type: "button", class: "btn small", disabled: !turn.answer,
+        title: turn.answer ? "Quote the selected text or the whole answer in the question box" : "Waiting for the saved answer",
         id: task.id == null ? null : `ask-quote-${task.id}`,
-        onclick: () => quoteInQuestion(task.output),
+        // Don't let the button take the selection before click reads it.
+        onmousedown: (event) => { if (event.button === 0) event.preventDefault(); },
+        onclick: () => quoteInQuestion(turn, answer.querySelector(".md")),
       }, "Quote in question") : null, correction));
     }
     const marking = chatMemoryMarkError(turn);
@@ -479,7 +488,9 @@ function askTurnNode(turn, announce = false) {
     node.append(el("p", { class: task.status === "cancelled" ? "muted" : "warn-text", role: announce ? "alert" : null, text: why }));
     const context = chatReceiptNode(turn);
     if (context) node.append(context);
-    if (retry) {
+    if (retry && protectedChatQuestion(turn)) {
+      node.append(el("p", { class: "muted small", text: "To ask again, quote the answer again in Chat." }));
+    } else if (retry) {
       node.append(el("div", { class: "task-actions" }, el("button", {
         "data-icon": "refresh",
         type: "button", class: "btn small", title: "Ask this question again",
@@ -491,17 +502,169 @@ function askTurnNode(turn, announce = false) {
   return node;
 }
 
-/** Quote in question (#2061): answer `text` as a Markdown quote in the question box, after what
- * is typed there, the caret after it, to bring it along to whoever is asked next. */
-function quoteInQuestion(text) {
+/** Only a selection wholly inside this answer counts, not its sources or another turn. */
+function selectedAnswerText(answer, selection) {
+  if (!selection || selection.isCollapsed || !answer?.contains(selection.anchorNode)
+      || !answer.contains(selection.focusNode)) return "";
+  const text = selection.toString();
+  let from = 0;
+  let quoted = "";
+  // A rendered link includes the destination host, but not the address needed to follow it.
+  for (const link of answer.querySelectorAll("a.md-link")) {
+    if (!selection.containsNode(link, true)) continue;
+    const host = link.querySelector(".md-host").textContent;
+    const label = link.textContent.slice(0, -host.length);
+    let at = text.indexOf(link.textContent, from);
+    // The selection may end at the label, before the host the page added.
+    if (at < 0 && text.endsWith(label)) at = text.length - label.length;
+    if (at < from) continue;
+    quoted += `${text.slice(from, at)}[${label}](${link.getAttribute("href")})`;
+    from = at + label.length;
+    if (text.startsWith(host, from)) from += host.length;
+  }
+  return (quoted + text.slice(from)).trim();
+}
+
+/** Keep the addresses out of the prose but inside the same quoted block (#3685). */
+function questionQuote(text) {
+  const links = [];
+  // Don't give a reference already in the answer a new destination.
+  const taken = new Set(Array.from(text.matchAll(/\]\[(\d+)\]/g), (match) => match[1]));
+  let number = 1;
+  const body = text.trim().replace(/`[^`]*`|(?<!!)\[([^\]\n]+)\]\((https?:\/\/[^\s()<>"]+)\)/g,
+    (match, label, url) => {
+      if (!url) return match;
+      while (taken.has(String(number))) number++;
+      links.push(`[${number}]: ${url}`);
+      return `[${label}][${number++}]`;
+    });
+  const lines = body.split(/\r?\n/);
+  if (links.length) lines.push("", ...links);
+  return lines.map((line) => line.trim() ? `> ${line}` : ">").join("\n");
+}
+
+function sizeChatQuestion(input) {
+  input.rows = Math.max(2, input.value.split("\n", 12).length);
+  // Count soft wraps too, once the box is visible (focus switches Preview back to Write).
+  if (input.rows < 12 && input.clientHeight && input.scrollHeight > input.clientHeight) {
+    const line = parseFloat(getComputedStyle(input).lineHeight);
+    input.rows = Math.min(12, input.rows + Math.ceil((input.scrollHeight - input.clientHeight) / line));
+  }
+}
+
+function chatQuoteAt(text, block) {
+  return `\n\n${text}\n\n`.indexOf(`\n\n${block}\n\n`);
+}
+
+/** Track the inserted ranges, not just exact text: fixing a space or trimming a passage
+ * doesn't make the rest public. Replacing a whole range forgets it, even on a later paste. */
+function chatQuestionQuotes(input) {
+  if (!chat.quotes?.length) return [];
+  const before = chat.quoteDraft;
+  const after = input.value;
+  if (before === after) return chat.quotes;
+  let from = 0;
+  const shift = after.length - before.length;
+  // At a deletion, the following quote may start with the same words as the removed one.
+  const caret = input.selectionStart;
+  const limit = caret >= shift && after.slice(caret) === before.slice(caret - shift) ? caret : after.length;
+  while (from < limit && before[from] === after[from]) from++;
+  let end = before.length;
+  while (end > from && end + shift > from && before[end - 1] === after[end + shift - 1]) end--;
+  chat.quotes = chat.quotes.filter((quote) => {
+    const stop = quote.start + quote.block.length;
+    if (end <= quote.start) quote.start += shift;
+    else if (from < stop) {
+      if (from <= quote.start && end >= stop) {
+        quote.start = after.indexOf(quote.block);
+        return quote.start >= 0;
+      }
+      if (from < quote.start) quote.start = end + shift;
+      const until = end > stop ? from : stop + shift;
+      quote.block = after.slice(quote.start, until);
+      if (!quote.block.replace(/^>\s?/gm, "").trim()) return false;
+    }
+    return true;
+  });
+  chat.quoteDraft = chat.quotes.length ? after : "";
+  return chat.quotes;
+}
+
+/** Append one whole quote after the draft, or return to the one already there. */
+function quoteInQuestion(turn, answer) {
   const input = $("#chat-input");
-  if (composerBusy || input.readOnly) return;
-  const quote = String(text).trim().split(/\r?\n/).map((line) => (line.trim() ? `> ${line}` : ">")).join("\n");
-  const typed = input.value.replace(/\s+$/, "");
-  input.value = `${typed ? `${typed}\n\n` : ""}${quote}\n\n`;
+  if (composerBusy || input.readOnly || !turn.answer) return;
+  const selection = document.getSelection?.();
+  const selected = selectedAnswerText(answer, selection);
+  // Focusing the box clears the page selection. A second press at that caret still means it.
+  const quotes = chatQuestionQuotes(input);
+  const last = turn.selectedQuote;
+  const repeat = last && document.activeElement === input && (!selection || selection.isCollapsed)
+    && input.selectionStart === input.selectionEnd
+    && input.value.slice(0, input.selectionStart).endsWith(`${last}\n\n`);
+  const quote = selected ? questionQuote(selected) : repeat ? last : questionQuote(turn.task.output);
+  turn.selectedQuote = selected || repeat ? quote : null;
+  const existing = quotes.find((q) => q.block === quote);
+  const at = existing?.start ?? chatQuoteAt(input.value, quote);
+  if (at < 0) {
+    const typed = input.value.trimEnd();
+    input.value = `${typed ? `${typed}\n\n` : ""}${quote}\n\n`;
+  }
+  if (!quotes.some((q) => q.start === at && q.message === turn.answer && q.block === quote)) {
+    const start = at < 0 ? input.value.length - quote.length - 2 : at;
+    chat.quotes.push({ start, block: quote, message: turn.answer, labels: turn.labels ?? [], m365: chatTurnHoldsM365(turn) });
+    chat.quoteDraft = input.value;
+    $("#chat-error").textContent = "";
+  }
+  const end = at < 0 ? input.value.length : at + quote.length;
+  const caret = end + (input.value.startsWith("\n\n", end) ? 2 : input.value.startsWith("\n", end) ? 1 : 0);
   input.focus();
-  input.setSelectionRange?.(input.value.length, input.value.length);
-  if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
+  sizeChatQuestion(input);
+  input.setSelectionRange(caret, caret);
+  if (caret === input.value.length) input.scrollTop = input.scrollHeight;
+  if (state.mode === "chat" && chat.active === "ask") renderChatAsk();
+}
+
+function chatQuoteNeedsConfirmation(chosen, quote) {
+  if (!quote?.m365 || chosen.workiq || chosen.target === "local") return false;
+  const peer = state.trusted.find((t) => t.id === chosen.target);
+  return peer?.other_person || !(peer?.own_peer ?? peer?.own);
+}
+
+/** The agent refused the whole question. Only the owner can send the remaining text. */
+function offerWithoutQuote(err, quotes, thread, responder) {
+  const input = $("#chat-input");
+  const error = $("#chat-error");
+  const before = input.value;
+  const current = () => !authLost && state.mode === "chat" && chat.active === "ask" && chat.thread === thread
+    && $("#chat-responder").value === responder;
+  if (!current()) return;
+  let draft = before;
+  for (const { start, block } of [...quotes].sort((a, b) => b.start - a.start)) {
+    draft = draft.slice(0, start) + draft.slice(start + block.length).replace(/^\n{1,2}/, "");
+  }
+  draft = draft.trim();
+  error.textContent = err.message;
+  const send = el("button", {
+    type: "button", class: "btn small", "data-icon": draft ? "send" : "trash",
+    text: draft ? "Send without the quote" : "Remove the quote",
+    onclick: () => {
+      if (!current() || composerBusy || input.value !== before || !send.isConnected) return;
+      input.value = draft;
+      chat.quotes = [];
+      chat.quoteDraft = "";
+      error.textContent = "";
+      input.focus();
+      sizeChatQuestion(input);
+      renderChatAsk();
+      if (!input.value) return;
+      // A checked lookup needs a new preview for the question without the quote.
+      if (chat.lookup && !chat.lookup.result) {
+        chat.lookup.onReady = () => { if (current() && input.value === draft) return submitComposer(); };
+      } else return submitComposer();
+    },
+  });
+  error.append(" ", send);
 }
 
 /** The status line's words for the tool summary a running answer's progress carries (#2757),
@@ -742,10 +905,14 @@ async function stopAsk(turn) {
   }
 }
 
+function protectedChatQuestion(turn) {
+  return turn.protectedQuestion || turn.task.chat?.quote_labels?.length;
+}
+
 /** Try again: asks Microsoft 365 the question once more, in the same conversation, which keeps
  * the turn that ended too. */
 function retryWorkiqAsk(turn) {
-  if (authLost) return;
+  if (authLost || protectedChatQuestion(turn)) return;
   if (pendingWorkiqTurn()) {
     $("#chat-error").textContent = "Microsoft 365 is still answering a question. Wait for it, or stop it.";
     return;
@@ -792,13 +959,17 @@ function renderChatAsk() {
   const pending = m365 && Boolean(pendingWorkiqTurn());
   // An archived conversation is read only: restored from the list, it goes on.
   const archived = Boolean(chat.thread.conversation?.archived_ms);
+  const quotes = chatQuestionQuotes($("#chat-input"));
+  // The ask API names one source message, never just the last of several.
+  const mixed = quotes.some((q) => q.message !== quotes[0].message);
   $("#chat-ask").disabled = busy;
   model.disabled = busy || !pick;
   effort.disabled = busy || !pick || pick.fixed;
   model.parentElement.hidden = effort.parentElement.hidden = m365;
   $("#chat-lookup-options").hidden = m365 || authLost;
-  $("#chat-lookup").disabled = busy;
-  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk: !archived && (m365 || pick.valid), pending } : null;
+  $("#chat-lookup").disabled = busy || quotes.some((q) => q.m365);
+  const canAsk = !archived && !mixed && (m365 || pick?.valid);
+  chat.ask = chosen ? { responder: key, target: chosen.target, m365, canAsk, pending } : null;
   if (m365) {
     cancelChatLookup();
     showChatLookup("");
@@ -820,7 +991,8 @@ function renderChatAsk() {
   if (hint.textContent !== status) hint.replaceChildren(...wholeWords(status));
   hint.hidden = !status;
   const note = $("#chat-audience");
-  const audience = chatAskAudience({ targets, chosen, key, m365, pick, archived });
+  const audience = mixed ? "Quote only one answer per question. Remove the other quotes before sending."
+    : chatAskAudience({ targets, chosen, key, m365, pick, archived, source: quotes[0] });
   if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
 }
 
@@ -830,16 +1002,19 @@ function renderChatAsk() {
  * how to bring another responder's answer along when one stays here. This agent's model gets
  * every answered turn, whoever answered it, as its label policy allows all on the owner's own
  * agent. Either gets the latest of its turns that fit its context's token budget (#2064). */
-function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
+function chatAskAudience({ targets, chosen, key, m365, pick, archived, source }) {
   const thread = chat.thread;
   if (archived) return "This conversation is archived: restore it in the list of conversations to go on.";
+  const choose = pick && !pick.valid ? " Choose an available model and reasoning level." : "";
+  if (chosen && source?.m365) {
+    return `Your question quotes ${chatMemoryLabelWords(source.labels)}: ${chosen.name} gets it if allowed.${choose}`;
+  }
   if (m365) {
     return "Uses your Work IQ sign-in. Follow-ups include recent turns until you start a new conversation. No peer receives them.";
   }
   if (chosen) {
-    const choose = pick.valid ? "" : " Choose an available model and reasoning level.";
     const shown = " Its answer shows here and under Tasks.";
-    const quote = " To bring an answer along, use Quote in question under it.";
+    const quote = source ? "" : " To bring an answer along, use Quote in question under it.";
     const follow = chatFollowUp(thread, chosen.target);
     if (!follow.own && !follow.others) return `Send only your question to ${chosen.name}.${shown}${choose}`;
     if (chosen.target === "local") {
@@ -866,6 +1041,16 @@ function chatAskAudience({ targets, chosen, key, m365, pick, archived }) {
 }
 
 function updateChatQuestion(typing = false) {
+  const input = $("#chat-input");
+  if (typing && chat.quotes?.length) {
+    const count = chat.quotes.length;
+    $("#chat-error").textContent = "";
+    if (chatQuestionQuotes(input).length !== count) {
+      sizeChatQuestion(input);
+      return renderChatAsk();
+    }
+  }
+  if (!input.value && input.rows !== 2) input.rows = 2;
   const { responder, target, m365, canAsk, pending } = chat.ask ?? {};
   const { ready, pending: checking } = m365 ? { ready: true } : updateChatLookup(responder, target, typing);
   const send = $("#send-btn");
@@ -900,6 +1085,11 @@ function showChatLookup(message, updating = false, problem = "") {
 }
 
 function updateChatLookup(responder, target, typing) {
+  if (chat.quotes?.some((q) => q.m365)) {
+    cancelChatLookup();
+    showChatLookup("Shared notes aren't searched for a question quoting Microsoft 365 content.");
+    return { ready: true, pending: false };
+  }
   const checked = $("#chat-lookup").checked;
   const prompt = $("#chat-input").value.trim();
   if (!checked || !prompt || !target || authLost) {
@@ -927,7 +1117,10 @@ function updateChatLookup(responder, target, typing) {
       } catch (error) {
         preview.error = error.message;
       }
-      if (chat.lookup === preview) updateChatQuestion();
+      if (chat.lookup === preview) {
+        updateChatQuestion();
+        if (preview.result) preview.onReady?.();
+      }
     }, 400);
   }
   const { result, error } = chat.lookup;
@@ -1037,6 +1230,8 @@ function chooseChat(key, conversation = null) {
     chat.active = key;
     showChatContext();
     input.value = chat.drafts.get(key) ?? "";
+    if (key === "ask") sizeChatQuestion(input);
+    else input.rows = 2;
     $("#chat-error").textContent = "";
   }
   chatShowPrivate(key, conversation);
@@ -2011,6 +2206,8 @@ function chatRetentionDeleted(ids) {
 /** The session ended: the page forgets the owner's conversations (private chat is the owner's
  * alone). */
 function forgetChatList() {
+  chat.quotes = [];
+  chat.quoteDraft = "";
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
   clearTimeout(chatList.searchTimer);

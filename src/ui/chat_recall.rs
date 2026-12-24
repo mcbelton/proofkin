@@ -227,7 +227,13 @@ pub(super) async fn deliver(
         tokio::select! {
             delivered = &mut finished => return delivered,
             Some(call) = calls.recv() => {
-                let outcome = answer(shared, recall, &call.method, &call.params);
+                let outcome = if !task.m365.is_empty()
+                    && let Err(why) = shared.agent.check_chat_quote(peer, &task.m365)
+                {
+                    Err(why.to_owned())
+                } else {
+                    answer(shared, recall, &call.method, &call.params)
+                };
                 call.answer(outcome);
             }
         }

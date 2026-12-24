@@ -23,6 +23,26 @@ as external content, marked with who gave it. Secrets are redacted from each mes
 its line is written to the turn log, as they were before it, so the turns that go are the
 redacted ones.
 
+### Quotes in a question
+
+For **Quote in question**, `POST /api/chat/ask` takes `quote: {"message": "..."}` with the
+answer's id in `conversation` ([#3684](https://github.com/mcbelton/proofkin/issues/3684)).
+The agent takes the labels from that answer, ignoring any `quote.labels`. A missing or
+deleted answer is a bad request. Microsoft 365 content without label information counts as
+`unknown`, not `unlabeled`.
+
+For a protected quote, the responder must be allowed the original turn under the rules
+above. A peer must also have the labels in its Microsoft 365 grant, or be your digital
+worker, and run on a managed machine with Proofkin 0.56.37 or later. The light model for
+chat memory, if set, must allow the labels too. Otherwise the agent refuses the question
+before recall or dispatch, with HTTP 400, `code: "quote_withheld"` and an `error` naming
+the recipient and labels. To ask without the quote, remove both its text and `quote`.
+An accepted question keeps the labels, as does its answer. No words from that question
+go to shared-notes lookup. Text typed or pasted by hand has no quote metadata.
+Later follow-ups carry the labels of protected questions available in their context.
+If the peer no longer qualifies for those labels, the protected turns are left out of
+the pack, working memory excerpts and recall tool, even though the peer answered them.
+
 ## The budget
 
 The budget is the responder's model window, as its models list gives it for the model the

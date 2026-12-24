@@ -547,6 +547,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     its source: data, from which no step is made.
 
   For model responders, **Look up context in peers' shared notes** is on by default.
+  A question quoting Microsoft 365 content skips the preview and lookup, even when ticked.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
   peers it would ask. The responder, model and reasoning choices stay in place as you type.
   The last preview for the responder stays visible, marked **Updating…**, and the button
@@ -610,8 +611,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `"repeats": <its task ID>`), without looking up context in peers' notes. The new task's
   card links back to the question it asks again, and the old card says **Asked again (#N)**
   and offers it no more. A question sent with images says to ask it again from **Chat**,
-  since its images aren't sent again from Tasks. Plan steps, running tasks and answered
-  questions have no **Ask again**: a plan's steps go on with **Resume…**.
+  since its images aren't sent again from Tasks. For a question carrying a Microsoft 365
+  quote, quote the answer again in **Chat** so the agent can check it again. Plan steps,
+  running tasks and answered questions have no **Ask again**: a plan's steps go on with
+  **Resume…**.
   **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
   ones stay). Those that failed, timed out or lost contact stay alike until you clear them: a
   task that ended so, and a plan whose newest run has such a step (see below), so you can
@@ -1617,7 +1620,34 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
     turns came from Microsoft 365", or, asking this agent, "Follow-ups to This agent include
     this conversation's latest turns that fit its context, whoever answered them". To bring an
     answer along, **Quote in question** under it copies it into
-    the question box as a quote, which you send as part of your question.
+    the question box as a quote, which you send as part of your question
+    ([#3684](https://github.com/mcbelton/proofkin/issues/3684),
+    [#3685](https://github.com/mcbelton/proofkin/issues/3685)):
+    - **What it quotes.** The text you have selected inside that answer; with nothing selected,
+      the whole answer. Pressing it again with that quote already in the box adds nothing: it
+      moves the caret there. The box grows to show the quote and the caret, up to about 12 rows,
+      then scrolls, and the caret is after the quote, ready for your question.
+    - **Links read short.** A quoted web link reads `[text][1]`, with its address on a
+      reference line at the end of the quote (`[1]: https://…`), so the box isn't mostly address.
+      The responder still gets the address, and **Preview** shows the quote as it will be read.
+    - **A quote keeps where it came from.** Made this way, it remembers which message it came
+      from and that message's sensitivity labels, or that it came from Microsoft 365 without
+      label information. Editing around the quote or trimming part of it keeps its source;
+      removing it forgets the source. Text you type or paste by hand has none. You can quote
+      several parts of one answer per question, not parts of different answers.
+    - **The line under the box** names the responder and the Microsoft 365 content, for
+      example "Your question quotes Microsoft 365 content labeled Confidential: boss-eval
+      gets it if allowed." Sending it to another person's peer asks once for confirmation,
+      naming the peer and the labels. For This agent and your own peers, including digital
+      workers, the line is enough.
+    - **Confirmation doesn't override policy.** This agent checks the saved answer's labels,
+      not labels supplied by the page. A Microsoft 365 quote must pass the responder's
+      follow-up and label rules and the chat memory light model's label policy.
+      [A quote in a question](trust.md#a-quote-in-a-question) describes who can get it.
+    - **Refusals send nothing.** The reason appears under the box. **Send without the quote**
+      removes it and sends the rest of your question; if nothing else is in the box,
+      **Remove the quote** just clears it. If an accepted question carrying a Microsoft 365
+      quote fails or is stopped, quote the answer again instead of using **Try again**.
   - **Follow-ups may carry this conversation's turns with it**, in a peer's **Change…** on the
     allowlist (`follow_ups` in `PUT /api/trust/{id}`), is on by default for every peer, your
     own and another person's alike. Turned off, that peer gets only your question, also after
@@ -1688,7 +1718,9 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`; the working memory's limit, `{"memory_chars": N}`, from 500 to 20,000 characters, or the default, `{"memory_chars": null}`; the light model on this agent that updates the working memories, `{"memory_model": {"provider": "copilot", "model": "...", "labels": [...]}}` (`model` and `labels` optional), or none, `{"memory_model": null}` ([details](chat-memory.md#the-light-model)); the local embedding model recall fuses with bm25, `{"embedding_model": {"url": "http://127.0.0.1:11434/v1/embeddings", "model": "..."}}` (its URL on this machine), or none, `{"embedding_model": null}` ([details](chat-index.md#embeddings)). A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
 
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
-starts a new one without it. Its answer names the `conversation`, and the
+starts a new one without it. For a [quote](chat-context.md#quotes-in-a-question) it takes
+`"quote": {"message": "<answer id>"}`; a policy refusal returns HTTP 400 with
+`"code": "quote_withheld"` and the reason in `error`. Its answer names the `conversation`, and the
 `archived_conversation` archived to make room, if one was. A private message's item names its
 `conversation`. A message to every peer (`POST /api/chat`) or a private one
 (`POST /api/private-chat`) may carry a `send_id`, a ULID the page makes once per message: sent

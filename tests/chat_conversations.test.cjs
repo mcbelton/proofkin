@@ -145,8 +145,10 @@ const sandbox = {
 };
 loadApp(sandbox, statement("const chat ="), statement("const PRIVATE_CHAT ="), statement("const chatOptionSignatures ="),
   statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="),
-  statement("const undoOffers ="));
-for (const file of ["chat-audience.js", "m365.js", "models.js"]) vm.runInContext(read(file), sandbox, { filename: file });
+  statement("const undoOffers ="), statement("const andList ="));
+for (const file of ["chat-audience.js", "m365.js", "models.js", "markdown.js", "md-preview.js"]) {
+  vm.runInContext(read(file), sandbox, { filename: file });
+}
 const $$ = (selector) => document.querySelectorAll(selector);
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
@@ -154,8 +156,6 @@ Object.assign(sandbox, {
   stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: (p) => ({ copilot: "Copilot" })[p] ?? p,
   async loadWorkiq() {}, chatRefs: () => ({}),
   avatar: () => sandbox.el("span", { class: "avatar" }),
-  renderMarkdown: (text) => sandbox.el("div", { class: "md", text }),
-  markdownShown: { chat: (text) => sandbox.el("div", { class: "md", text }) },
   // As the page does with a task from the live stream.
   upsertTask: (task) => {
     const i = tasks.findIndex((t) => t.id === task.id);
@@ -200,6 +200,7 @@ sandbox.initChatList();
 // app.js's own wiring of the conversation picker and the responder (checked against init below).
 $("#chat-conversation").addEventListener("change", (change) => sandbox.chooseChat(change.target.value));
 $("#chat-responder").addEventListener("change", () => sandbox.updateChatAudience());
+$("#chat-input").addEventListener("input", () => sandbox.updateChatQuestion(true));
 sandbox.updateComposer();
 
 const tick = async () => {
@@ -893,10 +894,10 @@ async function followUpCases() {
   server.atHand.push(
     conversation("c7", "Analyze the TruGreen mail", ask(BUILDER, "builder-one"), [
       { role: "owner", text: "Analyze the TruGreen mail", at_ms: 2000, task: 41 },
-      { role: "answer", text: "The mail asks for a sync on Friday.\n\nSunrise wants a reply.", at_ms: 2010, task: 41,
-        by: "workiq", m365: true, account: "acct" },
+      { role: "answer", id: mid(41), text: "The mail asks for a sync on Friday.\n\nSunrise wants a reply.", at_ms: 2010, task: 41,
+        by: "workiq", m365: true, labels: ["Confidential", "Internal"], account: "acct" },
       { role: "owner", text: "Draft a reply to it", at_ms: 2020, task: 42 },
-      { role: "answer", text: "Friday works for us.", at_ms: 2030, task: 42, by: BUILDER },
+      { role: "answer", id: mid(42), text: "Friday works for us.", at_ms: 2030, task: 42, by: BUILDER },
     ], { m365: true }),
     conversation("c8", "Summarize our week", ask("local", "this agent"), [
       { role: "owner", text: "Summarize our week", at_ms: 2100, task: 51 },
@@ -923,19 +924,8 @@ async function followUpCases() {
   await fire($("#chat-responder"), "change");
   assert.equal(audience(), "Follow-ups to This agent include this conversation's latest turns that fit its context, whoever answered them. Its answer shows here and under Tasks.");
 
-  // Quote in question copies an answer into the box as a quote, after what is typed there, and
-  // leaves the caret in the box.
-  const input = $("#chat-input");
-  input.value = "";
-  await fire($("#ask-quote-41"), "click");
-  assert.equal(input.value, "> The mail asks for a sync on Friday.\n>\n> Sunrise wants a reply.\n\n");
-  assert.equal(document.activeElement, input);
-  assert.equal($("#ask-quote-41").textContent, "Quote in question");
-  assert.equal($("#ask-quote-41").getAttribute("title"), "Copy this answer into the question box, as a quote");
-  input.value = "Turn that into a reply";
-  await fire($("#ask-quote-42"), "click");
-  assert.equal(input.value, "Turn that into a reply\n\n> Friday works for us.\n\n");
-  input.value = "";
+  await quoteCases();
+  await quotePolicyCases(builder);
 
   // A peer that answered nothing here, where other responders did: the question alone.
   await fire(row("c8").querySelector(".chat-item-open"), "click");
@@ -945,6 +935,282 @@ async function followUpCases() {
   await fire($("#chat-responder"), "change");
   assert.equal(audience(),
     "builder-one gets only your question: other responders answered the earlier turns. To bring an answer along, use Quote in question under it.");
+}
+
+async function quoteCases() {
+  const input = $("#chat-input");
+  const button = $("#ask-quote-41");
+  const mail = $("#ask-turn-41 .result .md p").childNodes[0];
+  const reply = $("#ask-turn-42 .result .md p").childNodes[0];
+  let selection;
+  document.getSelection = () => selection;
+  input.setSelectionRange = (start, end) => {
+    input.selectionStart = start;
+    input.selectionEnd = end;
+    selection = null;
+  };
+  const preview = vm.runInContext(`mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs })`, sandbox);
+  assert.equal(button.textContent, "Quote in question");
+  assert.match(button.getAttribute("title"), /selected text or the whole answer/);
+
+  // A real click would clear the selection on mouse down, then move focus on click.
+  input.value = "Turn that into a reply";
+  selection = { anchorNode: mail, focusNode: mail, toString: () => "a sync on Friday" };
+  if (!(await fire(button, "mousedown", { button: 0 })).defaultPrevented) selection = null;
+  await fire(button, "click");
+  const selected = "Turn that into a reply\n\n> a sync on Friday\n\n";
+  assert.equal(input.value, selected);
+  assert.match(audience(), /Microsoft 365.*Confidential.*Internal.*This agent gets it/);
+  assert.equal(document.activeElement, input);
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [selected.length, selected.length]);
+  await fire(button, "click");
+  assert.equal(input.value, selected, "the second click after focus moved still means the selection");
+  // A single line wrapping in a narrow box needs room too.
+  input.clientHeight = 116;
+  input.scrollHeight = 216;
+  sandbox.getComputedStyle = () => ({ lineHeight: "20px" });
+  await fire(button, "click");
+  assert.equal(input.rows, 10);
+  assert.equal(input.scrollTop, input.scrollHeight);
+  delete sandbox.getComputedStyle;
+  delete input.clientHeight;
+  delete input.scrollHeight;
+
+  // Neither a selection across turns nor one in another answer belongs to this button.
+  input.value = "";
+  selection = { anchorNode: mail, focusNode: reply, toString: () => "on Friday ... Friday works" };
+  await fire(button, "click");
+  const whole = "> The mail asks for a sync on Friday.\n>\n> Sunrise wants a reply.\n\n";
+  assert.equal(input.value, whole);
+  assert.equal(input.rows, 5);
+  selection = { anchorNode: mail, focusNode: mail, toString: () => "sync" };
+  await fire($("#ask-quote-42"), "click");
+  assert.equal(input.value, `${whole}> Friday works for us.\n\n`);
+  assert.ok($("#send-btn").disabled, "a request can't name only one of two sources");
+  assert.match(audience(), /Quote only one answer/);
+  input.value += "Which Friday?";
+  await fire(button, "click");
+  assert.equal(input.value, `${whole}> Friday works for us.\n\nWhich Friday?`);
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [whole.length, whole.length]);
+
+  // A long answer keeps the addresses in the block, not in the prose. Preview links the labels.
+  const url = `https://outlook.example/mail?itemid=${"a".repeat(220)}`;
+  const teams = `https://teams.example/message/${"b".repeat(160)}`;
+  const detail = Array.from({ length: 13 }, (_, i) => `Day ${i + 1}`);
+  const output = [`Read [mail](${url}) and [chat](${teams}). See [note][1].`, ...detail].join("\n");
+  const turn = sandbox.askTurnNode({ name: "builder-one", answer: mid(43), task: { id: 43, status: "done", output, prompt: "Week?" } });
+  $("#ask-feed").append(turn);
+  input.value = "";
+  await fire($("#ask-quote-43"), "click");
+  const block = ["Read [mail][2] and [chat][3]. See [note][1].", ...detail, "", `[2]: ${url}`, `[3]: ${teams}`];
+  const expected = block.map((line) => line ? `> ${line}` : ">").join("\n") + "\n\n";
+  assert.equal(input.value, expected);
+  assert.equal(input.rows, 12);
+  assert.equal(input.selectionStart, input.value.length);
+  await fire($("#ask-quote-43"), "click");
+  assert.equal(input.value, expected, "the whole quote is present once");
+  await fire(preview.previewOption, "click");
+  assert.deepEqual(preview.preview.querySelectorAll("a").map((a) => [a.textContent, a.getAttribute("href")]),
+    [["mail", url], ["chat", teams]]);
+  assert.match(preview.preview.textContent, /See \[note\]\[1\]/);
+  assert.doesNotMatch(preview.preview.textContent, /itemid|teams\.example/);
+
+  const link = turn.querySelector(".md-link");
+  const label = link.childNodes[0];
+  selection = { anchorNode: label, focusNode: label, containsNode: (node) => node === link, toString: () => label.textContent };
+  await fire($("#ask-quote-43"), "click");
+  assert.equal(preview.previewing(), false);
+  assert.ok(input.value.endsWith(`\n\n> [mail][1]\n>\n> [1]: ${url}\n\n`));
+  input.value = "";
+  sandbox.updateChatQuestion(true);
+  assert.equal(input.rows, 2);
+  delete document.getSelection;
+}
+
+async function quotePolicyCases(builder) {
+  const input = $("#chat-input");
+  const pick = async (key) => {
+    $("#chat-responder").value = key;
+    await fire($("#chat-responder"), "change");
+  };
+  const dialog = $("#confirm-dialog");
+  const error = $("#chat-error");
+  const initial = asked().length;
+  const feed = askFeed();
+  const refusal = "This responder can't receive Confidential content.";
+  const accepted = ({ body }) => ({ body: {
+    id: 44, status: "running", prompt: body.prompt, target: body.target, started_ms: 2040, conversation: "c7",
+  } });
+  routes = {
+    "POST /api/chat/ask": () => ({ status: 403, body: { error: refusal, code: "quote_withheld" } }),
+    "POST /api/chat/context-preview": () => ({ body: { words: ["reply"], peers: [] } }),
+  };
+  builder.own_peer = false;
+  builder.other_person = true;
+  input.value = "Draft a reply.";
+  await fire($("#ask-quote-41"), "click");
+  input.value += "Keep it short.";
+  await fire(input, "input");
+  const draft = input.value;
+  await pick(`${BUILDER}:copilot`);
+  assert.match(audience(), /Microsoft 365.*Confidential.*Internal.*builder-one gets it/);
+  assert.doesNotMatch(audience(), /use Quote in question/);
+  const cancelled = sandbox.submitComposer();
+  assert.ok(dialog.open);
+  assert.match($("#confirm-h").textContent, /builder-one/);
+  assert.match($("#confirm-body").textContent, /Microsoft 365.*Confidential.*Internal/);
+  assert.equal(document.activeElement, $("#confirm-cancel"));
+  assert.equal(asked().length, initial, "nothing is sent before confirmation");
+  dialog.close();
+  await cancelled;
+  assert.equal(input.value, draft);
+  assert.equal(asked().length, initial);
+
+  const submitting = sandbox.submitComposer();
+  assert.ok(dialog.open);
+  dialog.returnValue = "ok";
+  dialog.close();
+  await submitting;
+  assert.equal(asked().length, initial + 1);
+  assert.deepEqual(asked().at(-1).quote, { message: mid(41) }, "the agent looks up the labels");
+  assert.equal(asked().at(-1).conversation, "c7");
+  assert.equal(asked().at(-1).prompt, draft);
+  assert.equal(input.value, draft);
+  assert.equal(askFeed(), feed, "the refusal didn't add a turn");
+  assert.ok(error.textContent.startsWith(refusal));
+  assert.equal(error.querySelector("button").textContent, "Send without the quote");
+  routes["POST /api/chat/ask"] = accepted;
+  await fire(error.querySelector("button"), "click");
+  assert.equal(asked().length, initial + 2);
+  assert.equal(asked().at(-1).prompt, "Draft a reply.\n\nKeep it short.");
+  assert.ok(!("quote" in asked().at(-1)));
+  assert.equal(input.value, "");
+
+  // An owner's peer (including a digital worker) needs no dialog. Preview the revised
+  // lookup, not the old question with the quote, when sending without it.
+  builder.own_peer = true;
+  delete builder.other_person;
+  $("#chat-lookup").checked = true;
+  input.value = "Another reply?";
+  const previews = () => requests.filter((r) => r.path === "/api/chat/context-preview");
+  const beforeLookup = previews().length;
+  await fire($("#ask-quote-41"), "click");
+  input.value = input.value.replace("sync on", "sync  on");
+  await fire(input, "input");
+  assert.match(audience(), /Microsoft 365.*Confidential.*Internal/, "a spacing edit keeps the source");
+  assert.ok($("#chat-lookup").disabled);
+  assert.match($("#chat-lookup-preview").textContent, /aren't searched/);
+  await runTimers();
+  assert.equal(previews().length, beforeLookup);
+  routes["POST /api/chat/ask"] = () => ({ status: 400, body: { error: refusal, code: "quote_withheld" } });
+  const own = sandbox.submitComposer();
+  assert.ok(!dialog.open);
+  await own;
+  assert.deepEqual(asked().at(-1).quote, { message: mid(41) });
+  assert.equal(asked().at(-1).lookup_context, false);
+  assert.equal(asked().length, initial + 3);
+  routes["POST /api/chat/ask"] = accepted;
+  await fire(error.querySelector("button"), "click");
+  await runTimers();
+  assert.equal(asked().length, initial + 4);
+  assert.equal(asked().at(-1).prompt, "Another reply?");
+  assert.equal(asked().at(-1).lookup_context, true);
+  assert.equal(previews().at(-1).body.prompt, "Another reply?");
+  assert.ok(!("quote" in asked().at(-1)));
+  $("#chat-lookup").checked = false;
+  delete builder.own_peer;
+
+  // A Microsoft 365 answer with no label information still has a source.
+  const message = server.find("c7").messages[1];
+  delete message.labels;
+  await sandbox.chatReloadThread();
+  await pick("local:copilot");
+  await fire($("#ask-quote-41"), "click");
+  assert.match(audience(), /Microsoft 365 content without label information: This agent gets it/);
+  const local = sandbox.submitComposer();
+  assert.ok(!dialog.open);
+  await local;
+  assert.deepEqual(asked().at(-1).quote, { message: mid(41) });
+  await pick("workiq");
+  await fire($("#ask-quote-41"), "click");
+  routes["POST /api/chat/ask"] = () => ({ status: 422, body: { error: refusal, code: "quote_withheld" } });
+  const before = askFeed();
+  await sandbox.submitComposer();
+  assert.equal(asked().at(-1).target, "workiq");
+  assert.deepEqual(asked().at(-1).quote, { message: mid(41) });
+  assert.equal(askFeed(), before, "Work IQ doesn't show a refused quote as sent either");
+  const attempts = asked().length;
+  assert.equal(error.querySelector("button").textContent, "Remove the quote");
+  await fire(error.querySelector("button"), "click");
+  assert.equal(input.value, "");
+  assert.equal(asked().length, attempts, "no empty question is sent");
+
+  // A failed quoted Work IQ question can't be retried as plain text, live or after reload.
+  const failed = { id: 45, prompt: draft, status: "failed", chat: { quote_labels: ["Confidential"] } };
+  const live = { task: failed, name: "Copilot", target: "workiq" };
+  const [kept] = sandbox.askTurnsOf({ messages: [
+    { role: "owner", task: 45, text: draft, m365: true, labels: ["Confidential"] },
+    { role: "answer", task: 45, by: "workiq", ended: "failed", text: "Failed" },
+  ] });
+  for (const turn of [live, kept]) {
+    const node = sandbox.askTurnNode(turn);
+    assert.equal(node.querySelector("#ask-retry-45"), null);
+    assert.match(node.textContent, /quote the answer again/);
+    sandbox.retryWorkiqAsk(turn);
+  }
+  await tick();
+  assert.equal(asked().length, attempts);
+
+  // The same words may already be pasted. Using the button now ties them to the answer.
+  message.labels = ["no label information"];
+  await sandbox.chatReloadThread();
+  input.value = `> ${message.text.replace("\n\n", "\n>\n> ")}\n\n`;
+  const pastedBlock = input.value;
+  await fire($("#ask-quote-41"), "click");
+  assert.equal(input.value, pastedBlock);
+  assert.match(audience(), /Microsoft 365 content without label information/);
+  input.value = "";
+  await fire(input, "input");
+
+  // Remove both parts after a refusal, even if the shorter passage occurs inside the longer.
+  input.value = "Before";
+  const firstLine = $("#ask-turn-41 .result .md p").childNodes[0];
+  document.getSelection = () => ({ anchorNode: firstLine, focusNode: firstLine, toString: () => "The mail" });
+  await fire($("#ask-quote-41"), "click");
+  delete document.getSelection;
+  input.value += "Between";
+  input.setSelectionRange(input.value.length, input.value.length);
+  await fire(input, "input");
+  await fire($("#ask-quote-41"), "click");
+  input.value = input.value.replace("> The mail", "> The  mail");
+  await fire(input, "input");
+  input.value += "After";
+  await fire(input, "input");
+  await sandbox.submitComposer();
+  assert.deepEqual(asked().at(-1).quote, { message: mid(41) });
+  assert.ok(asked().at(-1).prompt.includes("The  mail\n\nBetween\n\n> The mail"));
+  routes["POST /api/chat/ask"] = accepted;
+  await fire(error.querySelector("button"), "click");
+  await tick();
+  assert.equal(asked().at(-1).prompt, "Before\n\nBetween\n\nAfter");
+  assert.ok(!("quote" in asked().at(-1)));
+
+  // Removing the block forgets it. Even identical pasted text carries no quote.
+  await pick(`${BUILDER}:copilot`);
+  await fire($("#ask-quote-41"), "click");
+  const copied = input.value;
+  assert.match(audience(), /without label information/);
+  input.value = "";
+  await fire(input, "input");
+  assert.match(audience(), /use Quote in question/);
+  input.value = copied;
+  await fire(input, "input");
+  const pasted = sandbox.submitComposer();
+  assert.ok(!dialog.open);
+  await pasted;
+  assert.equal(asked().at(-1).prompt, copied.trim());
+  assert.ok(!("quote" in asked().at(-1)));
+  routes = {};
 }
 
 // ---------- #2064, part 3: receipts, question ids, history pages and the context limit ----------

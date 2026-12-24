@@ -235,6 +235,8 @@ impl StoredTask {
 pub(super) struct Stopped {
     /// Questions sent through Chat: **Ask again** on their card.
     pub(super) questions: usize,
+    /// Protected questions must be asked from Chat with their quote's source.
+    quoted: usize,
     /// Plan steps: their plan goes on, or resumes with **Resume…**.
     pub(super) steps: usize,
     /// Other tasks.
@@ -246,10 +248,11 @@ impl Stopped {
     pub(super) fn note(self) -> Option<String> {
         let Self {
             questions,
+            quoted,
             steps,
             others,
         } = self;
-        let all = questions + steps + others;
+        let all = questions + quoted + steps + others;
         let (were, they, them) = if all == 1 {
             ("task was", "it", "it")
         } else {
@@ -264,6 +267,9 @@ impl Stopped {
                 one(questions, "the chat question", "the chat questions"),
                 one(questions, "its card", "their cards"),
             ));
+        }
+        if quoted > 0 {
+            ways.push("quote the answer again in Chat for Microsoft 365 questions".to_owned());
         }
         if steps > 0 {
             ways.push(format!(
@@ -312,6 +318,8 @@ pub(super) fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, Stopped, u64
                 }
                 if t.plan.is_some() {
                     stopped.steps += 1;
+                } else if t.chat.as_ref().is_some_and(|q| !q.quote_labels.is_empty()) {
+                    stopped.quoted += 1;
                 } else if t.chat.is_some() {
                     stopped.questions += 1;
                 } else {
@@ -447,6 +455,7 @@ mod tests {
             model: Some("echo-other".into()),
             effort: Some("high".into()),
             repeats: Some(3),
+            quote_labels: Vec::new(),
         };
         let mut task = super::super::tasks::standalone_task(
             7,
@@ -478,6 +487,21 @@ mod tests {
         assert_eq!(restored.status, "cancelled");
         assert_eq!(restored.chat.as_ref(), Some(&asked));
         assert_eq!(restored.asked_again, Some(9));
+
+        task.chat.as_mut().unwrap().quote_labels = vec!["Confidential".into()];
+        let quoted = TaskFile {
+            tasks: vec![StoredTask::from(&task)],
+            next_id: 10,
+        };
+        std::fs::write(&path, serde_json::to_vec(&quoted).unwrap()).unwrap();
+        let (tasks, stopped, _) = load_tasks(&path);
+        assert_eq!(
+            tasks[0].chat.as_ref().unwrap().quote_labels,
+            ["Confidential"]
+        );
+        let note = stopped.note().unwrap();
+        assert!(note.contains("quote the answer again in Chat"));
+        assert!(!note.contains("Ask again"));
     }
 
     /// The feed's note on the tasks a restart cancelled says where each goes on: a chat
@@ -487,6 +511,7 @@ mod tests {
         let note = |questions, steps, others| {
             Stopped {
                 questions,
+                quoted: 0,
                 steps,
                 others,
             }

@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "QUOTE-AGENT",
+      "area": "chat conversations",
+      "claim": "A quote in a chat question takes its labels from the answer kept in that conversation, never the page. A protected quote must pass the responder's follow-up and label rules and the chat memory model's policy before dispatch. A refusal names the recipient and labels with quote_withheld. Microsoft 365 content without label information stays unknown, not unlabeled. Permitted quotes carry their labels to the runner and the kept turn, not to shared-notes lookup. Later follow-ups keep the labels and withhold quoted turns from a peer whose grant was revoked (#3684).",
+      "tests": [
+        "lib::ui::chat::a_peer_gets_a_quote_with_its_kept_labels_only_with_a_grant_and_follow_ups",
+        "lib::ui::chat::a_quote_forbidden_to_chat_memory_starts_no_question_and_can_be_removed",
+        "lib::ui::chat::a_quote_without_label_information_stays_unknown_and_needs_a_kept_answer"
+      ]
+    }
+  ]
+}

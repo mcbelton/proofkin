@@ -33,7 +33,7 @@ use crate::chats::recall::{Asker, Recall};
 use crate::chats::receipts::Receipt;
 use crate::llm::Provider;
 use crate::workiq::client::{Progress as WorkIqProgress, ProgressSink};
-use crate::workiq::content::Source;
+use crate::workiq::content::{Source, UNKNOWN};
 use crate::workiq::conversation::Conversation;
 
 const LIMIT: usize = 200;
@@ -330,6 +330,7 @@ pub(super) struct AskBody {
     /// Microsoft 365 responder, by the task of an answer in it, as the page named it before
     /// conversations were kept. Leave out to start a new conversation.
     conversation: Option<Going>,
+    quote: Option<Quote>,
     model: Option<String>,
     effort: Option<String>,
     lookup_context: Option<bool>,
@@ -351,6 +352,14 @@ pub(super) struct AskBody {
     question_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Quote {
+    message: String,
+    #[serde(rename = "labels")]
+    _labels: Option<serde::de::IgnoredAny>,
+}
+
 /// What a question sent through Chat asked, as its task keeps it, so Tasks can ask it again
 /// (#1808).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +377,9 @@ pub(super) struct ChatAsk {
     /// The task of the question it asks again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) repeats: Option<u64>,
+    /// Labels of quotes in the prompt, including its earlier turns, from kept messages only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) quote_labels: Vec<String>,
 }
 
 impl ChatAsk {
@@ -385,6 +397,7 @@ impl ChatAsk {
             model: chosen(&body.model),
             effort: chosen(&body.effort).map(|e| e.to_ascii_lowercase()),
             repeats: body.repeats,
+            quote_labels: Vec::new(),
         }
     }
 }
@@ -418,6 +431,11 @@ fn check_repeat(app: &Shared, ask: &ChatAsk, prompt: &str) -> Result<(), ApiErro
     }
     if !old.images.is_empty() || !old.attachments.is_empty() {
         return Err(bad_request(IMAGES_ASK_FROM_CHAT));
+    }
+    if !asked.quote_labels.is_empty() {
+        return Err(bad_request(
+            "This question quoted Microsoft 365 content: quote the answer again in Chat.",
+        ));
     }
     let same = ChatAsk {
         repeats: None,
@@ -458,6 +476,95 @@ enum Going {
     Turn(u64),
 }
 
+fn quote_withheld(labels: &[String], who: &str, why: &str) -> ApiError {
+    let names = labels
+        .iter()
+        .map(|label| {
+            if label.eq_ignore_ascii_case(UNKNOWN) {
+                "Microsoft 365, no label information"
+            } else {
+                label.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let error = format!("{who} can't receive this quote ({names}): {why}.");
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "code": "quote_withheld", "error": error })),
+    )
+}
+
+/// Check before even looking up context: recall may embed the question. Only a protected
+/// quote needs the turn's audience; quoting an ordinary answer is still explicit sharing.
+fn checked_quote(
+    app: &Shared,
+    quote: Option<&Quote>,
+    conversation: Option<&crate::chats::Conversation>,
+    to: &Responder<'_>,
+    settings: &crate::chats::Settings,
+) -> Result<Vec<String>, ApiError> {
+    let Some(quote) = quote else {
+        return Ok(Vec::new());
+    };
+    let missing = || bad_request("This conversation has no such answer to quote.");
+    let conversation = conversation.ok_or_else(missing)?;
+    let answer = conversation
+        .messages
+        .iter()
+        .find(|m| {
+            !quote.message.is_empty()
+                && m.id == quote.message
+                && m.role == crate::chats::Role::Answer
+                && m.ended.is_none()
+                && !m.is_deleted()
+        })
+        .ok_or_else(missing)?;
+    let labels: Vec<_> = crate::chats::context::labels_of(answer)
+        .map(str::to_owned)
+        .collect();
+    if labels.is_empty() {
+        return Ok(labels);
+    }
+    let who = match to {
+        Responder::Model { .. } => "This agent".to_owned(),
+        Responder::WorkIq { target, .. } => format!("Microsoft 365 ({target})"),
+        Responder::Peer { key } | Responder::PeerWithoutQuotes { key } => {
+            let id = key.parse().map_err(|_| bad_request("Invalid responder."))?;
+            let name = app
+                .agent
+                .trusted()
+                .get(&id)
+                .map_or_else(|| (*key).to_owned(), |p| p.name.clone());
+            app.agent
+                .check_chat_quote(id, &labels)
+                .map_err(|why| quote_withheld(&labels, &name, why))?;
+            name
+        }
+    };
+    if !conversation
+        .seen_by(to)
+        .turns
+        .iter()
+        .any(|turn| turn.ids[1] == answer.id)
+    {
+        return Err(quote_withheld(
+            &labels,
+            &who,
+            "follow-ups don't share this turn with that responder",
+        ));
+    }
+    if let Some(light) = &settings.memory_model {
+        let audience = light.labels();
+        if !labels.iter().all(|label| audience.allows_named(label)) {
+            let model = light.model.as_deref().unwrap_or("default");
+            let who = format!("The chat memory light model ({} {model})", light.provider);
+            return Err(quote_withheld(&labels, &who, "its label policy forbids it"));
+        }
+    }
+    Ok(labels)
+}
+
 /// Direct Microsoft 365 responders bypass the model, peer dispatch and context lookup.
 /// Model responders never get the conversation it is asked in whole: the context engine gives
 /// this agent's model the turns its label policy allows, and a peer's agent only the turns that
@@ -474,7 +581,7 @@ pub(super) async fn ask(
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(mut body) =
         body.map_err(|_| bad_request("Choose a responder and enter a question."))?;
-    let asked = ChatAsk::of(&body);
+    let mut asked = ChatAsk::of(&body);
     check_repeat(&app, &asked, &body.prompt)?;
     if body.target == "workiq" || body.target.starts_with("workiq:") {
         if !body.attachments.is_empty() {
@@ -500,7 +607,36 @@ pub(super) async fn ask(
     let provider = body
         .provider
         .ok_or_else(|| bad_request("Choose a model responder."))?;
-    let lookup = body.lookup_context.unwrap_or(true);
+    let carries = responder.is_none_or(|peer| app.agent.follow_ups_carry_turns(&peer));
+    let mut asker = match responder {
+        None => Asker::Model(crate::workiq::content::Audience::Local),
+        Some(_) => Asker::Peer(body.target.clone()),
+    };
+    let settings = crate::chats::Conversations::of(&app.info.profile)
+        .settings()
+        .map_err(internal)?;
+    asked.quote_labels = checked_quote(
+        &app,
+        body.quote.as_ref(),
+        going_on.as_ref(),
+        &asker.responder(),
+        &settings,
+    )?;
+    // Shared-notes queries send words from the prompt to peers other than the responder.
+    let lookup = body.lookup_context.unwrap_or(true) && asked.quote_labels.is_empty();
+    // Keep the grant check on dispatch, reconnect and recall, even for a plain follow-up.
+    if let Some(conversation) = going_on.as_ref().filter(|_| carries) {
+        let labels = conversation.context_quote_labels(&asker.responder());
+        if !labels.is_empty()
+            && let Some(peer) = responder
+            && app.agent.check_chat_quote(peer, &labels).is_err()
+        {
+            asker = Asker::PeerWithoutQuotes(body.target.clone());
+        } else {
+            asked.quote_labels = crate::knowledge::union_labels(&asked.quote_labels, &labels);
+        }
+    }
+    let to = asker.responder();
     let previewed = if let Some(peers) = body.context_peers {
         if peers.len() > chat_context::MAX_SOURCES {
             return Err(bad_request("Too many context sources."));
@@ -545,13 +681,7 @@ pub(super) async fn ask(
                 crate::chats::context::window(&p.models, &p.offers, provider, model)
             }),
     };
-    let budget = context_budget(window, context_cap(&app)?, &attached);
-    let asker = match responder {
-        None => Asker::Model(crate::workiq::content::Audience::Local),
-        Some(_) => Asker::Peer(body.target.clone()),
-    };
-    let to = asker.responder();
-    let carries = responder.is_none_or(|peer| app.agent.follow_ups_carry_turns(&peer));
+    let budget = context_budget(window, settings.context_cap(), &attached);
     let pack = match &going_on {
         Some(conversation) if carries => {
             let memory = memory_of(&app, &conversation.id);
@@ -616,6 +746,7 @@ pub(super) async fn ask(
             task: task.id,
             images: &images,
             attached: &kept,
+            quote_labels: &asked.quote_labels,
             m365,
             answer: &answer,
             receipt,
@@ -657,13 +788,6 @@ pub(super) async fn ask(
 pub(super) struct WorkIqAnswer {
     pub(super) sources: Vec<Source>,
     pub(super) withheld: usize,
-}
-
-/// The owner's limit on a question's context, in tokens (see
-/// [`crate::chats::Settings::context_cap`]).
-fn context_cap(app: &AppState) -> Result<u32, ApiError> {
-    let store = crate::chats::Conversations::of(&app.info.profile);
-    Ok(store.settings().map_err(internal)?.context_cap())
 }
 
 /// The budget of the context of a question with `attached` to a responder whose model window
@@ -752,7 +876,7 @@ pub(super) fn workiq_stopped(shared: &Shared, by: &str) -> String {
 async fn ask_workiq(
     app: &AppState,
     body: AskBody,
-    asked: ChatAsk,
+    mut asked: ChatAsk,
 ) -> Result<Json<Value>, ApiError> {
     if body.provider.is_some()
         || body.model.is_some()
@@ -784,6 +908,26 @@ async fn ask_workiq(
         Some(Going::Turn(task)) => Some(super::chats::with_turn(app, *task, &body.target, &key)?),
         Some(Going::Kept(id)) => Some(super::chats::open(app, id)?),
     };
+    let responder = Responder::WorkIq {
+        target: &body.target,
+        account: &key,
+    };
+    let settings = crate::chats::Conversations::of(&app.info.profile)
+        .settings()
+        .map_err(internal)?;
+    asked.quote_labels = checked_quote(
+        app,
+        body.quote.as_ref(),
+        going_on.as_ref(),
+        &responder,
+        &settings,
+    )?;
+    if let Some(conversation) = &going_on {
+        asked.quote_labels = crate::knowledge::union_labels(
+            &asked.quote_labels,
+            &conversation.context_quote_labels(&responder),
+        );
+    }
     if going_on
         .as_ref()
         .is_some_and(|c| c.answered_for_another(&body.target, &key))
@@ -795,11 +939,7 @@ async fn ask_workiq(
     }
     let question_id = super::chats::question_id(body.question_id.as_deref())?;
     let claim = super::chats::claim(app, &question_id, going_on.as_ref())?;
-    let budget = Budget::of(None, context_cap(app)?);
-    let responder = Responder::WorkIq {
-        target: &body.target,
-        account: &key,
-    };
+    let budget = Budget::of(None, settings.context_cap());
     let seen = going_on
         .as_ref()
         .map(|c| c.seen_by(&responder))
@@ -867,6 +1007,7 @@ async fn ask_workiq(
             task: id,
             images: &[],
             attached: &[],
+            quote_labels: &asked.quote_labels,
             m365: true,
             answer: &answer_id,
             receipt,
@@ -891,6 +1032,7 @@ async fn ask_workiq(
             let kept = match &outcome {
                 Ok(answer) => crate::chats::Message::answer(&target, &answer.text, id, at)
                     .with_sources(&answer.sources, answer.withheld.total())
+                    .with_quote_labels(&asked.quote_labels)
                     .for_account(key),
                 Err(error) => crate::chats::Message::ended(
                     &target,
@@ -1026,6 +1168,8 @@ pub(super) async fn private(
 mod tests {
     use super::super::tests::sent_until_it_ends;
     use super::*;
+    use crate::chats::{Conversations, Message, With};
+    use crate::ui::images::tests::Recorder;
 
     /// #2670: a send's id is claimed once: while it is being sent a retry is told so, once it is
     /// sent a retry gets its reply, and a failed one can be sent again. The latest [`LIMIT`] are
@@ -1373,6 +1517,10 @@ mod tests {
         if let Some(conversation) = conversation {
             body["conversation"] = json!(conversation);
         }
+        ask_body(app, body).await
+    }
+
+    async fn ask_body(app: &AppState, body: Value) -> Result<Value, (u16, Value)> {
         let body = serde_json::from_value(body).unwrap();
         match ask(State(app.clone()), Ok(Json(body))).await {
             Ok(reply) => {
@@ -1382,6 +1530,223 @@ mod tests {
             }
             Err((status, Json(body))) => Err((status.as_u16(), body)),
         }
+    }
+
+    /// The page understates the quote's labels. Only the kept answer tells the truth.
+    fn quoting(store: &Conversations, by: &str, labels: &[&str]) -> Value {
+        let with = With::Ask {
+            target: by.into(),
+            name: "m365-reader".into(),
+        };
+        let (conversation, _) = store.start(with.clone(), 1, |_| false).unwrap();
+        let id = conversation.id;
+        let question = Message::question("Launch date?", 100, 1);
+        store.ask(&id, with, question, &[]).unwrap().unwrap();
+        let sources: Vec<_> = labels
+            .iter()
+            .map(|label| Source {
+                title: "Launch".into(),
+                kind: "mail".into(),
+                label: (*label).into(),
+                link: None,
+            })
+            .collect();
+        let answer = Message::answer(by, "In May.", 100, 2).with_sources(&sources, 0);
+        let (kept, _) = store.answered(&id, answer).unwrap().unwrap();
+        json!({
+            "target": "local", "provider": "copilot", "conversation": id,
+            "prompt": "> In May.\n\nWhich week?",
+            "quote": { "message": kept.messages[1].id, "labels": ["Public"] }
+        })
+    }
+
+    async fn withheld(app: &AppState, body: &Value, parts: &[&str]) {
+        let (status, error) = ask_body(app, body.clone()).await.unwrap_err();
+        assert_eq!(status, 400);
+        assert_eq!(error["code"], "quote_withheld", "{error}");
+        for part in parts {
+            assert!(error["error"].as_str().unwrap().contains(part), "{error}");
+        }
+        assert!(!error.to_string().contains("In May"));
+        assert!(app.tasks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_gets_a_quote_with_its_kept_labels_only_with_a_grant_and_follow_ups() {
+        use crate::agent::{Agent, AgentConfig, Network};
+        use crate::device::{Facts, Management};
+        use crate::shares::{DATA_SHARE, ShareStore};
+        use crate::trust::M365Grant;
+        use crate::ui::develop::tests::trusted;
+
+        let root = tempfile::tempdir().unwrap();
+        let (boss, app, profile) =
+            answering_agent(root.path(), Arc::new(Recorder::default()), false).await;
+        let answers = Arc::new(Recorder::default());
+        let mut config = AgentConfig::new("reader", iroh::SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.version = "0.56.37".into();
+        config.device = Facts::of(&Default::default(), Management::Managed);
+        config.executor = Some(answers.clone());
+        config.shares = ShareStore::with_data(root.path().to_owned());
+        config
+            .trust
+            .allow(trusted("boss", boss.id(), vec![DATA_SHARE.into()]));
+        let (peer, _events) = Agent::bind(config).await.unwrap();
+        let mut reader = trusted("reader", peer.id(), Vec::new());
+        reader.m365 = Some(M365Grant::from_labels(["Public"], false).unwrap());
+        boss.allow(reader.clone());
+        boss.connect(peer.addr()).await.unwrap();
+        until("reader connects", || {
+            boss.chat_context_peers().contains(&peer.id())
+        })
+        .await;
+
+        let store = Conversations::of(&profile);
+        let mut body = quoting(&store, &peer.id().to_string(), &["Public", "Confidential"]);
+        body["target"] = json!(peer.id().to_string());
+        withheld(&app, &body, &["reader", "Confidential", "grant"]).await;
+        reader.m365 = Some(M365Grant::from_labels(["public", "confidential"], false).unwrap());
+        boss.allow(reader.clone());
+        boss.set_follow_ups_carry_turns(peer.id(), false);
+        withheld(&app, &body, &["reader", "Confidential", "follow-ups"]).await;
+        boss.set_follow_ups_carry_turns(peer.id(), true);
+        let mut other = quoting(&store, "workiq", &["Public"]);
+        other["target"] = body["target"].clone();
+        withheld(&app, &other, &["reader", "Public", "follow-ups"]).await;
+        let mut unknown = quoting(&store, &peer.id().to_string(), &[]);
+        unknown["target"] = body["target"].clone();
+        withheld(
+            &app,
+            &unknown,
+            &["reader", "Microsoft 365, no label information"],
+        )
+        .await;
+        assert!(answers.got.lock().unwrap().is_empty());
+
+        let reply = ask_body(&app, body.clone()).await.unwrap();
+        assert_eq!(reply["context"]["status"], "skipped");
+        let id = body["conversation"].as_str().unwrap();
+        until("the reader's answer is kept", || {
+            store.get(id).unwrap().unwrap().messages.len() == 4
+        })
+        .await;
+        let kept = store.get(id).unwrap().unwrap();
+        assert_eq!(kept.messages[3].ended, None, "{:?}", kept.messages[3]);
+        for m in &kept.messages[2..] {
+            assert!(m.m365);
+            assert_eq!(m.labels, ["Confidential", "Public"]);
+        }
+        {
+            let calls = answers.got.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].prompt.ends_with(body["prompt"].as_str().unwrap()));
+            assert_eq!(calls[0].m365, ["Confidential", "Public"]);
+        }
+        // A later question doesn't name a quote, but the pack and recall can carry it.
+        let follow = json!({
+            "target": body["target"], "provider": "copilot", "conversation": id,
+            "prompt": "Any news?", "lookup_context": false,
+        });
+        ask_body(&app, follow.clone()).await.unwrap();
+        until("the follow-up is kept", || {
+            store.get(id).unwrap().unwrap().messages.len() == 6
+        })
+        .await;
+        {
+            let calls = answers.got.lock().unwrap();
+            assert!(calls[1].prompt.contains("Which week?"));
+            assert_eq!(calls[1].m365, ["Confidential", "Public"]);
+        }
+        reader.m365 = None;
+        boss.allow(reader);
+        ask_body(&app, follow).await.unwrap();
+        until("the follow-up after revocation is kept", || {
+            store.get(id).unwrap().unwrap().messages.len() == 8
+        })
+        .await;
+        {
+            let calls = answers.got.lock().unwrap();
+            assert!(calls[2].prompt.contains("Launch date?"));
+            assert!(!calls[2].prompt.contains("Which week?"));
+            assert!(calls[2].m365.is_empty());
+        }
+        let kept = store.get(id).unwrap().unwrap();
+        let recall = Recall::of(&kept, Asker::PeerWithoutQuotes(peer.id().to_string()));
+        assert!(recall.turn(&kept, 1).unwrap().contains("Launch date?"));
+        assert!(!recall.turn(&kept, 2).unwrap().contains("Which week?"));
+        peer.shutdown().await;
+        boss.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_quote_forbidden_to_chat_memory_starts_no_question_and_can_be_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let answers = Arc::new(Recorder::default());
+        let (agent, app, profile) = answering_agent(root.path(), answers.clone(), false).await;
+        let store = Conversations::of(&profile);
+        store
+            .change_settings(json!({
+                "memory_model": {"provider": "copilot", "model": "small", "labels": ["Public"]}
+            }))
+            .unwrap();
+        let mut body = quoting(&store, "workiq", &["Confidential"]);
+        body["question_id"] = json!(crate::chats::new_message_id(3));
+        withheld(&app, &body, &["light model", "small", "Confidential"]).await;
+        let id = body["conversation"].as_str().unwrap().to_owned();
+        assert_eq!(store.get(&id).unwrap().unwrap().messages.len(), 2);
+        assert!(answers.got.lock().unwrap().is_empty());
+        body.as_object_mut().unwrap().remove("quote");
+        body["prompt"] = json!("Which week?");
+        let reply = ask_body(&app, body).await.unwrap();
+        assert_eq!(reply["conversation"], id);
+        assert!(
+            store.get(&id).unwrap().unwrap().messages[2]
+                .labels
+                .is_empty()
+        );
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_quote_without_label_information_stays_unknown_and_needs_a_kept_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let answers = Arc::new(Recorder::default());
+        let (agent, app, profile) = answering_agent(root.path(), answers.clone(), false).await;
+        let store = Conversations::of(&profile);
+        let mut body = quoting(&store, "workiq", &[]);
+        body["quote"].as_object_mut().unwrap().remove("labels");
+        let mut wrong = quoting(&store, "workiq", &[]);
+        wrong["quote"] = body["quote"].clone();
+        let (status, _) = ask_body(&app, wrong).await.unwrap_err();
+        assert_eq!(status, 400);
+        store
+            .change_settings(json!({
+                "memory_model": {
+                    "provider": "copilot", "labels": ["unlabeled", "Public", "no label information"]
+                }
+            }))
+            .unwrap();
+        let why = ["light model", "Microsoft 365, no label information"];
+        withheld(&app, &body, &why).await;
+        let citation = quoting(&store, "workiq", &["no label information"]);
+        withheld(&app, &citation, &why).await;
+        assert!(answers.got.lock().unwrap().is_empty());
+        store
+            .change_settings(json!({"memory_model": null}))
+            .unwrap();
+        let reply = ask_body(&app, body).await.unwrap();
+        let id = reply["conversation"].as_str().unwrap();
+        until("the local answer is kept", || {
+            store.get(id).unwrap().unwrap().messages.len() == 4
+        })
+        .await;
+        assert_eq!(answers.got.lock().unwrap()[0].m365, [UNKNOWN]);
+        let kept = store.get(id).unwrap().unwrap();
+        assert!(kept.messages[2].m365);
+        assert_eq!(kept.messages[2].labels, [UNKNOWN]);
+        agent.shutdown().await;
     }
 
     /// Waits until `ready` holds.

@@ -165,6 +165,8 @@ pub enum Responder<'a> {
     Model { labels: &'a Audience },
     /// A peer's agent, by its key: the turns it answered.
     Peer { key: &'a str },
+    /// The peer can still see its own answers, but not turns carrying protected quotes.
+    PeerWithoutQuotes { key: &'a str },
     /// A Microsoft 365 responder (`workiq`, or `workiq:<agent id>`): the turns it answered for
     /// `account` (see [`super::account_key`]).
     WorkIq { target: &'a str, account: &'a str },
@@ -175,7 +177,7 @@ impl Responder<'_> {
     pub fn voice(&self) -> Voice {
         match self {
             Self::Model { .. } => Voice::Model,
-            Self::Peer { .. } => Voice::Peer,
+            Self::Peer { .. } | Self::PeerWithoutQuotes { .. } => Voice::Peer,
             Self::WorkIq { .. } => Voice::WorkIq,
         }
     }
@@ -191,8 +193,11 @@ impl Responder<'_> {
             }
         };
         match *self {
-            Self::Peer { key } if by == key => Ok(()),
-            Self::Peer { .. } => Err(another()),
+            Self::PeerWithoutQuotes { key } if by == key && question.m365 => Err(Why::Labels {
+                labels: labels_of(question).map(str::to_owned).collect(),
+            }),
+            Self::Peer { key } | Self::PeerWithoutQuotes { key } if by == key => Ok(()),
+            Self::Peer { .. } | Self::PeerWithoutQuotes { .. } => Err(another()),
             Self::WorkIq { target, .. } if by != target => Err(another()),
             Self::WorkIq { account, .. } if answer.account.as_deref() != Some(account) => {
                 Err(Why::Account)
@@ -224,7 +229,7 @@ impl Responder<'_> {
         }
         let by = audience.responder.as_deref().unwrap_or_default();
         match *self {
-            Self::Peer { key } => by == key,
+            Self::Peer { key } | Self::PeerWithoutQuotes { key } => by == key,
             Self::WorkIq { target, account } => {
                 by == target && audience.account.as_deref() == Some(account)
             }
@@ -238,9 +243,17 @@ impl Responder<'_> {
 
 /// The sensitivity labels of what `message` holds: [`UNKNOWN`] for Microsoft 365 content
 /// without label information.
-pub(super) fn labels_of(message: &Message) -> impl Iterator<Item = &str> {
+pub(crate) fn labels_of(message: &Message) -> impl Iterator<Item = &str> {
     let unknown = (message.m365 && message.labels.is_empty()).then_some(UNKNOWN);
-    message.labels.iter().map(String::as_str).chain(unknown)
+    message
+        .labels
+        .iter()
+        .map(|label| match label.trim() {
+            // A Work IQ citation records the display text, not the policy key.
+            "no label information" | "" => UNKNOWN,
+            name => name,
+        })
+        .chain(unknown)
 }
 
 /// How a pack speaks to its responder: what its earlier turns are called, and where their
@@ -555,6 +568,33 @@ pub struct Pack {
 }
 
 impl Conversation {
+    /// A pack, summary or recall tool reply can carry an earlier question's quote.
+    /// An answer from Work IQ doesn't by itself mark the *question*.
+    pub(crate) fn context_quote_labels(&self, responder: &Responder<'_>) -> Vec<String> {
+        let protected = || {
+            self.messages
+                .iter()
+                .filter(|m| m.role == Role::Owner && m.m365)
+        };
+        if protected().next().is_none() {
+            return Vec::new();
+        }
+        let visible: HashSet<_> = self
+            .seen_by(responder)
+            .turns
+            .into_iter()
+            .map(|turn| turn.ids[0])
+            .collect();
+        let mut labels: Vec<_> = protected()
+            .filter(|m| visible.contains(m.id.as_str()))
+            .flat_map(labels_of)
+            .map(str::to_owned)
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    }
+
     /// What `responder` may see of it, decided per message: each turn (a question with the
     /// answer it got; never one that got only word of why none came, nor one whose question or
     /// answer the owner deleted), oldest first, and those withheld from it, with why.

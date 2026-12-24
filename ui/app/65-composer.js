@@ -380,7 +380,10 @@ async function submitComposer(e) {
   const asking = chatting && audience === "ask";
   const chosen = asking && chatAskTargets().get($("#chat-responder").value);
   if (asking && !chosen) return;
-  const lookupContext = asking && !chosen.workiq && $("#chat-lookup").checked;
+  const quotes = asking ? chatQuestionQuotes(input) : [];
+  const quote = quotes[0];
+  if (quotes.some((q) => q.message !== quote.message)) return;
+  const lookupContext = asking && !chosen.workiq && !quote?.m365 && $("#chat-lookup").checked;
   const preview = chat.lookup;
   if (lookupContext && (!preview?.result || preview.target !== chosen.target || preview.prompt !== text)) return;
   const privateMessage = chatting && !asking && audience !== "all" ? privateChatAudience() : null;
@@ -398,7 +401,8 @@ async function submitComposer(e) {
   }
   const attachments = imageBox?.shown() ? imageBox.attachments() : null;
   const withAttachments = attachments ? { attachments } : {};
-  if (chosen?.workiq) {
+  // Keep a quoted question in the box until the agent has checked its source, even for Work IQ.
+  if (chosen?.workiq && !quote) {
     // The question shows at once and the box clears; the ask runs as a task.
     askWorkiq(chosen, text, input);
     imageBox?.sent();
@@ -415,26 +419,43 @@ async function submitComposer(e) {
       if (audience === "ask") {
         const { target, provider } = chosen;
         const thread = chat.thread;
+        const responder = $("#chat-responder").value;
+        if (chatQuoteNeedsConfirmation(chosen, quote)) {
+          const agreed = await confirmDialog({
+            title: `Send the quote to ${chosen.name}?`,
+            body: `${chosen.name} isn't your own peer. Your question includes ${chatMemoryLabelWords(quote.labels)}. You can't take it back once sent.`,
+            confirm: `Send to ${chosen.name}`, irreversible: true,
+          });
+          if (!agreed || authLost || chat.thread !== thread || chat.active !== "ask" || state.mode !== "chat"
+              || $("#chat-responder").value !== responder || input.value.trim() !== text) return;
+        }
         showChatContext();
         // Its id, made when it is written: sent again (a retry), the agent asks it once (#2064).
-        const question = chatQuestionId(thread, text, `${target}:${provider}`);
+        const question = chatQuestionId(thread, text, responder, quote?.message);
         const body = {
-          target, provider, prompt: text,
-          model: $("#chat-model").value || null,
-          effort: $("#chat-effort").value || null,
-          lookup_context: lookupContext,
-          ...(lookupContext ? { context_peers: preview.result.peers } : {}),
-          ...withImages,
-          ...withAttachments,
+          target, prompt: text,
+          ...(quote ? { quote: { message: quote.message } } : {}),
+          ...(chosen.workiq ? {} : {
+            provider,
+            model: $("#chat-model").value || null,
+            effort: $("#chat-effort").value || null,
+            lookup_context: lookupContext,
+            ...(lookupContext ? { context_peers: preview.result.peers } : {}),
+            ...withImages,
+            ...withAttachments,
+          }),
           question_id: question,
-          // The open conversation goes on: a peer's agent gets only the turns it answered there
-          // with the question (#2061), this agent's model the question alone.
+          // Which earlier turns go along is separate from the quote in the question.
           ...(thread.id === null ? {} : { conversation: thread.id }),
         };
         let reply;
         try {
           reply = await api("/api/chat/ask", { method: "POST", body: JSON.stringify(body) });
         } catch (err) {
+          if (quote && err.status >= 400 && err.status < 500 && err.body?.code === "quote_withheld") {
+            offerWithoutQuote(err, quotes, thread, responder);
+            return;
+          }
           const sent = chatSentAlready(err);
           if (!sent) throw err;
           // Sent already, by a retry or another tab: it shows once, where the agent kept it.
