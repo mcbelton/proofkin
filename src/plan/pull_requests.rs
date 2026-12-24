@@ -65,6 +65,11 @@ pub(super) fn delegated_review(
         .any(|pr| pr.pr && ancestors(plan, &pr.id).contains(&step.id));
     Some(crate::signoff::Review {
         profile: profile.clone(),
+        release_bump: ctx
+            .release_bump
+            .as_ref()
+            .filter(|bump| ctx.chain.is_empty() && bump.signoff == step.id)
+            .cloned(),
         origin,
         criteria: step.own_text().to_owned(),
         interrupted: false,

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-UI-3615",
+      "area": "ui",
+      "claim": "Settings reads and saves automatic releases and any of the four triggers for the chosen GitHub repository without changing its workflow list. The Tasks pane shows the release version, stage, time in that stage and reason for a hold. Needs you opens the held release and clears its row when the hold ends.",
+      "tests": [
+        "ui::settings_change_automatic_releases_and_all_four_triggers_per_github_repository",
+        "ui::release_cards_time_each_stage_and_needs_you_opens_the_held_release"
+      ]
+    }
+  ]
+}

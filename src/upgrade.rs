@@ -52,6 +52,17 @@ const ALREADY_INSTALLED_NOTE: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Version([u64; 3]);
 
+impl Version {
+    pub(crate) fn next_patch(self) -> Result<Self> {
+        let [major, minor, patch] = self.0;
+        Ok(Self([
+            major,
+            minor,
+            patch.checked_add(1).context("release version overflow")?,
+        ]))
+    }
+}
+
 impl FromStr for Version {
     type Err = anyhow::Error;
 
@@ -699,8 +710,7 @@ impl Upgrade<'_> {
 
     /// The release archive for this platform.
     fn archive_name(&self) -> String {
-        let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-        format!("proofkin-{}.{extension}", self.target)
+        archive_name(self.target, cfg!(windows))
     }
 
     /// Why a release without an attestation isn't installed.
@@ -939,6 +949,28 @@ fn hide_token(error: anyhow::Error, token: Option<&str>) -> anyhow::Error {
     }
 }
 
+pub(crate) fn archive_name(target: &str, windows: bool) -> String {
+    let extension = if windows { "zip" } else { "tar.gz" };
+    format!("proofkin-{target}.{extension}")
+}
+
+/// Probe the same public URL and size limits an upgrade uses, without installing anything.
+pub(crate) async fn upgrade_file(name: &str, url: &str) -> Result<Vec<u8>> {
+    let limit = match name {
+        SUMS => MAX_SUMS,
+        ATTESTATIONS => MAX_ATTESTATIONS,
+        _ => MAX_ARCHIVE,
+    };
+    let http = http_client_builder(Duration::from_secs(300))?
+        .https_only(true)
+        .build()?;
+    let asset = Asset {
+        name: name.into(),
+        browser_download_url: url.into(),
+    };
+    download(&http, &asset, limit).await
+}
+
 async fn download(http: &Client, asset: &Asset, limit: usize) -> Result<Vec<u8>> {
     println!("Downloading {}...", asset.name);
     async {
@@ -986,7 +1018,7 @@ pub(crate) async fn read_bounded(mut response: Response, limit: usize) -> Result
     Ok(bytes)
 }
 
-fn checksum_matches(sums: &[u8], name: &str, archive: &[u8]) -> bool {
+pub(crate) fn checksum_matches(sums: &[u8], name: &str, archive: &[u8]) -> bool {
     let Ok(sums) = std::str::from_utf8(sums) else {
         return false;
     };

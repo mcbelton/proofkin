@@ -807,6 +807,49 @@ impl Agent {
         &self.inner.upgrades.version
     }
 
+    /// A release the boss itself just published. Don't queue a replaceable peer request:
+    /// try again next tick if busy and checkpoint the exact version before installing.
+    pub(crate) async fn deploy_release(
+        &self,
+        version: Version,
+        reserve: &mut (dyn FnMut() -> Result<()> + Send),
+    ) -> Result<()> {
+        let upgrades = &self.inner.upgrades;
+        let updater = upgrades
+            .updater
+            .as_deref()
+            .context("this build has no release updater")?;
+        let Ok(_active) = upgrades.active.clone().try_lock_owned() else {
+            return Ok(());
+        };
+        let Some(_exclusive) = upgrades.try_idle() else {
+            return Ok(());
+        };
+        if self.restarting() || self.restart_waits() || *self.inner.shutdown.borrow() {
+            return Ok(());
+        }
+        self.inner.check_pin(version)?;
+        ensure!(version > self.version().parse()?, "not a newer release");
+        let latest = updater.latest_release().await?;
+        ensure!(
+            latest == version,
+            "the boss's --upgrade source offers v{latest}, not v{version}"
+        );
+        self.inner.check_pin(version)?;
+        reserve()?;
+        self.inner
+            .release_status(version, UpgradeStatus::Installing);
+        let Installed { restart, note } = updater.install(version).await?;
+        self.inner
+            .release_status(version, UpgradeStatus::Installed { note });
+        restart().context("restarting the boss after installation")?;
+        self.inner
+            .release_status(version, UpgradeStatus::Restarting);
+        upgrades.restarting.send_replace(true);
+        self.wait_stopped().await;
+        Ok(())
+    }
+
     /// Whether this peer has told us it allows upgrade requests from this agent.
     pub fn peer_can_upgrade(&self, peer: EndpointId) -> bool {
         self.inner
@@ -1844,6 +1887,13 @@ impl Inner {
         if version <= current || !profile.reload()?.config.install_releases {
             return Ok(());
         }
+        // The tag workflow itself can make a release Latest before all its jobs and
+        // the boss's asset checks pass. Don't let the four-hour poll bypass that hold.
+        if let Some(source) = option_env!("PROOFKIN_RELEASE_REPO")
+            && crate::repo_lessons::release_flow::manages(profile, source, version)?
+        {
+            return Ok(());
+        }
         if let Err(pinned) = self.check_pin(version) {
             self.note_release(
                 false,
@@ -2223,6 +2273,71 @@ mod tests {
         async fn install(&self, _: Version) -> Result<Installed> {
             panic!("the agent never became idle")
         }
+    }
+
+    #[tokio::test]
+    async fn deploying_a_release_waits_for_idle_and_reserves_before_the_fake_install() {
+        struct Recorder(mpsc::UnboundedSender<String>);
+
+        #[async_trait::async_trait]
+        impl PeerUpdater for Recorder {
+            async fn latest_release(&self) -> Result<Version> {
+                "1.2.4".parse()
+            }
+
+            async fn install(&self, version: Version) -> Result<Installed> {
+                self.0.send(format!("install {version}"))?;
+                let log = self.0.clone();
+                Ok(Installed {
+                    note: None,
+                    restart: Box::new(move || {
+                        log.send("restart".into())?;
+                        Ok(())
+                    }),
+                })
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let (log, mut events) = mpsc::unbounded_channel();
+        let mut config = AgentConfig::new("boss", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.upgrade_profile = Some(profile.clone());
+        config.version = "1.2.3".into();
+        config.updater = Some(Arc::new(Recorder(log.clone())));
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let version = "1.2.4".parse().unwrap();
+        let busy = boss.try_work_in_progress().unwrap();
+        let mut reserve = || {
+            log.send("checkpoint".into())?;
+            Ok(())
+        };
+        boss.deploy_release(version, &mut reserve).await.unwrap();
+        drop(busy);
+        profile
+            .set_upgrade_pin(Some("1.2.3".parse().unwrap()))
+            .unwrap();
+        assert!(boss.deploy_release(version, &mut reserve).await.is_err());
+        profile.set_upgrade_pin(None).unwrap();
+        assert!(
+            boss.deploy_release("1.2.5".parse().unwrap(), &mut reserve)
+                .await
+                .is_err()
+        );
+        assert!(events.is_empty());
+        let deploy = boss.deploy_release(version, &mut reserve);
+        tokio::pin!(deploy);
+        assert!(futures_util::poll!(&mut deploy).is_pending());
+        assert!(boss.restarting());
+        assert_eq!(events.try_recv().unwrap(), "checkpoint");
+        assert_eq!(events.try_recv().unwrap(), "install 1.2.4");
+        assert_eq!(events.try_recv().unwrap(), "restart");
+        assert!(boss.try_work_in_progress().is_err());
+        boss.shutdown().await;
+        deploy.await.unwrap();
     }
 
     struct ReleaseChecks(mpsc::UnboundedSender<Instant>);

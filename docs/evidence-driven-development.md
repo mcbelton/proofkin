@@ -649,6 +649,14 @@ review @alice:app verify=test Check the change:
   Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
+- **Release bump sign-offs** (#3615): only a repository's release flow can enable this
+  rule for a particular `approve @me` step. Ordinary plans and the delegated sign-offs
+  setting don't enable it. The boss checks the worker's full signed patch without a
+  model. It must change only the root package's `version` in `Cargo.toml` and that
+  package's entry in `Cargo.lock`, both from the expected old version to the chosen
+  new one. If the boss can't verify the repository, package or exact change, it leaves
+  the sign-off for you, even with model delegation on. The audit log records each
+  decision and why. An approval also names the patch's SHA-256.
 - **Knowledge approvals** (#1551): a step that would take a knowledge topic or skill of yours
   to a peer outside its [sharing scope](knowledge-sharing.md) waits for your approval
   under **Waiting for your approval** (terminal: `/approvals`), which names it by its name,

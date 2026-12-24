@@ -71,6 +71,8 @@ use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, Ta
 
 mod merge;
 mod proposals;
+pub mod release_auto;
+pub(crate) mod release_flow;
 mod repair;
 mod scope;
 
@@ -1986,6 +1988,10 @@ struct Store {
     /// [`crate::repo_deps`]): off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deps: bool,
+    #[serde(skip_serializing_if = "release_auto::Settings::is_default")]
+    release_auto: release_auto::Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_flow: Option<release_flow::State>,
     /// The lessons waiting for a lessons pull request, oldest first.
     lessons: Vec<Lesson>,
     gathered: Vec<u64>,

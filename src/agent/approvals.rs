@@ -3,13 +3,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
 use tokio::sync::{oneshot, watch};
 
 use super::delegation::{CancelOnDrop, reply_result};
 use super::peer_upgrade::{Restarting, UPGRADING, Work, WorkKind};
 use super::{Agent, Delivered, Event, Inner, PeerGone, PendingTask, peer_control};
+use crate::audit::{AuditEntry, AuditLog};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::llm::{Executor, LlmTask};
 use crate::protocol::{Message, Origin};
@@ -68,6 +69,11 @@ pub enum Answer {
     /// Not yet: the work is done again with their note, then they are asked again. Only
     /// for a request that offers it ([`ApprovalInfo::changes`]).
     Changes,
+}
+
+enum Delegate<'a> {
+    Model(&'a crate::signoff::Review, &'a crate::signoff::Verdict),
+    ReleaseBump(&'a AuditLog, &'a AuditEntry),
 }
 
 /// How the signed answer to an approval request that asks for changes starts; the
@@ -318,6 +324,35 @@ impl Agent {
         };
         let reply = self.await_reply(target, task_id, rx);
         if let (Some(id), Some(steps), Some(review)) = (local, steps, review) {
+            if let Some(bump) = &review.release_bump {
+                let result = if review.interrupted {
+                    Err(anyhow!("the sign-off was superseded before the restart"))
+                } else {
+                    bump.check(self, &steps, &review.profile)
+                };
+                let log = AuditLog::new(review.profile.audit_path());
+                let entry = bump.audit(self, task_id, ask, &review.origin, &steps, &result);
+                let decision = match result {
+                    Ok(note) => {
+                        self.answer_as(
+                            id,
+                            Answer::Approve,
+                            &note,
+                            Some(Delegate::ReleaseBump(&log, &entry)),
+                        )
+                        .await
+                    }
+                    Err(error) => log
+                        .try_append(&entry)
+                        .context("could not audit the release bump refusal")
+                        .and(Err(error)),
+                };
+                if let Err(error) = decision {
+                    self.approval_review_failed(id, &review, &error);
+                }
+                // A refused bump waits for its owner even if model delegation is on.
+                return reply.await;
+            }
             self.await_plan_approval(id, &review, ask, &steps, reply)
                 .await
         } else {
@@ -394,8 +429,13 @@ impl Agent {
         if !fresh.config.delegate_signoffs {
             bail!("delegated sign-offs were turned off during the review");
         }
-        self.answer_as(id, verdict.answer, &verdict.note, Some((review, &verdict)))
-            .await
+        self.answer_as(
+            id,
+            verdict.answer,
+            &verdict.note,
+            Some(Delegate::Model(review, &verdict)),
+        )
+        .await
     }
 
     pub(crate) fn review_executor(&self) -> Option<&dyn Executor> {
@@ -518,7 +558,7 @@ impl Agent {
         id: u64,
         answer: Answer,
         note: &str,
-        delegated: Option<(&crate::signoff::Review, &crate::signoff::Verdict)>,
+        delegated: Option<Delegate<'_>>,
     ) -> Result<()> {
         let note = note.trim();
         if let Some(answered) = self.answer_pull_approval(id, answer, note, delegated.is_some()) {
@@ -555,6 +595,10 @@ impl Agent {
             } else {
                 None
             };
+            if let Some(Delegate::ReleaseBump(log, entry)) = &delegated {
+                log.try_append(*entry)
+                    .context("could not audit the release bump approval")?;
+            }
             (
                 approvals.remove(&id).expect("the request is still open"),
                 hold,
@@ -590,8 +634,8 @@ impl Agent {
         );
         evidence.prompt_sha256 = sha256_hex(request.info.text.as_bytes());
         evidence.approved = Some(approved);
-        let model = if let Some((review, verdict)) = delegated {
-            evidence.delegated = true;
+        evidence.delegated = delegated.is_some();
+        let model = if let Some(Delegate::Model(review, verdict)) = delegated {
             evidence.provider = Some(verdict.task.provider);
             evidence.model = Some(verdict.model.clone());
             verdict.record(review, self.name(), &self.id(), request.task_id);

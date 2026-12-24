@@ -111,11 +111,19 @@ function needsYouInbox(inbox, counts = null) {
 /** Everything that waits on the owner, in the order the strip lists it: what it blocks first
  * (sign-offs and merges, then questions and replies, then grading), then oldest first. Each is
  * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
- * ({ kind: "task" | "plan" | "approval" | "inbox", id }). From `tasks` (state.tasks), `approvals`
+ * ({ kind: "task" | "plan" | "approval" | "inbox" | "release", id }). From `tasks` (state.tasks), `approvals`
  * (state.approvals), `inbox` (ui/inbox.js's inboxState, or null) and `counts` (the agent's
  * count of the Inbox's, state.inboxCounts). */
-function needsYouItems(tasks, approvals, inbox, counts = null) {
+function needsYouItems(tasks, approvals, inbox, counts = null, releases = []) {
   const items = [];
+  for (const r of releases) {
+    if (!r.hold) continue;
+    items.push({
+      key: `release:${r.folder}`, rank: 0, what: r.version ? `Release v${r.version}` : "Automatic release",
+      where: r.repo, why: r.hold, since_ms: r.held_ms,
+      go: { kind: "release", id: r.folder },
+    });
+  }
   for (const a of approvals ?? []) {
     items.push({
       key: `approval:${a.id}`, rank: 0, what: a.title, where: `From ${peerShown(a.from)}`,
@@ -167,12 +175,19 @@ function needsYouOpenCard(card) {
 }
 
 /** Goes to what item `go` names ({ kind, id }): its step, task or plan in Tasks, its approval's
- * card, or its request in the Inbox, open, in view and focused. */
+ * card, its release, or its request in the Inbox, open, in view and focused. */
 function needsYouGo(go) {
+  if (go.kind === "release") {
+    needsYouOpenCard("release-flows");
+    const card = [...$("#release-flow-list").children].find((row) => row.dataset.release === go.id);
+    card?.scrollIntoView?.({ block: "nearest" });
+    card?.focus();
+    return;
+  }
   if (go.kind === "task" || go.kind === "plan") {
     needsYouOpenCard("tasks");
     if (go.kind === "task") showStep(go.id);
-    else taskGroupsReveal(`plan:${go.id}`);
+    else taskGroupsReveal(`plan:${go.id}`, go.run ? () => openRun(go.run) : null);
     return;
   }
   if (go.kind === "approval") {
@@ -297,8 +312,9 @@ function needsYouInboxLine(inbox) {
 function renderNeedsYou() {
   const strip = $("#needs-you");
   if (!strip || typeof state === "undefined") return;
+  renderReleaseFlows(state.releases);
   const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
-  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts);
+  const items = needsYouItems(state.tasks, state.approvals, inbox, state.inboxCounts, state.releases);
   needsYouInboxLine(inbox);
   const now = new Map(items.map((i) => [i.key, { what: i.what, count: i.count ?? 1 }]));
   const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
@@ -340,6 +356,37 @@ function renderNeedsYou() {
     if (deferWhileHidden(strip, () => needsYouDrawStrip(items, total), needsYouStripShows)) return;
   }
   needsYouDrawStrip(items, total);
+}
+
+/** The live state and release-flows events carry every card, including releases with no hold. */
+function renderReleaseFlows(releases = []) {
+  const panel = $("#release-flows");
+  if (!panel || renderReleaseFlows.shown === releases) return;
+  renderReleaseFlows.shown = releases;
+  panel.hidden = !releases.length;
+  reconcileList($("#release-flow-list"), releases, {
+    key: (r) => r.folder,
+    ...keyedRows(releaseCard, (r) => JSON.stringify(r)),
+  });
+}
+
+function releaseCard(r) {
+  const stage = {
+    trigger: "Waiting for the trigger", bump: "Version bump", merge: "Waiting for merge",
+    checks: "Checks", ready: "Ready",
+  }[r.stage] ?? r.stage;
+  return el("li", { class: "task", tabindex: "-1", "data-release": r.folder },
+    el("div", { class: "task-top" },
+      el("span", { class: "task-title", text: r.version ? `${r.repo} · v${r.version}` : r.repo }),
+      r.hold ? statusNode("needs_you") : null),
+    el("div", { class: "small" }, `${stage} · `,
+      el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
+        `${duration(Date.now() - r.entered_ms)} so far`)),
+    r.hold ? el("p", { class: "small warn-text", text: `On hold: ${r.hold}` }) : null,
+    r.plan_id ? el("button", {
+      type: "button", class: "btn small", "data-focus": "bump-plan",
+      onclick: () => needsYouGo({ kind: "plan", id: r.plan_id, run: r.run }),
+    }, `Bump plan ${r.plan_id}`) : null);
 }
 
 /** Whether the Needs you strip may be drawn now (#3184): its pane shows, and isn't collapsed

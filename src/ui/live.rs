@@ -202,7 +202,13 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     }
     let profile = s.profile_now();
     let approvals = s.agent.approvals();
-    let waiting = waiting + approvals.len();
+    let releases = s.release_cards.lock().unwrap().clone();
+    let holds = releases
+        .iter()
+        .filter(|card| card["hold"].is_string())
+        .count();
+    let waiting = waiting + approvals.len() + holds;
+    v["releases"] = json!(releases);
     v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
     if profile.config.owner.is_none() {
         v["counts"]["inbox"] = inbox::reading_status(&profile);

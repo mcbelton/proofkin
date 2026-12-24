@@ -10,6 +10,7 @@
 //   isn't listed twice, and what failed, timed out,
 //   lost contact, ended, or was done elsewhere, ignored or snoozed isn't listed; sign-offs and
 //   merges first, then questions, then grading, each oldest first;
+// - `releases`: stage clocks and holds on live release cards, and their Needs you links;
 // - `strip`: it is headed "N need you" and each row says what, where, why and since when, with
 //   the Needs you chip only and no dismiss; past five the rest fold under "N more"; its status
 //   line says what entered and left it; a row stays until it is resolved, and the strip hides
@@ -187,6 +188,18 @@ const sections = {
     ]);
     // No Inbox when this profile has none (a digital worker's).
     assert.deepEqual(run("needsYouItems([], [], null)").length, 0);
+    const releases = [
+      { folder: "app", repo: "acme/app", version: "1.2.4", plan_id: 42, held_ms: 90,
+        hold: "Workflow windows on commit abc failed: failure" },
+      { folder: "web", repo: "acme/web", stage: "checks" },
+    ];
+    const held = sandbox.needsYouItems([], [], null, null, releases);
+    assert.equal(held.length, 1);
+    assert.equal(held[0].what, "Release v1.2.4");
+    assert.equal(held[0].where, "acme/app");
+    assert.equal(held[0].why, releases[0].hold);
+    assert.equal(held[0].since_ms, 90);
+    assert.deepEqual({ ...held[0].go }, { kind: "release", id: "app" });
     // A ready pull request whose merge is the owner's waits on them; one the boss merges (task
     // 11) doesn't. Each says Needs you, even from a boss that sends no state (#2620).
     sandbox.ownerMerge = { id: 12, status: "running", target: "ada:app", started_ms: 10,
@@ -210,6 +223,69 @@ const sections = {
       ["plan:12", "Waiting to start", "Its start waits for you: Waiting for plan 3", "plan", 12],
       ["plan:13", "Waiting to start", "Its start waits on an overlap with other work: Waiting for plan 4, which changes app.rs", "plan", 13],
     ]);
+  },
+
+  // The Rust flow test passes its actual persisted cards after restarting at a failed check.
+  async releaseHold() {
+    const releases = JSON.parse(process.argv[3]);
+    Object.assign(run("state"), { tasks: [], approvals: [], releases });
+    run("renderNeedsYou()");
+    assert.equal(words($("#needs-you-h")), "1 needs you");
+    const row = $("#needs-you").querySelector('[data-needs-you="release:app"]');
+    assert.match(words(row), /Release v1\.2\.4.*example\/app.*windows.*failure/);
+    row.querySelector("button").click();
+    assert.equal(document.activeElement, $("#release-flow-list").querySelector('[data-release="app"]'));
+  },
+
+  async releases() {
+    const panel = $("#release-flows");
+    assert.ok(panel?.hidden, "no card before setup");
+    const app = { folder: "app", repo: "acme/app", version: null, stage: "trigger", entered_ms: 1000 };
+    run("inboxState").info = { on: true, requests: [] };
+    Object.assign(run("state"), { tasks: [], approvals: [], releases: [app] });
+    run("renderNeedsYou()");
+    assert.ok(!panel.hidden);
+    assert.match(words(panel), /acme\/app.*[Tt]rigger/);
+    assert.doesNotMatch(words(panel), /null|undefined/);
+    const update = (releases) => {
+      sandbox.applyEvent({ type: "release-flows", releases });
+      run("flushRedraws()");
+    };
+    const checking = { ...app, version: "1.2.4", stage: "checks", entered_ms: 3000, plan_id: 42, run: "run-42",
+      held_ms: 9000, hold: "Workflow windows on commit abc failed: failure" };
+    update([{ ...app, folder: "web", repo: "acme/web" }, checking]);
+    const card = panel.querySelector('[data-release="app"]');
+    assert.match(words(card), /acme\/app.*v1\.2\.4.*Checks/);
+    assert.ok(words(card).includes(checking.hold));
+    sandbox.tickTimers(93000);
+    assert.match(words(card), /1m 30s/, "stage time, not the shorter hold time");
+    sandbox.tickTimers(123000);
+    assert.match(words(card), /2m 0s/);
+    const strip = $("#needs-you");
+    assert.equal(words($("#needs-you-h")), "1 needs you");
+    const row = strip.querySelector('[data-needs-you="release:app"]');
+    assert.deepEqual([...row.children].map(words),
+      ["Needs you", "Release v1.2.4", "acme/app", "Since at 9000", checking.hold]);
+    assert.match(words($("#needs-you-status")), /Release v1\.2\.4/);
+    run(`paneLayout = layoutToggleCard(paneLayout, "release-flows")`);
+    row.querySelector("button").click();
+    assert.ok(!run("paneLayout").cards.includes("release-flows"));
+    assert.equal(document.activeElement, card);
+    card.querySelector("button").click();
+    assert.deepEqual(shown.pop(), ["reveal", "plan:42"]);
+    card.querySelector("button").focus();
+    update([{ ...checking, stage: "ready", entered_ms: 120000, hold: null, held_ms: null }]);
+    sandbox.tickTimers(123000);
+    assert.match(words(panel), /Ready.*3s/);
+    assert.doesNotMatch(words(panel), /failure|acme\/web/);
+    assert.ok(strip.hidden);
+    assert.equal(document.activeElement, panel.querySelector("li button"), "the bump plan keeps focus");
+    sandbox.taskGroupsReveal = (key, gone) => gone();
+    sandbox.openRun = (id) => shown.push(["run", id]);
+    document.activeElement.click();
+    assert.deepEqual(shown.pop(), ["run", "run-42"], "a plan no longer in Tasks opens its evidence");
+    update([]);
+    assert.ok(panel.hidden);
   },
 
   async strip() {

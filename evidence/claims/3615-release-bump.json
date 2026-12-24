@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-BUMP-SIGNOFF-3615",
+      "area": "evidence",
+      "claim": "Only a release run's designated local sign-off uses the bump policy. The boss checks a signed patch for that repository, signs only the expected version increase in Cargo.toml and the same local package's Cargo.lock entry, and records approval or refusal with a reason. A refusal waits for the owner rather than a model.",
+      "tests": [
+        "lib::plan::release_bump::only_the_release_runs_signoff_approves_and_audits_the_signed_bump",
+        "lib::plan::release_bump::a_bump_refuses_another_line_even_in_the_same_hunk",
+        "lib::plan::release_bump::a_bump_requires_both_cargo_files_and_no_other_file",
+        "lib::plan::release_bump::a_bump_requires_the_expected_old_and_new_versions_in_both_files",
+        "lib::plan::release_bump::a_bump_refuses_another_package_or_ambiguous_package_context"
+      ]
+    }
+  ]
+}

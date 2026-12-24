@@ -41,7 +41,27 @@ const REPO_QUERY: &str = "query ReleaseRepo($owner: String!, $name: String!) { r
 /// A tag's commit, through up to two annotated tags.
 const TAG_QUERY: &str = "query ReleaseTag($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { target { oid ... on Commit { committedDate } ... on Tag { target { oid ... on Commit { committedDate } ... on Tag { target { oid ... on Commit { committedDate } } } } } } } } }";
 
-const PULLS_QUERY: &str = "query MergedPulls($owner: String!, $name: String!, $branch: String!, $first: Int!, $issues: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequests(baseRefName: $branch, states: MERGED, first: $first, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { number title url mergedAt updatedAt author { login } mergeCommit { oid } closingIssuesReferences(first: $issues) { nodes { number title url repository { nameWithOwner } labels(first: 20) { nodes { name } } } } } } } }";
+const PULLS_QUERY: &str = "query MergedPulls($owner: String!, $name: String!, $branch: String!, $first: Int!, $issues: Int!, $after: String) { repository(owner: $owner, name: $name) { pullRequests(baseRefName: $branch, states: MERGED, first: $first, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { number title url mergedAt updatedAt author { login } mergeCommit { oid } labels(first: 20) { nodes { name } } milestone { state } closingIssuesReferences(first: $issues) { nodes { number title url repository { nameWithOwner } labels(first: 20) { nodes { name } } milestone { state } } } } } } }";
+
+/// Signals from the same merge window as the notes, not part of the notes' public JSON.
+#[derive(Default)]
+pub(crate) struct Signals {
+    pub urgent: bool,
+    pub completed_set: bool,
+}
+
+impl Signals {
+    fn observe(&mut self, item: &Value) {
+        self.completed_set |= item["milestone"]["state"] == "CLOSED";
+        self.urgent |= item["labels"]["nodes"].as_array().is_some_and(|labels| {
+            labels.iter().any(|label| {
+                label["name"].as_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("P0") || name.eq_ignore_ascii_case("P1")
+                })
+            })
+        });
+    }
+}
 
 /// What was merged since a repository's last release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -138,6 +158,14 @@ pub fn signed_in(profile: &Profile, repo: Option<&str>) -> Result<(GhApi, String
 /// The pull requests merged into `slug`'s default branch since tag `since`, else since its
 /// latest published release.
 pub async fn notes(api: &dyn Api, slug: &str, since: Option<&str>) -> Result<ReleaseNotes> {
+    Ok(batch(api, slug, since).await?.0)
+}
+
+pub(crate) async fn batch(
+    api: &dyn Api,
+    slug: &str,
+    since: Option<&str>,
+) -> Result<(ReleaseNotes, Signals)> {
     let (owner, name) = slug
         .split_once('/')
         .with_context(|| format!("{slug:?} isn't owner/repo"))?;
@@ -174,15 +202,16 @@ pub async fn notes(api: &dyn Api, slug: &str, since: Option<&str>) -> Result<Rel
             (tag.to_owned(), commit)
         }
     };
-    let (pulls, notes) = merged_since(api, owner, name, &branch, &commit).await?;
-    Ok(ReleaseNotes {
+    let (pulls, notes, signals) = merged_since(api, owner, name, &branch, &commit).await?;
+    let notes = ReleaseNotes {
         repo,
         branch,
         since: tag,
         since_commit: commit.oid,
         groups: grouped(pulls),
         notes,
-    })
+    };
+    Ok((notes, signals))
 }
 
 /// A commit: its id and when it was committed.
@@ -252,8 +281,9 @@ async fn merged_since(
     name: &str,
     branch: &str,
     commit: &Commit,
-) -> Result<(Vec<PullRequest>, Vec<String>)> {
+) -> Result<(Vec<PullRequest>, Vec<String>, Signals)> {
     let mut found: Vec<(DateTime<FixedOffset>, PullRequest)> = Vec::new();
+    let mut signals = Signals::default();
     let mut after = Value::Null;
     for _ in 0..MAX_PAGES {
         let reply = api
@@ -298,12 +328,18 @@ async fn merged_since(
                 continue;
             }
             if let Some(pull) = pull_request(pr) {
+                signals.observe(pr);
+                if let Some(issues) = pr["closingIssuesReferences"]["nodes"].as_array() {
+                    for issue in issues {
+                        signals.observe(issue);
+                    }
+                }
                 found.push((merged, pull));
             }
         }
         let next = pulls["pageInfo"]["endCursor"].clone();
         if older || pulls["pageInfo"]["hasNextPage"].as_bool() != Some(true) || next.is_null() {
-            return Ok((in_merge_order(found), Vec::new()));
+            return Ok((in_merge_order(found), Vec::new(), signals));
         }
         after = next;
     }
@@ -314,6 +350,7 @@ async fn merged_since(
             "only the {read} most recently updated merged pull requests were read: older ones \
              may be missing"
         )],
+        signals,
     ))
 }
 

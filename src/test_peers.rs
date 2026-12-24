@@ -232,7 +232,7 @@ impl TestPeers {
 
 impl TestPeer {
     /// Its key, the same for its name every time.
-    fn key(&self) -> SecretKey {
+    pub(crate) fn key(&self) -> SecretKey {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&Sha256::digest(format!("proofkin test peer {}", self.name)));
         SecretKey::from_bytes(&seed)

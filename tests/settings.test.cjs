@@ -65,6 +65,7 @@
 //   its own GitHub account under the lessons-only scope checks and the merge gate, and Mark
 //   yours… opens its allowlist entry on the "my own" box instead; a refusal shows in the picker
 //   in the agent's words, and one that asks to confirm the peer opens the confirmation.
+// releases: per-repository triggers, enabling, disabling, refusing a change and retrying (#3615).
 // deps:     the Merging card's Dependabot and Renovate pull requests (#2529): a switch for each
 //   linked GitHub repository (none for Azure Repos), off unless the agent says it is on, that
 //   turns it on or off through PUT /api/repos/{name}/deps, busy while it saves and keeping the
@@ -125,7 +126,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "releases", "dialogs", "standin-try", "devices", "busy", "workers", "events", "origins", "history", "upgrades"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -2549,6 +2550,113 @@ async function lessonsRepairCases() {
   assert.equal(document.activeElement, address());
 }
 
+// ---------- automatic releases ----------
+async function releasesCases() {
+  S.initSettings(win);
+  go("#settings/github");
+  assert.deepEqual(plain(S.settingsFind("release trigger")), ["release-auto"]);
+  const list = $("#release-auto-repos");
+  assert.ok($("#settings-github").contains(list));
+  sandbox.github = { repos: [
+    { name: "app", slug: "ada/app", host: "github.com" },
+    { name: "other", slug: "ada/other", host: "github.com" },
+    { name: "infra", slug: "contoso/ops/infra", host: "dev.azure.com" },
+  ] };
+  sandbox.renderGithubCard();
+  assert.match(words(list), /ada\/other/);
+  assert.doesNotMatch(words(list), /infra/);
+  sandbox.state.releases = [{ folder: "app", repo: "ada/app" }];
+  S.settingsRefresh();
+  assert.equal(nowValue("release-auto"), "On for ada/app");
+  assert.ok(!requests.some((r) => r.path.endsWith("/release-auto")), "no per-repository reads until Edit");
+  const path = "/api/repos/app/release-auto";
+  let saved = { enabled: false, trigger: "after-set", workflows: ["ci", "Windows CI"] };
+  answer(`GET ${path}`, () => saved);
+  answer(`PUT ${path}`, (body) => (saved = { ...saved, ...body }));
+  const row = list.querySelector('[data-repo="app"]');
+  const edit = row.querySelector("button");
+  const open = async () => {
+    edit.focus();
+    await fire(edit, "click");
+    const form = row.querySelector("form");
+    const enabled = form.querySelector('input[type="checkbox"]');
+    const trigger = form.querySelector("select");
+    const count = form.querySelector('input[type="number"]');
+    const schedule = form.querySelector('input[type="text"]');
+    assert.equal(document.activeElement, enabled);
+    for (const field of [enabled, trigger, count, schedule]) {
+      assert.ok(field.closest("label") || form.querySelector(`label[for="${field.id}"]`));
+    }
+    return { form, enabled, trigger, count, schedule };
+  };
+  const save = async (form, body) => {
+    const button = form.querySelector('button[type="submit"]');
+    button.focus();
+    const sending = writes(() => fire(form, "submit"));
+    if (body.enabled) {
+      assert.match(words($("#confirm-h")), /ada\/app/);
+      assert.match(words($("#confirm-h").closest("dialog")), /tag the commit, publish the release and upgrade the boss/);
+      assert.equal(document.activeElement, $("#confirm-cancel"));
+      confirmWith(true);
+    }
+    assert.deepEqual(await sending, [{ method: "PUT", path, body }], "only this repository, leaving workflows alone");
+    assert.equal(document.activeElement, edit);
+  };
+  const first = await open();
+  assert.equal(first.enabled.checked, false);
+  assert.equal(first.trigger.value, "after-set");
+  assert.ok(!shown(first.count) && !shown(first.schedule));
+  first.trigger.value = "after";
+  await fire(first.trigger, "change");
+  assert.ok(shown(first.count) && !shown(first.schedule));
+  first.count.value = "0";
+  assert.deepEqual(await writes(() => fire(first.form, "submit")), []);
+  assert.equal(document.activeElement, first.count);
+  first.count.value = "5";
+  first.enabled.checked = true;
+  const cancelled = writes(() => fire(first.form, "submit"));
+  confirmWith(false);
+  assert.deepEqual(await cancelled, []);
+  await save(first.form, { enabled: true, trigger: { after: 5 } });
+  const second = await open();
+  assert.equal(second.enabled.checked, true);
+  assert.equal(second.count.value, "5");
+  second.enabled.checked = false;
+  await save(second.form, { enabled: false, trigger: { after: 5 } });
+  for (const trigger of ["urgent", "after-set"]) {
+    const next = await open();
+    next.trigger.value = trigger;
+    await fire(next.trigger, "change");
+    await save(next.form, { enabled: false, trigger });
+  }
+  const last = await open();
+  last.trigger.value = "schedule";
+  await fire(last.trigger, "change");
+  assert.ok(!shown(last.count) && shown(last.schedule));
+  assert.deepEqual(await writes(() => fire(last.form, "submit")), []);
+  assert.equal(document.activeElement, last.schedule);
+  last.schedule.value = "bad time";
+  sandbox.renderGithubCard();
+  assert.ok(last.form.isConnected, "a refresh leaves the open editor alone");
+  answer(`PUT ${path}`, () => { throw new Error("Not a plan schedule"); });
+  const sending = fire(last.form, "submit");
+  assert.ok(busy(last.form.querySelector('button[type="submit"]')));
+  await sending;
+  assert.equal(words(row.querySelector('[role="alert"]')), "Not a plan schedule");
+  assert.equal(last.schedule.value, "bad time");
+  answer(`PUT ${path}`, (body) => (saved = { ...saved, ...body }));
+  last.schedule.value = "weekdays 08:30";
+  await save(last.form, { enabled: false, trigger: { schedule: "weekdays 08:30" } });
+  const reopened = await open();
+  assert.equal(reopened.schedule.value, "weekdays 08:30");
+  assert.deepEqual(await writes(() => fire(reopened.form.querySelector('button[type="button"]'), "click")), []);
+  assert.equal(document.activeElement, edit);
+  answer(`GET ${path}`, () => { throw new Error("Store unavailable"); });
+  await fire(edit, "click");
+  assert.equal(words(row.querySelector('[role="alert"]')), "Store unavailable");
+  assert.equal(row.querySelector("form"), null, "no defaults to overwrite unread settings");
+}
+
 // ---------- dependency bots' pull requests ----------
 async function depsCases() {
   S.initSettings(win);
@@ -4189,7 +4297,7 @@ const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,
+  lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, releases: releasesCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,
   "standin-try": standinTryCases,
   origins: originsCases,
   history: historyCases,

@@ -139,6 +139,7 @@ Run agents, plans and pull requests. Each page below covers one part:
 - [Pull request steps](docs/pull-request-steps.md)
 - [Evidence-driven development with agents](docs/evidence-driven-development.md)
 - [The lifecycle: from a fresh project to operations](docs/lifecycle.md)
+- [Releases: the boss cuts, checks, publishes and deploys a release on its own](docs/releases.md)
 - [From an idea](docs/from-an-idea.md)
 - [Spec-driven development, Spec Kit and OpenSpec, design and reviews](docs/specs-and-design.md)
 
@@ -228,7 +229,8 @@ Every page of [docs/](docs/):
 - Plans: [Plans](docs/plans.md), [Plan conventions](docs/plan-conventions.md),
   [Pull request steps](docs/pull-request-steps.md),
   [Evidence-driven development with agents](docs/evidence-driven-development.md),
-  [The lifecycle](docs/lifecycle.md), [From an idea](docs/from-an-idea.md),
+  [The lifecycle](docs/lifecycle.md), [Releases](docs/releases.md),
+  [From an idea](docs/from-an-idea.md),
   [Specs and design](docs/specs-and-design.md), [Skills](docs/skills.md),
   [Model picks for plan steps](docs/model-policy.md), [Your decisions](docs/owner-decisions.md)
 - The plan view: [layout](docs/plan-layout.md), [summary strip](docs/plan-summary.md),

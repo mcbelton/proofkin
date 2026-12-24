@@ -671,9 +671,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   storage: see [Finding in the Tasks pane](tasks-find.md).
   The **Needs you** strip, pinned at the top of the pane above everything else, lists what
   waits on you in one place, headed *2 need you*: approvals waiting for you, merge holds and
-  merges left to you, pull request steps that need a person, and Inbox requests waiting for
+  merges left to you, held releases, pull request steps that need a person, and Inbox requests waiting for
   an answer, a sign-off or a draft's grade. Each row says what, where, why and since when,
-  and its link goes to the step, the approval or the request. Sign-offs and merges come
+  and its link goes to the step, approval, release card or request. Sign-offs and merges come
   first, then questions, then grading, oldest first; past five, the rest fold under *N more*.
   It can't be dismissed: a row goes once it is resolved, and the strip with the last one.
   What failed, timed out or lost contact isn't in it. The strip's status line
@@ -684,6 +684,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   at most 3 items, then counts the rest (*Needs you now: A; B; C; and 7 more.*), and the same
   goes for *No longer needs you*. The status line is announced while the tasks pane is
   collapsed too, and the collapsed pane's head shows how many items need you.
+  **Releases** shows each enabled repository's current stage, how long it has been there,
+  the version once chosen and any reason for a hold. The stage clock starts when the
+  stage begins, even if the hold comes later. **Bump plan** opens the plan in Tasks or
+  its evidence run if the plan has left Tasks.
   **Evidence runs** and the **Audit log** are searched on the server: their filter chips and
   the find bar ask `GET /api/runs` and `GET /api/audit`, each holds the newest page with a
   count of how many match (*20 of 57*), and **Load older** pages back to the first (see
@@ -1158,7 +1162,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
   run**, the menu that was next to **Tasks**), **Models and
-  providers**, **GitHub and the tracker** (with how pull requests merge, and
+  providers**, **GitHub and the tracker** (with how pull requests merge, automatic releases and
   [projects](plans.md#projects-an-app-of-several-repositories)), **Work IQ and
   notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
   the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents), **Chat**
@@ -1167,7 +1171,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   tabs. The cards this page names (the GitHub card, the Tracker card, the Work IQ card,
   the Stand-in card and the others) are now in these sections. They keep their controls and
   dialogs, which save through the same API as before. Each setting shows its name, its
-  current value and a line on what it does. **Search settings** filters them by name or by
+  current value and a line on what it does.
+  Under **GitHub and the tracker → Automatic releases**, choose **Edit releases** to read
+  a linked GitHub repository's settings. Turn releases on or off and choose one trigger:
+  after a number of merged items, after a set finishes, as soon as a P0 or P1 merges, or
+  on a plan schedule in the boss's local time. **Save release settings** asks before
+  allowing automatic releases and leaves the required workflows unchanged.
+  **Search settings** filters them by name or by
   word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
   the search, and so does choosing a section. A value you can override (Where CI's checks run
   and each folder's, an allowlist entry's grants, an Inbox handler's policies) says where it

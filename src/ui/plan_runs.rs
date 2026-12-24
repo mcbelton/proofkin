@@ -955,7 +955,7 @@ const RESUME_WAIT: Duration = Duration::from_secs(30);
 async fn run_plan_here(
     shared: AppState,
     plan: Plan,
-    ready: Plan,
+    mut ready: Plan,
     recipients: crate::plan::Recipients,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     progress: PlanProgress,
@@ -994,6 +994,11 @@ async fn run_plan_here(
     let by_watch = progress.by_watch;
     let via = progress.via.clone();
     let schedule = progress.schedule.clone();
+    // A fresh retry of a stopped run isn't the original release checkpoint.
+    // Its sign-off must not fall through to ordinary model delegation.
+    if via.as_deref() == Some(release_flow::VIA) && progress.release_bump.is_none() {
+        ready.delegate_off = true;
+    }
     let squads = shared.squads.lock().unwrap().clone();
     let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
@@ -1351,6 +1356,7 @@ async fn run_plan_here(
         },
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
+        release_bump: progress.lock().unwrap().release_bump.clone(),
         skills: None,
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).

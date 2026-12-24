@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-DEPLOY-3615",
+      "area": "evidence",
+      "claim": "The automatic release follows a signed bump through a failed check in Needs you, then tags its merge commit once, includes merges through the bump in the notes, verifies the assets and upgrade downloads, and confirms the running boss version across restarts. An existing or replaced tag, a missing or corrupt asset or a failed public download prevents deployment. Installation waits for idle, honors the pin and release source, and checkpoints before the swap. Publishing and automatic releases refuse mcbelton/proofkin, including a saved automatic deployment.",
+      "tests": [
+        "lib::release_publish::protected_release_targets_are_refused_by_name_and_after_github_resolves_an_alias",
+        "lib::repo_lessons::release_flow::protected_repositories_cannot_be_enabled_or_resume_release_writes",
+        "lib::repo_lessons::release_flow::release_resumes_from_failed_checks_through_publish_and_verified_boss_restart",
+        "lib::repo_lessons::release_flow::a_preexisting_or_replaced_tag_is_never_adopted_even_on_the_right_commit",
+        "lib::repo_lessons::release_flow::missing_or_corrupt_assets_hold_the_tag_without_republishing_or_installing",
+        "lib::repo_lessons::release_flow::a_failed_public_upgrade_download_holds_the_published_release_across_restart",
+        "lib::agent::peer_upgrade::deploying_a_release_waits_for_idle_and_reserves_before_the_fake_install"
+      ]
+    }
+  ]
+}

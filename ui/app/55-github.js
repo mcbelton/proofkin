@@ -28,6 +28,7 @@ async function loadGithub() {
 function renderGithubCard() {
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
   renderDepsRepos();
+  renderReleaseRepos();
   const fresh = loadGithub.fresh;
   loadGithub.fresh = false;
   const previous = loadGithub.branches;

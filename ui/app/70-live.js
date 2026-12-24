@@ -283,10 +283,11 @@ async function loadState() {
       }),
       ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
       approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
+      releases: s.releases ?? [],
       inboxCounts: {
         ...s.counts?.inbox,
         needs_you: Number.isFinite(s.counts?.needs_you)
-          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null).length
+          ? s.counts.needs_you - needsYouItems(s.tasks, s.approvals, null, null, s.releases).length
           : s.counts?.needs_you,
         inbox_error: s.counts?.inbox_error,
       },
@@ -417,12 +418,12 @@ let streamPaused = false;
 let eventsRetry = null;
 // State-backed events wait while a snapshot is loading. Apply those not already covered
 // by it in stream order, including any that arrive through a Dev Tunnel before the state.
-const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed"]);
+const STATE_EVENTS = new Set(["me", "peers", "task", "tasks", "approvals", "approval-review-changed", "release-flows"]);
 let heldEvents = [];
 let snapshotSeq;
 // The events that bring what changed with them: the others make the page read something again,
 // so a load's reads begun before them are not shared after them (#3182).
-const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts"]);
+const LOAD_KEEPS = new Set(["feed", "task", "tasks", "me", "peers", "approvals", "approval-review-changed", "keepalive", "repo-accounts", "release-flows"]);
 function receiveEvent(msg) {
   if (!LOAD_KEEPS.has(msg.type)) loadChanged();
   if (STATE_EVENTS.has(msg.type) || (msg.collection === "inbox" && msg.inbox_counts)) {
@@ -722,6 +723,10 @@ function applyEvent(msg) {
     if (msg.collection === "inbox" && typeof loadInboxAsked === "function") loadInboxAsked();
   }
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
+  else if (msg.type === "release-flows") {
+    state.releases = msg.releases;
+    requestRedraw("needs-you");
+  }
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
     state.approvals = msg.approvals;

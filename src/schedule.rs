@@ -50,8 +50,8 @@ fn interval(text: &str) -> Result<u64> {
         .map_err(|_| anyhow!("{text:?} is not an interval; {HELP}"))?;
     let minutes = match unit {
         "m" | "min" | "mins" | "minute" | "minutes" => n,
-        "h" | "hr" | "hrs" | "hour" | "hours" => n * 60,
-        "d" | "day" | "days" => n * 24 * 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => n.saturating_mul(60),
+        "d" | "day" | "days" => n.saturating_mul(24 * 60),
         _ => bail!("unknown unit in {text:?}; {HELP}"),
     };
     if minutes < MIN_INTERVAL_MINUTES {

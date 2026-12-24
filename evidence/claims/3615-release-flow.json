@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-FLOW-3615",
+      "area": "evidence",
+      "claim": "Automatic releases use the selected repository trigger, redraft the version bump with a local sign-off before the pull request, and follow that pull and its merge commit after restarts. Only the required workflows on that commit and default branch count. A failure holds the release in Needs you without asking GitHub for a rerun. A saved draft and run identity prevent repeating the bump.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_saved_ready_release_rechecks_workflows_before_creating_a_tag",
+        "lib::repo_lessons::release_flow::only_the_selected_trigger_starts_a_bump_and_disabled_repositories_do_nothing",
+        "lib::repo_lessons::release_flow::failed_workflow_holds_the_merge_commit_in_needs_you_without_rerunning",
+        "lib::repo_lessons::release_flow::restart_follows_the_saved_pull_then_only_the_protected_checks_on_its_merge",
+        "lib::repo_lessons::release_flow::restart_keeps_the_draft_and_never_submits_an_acknowledged_plan_again"
+      ]
+    }
+  ]
+}

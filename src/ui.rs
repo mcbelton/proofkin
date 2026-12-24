@@ -102,6 +102,7 @@ mod playbooks;
 mod profile_name;
 mod proxy;
 mod queued_resume;
+mod release_flow;
 mod releases;
 mod repo_connect;
 mod repo_deps;
@@ -936,6 +937,7 @@ struct Shared {
     /// The saved runs `GET /api/runs` lists, kept as they change (see
     /// [`crate::runs::index::RunIndex`]).
     runs_index: Arc<crate::runs::index::RunIndex>,
+    release_cards: Mutex<Vec<Value>>,
     /// Host names the web UI also answers and how tabs sign in at them, as the profile last
     /// said (see [`hosts`]).
     ui_hosts: Mutex<hosts::Settings>,
@@ -2185,6 +2187,7 @@ async fn start_inner(
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
         repo_accounts,
+        release_cards: Mutex::default(),
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
     });
     let history = shared.agent.upgrade_activity();
@@ -2229,6 +2232,7 @@ async fn start_inner(
     // The open P0 issues of the linked repositories, and the priority labels of the issues of
     // the plans that wait or run (#1879).
     fix_main::start(&shared);
+    release_flow::start(&shared);
     // The plans the owner's Inbox handlers propose are drafted and started here.
     inbox::serve_plans(&shared);
     // The open pages hear of each change to the Inbox's requests, wherever it was made.
@@ -3008,6 +3012,11 @@ async fn start_inner(
         )
         .route("/api/repos/{name}/deps/take", post(repo_deps::take_deps))
         .route("/api/deps/pulls", get(repo_deps::deps_pulls))
+        .route(
+            "/api/repos/{name}/release-auto",
+            get(repo_settings::release_auto).put(repo_settings::change_release_auto),
+        )
+        .route("/api/repos/{name}/release", get(release_flow::get))
         .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),
@@ -3970,6 +3979,8 @@ async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) ->
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PlanProgress {
     run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_bump: Option<crate::plan::ReleaseBump>,
     /// The plan, as started.
     text: String,
     started: u64,

@@ -136,13 +136,13 @@ npm install
 
 ## Releasing
 
-Proofkin releases itself with its own commands (see **Release notes** and **Publishing a
-release** in [the lifecycle](lifecycle.md#when-a-task-branch-is-done-with)).
+The upstream repository `mcbelton/proofkin` is protected: [automatic releases](releases.md)
+and `proofkin release publish` refuse it. Reading notes is still available.
 `proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
 release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
-`Cargo.lock`'s lines for Proofkin) merges once its CI passes. Then `proofkin release
-publish` tags the bump's merge commit, but only once CI, the Windows tests and the
+`Cargo.lock`'s lines for Proofkin) merges once its CI passes. On your own fork,
+`proofkin release publish` tags the bump's merge commit, but only once CI, the Windows tests and the
 [UX check](web-ui.md#the-ux-check) passed on that commit (its `ux` aggregate, which passes only when
 every shard did): a failed or unfinished ux run holds the
 release as a failed CI check does, and when it finds no ux run on that commit it says so
@@ -168,10 +168,10 @@ unless it's a pre-release).
 the release's title (`Proofkin v0.52.0`), the accepted notes and **Latest**:
 
 ```powershell
-proofkin release notes --repo mcbelton/proofkin --profile boss | proofkin kb add release-changes - --profile boss
+proofkin release notes --repo acme/proofkin --profile boss | proofkin kb add release-changes - --profile boss
 proofkin playbook show release --set peer=alice --set folder=proofkin > release.plan  # then /plan release.plan in the boss
 # once the bump merged and CI, the Windows tests and ux passed on its merge commit, with the accepted notes in notes.md:
-proofkin release publish v0.52.0 --notes notes.md --repo mcbelton/proofkin --profile boss
+proofkin release publish v0.52.0 --notes notes.md --repo acme/proofkin --profile boss
 ```
 
 Pushing a version tag yourself starts the same build, without the checks or the notes:
