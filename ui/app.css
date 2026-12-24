@@ -3018,8 +3018,11 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   #composer-hint.keys-only { display: none; }
 }
 
+/* No transitions at all, rather than very short ones: transition-property is all by default, so
+   a duration here would start one on every change of every element, which keeps its old value
+   until the next frame (the plan graph's drawing stayed 16 px wide, an icon's size). */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  *, *::before, *::after { animation-duration: .01ms !important; transition: none !important; }
 }
 
 /* Scroll areas keep their scroll to themselves. */
