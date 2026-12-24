@@ -282,7 +282,7 @@ async function settingsCases() {
 // ---------- a run's links ----------
 async function linksCases() {
   mount(index, "dialog", 'id="run-dialog"');
-  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, setTimeout, clearTimeout });
+  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, state: { runs: [] } });
   load(sandbox, "plan-text.js", "plan-layout.js", "plan-summary.js", "plan-timeline.js", "plan-graph.js");
   let run = null;
   Object.assign(sandbox, {

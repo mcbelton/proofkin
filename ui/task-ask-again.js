@@ -19,12 +19,13 @@ const taskAskAgainErrors = new Map();
 const TASK_ASK_AGAIN_IMAGES = "This question had images, which aren't kept to ask it again: ask it again from Chat.";
 
 /** What card `t` offers to ask its question again: null for nothing (a plan step, a task not
- * sent through Chat, a running or done one, or one asked again already), { images: true } when
- * its images keep it to Chat, else { body }, what Ask again sends to /api/chat/ask. A model's
+ * sent through Chat, a running or done one, or one asked again already), { quote: true } or
+ * { images: true } when it must be asked from Chat, else { body }, what Ask again sends. A model's
  * question is asked again without looking up context in peers' notes, so no peer is sent its
  * words again without a new preview. */
 function taskAskAgainOffer(t) {
   if (t.plan != null || !t.chat || !["failed", "cancelled"].includes(t.status) || t.asked_again != null) return null;
+  if (t.chat.quote_labels?.length) return { quote: true };
   if (t.images?.length) return { images: true };
   const { target, provider, model, effort } = t.chat;
   // Microsoft 365 answers without a model.
@@ -52,7 +53,8 @@ function taskAskAgainNodes(t) {
     nodes.push(el("p", { class: "task-meta" }, "Asked again (", taskAskAgainLink(t.asked_again), ")"));
   }
   const offer = taskAskAgainOffer(t);
-  if (offer?.images) nodes.push(el("p", { class: "muted small", text: TASK_ASK_AGAIN_IMAGES }));
+  if (offer?.quote) nodes.push(el("p", { class: "muted small", text: "This question quoted Microsoft 365 content: quote the answer again in Chat." }));
+  else if (offer?.images) nodes.push(el("p", { class: "muted small", text: TASK_ASK_AGAIN_IMAGES }));
   else if (offer) {
     const busy = taskAskAgainBusy.has(t.id);
     nodes.push(el("div", { class: "task-actions" }, el("button", {

@@ -34,9 +34,11 @@ function chatUlid(now = Date.now()) {
 
 /** The id question `text` to responder `to` goes with in `thread`: the one it went with before
  * when it is sent again, as after a send that failed but may have reached the agent; else a new
- * one, as for the same words to another responder. */
-function chatQuestionId(thread, text, to) {
-  if (thread.unsent?.text !== text || thread.unsent?.to !== to) thread.unsent = { text, to, id: chatUlid() };
+ * one, as for the same words to another responder or with a different quoted message. */
+function chatQuestionId(thread, text, to, message) {
+  if (thread.unsent?.text !== text || thread.unsent?.to !== to || thread.unsent?.message !== message) {
+    thread.unsent = { text, to, message, id: chatUlid() };
+  }
   return thread.unsent.id;
 }
 
@@ -367,9 +369,10 @@ async function saveChatContextLimit(submit) {
   c.error = "";
   renderChatContextLimit();
   try {
-    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify({ context_tokens: tokens }) });
-    chatList.settings = answer.settings ?? { ...chatList.settings, context_tokens: tokens };
-    if (answer.limits) chatList.limits = answer.limits;
+    const changes = { context_tokens: tokens };
+    const revision = chatList.settingsRevision;
+    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify(changes) });
+    await chatSettingsSaved(revision, changes, answer);
     Object.assign(c, { typed: null, saving: false });
     // Saving runs the retention too.
     const deleted = answer.deleted ?? [];

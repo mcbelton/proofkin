@@ -23,6 +23,32 @@ as external content, marked with who gave it. Secrets are redacted from each mes
 its line is written to the turn log, as they were before it, so the turns that go are the
 redacted ones.
 
+### Quotes in a question
+
+For **Quote in question**, `POST /api/chat/ask` takes `quote: {"message": "..."}` with the
+answer's id in `conversation` ([#3684](https://github.com/mcbelton/proofkin/issues/3684)).
+The agent takes the labels from that answer, ignoring any `quote.labels`. A missing or
+deleted answer is a bad request. Microsoft 365 content without label information counts as
+`unknown`, not `unlabeled`.
+
+A protected quote can go to a responder that didn't answer the original turn: only the
+quote goes, and follow-ups still leave that turn out. A peer must have follow-ups enabled,
+run on a managed machine with Proofkin 0.56.37 or later, and either have every label in its
+Microsoft 365 grant or be your digital worker. Work IQ never gets a quote of an answer
+Work IQ gave for another account. The light model for
+chat memory, if set, must allow the labels too. Otherwise the agent refuses the question
+before recall or dispatch, with HTTP 400, `code: "quote_withheld"` and an `error` naming
+the recipient and labels. To ask without the quote, remove both its text and `quote`.
+An accepted question keeps the labels, as does its answer. No words from that question
+go to shared-notes lookup. Text typed or pasted by hand has no quote metadata.
+Later follow-ups carry the labels of protected turns available in their context: a
+question's quote and, except for a peer's own answers, an answer's content. The follow-up
+keeps them as `context_labels`, apart from `labels`, since its own text quotes nothing;
+its answer keeps them as `labels`, so quoting that answer is checked too. A peer's answer
+after one that holds content without label information counts as holding some itself.
+If the peer no longer qualifies for those labels, the protected turns are left out of
+the pack, working memory excerpts and recall tool, even though the peer answered them.
+
 ## The budget
 
 The budget is the responder's model window, as its models list gives it for the model the

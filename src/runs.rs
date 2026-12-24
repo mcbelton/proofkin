@@ -30,6 +30,13 @@ use crate::pulls::MergedPullRequest;
 pub mod index;
 pub mod search;
 
+// Observe loads for just the test profiles that asked, including failed reads and
+// scans that bypass RunIndex::records_read.
+#[cfg(test)]
+type Loads = BTreeMap<PathBuf, Vec<(String, std::thread::ThreadId)>>;
+#[cfg(test)]
+pub(crate) static RECORD_LOADS: std::sync::Mutex<Loads> = std::sync::Mutex::new(BTreeMap::new());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -1523,6 +1530,10 @@ impl RunRecord {
 
     pub fn load(runs_dir: &Path, id: &str) -> Result<Self> {
         crate::profile::validate_name(id).context("invalid run id")?;
+        #[cfg(test)]
+        if let Some(loads) = RECORD_LOADS.lock().unwrap().get_mut(runs_dir) {
+            loads.push((id.to_owned(), std::thread::current().id()));
+        }
         let path = runs_dir.join(id).join("run.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("there is no run {id} ({})", path.display()))?;

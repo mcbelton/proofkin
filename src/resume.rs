@@ -763,7 +763,7 @@ fn signed_work(
 /// fail or get skipped for missing model work, or if a record it reuses doesn't check out
 /// now (its signature, or its patch's hash), saying which step and why.
 pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(runs_dir, id, boss_id, ask, BTreeMap::new())
+    prepare_with(runs_dir, id, boss_id, ask, BTreeMap::new(), None)
 }
 
 /// As [`prepare`], with the profile's receipts for PRs that steps already opened.
@@ -774,6 +774,27 @@ pub fn prepare_profile(profile: &Profile, id: &str, boss_id: &str, ask: &Ask) ->
         boss_id,
         ask,
         retry::for_run(profile, id)?,
+        None,
+    )
+}
+
+/// A run and the checks just made by [`RunRecord::reverified`] for its report.
+pub(crate) type Reverified = (RunRecord, Vec<(String, Result<String>)>);
+
+/// Only for the report's preview. An actual resume always reads and checks the run anew.
+pub(crate) fn prepare_preview(
+    profile: &Profile,
+    id: &str,
+    boss_id: &str,
+    report: &Reverified,
+) -> Result<Resumed> {
+    prepare_with(
+        &profile.runs_dir(),
+        id,
+        boss_id,
+        &Ask::default(),
+        retry::for_run(profile, id)?,
+        Some(report),
     )
 }
 
@@ -783,8 +804,12 @@ fn prepare_with(
     boss_id: &str,
     ask: &Ask,
     mut receipts: BTreeMap<String, Receipt>,
+    report: Option<&Reverified>,
 ) -> Result<Resumed> {
-    let earlier = RunRecord::load(runs_dir, id)?;
+    let earlier = match report {
+        Some((run, _)) => run.clone(),
+        None => RunRecord::load(runs_dir, id)?,
+    };
     if earlier.boss_id != boss_id {
         bail!("run {id} is another agent's: only the agent that ran it resumes it");
     }
@@ -802,7 +827,14 @@ fn prepare_with(
     }
     let dir = runs_dir.join(&earlier.id);
     let patch_of = |step: &str| std::fs::read_to_string(dir.join(format!("{step}.patch"))).ok();
-    let (checked, checks) = earlier.reverified(Some(&dir));
+    let fresh;
+    let (checked, checks) = match report {
+        Some(report) => report,
+        None => {
+            fresh = earlier.reverified(Some(&dir));
+            &fresh
+        }
+    };
     let mut states: BTreeMap<String, StepState> = BTreeMap::new();
     for record in &checked.steps {
         let mut state = record.state.clone();

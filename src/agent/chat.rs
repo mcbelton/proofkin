@@ -16,9 +16,13 @@ use super::{
 };
 use crate::chat_context as context;
 use crate::protocol::Message;
+use crate::trust::TrustStore;
 
 #[cfg(test)]
 use tokio::sync::oneshot;
+
+/// Earlier peers reject even label metadata on a question-only task.
+const CHAT_QUOTE_SINCE: &str = "0.56.37";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateChat {
@@ -210,6 +214,18 @@ impl Agent {
             .collect()
     }
 
+    /// Preflight before recall. Delegation repeats this under the live grant at each send.
+    pub(crate) fn check_chat_quote(
+        &self,
+        id: EndpointId,
+        labels: &[String],
+    ) -> Result<(), &'static str> {
+        let trust = self.inner.trust.lock().unwrap();
+        let peers = self.inner.peers.lock().unwrap();
+        self.inner
+            .check_chat_quote(&trust, id, peers.get(&id), labels)
+    }
+
     /// Candidate sources only; previewing does not open a stream to any peer.
     pub(crate) fn chat_context_sources(&self, responder: Option<EndpointId>) -> Vec<EndpointId> {
         self.chat_context_routes(responder, None)
@@ -338,6 +354,49 @@ pub(super) fn live_context(peer: &PeerHandle) -> bool {
 }
 
 impl Inner {
+    pub(super) fn check_chat_quote(
+        &self,
+        live: &TrustStore,
+        id: EndpointId,
+        peer: Option<&PeerHandle>,
+        labels: &[String],
+    ) -> Result<(), &'static str> {
+        let workers = match &self.chat_context_profile {
+            Some(profile) => crate::workers::worker_ids(profile).unwrap_or_default(),
+            None => self.owners_own.peers.clone(),
+        };
+        let check = |trust: &TrustStore| {
+            if !trust.follow_ups_carry_turns(&id) {
+                return Err("follow-ups are turned off for this responder");
+            }
+            if trust.get(&id).is_none()
+                || !trust
+                    .audience_for(&id, &workers)
+                    .is_some_and(|audience| labels.iter().all(|label| audience.allows_named(label)))
+            {
+                return Err("its Microsoft 365 grant doesn't allow these labels");
+            }
+            Ok(())
+        };
+        check(live)?;
+        if let Some(profile) = &self.chat_context_profile {
+            let saved = profile
+                .trust()
+                .map_err(|_| "can't read the saved allowlist")?;
+            check(&saved)?;
+        }
+        if crate::work_guard::not_managed(live.management_by_id(&id)).is_some() {
+            return Err(crate::work_guard::M365_STAYS);
+        }
+        let version = peer
+            .and_then(|p| p.version.as_deref())
+            .and_then(super::peer_upgrade::version);
+        if version < super::peer_upgrade::version(CHAT_QUOTE_SINCE) {
+            return Err("update this responder to receive labeled chat questions");
+        }
+        Ok(())
+    }
+
     fn context_route_is_live(
         &self,
         source: (EndpointId, u64),
