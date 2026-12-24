@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::proposals::{
-    BRANCH, WEEK, lesson_line, lesson_said, over_margin, size_warning, spanned,
+    BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, size_warning, spanned,
 };
 use super::{Api, Following, LessonsPull, Skill, Store, ask, clean, git, line, merge, scope};
 use crate::boundary::{guard, wrap};
@@ -202,6 +202,23 @@ pub(super) async fn existing(
         );
         after = Some(cursor.to_owned());
     }
+}
+
+/// Whether `commit`, the merge of a pull [`existing`] found, compacted `file`: it changed
+/// only that file's Lessons section and made it smaller. The branch's name proves nothing.
+pub(super) async fn landed(repo: &Repo, commit: &str, file: &str) -> Result<bool> {
+    let parent = format!("{commit}^");
+    let Ok(parent) = git(&repo.path, &["rev-parse", "--verify", &parent]).await else {
+        return Ok(false);
+    };
+    let parent = parent.trim();
+    if merge::changed_files(repo, parent, commit).await? != [file] {
+        return Ok(false);
+    }
+    let before = file_at(&repo.path, parent, file).await?;
+    let after = file_at(&repo.path, commit, file).await?;
+    Ok(merge::split(&before).0 == merge::split(&after).0
+        && lf_bytes(after.as_bytes()) < lf_bytes(before.as_bytes()))
 }
 
 #[derive(Deserialize)]

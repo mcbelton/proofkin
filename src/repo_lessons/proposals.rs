@@ -1087,6 +1087,13 @@ async fn followed(
     now: u64,
 ) -> Result<Option<String>> {
     let mut merged_skill = None;
+    let compacted = match merged {
+        Some(commit) if pull.compaction && pull.commit.is_empty() => {
+            ensure_commit(github, repo, commit).await?;
+            compaction::landed(repo, commit, &pull.file).await?
+        }
+        _ => pull.compaction,
+    };
     let kept = match merged {
         Some(commit) => {
             ensure_commit(github, repo, commit).await?;
@@ -1127,7 +1134,7 @@ async fn followed(
         }
         store.pull = None;
         if let Some(text) = &merged_skill {
-            if pull.compaction {
+            if compacted {
                 store
                     .compaction
                     .finished(text, merged.filter(|_| !store.lessons.is_empty()));
@@ -1157,6 +1164,12 @@ async fn followed(
         );
     }
     let (n, url, slug) = (rejected.len(), &pull.url, &repo.slug);
+    if pull.compaction && !compacted {
+        return Ok(Some(format!(
+            "Pull request {url} of {slug} merged, but it doesn't count as a lessons compaction: \
+             it didn't only shrink the development skill's Lessons section"
+        )));
+    }
     if pull.compaction {
         return Ok(Some(format!("Lessons compaction {url} of {slug} merged")));
     }
@@ -1300,9 +1313,9 @@ async fn propose(
             crate::repository_skills::DIR
         );
     };
-    if compaction::candidate(&skill.text)
-        && let Some(notice) =
-            compaction::existing(github.api(), profile, repo, &skill, &base, now).await?
+    // Even below the margin: the base may have shrunk since the compaction opened.
+    if let Some(notice) =
+        compaction::existing(github.api(), profile, repo, &skill, &base, now).await?
     {
         return Ok(Some(notice));
     }
@@ -2385,6 +2398,89 @@ mod tests {
                 .await
                 .contains(WINDOWS)
         );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_found_on_github_counts_only_if_its_merge_just_shrank_the_lessons() {
+        for edits_lessons in [false, true] {
+            let mut g = gathering().await;
+            let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+            let now = 1_700_000_000;
+            let queued = waiting(1, FIXTURES, now);
+            Store::update(&g.profile.dir, &g.repo, |store| {
+                store.lessons.push(queued.clone())
+            })
+            .unwrap();
+            let branch = format!("{BRANCH}compact-other-0");
+            github.open(&g.repo, &branch, "Other", "").await.unwrap();
+            tend(&github, None, &g.profile, &g.repo, &boss(), now)
+                .await
+                .unwrap();
+            let open = super::super::open_pull(&g.profile, &g.repo)
+                .unwrap()
+                .unwrap();
+            assert!(open.number == 31 && open.commit.is_empty());
+
+            std::fs::write(g.repo.path.join("src/lib.rs"), "// Not a lesson.\n").unwrap();
+            let mut text = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+            if edits_lessons {
+                text = text.replace("Sum totals in cents.", "Sum totals.");
+            }
+            let merged = merge_skill(&g, text.strip_suffix('\n').unwrap()).await;
+            github.set(31, "MERGED", &merged);
+            github.moved(&merged);
+            let model = Scripted::new(&[rewrite]);
+            let (said, _) = tend_scoped(
+                &github,
+                None,
+                &g.profile,
+                &g.repo,
+                &boss(),
+                Tend::All(Some(&model)),
+                now + 1,
+            )
+            .await
+            .unwrap();
+            assert!(said[0].contains("doesn't count"), "{said:?}");
+            // The skill still gets its compaction, and the queue isn't flushed early.
+            let open = super::super::open_pull(&g.profile, &g.repo)
+                .unwrap()
+                .unwrap();
+            assert!(open.number == 32 && open.compaction, "{said:?}");
+            assert_eq!(lessons(&g.profile, &g.repo).unwrap(), [queued]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_compaction_on_github_holds_due_lessons_even_below_the_margin() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = 1_700_000_000;
+        let queued = waiting(1, FIXTURES, now - WEEK);
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons.push(queued.clone())
+        })
+        .unwrap();
+        let branch = format!("{BRANCH}compact-other-0");
+        github.open(&g.repo, &branch, "Other", "").await.unwrap();
+        for at in [now, now + 1] {
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+            assert_eq!(github.opened().len(), 1);
+            assert_eq!(
+                lessons(&g.profile, &g.repo).unwrap(),
+                std::slice::from_ref(&queued)
+            );
+        }
+        github.set(31, "CLOSED", "");
+        for at in [now + 2, now + 3] {
+            tend(&github, None, &g.profile, &g.repo, &boss(), at)
+                .await
+                .unwrap();
+        }
+        assert_eq!(github.opened().len(), 2);
+        assert!(lessons(&g.profile, &g.repo).unwrap().is_empty());
     }
 
     #[tokio::test]

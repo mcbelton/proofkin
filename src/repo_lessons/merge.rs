@@ -516,6 +516,26 @@ pub(super) async fn merge_base(repo: &Repo, head: &str, base: &str) -> Result<St
         .to_owned())
 }
 
+/// The files that differ between commits `from` and `to`.
+pub(super) async fn changed_files(repo: &Repo, from: &str, to: &str) -> Result<Vec<String>> {
+    let changed = git(
+        &repo.path,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            "--name-only",
+            "-z",
+            from,
+            to,
+            "--",
+        ],
+    )
+    .await?;
+    Ok(changed.split_terminator('\0').map(str::to_owned).collect())
+}
+
 impl Follow<'_> {
     /// Labels a pull request saved without labels, as those opened before the boss kept them
     /// were, with the ones its base calls for. The readiness just read didn't wait for their
@@ -801,22 +821,7 @@ impl Follow<'_> {
         let (repo, pull) = (self.repo, self.pull);
         let fork = merge_base(repo, head, base).await?;
         let fork = fork.as_str();
-        let changed = git(
-            &repo.path,
-            &[
-                "diff",
-                "--no-renames",
-                "--no-ext-diff",
-                "--ignore-submodules=none",
-                "--name-only",
-                "-z",
-                fork,
-                head,
-                "--",
-            ],
-        )
-        .await?;
-        let changed: Vec<&str> = changed.split_terminator('\0').collect();
+        let changed = changed_files(repo, fork, head).await?;
         let left = |why: &str| Ok(Gate::Left(why.into()));
         if changed.is_empty() {
             return left("it no longer changes the development skill");
