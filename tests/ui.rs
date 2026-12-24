@@ -29314,8 +29314,9 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
 /// pin, archive and restore (an archived one opens read only), delete with an undo, and a
 /// search over titles and messages, archived ones too. The line under the box says what a
 /// follow-up to a peer's agent carries of the conversation, and Quote in question brings an
-/// answer along (#2061). Each answer's Context chip lists its receipt, and each question goes
-/// with its ULID, the same one when it is sent again, so it shows once (#2064); a private
+/// answer along (#2061). Each answer's Context chip lists its receipt, each memory item by its
+/// words and each turn by its question, linked to the turn and never by id (#3687), and each
+/// question goes with its ULID, the same one when it is sent again, so it shows once (#2064); a private
 /// message goes with its send_id, the same on a retry (#2670). The retention, off by default, is
 /// on Settings › Data and retention: it says what it deletes before it is saved, saves at once
 /// with Save busy but focusable, and one Undo, in the list and under its form, brings those back

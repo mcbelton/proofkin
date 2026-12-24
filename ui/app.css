@@ -632,7 +632,7 @@ textarea { resize: vertical; }
 .ask-step { margin: 4px 0; }
 .workiq-citations ul { margin-block: 4px; padding-inline-start: 1.5rem; }
 /* An answer's Context chip (#2064, ui/app/21-chat-context.js): it opens its receipt under it, an
-   inset of what went with the question, by the messages' ids. */
+   inset of what went with the question, each turn and memory item a link to its turn (#3687). */
 .ask-context { margin: 8px 0 4px; }
 .ask-context-chip { font: inherit; font-size: 12.5px; min-height: 24px; text-align: start; }
 .ask-context-chip[aria-expanded="true"] { color: var(--text); border-color: var(--accent); }
@@ -642,7 +642,11 @@ textarea { resize: vertical; }
 .ask-receipt-head { font-weight: 600; }
 .ask-receipt ul { margin: 0 0 6px; padding-inline-start: 1.5rem; }
 .ask-receipt li { margin-bottom: 4px; }
-.ask-receipt-ids code { font-size: 12px; color: var(--muted); }
+.ask-receipt li > ul { margin: 2px 0 0; }
+.ask-receipt .btn.link {
+  display: inline-block; max-width: 100%; min-height: 24px; padding: 2px 0; font-size: inherit; font-weight: 400;
+  text-align: start; overflow-wrap: anywhere;
+}
 /* Above a conversation's messages: Show earlier messages while older ones are left, else the
    conversation it continues. */
 .chat-older { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 0; flex: none; }
@@ -969,7 +973,7 @@ textarea { resize: vertical; }
 .chat-memory-to legend { padding: 0; margin-bottom: 2px; }
 .chat-memory-form .check { min-height: 24px; align-items: center; font-weight: 400; }
 .chat-memory-form-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-/* The turn an item's link showed, while the panel shows: framed, besides the focus it takes. */
+/* The turn an item's or a receipt's link showed, while the panel or a receipt shows: framed, besides the focus it takes. */
 .ask-turn[data-cited] { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
 @container (max-width: 640px) {
   .chat-columns { flex-direction: column; }
