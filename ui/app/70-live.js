@@ -1211,7 +1211,7 @@ function init() {
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
+    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
@@ -1221,6 +1221,7 @@ function init() {
   initPlanDraftKeep();
   initChatList();
   initChatMemory();
+  initChatMemorySettings();
   docsView.init();
   if (typeof initIdeas === "function") initIdeas();
   onDialogReady("#repo-skill-dialog", initRepoSkill);

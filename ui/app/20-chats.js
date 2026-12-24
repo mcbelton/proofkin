@@ -1142,6 +1142,7 @@ const chatList = {
   // Its context limit's form (#2064): the tokens typed (null: the limit saved), whether it saves,
   // and its error.
   context: { typed: null, saving: false, error: "" },
+  settingsError: "", settingsRevision: 0, memorySaving: false,
 };
 const CHAT_BUSY = {
   pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
@@ -1283,12 +1284,13 @@ async function loadChats() {
   chatList.loading = (async () => {
     do {
       chatList.again = false;
+      const revision = chatList.settingsRevision;
       try {
         const list = await api("/api/chat/conversations");
         if (authLost) return;
         chatList.conversations = list.conversations ?? [];
         chatList.kept = list.kept ?? null;
-        if (list.settings) chatList.settings = list.settings;
+        if (list.settings && revision === chatList.settingsRevision) chatList.settings = list.settings;
         if (list.limits) chatList.limits = list.limits;
         chatList.listError = "";
         if (!chatList.loaded) {
@@ -1304,6 +1306,7 @@ async function loadChats() {
       renderChatList();
       renderChatRetention();
       renderChatContextLimit();
+      renderChatMemorySettings();
     } while (chatList.again && !authLost);
   })();
   try {
@@ -1348,6 +1351,7 @@ function onChatsEvent(msg) {
     if (chat.privateShown?.id === id) chatReloadPrivate();
   } else {
     loadChatSettings();
+    loadChatMemory();
   }
   loadChats();
 }
@@ -1816,20 +1820,39 @@ async function chatLoadShelf(quiet = false) {
 }
 
 // ---------- Settings › Data and retention: chat conversations ----------
-/** Loads the owner's chat settings (their retention and context limit), as the agent keeps them,
- * for Settings › Data and retention. */
+/** Loads retention, context and memory for Settings › Data and retention and Settings › Chat. */
 async function loadChatSettings() {
+  const revision = chatList.settingsRevision;
   try {
     const answer = await api("/api/chat/settings");
-    if (authLost) return;
+    if (authLost || revision !== chatList.settingsRevision) return;
     chatList.settings = answer.settings ?? null;
+    chatList.settingsError = "";
     if (answer.limits) chatList.limits = answer.limits;
   } catch (err) {
-    if (authLost) return;
+    if (authLost || revision !== chatList.settingsRevision) return;
+    chatList.settingsError = err.message;
     chatList.retention.error = err.message;
   }
   renderChatRetention();
   renderChatContextLimit();
+  renderChatMemorySettings();
+}
+
+/** Takes the agent's `answer` to a save of `changes`, sent at settings revision `revision`. When
+ * another save or restore ended meanwhile, either answer may be the older: this one gives only
+ * what it changed, and the settings are read again. */
+async function chatSettingsSaved(revision, changes, answer) {
+  const overlapped = revision !== chatList.settingsRevision;
+  // A list or settings read begun before this save must not put the old values back.
+  chatList.settingsRevision++;
+  if (answer.settings && !overlapped) chatList.settings = answer.settings;
+  else {
+    const saved = Object.entries(changes).map(([key, value]) => [key, answer.settings?.[key] ?? value]);
+    chatList.settings = { ...chatList.settings, ...Object.fromEntries(saved) };
+  }
+  if (answer.limits) chatList.limits = answer.limits;
+  if (overlapped) await loadChatSettings();
 }
 
 /** The most days the retention may be, as the agent says. */
@@ -1961,9 +1984,10 @@ async function saveChatRetention(submit) {
   r.error = "";
   renderChatRetention();
   try {
-    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify({ retention_days: days }) });
-    chatList.settings = answer.settings ?? { retention_days: days };
-    if (answer.limits) chatList.limits = answer.limits;
+    const changes = { retention_days: days };
+    const revision = chatList.settingsRevision;
+    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify(changes) });
+    await chatSettingsSaved(revision, changes, answer);
     Object.assign(r, { choice: null, days: null, due: null, dueFor: null, saving: false });
     const deleted = answer.deleted ?? [];
     if (deleted.length) chatRetentionDeleted(deleted);
@@ -1996,7 +2020,7 @@ function chatRetentionDeleted(ids) {
   chatList.undo = undo;
   undo.offer = offerUndo({
     key: "chat-retention",
-    host: $("#chat-retention-form"),
+    host: $("#chat-retention-form") ?? el("div"),
     what: `${nOf(ids.length, "conversation")} deleted by the retention`,
     ms: undo.ms,
     restore: async () => {
@@ -2006,6 +2030,11 @@ function chatRetentionDeleted(ids) {
     },
     focusAfter: () => $("#chat-retention-on"),
   });
+  // Deleted before the first visit to Settings (a save from the chat): its form takes the Undo then.
+  deferUntilSettings(() => {
+    const node = undoOffered("chat-retention");
+    if (node) $("#chat-retention-form").append(node);
+  }, "chat-retention-undo");
 }
 
 /** The session ended: the page forgets the owner's conversations (private chat is the owner's

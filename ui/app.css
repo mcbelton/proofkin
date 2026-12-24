@@ -935,6 +935,9 @@ textarea { resize: vertical; }
 .chat-memory h2 { margin: 0; font-size: 14px; }
 .chat-memory h3 { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
 #chat-memory-status:empty, .chat-memory .form-error:empty { display: none; }
+#chat-memory-choose, #chat-memory-panel-off { flex: none; align-self: flex-start; }
+#chat-memory-labels .check { min-height: 24px; font-weight: 400; overflow-wrap: anywhere; }
+#settings-chat .form-error:empty { display: none; }
 .chat-memory-toggle[aria-expanded="true"] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
 .chat-memory-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .chat-memory-offer, .chat-memory-marked, .chat-memory-shelf { display: flex; flex-direction: column; gap: 4px; }
@@ -4469,7 +4472,7 @@ details.form-section { display: block; }
 /* Documents, knowledge topics and links with a message (#1840, ui/app/63-attach.js): a box's
    + button and its menu, what is attached with Remove, the form that picks a topic, a link or a
    Microsoft 365 file, what a sent message carried, and a draft's offers to save one as a topic. */
-.attach-plus { min-width: 32px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
+.attach-plus { min-width: 32px; min-height: 24px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
 .attach-plus.menu-btn::after { content: none; }
 .input-row > .menu-wrap { flex: none; display: flex; align-self: flex-end; }
 .input-row > .menu-wrap[hidden] { display: none; }

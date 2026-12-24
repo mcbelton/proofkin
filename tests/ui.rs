@@ -44510,6 +44510,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "the session ended: nothing can be sent",
         ),
         (
+            "ui/app/23-chat-memory.js",
+            "save.disabled = true;",
+            "the models are still being listed",
+        ),
+        (
             "ui/app/30-squads.js",
             "for (const i of inputs) i.disabled = true;",
             "checkboxes, not buttons",

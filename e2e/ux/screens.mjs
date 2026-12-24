@@ -88,6 +88,7 @@ const SETTINGS = [
   ["workers", "Digital workers and the factory"],
   ["access", "Remote access"],
   ["tools", "Tools and MCP servers"],
+  ["chat", "Chat"],
   ["data", "Data and retention"],
 ];
 

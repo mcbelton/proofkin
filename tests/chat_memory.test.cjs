@@ -40,6 +40,8 @@ const conversation = (id, title, withWhom, messages, more = {}) => ({
 // A long conversation, read a page at a time: its latest 20 messages first.
 const longTurns = Array.from({ length: 22 }, (_, i) => turn(2 * i, 40 + i, `Step ${i + 1} of the rollout?`, `Do step ${i + 1} next.`)).flat();
 const server = {
+  settings: { retention_days: null, memory_model: null, memory_chars: 2000 },
+  limits: { memory_chars: 20000, memory_chars_min: 500, memory_chars_default: 2000 },
   conversations: [
     conversation("m1", "Plan the launch review", ask(BUILDER, "builder-one"), [
       ...turn(0, 11, "Which room is free for the launch review on Thursday?", "Room 4 is free from 2 to 5 PM."),
@@ -109,7 +111,7 @@ function panelOf(id) {
     items: memory.items.filter((i) => i.status !== "forgotten").map(shown),
     forgotten: memory.items.filter((i) => i.status === "forgotten").map(shown),
     corrections: memory.corrections.map((x) => ({ ...x, seq: held(x.answer)?.seq })),
-    chars: memory.chars, limit: 2000, behind: memory.behind ?? { turns: 0, ms: 0 }, long: Boolean(memory.long),
+    chars: memory.chars, limit: server.settings.memory_chars, behind: memory.behind ?? { turns: 0, ms: 0 }, long: Boolean(memory.long),
     candidates: structuredClone(memory.candidates), conversation: id, updating: Boolean(memory.updating),
     light_model: memory.light_model,
   };
@@ -186,9 +188,15 @@ let gate = Promise.resolve();
 const served = (request) => {
   const listed = {
     "GET /api/chat/conversations": () => ({
-      body: { conversations: server.conversations.map(summary), kept: { how: "archive", at_hand: 4, most_at_hand: 50, archived: 0, most_archived: 1000, undo_ms: 600000 } },
+      body: { settings: structuredClone(server.settings), limits: server.limits,
+        conversations: server.conversations.map(summary), kept: { how: "archive", at_hand: 4, most_at_hand: 50, archived: 0, most_archived: 1000, undo_ms: 600000 } },
     }),
-    "GET /api/chat/settings": () => ({ body: { settings: {}, limits: {}, due: 0 } }),
+    "GET /api/chat/settings": () => ({ body: { settings: structuredClone(server.settings), limits: server.limits, due: 0 } }),
+    "POST /api/chat/settings": ({ body }) => {
+      server.settings = { ...server.settings, ...body };
+      for (const memory of Object.values(server.memory)) memory.light_model = Boolean(server.settings.memory_model);
+      return { body: { settings: structuredClone(server.settings), limits: server.limits, deleted: [] } };
+    },
     "GET /api/workiq/agents": () => ({ body: { agents: [] } }),
   }[`${request.method} ${request.path}`];
   if (listed) return listed;
@@ -240,8 +248,8 @@ const sandbox = {
 };
 loadApp(sandbox, statement("const chat ="), statement("const PRIVATE_CHAT ="), statement("const chatOptionSignatures ="),
   statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="),
-  statement("const chatActions ="), statement("const CHAT_MEMORY_KEY ="), statement("const andList ="));
-for (const file of ["chat-audience.js", "m365.js", "models.js"]) vm.runInContext(read(file), sandbox, { filename: file });
+  statement("const chatActions ="), statement("const CHAT_MEMORY_KEY ="), statement("const andList ="), statement("const undoOffers ="));
+for (const file of ["chat-audience.js", "m365.js", "models.js", "settings.js"]) vm.runInContext(read(file), sandbox, { filename: file });
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
@@ -277,13 +285,17 @@ const P = vm.runInContext("({ chat, chatList })", sandbox);
 sandbox.chat = P.chat;
 
 mount(index, "main", 'class="main" id="main"');
-mount(index, "section", 'class="card setting" aria-labelledby="setting-chat-retention-h"');
-mount(index, "section", 'class="card setting" aria-labelledby="setting-chat-context-h"');
+mount(index, "section", 'class="settings-page"');
+for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog"]) {
+  mount(index, "dialog", `id="${id}"`, { ready: false });
+  sandbox.guardDialog($(`#${id}`));
+}
 mount(index, "dialog", 'id="confirm-dialog"');
 sandbox.initChatList();
 $("#chat-conversation").addEventListener("change", (change) => sandbox.chooseChat(change.target.value));
 $("#chat-responder").addEventListener("change", () => sandbox.updateChatAudience());
 sandbox.initChatMemory();
+sandbox.initChatMemorySettings();
 sandbox.updateComposer();
 
 const tick = async () => {
@@ -776,6 +788,257 @@ async function offerCases() {
   assert.equal(focusKey(), "i7:keep", "the focus goes to the item it kept");
 }
 
+async function memorySettingsCases() {
+  const choose = $("#chat-memory-choose");
+  const off = () => {
+    assert.match($("#chat-memory-status").textContent, /Memory is off because no light model is selected/);
+    assert.equal(choose.hidden, false);
+    assert.equal(choose.textContent, "Choose a light model…");
+  };
+  off();
+  const me = sandbox.state.me;
+  me.models = { copilot: { default: "unavailable" } };
+  me.offers = { copilot: [] };
+  await fire(choose, "click");
+  const dialog = $("#chat-memory-model-dialog");
+  const select = $("#chat-memory-model");
+  const save = () => fire($("#chat-memory-model-form"), "submit");
+  assert.ok($("#chat-memory-model-save").disabled, "an empty account list offers no configured default");
+  await fire($("#chat-memory-model-cancel"), "click");
+
+  me.providers = ["copilot", "claude"];
+  const copilot = [{ id: "large" }, { id: "tiny", name: "Luna" }, { id: "gpt-mini" }, { id: "Flash" }];
+  me.offers = {};
+  me.models = { claude: { allowed: ["opus", "Haiku"] } };
+  routes = { "GET /api/models": () => ({ body: { listed: { copilot: [...copilot, { id: "blocked", policy: "disabled" }] } } }) };
+  sandbox.state.peers[0].offers = { copilot: [{ id: "peer-mini" }] };
+  assert.equal($("#settings-chat"), null, "no visit to Settings is needed");
+  await fire(choose, "click");
+  await tick();
+  const label = (value) => $(`#chat-memory-labels input[value="${value}"]`);
+  const checked = () => $("#chat-memory-labels").querySelectorAll("input:checked").map((n) => n.value);
+  assert.ok(dialog.open);
+  assert.equal(document.activeElement, select);
+  assert.match(dialog.textContent, /one short question to this model after each answer/);
+  assert.equal(select.value, "");
+  assert.deepEqual(select.querySelectorAll("option").map((o) => o.value),
+    ["", "copilot:tiny", "copilot:gpt-mini", "copilot:Flash", "claude:Haiku", "copilot:large", "claude:opus"]);
+  assert.deepEqual(checked(), ["General", "unlabeled"]);
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.equal(document.activeElement, choose);
+  assert.equal(posts("/api/chat/settings").length, 0);
+  me.offers = { copilot };
+  routes = {};
+  await fire(choose, "click");
+  await save();
+  assert.equal(posts("/api/chat/settings").length, 0, "Save without a choice never turns memory on");
+  select.value = "claude:Haiku";
+  label("unlabeled").checked = false;
+  label("Public").checked = true;
+  $("#chat-memory-other-labels").value = " Staff ";
+  const unavailable = "This agent has no model Haiku on claude";
+  routes = { "POST /api/chat/settings": () => refused(unavailable) };
+  await save();
+  assert.equal($("#chat-memory-model-error").textContent, unavailable);
+  assert.ok(dialog.open);
+  assert.equal(select.value, "claude:Haiku");
+  assert.equal($("#chat-memory-other-labels").value, " Staff ");
+  off();
+  routes = {};
+  const release = hold();
+  const saving = save();
+  assert.ok(busyHeld($("#chat-memory-model-save")));
+  assert.ok(busyHeld(choose), "the panel's button is held, never disabled, while it saves (#2670)");
+  await save();
+  release();
+  await saving;
+  await tick();
+  assert.equal(choose.getAttribute("aria-disabled"), null);
+  const model = { provider: "claude", model: "Haiku", labels: ["General", "Public", "Staff"] };
+  assert.deepEqual(posts("/api/chat/settings").map((r) => r.body), [{ memory_model: model }, { memory_model: model }]);
+  assert.ok(!dialog.open && choose.hidden);
+  assert.equal(document.activeElement, $("#chat-memory-h"));
+  assert.match($("#chat-memory-items").textContent, /^Nothing remembered yet/);
+
+  // Keep the next answer, then let the chosen fake model finish and notify the page.
+  const memory = server.memory.m3;
+  const messages = turn(2, 62, "Where will we launch?", "The launch is in Lisbon.", { labels: ["Staff"] });
+  server.find("m3").messages.push(...messages);
+  memory.updating = true;
+  sandbox.onChatsEvent({ type: "chats", conversation: "m3" });
+  await tick();
+  assert.match($("#chat-memory-status").textContent, /Updating/);
+  const light = server.settings.memory_model;
+  const answer = messages[1];
+  if (light.model === "Haiku" && answer.labels.every((l) => light.labels.includes(l))) {
+    memory.items.push({ id: "fact", kind: "fact", text: answer.text, sources: [answer.id], status: "active" });
+    Object.assign(memory, { state: "kept", chars: answer.text.length, updating: false });
+  }
+  sandbox.onChatMemoryEvent({ type: "chat-memory", conversation: "m3" });
+  await tick();
+  assert.equal(item("fact").querySelector(".chat-memory-text").textContent, "The launch is in Lisbon.");
+  assert.match(item("fact").querySelector(".chat-memory-from").textContent, /Where will we launch/);
+
+  // An agent with only Claude and no model configured offers the provider's own default, never
+  // chosen for the owner. Before any visit to Settings, a save whose retention deletes a
+  // conversation still ends: Undo is in the list, and in the retention's form once it is there.
+  const { models, providers } = me;
+  Object.assign(me, { models: {}, providers: ["claude"] });
+  await fire($("#chat-memory-panel-off"), "click");
+  await tick();
+  await fire(choose, "click");
+  assert.deepEqual(select.querySelectorAll("option").map((o) => [o.value, o.textContent]),
+    [["", "Choose a model"], ["claude:", "Default model (claude)"]]);
+  assert.equal(select.value, "");
+  assert.ok(!$("#chat-memory-model-save").disabled);
+  select.value = "claude:";
+  routes = {
+    "POST /api/chat/settings": (request) => {
+      const { body } = served(request)(request);
+      return { body: { ...body, deleted: ["m2"] } };
+    },
+  };
+  await save();
+  await tick();
+  routes = {};
+  assert.deepEqual(posts("/api/chat/settings").at(-1).body, { memory_model: { provider: "claude", labels: ["General", "unlabeled"] } });
+  assert.ok(!dialog.open && choose.hidden, "the picker closes and the panel is read again");
+  assert.equal(toasts.at(-1), "Light model saved");
+  assert.match($("#chat-undo").textContent, /1 conversation deleted by the retention/);
+  assert.equal($("#chat-retention-form"), null);
+
+  sandbox.settingsApply("#settings/chat");
+  await tick();
+  assert.ok($("#chat-retention-form").querySelector('[data-undo="chat-retention"]'));
+  await fire($("#chat-memory-model-change"), "click");
+  assert.equal(select.value, "claude:", "the saved default is the one chosen");
+  await fire($("#chat-memory-model-cancel"), "click");
+  Object.assign(me, { models, providers });
+  await sandbox.saveChatMemorySetting("panel-off", { memory_model: model });
+  await tick();
+  assert.ok(!$("#settings-chat").hidden);
+  const now = (kind) => $(`#setting-chat-memory-${kind}-value .setting-now-value`).textContent;
+  assert.match(now("model"), /Haiku/);
+  assert.equal(now("chars"), "2,000 characters (the default)");
+  await fire($("#chat-memory-model-change"), "click");
+  assert.equal(select.value, "claude:Haiku");
+  assert.deepEqual(checked(), model.labels);
+  select.value = "copilot:gpt-mini";
+  label("Staff").checked = false;
+  const refusal = "This agent has no model gpt-mini on copilot";
+  routes = { "POST /api/chat/settings": () => refused(refusal) };
+  await save();
+  assert.equal($("#chat-memory-model-error").textContent, refusal);
+  assert.ok(dialog.open);
+  assert.equal(select.value, "copilot:gpt-mini");
+  assert.deepEqual(checked(), ["General", "Public"]);
+  assert.match(now("model"), /Haiku/);
+  routes = {};
+  await save();
+  assert.deepEqual(posts("/api/chat/settings").at(-1).body, {
+    memory_model: { provider: "copilot", model: "gpt-mini", labels: ["General", "Public"] },
+  });
+  assert.equal(now("model"), "gpt-mini (Copilot)");
+
+  await fire($("#chat-memory-chars-change"), "click");
+  const chars = $("#chat-memory-chars");
+  assert.equal(document.activeElement, chars);
+  assert.equal(chars.value, "2000");
+  chars.value = "499";
+  const count = posts("/api/chat/settings").length;
+  await fire($("#chat-memory-chars-form"), "submit");
+  assert.equal(posts("/api/chat/settings").length, count);
+  assert.match($("#chat-memory-chars-error").textContent, /500.*20,000/);
+  chars.value = "4000";
+  const limitRefusal = "the working memory's limit must be from 500 to 3000 characters, not 4000";
+  routes = { "POST /api/chat/settings": () => refused(limitRefusal) };
+  await fire($("#chat-memory-chars-form"), "submit");
+  assert.equal($("#chat-memory-chars-error").textContent, limitRefusal);
+  assert.equal(chars.value, "4000");
+  assert.ok($("#chat-memory-chars-dialog").open);
+  routes = {};
+  await fire($("#chat-memory-chars-form"), "submit");
+  await tick();
+  assert.deepEqual(posts("/api/chat/settings").at(-1).body, { memory_chars: 4000 });
+  assert.equal(now("chars"), "4,000 characters");
+  assert.match($("#chat-memory-status").textContent, /of 4,000 characters/);
+  await fire($("#chat-memory-chars-change"), "click");
+  assert.equal(chars.value, "4000");
+  await fire($("#chat-memory-chars-cancel"), "click");
+  assert.ok(!$("#chat-memory-chars-dialog").open);
+
+  const turnOff = $("#chat-memory-off");
+  assert.ok(!turnOff.hidden);
+  turnOff.focus();
+  await fire(turnOff, "click");
+  await tick();
+  assert.deepEqual(posts("/api/chat/settings").at(-1).body, { memory_model: null });
+  assert.equal(now("model"), "Off");
+  assert.ok(turnOff.hidden);
+  assert.equal(document.activeElement, $("#chat-memory-model-change"));
+  sandbox.settingsApply("");
+  off();
+  assert.ok(item("fact"), "turning off updates does not erase existing items");
+
+  await fire(choose, "click");
+  select.value = "copilot:gpt-mini";
+  await save();
+  await tick();
+  const panelOff = $("#chat-memory-panel-off");
+  assert.ok(!panelOff.hidden);
+  const sent = posts("/api/chat/settings").length;
+  panelOff.focus();
+  await fire(panelOff, "click");
+  await tick();
+  assert.deepEqual(posts("/api/chat/settings").slice(sent).map((r) => r.body), [{ memory_model: null }]);
+  off();
+  assert.equal(document.activeElement, choose);
+  assert.ok(item("fact"));
+}
+
+/** A memory model saved while another chat setting saves: whichever answer comes last, though it
+ * is the older, both changes stay. */
+async function overlappingSavesCases() {
+  const before = structuredClone(server.settings);
+  routes = { "GET /api/chat/settings?retention_days=30": () => ({ body: { due: 0 } }) };
+  const model = { provider: "copilot", model: "gpt-mini", labels: ["General"] };
+  const saves = {
+    memory_model: () => sandbox.saveChatMemorySetting("panel-off", { memory_model: model }),
+    context_tokens: () => {
+      P.chatList.context.typed = "50000";
+      return sandbox.saveChatContextLimit();
+    },
+    retention_days: () => {
+      Object.assign(P.chatList.retention, { choice: "days", days: "30" });
+      return sandbox.saveChatRetention();
+    },
+  };
+  for (const [first, second] of [["context_tokens", "memory_model"], ["retention_days", "memory_model"], ["memory_model", "context_tokens"]]) {
+    server.settings = structuredClone(before);
+    await sandbox.loadChatSettings();
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    routes["POST /api/chat/settings"] = (request) => {
+      const { body } = served(request)(request);
+      return { body: first in request.body ? held.then(() => body) : body };
+    };
+    const older = saves[first]();
+    await tick();
+    await saves[second]();
+    release();
+    await older;
+    await tick();
+    for (const key of [first, second]) {
+      assert.notDeepEqual(server.settings[key], before[key]);
+      assert.deepEqual(JSON.parse(JSON.stringify(P.chatList.settings[key])), server.settings[key], `${key} after ${first}'s answer came last`);
+    }
+  }
+  routes = {};
+  server.settings = before;
+  await sandbox.loadChatSettings();
+}
+
 async function stateCases() {
   // Nothing remembered yet: what fills it, as there is a light model to, or not.
   await open("m3");
@@ -785,10 +1048,10 @@ async function stateCases() {
   server.memory.m3.light_model = false;
   sandbox.onChatMemoryEvent({ type: "chat-memory", conversation: "m3" });
   await tick();
-  assert.equal($("#chat-memory-items").textContent,
-    "Nothing remembered yet: a light model on this agent notes a conversation's goals, decisions, facts and steps after each answer, and none is named. Name one as memory_model in the chat settings.");
+  await memorySettingsCases();
+  await overlappingSavesCases();
   // One that can't be read says why, and that the next update makes it again.
-  Object.assign(server.memory.m3, { state: "corrupt", why: "expected value at line 1 column 1", light_model: true });
+  Object.assign(server.memory.m3, { state: "corrupt", why: "expected value at line 1 column 1", light_model: true, items: [] });
   sandbox.onChatMemoryEvent({ type: "chat-memory", conversation: "m3" });
   await tick();
   const corrupt = $("#chat-memory-items").querySelector(".chat-memory-empty");

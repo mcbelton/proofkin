@@ -139,6 +139,8 @@ function initChatMemory() {
   chat.memory.open = localStorage.getItem(CHAT_MEMORY_KEY) === "open";
   $("#chat-memory-toggle").addEventListener("click", chatMemoryToggle);
   $("#chat-memory-retry").addEventListener("click", () => loadChatMemory());
+  $("#chat-memory-choose").addEventListener("click", openChatMemoryModel);
+  $("#chat-memory-panel-off").addEventListener("click", () => saveChatMemorySetting("panel-off", { memory_model: null }));
   $("#chat-memory-forgotten-toggle").addEventListener("click", chatMemoryToggleShelf);
   renderChatMemory();
 }
@@ -326,6 +328,13 @@ function renderChatMemory() {
   if (view && memory.editing && !atHand.has(memory.editing.item)) memory.editing = null;
   if (view && memory.keeping && !atHand.has(memory.keeping.item)) memory.keeping = null;
   chatSetText($("#chat-memory-status"), chatMemoryStatus(view, Boolean(memory.loading)));
+  const choose = $("#chat-memory-choose");
+  const off = $("#chat-memory-panel-off");
+  choose.hidden = !view || view.light_model;
+  off.hidden = !view?.light_model;
+  if (choose.hidden && active === choose) $("#chat-memory-h").focus();
+  if (off.hidden && active === off) choose.focus();
+  if (off.hidden) $("#chat-memory-panel-off-error").textContent = "";
   $("#chat-memory-failed").hidden = !memory.error;
   chatSetText($("#chat-memory-error"), memory.error);
   $("#chat-memory-retry").disabled = Boolean(memory.loading);
@@ -353,6 +362,7 @@ function renderChatMemory() {
 function chatMemoryStatus(view, loading) {
   if (!view) return loading ? "Reading what this conversation remembers…" : "";
   const said = [];
+  if (!view.light_model) said.push("Memory is off because no light model is selected on this agent.");
   const items = view.items?.length ?? 0;
   if (view.state === "kept" && (items || view.forgotten?.length)) {
     said.push(`${nOf(items, "item")}, ${Number(view.chars ?? 0).toLocaleString()} of ${Number(view.limit ?? 0).toLocaleString()} characters.`);
@@ -379,9 +389,219 @@ function chatMemoryItemNodes(view) {
   } else if (view.light_model) {
     said = "Nothing remembered yet. After each answer, the light model on this agent notes this conversation's goals, decisions, facts and steps here, each with the turns it comes from.";
   } else {
-    said = "Nothing remembered yet: a light model on this agent notes a conversation's goals, decisions, facts and steps after each answer, and none is named. Name one as memory_model in the chat settings.";
+    return [];
   }
   return [el("li", { class: `chat-memory-empty small ${view.state === "corrupt" ? "warn-text" : "muted"}` }, ...wholeWords(said))];
+}
+
+// ---------- Settings › Chat and the panel's light model picker ----------
+function initChatMemorySettings() {
+  whenSettingsReady(() => {
+    $("#chat-memory-model-change").addEventListener("click", openChatMemoryModel);
+    $("#chat-memory-chars-change").addEventListener("click", openChatMemoryChars);
+    $("#chat-memory-off").addEventListener("click", () => saveChatMemorySetting("off", { memory_model: null }));
+    renderChatMemorySettings();
+  });
+  for (const kind of ["model", "chars"]) {
+    const id = `#chat-memory-${kind}`;
+    onDialogReady(`${id}-dialog`, () => {
+      $(`${id}-cancel`).addEventListener("click", () => $(`${id}-dialog`).close());
+      $(`${id}-form`).addEventListener("submit", (event) => {
+        event.preventDefault();
+        return kind === "model" ? submitChatMemoryModel() : submitChatMemoryChars();
+      });
+    });
+  }
+}
+
+function renderChatMemorySettings() {
+  if (settingsTemplate()) return; // initChatMemorySettings draws the latest values on first visit.
+  const off = $("#chat-memory-off");
+  if (!off) return;
+  if (chatList.settings && typeof settingsHistoryWatch === "function") {
+    settingsHistoryWatch("chat.memory_model", chatList.settings.memory_model);
+    settingsHistoryWatch("chat.memory_chars", chatList.settings.memory_chars);
+  }
+  const change = $("#chat-memory-model-change");
+  chatSetText($("#chat-memory-settings-error"), chatList.settingsError);
+  change.disabled = $("#chat-memory-chars-change").disabled = !chatList.settings || chatList.memorySaving;
+  if (off.hasAttribute("data-busy")) return;
+  off.disabled = chatList.memorySaving;
+  if (!chatList.settings?.memory_model && document.activeElement === off) change.focus();
+  off.hidden = !chatList.settings?.memory_model;
+  if (off.hidden) $("#chat-memory-off-error").textContent = "";
+}
+
+function chatMemoryModels(me) {
+  const choices = [];
+  for (const provider of me?.providers ?? []) {
+    // An empty Copilot list means none are available, even with a configured default.
+    if (provider === "copilot" && !me.offers?.copilot?.length) continue;
+    const { models, defaultModel } = chatModelMenu(me, provider);
+    // Claude and Codex list no models: with none configured, the choice is the provider's own
+    // default, which has no name.
+    if (!models.length && !me.offers?.[provider]?.length) models.push({ id: defaultModel ?? "" });
+    for (const model of models) {
+      choices.push({
+        value: `${provider}:${model.id}`, text: `${modelOptionText(model) || "Default model"} (${providerLabel(provider)})`,
+        light: /haiku|luna|flash|mini/i.test(`${model.id} ${model.name ?? ""}`),
+      });
+    }
+  }
+  return choices.sort((a, b) => Number(b.light) - Number(a.light));
+}
+
+async function fillChatMemoryModels(select, saved) {
+  let me = state.me;
+  const error = $("#chat-memory-model-error");
+  const save = $("#chat-memory-model-save");
+  error.textContent = "";
+  // Join a list still loading at startup, or retry one that failed.
+  if (me?.providers?.includes("copilot") && !me.offers?.copilot) {
+    const loading = el("option", { value: "", text: "Listing models…", disabled: true });
+    select.replaceChildren(loading);
+    save.disabled = true;
+    try {
+      const answer = await api("/api/models");
+      if (authLost || !select.contains(loading)) return;
+      const copilot = (answer.listed?.copilot ?? []).filter((m) => !m.policy);
+      me = { ...me, offers: { ...me.offers, copilot } };
+      error.textContent = answer.errors?.copilot ?? "";
+    } catch (err) {
+      if (authLost || !select.contains(loading)) return;
+      error.textContent = err.message;
+    }
+  }
+  const choices = chatMemoryModels(me);
+  const current = saved && choices.find((c) => sameModel(c.value, `${saved.provider}:${saved.model ?? ""}`));
+  const options = choices.map(({ value, text }) => el("option", { value, text }));
+  if (!current) options.unshift(el("option", {
+    value: "", text: saved?.model ? `${saved.model} (unavailable)` : "Choose a model", disabled: true,
+  }));
+  select.replaceChildren(...options);
+  select.value = current?.value ?? "";
+  save.disabled = !choices.length;
+  if (!choices.length && !error.textContent) error.textContent = "This agent lists no models. Check Settings › Models and providers.";
+}
+
+function openChatMemoryModel(event) {
+  const dialog = prepareDialog("#chat-memory-model-dialog");
+  const select = $("#chat-memory-model");
+  const saved = event.currentTarget === $("#chat-memory-choose") ? null : chatList.settings?.memory_model;
+  fillChatMemoryModels(select, saved);
+  $("#chat-memory-all-labels").hidden = !saved || saved.labels != null;
+  const allowed = saved?.labels ?? ["General", "unlabeled"];
+  const checked = new Set(allowed.map((label) => label.toLowerCase()));
+  const names = new Map();
+  for (const label of ["General", "unlabeled", "Public", "Confidential", "Highly Confidential", ...allowed]) {
+    names.set(label.toLowerCase(), label);
+  }
+  $("#chat-memory-labels").replaceChildren(...Array.from(names, ([key, label]) => el("label", { class: "check" },
+    el("input", { type: "checkbox", value: label, checked: checked.has(key) }), label)));
+  $("#chat-memory-other-labels").value = "";
+  showChatMemoryDialog(dialog, select, event.currentTarget);
+}
+
+function submitChatMemoryModel() {
+  const select = $("#chat-memory-model");
+  if (!select.value) {
+    $("#chat-memory-model-error").textContent = "Choose a model on this agent.";
+    select.focus();
+    return;
+  }
+  const [provider, ...name] = select.value.split(":");
+  const model = name.join(":");
+  const labels = [...$("#chat-memory-labels").querySelectorAll("input:checked")].map((n) => n.value);
+  labels.push(...$("#chat-memory-other-labels").value.split(",").map((s) => s.trim()).filter(Boolean));
+  return saveChatMemorySetting("model", {
+    memory_model: { provider, ...(model ? { model } : {}), labels: [...new Set(labels)] },
+  });
+}
+
+function openChatMemoryChars(event) {
+  const dialog = prepareDialog("#chat-memory-chars-dialog");
+  const input = $("#chat-memory-chars");
+  const limits = chatList.limits;
+  const min = limits?.memory_chars_min ?? 500;
+  const max = limits?.memory_chars ?? 20000;
+  const usual = limits?.memory_chars_default ?? 2000;
+  input.min = String(min);
+  input.max = String(max);
+  input.value = String(chatList.settings.memory_chars ?? usual);
+  input.removeAttribute("aria-invalid");
+  $("#chat-memory-chars-hint").textContent = `From ${min.toLocaleString()} to ${max.toLocaleString()}. The default is ${usual.toLocaleString()}.`;
+  $("#chat-memory-chars-error").textContent = "";
+  showChatMemoryDialog(dialog, input, event.currentTarget);
+}
+
+function showChatMemoryDialog(dialog, field, opener) {
+  dialog.addEventListener("close", () => {
+    if (dialog.contains(document.activeElement) || focusLost()) {
+      (opener.hidden ? $("#chat-memory-h") : opener).focus();
+    }
+  }, { once: true });
+  dialog.showModal();
+  field.focus();
+}
+
+function submitChatMemoryChars() {
+  const input = $("#chat-memory-chars");
+  const chars = Number(input.value);
+  if (!/^\d+$/.test(input.value) || chars < Number(input.min) || chars > Number(input.max)) {
+    $("#chat-memory-chars-error").textContent = `Enter a whole number from ${Number(input.min).toLocaleString()} to ${Number(input.max).toLocaleString()}.`;
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  input.removeAttribute("aria-invalid");
+  return saveChatMemorySetting("chars", { memory_chars: chars });
+}
+
+async function saveChatMemorySetting(kind, body) {
+  if (chatList.memorySaving) return;
+  const id = `#chat-memory-${kind}`;
+  const off = kind === "off" || kind === "panel-off";
+  const dialog = off ? null : $(`${id}-dialog`);
+  const button = $(off ? id : `${id}-save`);
+  const error = $(`${id}-error`);
+  error.textContent = "";
+  chatList.memorySaving = true;
+  const restore = markBusy(button, off ? "Turning off…" : "Saving…");
+  const release = holdButtons([$("#chat-memory-choose"), $("#chat-memory-panel-off")]);
+  renderChatMemorySettings();
+  const revision = chatList.settingsRevision;
+  let answer;
+  try {
+    answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify(body) });
+    if (authLost) return;
+    chatList.settingsError = "";
+    // Saving the default over an unset limit is a change that the values shown don't tell.
+    if (typeof settingsHistoryChanged === "function") settingsHistoryChanged();
+    await chatSettingsSaved(revision, body, answer);
+    if (authLost) return;
+  } catch (err) {
+    if (authLost) return;
+    if (dialog && !dialog.open) toast(err.message, "error");
+    else {
+      error.textContent = err.message;
+      if (dialog) $(id).focus();
+    }
+    return;
+  } finally {
+    restore();
+    chatList.memorySaving = false;
+    release();
+    renderChatMemorySettings();
+  }
+  if (answer.deleted?.length) {
+    chatRetentionDeleted(answer.deleted);
+    renderChatList();
+    loadChats();
+  }
+  dialog?.close();
+  if (!settingsTemplate()) settingsRefresh();
+  loadChatMemory();
+  toast(off ? "Memory turned off" : kind === "model" ? "Light model saved" : "Memory size limit saved");
 }
 
 /** The item forgotten last, with Restore, said once (a polite status) each time it changes; gone

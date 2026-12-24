@@ -49,6 +49,7 @@ use crate::develop::{check_title, cut, title_of};
 use crate::images::{ImageRef, ImageStore, NewImage};
 use crate::profile::{Profile, WorkIqAccount};
 use crate::redact::redact;
+use crate::settings_history::{self, Origin, Values};
 use crate::shelves::{Kept, Kind, Moved, Shelved, Shelves};
 use crate::store::write_atomic_private;
 use crate::workiq::content::Source;
@@ -1077,6 +1078,20 @@ impl Settings {
         self.memory_chars.unwrap_or(memory::DEFAULT_CHARS)
     }
 
+    /// Keep an unset limit distinct from an explicit choice of today's default.
+    pub(crate) fn history_values(&self) -> Values {
+        Values::from([
+            (
+                "chat.memory_model".into(),
+                serde_json::json!(self.memory_model),
+            ),
+            (
+                "chat.memory_chars".into(),
+                serde_json::json!(self.memory_chars),
+            ),
+        ])
+    }
+
     /// These settings, with the ones `changes` (a JSON object) names changed; the others as
     /// they were. Refused when `changes` isn't an object, names a setting there isn't, or sets
     /// one out of its range.
@@ -1084,6 +1099,17 @@ impl Settings {
         let serde_json::Value::Object(changes) = changes else {
             bail!("the settings to change must be a JSON object");
         };
+        // Negative and oversized numbers would otherwise get only a serde type error.
+        if let Some(chars) = changes.get("memory_chars")
+            && !chars.is_null()
+            && chars.as_u64().is_none_or(|n| n > u64::from(u32::MAX))
+        {
+            bail!(
+                "the working memory's limit must be from {} to {} characters",
+                memory::MIN_CHARS,
+                memory::MAX_CHARS
+            );
+        }
         let mut settings = serde_json::to_value(self)?;
         if let Some(fields) = settings.as_object_mut() {
             fields.extend(changes);
@@ -1616,26 +1642,34 @@ impl Conversations {
         settings_in(&self.dir)
     }
 
-    /// Saves `settings`, refused when the retention is out of its range.
+    /// Saves `settings`, refused when a setting is out of its range.
     pub fn set_settings(&self, settings: Settings) -> Result<Settings> {
         settings.check()?;
-        let _lock = self.shelves.lock()?;
-        write_atomic_private(
-            &self.settings_path(),
-            &serde_json::to_vec_pretty(&settings)?,
-        )?;
-        Ok(settings)
+        self.update_settings(&Origin::automatic(), |_| Ok(settings))
     }
 
     /// Changes the settings `changes` (a JSON object) names, under the folder's lock, keeping
     /// the others (see [`Settings::changed`]).
     pub fn change_settings(&self, changes: serde_json::Value) -> Result<Settings> {
+        self.update_settings(&Origin::automatic(), |settings| settings.changed(changes))
+    }
+
+    /// Record memory settings in save order, still holding the chat folder's lock.
+    pub(crate) fn update_settings(
+        &self,
+        origin: &Origin,
+        change: impl FnOnce(Settings) -> Result<Settings>,
+    ) -> Result<Settings> {
         let _lock = self.shelves.lock()?;
-        let settings = self.settings()?.changed(changes)?;
+        let dir = self.dir.parent().context("the chat folder has no parent")?;
+        let current = self.settings()?;
+        let before = current.history_values();
+        let settings = change(current)?;
         write_atomic_private(
             &self.settings_path(),
             &serde_json::to_vec_pretty(&settings)?,
         )?;
+        settings_history::record(dir, origin, &before, &settings.history_values());
         Ok(settings)
     }
 
