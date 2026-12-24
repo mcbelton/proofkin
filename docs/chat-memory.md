@@ -39,7 +39,11 @@ turn log and receipts, owner-only, written whole and atomically on each save. It
 - `due`: `edited` or `deleted` while a rebuild is due because you edited or deleted a message;
 - `corrections`: the turns you marked as [corrections](conversation-memory.md#corrections),
   each by its `question` and `answer` ids, with when you marked it (`at_ms`) and whether the
-  next update has yet to read it again (`pending`).
+  next update has yet to read it again (`pending`);
+- `began_ms`: when it was started with no memory to go on from: the first time, or after
+  `memory.json` was lost or corrupt. Its items are numbered from `i1` since then, so an id that
+  the [receipt](chat-context.md) of a question asked before it names is another item's. A memory
+  saved before this was kept has none.
 
 Reading it never fails: a missing file is reported as missing, and one that can't be read or
 parsed, or holds what a save never writes (an item without a source, two items with one id, an

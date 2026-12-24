@@ -241,7 +241,7 @@ impl Conversations {
             Loaded::Kept(memory) => memory,
             Loaded::Missing => Memory {
                 due: Some(Rebuild::Missing),
-                ..Memory::default()
+                ..Memory::anew()
             },
             Loaded::Corrupt { why } => bail!(
                 "the working memory can't be changed until it is rebuilt from the turn log: {why}"

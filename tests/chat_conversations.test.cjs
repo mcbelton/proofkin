@@ -1725,6 +1725,41 @@ async function namedReceiptCases() {
   await fire(chip(), "click");
   sandbox.renderAskConversation();
   assert.deepEqual(framed(), []);
+
+  // The panel counts as open while it is still read: closing the receipt meanwhile keeps the frame.
+  sandbox.chatMemoryReset(null);
+  await fire(link("“What about part 14?”"), "click");
+  await tick();
+  let read;
+  gate = new Promise((resolve) => { read = resolve; });
+  sandbox.chatMemoryToggle();
+  await fire(chip(), "click");
+  assert.equal(P.chat.memory.panel, null, "still read");
+  assert.deepEqual(framed(), ["ask-turn-2007"]);
+  sandbox.renderAskConversation();
+  assert.deepEqual(framed(), ["ask-turn-2007"]);
+  read();
+  gate = Promise.resolve();
+  await tick();
+  assert.ok(P.chat.memory.panel);
+  assert.deepEqual(framed(), ["ask-turn-2007"]);
+  sandbox.chatMemoryToggle();
+  assert.deepEqual(framed(), []);
+
+  // An item cites the answer the page read starts with, its question on the page before: its link
+  // reads that page, and shows the turn.
+  sandbox.resetAskConversation();
+  const cut = (from, to) => ({ body: { ...page(60).body, messages: messages.slice(from, to), more: from > 0 } });
+  routes = { [`GET ${path}`]: () => cut(21, 60), [`GET ${path}?before=21`]: () => cut(11, 21) };
+  await sandbox.chatOpenAsk("c12");
+  await tick();
+  if (panel().hidden) await fire(chip(), "click");
+  const split = requests.length;
+  await fire(link("Decision: Ship in May."), "click");
+  await tick();
+  assert.deepEqual(requests.slice(split).map((r) => r.path), [`${path}?before=21`], "only the page it needs");
+  assert.equal(document.activeElement.id, "ask-turn-2010");
+  assert.deepEqual(framed(), ["ask-turn-2010"]);
   await fire(chip(), "click");
   routes = {};
   sandbox.resetAskConversation();

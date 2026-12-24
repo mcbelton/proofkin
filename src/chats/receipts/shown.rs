@@ -111,6 +111,9 @@ pub struct Names<'a> {
     /// Each message's place, by its id.
     places: HashMap<&'a str, usize>,
     items: HashMap<&'a str, Says>,
+    /// When the memory began numbering its items (see
+    /// [`Memory::began_ms`](crate::chats::memory::Memory::began_ms)).
+    began_ms: Option<u64>,
 }
 
 impl<'a> Names<'a> {
@@ -126,8 +129,10 @@ impl<'a> Names<'a> {
             conversation,
             places,
             items: HashMap::new(),
+            began_ms: None,
         };
         if let Loaded::Kept(memory) = memory {
+            names.began_ms = memory.began_ms;
             names.items = memory
                 .items
                 .iter()
@@ -159,15 +164,20 @@ impl<'a> Names<'a> {
     }
 
     /// Item `id`, as it went with the question at `asked`. A memory made anew after its file
-    /// was lost numbers its items from 1 again, so one that cites nothing from before the
-    /// question is another item with the same id: the one that went is gone.
+    /// was lost numbers its items from 1 again, so for a question asked before it began, an item
+    /// with the same id is another one: the one that went is gone. In a memory saved before it
+    /// kept when it began, only one that cites nothing from before the question is known to be
+    /// another.
     fn item(&self, id: &str, asked: Option<usize>) -> ItemName {
+        let asked = asked.map(|at| &self.conversation.messages[at]);
         let says = self.items.get(id).filter(|says| {
-            asked.is_none_or(|asked| {
-                says.cites
+            asked.is_none_or(|asked| match self.began_ms {
+                Some(began) => asked.at_ms >= began,
+                None => says
+                    .cites
                     .iter()
                     .filter_map(|cited| cited.seq)
-                    .any(|seq| seq < self.conversation.messages[asked].seq)
+                    .any(|seq| seq < asked.seq),
             })
         });
         ItemName {
@@ -544,6 +554,94 @@ mod tests {
                 { "part": "turn", "turn": { "id": "Q-gone", "deleted": true }, "why": "room" },
             ])
         );
+    }
+
+    /// #3687: a memory lost or corrupt and made anew numbers its items from 1 again, so an item
+    /// that went with a question asked before that is gone, though another now has its id and
+    /// cites a turn before the question. One that went with a question asked since is named, and
+    /// still is once the memory is updated and rebuilt.
+    #[test]
+    fn an_item_of_a_memory_made_anew_since_the_question_is_gone_though_its_id_is_given_again() {
+        use crate::chats::memory::{
+            Base, Commit, MEMORY, Op, Patch, Rebuild, commit, mark, replace,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MEMORY);
+        let (mut conversation, ids) =
+            talked(vec![("Who owns the budget?", said("local", "Alice does."))]);
+        let question = asks(&mut conversation);
+        let kept = receipt(
+            &question,
+            vec![Used {
+                part: Part::Pinned,
+                ids: vec!["i1".to_owned()],
+                tokens: 9,
+                cut: false,
+            }],
+            Vec::new(),
+        );
+        let item = |memory: &Memory, asked_ms: u64| {
+            let mut conversation = conversation.clone();
+            conversation.messages.last_mut().unwrap().at_ms = asked_ms;
+            let loaded = Loaded::Kept(memory.clone());
+            json!(Names::of(&conversation, &loaded).shown(&kept))["used"][0]["items"][0].clone()
+        };
+        let named_since = |memory: &Memory| {
+            let began = memory.began_ms.expect("it says when it began");
+            assert_eq!(item(memory, began - 1), json!({ "id": "i1", "gone": true }));
+            assert_eq!(item(memory, began)["text"], "Bob leads the launch");
+            began
+        };
+        let rebuilt = |revision: u64| Memory {
+            revision,
+            added: 1,
+            items: vec![noted(
+                "i1",
+                Kind::Fact,
+                "Bob leads the launch",
+                &[&ids[0][1]],
+            )],
+            ..Memory::default()
+        };
+        let saved = |commit: Commit| match commit {
+            Commit::Saved(memory) => memory,
+            stale => panic!("nothing was saved: {stale:?}"),
+        };
+        let patch = |base: u64, ops: Vec<Op>| Patch {
+            base,
+            covers: Covers {
+                id: ids[0][1].clone(),
+                seq: 1,
+            },
+            ops,
+        };
+
+        std::fs::write(&path, "not a memory").unwrap();
+        let (made, _) = replace(&path, Base::Corrupt, rebuilt(1), 2_000).unwrap();
+        let began = named_since(&saved(made));
+        let updated = commit(&path, &patch(1, Vec::new())).unwrap();
+        assert_eq!(named_since(&saved(updated)), began);
+        let (again, _) = replace(&path, Base::At(2), rebuilt(3), 2_000).unwrap();
+        assert_eq!(named_since(&saved(again)), began);
+
+        std::fs::remove_file(&path).unwrap();
+        let (made, _) = replace(&path, Base::Missing, rebuilt(1), 2_000).unwrap();
+        named_since(&saved(made));
+
+        // Started empty by an edited message, or by a first update.
+        std::fs::remove_file(&path).unwrap();
+        mark(&path, Rebuild::Edited, &ids[0][0]).unwrap();
+        let (made, _) = replace(&path, Base::At(1), rebuilt(2), 2_000).unwrap();
+        named_since(&saved(made));
+        std::fs::remove_file(&path).unwrap();
+        let add = Op::Add {
+            kind: Kind::Fact,
+            text: "Bob leads the launch".to_owned(),
+            sources: vec![ids[0][1].clone()],
+            confidence: 0.9,
+        };
+        named_since(&saved(commit(&path, &patch(0, vec![add])).unwrap()));
     }
 
     /// #3687: each turn withheld says why, as the receipt keeps it: its labels, another

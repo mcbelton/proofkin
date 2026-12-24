@@ -53,6 +53,11 @@ function chatMemoryView() {
   return memory?.open && memory.for && memory.for === chat.thread?.id ? memory.panel : null;
 }
 
+/** Whether the panel is open beside the conversation of Ask an agent, read yet or not. */
+function chatMemoryPanelOpen() {
+  return Boolean(chat.memory?.open && chat.thread?.id);
+}
+
 /** The panel starts over for conversation `id` (null for none): nothing read, running or open
  * in it. */
 function chatMemoryReset(id) {
@@ -217,12 +222,12 @@ function chatMemoryLabelWords(labels) {
 function chatMemoryCites(turn) {
   const cited = chat.memory?.cited;
   return Boolean(cited) && (turn.question === cited || turn.answer === cited)
-    && (Boolean(chatMemoryView()) || chatReceiptShown());
+    && (chatMemoryPanelOpen() || chatReceiptShown());
 }
 
 /** The panel or a receipt closed: once neither shows, the turn a link showed loses its frame. */
 function chatMemoryUnframe() {
-  if (!chat.memory?.cited || chatMemoryView() || chatReceiptShown()) return;
+  if (!chat.memory?.cited || chatMemoryPanelOpen() || chatReceiptShown()) return;
   chat.memory.cited = null;
   $("#ask-feed").querySelector("[data-cited]")?.removeAttribute("data-cited");
 }
@@ -283,6 +288,17 @@ async function chatMemoryMarkCorrection(answer, marked, focus) {
   else chatMemoryFocus(focus, $("#chat-memory-h"));
 }
 
+/** Whether `thread` has yet to read the question of the turn of message `cite`: the message is
+ * among its older pages, or it is an answer whose question is, as when a page starts with it. */
+function chatMemoryUnread(thread, cite) {
+  const messages = thread.conversation?.messages ?? [];
+  if (!messages.length || cite.seq == null) return false;
+  if (cite.seq < messages[0].seq) return true;
+  const at = messages.findIndex((m) => m.id === cite.id);
+  const { role, task } = messages[at] ?? {};
+  return role === "answer" && task != null && !messages.slice(0, at).some((m) => m.role === "owner" && m.task === task);
+}
+
 /** Shows the turn of message `cite` (as an item cites it, or a receipt names it) in the
  * conversation, reading its older pages until the page has it, and focuses it; it stays marked
  * while the panel or a receipt shows. */
@@ -290,9 +306,9 @@ async function chatMemoryShowTurn(cite) {
   const memory = chat.memory;
   const thread = chat.thread;
   memory.cited = cite.id;
-  while (!chatMemoryTurnOf(cite.id) && thread === chat.thread && thread.conversation?.more && !thread.older?.error) {
-    const first = thread.conversation.messages?.[0]?.seq;
-    if (first == null || cite.seq == null || cite.seq >= first) break;
+  while (!chatMemoryTurnOf(cite.id) && thread === chat.thread && thread.conversation?.more && !thread.older?.error
+    && chatMemoryUnread(thread, cite)) {
+    const first = thread.conversation.messages[0].seq;
     await chatLoadOlder(thread);
     if (thread.conversation?.messages?.[0]?.seq === first) break;
   }

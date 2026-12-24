@@ -175,7 +175,9 @@ and never kept in `receipts.jsonl`:
 
 - a pinned item or the summary has its `items`, each with its `id`, `kind`, `text`, `status` and
   the messages it `cites`. They are the items as the memory holds them now, which may have
-  changed since the question; one it no longer holds is `gone`, without words;
+  changed since the question; one it no longer holds is `gone`, without words. So is one that went
+  before the memory was lost or corrupt and made anew (its `began_ms`), though another item has
+  its id now;
 - a turn, or passages of one, has its `turn`: its question's `id` and `seq`, to link to, and its
   `question` on one line, cut to 60 characters. It never has the answer's text. When the
   conversation no longer holds the question it is `deleted`, without words; when only the answer
@@ -209,8 +211,8 @@ The receipt names each part as **What it remembers** does, from `shown`, and nev
 - a turn that went in the memory's sum once, under Used, "as part of the memory's sum";
 - a turn of which only passages went once, under Used, with why the rest stayed out.
 
-A link shows its turn in the conversation, reading the older pages first when it is among them,
-and focuses it. The turn stays framed while a receipt or What it remembers is open.
+A link shows its turn in the conversation, reading the older pages first when it, or the question
+of the answer an item cites, is among them, and focuses it. The turn stays framed while a receipt or What it remembers is open.
 
 The page gives each question its id, a ULID, when you send it, and sends the same id when you
 send the same question to the same responder again after a send failed, which may have reached
