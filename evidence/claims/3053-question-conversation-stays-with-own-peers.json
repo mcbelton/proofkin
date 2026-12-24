@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "QUESTION-CONVERSATION-REPOSITORY-3053",
+      "area": "inbox",
+      "claim": "A repository question's conversation goes only to a member whose folder isn't in another repository than the question's, one that says it is in that repository before one that doesn't say (issue #3053).",
+      "tests": [
+        "lib::plan::own_peer::a_member_whose_folder_is_in_another_repository_isnt_picked_for_the_question"
+      ]
+    },
+    {
+      "id": "QUESTION-CONVERSATION-LIMITS-3053",
+      "area": "inbox",
+      "claim": "When the context reader's limits leave out or cut some of a repository question's conversation, the answering task's text and the handler's record say so (issue #3053).",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_goes_to_the_owners_own_peer_enveloped_redacted_and_capped",
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_past_the_message_limit_says_some_is_missing"
+      ]
+    },
+    {
+      "id": "QUESTION-CONVERSATION-CHOICE-3053",
+      "area": "inbox",
+      "claim": "An answer that got a repository question's conversation is used only while the owner's Context choice of the request is the one it was made by: once they change it, a new answer starts by the new choice (issue #3053).",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::an_answer_made_by_an_earlier_context_choice_is_made_again"
+      ]
+    },
+    {
+      "id": "PIN-OWN-AFTER-3053",
+      "area": "plans",
+      "claim": "A step that comes after a pin=own step, directly or through others, goes only to the owner's own peers on company-managed machines, and pin=own:squad keeps its step on a member of that squad (issue #3053): the plan check refuses any other peer, saying why.",
+      "tests": [
+        "lib::plan::own_peer::the_plan_check_keeps_what_comes_after_a_pin_own_step_on_the_owners_own_peers"
+      ]
+    },
+    {
+      "id": "PIN-OWN-RESEND-3053",
+      "area": "plans",
+      "claim": "A task of a pin=own step, or of one after it, is sent again to a peer that connects again, or by a restarted boss, only while that peer is still the owner's own by their allowlist and profile as saved then, on a company-managed machine and in the squad pin=own:squad names (issue #3053): else the peer is told to stop it and the step fails, saying why.",
+      "tests": [
+        "lib::plan::own_peer::a_task_for_the_owners_own_peers_is_sent_again_only_while_its_peer_may_get_it",
+        "lib::agent::connections::a_task_its_peer_may_no_longer_get_is_stopped_rather_than_sent_again"
+      ]
+    }
+  ]
+}

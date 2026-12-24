@@ -78,11 +78,42 @@ pub fn sources_from_patch(patch: &str) -> Sources {
 /// Files it only changes are left out (their earlier content isn't in the patch), as are
 /// binary files and unsafe paths.
 pub fn new_files_in_patch(patch: &str, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
-    struct Entry {
+    patch_files(patch, keep)
+        .into_iter()
+        .map(|(path, file)| (path, file.text().into_bytes()))
+        .collect()
+}
+
+/// Count the added bytes while scanning the patch, but join the lines only on open.
+#[derive(Default)]
+pub(crate) struct PatchFile<'a> {
+    lines: Vec<&'a str>,
+    no_final_newline: bool,
+}
+
+impl PatchFile<'_> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.lines.iter().map(|line| line.len() + 1).sum::<usize>()
+            - usize::from(self.no_final_newline && !self.lines.is_empty())
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let mut text = self.lines.join("\n");
+        if !self.no_final_newline && !self.lines.is_empty() {
+            text.push('\n');
+        }
+        text
+    }
+}
+
+pub(crate) fn patch_files(
+    patch: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<(String, PatchFile<'_>)> {
+    struct Entry<'a> {
         path: Option<String>,
         new: bool,
-        lines: Vec<String>,
-        no_final_newline: bool,
+        file: PatchFile<'a>,
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut in_hunk = false;
@@ -91,8 +122,7 @@ pub fn new_files_in_patch(patch: &str, keep: impl Fn(&str) -> bool) -> Vec<(Stri
             entries.push(Entry {
                 path: None,
                 new: false,
-                lines: Vec::new(),
-                no_final_newline: false,
+                file: PatchFile::default(),
             });
             in_hunk = false;
             continue;
@@ -102,9 +132,11 @@ pub fn new_files_in_patch(patch: &str, keep: impl Fn(&str) -> bool) -> Vec<(Stri
         };
         if in_hunk {
             if let Some(added) = line.strip_prefix('+') {
-                entry.lines.push(added.to_owned());
+                if entry.path.is_some() {
+                    entry.file.lines.push(added);
+                }
             } else if line.starts_with("\\ ") {
-                entry.no_final_newline = true;
+                entry.file.no_final_newline = true;
             } else if line.starts_with("@@") {
                 // another hunk of the same file
             } else if !line.is_empty() {
@@ -126,11 +158,7 @@ pub fn new_files_in_patch(patch: &str, keep: impl Fn(&str) -> bool) -> Vec<(Stri
         let Some(path) = e.path.filter(|_| e.new) else {
             continue;
         };
-        let mut text = e.lines.join("\n");
-        if !e.no_final_newline && !e.lines.is_empty() {
-            text.push('\n');
-        }
-        files.push((path, text.into_bytes()));
+        files.push((path, e.file));
     }
     files
 }

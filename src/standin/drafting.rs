@@ -1703,6 +1703,7 @@ mod tests {
                     by: (*by).to_owned(),
                     text: (*text).to_owned(),
                     when: *when,
+                    cut: false,
                 })
                 .collect();
             Self {

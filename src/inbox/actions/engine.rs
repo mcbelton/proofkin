@@ -60,8 +60,8 @@ use tokio::sync::Notify;
 use super::act::{self, Action};
 use super::assigned_work;
 use super::builtin::{
-    About, BuiltIn, Declined, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material, ReplyTo,
-    Ruled, Scope,
+    About, BuiltIn, Conversation, Declined, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material,
+    ReplyTo, Ruled, Scope,
 };
 use super::follows::{self, Listener, Watched};
 use super::handlers::{ActionKind, Handler, Handlers, Policy};
@@ -479,6 +479,14 @@ impl Look<'_> {
         let (mut material, scope) = match builtin {
             None => (Vec::new(), None),
             Some(builtin) => {
+                let reads = Reads {
+                    client: self.client,
+                    rules,
+                    choice: &request.context,
+                    calls: tokio::sync::Mutex::new(used.workiq.clone()),
+                    per_day: budget.workiq_calls_per_day,
+                    today: &today,
+                };
                 let about = About {
                     profile: self.profile,
                     handler,
@@ -496,8 +504,14 @@ impl Look<'_> {
                     model_calls_left: budget
                         .model_calls_per_day
                         .saturating_sub(used.model_on(&today)),
+                    conversation: &reads,
                 };
-                match builtin.gather(&about).await {
+                let gathered = builtin.gather(&about).await;
+                drop(about);
+                // What it read around an item counts on the handler's calls.
+                used.workiq = reads.calls.into_inner();
+                run.workiq_calls = used.workiq_on(&today).saturating_sub(before);
+                match gathered {
                     Ok(Gathered::Read { material, scope }) => (material, scope),
                     Ok(Gathered::Ruled(own)) => {
                         // The calls its own rules made count on the handler's budget.
@@ -729,10 +743,6 @@ impl Look<'_> {
         offered: &[Target],
         (calls, per_day, today): (&mut Calls, u32, &str),
     ) -> Vec<Around> {
-        let through = self.client.map(draft_context::Through);
-        let call = CallContext::local(Purpose::Inbox);
-        let choice = &request.context;
-        let none = BTreeMap::new();
         let mut around = Vec::new();
         for (n, item) in items.iter().enumerate() {
             let on = On::Item {
@@ -745,49 +755,11 @@ impl Look<'_> {
             if !replies {
                 continue;
             }
-            let Some(asked) = asked_of(item, rules) else {
+            let calls = (&mut *calls, per_day, today);
+            let read = read_item(self.client, rules, item, &request.context, calls).await;
+            let Some((context, recipients)) = read else {
                 continue;
             };
-            // A mail's reply goes to its sender alone (see [`act::ReplyMail`]).
-            let recipients: Vec<String> = match item.source {
-                Source::Mail => vec![item.sender.id.trim().to_owned()],
-                _ => Vec::new(),
-            };
-            let refused = if asked.reads(choice) {
-                let audit = self.client.and_then(Client::audit);
-                let mut meter = Meter::new(&mut *calls, per_day, today, audit);
-                meter.take().err().map(|stop| match stop {
-                    Stop::Budget(why) | Stop::Failed { why, .. } => why,
-                })
-            } else {
-                None
-            };
-            // A chat's earlier pages each take a call of their own (see
-            // [`draft_context::read_thread`]); the first was taken above.
-            let metered = through.as_ref().map(|through| Metered {
-                through,
-                meter: std::sync::Mutex::new(Meter::new(
-                    &mut *calls,
-                    per_day,
-                    today,
-                    self.client.and_then(Client::audit),
-                )),
-                first: std::sync::atomic::AtomicBool::new(true),
-            });
-            let work: std::result::Result<&dyn WorkContext, &str> = match (&refused, &metered) {
-                (Some(why), _) => Err(why.as_str()),
-                (None, Some(metered)) => Ok(metered),
-                (None, None) => Err(NO_WORKIQ),
-            };
-            let asking = draft_context::Request {
-                asked: &asked,
-                topic: None,
-                allowed_mcp: &none,
-                choice,
-                call: &call,
-                recipients: &recipients,
-            };
-            let context = draft_context::gather(work, &asking).await;
             around.push(Around {
                 number: n + 1,
                 on,
@@ -1048,6 +1020,79 @@ struct Around {
     context: draft_context::Context,
     /// Whom a mail's reply goes to: the mails it read are those they were on.
     recipients: Vec<String>,
+}
+
+/// What was said around `item`, read through `client` as the owner's Context `choice` says, and
+/// whom a mail's reply goes to, who were on each mail read: with the Work IQ calls it makes
+/// taken from `calls` (a handler's calls, its share a day, and today) first. What the budget
+/// refuses, or without Work IQ, isn't read, and the context says why. None for an item with
+/// nothing around it to read (see [`asked_of`]).
+async fn read_item(
+    client: Option<&Client>,
+    rules: &Rules<'_>,
+    item: &Item,
+    choice: &draft_context::Choice,
+    (calls, per_day, today): (&mut Calls, u32, &str),
+) -> Option<(draft_context::Context, Vec<String>)> {
+    let asked = asked_of(item, rules)?;
+    // A mail's reply goes to its sender alone (see [`act::ReplyMail`]).
+    let recipients: Vec<String> = match item.source {
+        Source::Mail => vec![item.sender.id.trim().to_owned()],
+        _ => Vec::new(),
+    };
+    let audit = client.and_then(Client::audit);
+    let refused = if asked.reads(choice) {
+        let mut meter = Meter::new(&mut *calls, per_day, today, audit);
+        meter.take().err().map(|stop| match stop {
+            Stop::Budget(why) | Stop::Failed { why, .. } => why,
+        })
+    } else {
+        None
+    };
+    // A chat's earlier pages each take a call of their own (see
+    // [`draft_context::read_thread`]); the first was taken above.
+    let through = client.map(draft_context::Through);
+    let metered = through.as_ref().map(|through| Metered {
+        through,
+        meter: std::sync::Mutex::new(Meter::new(calls, per_day, today, audit)),
+        first: std::sync::atomic::AtomicBool::new(true),
+    });
+    let work: std::result::Result<&dyn WorkContext, &str> = match (&refused, &metered) {
+        (Some(why), _) => Err(why.as_str()),
+        (None, Some(metered)) => Ok(metered),
+        (None, None) => Err(NO_WORKIQ),
+    };
+    let asking = draft_context::Request {
+        asked: &asked,
+        topic: None,
+        allowed_mcp: &BTreeMap::new(),
+        choice,
+        call: &CallContext::local(Purpose::Inbox),
+        recipients: &recipients,
+    };
+    let context = draft_context::gather(work, &asking).await;
+    Some((context, recipients))
+}
+
+/// A built-in's reads around an item (see [`Conversation`]), on its handler's calls: a copy of
+/// them, which the engine takes back once the built-in is done.
+struct Reads<'a, 'r> {
+    client: Option<&'a Client>,
+    rules: &'a Rules<'r>,
+    choice: &'a draft_context::Choice,
+    calls: tokio::sync::Mutex<Calls>,
+    per_day: u32,
+    today: &'a str,
+}
+
+#[async_trait::async_trait]
+impl Conversation for Reads<'_, '_> {
+    async fn read(&self, item: &Item) -> Option<draft_context::Context> {
+        let mut calls = self.calls.lock().await;
+        let calls = (&mut *calls, self.per_day, self.today);
+        let read = read_item(self.client, self.rules, item, self.choice, calls).await;
+        read.map(|(context, _)| context)
+    }
 }
 
 /// Whether `action` replies where an item was asked.

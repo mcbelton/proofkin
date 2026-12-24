@@ -12,6 +12,7 @@
 use anyhow::{Result, anyhow, bail};
 use iroh::EndpointId;
 
+use super::own_peer::NOT_OWN;
 use super::placement::{Choice, PausedSquad, pause_wait, waits_for_member};
 use super::{IssueText, Plan, Recipients, SquadStore, Step, Target, ancestors};
 use crate::agent::PeerInfo;
@@ -21,6 +22,9 @@ use crate::work_guard::{M365_STAYS, WORK_REPOS_STAY, WorkReason, not_managed};
 /// What a step carries that stays on company-managed machines, beside its own folder (#2311).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Carries {
+    /// The task or results of a step for the owner's own peers (`pin=own`, #3053): only those
+    /// get it (see [`super::own_peer::kept`]).
+    pub own: bool,
     /// Microsoft 365 content.
     pub m365: bool,
     /// What it is given of a work repository, in words (see [`work_given`]).
@@ -91,7 +95,18 @@ fn work_folder(peer: &PeerInfo, folder: &str, recipients: &Recipients) -> Option
     recipients.work.reason(host, slug)
 }
 
-/// Why `step` doesn't go to `peer`, if it doesn't: `peer`'s machine isn't company-managed, and
+/// Why the peer `id` doesn't get what stays on the owner's own peers (`carries.own`), if it
+/// doesn't: it isn't one, as `recipients` tell.
+pub(super) fn not_own(
+    id: &EndpointId,
+    recipients: &Recipients,
+    carries: &Carries,
+) -> Option<String> {
+    (carries.own && !recipients.trust.owns(&recipients.own, id)).then(|| NOT_OWN.to_owned())
+}
+
+/// Why `step` doesn't go to `peer`, if it doesn't: it goes only to the owner's own peers, and
+/// `peer` isn't one (see [`not_own`]); or `peer`'s machine isn't company-managed, and
 /// the step carries Microsoft 365 content or what it is given of a work repository (`carries`),
 /// or its own folder there is a work repository's, as `recipients` tell.
 /// "a personal machine; work repositories stay on managed machines".
@@ -101,6 +116,9 @@ pub(super) fn refusal(
     recipients: &Recipients,
     carries: &Carries,
 ) -> Option<String> {
+    if let Some(why) = not_own(&peer.id, recipients, carries) {
+        return Some(why);
+    }
     let machine = not_managed(recipients.trust.management_by_id(&peer.id))?;
     if carries.m365 {
         return Some(format!("{machine}; {M365_STAYS}"));
@@ -162,7 +180,8 @@ pub(super) struct KeptOff {
 /// (#886): its machine isn't company-managed, as its last hello told, and the step carries
 /// Microsoft 365 content or the results of a step in a work repository's folder (`carries`), or
 /// its folder is a work repository's on a connected member among `peers` that shares it, as
-/// `recipients` tell. Its Dev Box isn't woken for such work.
+/// `recipients` tell; or the step goes only to the owner's own peers, and it isn't one. Its Dev
+/// Box isn't woken for such work.
 pub(super) fn offline_refusal(
     step: &Step,
     id: &EndpointId,
@@ -170,6 +189,9 @@ pub(super) fn offline_refusal(
     recipients: &Recipients,
     carries: &Carries,
 ) -> Option<String> {
+    if let Some(why) = not_own(id, recipients, carries) {
+        return Some(why);
+    }
     let machine = not_managed(recipients.trust.management_by_id(id))?;
     if carries.m365 {
         return Some(format!("{machine}; {M365_STAYS}"));
@@ -211,13 +233,17 @@ pub(super) fn kept_off(
 /// Why a sign-off fails when its approver is `name` (`id`) (#2311), if it does: what it shows
 /// carries Microsoft 365 content or what it is given of a work repository (`carries`), and
 /// `name`'s machine isn't company-managed, as `recipients` tell. "belton-devbox-ai
-/// is a personal machine; work repositories stay on managed machines".
+/// is a personal machine; work repositories stay on managed machines". Nor does one that shows
+/// what stays on the owner's own peers go to another's.
 pub(super) fn sign_off_refusal(
     name: &str,
     id: &EndpointId,
     recipients: &Recipients,
     carries: &Carries,
 ) -> Option<String> {
+    if let Some(why) = not_own(id, recipients, carries) {
+        return Some(format!("{name} is {why}"));
+    }
     let machine = not_managed(recipients.trust.management_by_id(id))?;
     let stays = match carries {
         Carries { m365: true, .. } => M365_STAYS,
@@ -307,8 +333,12 @@ pub(super) fn around(
         .online(squad, &others)
         .is_none_or(|online| online.is_empty())
     {
+        let member = match kept_off.iter().any(|off| off.why == NOT_OWN) {
+            true => "one of your own peers in",
+            false => "a member of",
+        };
         return Err(PausedSquad(format!(
-            "waiting for a member of #{squad} on a managed machine: {skipped}"
+            "waiting for {member} #{squad} on a managed machine: {skipped}"
         ))
         .into());
     }

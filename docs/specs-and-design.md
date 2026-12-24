@@ -286,7 +286,17 @@ Escape clears) and a table of contents per document. The documents come from one
   tracks (else its default branch). Each project in Settings has a **Documents** button. A
   repository it can't read is named in the view's source line; the others still show.
 
-It reads at most 400 documents and 2 MiB, and it doesn't follow symbolic links.
+The view lists documents regardless of their total size, up to limits that only generated
+documentation should reach. It lists the first **5,000 documents** in reading order, and
+reads up to **50,000 files and folders** in a shared folder or in each repository to find
+them. Past either limit, the dialog and the reader say what was left out, for example,
+"5,000 of 7,312 documents listed · left out: 2,312 past the first 5,000 documents". The view
+doesn't follow symbolic links.
+
+The **2 MiB limit is per document**. The view counts how many are too large
+to open, and the tree marks each one **Too large** with its size. Selecting one shows why
+instead of loading its text. A link to it gives the same explanation beside the link text,
+for example, "not shown: 3.1 MB, over the view's 2 MiB per document".
 
 **The form.** Choose the kind of documents and fill in its fields, then press **Show
 documents**. It is the form's only button; **Close** in the dialog's head closes the dialog.
@@ -301,8 +311,10 @@ repository's own **Documents** button opens on the branch that repository tracks
 says **Opening…**. Once its frame has loaded, the reader shows and takes the focus. If the
 documents can't be shown, the ones shown before come back with the agent's error, and what
 you typed stays. If you close the dialog first, documents that arrive afterwards are dropped.
-The reader draws the first document at once, and its diagrams once the page has loaded. It
-draws each other document when you open it. Search reads their text without drawing them.
+The reader opens the first document automatically. It requests each other document when
+you open it, keeping the text for the rest of this view. While a document loads, the previous
+one stays visible. If the read fails, the reader shows the error and you can try the same
+link or tree entry again. Search checks paths and the text of documents already opened.
 
 **The reader.** The reader fills the dialog under the form, with its list of documents beside
 the document at 1024 px wide and more. **Review with a model** is a panel beside the reader.
@@ -315,11 +327,14 @@ choices.
 - A link inside bold or italic text is a link, so the README's bold **New here?** line links
   to the get-started guide.
 - A relative link to another document, such as `docs/get-started.md` or
-  `../README.md#internet-p2p`, opens that document in the reader at the heading it names,
-  drawing the document first if needed. Heading names follow GitHub's rule, so
-  `#a-worker-that-cant-build` finds "A worker that can't build". A link within a document
-  goes to its heading. A link to a file that isn't one of the documents (such as `bridge/`)
-  shows its text and its address.
+  `../README.md#internet-p2p`, opens that document in the reader, drawing it first if needed.
+  A link to a file that isn't one of the documents (such as `bridge/`) shows its text and
+  its address.
+- Links within a document and between documents scroll to and focus the heading or passage
+  they name. Heading names follow GitHub's rule, so `#a-worker-that-cant-build` finds
+  "A worker that can't build". An empty `<a id="name"></a>` marks a place for `#name`
+  without showing the tag. An anchor with other attributes or content stays text, as do
+  examples in code.
 - The sandbox opens no web address. A web link shows its text, then its address. An autolink
   such as `<https://iroh.computer>` shows its address once, without the brackets.
 - Table columns are as wide as their words: a cell breaks between words, not inside one, nor
@@ -343,15 +358,29 @@ shows Mermaid's error with its source under it.
 - an opaque origin with no network, under its own content security policy
   (`crate::docs::DOCS_CSP`: scripts only from `/docs-sandbox/`, no connections, frames or
   forms);
-- the page shows it in a frame with `sandbox="allow-scripts"`, and **Open in a new tab**
-  opens it on its own.
+- the page shows it in a frame with `sandbox="allow-scripts"`. **Open in a new tab** gives the
+  reader a tab of its own with the same sandbox. Keep the agent's page open to read more
+  documents.
 
-`POST /api/documents` answers the sandbox's address and the documents' paths. The documents'
-text never reaches the page itself, except the findings of `review/ai-review.md` (see
-[Review documents with a model](#review-documents-with-a-model)), which the page shows as
-text to pick from: in the sandbox it is inert JSON data that
-[ui/docs-reader.js](../ui/docs-reader.js) draws with [ui/markdown.js](../ui/markdown.js), so
-markup stays text. Links to other documents are buttons, and other links show their address
+`POST /api/documents` answers the sandbox's address, `total`, `limit_bytes` and a `documents`
+list with each `path`, its size in `bytes` and a `too_large` flag. Oversized documents are
+listed too. `total` counts the documents found, and `left_out` has a line for each limit
+reached (empty when there is none). A document left out can't be opened either. Neither the
+answer nor the sandbox page includes the documents' full text. To show
+[review findings](#review-documents-with-a-model) right away, the agent reads
+`review/ai-review.md` when listing the documents if it is within the limit. When it can't be
+read, the documents are still listed and `findings_error` says why. `revisions` has the commit
+each GitHub repository (`owner/repo`) was read at.
+
+The agent's page makes both calls with the UI token. The sandbox never gets the token.
+When the reader asks for a document, the page sends `POST /api/documents/open` with the
+same source, a listed `path` and the listing's `revisions`. The agent checks access again and
+returns the document's text, or its size and `too_large: true` without text. Documents from
+GitHub open at the listed commit, even after new commits; **Show documents** reads the latest
+again. Only the sandbox renders the text, which
+arrives as inert data that [ui/docs-reader.js](../ui/docs-reader.js) draws with
+[ui/markdown.js](../ui/markdown.js), so raw HTML stays text apart from the empty anchors
+above. Links to available documents are buttons, and links outside the list show their address
 as text. Mermaid, vendored in
 [vendor/mermaid/](../vendor/mermaid/) (pinned, with its MIT license and how to update it in
 `VENDORED.md`), runs with `securityLevel: "strict"` and without HTML labels. The reader

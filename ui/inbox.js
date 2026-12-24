@@ -4846,11 +4846,15 @@ const INBOX_HANDLER_INPUTS = {
   "settings.max_files": "max-files",
   "settings.max_reviews_per_day": "reviews",
   "settings.squad": "squad",
+  "settings.send_conversation": "send-conversation",
 };
 
 /** The built-in handler whose own settings the dialog's Pull request reviews section holds
  * (#2189). */
 const INBOX_PR_REVIEW = "pr-review";
+
+/** The one whose own settings its Repository questions section holds (#3053). */
+const INBOX_REPO_QUESTION = "repo-question";
 
 /** What the dialog says of each built-in handler (#2618): what it does, in Start from, and,
  * for one that acts in a single repository, which one its actions' policies apply in, and a
@@ -5454,13 +5458,17 @@ function inboxBuiltin(name) {
   return (inboxState.handlers?.builtins ?? []).find((b) => b.name === name) ?? null;
 }
 
-/** Shows the Pull request reviews section for a handler made from them (`builtin`), filled
- * with its `settings` over their defaults; hides it for any other. */
+/** Shows the section of the own settings of the built-in a handler is made from (`builtin`):
+ * Pull request reviews or Repository questions, filled with its `settings` over their
+ * defaults; hides both for any other. */
 function inboxHandlerFillSettings(builtin, settings) {
   const shown = builtin === INBOX_PR_REVIEW;
+  const asked = builtin === INBOX_REPO_QUESTION;
   $("#inbox-handler-pr-review").hidden = !shown;
-  if (!shown) return;
+  $("#inbox-handler-repo-question").hidden = !asked;
   const given = { ...(inboxBuiltin(builtin)?.settings ?? {}), ...settings };
+  if (asked) $("#inbox-handler-send-conversation").checked = given.send_conversation === true;
+  if (!shown) return;
   const number = (value) => (value === undefined || value === null ? "" : String(value));
   $("#inbox-handler-max-lines").value = number(given.max_lines);
   $("#inbox-handler-max-files").value = number(given.max_files);
@@ -5932,8 +5940,12 @@ function inboxHandlerBody() {
     return inboxHandlerInvalid("actions", "Tick at least one action it may take.", takes);
   }
   const reviewing = !$("#inbox-handler-pr-review").hidden;
-  const settings = reviewing ? inboxHandlerSettings() : null;
+  let settings = reviewing ? inboxHandlerSettings() : null;
   if (reviewing && !settings) return null;
+  // Off is the default, sent as null.
+  if (!$("#inbox-handler-repo-question").hidden) {
+    settings = { send_conversation: $("#inbox-handler-send-conversation").checked || null };
+  }
   let follow = null;
   if ($("#inbox-handler-follow").checked) {
     const until = $("#inbox-handler-until").value;

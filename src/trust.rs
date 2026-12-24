@@ -315,7 +315,19 @@ impl Own {
     /// account, its digital workers and, for a digital worker, the owner's own agent.
     /// What can't be read counts as nobody's.
     pub fn of(profile: &crate::profile::Profile) -> Self {
-        let profile = profile.reload().unwrap_or_else(|_| profile.clone());
+        Self::read(&profile.reload().unwrap_or_else(|_| profile.clone()))
+    }
+
+    /// [`Self::of`], for what must not go by an older profile: one that can't be read now
+    /// counts as nobody's.
+    pub fn now(profile: &crate::profile::Profile) -> Self {
+        profile
+            .reload()
+            .map_or_else(|_| Self::default(), |profile| Self::read(&profile))
+    }
+
+    /// [`Self::of`], for `profile` as it was read.
+    fn read(profile: &crate::profile::Profile) -> Self {
         let Ok(owner) = profile.account_profile() else {
             return Self::default();
         };
