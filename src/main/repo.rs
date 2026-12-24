@@ -1093,7 +1093,7 @@ fn print_deps(profile: &Profile, repo: &proofkin::github::Repo) -> Result<()> {
 
 /// The repository linked to `profile` that `input` names: its folder name, or its owner/name
 /// (or host/owner/name, or its URL).
-fn linked_repo(profile: &Profile, input: &str) -> Result<proofkin::github::Repo> {
+pub(super) fn linked_repo(profile: &Profile, input: &str) -> Result<proofkin::github::Repo> {
     let repos = proofkin::github::RepoStore::load(&profile.repos_path())?;
     if let Ok(repo) = repos.get(input) {
         return Ok(repo.clone());

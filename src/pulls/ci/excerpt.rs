@@ -3,9 +3,13 @@
 //! order, each with the lines around it and each message once, then its last lines, where a
 //! test run or a build sums up what failed.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// A log of at most this many lines is shown whole; an excerpt of a longer one has at most
 /// this many lines, counting its notes and the lines that mark its gaps.
@@ -71,7 +75,7 @@ struct Failure {
 /// With the whole log, redacted.
 pub(crate) fn excerpt(log: &str) -> Excerpt {
     // Redact before cutting, in case a private key starts before a cut.
-    let clean = crate::redact::redact(log).0;
+    let clean = redacted_log(log);
     let lines: Vec<&str> = clean.lines().collect();
     let total = lines.len();
     if total <= EXCERPT_LINES {
@@ -386,23 +390,30 @@ fn is_time(word: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || b"-:.TZ".contains(byte))
 }
 
-/// `line` without the escape sequences that color it.
-fn without_colors(line: &str) -> String {
-    let mut plain = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // A sequence ends with its first letter.
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            plain.push(c);
-        }
-    }
-    plain
+/// Strip colors before redaction: a color code can split a token or hide its word boundary.
+pub(super) fn redacted_log(log: &str) -> String {
+    crate::redact::redact(&without_colors(log)).0
+}
+
+/// Remove complete terminal sequences, raw or in `gh`'s caret notation. Raw ones can be of any
+/// common kind. Caret notation can also be ordinary text, like `^[[a-z]`, so without parameters
+/// recognize only its reset, cursor movement and erase codes.
+fn without_colors(text: &str) -> Cow<'_, str> {
+    static COLORS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            // CSI: colors, cursor movement and erasing.
+            r"\x1b\[[0-?]*[ -/]*[@-~]",
+            // OSC, such as a link or a window title, ended by BEL or `ESC \`.
+            r"|\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)",
+            // A character set, such as the `ESC ( B` of `tput sgr0`.
+            r"|\x1b[()*+][0-~]",
+            // Keypad modes, saving or restoring the cursor, line moves and a full reset.
+            r"|\x1b[=>78DEHMc]",
+            r"|\^\[\[(?:\??[0-9;]+[A-Za-z]|[A-DHJKm])",
+        ))
+        .expect("valid regex")
+    });
+    COLORS.replace_all(text, "")
 }
 
 /// `n` with its thousands separated by commas.
@@ -429,6 +440,66 @@ mod tests {
     const SIZE_ERROR: &str = "Error: 11 px drawn at 1.03× is 11.3 px";
     const ADDR_IN_USE: &str = "called `Result::unwrap()` on an `Err` value: Os { code: 98, \
                                kind: AddrInUse, message: \"Address already in use\" }";
+
+    #[test]
+    fn log_lines_lose_both_raw_and_caret_escape_sequences() {
+        for line in [
+            "\x1b[36;1mset -o pipefail\x1b[0m",
+            "^[[36;1mset -o pipefail^[[0m",
+            "^[[?25l\x1b[36;1mset -o pipefail^[[m\x1b[?25h",
+            "\x1b[38:5:196mset -o\x1b[4:3m pipefail\x1b[0 q",
+            "\x1b7\x1b=\x1b)0set -o pipefail\x1b(B\x1b[m\x1b>\x1b8",
+            "\x1b]0;a title\x07set -o \x1b]8;;https://example.com/a\x1b\\pipefail\x1b]8;;\x1b\\",
+        ] {
+            assert_eq!(without_colors(line), "set -o pipefail");
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_sequences_stay_in_the_log_line() {
+        for line in [
+            "^[",
+            "^[[",
+            "^[[36;1",
+            "^[[1; text",
+            "^[[3:4m",
+            "pattern ^[[a-z] and x^2",
+            "\x1b plain text",
+            "\x1b[36;1\nnext line",
+            "\x1b]8;;https://example.com/a\nnext line\x07",
+        ] {
+            assert_eq!(without_colors(line), line);
+        }
+    }
+
+    #[test]
+    fn caret_colors_do_not_change_the_test_named_by_a_failure() {
+        let plain = "test tests::adds ... FAILED";
+        let colored = "test ^[[36mtests::adds^[[0m ... ^[[31mFAILED^[[0m";
+        assert_eq!(excerpt(colored).text, format!("{plain}\n"));
+        assert_eq!(
+            super::super::failed_test(&own_text(colored)),
+            Some(("tests::adds".to_owned(), false))
+        );
+
+        let failures = failures(&["^[[36m---- tests::adds stdout ----^[[0m", "Error: mismatch"]);
+        assert_eq!(failures[0].names, ["tests::adds"]);
+    }
+
+    #[test]
+    fn raw_escapes_do_not_change_the_test_named_by_a_failure() {
+        for colored in [
+            "test serves_pages ... \x1b[38:5:196mFAILED\x1b[0m",
+            "test serves_pages ... \x1b[31mFAILED\x1b(B\x1b[m",
+            "test \x1b]8;;https://example.com/a\x1b\\serves_pages\x1b]8;;\x1b\\ ... FAILED",
+        ] {
+            assert_eq!(excerpt(colored).text, "test serves_pages ... FAILED\n");
+            assert_eq!(
+                super::super::failed_test(&own_text(colored)),
+                Some(("serves_pages".to_owned(), false))
+            );
+        }
+    }
 
     /// `lines` as `gh run view --log-failed` gives a GitHub Actions job's log: each after the
     /// job, its step and the time.
@@ -621,6 +692,10 @@ mod tests {
              failed, to rerun pass `--lib`\n"
         );
         assert_eq!(short.holds, "Log (all 3 lines)");
+
+        let colored = excerpt(&format!("pushing with ^[[36m{token}^[[0m\n"));
+        assert_eq!(colored.text, "pushing with [REDACTED:github-token]\n");
+        assert_eq!(colored.log, colored.text);
 
         let lines: Vec<String> = (1..=400).map(|i| format!("line {i}")).collect();
         let whole = excerpt(&lines.join("\n"));

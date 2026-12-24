@@ -1563,6 +1563,9 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .task-top .badge, .task-top .status, .task-top .tag { flex: none; white-space: nowrap; }
 .approvals-panel { border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; background: var(--warn-soft); }
 .approvals-panel > p, .approvals-panel > .card-body > p { margin: 0 0 8px; }
+#release-flows { margin-bottom: 12px; overflow-wrap: anywhere; }
+#release-flow-list .task-title { min-width: 0; }
+#release-flow-list p { margin: 4px 0; }
 /* The Needs you strip (ui/app/27-needs-you.js, #2619), pinned at the top of the tasks pane:
    each row its chip, what (a link to it), where, why and since when, wrapping as it must. */
 .needs-you-strip { border: 1px solid var(--warn); border-left-width: 4px; border-radius: var(--radius); padding: 8px 12px; margin-bottom: 12px; }
@@ -2605,6 +2608,13 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .repo-settings-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .repo-settings-now { flex: 1 1 16em; min-width: 0; overflow-wrap: anywhere; }
 .repo-settings-row .btn { margin-left: auto; }
+#release-auto-repos form { flex: 1 1 100%; min-width: 0; }
+#release-auto-repos :is(input, select) { min-width: 0; max-width: 100%; }
+#release-auto-repos fieldset { gap: 10px; margin-bottom: 10px; }
+#release-auto-repos .check { min-height: 24px; align-items: center; }
+#release-auto-repos .form-actions .btn { margin-left: 0; }
+#release-auto-repos .form-error { overflow-wrap: anywhere; }
+#release-auto-repos .form-error:empty { display: none; }
 .repo-events-detail { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 .repo-events-detail p { margin: 0; }
 .repo-tracker-fixes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
@@ -3008,8 +3018,11 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   #composer-hint.keys-only { display: none; }
 }
 
+/* No transitions at all, rather than very short ones: transition-property is all by default, so
+   a duration here would start one on every change of every element, which keeps its old value
+   until the next frame (the plan graph's drawing stayed 16 px wide, an icon's size). */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  *, *::before, *::after { animation-duration: .01ms !important; transition: none !important; }
 }
 
 /* Scroll areas keep their scroll to themselves. */

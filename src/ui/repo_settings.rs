@@ -12,19 +12,52 @@
 //! - `POST /api/repo-accounts/tracker` `{repo, tracker, project?, account?}`: Change maps the
 //!   repository to `tracker` (`own`, `off`, `host/owner/repo` or `ado:<organization>/<project>`),
 //!   as `proofkin tracker link <tracker> --repo <repo>` does, with the same privacy guard.
+//! - `GET` and `PUT /api/repos/{name}/release-auto`: read or change a linked repository's
+//!   automatic release settings. Omitted fields stay as they were.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cached::{self, Cached, Refresh};
-use super::{ApiError, AppState, bad_request};
+use super::{ApiError, AppState, bad_request, factory, internal, repo_skill};
 use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccount, az_signed_in};
+use crate::repo_lessons::{By, release_auto};
+
+pub(super) async fn release_auto(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<release_auto::Settings>, ApiError> {
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    release_auto::Settings::read(&profile, &repo)
+        .map(Json)
+        .map_err(internal)
+}
+
+pub(super) async fn change_release_auto(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    body: Result<Json<release_auto::Change>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<release_auto::Settings>, ApiError> {
+    let Json(change) = body.map_err(|e| bad_request(e.body_text()))?;
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    let by = By {
+        name: factory::owner(&s),
+        id: s.agent.id().to_string(),
+    };
+    let settings = change
+        .save(&profile, &repo, &by, "the web UI")
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    super::release_flow::refresh(&s);
+    Ok(Json(settings))
+}
 
 /// Share the snapshot so a read only copies a pointer under the cache's lock.
 pub(super) type AccountsFound = Result<Arc<Value>, String>;

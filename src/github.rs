@@ -8,7 +8,8 @@
 //! `actions/checkout`), and the GitHub CLI through `GH_TOKEN`.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -175,6 +176,48 @@ pub(crate) fn gh_program() -> PathBuf {
     crate::profile::env_setting_os("GH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("gh"))
+}
+
+/// gh 2.108 refuses raw responses containing terminal escapes even when piped. Older
+/// versions already pass them through, but reject the flag before making the request.
+#[derive(Default)]
+pub(crate) struct RawApi {
+    lacks_flag: AtomicBool,
+}
+
+pub(crate) static RAW_API: RawApi = RawApi {
+    lacks_flag: AtomicBool::new(false),
+};
+
+impl RawApi {
+    pub(crate) async fn read<'a, Fut>(
+        &self,
+        args: &[&'a str],
+        mut run: impl FnMut(Vec<&'a str>) -> Fut,
+    ) -> Result<Output>
+    where
+        Fut: Future<Output = Result<Output>>,
+    {
+        const FLAG: &str = "--allow-escape-sequences";
+        if !self.lacks_flag.load(Ordering::Relaxed) {
+            let mut flagged = args.to_vec();
+            flagged.push(FLAG);
+            let out = run(flagged).await?;
+            // A flag error precedes any request. Don't mistake text quoted by a failed
+            // request for a diagnostic about this installation of gh.
+            if out.status.success() || !out.stdout.is_empty() {
+                return Ok(out);
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.trim().lines().next().unwrap_or_default().trim_end();
+            let message = first.strip_prefix("gh: ").unwrap_or(first);
+            if message.strip_prefix("unknown flag: ") != Some(FLAG) {
+                return Ok(out);
+            }
+            self.lacks_flag.store(true, Ordering::Relaxed);
+        }
+        run(args.to_vec()).await
+    }
 }
 
 impl GithubCredentials {

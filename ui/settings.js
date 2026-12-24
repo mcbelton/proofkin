@@ -228,6 +228,12 @@ const SETTINGS = [
     },
   },
   {
+    id: "release-auto", section: "github", name: "Automatic releases",
+    what: "Choose when the boss starts a version bump for each linked GitHub repository. Off by default. Turning it off stops polling and automatic sign-off, not a running plan.",
+    words: "trigger merged items set milestone P0 P1 urgent schedule workflow checks",
+    value: ({ releases }) => releases?.length ? `On for ${releases.map((r) => r.repo).join(", ")}` : "No active releases",
+  },
+  {
     id: "cancel-ci", section: "github", name: "Cancel CI on conflicts",
     what: "When a plan's pull request conflicts with main, its step cancels the queued and running CI on that head, which can't merge.",
     words: "cancel ci conflict runs actions workflow pull request pr 1145",
@@ -460,6 +466,7 @@ function settingsSnapshot() {
     checks: read(() => checksMode),
     checkOrigins: read(() => checksOrigins),
     github: read(() => github),
+    releases: read(() => state.releases),
     repoSettings: read(() => repoSettings),
     tracker: read(() => tracker),
     workiq: read(() => workiq),

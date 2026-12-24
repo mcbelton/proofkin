@@ -3464,6 +3464,44 @@ async fn checksum_mismatch_leaves_the_binary_untouched() {
 }
 
 #[tokio::test]
+async fn checking_a_release_needs_its_verified_files_and_installs_nothing() {
+    let sums = HEXLOWER.encode(&Sha256::digest(Release::default().sums.unwrap()));
+    let another = "00".repeat(32);
+    for (release, manifest, refusal) in [
+        (Release::default(), &sums, None),
+        (
+            Release::default(),
+            &another,
+            Some("a different SHA256SUMS for v0.0.2"),
+        ),
+        (
+            Release {
+                archive: None,
+                ..Release::default()
+            },
+            &sums,
+            Some("no build for"),
+        ),
+    ] {
+        let (_dir, exe) = installed();
+        let github = GitHub::start(release).await;
+        let checked = github
+            .upgrade(&exe, "0.0.1")
+            .check("0.0.2".parse().unwrap(), manifest)
+            .await;
+        match refusal {
+            None => checked.unwrap(),
+            Some(why) => {
+                let error = checked.unwrap_err().to_string();
+                assert!(error.contains(why), "{error}");
+            }
+        }
+        assert_eq!(github.paths()[0], NAMED);
+        assert_only_binary(&exe, OLD);
+    }
+}
+
+#[tokio::test]
 async fn missing_assets_are_reported_before_any_download() {
     for (release, expected) in [
         (Release { archive: None, ..Release::default() }, format!("v0.0.2 has no build for {TARGET}")),

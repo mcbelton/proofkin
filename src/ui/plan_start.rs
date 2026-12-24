@@ -515,7 +515,25 @@ pub(super) async fn start_plan_with_images(
     images: plan_images::PlanImages,
 ) -> Result<StartedPlan, String> {
     bring_clones_up(s, &text).await;
-    start_plan_now_with(s, text, None, None, images, None)
+    start_plan_now_with(s, text, None, None, images, None, None)
+}
+
+pub(super) async fn start_bump(
+    s: &AppState,
+    text: String,
+    run: &str,
+    bump: crate::plan::ReleaseBump,
+) -> Result<StartedPlan, String> {
+    bring_clones_up(s, &text).await;
+    start_plan_now_with(
+        s,
+        text,
+        Some(release_flow::VIA),
+        None,
+        Default::default(),
+        None,
+        Some((run, bump)),
+    )
 }
 
 /// Brings the clones of the linked repositories plan `text`'s folders use up to date (see
@@ -540,7 +558,7 @@ pub(super) fn start_plan_now(
     session: Option<&str>,
 ) -> Result<StartedPlan, String> {
     let images = plan_images::PlanImages::default();
-    start_plan_now_with(s, text, via, session, images, None)
+    start_plan_now_with(s, text, via, session, images, None, None)
 }
 
 /// [`start_plan_now`] for the run of a schedule `link` names: its plan, shown as the
@@ -558,11 +576,12 @@ pub(super) fn start_scheduled_plan(
         None,
         images,
         Some(link),
+        None,
     )
 }
 
 /// [`start_plan_now`] with `images`, kept with the plan and its steps' tasks once checked, and
-/// the schedule run that started it, if any.
+/// the schedule or release that started it, if any.
 fn start_plan_now_with(
     s: &AppState,
     text: String,
@@ -570,6 +589,7 @@ fn start_plan_now_with(
     session: Option<&str>,
     images: plan_images::PlanImages,
     schedule: Option<crate::schedule::ScheduleLink>,
+    release: Option<(&str, crate::plan::ReleaseBump)>,
 ) -> Result<StartedPlan, String> {
     let active = s
         .agent
@@ -623,24 +643,28 @@ fn start_plan_now_with(
     let mut kept = plan_images::keep(s, plan_id, &ids, &images)?;
     let repos = project_repos(s, &plan);
     let peers = s.agent.peers();
-    let plan_run = PlanRunView {
-        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan),
-        ..PlanRunView::of(&plan, s.clock.ms())
-    };
-    for step in &plan.steps {
-        let id = ids[&step.id];
-        let mut view = step_view_at(id, plan_id, step, via, s.clock.ms());
-        view.shape = StepShape::in_plan(step, &plan, &repos);
-        let prepared = ready.steps.iter().find(|r| r.id == step.id);
-        let peer = plan_view::named_peer(step, &peers);
-        view.card.choose(step, &plan, prepared, peer);
-        view.plan_run = plan_run.clone();
-        view.images = kept.steps.remove(&step.id).unwrap_or_default();
-        view.attachments = kept.attached.remove(&step.id).unwrap_or_default();
-        s.add_task(&view);
+    if let Some((_, bump)) = &release {
+        bump.ensure_enabled(
+            &profile,
+            plan.steps.first().and_then(|s| s.share.as_deref()),
+        )
+        .map_err(|e| e.to_string())?;
+        let repos = tracker::work_repositories(&profile, &plan, &peers, &squads_now);
+        if !repos.unknown.is_empty()
+            || !repos.one().is_some_and(|r| {
+                r.host.eq_ignore_ascii_case(&bump.repository.host)
+                    && r.slug.eq_ignore_ascii_case(&bump.repository.slug)
+            })
+        {
+            return Err(format!("the bump must run only in {}", bump.repository));
+        }
     }
-    let run = crate::runs::new_run_id();
+    let (run, release_bump) = match release {
+        Some((run, bump)) => (run.to_owned(), Some(bump)),
+        None => (crate::runs::new_run_id(), None),
+    };
     let progress = PlanProgress {
+        release_bump,
         // The run's id is known from the start: each step's peer is told it.
         run_id: run.clone(),
         text,
@@ -662,6 +686,28 @@ fn start_plan_now_with(
         schedule,
         ..PlanProgress::default()
     };
+    if progress.release_bump.is_some() {
+        // A release can recover this run even if it stopped before recording the plan id.
+        progress
+            .keep(&profile.runs_in_progress_dir())
+            .map_err(|e| format!("Could not checkpoint the release plan: {e:#}"))?;
+    }
+    let plan_run = PlanRunView {
+        p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan),
+        ..PlanRunView::of(&plan, s.clock.ms())
+    };
+    for step in &plan.steps {
+        let id = ids[&step.id];
+        let mut view = step_view_at(id, plan_id, step, via, s.clock.ms());
+        view.shape = StepShape::in_plan(step, &plan, &repos);
+        let prepared = ready.steps.iter().find(|r| r.id == step.id);
+        let peer = plan_view::named_peer(step, &peers);
+        view.card.choose(step, &plan, prepared, peer);
+        view.plan_run = plan_run.clone();
+        view.images = kept.steps.remove(&step.id).unwrap_or_default();
+        view.attachments = kept.attached.remove(&step.id).unwrap_or_default();
+        s.add_task(&view);
+    }
     if let Some(session) = session {
         // Before it starts, so the session misses none of what it does.
         develop::follow::follow_run(s, session, plan_id, &run);

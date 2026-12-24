@@ -1038,6 +1038,25 @@ test.describe("the plan graph's drawing and canvas", () => {
     expect(await graph(page)).toEqual([]);
   });
 
+  test("has its own size as soon as it is set, under reduced motion", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
+      <svg class="pg-svg" viewBox="0 0 1350 500"><text x="16" y="40" font-size="14">draft-login-form</text></svg></body></html>`);
+    await page.addStyleTag({ path: APP_CSS });
+    // Measured before and after in one task, with no frame between, as ui/plan-graph.js sizes it.
+    const [before, after, scale] = await page.evaluate(() => {
+      const svg = document.querySelector(".pg-svg");
+      const width = () => svg.getBoundingClientRect().width;
+      const icon = width();
+      svg.style.width = "1350px";
+      svg.style.height = "500px";
+      return [icon, width(), svg.querySelector("text").getScreenCTM().a];
+    });
+    expect(before).toBe(16);
+    expect(after).toBe(1350);
+    expect(scale).toBeCloseTo(1, 2);
+  });
+
   test("fails when the dialog shows no plan graph", async ({ page }) => {
     await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
       <div id="graph-dialog"><p>Its steps were cleared from Tasks.</p></div></body></html>`);

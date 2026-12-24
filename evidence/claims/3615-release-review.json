@@ -1,0 +1,53 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-BUMP-LOCAL-3615",
+      "area": "evidence",
+      "claim": "The bump sign-off reads the package's whole Cargo.lock entry at the signed base commit, so it refuses a registry package whose source is outside the patch's hunk and a patch that doesn't match that base.",
+      "tests": [
+        "lib::plan::release_bump::a_bump_refuses_a_registry_package_whose_source_is_outside_the_hunk"
+      ]
+    },
+    {
+      "id": "RELEASE-RECOVERY-3615",
+      "area": "evidence",
+      "claim": "After the owner turns automatic releases off and on, a tag or release edit is made again only when GitHub shows that it never happened, and never over someone else's edit. While off, the ordinary Latest poll still leaves the unfinished release alone. A bump whose plan or pull request ended unmerged is given up, audited, and the flow waits for its trigger again; an open bump is kept.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_lost_tag_or_release_edit_is_made_once_more_after_the_owner_resumes",
+        "lib::repo_lessons::release_flow::a_lost_release_edit_never_overwrites_someone_elses",
+        "lib::repo_lessons::release_flow::an_abandoned_bump_is_replaced_once_the_owner_turns_releases_off_and_on"
+      ]
+    },
+    {
+      "id": "RELEASE-HOLDS-3615",
+      "area": "evidence",
+      "claim": "Automatic releases can only be turned on for a github.com repository. The flow holds on an incomplete merge history, on a required workflow that hasn't run on the merge commit within 90 minutes, and on a failure to sign in to GitHub. Skipped and neutral checks pass branch protection but not a workflow the owner named. No draft starts while the boss is due to restart.",
+      "tests": [
+        "lib::repo_lessons::release_flow::only_github_com_repositories_can_turn_automatic_releases_on",
+        "lib::repo_lessons::release_flow::an_incomplete_history_holds_the_trigger_and_is_read_less_often",
+        "lib::repo_lessons::release_flow::a_required_workflow_that_never_runs_holds_after_ninety_minutes",
+        "lib::repo_lessons::release_flow::skipped_and_neutral_pass_branch_protection_but_not_a_named_workflow",
+        "lib::repo_lessons::release_flow::a_setup_failure_is_the_cards_hold_until_it_ends",
+        "lib::repo_lessons::release_flow::a_draft_waits_while_the_boss_is_due_to_restart"
+      ]
+    },
+    {
+      "id": "RELEASE-SOURCE-3615",
+      "area": "evidence",
+      "claim": "Before it checkpoints an installation, the boss checks that its upgrade source has the release's attested build for its machine and the verified SHA256SUMS. A source with other files, or without the build, installs nothing and leaves no checkpoint.",
+      "tests": [
+        "upgrade::checking_a_release_needs_its_verified_files_and_installs_nothing",
+        "lib::agent::peer_upgrade::deploying_a_release_waits_for_idle_and_reserves_before_the_fake_install"
+      ]
+    },
+    {
+      "id": "RELEASE-LOOKS-3615",
+      "area": "evidence",
+      "claim": "A slow release in one repository neither holds up another nor is looked at twice at once, and a repository isn't looked at before it is due. A release follows the run that resumed its stopped bump plan.",
+      "tests": [
+        "lib::ui::release_flow::a_slow_repository_neither_holds_up_another_nor_is_looked_at_twice",
+        "lib::ui::release_flow::a_bump_follows_the_run_that_resumed_its_stopped_plan"
+      ]
+    }
+  ]
+}

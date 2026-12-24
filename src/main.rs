@@ -337,7 +337,7 @@ enum Command {
     /// GitHub Project's board whose status follows the run.
     #[command(subcommand)]
     Tracker(TrackerCommand),
-    /// Releases: notes on what was merged since the last one, and publishing one.
+    /// Releases: automatic release settings, notes on what was merged, and publishing one.
     #[command(subcommand)]
     Release(ReleaseCommand),
     /// Monitors: a folder's check run on a schedule; failures open incidents that

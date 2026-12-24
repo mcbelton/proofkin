@@ -52,6 +52,17 @@ const ALREADY_INSTALLED_NOTE: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Version([u64; 3]);
 
+impl Version {
+    pub(crate) fn next_patch(self) -> Result<Self> {
+        let [major, minor, patch] = self.0;
+        Ok(Self([
+            major,
+            minor,
+            patch.checked_add(1).context("release version overflow")?,
+        ]))
+    }
+}
+
 impl FromStr for Version {
     type Err = anyhow::Error;
 
@@ -177,6 +188,12 @@ pub trait PeerUpdater: Send + Sync {
     /// Look up the latest release without touching the installed binary.
     async fn latest_release(&self) -> Result<Version> {
         bail!("this updater does not check for new releases")
+    }
+
+    /// Fail unless this source has `version` for this machine, attested and with the
+    /// SHA256SUMS of digest `manifest`. Installs nothing.
+    async fn check(&self, _version: Version, _manifest: &str) -> Result<()> {
+        Ok(())
     }
 
     /// Install the named release and prepare its restart. The sign-in service, when
@@ -367,6 +384,14 @@ impl PeerUpdater for ReleaseUpdater {
         self.upgrade(source.as_ref()).latest_release().await
     }
 
+    async fn check(&self, version: Version, manifest: &str) -> Result<()> {
+        if let Some(refusal) = image_refusal() {
+            bail!("{refusal}");
+        }
+        let source = self.source()?;
+        self.upgrade(source.as_ref()).check(version, manifest).await
+    }
+
     async fn install(&self, version: Version) -> Result<Installed> {
         if let Some(refusal) = image_refusal() {
             bail!("{refusal}");
@@ -465,6 +490,67 @@ impl Upgrade<'_> {
         release.tag_name.parse()
     }
 
+    /// Downloads and checks `version` as installing it does, and that its SHA256SUMS has
+    /// the digest `manifest`, without installing it.
+    pub async fn check(&self, version: Version, manifest: &str) -> Result<()> {
+        let http = self.http(Duration::from_secs(300))?;
+        let (release, _) = self.find_release(&http, Some(version)).await?;
+        ensure!(
+            release.tag_name.parse::<Version>()? == version,
+            "requested v{version}, but found {}; nothing was changed",
+            release.tag_name
+        );
+        let (_, sums) = self.fetch(&http, &release, version).await?;
+        ensure!(
+            sha256_hex(&sums) == manifest,
+            "the upgrade source has a different SHA256SUMS for v{version} than the verified \
+             release; nothing was changed"
+        );
+        Ok(())
+    }
+
+    /// The release's archive for this machine, checked, and its SHA256SUMS.
+    async fn fetch(
+        &self,
+        http: &Client,
+        release: &Release,
+        version: Version,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let current: Version = self.current_version.parse()?;
+        let tag = &release.tag_name;
+        let name = self.archive_name();
+        let find = |name| release.assets.iter().find(|asset| asset.name == name);
+        let archive = find(name.as_str())
+            .with_context(|| format!("{tag} has no build for {}", self.target))?;
+        let sums = find(SUMS).with_context(|| {
+            format!("{tag} has no SHA256SUMS, so its download can't be checked: install it with the installer")
+        })?;
+        let attestations = find(ATTESTATIONS);
+        let unattested_allowed = self.allow_unattested && version < current;
+        if attestations.is_none() && !unattested_allowed {
+            return Err(self.unattested(tag, version, current));
+        }
+        let archive = download(http, archive, MAX_ARCHIVE).await?;
+        let sums = download(http, sums, MAX_SUMS).await?;
+        ensure!(
+            checksum_matches(&sums, &name, &archive),
+            "the download doesn't match {tag}'s SHA256SUMS; nothing was changed"
+        );
+        println!("{name} matches {tag}'s SHA256SUMS.");
+        let bundles = match attestations {
+            Some(asset) => download_if_any(http, asset, MAX_ATTESTATIONS).await?,
+            None => None,
+        };
+        match bundles {
+            Some(bundles) => self.check_provenance(&bundles, tag, version, &name, &archive)?,
+            None if unattested_allowed => println!(
+                "{tag} has no attestation; installing it as asked, without checking who built it."
+            ),
+            None => return Err(self.unattested(tag, version, current)),
+        }
+        Ok((archive, sums))
+    }
+
     /// Returns the result to print, after reporting download progress as it happens.
     pub async fn run(
         self,
@@ -532,10 +618,7 @@ impl Upgrade<'_> {
 
         let http = self.http(Duration::from_secs(300))?;
         let (release, github_cli) = self.find_release(&http, requested).await?;
-        let Release {
-            tag_name: tag,
-            assets,
-        } = release;
+        let tag = &release.tag_name;
         let note = if github_cli {
             format!("\n{GITHUB_CLI_NOTE}")
         } else {
@@ -576,36 +659,7 @@ impl Upgrade<'_> {
             });
         }
 
-        let name = self.archive_name();
-        let find = |name| assets.iter().find(|asset| asset.name == name);
-        let archive = find(name.as_str())
-            .with_context(|| format!("{tag} has no build for {}", self.target))?;
-        let sums = find(SUMS).with_context(|| {
-            format!("{tag} has no SHA256SUMS, so its download can't be checked: install it with the installer")
-        })?;
-        let attestations = find(ATTESTATIONS);
-        let unattested_allowed = self.allow_unattested && version < current;
-        if attestations.is_none() && !unattested_allowed {
-            return Err(self.unattested(&tag, version, current));
-        }
-        let archive = download(&http, archive, MAX_ARCHIVE).await?;
-        let sums = download(&http, sums, MAX_SUMS).await?;
-        ensure!(
-            checksum_matches(&sums, &name, &archive),
-            "the download doesn't match {tag}'s SHA256SUMS; nothing was changed"
-        );
-        println!("{name} matches {tag}'s SHA256SUMS.");
-        let bundles = match attestations {
-            Some(asset) => download_if_any(&http, asset, MAX_ATTESTATIONS).await?,
-            None => None,
-        };
-        match bundles {
-            Some(bundles) => self.check_provenance(&bundles, &tag, version, &name, &archive)?,
-            None if unattested_allowed => println!(
-                "{tag} has no attestation; installing it as asked, without checking who built it."
-            ),
-            None => return Err(self.unattested(&tag, version, current)),
-        }
+        let (archive, _) = self.fetch(&http, &release, version).await?;
 
         let lock = match take_lock(&exe).await? {
             Locked::Install(lock) => lock,
@@ -699,8 +753,7 @@ impl Upgrade<'_> {
 
     /// The release archive for this platform.
     fn archive_name(&self) -> String {
-        let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-        format!("proofkin-{}.{extension}", self.target)
+        archive_name(self.target, cfg!(windows))
     }
 
     /// Why a release without an attestation isn't installed.
@@ -939,6 +992,28 @@ fn hide_token(error: anyhow::Error, token: Option<&str>) -> anyhow::Error {
     }
 }
 
+pub(crate) fn archive_name(target: &str, windows: bool) -> String {
+    let extension = if windows { "zip" } else { "tar.gz" };
+    format!("proofkin-{target}.{extension}")
+}
+
+/// Probe the same public URL and size limits an upgrade uses, without installing anything.
+pub(crate) async fn upgrade_file(name: &str, url: &str) -> Result<Vec<u8>> {
+    let limit = match name {
+        SUMS => MAX_SUMS,
+        ATTESTATIONS => MAX_ATTESTATIONS,
+        _ => MAX_ARCHIVE,
+    };
+    let http = http_client_builder(Duration::from_secs(300))?
+        .https_only(true)
+        .build()?;
+    let asset = Asset {
+        name: name.into(),
+        browser_download_url: url.into(),
+    };
+    download(&http, &asset, limit).await
+}
+
 async fn download(http: &Client, asset: &Asset, limit: usize) -> Result<Vec<u8>> {
     println!("Downloading {}...", asset.name);
     async {
@@ -986,7 +1061,7 @@ pub(crate) async fn read_bounded(mut response: Response, limit: usize) -> Result
     Ok(bytes)
 }
 
-fn checksum_matches(sums: &[u8], name: &str, archive: &[u8]) -> bool {
+pub(crate) fn checksum_matches(sums: &[u8], name: &str, archive: &[u8]) -> bool {
     let Ok(sums) = std::str::from_utf8(sums) else {
         return false;
     };

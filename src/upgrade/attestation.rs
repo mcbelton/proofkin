@@ -246,6 +246,11 @@ pub struct Attested {
 }
 
 impl Attested {
+    #[cfg(test)]
+    pub(crate) fn for_test(version: Version, digests: Vec<String>) -> Self {
+        Self { version, digests }
+    }
+
     /// Whether `file` is one the workflow built.
     pub fn covers(&self, file: &[u8]) -> bool {
         self.digests.contains(&sha256_hex(file))

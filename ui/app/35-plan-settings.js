@@ -886,6 +886,132 @@ function initLessonsRepair() {
   });
 }
 
+/** Only GitHub repositories support automatic releases and taking over bots' pull requests. */
+function linkedGithubRepos() {
+  return (github?.repos ?? []).filter((r) => {
+    const h = String(r.host ?? "").trim().toLowerCase();
+    return r.name && !(h === "dev.azure.com" || h === "ssh.dev.azure.com" || h.endsWith(".visualstudio.com"));
+  });
+}
+
+/** Read only the repository being edited. A refresh of GitHub's branches keeps its form. */
+function renderReleaseRepos() {
+  const list = $("#release-auto-repos");
+  if (!list) return;
+  const repos = linkedGithubRepos();
+  reconcileList(list, repos, {
+    key: (r) => JSON.stringify([r.name, r.host, r.slug]),
+    create: releaseRepoRow,
+  });
+  if (!repos.length) list.append(el("li", { class: "muted small", text: "Link a repository on the GitHub card first." }));
+}
+
+function releaseRepoRow(repo) {
+  const path = `/api/repos/${encodeURIComponent(repo.name)}/release-auto`;
+  const error = el("p", { class: "form-error", role: "alert" });
+  const name = el("span", { class: "repo-settings-name mono", id: `release-repo-${encodeURIComponent(repo.name)}` },
+    `${repo.slug} · ${repo.name}`);
+  const edit = el("button", { type: "button", class: "btn small", "aria-describedby": name.id }, "Edit releases");
+  const row = el("li", { class: "repo-settings-row", "data-repo": repo.name },
+    name, edit, error);
+  edit.addEventListener("click", async () => {
+    if (buttonBusy(edit)) return;
+    error.textContent = "";
+    try {
+      const settings = await busyButton(edit, "Loading…", () => api(path));
+      if (!row.isConnected) return;
+      const form = releaseSettingsForm(repo, path, settings, error, edit);
+      row.append(form);
+      if (document.activeElement === edit) form.querySelector("input").focus();
+      edit.hidden = true;
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  });
+  return row;
+}
+
+function releaseSettingsForm(repo, path, settings, error, edit) {
+  const id = `release-auto-${encodeURIComponent(repo.name)}`;
+  const enabled = el("input", { type: "checkbox", checked: settings.enabled });
+  const trigger = el("select", { id: `${id}-trigger` },
+    el("option", { value: "after" }, "After N merged items"),
+    el("option", { value: "after-set" }, "After a set finishes"),
+    el("option", { value: "urgent" }, "As soon as a P0 or P1 merges"),
+    el("option", { value: "schedule" }, "On a schedule"));
+  const count = el("input", { type: "number", id: `${id}-count`, min: 1, max: 4294967295, value: settings.trigger.after });
+  const schedule = el("input", { type: "text", id: `${id}-schedule`, value: settings.trigger.schedule,
+    "aria-describedby": `${id}-hint` });
+  const numberField = el("div", { class: "field" }, el("label", { for: count.id }, "Number of merged items"), count);
+  const scheduleField = el("div", { class: "field" }, el("label", { for: schedule.id }, "Schedule"), schedule,
+    el("span", { class: "muted small", id: `${id}-hint` }, "Use a plan schedule in the boss's local time, for example weekdays 08:30."));
+  trigger.value = settings.trigger.after ? "after" : settings.trigger.schedule ? "schedule" : settings.trigger;
+  function showTrigger() {
+    numberField.hidden = trigger.value !== "after";
+    scheduleField.hidden = trigger.value !== "schedule";
+  }
+  trigger.addEventListener("change", showTrigger);
+  showTrigger();
+  const cancel = el("button", { type: "button", class: "btn small", onclick: close }, "Cancel");
+  const save = el("button", { type: "submit", class: "btn small primary" }, "Save release settings");
+  const fields = el("fieldset", { class: "field" },
+    el("legend", { class: "visually-hidden" }, repo.slug),
+    el("label", { class: "check" }, enabled, "Enable automatic releases"),
+    el("div", { class: "field" }, el("label", { for: trigger.id }, "Release trigger"), trigger),
+    numberField, scheduleField);
+  const form = el("form", { novalidate: true, onsubmit: submit }, fields, error,
+    el("div", { class: "form-actions" }, cancel, save));
+  function close() {
+    const focused = form.contains(document.activeElement);
+    form.after(error);
+    form.remove();
+    error.textContent = "";
+    edit.hidden = false;
+    if (focused) edit.focus();
+  }
+  function problems() {
+    const n = Number(count.value);
+    if (trigger.value === "after" && (!Number.isInteger(n) || n < 1 || n > 4294967295)) {
+      return [{ field: count, text: "Enter a whole number from 1 to 4294967295." }];
+    }
+    if (trigger.value === "schedule" && !schedule.value.trim()) {
+      return [{ field: schedule, text: "Enter a schedule." }];
+    }
+    return [];
+  }
+  async function submit(event) {
+    event.preventDefault();
+    if (buttonBusy(save)) return;
+    error.textContent = "";
+    if (!formReady(form, problems)) return;
+    const change = {
+      enabled: enabled.checked,
+      trigger: trigger.value === "after" ? { after: Number(count.value) }
+        : trigger.value === "schedule" ? { schedule: schedule.value.trim() } : trigger.value,
+    };
+    if (change.enabled && !(await confirmDialog({
+      title: `Allow automatic releases for ${repo.slug}?`,
+      body: "The boss can start a bump plan as soon as the trigger is met. It signs off only matching version changes in Cargo.toml and Cargo.lock. After merge and passing checks it can tag the commit, publish the release and upgrade the boss when idle.",
+      confirm: "Allow automatic releases", irreversible: true,
+    }))) return;
+    if (!form.isConnected) return;
+    const restore = holdButtons([cancel]);
+    if (fields.contains(document.activeElement)) save.focus();
+    fields.disabled = true;
+    try {
+      const saved = await busyButton(save, "Saving…", () => api(path, { method: "PUT", body: JSON.stringify(change) }));
+      close();
+      toast(`Automatic releases for ${repo.slug}: ${saved.enabled ? "on" : "off"}`);
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      fields.disabled = false;
+      restore();
+    }
+  }
+  return form;
+}
+
 // Dependency bots' pull requests (#2529): for each linked GitHub repository, the switch that lets
 // the boss take over its Dependabot and Renovate pull requests whose CI fails and merge those
 // whose CI passes after a review, and what it did with each, as /api/deps/pulls says (undefined
@@ -896,13 +1022,6 @@ let depsRepos;
 let depsReposError = "";
 const depsSwitching = new Set();
 const depsTaking = new Set();
-
-/** Whether repositories on `host` are on GitHub, the only host whose bots' pull requests the
- * boss takes over: any host but Azure Repos', as the agent tells them apart. */
-function depsOnGithub(host) {
-  const h = String(host ?? "").trim().toLowerCase();
-  return !(h === "dev.azure.com" || h === "ssh.dev.azure.com" || h.endsWith(".visualstudio.com"));
-}
 
 async function loadDepsPulls() {
   try {
@@ -920,7 +1039,7 @@ async function loadDepsPulls() {
  * other the agent names. */
 function depsRows() {
   const said = new Map((depsRepos ?? []).map((r) => [r.name, r]));
-  const rows = (github?.repos ?? []).filter((r) => r.name && depsOnGithub(r.host))
+  const rows = linkedGithubRepos()
     .map((r) => said.get(r.name) ?? { name: r.name, repository: r.slug, on: false, pulls: [] });
   const listed = new Set(rows.map((r) => r.name));
   return [...rows, ...(depsRepos ?? []).filter((r) => !listed.has(r.name))];

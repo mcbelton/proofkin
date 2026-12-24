@@ -464,10 +464,10 @@ if (args.includes("repos/acme/app/issues/7/labels")) {
   console.log(JSON.stringify(labels.map((name, i) => ({ id: i + 1, name, color: "ededed" }))));
   process.exit(0);
 }
-if (args.at(-1) === "repos/acme/app/pulls/7") {
+if (args.includes("repos/acme/app/pulls/7") && args.includes("Accept: application/vnd.github.diff")) {
   assert.ok(boss, "only the boss reads the diff for a delegated review");
   assert.deepEqual(args, ["api", "--hostname", "github.com", "--header",
-    "Accept: application/vnd.github.diff", "repos/acme/app/pulls/7"]);
+    "Accept: application/vnd.github.diff", "repos/acme/app/pulls/7", "--allow-escape-sequences"]);
   record({ op: "BossPullRequestDiff", variables: { head: head() } });
   fs.writeSync(1, execFileSync("git", ["--git-dir", state.origin, "diff", `main...${state.branch}`]));
   if (state.diffSuffix) fs.writeSync(1, state.diffSuffix);
@@ -591,6 +591,7 @@ if (filesEndpoint) {
 const ownLogEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+[/]logs$/.test(arg));
 if (ownLogEndpoint) {
   assert.ok(!boss, "the step's agent reads its failed job's own log");
+  assert.ok(args.includes("--allow-escape-sequences"));
   assert.equal(ownLogEndpoint, `repos/acme/app/actions/jobs/${state.failedJob ?? "713"}/logs`);
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   assert.equal(process.env.GH_TOKEN, "fake-token");

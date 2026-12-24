@@ -12375,6 +12375,48 @@ fn ci_fix_reruns_runner_shutdown_after_slow_run_completes() {
     );
 }
 
+#[test]
+fn ci_fix_names_the_failed_linux_job_on_the_first_look_while_windows_runs() {
+    with_fake_gh(
+        "ci_fix_names_the_failed_linux_job_on_the_first_look_while_windows_runs",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let job = "Linux / test (part 2)";
+            f.fail_ci_named(job);
+            f.state["checks"]
+                .as_array_mut()
+                .unwrap()
+                .push(actions_check("Windows / test", 42, 714, true, None));
+            f.state["runStatuses"] = json!(["in_progress"]);
+            let own = job_log_with(
+                &f,
+                &[
+                    "\x1b[36;1mset -o pipefail\x1b[0m",
+                    "test serves_pages ... \x1b[31mFAILED\x1b[0m",
+                ],
+            );
+            f.state["ownJobLogs"] = json!([own]);
+            let run = f.start();
+            let read = format!("read the failed job's own log for failed check `{job}`");
+            timeout(Duration::from_secs(60), f.says_after(0, &read))
+                .await
+                .expect("the step names the failure within a minute");
+            wait_for("the CI fix comment", || !f.ci_comments().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            assert!(
+                !progress
+                    .iter()
+                    .any(|p| p.text.contains("waiting for the log"))
+            );
+            assert_eq!(f.calls("RunStatus"), [json!({"status": "in_progress"})]);
+            assert_eq!(f.calls("OwnJobLog"), [json!({"found": true})]);
+            assert!(f.calls("FailedJobLog").is_empty());
+            assert!(f.reviewer.ci_logs.lock().unwrap()[0].contains("test serves_pages ... FAILED"));
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #2968: the failed job failed a test while another job of its run still runs. The
 /// round reads the job's own log as soon as GitHub gives it, when the job has ended (here on
 /// the 3rd look), and the model gets it at once: the round doesn't wait for the run to
