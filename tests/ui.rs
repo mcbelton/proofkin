@@ -23042,6 +23042,52 @@ async fn the_documents_view_answers_the_reviews_findings_with_their_documents() 
     agent.shutdown().await;
 }
 
+/// A review that is listed but can't be read doesn't take the other documents with it: the
+/// listing says why its findings are missing.
+#[tokio::test]
+async fn documents_stay_listed_when_the_review_cannot_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    std::fs::create_dir(app.path().join("review")).unwrap();
+    std::fs::write(app.path().join("README.md"), "# App").unwrap();
+    let review = app.path().join("review/ai-review.md");
+    std::fs::write(&review, "# Review").unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    shares.add("app", app.path(), Access::ReadOnly).unwrap();
+    agent.set_shares(shares);
+    let readable = documents_post(port, Some(&token), None).await.json();
+    assert_eq!(readable["findings_error"], json!(null));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&review, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    #[cfg(windows)]
+    let _locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&review)
+            .unwrap()
+    };
+    let listed = documents_post(port, Some(&token), None).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed = listed.json();
+    assert_eq!(listed["documents"], readable["documents"]);
+    assert_eq!(listed["review"], true);
+    assert_eq!(listed["findings"], json!([]));
+    assert!(
+        !listed["findings_error"].as_str().unwrap().is_empty(),
+        "{listed}"
+    );
+    let opened = documents_post(port, Some(&token), Some("README.md")).await;
+    assert_eq!(opened.json()["text"], "# App");
+    agent.shutdown().await;
+}
+
 /// The review's findings show beside their documents in the sandboxed reader (how many in
 /// the tree, each with its severity, where it is, its suggestion and a way to its section;
 /// on the review itself all of them, each opening its document), and the page lists them to

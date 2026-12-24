@@ -325,6 +325,27 @@ pub enum At {
     Branch(String),
     /// A pull request, read at its head commit.
     Pull(u64),
+    /// The commit an earlier listing was read at (see [`At::pinned`]).
+    Commit(String),
+}
+
+/// The commit each GitHub repository (`owner/repo`) of a listing was read at.
+pub(crate) type Revisions = BTreeMap<String, String>;
+
+impl At {
+    /// Where to open a listed document of `slug`: at the commit in `revisions`, so that new
+    /// commits don't mix with the list, or `self` without any. None when the listing didn't
+    /// read `slug`.
+    pub(crate) fn pinned(self, slug: &str, revisions: Option<&Revisions>) -> Option<At> {
+        match revisions {
+            Some(revisions) => revisions.get(slug).cloned().map(At::Commit),
+            None => Some(self),
+        }
+    }
+}
+
+fn is_commit(oid: &str) -> bool {
+    (7..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Whether `name` is a branch name the view reads (letters, digits, `.`, `_`, `/`, `-`).
@@ -387,8 +408,9 @@ fn docs_query() -> String {
         .collect();
     let vars: String = FOLDERS.iter().map(|f| format!(", ${f}: String!")).collect();
     format!(
-        "query Docs($owner: String!, $name: String!, $readme: String!{vars}) \
-         {{ repository(owner: $owner, name: $name) {{ readme: object(expression: $readme) \
+        "query Docs($owner: String!, $name: String!, $rev: String!, $readme: String!{vars}) \
+         {{ repository(owner: $owner, name: $name) {{ commit: object(expression: $rev) \
+         {{ oid }} readme: object(expression: $readme) \
          {{ ...B }}{folders} }} }} {BLOB}"
     )
 }
@@ -445,13 +467,15 @@ fn collect<'a>(
 }
 
 /// The documents of GitHub repository `slug` (owner/repo) at `at`, read with `api` as far as
-/// `walk` goes (GraphQL's trees have no `truncated` flag of their own), and what they are ("acme/app at main", "acme/app pull request #12 (feature, 1a2b3c4)").
+/// `walk` goes (GraphQL's trees have no `truncated` flag of their own), what they are
+/// ("acme/app at main", "acme/app pull request #12 (feature, 1a2b3c4)"), and the commit they
+/// were read at (None, without documents, when `at` doesn't exist).
 pub(crate) async fn from_github<'a>(
     api: &'a dyn BlobApi,
     slug: &str,
     at: &At,
     walk: &mut Walk,
-) -> Result<(Documents<'a>, String)> {
+) -> Result<(Documents<'a>, String, Option<String>)> {
     let (owner, name) = slug
         .split_once('/')
         .filter(|_| crate::github::valid_repo_slug(slug))
@@ -471,10 +495,7 @@ pub(crate) async fn from_github<'a>(
                 )
                 .await?;
             let pull = &reply.data["repository"]["pullRequest"];
-            let Some(oid) = pull["headRefOid"]
-                .as_str()
-                .filter(|o| o.len() >= 7 && o.bytes().all(|b| b.is_ascii_hexdigit()))
-            else {
+            let Some(oid) = pull["headRefOid"].as_str().filter(|o| is_commit(o)) else {
                 let why = reply.errors.first().map(|e| e.message.clone());
                 bail!(
                     "{}",
@@ -487,8 +508,16 @@ pub(crate) async fn from_github<'a>(
                 format!("{slug} pull request #{number} ({head}, {})", &oid[..7]),
             )
         }
+        At::Commit(oid) => {
+            if !is_commit(oid) {
+                bail!("'{oid}' isn't a commit");
+            }
+            (oid.clone(), format!("{slug} at {}", &oid[..7]))
+        }
     };
-    let mut vars = json!({ "owner": owner, "name": name, "readme": format!("{rev}:{README}") });
+    let mut vars = json!({
+        "owner": owner, "name": name, "rev": rev, "readme": format!("{rev}:{README}")
+    });
     for f in FOLDERS {
         vars[f] = json!(format!("{rev}:{f}"));
     }
@@ -502,6 +531,9 @@ pub(crate) async fn from_github<'a>(
         );
     }
     let mut docs = Documents::new();
+    let Some(commit) = repo["commit"]["oid"].as_str().filter(|o| is_commit(o)) else {
+        return Ok((docs, label, None));
+    };
     if let Some(doc) = blob(api, slug, &repo["readme"]) {
         docs.insert(README.to_owned(), doc);
     }
@@ -519,7 +551,7 @@ pub(crate) async fn from_github<'a>(
              {{ ... on Tree {{ {} }} }} }} }} {BLOB}",
             tree(5)
         );
-        let vars = json!({"owner": owner, "name": name, "folder": format!("{rev}:{folder}")});
+        let vars = json!({"owner": owner, "name": name, "folder": format!("{commit}:{folder}")});
         let reply = api.graphql(&query, vars).await?;
         let entries = &reply.data["repository"]["folder"]["entries"];
         if let Some(error) = reply.errors.first() {
@@ -530,7 +562,7 @@ pub(crate) async fn from_github<'a>(
         }
         collect(api, slug, &folder, entries, &mut docs, &mut more, walk);
     }
-    Ok((docs, label))
+    Ok((docs, label, Some(commit.to_owned())))
 }
 
 #[cfg(test)]
@@ -713,7 +745,7 @@ mod tests {
             left: 9,
             cut: false,
         };
-        let (docs, _) = from_github(&api, "acme/app", &At::Pull(12), &mut walk)
+        let (docs, _, _) = from_github(&api, "acme/app", &At::Pull(12), &mut walk)
             .await
             .unwrap();
         assert_eq!(docs.len(), 3);
@@ -821,7 +853,12 @@ mod tests {
                 } }),
                 _ => Value::Null,
             };
-            if variables["docs"] == "1a2b3c4d5e6f:docs" {
+            if let Some(rev) = variables["rev"].as_str() {
+                let branch = matches!(rev, "main" | "feature");
+                let oid = if branch { "1a2b3c4d5e6f" } else { rev };
+                data["repository"]["commit"] = json!({ "oid": oid });
+            }
+            if variables["docs"] == "1a2b3c4d5e6f:docs" || variables["docs"] == "feature:docs" {
                 let mut subtree = json!({});
                 for name in ["e", "d", "c", "b", "a"] {
                     subtree =
@@ -841,7 +878,7 @@ mod tests {
     async fn a_linked_repositorys_documents_are_read_at_a_branch_or_a_pull_requests_head() {
         let api = Fake::default();
         let mut walk = Walk::default();
-        let (docs, label) = from_github(&api, "acme/app", &At::Branch("main".into()), &mut walk)
+        let (docs, label, _) = from_github(&api, "acme/app", &At::Branch("main".into()), &mut walk)
             .await
             .unwrap();
         assert_eq!(label, "acme/app at main");
@@ -860,7 +897,7 @@ mod tests {
         assert!(docs[README].text().await.is_err());
         assert!(!docs["design/architecture.md"].too_large());
         assert!(api.opened.lock().unwrap().is_empty());
-        let (docs, label) = from_github(&api, "acme/app", &At::Pull(12), &mut walk)
+        let (docs, label, _) = from_github(&api, "acme/app", &At::Pull(12), &mut walk)
             .await
             .unwrap();
         assert_eq!(walk.left_out("acme/app"), None);
@@ -892,5 +929,35 @@ mod tests {
             "a bad branch asks nothing"
         );
         assert!(!valid_branch("a..b") && !valid_branch("-x") && valid_branch("feat/x-1.2"));
+    }
+
+    #[tokio::test]
+    async fn a_listed_document_opens_at_the_commit_it_was_listed_at_after_new_commits() {
+        let api = Fake::default();
+        for at in [At::Branch("feature".into()), At::Pull(12)] {
+            let (docs, _, commit) = from_github(&api, "acme/app", &at, &mut Walk::default())
+                .await
+                .unwrap();
+            assert_eq!(commit.as_deref(), Some("1a2b3c4d5e6f"));
+            assert!(
+                docs.contains_key("docs/a/b/c/d/e/deep.md"),
+                "deeper folders are read at the listing's commit, not the moving {at:?}"
+            );
+            api.calls.lock().unwrap().clear();
+            let listed = Revisions::from([("acme/app".to_owned(), commit.unwrap())]);
+            let pinned = at.clone().pinned("acme/app", Some(&listed)).unwrap();
+            from_github(&api, "acme/app", &pinned, &mut Walk::default())
+                .await
+                .unwrap();
+            let calls = std::mem::take(&mut *api.calls.lock().unwrap());
+            assert_eq!(calls[0].0, "Docs", "the current head isn't asked for");
+            assert_eq!(calls[0].1["readme"], "1a2b3c4d5e6f:README.md");
+            assert_eq!(calls[0].1["docs"], "1a2b3c4d5e6f:docs");
+            assert_eq!(at.clone().pinned("acme/new", Some(&listed)), None);
+            assert_eq!(at.clone().pinned("acme/app", None), Some(at));
+        }
+        let bad = At::Commit("main:secret".into());
+        let read = from_github(&api, "acme/app", &bad, &mut Walk::default()).await;
+        assert!(read.is_err() && api.calls.lock().unwrap().is_empty());
     }
 }

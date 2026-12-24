@@ -153,29 +153,36 @@ pub(super) struct OpenDocumentBody {
     #[serde(flatten)]
     source: DocumentsBody,
     path: String,
+    /// The listing's `revisions`: its GitHub documents are read at those commits.
+    revisions: Option<crate::docs::Revisions>,
 }
 
 pub(super) async fn open_document(
     State(s): State<AppState>,
     Json(body): Json<OpenDocumentBody>,
 ) -> Result<Json<Value>, ApiError> {
-    documents(&s, body.source, Some(&body.path)).await
+    documents(&s, body.source, Some(&body.path), body.revisions.as_ref()).await
 }
 
 pub(super) async fn open_documents(
     State(s): State<AppState>,
     Json(body): Json<DocumentsBody>,
 ) -> Result<Json<Value>, ApiError> {
-    documents(&s, body, None).await
+    documents(&s, body, None, None).await
 }
 
 /// Rebuild the same authorized index for both routes. A requested path selects an
 /// entry in that index; it is never used to build a filesystem path or a GitHub ref.
+/// `pinned` has the commits of the listing the path is from: they only choose the revision
+/// of repositories whose access is checked again here.
 async fn documents(
     s: &Shared,
     body: DocumentsBody,
     open: Option<&str>,
+    pinned: Option<&crate::docs::Revisions>,
 ) -> Result<Json<Value>, ApiError> {
+    const LIST_AGAIN: &str = "the listed repositories changed: show the documents again";
+    let mut revisions = crate::docs::Revisions::new();
     let patches;
     let api;
     let mut left_out = Vec::new();
@@ -236,11 +243,15 @@ async fn documents(
             (None, Some(branch)) => crate::docs::At::Branch(branch.to_owned()),
             (None, None) => crate::docs::At::Branch(repo.branch.clone()),
         };
+        let at = at
+            .pinned(&repo.slug, pinned)
+            .ok_or_else(|| bad_request(LIST_AGAIN))?;
         api = crate::tracker::GhApi::new(creds);
         let mut walk = crate::docs::Walk::default();
-        let (docs, label) = crate::docs::from_github(&api, &repo.slug, &at, &mut walk)
+        let (docs, label, commit) = crate::docs::from_github(&api, &repo.slug, &at, &mut walk)
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
+        revisions.extend(commit.map(|commit| (repo.slug.clone(), commit)));
         left_out.extend(walk.left_out(&repo.slug));
         (docs, repo.slug.clone(), label)
     } else if let Some(name) = &body.project {
@@ -263,10 +274,14 @@ async fn documents(
                 .find(|r| r.slug.eq_ignore_ascii_case(slug))
                 .map_or("HEAD", |r| r.branch.as_str());
             let at = crate::docs::At::Branch(branch.to_owned());
+            let Some(at) = at.pinned(slug, pinned) else {
+                continue;
+            };
             let mut walk = crate::docs::Walk::default();
             match crate::docs::from_github(&api, slug, &at, &mut walk).await {
-                Ok((docs, label)) => {
+                Ok((docs, label, commit)) => {
                     left_out.extend(walk.left_out(slug));
+                    revisions.extend(commit.map(|commit| (slug.clone(), commit)));
                     repos.push((slug.clone(), docs));
                     labels.push(label);
                 }
@@ -274,6 +289,9 @@ async fn documents(
             }
         }
         if repos.is_empty() {
+            if unread.is_empty() && pinned.is_some() {
+                return Err(bad_request(LIST_AGAIN));
+            }
             return Err(bad_request(unread.join("; ")));
         }
         let mut source = format!("project {name}: {}", labels.join(", "));
@@ -323,18 +341,20 @@ async fn documents(
     let review = docs.get(crate::docs_review::REVIEW);
     let has_review = review.is_some();
     let mut findings = Vec::new();
+    let mut findings_error = None;
     if let Some(doc) = review
         && !doc.too_large()
     {
-        let text = doc
-            .text()
-            .await
-            .map_err(|e| bad_request(format!("{e:#}")))?;
-        findings = crate::docs_review::parse(&text)
-            .findings
-            .iter()
-            .map(crate::docs_review::Finding::json)
-            .collect();
+        match doc.text().await {
+            Ok(text) => {
+                findings = crate::docs_review::parse(&text)
+                    .findings
+                    .iter()
+                    .map(crate::docs_review::Finding::json)
+                    .collect();
+            }
+            Err(e) => findings_error = Some(format!("{e:#}")),
+        }
     }
     let documents: Vec<_> = crate::docs::ordered(docs)
         .into_iter()
@@ -351,6 +371,7 @@ async fn documents(
         "left_out": left_out,
         "review": crate::docs_review::REVIEW,
         "findings": findings,
+        "findings_error": findings_error,
     });
     let site = crate::docs::site(&title, &answer);
     let cap = s
@@ -359,5 +380,6 @@ async fn documents(
         .ok_or_else(|| internal("the documents' page is missing"))?;
     answer["url"] = json!(format!("/preview/{cap}/"));
     answer["review"] = json!(has_review);
+    answer["revisions"] = json!(revisions);
     Ok(Json(answer))
 }

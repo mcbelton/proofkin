@@ -126,6 +126,7 @@ async function readerChannel() {
     url, source: "app at #12", total: 5450, limit_bytes: 2 ** 21,
     documents: Array.from({ length: 449 }, (_, i) => ({ path: `docs/${i}.md`, bytes: 20, too_large: false })),
     left_out: ["5,000 past the first 450 documents", "another"], review: true, findings: [],
+    revisions: { "octo/app": "1a2b3c4d5e6f" },
   };
   data.documents.push({ path: "review/ai-review.md", bytes: 3100000, too_large: true });
   const page = {
@@ -193,11 +194,13 @@ async function readerChannel() {
       assert.ok((await answer).error);
       port1.close();
     }
+    // Each open names the listing's commit, so a new commit doesn't mix with the list.
+    const { revisions } = data;
     assert.deepEqual(calls, [
       ["POST", "/api/documents", { repo: "app", pull: 12 }],
-      ["POST", "/api/documents/open", { repo: "app", pull: 12, path: "docs/0.md" }],
-      ["POST", "/api/documents/open", { repo: "app", pull: 12, path: "docs/1.md" }],
-      ["POST", "/api/documents/open", { repo: "app", pull: 12, path: "docs/448.md" }],
+      ["POST", "/api/documents/open", { repo: "app", pull: 12, path: "docs/0.md", revisions }],
+      ["POST", "/api/documents/open", { repo: "app", pull: 12, path: "docs/1.md", revisions }],
+      ["POST", "/api/documents/open", { repo: "app", pull: 12, path: "docs/448.md", revisions }],
     ]);
   } finally {
     channel?.close();

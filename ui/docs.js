@@ -169,7 +169,7 @@ const docsView = (() => {
         try {
           if (!allowed.has(path)) throw new Error("This document isn't available in this view.");
           const answer = await api("/api/documents/open", {
-            method: "POST", body: JSON.stringify({ ...body, path }),
+            method: "POST", body: JSON.stringify({ ...body, path, revisions: data.revisions }),
           });
           reply.postMessage(answer);
         } catch (err) {
@@ -243,6 +243,7 @@ const docsView = (() => {
     if (!any) {
       const large = res.documents.find((doc) => doc.path === reviewPath && doc.too_large);
       const text = large ? `${reviewPath} is too large to read its findings.`
+        : res.findings_error ? `Couldn't read the findings of ${reviewPath}: ${res.findings_error}`
         : `${reviewPath} has no findings: nothing to improve.`;
       list.replaceChildren(el("li", { class: "muted small", text }));
       return;
