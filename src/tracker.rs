@@ -183,6 +183,7 @@ use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;
 use pace::{HeldBack, Wait};
+pub(crate) use run::pulls_merged_by;
 use settings::OpenRuns;
 pub(crate) use settings::github_host;
 pub use settings::{ProjectRef, Slot, TrackerConfig, closing_lines, parse_project, valid_ref};

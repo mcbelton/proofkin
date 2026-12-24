@@ -7286,6 +7286,35 @@ fn a_pull_request_that_closes_mains_failing_issue_merges_through_the_hold() {
     );
 }
 
+/// Issue #3851: a plan that tracks its run on main's failing issue (`track: acme/app#3`) fixes
+/// main too, though its pull request's Closes doesn't name the issue: the boss merges it through
+/// the hold.
+#[test]
+fn a_pull_request_of_a_plan_that_tracks_mains_failing_issue_merges_through_the_hold() {
+    with_fake_gh(
+        "a_pull_request_of_a_plan_that_tracks_mains_failing_issue_merges_through_the_hold",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            main_failing(&profile, true);
+            let ctx = RunContext {
+                owner_profile: Some(profile.clone()),
+                run_id: Some("boss-merge-test".into()),
+                merge_checks: f.merge_checks,
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app comments=off update=off ci=off";
+            let plan = ["track: acme/app#3", "impl @worker:app Signed work", ship];
+            let run = f.run_merge_plan(&plan, ctx);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #1879: Merge anyway releases one pull request from the hold of a failing main: the
 /// boss merges #7, while #9, held too, keeps waiting in its place.
 #[test]

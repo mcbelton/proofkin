@@ -373,8 +373,13 @@ impl Intake<'_> {
             // other's take came first.
             Some(taken) if taken.acted_ms.is_some() => {
                 let plan = taken.plan.map_or_else(String::new, |plan| {
+                    let which = if plan.followed {
+                        "works on the issue"
+                    } else {
+                        "it started for the issue"
+                    };
                     format!(
-                        "; plan {}, which it started for the issue, goes on until you stop it",
+                        "; plan {}, which {which}, goes on until you stop it",
                         plan.plan
                     )
                 });

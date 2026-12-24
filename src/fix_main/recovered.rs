@@ -8,8 +8,9 @@
 //!
 //! "Newer" is by the branch's history, not by when a run ended: a re-run of a run on an older
 //! commit may end after the runs on the commits that came after it (#2610). Runs still in
-//! progress, or cancelled, say nothing of main. "The last pass" the boss names is the newest
-//! passing run of the workflow on the branch.
+//! progress, or cancelled, say nothing of main; but an issue that joined another's plan waits for
+//! the one that tries that plan's fix (see [`super::merged_fix`]). "The last pass" the boss names
+//! is the newest passing run of the workflow on the branch.
 
 use std::collections::BTreeMap;
 

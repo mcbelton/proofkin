@@ -224,13 +224,17 @@ impl Intake<'_> {
 
     /// Drafts and starts the urgent plan that reverts pull request `pull`, which broke main as
     /// open issue `number` of `repo` says, as its owner approved, while this agent still holds
-    /// the issue (see [`Intake::still_holds`]): a draft or start that fails is said once, and
-    /// tried again [`RETRY_MS`] later, but a failed read of who holds the issue fails the look,
-    /// and the next one tries again.
+    /// the issue (see [`Intake::still_holds`]) and it still asks for a plan (see
+    /// [`Intake::gone`]), each read again right before the start: a draft or start that fails is
+    /// said once, and tried again [`RETRY_MS`] later, but a failed read of the issue or of who
+    /// holds it fails the look, and the next one tries again.
     async fn start_revert(&mut self, repo: &str, number: u64, pull: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
         };
+        if self.stays_dropped(repo, number).await? {
+            return Ok(());
+        }
         if taken
             .problem
             .as_ref()
@@ -262,6 +266,9 @@ impl Intake<'_> {
         if !self.still_holds(repo, number).await? {
             return Ok(());
         }
+        if let Some(why) = self.gone(repo, number).await? {
+            return self.drop_plan(repo, number, "the revert's plan", why).await;
+        }
         let (plan, run) = match self.boss.start(text).await {
             Ok(started) => started,
             Err(e) => return self.failed(repo, number, "start the revert's plan", &e),
@@ -270,6 +277,7 @@ impl Intake<'_> {
             plan,
             run,
             priority: Priority::Urgent,
+            followed: false,
         };
         self.change(repo, number, |t| {
             if let Some(revert) = &mut t.revert {

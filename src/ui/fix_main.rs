@@ -78,15 +78,15 @@ impl Boss for Hands {
         running
             .into_iter()
             .map(|(plan, run, priority, written)| {
-                let issue = written.names_issues().then(|| {
+                let issues = written.names_issues().then(|| {
                     let repo = tracker::plans_repository(&profile, &written).ok().flatten();
-                    fix_main::plan_issue(&written, repo.as_deref())
+                    fix_main::plan_issues(&written, repo.as_deref())
                 });
                 LivePlan {
                     plan,
                     run,
                     priority,
-                    issue: issue.flatten(),
+                    issues: issues.unwrap_or_default(),
                 }
             })
             .collect()

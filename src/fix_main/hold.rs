@@ -2,7 +2,8 @@
 //! boss links, it merges no other pull request there ([`State::holds`]). That is one it took, or
 //! one it left to another agent of the owner once that agent found it real (#2435, see
 //! [`super::takers`]). A pull request whose Closes names one of those issues fixes main, and
-//! merges; one its owner released with Merge anyway merges too (kept with its plan run, see
+//! merges, as does one of a plan that tracks its run on such an issue (see [`tracked`]); one
+//! its owner released with Merge anyway merges too (kept with its plan run, see
 //! [`crate::plan::RunPauses::merge_anyway`]). The held ones keep their place in their merge
 //! queue, and go on in their order once the issue closes. A flaky issue holds nothing: the
 //! triage removed its `P0`. Nor does an urgent one, a person's that names no failed run on the
@@ -70,6 +71,19 @@ pub fn holding(profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> 
     State::load(profile).ok()?.holds(slug, closes)
 }
 
+/// The issue plan `plan` tracks its run on (`track: #N`), as `owner/repo#N`, if it names one:
+/// its pull requests fix it, though their Closes name the run's step issues instead (#3851).
+pub fn tracked(profile: &Profile, plan: &Plan) -> Option<String> {
+    let issue = plan.run_issue()?;
+    let repo = match issue.repo() {
+        Some(repo) => repo.to_owned(),
+        None => crate::tracker::plans_repository(profile, plan)
+            .ok()
+            .flatten()?,
+    };
+    Some(format!("{repo}#{}", issue.number()))
+}
+
 /// A line of the Health card about a repository's main (see [`health`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Health {
@@ -93,7 +107,7 @@ pub struct Health {
 /// each repository whose main is really failing, the issue that holds its merges, the plan that
 /// fixes it (that of another agent, for an issue left to it) and how many pull requests
 /// `held(repo, issue)` counts; then each flaky issue whose plan hasn't started yet, or waits or
-/// runs (its run among `live`).
+/// runs (its run among `live`), but one that closed before its plan started.
 pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize) -> Vec<Health> {
     let mut lines = Vec::new();
     for (repo, issues) in &state.repos {
@@ -139,7 +153,10 @@ pub fn health(state: &State, live: &[String], held: impl Fn(&str, u64) -> usize)
     }
     for (repo, issues) in &state.repos {
         for (issue, taken) in &issues.issues {
-            let running = taken.plan.as_ref().is_none_or(|p| live.contains(&p.run));
+            let running = match &taken.plan {
+                Some(plan) => live.contains(&plan.run),
+                None => !taken.dropped,
+            };
             if taken.verdict == Some(Verdict::Flaky) && running {
                 lines.push(Health {
                     repo: repo.clone(),
@@ -209,11 +226,14 @@ mod tests {
             cancelled: Vec::new(),
             only_cancelled: false,
             joined: None,
+            fix: None,
             plan: plan.map(|(plan, run)| PlanRef {
                 plan,
                 run: run.into(),
                 priority: Priority::Urgent,
+                followed: false,
             }),
+            dropped: false,
             problem: None,
             real_ms: None,
             revert: None,

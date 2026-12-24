@@ -1401,13 +1401,14 @@ impl Merges {
                 continue;
             }
             // While its repository's main is really failing, the boss merges no other pull
-            // request there (#1879): one whose Closes names the issue fixes main and goes on,
-            // as does one its owner released with Merge anyway. A held one keeps its place in
-            // its merge queue, and goes on in its turn once the issue closes.
+            // request there (#1879): one whose Closes names the issue, or whose plan tracks its
+            // run on it, fixes main and goes on, as does one its owner released with Merge
+            // anyway. A held one keeps its place in its merge queue, and goes on in its turn
+            // once the issue closes.
             let failing = profile
                 .as_ref()
                 .ok()
-                .and_then(|current| main_failing(current, ctx, &step.id, &pull.sent, ready));
+                .and_then(|current| main_failing(current, ctx, plan, &step.id, &pull.sent, ready));
             self.main_waiting |= failing.is_some();
             if pull.main_failing != failing {
                 pull.main_failing = failing;
@@ -1553,7 +1554,11 @@ impl Merges {
             let (step, ready) = (step.id.clone(), ready.clone());
             let (stopped, cancelled) = (pull.stopped.clone(), ctx.cancellation.clone());
             let (run, wait) = (ctx.run_id.clone(), ctx.merge_checks);
-            let released = ctx.pauses.merged_anyway(&step);
+            // An unreadable profile stops the merge as it starts (see [`try_merge`]).
+            let through = profile
+                .as_ref()
+                .map(|p| ThroughHold::of(p, ctx, plan, &step))
+                .unwrap_or_default();
             // The head is reserved once its CI passed, as the boss merges it (see [`Reserve`]).
             let mut reserve = Reserve {
                 journal: ctx.journal.clone(),
@@ -1590,7 +1595,7 @@ impl Merges {
                     labeled_waited,
                     strict,
                     turn,
-                    released,
+                    through,
                     stopped,
                     cancelled,
                     &mut reserve,
@@ -2397,12 +2402,40 @@ fn closes(sent: &SentStep) -> &[String] {
     }
 }
 
+/// What lets a step's pull request merge though its repository's main is failing (#1879, see
+/// [`crate::fix_main::hold`]), besides its Closes lines.
+#[derive(Default)]
+struct ThroughHold {
+    /// The issue whose hold its owner released it from (Merge anyway).
+    released: Option<u64>,
+    /// The issue its plan tracks its run on, as `owner/repo#N` (#3851).
+    tracked: Option<String>,
+}
+
+impl ThroughHold {
+    fn of(profile: &Profile, ctx: &RunContext, plan: &Plan, step: &str) -> Self {
+        Self {
+            released: ctx.pauses.merged_anyway(step),
+            tracked: crate::fix_main::hold::tracked(profile, plan),
+        }
+    }
+
+    /// The open `P0` issue that holds the merge of the pull request of `slug` that closes
+    /// `closes`: none when it closes the issue, its plan tracks its run on it, or its owner
+    /// released it from that issue's hold.
+    fn held_by(&self, profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> {
+        let fixes: Vec<String> = closes.iter().chain(&self.tracked).cloned().collect();
+        crate::fix_main::hold::holding(profile, slug, &fixes)
+            .filter(|issue| self.released != Some(*issue))
+    }
+}
+
 /// The open `P0` issue that holds the merge of step `step`'s ready pull request `ready` while
-/// its repository's main is failing (#1879, see [`crate::fix_main::hold`]): none when its
-/// Closes names the issue, or its owner released it from that issue's hold with Merge anyway.
+/// its repository's main is failing (#1879, see [`ThroughHold::held_by`]).
 fn main_failing(
     profile: &Profile,
     ctx: &RunContext,
+    plan: &Plan,
     step: &str,
     sent: &SentStep,
     ready: &ReadyPullRequest,
@@ -2412,8 +2445,7 @@ fn main_failing(
         url: ready.url.clone(),
     };
     let (_, slug) = pull.repository()?;
-    let issue = crate::fix_main::hold::holding(profile, &slug, closes(sent))?;
-    (ctx.pauses.merged_anyway(step) != Some(issue)).then_some(issue)
+    ThroughHold::of(profile, ctx, plan, step).held_by(profile, &slug, closes(sent))
 }
 
 /// The step's entry in its repository's merge queue, if its folder's agent names the
@@ -2804,7 +2836,7 @@ async fn try_merge(
     labeled_waited: bool,
     strict: bool,
     turn: Option<QueueTurn>,
-    released: Option<u64>,
+    through: ThroughHold,
     stopped: RunCancellation,
     cancelled: RunCancellation,
     reserve: &mut Reserve,
@@ -2823,7 +2855,7 @@ async fn try_merge(
         labeled_waited,
         strict,
         turn,
-        released,
+        through,
         stopped.clone(),
         cancelled.clone(),
         reserve,
@@ -2866,7 +2898,7 @@ async fn merge_ready(
     labeled_waited: bool,
     strict: bool,
     turn: Option<QueueTurn>,
-    released: Option<u64>,
+    through: ThroughHold,
     stopped: RunCancellation,
     cancelled: RunCancellation,
     reserve: &mut Reserve,
@@ -2942,7 +2974,7 @@ async fn merge_ready(
         cancelled: &cancelled,
         stopped: Some(&stopped),
         started,
-        released,
+        through,
         github_queue: Some(github_queue),
         turn,
     };
@@ -3236,8 +3268,8 @@ struct MergeFor<'a> {
     cancelled: &'a RunCancellation,
     stopped: Option<&'a RunCancellation>,
     started: SystemTime,
-    /// The issue of a failing main whose hold its owner released it from (Merge anyway).
-    released: Option<u64>,
+    /// What lets it merge though its repository's main is failing.
+    through: ThroughHold,
     /// Where its card says it is in GitHub's merge queue, if it has a card (#2496).
     github_queue: Option<GithubQueue>,
     /// Its turn in its repository's merge queue, if it took one (#3042).
@@ -3572,8 +3604,8 @@ impl MergeFor<'_> {
     /// holds it (#1879, see [`main_failing`]).
     fn held(&self) -> Result<bool> {
         let current = self.profile.reload()?;
-        let issue = crate::fix_main::hold::holding(&current, self.slug, &self.task.issues);
-        Ok(issue.is_some() && issue != self.released)
+        let held = (self.through).held_by(&current, self.slug, &self.task.issues);
+        Ok(held.is_some())
     }
 
     /// Reads the review threads of pull request `id` right before its merge (#3363): one with a
@@ -3808,7 +3840,7 @@ async fn record_batch_merge(
         cancelled: &cancelled,
         stopped: None,
         started: SystemTime::now(),
-        released: None,
+        through: ThroughHold::default(),
         github_queue: None,
         turn: None,
     };
@@ -4660,9 +4692,13 @@ pub(super) async fn watch_without_peer(
             let state = creds
                 .check_unattended(host, slug, pr, &git.branch, commit, &mut head_seen)
                 .await?;
-            // Held while its repository's main is failing (#1879), unless released.
-            let failing = crate::fix_main::hold::holding(&current, slug, &task.issues)
-                .filter(|issue| ctx.pauses.merged_anyway(&step.id) != Some(*issue));
+            // Held while its repository's main is failing (#1879), unless it fixes it or was
+            // released.
+            let failing = ThroughHold::of(&current, ctx, plan, &step.id).held_by(
+                &current,
+                slug,
+                &task.issues,
+            );
             Ok::<_, anyhow::Error>((
                 creds,
                 state,
@@ -4966,7 +5002,7 @@ pub(super) async fn watch_without_peer(
                         cancelled: &ctx.cancellation,
                         stopped: None,
                         started,
-                        released: ctx.pauses.merged_anyway(&step.id),
+                        through: ThroughHold::of(profile, ctx, plan, &step.id),
                         github_queue: None,
                         turn: strict.then(|| queue.turn()),
                     };

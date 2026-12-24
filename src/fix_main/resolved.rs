@@ -45,11 +45,7 @@ impl Intake<'_> {
     /// can't be closed: the next look tries again.
     pub(super) async fn resolve(&mut self, repo: &str, number: u64, taken: &Taken) -> Result<bool> {
         // A plan of it, or another on it, that still runs may still do its work.
-        let working = self.live.iter().any(|plan| {
-            plan.issue
-                .as_ref()
-                .is_some_and(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo))
-        });
+        let working = self.live.iter().any(|plan| plan.works_on(repo, number));
         if working || taken.plan.as_ref().is_some_and(|plan| self.live(&plan.run)) {
             return Ok(false);
         }
