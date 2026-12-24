@@ -1669,8 +1669,8 @@ request step of a running plan is about to take is asked only once the step has 
 
 When main breaks, a repository's workflows can open an issue labeled `P0`, as Proofkin's own
 do (*CI is failing on main*, *Windows CI is failing on main*, *UX check is failing on main*,
-#1877), and close it once main passes. With **Fix main first** (#1879), the boss takes these
-issues as urgent work, ahead of feature work: it tells a flaky test from a real break, starts
+*Whole-page clock check is failing on main*, #1877), and close it once main passes. With
+**Fix main first** (#1879), the boss takes these issues as urgent work, ahead of feature work: it tells a flaky test from a real break, starts
 the plan that fixes it, and holds other merges until main passes. The details:
 [Fix main first](fix-main-first.md).
 
