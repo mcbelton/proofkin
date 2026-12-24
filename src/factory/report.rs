@@ -1071,13 +1071,14 @@ pub(crate) mod tests {
         fail1: &[(&str, u32)],
         secs: [f64; 2],
     ) {
+        let finished = timestamp(Utc::now());
         for run in &mut e.runs {
             let failing = if run.candidate == 0 { fail0 } else { fail1 };
             run.state = RunState::Done;
             run.passed = !failing.contains(&(run.case.as_str(), run.repetition));
             run.secs = secs[run.candidate];
             run.attempts = 1;
-            run.finished = Some("2026-11-24T09:20:00Z".into());
+            run.finished = Some(finished.clone());
         }
     }
 
@@ -1226,19 +1227,21 @@ pub(crate) mod tests {
         let kept: Evaluation = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         kept.verify().unwrap();
 
-        // Outputs go after 30 days; it still verifies.
+        // Measure the 30-day boundary from the stored finish time, rounded to seconds.
         let mut old = kept.clone();
-        let later = DateTime::parse_from_rfc3339("2026-12-30T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        assert!(old.prune_outputs(later));
+        assert!(!old.prune_outputs(Utc::now()));
+        let finished: DateTime<Utc> = old.runs[0].finished.as_deref().unwrap().parse().unwrap();
+        let cutoff = finished + chrono::Duration::days(30);
+        assert!(!old.prune_outputs(cutoff));
+        assert!(old.prune_outputs(cutoff + chrono::Duration::seconds(1)));
         assert!(
             old.runs
                 .iter()
                 .all(|r| r.output.is_none() && !r.output_sha256.is_empty())
         );
         old.verify().unwrap();
-        assert!(!old.clone().prune_outputs(later), "nothing left to drop");
+        let later = finished + chrono::Duration::days(60);
+        assert!(!old.prune_outputs(later), "nothing left to drop");
 
         // A changed byte anywhere fails it.
         let mut output = kept.clone();
