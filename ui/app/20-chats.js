@@ -2,6 +2,9 @@
 const chat = {
   active: "all", selected: new Set(), history: new Map(), drafts: new Map(), unread: new Set(),
   ask: null, quotes: [], quoteDraft: "", lookup: null, lookupTexts: new Map(),
+  // The quotes each text of the draft had, by that text, so undo and redo bring them back with it;
+  // and the drafts with quotes left in other Ask conversations, by the conversation's id.
+  quoteStates: new Map(), quotedDrafts: new Map(),
   m365: { account: null, agents: [] },
   // Ask an agent's conversation (#1744): kept conversation `id`, as the agent answers with it
   // (`conversation`, with the pages of its messages read so far), or a new one (both null); its
@@ -166,9 +169,50 @@ async function loadChatWorkiqAgents() {
   if (!authLost && chat.m365 === list && state.mode === "chat" && chat.active === "ask") renderChatAsk();
 }
 
+/** Shows `thread` in Ask an agent. A quote belongs to its conversation, so a draft with one waits
+ * there; any other draft stays in the box. */
+function switchAskThread(thread) {
+  const input = $("#chat-input");
+  const open = chat.active === "ask";
+  let draft = open ? input.value : chat.drafts.get("ask") ?? "";
+  if (open) chatQuestionQuotes(input);
+  const left = draft;
+  if (chat.quotes?.length) {
+    chat.quotedDrafts.set(chat.thread.id, { draft, quotes: chat.quotes, states: chat.quoteStates });
+    draft = "";
+    $("#chat-error").textContent = "";
+  }
+  chat.quotes = [];
+  chat.quoteStates = new Map();
+  chat.thread = thread;
+  const kept = chat.quotedDrafts?.get(thread.id);
+  if (kept) {
+    chat.quotedDrafts.delete(thread.id);
+    // What was typed meanwhile goes after it, so the quotes keep their places.
+    draft = draft.trim() ? `${kept.draft}${kept.draft.endsWith("\n\n") ? "" : "\n\n"}${draft}` : kept.draft;
+    chat.quotes = kept.quotes;
+    chat.quoteStates = kept.states;
+  }
+  chat.quoteDraft = chat.quotes.length ? draft : "";
+  if (draft === left) return;
+  if (open) {
+    input.value = draft;
+    sizeChatQuestion(input);
+  } else if (draft) chat.drafts.set("ask", draft);
+  else chat.drafts.delete("ask");
+}
+
+/** Clears the box once its question `text`, asked in `thread`, was taken. With a quote, it waits
+ * in its conversation when another was opened meanwhile. */
+function clearSentQuestion(input, thread, text) {
+  const kept = chat.quotedDrafts.get(thread.id);
+  if (chat.thread.id !== thread.id && kept?.draft.trim() === text) chat.quotedDrafts.delete(thread.id);
+  else input.value = "";
+}
+
 /** Starts a new Ask an agent conversation: the one that was open stays kept, in the list. */
 function resetAskConversation() {
-  chat.thread = { id: null, conversation: null, turns: [] };
+  switchAskThread({ id: null, conversation: null, turns: [] });
   renderAskConversation();
 }
 
@@ -308,7 +352,7 @@ async function chatReloadThread() {
  * when it can answer now. */
 async function chatOpenAsk(id) {
   if (chat.thread.id !== id) {
-    chat.thread = { id, conversation: null, turns: [] };
+    switchAskThread({ id, conversation: null, turns: [] });
     renderAskConversation();
   }
   if (chat.active === "ask") updateChatAudience();
@@ -556,6 +600,23 @@ function chatQuoteAt(text, block) {
   return `\n\n${text}\n\n`.indexOf(`\n\n${block}\n\n`);
 }
 
+/** Remembers the quotes of the draft as it is now, for undo and redo. */
+function rememberChatQuotes() {
+  const { quoteStates: states, quoteDraft: draft } = chat;
+  states.delete(draft);
+  states.set(draft, chat.quotes.map((quote) => ({ ...quote })));
+  if (states.size > 200) states.delete(states.keys().next().value);
+}
+
+/** Undo or redo brought back a text of the draft: its quotes come back with it. */
+function restoreChatQuotes(input) {
+  const quotes = chat.quoteStates.get(input.value);
+  if (!quotes) return false;
+  chat.quotes = quotes.map((quote) => ({ ...quote }));
+  chat.quoteDraft = input.value;
+  return true;
+}
+
 /** Track the inserted ranges, not just exact text: fixing a space or trimming a passage
  * doesn't make the rest public. Replacing a whole range forgets it, even on a later paste. */
 function chatQuestionQuotes(input) {
@@ -571,22 +632,46 @@ function chatQuestionQuotes(input) {
   while (from < limit && before[from] === after[from]) from++;
   let end = before.length;
   while (end > from && end + shift > from && before[end - 1] === after[end + shift - 1]) end--;
+  // Only what replaced a passage can still hold it, never the same words elsewhere.
+  const typed = after.slice(from, end + shift);
   chat.quotes = chat.quotes.filter((quote) => {
     const stop = quote.start + quote.block.length;
     if (end <= quote.start) quote.start += shift;
     else if (from < stop) {
+      const head = from < quote.start;
+      const tail = end > stop;
+      // Bold or italic around a selection keeps its words: find them inside the marks.
+      const raw = before.slice(Math.max(from, quote.start), Math.min(end, stop));
+      const replaced = typed.includes(raw) ? raw : raw.replace(/^\*+|\*+$/g, "");
+      const words = replaced.match(/[\p{L}\p{N}]+/gu) ?? [];
       if (from <= quote.start && end >= stop) {
-        quote.start = after.indexOf(quote.block);
-        return quote.start >= 0;
+        const at = words.length ? typed.indexOf(replaced) : -1;
+        if (at < 0) return false;
+        quote.start = from + at;
+        quote.block = replaced;
+        return true;
       }
-      if (from < quote.start) quote.start = end + shift;
-      const until = end > stop ? from : stop + shift;
+      let until = tail ? from : stop + shift;
+      if (head) quote.start = end + shift;
+      if ((head || tail) && words.length) {
+        const at = head ? typed.lastIndexOf(replaced) : typed.indexOf(replaced);
+        if (at >= 0) {
+          if (head) quote.start = from + at;
+          else until = from + at + replaced.length;
+        } else if (words.some((word) => word.length > 2 && typed.includes(word))) {
+          // Some of it is left, but where it ends isn't known: count all of it as quoted.
+          if (head) quote.start = from;
+          else until = end + shift;
+          quote.uncertain = true;
+        }
+      }
       quote.block = after.slice(quote.start, until);
       if (!quote.block.replace(/^>\s?/gm, "").trim()) return false;
     }
     return true;
   });
   chat.quoteDraft = chat.quotes.length ? after : "";
+  if (chat.quotes.length) rememberChatQuotes();
   return chat.quotes;
 }
 
@@ -603,17 +688,25 @@ function quoteInQuestion(turn, answer) {
     && input.selectionStart === input.selectionEnd
     && input.value.slice(0, input.selectionStart).endsWith(`${last}\n\n`);
   const quote = selected ? questionQuote(selected) : repeat ? last : questionQuote(turn.task.output);
+  const same = quotes.filter((q) => q.block === quote);
+  const existing = same.find((q) => q.message === turn.answer);
+  const at = existing?.start ?? same[0]?.start ?? chatQuoteAt(input.value, quote);
+  // One passage has one source: the same words from another answer would add a second, unseen.
+  if (!existing && at >= 0 && quotes.some((q) => q.message !== turn.answer
+      && at < q.start + q.block.length && q.start < at + quote.length)) {
+    $("#chat-error").textContent = "Your question already quotes these words from another answer. Remove that quote to quote this one.";
+    return;
+  }
   turn.selectedQuote = selected || repeat ? quote : null;
-  const existing = quotes.find((q) => q.block === quote);
-  const at = existing?.start ?? chatQuoteAt(input.value, quote);
   if (at < 0) {
     const typed = input.value.trimEnd();
     input.value = `${typed ? `${typed}\n\n` : ""}${quote}\n\n`;
   }
-  if (!quotes.some((q) => q.start === at && q.message === turn.answer && q.block === quote)) {
+  if (!existing) {
     const start = at < 0 ? input.value.length - quote.length - 2 : at;
     chat.quotes.push({ start, block: quote, message: turn.answer, labels: turn.labels ?? [], m365: chatTurnHoldsM365(turn) });
     chat.quoteDraft = input.value;
+    rememberChatQuotes();
     $("#chat-error").textContent = "";
   }
   const end = at < 0 ? input.value.length : at + quote.length;
@@ -639,6 +732,11 @@ function offerWithoutQuote(err, quotes, thread, responder) {
   const current = () => !authLost && state.mode === "chat" && chat.active === "ask" && chat.thread === thread
     && $("#chat-responder").value === responder;
   if (!current()) return;
+  // An edit left it unclear where a quote ends: only the owner can tell what of it to remove.
+  if (quotes.some((quote) => quote.uncertain)) {
+    error.textContent = `${err.message} Remove the quote from your question to send the rest.`;
+    return;
+  }
   let draft = before;
   for (const { start, block } of [...quotes].sort((a, b) => b.start - a.start)) {
     draft = draft.slice(0, start) + draft.slice(start + block.length).replace(/^\n{1,2}/, "");
@@ -1040,10 +1138,11 @@ function chatAskAudience({ targets, chosen, key, m365, pick, archived, source })
   return "Choose one responder. The question is not sent to your chat conversations.";
 }
 
-function updateChatQuestion(typing = false) {
+function updateChatQuestion(typing = false, edit = "") {
   const input = $("#chat-input");
-  if (typing && chat.quotes?.length) {
-    const count = chat.quotes.length;
+  const undone = /^history(Undo|Redo)$/.test(edit) && restoreChatQuotes(input);
+  if (typing && (undone || chat.quotes?.length)) {
+    const count = undone ? -1 : chat.quotes.length;
     $("#chat-error").textContent = "";
     if (chatQuestionQuotes(input).length !== count) {
       sizeChatQuestion(input);
@@ -1519,7 +1618,7 @@ function chatOpenAnswering() {
   if (chat.thread.id !== null || chat.thread.turns.length) return;
   const answering = chatList.conversations.find((c) => c.with?.kind === "ask" && c.answering);
   if (!answering) return;
-  chat.thread = { id: answering.id, conversation: null, turns: [] };
+  switchAskThread({ id: answering.id, conversation: null, turns: [] });
   chatReloadThread();
 }
 
@@ -1733,7 +1832,7 @@ function chatReopen(view) {
     updateChatAudience();
     return;
   }
-  chat.thread = { id: view.id, conversation: null, turns: [] };
+  switchAskThread({ id: view.id, conversation: null, turns: [] });
   askThreadFrom(chat.thread, view);
   if (chat.active === "ask") updateChatAudience();
   else chooseChat("ask");
@@ -1873,6 +1972,7 @@ async function chatDelete(id) {
   }
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
+  dropDeletedDrafts(chatList.undo);
   const undo = { ids: [id], title, ms: deleted.undo_ms ?? CHAT_UNDO_MS, wasOpen, undoing: false, error: "" };
   undo.timer = setTimeout(() => chatUndoGone(undo), undo.ms);
   chatList.undo = undo;
@@ -1882,9 +1982,15 @@ async function chatDelete(id) {
   chatFocus("undo");
 }
 
+/** The quoted drafts waiting in deleted conversations go once `undo` can't bring those back. */
+function dropDeletedDrafts(undo) {
+  for (const id of undo?.ids ?? []) chat.quotedDrafts.delete(id);
+}
+
 /** Deletion `undo` can't be undone any more: its Undo goes. */
 function chatUndoGone(undo) {
   if (chatList.undo !== undo) return;
+  dropDeletedDrafts(undo);
   const had = $("#chat-undo").contains(document.activeElement);
   chatList.undo = null;
   renderChatList();
@@ -2183,6 +2289,7 @@ function chatRetentionDeleted(ids) {
   for (const id of ids) chatForget(id);
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
+  dropDeletedDrafts(chatList.undo);
   const undo = {
     ids, title: null, ms: chatList.kept?.undo_ms ?? CHAT_UNDO_MS, wasOpen: ids.includes(open) ? open : null,
     undoing: false, error: "",
@@ -2208,6 +2315,8 @@ function chatRetentionDeleted(ids) {
 function forgetChatList() {
   chat.quotes = [];
   chat.quoteDraft = "";
+  chat.quoteStates.clear();
+  chat.quotedDrafts.clear();
   clearTimeout(chatList.undo?.timer);
   chatList.undo?.offer?.end();
   clearTimeout(chatList.searchTimer);

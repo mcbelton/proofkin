@@ -200,7 +200,7 @@ sandbox.initChatList();
 // app.js's own wiring of the conversation picker and the responder (checked against init below).
 $("#chat-conversation").addEventListener("change", (change) => sandbox.chooseChat(change.target.value));
 $("#chat-responder").addEventListener("change", () => sandbox.updateChatAudience());
-$("#chat-input").addEventListener("input", () => sandbox.updateChatQuestion(true));
+$("#chat-input").addEventListener("input", (edit) => sandbox.updateChatQuestion(true, edit.inputType));
 sandbox.updateComposer();
 
 const tick = async () => {
@@ -926,6 +926,7 @@ async function followUpCases() {
 
   await quoteCases();
   await quotePolicyCases(builder);
+  await quoteTrackingCases();
 
   // A peer that answered nothing here, where other responders did: the question alone.
   await fire(row("c8").querySelector(".chat-item-open"), "click");
@@ -1210,6 +1211,130 @@ async function quotePolicyCases(builder) {
   await pasted;
   assert.equal(asked().at(-1).prompt, copied.trim());
   assert.ok(!("quote" in asked().at(-1)));
+  routes = {};
+}
+
+/** The quote's source follows its words through edits, undo and other conversations. */
+async function quoteTrackingCases() {
+  const input = $("#chat-input");
+  const error = $("#chat-error");
+  const refused = () => ({ status: 400, body: { error: "Refused.", code: "quote_withheld" } });
+  const first = "> The mail asks for a sync on Friday.";
+  const whole = `${first}\n>\n> Sunrise wants a reply.`;
+  const edit = async (value, caret = value.length, inputType = "insertText") => {
+    input.value = value;
+    input.setSelectionRange(caret, caret);
+    await fire(input, "input", { inputType });
+  };
+  const quote = async (id, part = null) => {
+    // Away from the last quote's end, where Quote in question would only return to it.
+    input.setSelectionRange(0, 0);
+    const line = $(`#ask-turn-${id} .result .md p`).childNodes[0];
+    document.getSelection = () => part && { anchorNode: line, focusNode: line, toString: () => part };
+    await fire($(`#ask-quote-${id}`), "click");
+    delete document.getSelection;
+  };
+  const sources = () => Array.from(P.chat.quotes ?? [], (q) => [q.block, q.message]);
+  $("#chat-responder").value = "local:copilot";
+  await fire($("#chat-responder"), "change");
+  await edit("");
+
+  // Undo brings the source back with the words, redo takes it away; a paste brings only words.
+  await quote(41);
+  const quoted = input.value;
+  await edit("", 0, "deleteContentBackward");
+  assert.deepEqual(sources(), []);
+  await edit(quoted, quoted.length, "historyUndo");
+  assert.deepEqual(sources(), [[whole, mid(41)]]);
+  assert.match(audience(), /This agent gets it/);
+  await edit("", 0, "historyRedo");
+  assert.deepEqual(sources(), []);
+  await edit(quoted, quoted.length, "insertFromPaste");
+  assert.deepEqual(sources(), []);
+  await edit("");
+
+  // A deleted quote doesn't move to the same words inside another one.
+  await quote(41, "The mail");
+  await quote(41);
+  assert.equal(input.value, `> The mail\n\n${whole}\n\n`);
+  await edit(`${whole}\n\n`, 0, "deleteContentBackward");
+  assert.deepEqual(sources(), [[whole, mid(41)]]);
+  await edit("");
+
+  // Bold across the draft and the quote's first line: that line stays part of the quote.
+  await edit("Reply to this");
+  await quote(41);
+  await edit(`**Reply to this\n\n${first}**\n>\n> Sunrise wants a reply.\n\n`);
+  assert.ok(P.chat.quotes[0].block.startsWith(first));
+  routes = { "POST /api/chat/ask": refused };
+  await sandbox.submitComposer();
+  routes["POST /api/chat/ask"] = ({ body }) => ({ body: {
+    id: 46, status: "running", prompt: body.prompt, target: body.target, started_ms: 2045, conversation: "c7",
+  } });
+  await fire(error.querySelector("button"), "click");
+  await tick();
+  assert.equal(asked().at(-1).prompt, "**Reply to this");
+  assert.ok(!("quote" in asked().at(-1)));
+
+  // Reworded across that edge, where it ends isn't known: only the owner can take it out.
+  await edit("Reply to this");
+  await quote(41);
+  await edit("Reply: a sync, Friday\n>\n> Sunrise wants a reply.\n\n");
+  routes["POST /api/chat/ask"] = refused;
+  await sandbox.submitComposer();
+  assert.deepEqual(asked().at(-1).quote, { message: mid(41) });
+  assert.equal(error.textContent, "Refused. Remove the quote from your question to send the rest.");
+  assert.equal(error.querySelector("button"), null);
+  await edit("");
+
+  // The same words from another answer: refused, with one source kept and Send still on.
+  await quote(41, "Friday");
+  const draft = input.value;
+  await quote(42, "Friday");
+  assert.equal(input.value, draft);
+  assert.deepEqual(sources(), [["> Friday", mid(41)]]);
+  assert.match(error.textContent, /already quotes these words from another answer/);
+  assert.ok(!$("#send-btn").disabled);
+
+  // A draft with a quote waits in its conversation; what is typed elsewhere goes after it.
+  await fire(row("c8").querySelector(".chat-item-open"), "click");
+  await tick();
+  assert.equal(input.value, "");
+  assert.deepEqual(sources(), []);
+  assert.equal(P.chat.quotedDrafts.size, 1);
+  await edit("Which one?");
+  await fire(row("c7").querySelector(".chat-item-open"), "click");
+  await tick();
+  assert.equal(input.value, `${draft}Which one?`);
+  assert.deepEqual(sources(), [["> Friday", mid(41)]]);
+
+  // Left for the public chat first, it waits all the same.
+  sandbox.chooseChat("all");
+  await sandbox.chatOpenAsk("c8");
+  await tick();
+  assert.equal(input.value, "");
+  await sandbox.chatOpenAsk("c7");
+  await tick();
+  assert.equal(input.value, `${draft}Which one?`);
+
+  // Sent while another conversation is opened: it isn't there again on the way back.
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  routes["POST /api/chat/ask"] = ({ body }) => ({ body: {
+    id: 47, status: "running", prompt: body.prompt, target: body.target, started_ms: 2046, conversation: "c7",
+  } });
+  // Reopened, it asks the peer that answered last, which would ask to confirm the quote first.
+  $("#chat-responder").value = "local:copilot";
+  await fire($("#chat-responder"), "change");
+  const sending = sandbox.submitComposer();
+  const opening = sandbox.chatOpenAsk("c8");
+  open();
+  await Promise.all([sending, opening]);
+  gate = Promise.resolve();
+  await sandbox.chatOpenAsk("c7");
+  await tick();
+  assert.equal(input.value, "");
+  assert.deepEqual(sources(), []);
   routes = {};
 }
 

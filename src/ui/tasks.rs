@@ -338,7 +338,7 @@ pub(super) fn start_task_with(
     // aren't company-managed, as it does a plan step's (#2311), and moves it to none of them.
     let labels = crate::attachments::labels(&attached);
     match &asked {
-        Some(ask) => task.m365.clone_from(&ask.quote_labels),
+        Some(ask) => task.m365 = ask.labels(),
         None => task.m365.clone_from(&labels),
     }
     enum Route {

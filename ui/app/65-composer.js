@@ -409,6 +409,7 @@ async function submitComposer(e) {
     return;
   }
   let refused = false;
+  let askedIn = null;
   // The plan it starts, as the agent answered (Run plan in the plan editor shows it in Tasks).
   let started = null;
   composerBusy = true;
@@ -419,6 +420,7 @@ async function submitComposer(e) {
       if (audience === "ask") {
         const { target, provider } = chosen;
         const thread = chat.thread;
+        askedIn = thread;
         const responder = $("#chat-responder").value;
         if (chatQuoteNeedsConfirmation(chosen, quote)) {
           const agreed = await confirmDialog({
@@ -459,7 +461,8 @@ async function submitComposer(e) {
           const sent = chatSentAlready(err);
           if (!sent) throw err;
           // Sent already, by a retry or another tab: it shows once, where the agent kept it.
-          input.value = "";
+          if (quote) clearSentQuestion(input, thread, text);
+          else input.value = "";
           imageBox?.sent();
           chatAskedAlready(thread, sent);
           return;
@@ -531,7 +534,8 @@ async function submitComposer(e) {
         ? `Task #${task.id} started on ${task.target}; it is proven only if ${checks.join(", ")} pass${checks.length === 1 ? "es" : ""}`
         : `Task #${task.id} started on ${task.target}`);
     }
-    input.value = "";
+    if (quote) clearSentQuestion(input, askedIn, text);
+    else input.value = "";
     imageBox?.sent();
   } catch (err) {
     // Images the agent refused: the box says so in its words, with Send without images.

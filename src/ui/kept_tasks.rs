@@ -456,6 +456,7 @@ mod tests {
             effort: Some("high".into()),
             repeats: Some(3),
             quote_labels: Vec::new(),
+            context_labels: Vec::new(),
         };
         let mut task = super::super::tasks::standalone_task(
             7,

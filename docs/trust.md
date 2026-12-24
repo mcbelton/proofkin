@@ -593,11 +593,12 @@ follow-up's turns, but only if the label policy allows it
   Work IQ gave for another account. The chat memory light model, if set,
   must allow the labels too. Otherwise nothing is sent: the page says why and lets you send
   without the quote. A protected question skips shared-notes lookup.
-- **The labels stay with the turn.** The saved question and answer keep them. On later
+- **The labels stay with the turn.** The saved question and answer keep them, and so does an
+  answer to a later follow-up that could draw on either. On later
   follow-ups, the agent checks the peer's grant again before including protected turns in
   context or recall. See [Quotes in a question](chat-context.md#quotes-in-a-question).
 - **Typed or pasted quotes carry no labels.** Only a quote made by Quote in question, still in
-  the box with its meaning unchanged, is tied to a message. Text you type or paste is plain
+  the box or brought back there by undo, is tied to a message. Text you type or paste is plain
   question text, and the policy can't tell what it came from.
 
 ## Showing and posting

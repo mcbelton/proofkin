@@ -1633,8 +1633,11 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
     - **A quote keeps where it came from.** Made this way, it remembers which message it came
       from and that message's sensitivity labels, or that it came from Microsoft 365 without
       label information. Editing around the quote or trimming part of it keeps its source;
-      removing it forgets the source. Text you type or paste by hand has none. You can quote
-      several parts of one answer per question, not parts of different answers.
+      removing it forgets the source, and undo brings both back. Text you type or paste by hand
+      has none. You can quote several parts of one answer per question, not parts of different
+      answers; words already quoted from one answer aren't quoted again from another.
+    - **A quote stays in its conversation.** Open another one, and a draft with a quote waits
+      where you left it, for when you come back. A draft without one stays in the box.
     - **The line under the box** names the responder and the Microsoft 365 content, for
       example "Your question quotes Microsoft 365 content labeled Confidential: boss-eval
       gets it if allowed." Sending it to another person's peer asks once for confirmation,
@@ -1647,8 +1650,10 @@ Microsoft 365 Copilot, a Work IQ agent, or a digital worker marked
       [A quote in a question](trust.md#a-quote-in-a-question) describes who can get it.
     - **Refusals send nothing.** The reason appears under the box. **Send without the quote**
       removes it and sends the rest of your question; if nothing else is in the box,
-      **Remove the quote** just clears it. If an accepted question carrying a Microsoft 365
-      quote fails or is stopped, quote the answer again instead of using **Try again**.
+      **Remove the quote** just clears it. When your edits leave it unclear where the quote
+      ends, there is no button: remove the quote yourself. If an accepted question carrying a
+      Microsoft 365 quote fails or is stopped, quote the answer again instead of using
+      **Try again**, which a question without a quote keeps.
   - **Follow-ups may carry this conversation's turns with it**, in a peer's **Change…** on the
     allowlist (`follow_ups` in `PUT /api/trust/{id}`), is on by default for every peer, your
     own and another person's alike. Turned off, that peer gets only your question, also after
@@ -1698,7 +1703,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | --- | --- |
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
-| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](work-iq.md#next-steps-from-an-answer), which has their routes). |
+| `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `context_labels` (a question's, of the earlier turns it was asked with), `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](work-iq.md#next-steps-from-an-answer), which has their routes). |
 | `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld` (see [Receipts](chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |

@@ -310,7 +310,10 @@ pub(super) struct Ask<'a> {
     /// The text of the documents, topics and links attached to it (#1840), kept beside its
     /// images.
     pub(super) attached: &'a [crate::attachments::AttachedText],
+    /// The labels of the answer it quotes.
     pub(super) quote_labels: &'a [String],
+    /// The labels of the earlier turns it is asked with.
+    pub(super) context_labels: &'a [String],
     /// Its answer may hold Microsoft 365 content.
     pub(super) m365: bool,
     /// The id its answer is kept with (see [`chats::new_message_id`]), made as it is asked so
@@ -350,7 +353,8 @@ pub(super) fn keep_question(
         };
         let question = Message::question(ask.question, ask.task, at)
             .with_id(ask.id)
-            .with_quote_labels(ask.quote_labels);
+            .with_quote_labels(ask.quote_labels)
+            .with_context_labels(ask.context_labels);
         let asked = store
             .ask_with(&id, with, question, ask.images, ask.attached, busy)?
             .context("the conversation is no longer at hand")?;
@@ -474,7 +478,7 @@ fn ending(target: &str, task: u64, view: &TaskView, m365: bool, at: u64) -> Mess
                 None => answer.holding_m365(m365),
             };
             match &view.chat {
-                Some(ask) => answer.with_quote_labels(&ask.quote_labels),
+                Some(ask) => answer.with_quote_labels(&ask.labels()),
                 None => answer,
             }
         }

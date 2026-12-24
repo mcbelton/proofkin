@@ -41,7 +41,11 @@ before recall or dispatch, with HTTP 400, `code: "quote_withheld"` and an `error
 the recipient and labels. To ask without the quote, remove both its text and `quote`.
 An accepted question keeps the labels, as does its answer. No words from that question
 go to shared-notes lookup. Text typed or pasted by hand has no quote metadata.
-Later follow-ups carry the labels of protected questions available in their context.
+Later follow-ups carry the labels of protected turns available in their context: a
+question's quote and, except for a peer's own answers, an answer's content. The follow-up
+keeps them as `context_labels`, apart from `labels`, since its own text quotes nothing;
+its answer keeps them as `labels`, so quoting that answer is checked too. A peer's answer
+after one that holds content without label information counts as holding some itself.
 If the peer no longer qualifies for those labels, the protected turns are left out of
 the pack, working memory excerpts and recall tool, even though the peer answered them.
 
