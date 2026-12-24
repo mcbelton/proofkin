@@ -17,7 +17,9 @@ use super::maintenance::KeptRound;
 use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
 use crate::github::jobs::HeadJobs;
-use crate::github::{GithubCredentials, Repeat, Repo, gh_program, retry_transient};
+use crate::github::{
+    GithubCredentials, RAW_API, RawApi, Repeat, Repo, gh_program, retry_transient,
+};
 use crate::llm::Access;
 use crate::llm::policy::{TEMP_DIR, temp_folder};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -1223,10 +1225,23 @@ async fn run_status(creds: &GithubCredentials, target: &str, run: &str) -> Optio
 /// doesn't give it yet, or gives it empty.
 async fn own_job_log(creds: &GithubCredentials, slug: &str, job: &str) -> Option<String> {
     let endpoint = format!("repos/{slug}/actions/jobs/{job}/logs");
-    let args = ["api", &endpoint, "--hostname", creds.host.as_str()];
-    let out = gh_output(creds, &args, "the failed job's own log request")
-        .await
-        .ok()?;
+    own_job_log_with(&RAW_API, &creds.host, &endpoint, |args| async move {
+        gh_output(creds, &args, "the failed job's own log request").await
+    })
+    .await
+}
+
+async fn own_job_log_with<'a, Fut>(
+    api: &RawApi,
+    host: &'a str,
+    endpoint: &'a str,
+    run: impl FnMut(Vec<&'a str>) -> Fut,
+) -> Option<String>
+where
+    Fut: Future<Output = Result<std::process::Output>>,
+{
+    let args = ["api", endpoint, "--hostname", host];
+    let out = api.read(&args, run).await.ok()?;
     out.status
         .success()
         .then(|| own_log_text(&out.stdout))
@@ -1237,8 +1252,8 @@ async fn own_job_log(creds: &GithubCredentials, slug: &str, job: &str) -> Option
 /// reason a round's progress gives for a failure of GitHub's ([`github_failure`]); none when
 /// it is empty.
 fn own_log_text(stdout: &[u8]) -> Option<String> {
-    let log = String::from_utf8_lossy(stdout);
-    (!log.trim().is_empty()).then(|| crate::redact::redact(&log).0)
+    let log = excerpt::redacted_log(&String::from_utf8_lossy(stdout));
+    (!log.trim().is_empty()).then_some(log)
 }
 
 /// The failed steps' log of job `job` of repository `target` (`host/owner/name`), of a run that
@@ -2560,6 +2575,93 @@ End your answer with one line: Reason: <what failed and what you changed, in one
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ESCAPES: &str = "--allow-escape-sequences";
+    const JOB_LOG: &str = "repos/acme/app/actions/jobs/7/logs";
+    const OWN_LOG: &str = "\x1b[36;1mset -o pipefail\x1b[0m\ntest serves_pages ... FAILED\n";
+    const PLAIN_LOG: &str = "set -o pipefail\ntest serves_pages ... FAILED\n";
+
+    fn gh_answer(
+        code: u8,
+        stdout: &str,
+        stderr: &str,
+    ) -> std::future::Ready<Result<std::process::Output>> {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        #[cfg(unix)]
+        let code = i32::from(code) << 8;
+        #[cfg(windows)]
+        let code = u32::from(code);
+        std::future::ready(Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_colored_job_log_reaches_the_round_while_the_run_continues() {
+        let api = RawApi::default();
+        let log = own_job_log_with(&api, "github.com", JOB_LOG, |args| {
+            if !args.contains(&ESCAPES) {
+                return gh_answer(1, "", "the response contains terminal escape sequences");
+            }
+            gh_answer(0, OWN_LOG, "")
+        })
+        .await;
+        assert_eq!(log.as_deref(), Some(PLAIN_LOG));
+        assert_eq!(
+            waiting::while_running("test", "in_progress", log.as_deref(), false, Duration::ZERO),
+            waiting::WhileRunning::ReadNow
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_gh_retries_the_job_log_without_the_flag_and_remembers() {
+        let api = RawApi::default();
+        let mut calls = Vec::new();
+        for job in [JOB_LOG, "repos/acme/app/actions/jobs/8/logs"] {
+            let log = own_job_log_with(&api, "github.com", job, |args| {
+                let flagged = args.contains(&ESCAPES);
+                calls.push(flagged);
+                if flagged {
+                    let error = "unknown flag: --allow-escape-sequences\n\nUsage: gh api";
+                    return gh_answer(1, "", error);
+                }
+                assert_eq!(args, ["api", job, "--hostname", "github.com"]);
+                gh_answer(0, OWN_LOG, "")
+            })
+            .await;
+            assert_eq!(log.as_deref(), Some(PLAIN_LOG));
+        }
+        assert_eq!(calls, [true, false, false]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_job_log_does_not_retry_or_disable_the_flag() {
+        let api = RawApi::default();
+        let mut calls = Vec::new();
+        const ERRORS: [(&str, &str); 4] = [
+            ("", "gh: Not Found (HTTP 404)"),
+            ("", "unknown flag: --other"),
+            (
+                "",
+                "gh: Forbidden (HTTP 403)\nunknown flag: --allow-escape-sequences",
+            ),
+            ("not a log", "unknown flag: --allow-escape-sequences"),
+        ];
+        for (body, error) in ERRORS {
+            let log = own_job_log_with(&api, "github.com", JOB_LOG, |args| {
+                calls.push(args.contains(&ESCAPES));
+                gh_answer(1, body, error)
+            })
+            .await;
+            assert_eq!(log, None);
+        }
+        assert_eq!(calls, [true; ERRORS.len()]);
+    }
 
     #[test]
     fn main_matches_whole_test_paths_and_never_hides_another_failed_check() {
