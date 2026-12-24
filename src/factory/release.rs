@@ -1787,7 +1787,8 @@ pub(crate) mod tests {
                 run.passed = !fail;
                 run.secs = 10.0;
                 run.attempts = 1;
-                run.finished = Some("2026-11-24T09:20:00Z".into());
+                // Now: the store drops the outputs of runs that ended over 30 days ago.
+                run.finished = Some(now());
                 let output = format!("ok, run {i}");
                 let mut evidence = Evidence::new(
                     EvidenceKind::Task,
