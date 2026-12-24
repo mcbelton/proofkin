@@ -1212,33 +1212,41 @@ async function pagedMadeCases() {
   const made = [{ kind: "issue", repo: "mcbelton/proofkin", number: 3603 }, { kind: "plan", plan: 3569 }];
   const session = { id: "paged", limit: 20, total: 21, made, follow: { plans: 1, issues: 1 } };
   const tracker = "/api/tracker/issues/3603?repo=mcbelton%2Fproofkin";
+  // On a GitHub Enterprise Server, whose address only the tracker's answer, held here, gives.
+  const url = "https://github.acme.test/mcbelton/proofkin/issues/3603";
+  let answer;
   routes = {
-    [`GET ${path}?limit=20`]: () => ({ body: view({ ...session, next: "older", messages }) }),
+    [`GET ${path}?limit=20`]: () => {
+      gate = new Promise((resolve) => { answer = resolve; });
+      return { body: view({ ...session, next: "older", messages }) };
+    },
     [`GET ${path}?limit=20&cursor=older`]: () => ({ body: view({ ...session, next: null,
       messages: [owner("Filed #3603.", 100, { at: 0, tool_calls: 1 })] }) }),
     [`GET ${path}/messages/20`]: () => ({ body: { ...latest, tools: [
       { name: "run_plan", arguments: {}, result: JSON.stringify({ plan: 3569 }) },
     ] } }),
-    [`GET ${tracker}`]: () => ({ body: { issue: { number: 3603, title: "Restart safely", open: true } } }),
+    [`GET ${tracker}`]: () => ({ body: { issue: { number: 3603, title: "Restart safely", open: true, url } } }),
   };
   sandbox.state.tasks = ["running", "waiting", "done", "done", "done", "done"]
     .map((status, id) => ({ id, plan: 3569, status }));
   const chips = $("#develop-made-list");
-  const checkMade = () => {
+  const checkMade = (link = url) => {
     assert.ok(!$("#develop-made").hidden);
     assert.equal(chips.children.length, 2);
     const [issue, plan] = chips.children;
-    assert.equal(issue.querySelector("a").textContent, "#3603");
-    assert.equal(issue.querySelector("a").getAttribute("href"), "https://github.com/mcbelton/proofkin/issues/3603");
+    assert.equal(issue.children[0].textContent, "#3603");
+    assert.equal(issue.querySelector("a")?.getAttribute("href") ?? null, link);
     assert.ok(button(plan, "Plan 3569"));
     assert.equal(plan.querySelector(".status").textContent, "Running");
     assert.equal(plan.children.at(-1).textContent, "1 running · 1 waiting · 4 done");
   };
   const from = requests.length;
   await D.developOpen("paged");
-  checkMade();
+  checkMade(null);
   assert.equal($("#develop-follow-now").textContent, "Following 1 plan and 1 issue.");
+  answer();
   await tick();
+  checkMade();
   assert.deepEqual(requests.slice(from).map((r) => r.path), [`${path}?limit=20`, tracker]);
   assert.equal(chips.querySelector(".badge").textContent, "open");
   assert.equal(chips.querySelector(".develop-chip-title").textContent, "Restart safely");

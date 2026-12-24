@@ -68,7 +68,7 @@ const developState = {
   cancelling: false,
   // A plan request's check, by request id: its result, or its error.
   checks: new Map(),
-  // An issue's title and state on GitHub, by "owner/repo#N", or null while asking.
+  // An issue's title, address and state on GitHub, by "owner/repo#N", or null while asking.
   issues: new Map(),
   // The feed's messages as drawn: their keys, and what each was drawn from.
   drawn: new Map(),
@@ -1465,7 +1465,8 @@ function renderDevelopMade() {
     const title = issue.title || summary?.title;
     const words = open === true ? "open" : open === false ? "closed" : "";
     const label = `Issue #${issue.number}${title ? `, ${title}` : ""}, on GitHub`;
-    const url = issue.url ?? (issue.repo ? `https://github.com/${issue.repo}/issues/${issue.number}` : null);
+    // It may be on a GitHub Enterprise Server: no link until the tracker says its address.
+    const url = issue.url ?? summary?.url;
     return el("li", { class: "develop-chip" },
       url ? externalLink(url, `#${issue.number}`, label) : el("span", { text: `#${issue.number}` }),
       title ? el("span", { class: "develop-chip-title", text: title }) : null,
@@ -1506,7 +1507,7 @@ async function developIssueState(repo, number) {
   try {
     const res = await api(`/api/tracker/issues/${number}?repo=${encodeURIComponent(repo)}`);
     if (!res.issue) return;
-    developState.issues.set(key, { open: res.issue.open, title: res.issue.title });
+    developState.issues.set(key, { open: res.issue.open, title: res.issue.title, url: res.issue.url });
     renderDevelopMade();
   } catch {
     // Its state stays unsaid.

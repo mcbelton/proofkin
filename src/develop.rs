@@ -317,6 +317,20 @@ pub struct Did {
     pub link: String,
 }
 
+impl Did {
+    /// The plan it started, if that is what it did: other changes, such as cancelling a step,
+    /// may link to a plan the session didn't start.
+    fn started_plan(&self) -> Option<u64> {
+        if !["ran plan ", "ran the live checks of "]
+            .iter()
+            .any(|ran| self.text.starts_with(ran))
+        {
+            return None;
+        }
+        self.link.strip_prefix("#plan-")?.parse().ok()
+    }
+}
+
 impl Default for Watch {
     fn default() -> Self {
         Self::new(WatchRunner::default(), WATCH_TURNS_PER_DAY, 0)
@@ -609,6 +623,18 @@ impl Event {
             text: cut(text.trim(), most),
             at_ms,
         }
+    }
+
+    /// The plan and run a [`EventKind::PlanStarted`] event says started: "... started as plan
+    /// 9 (run r9): ...".
+    fn started_plan(&self) -> Option<(u64, &str)> {
+        if self.kind != EventKind::PlanStarted {
+            return None;
+        }
+        let (_, started) = self.text.split_once(" started as plan ")?;
+        let (plan, rest) = started.split_once(" (run ")?;
+        let (run, _) = rest.split_once(')')?;
+        Some((plan.parse().ok()?, run))
     }
 }
 
@@ -1023,8 +1049,10 @@ impl Session {
         }
     }
 
-    /// Older sessions kept deferred starts only in Follow-through. Use the run's start
-    /// time, not when the lead asked to keep the plan or woke to hear it started.
+    /// Older sessions kept deferred starts only in Follow-through, which lets the oldest runs
+    /// go: the events that told the lead, and what a session keeping watch did, still name
+    /// those. Use the run's start time, not when the lead asked to keep the plan or woke to
+    /// hear it started.
     pub(crate) fn made_from_history(&self) -> Vec<Made> {
         let mut items = Vec::new();
         for message in &self.messages {
@@ -1032,11 +1060,20 @@ impl Session {
                 items.push((message.at_ms, item));
             }
         }
-        for run in &self.follow.runs {
-            let item = Made::Plan { plan: run.plan };
+        let started = |run: &str, or| crate::factory::work::started_ms(run).unwrap_or(or);
+        let followed = self.follow.runs.iter();
+        let followed = followed.map(|run| (started(&run.run, u64::MAX), run.plan));
+        let told = self.messages.iter().flat_map(|message| &message.events);
+        let told = told.chain(&self.follow.pending).filter_map(|event| {
+            let (plan, run) = event.started_plan()?;
+            Some((started(run, event.at_ms), plan))
+        });
+        let did = self.watch.iter().flat_map(|watch| &watch.did);
+        let did = did.filter_map(|did| Some((did.at_ms, did.started_plan()?)));
+        for (at, plan) in followed.chain(told).chain(did) {
+            let item = Made::Plan { plan };
             if !items.iter().any(|(_, made)| made == &item) {
-                let started = crate::factory::work::started_ms(&run.run).unwrap_or(u64::MAX);
-                items.push((started, item));
+                items.push((at, item));
             }
         }
         items.sort_by_key(|(at, _)| *at);
@@ -2712,6 +2749,64 @@ mod tests {
         let items = saved.made.unwrap();
         assert_eq!(items.len(), 4);
         assert_eq!(items[3], Made::Plan { plan: 1850 });
+    }
+
+    /// The deferred starts of an older session that its Follow-through let go are still in the
+    /// events it was told, or waits to be told, and in what it did while it kept watch.
+    #[test]
+    fn an_older_session_recovers_the_deferred_starts_its_follow_through_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sessions::in_dir(dir.path().join("develop"));
+        let id = store.create(new("app"), 1).unwrap().id;
+        let told = |kind, text: &str| Event::new(kind, text, 90_000);
+        let later = 10..10 + MAX_FOLLOWED_RUNS as u64;
+        store
+            .shelves
+            .update(&id, |session| {
+                session.made = None;
+                let mut watch = Watch::default();
+                for (text, plan) in [
+                    ("ran plan 3, as issue acme/app#3 closed as completed", 3),
+                    ("cancelled step a of plan 900", 900),
+                ] {
+                    watch.did(Did {
+                        at_ms: 3_000,
+                        text: text.to_owned(),
+                        link: format!("#plan-{plan}"),
+                    });
+                }
+                session.watch = Some(watch);
+                for plan in (1..=3).chain(later.clone()) {
+                    let run = format!("19700101-0000{plan:02}-000ab");
+                    session.follow.follow_run(plan, &run);
+                }
+                assert_eq!(
+                    session.follow.runs[0].plan, 10,
+                    "the first three were let go"
+                );
+                let woke = vec![
+                    told(
+                        EventKind::PlanStarted,
+                        "The plan you kept with run_plan_after started as plan 1 (run \
+                         19700101-000001-000ab): issue acme/app#5 closed as completed.",
+                    ),
+                    told(
+                        EventKind::PlanNotStarted,
+                        "The plan won't start: another started as plan 901 (run x): no.",
+                    ),
+                ];
+                session.messages.push(Message::happened(woke, 0, 90_000));
+                session.follow.pending.push(told(
+                    EventKind::PlanStarted,
+                    "The live checks of v0.99.0 started as plan 2 (run 19700101-000002-000ab): \
+                     every peer runs it.",
+                ));
+                Ok(())
+            })
+            .unwrap();
+        let made = store.get(&id).unwrap().unwrap().made.unwrap();
+        let plans = (1..=3).chain(later).map(|plan| Made::Plan { plan });
+        assert_eq!(made, plans.collect::<Vec<_>>());
     }
 
     /// What a session follows and the events waiting to wake it are kept in its file, so

@@ -91,8 +91,11 @@ The pane above the text box has:
   **Follow-through**. The server keeps the session's `made` list, oldest first, as it
   files issues with `file_issue` and starts plans. These include `run_plan`, plans kept
   with `run_plan_after` once they start, release plans and resumed runs. For older
-  sessions the server rebuilds the list from stored tool results and the runs saved
-  in **Follow-through**, which include plans that started later. `GET /api/develop/sessions/{id}`
+  sessions the server rebuilds the list from stored tool results, the runs saved
+  in **Follow-through**, which include plans that started later, and, for runs it let go,
+  the events that told the lead a plan started and what the session did while it kept
+  watch. An issue's chip links to it once GitHub gives its address, so it opens on the
+  right server. `GET /api/develop/sessions/{id}`
   sends it as `made` on every page of messages, as an array of `{"kind":"plan","plan":N}`
   and `{"kind":"issue","repo":"owner/repo","number":N}` entries. You don't need to load
   earlier pages or open individual messages.
