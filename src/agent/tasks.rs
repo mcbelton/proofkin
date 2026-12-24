@@ -651,10 +651,16 @@ impl Inner {
                 || task.join_retry.is_some()
                 || task.pull_request.is_some()
                 || !task.context.is_empty()
-                || !task.m365.is_empty()
                 || task.share.is_some())
         {
             bail!("Chat questions cannot use workspaces, tools, checks, or attached context.");
+        }
+        // A quote's labels mark the prompt itself; they don't supply attached context.
+        if task.question_only
+            && !task.m365.is_empty()
+            && crate::work_guard::not_managed(self.device.management()).is_some()
+        {
+            bail!("{}", crate::work_guard::M365_STAYS);
         }
         // Images come only with a task a model runs, within the limits; the runner checks its
         // model takes them.

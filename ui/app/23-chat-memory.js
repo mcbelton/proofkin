@@ -200,7 +200,7 @@ function chatMemoryEarlier(role) {
 /** The Microsoft 365 sensitivity labels of what an item cites, in words (`unknown`: content
  * without label information). */
 function chatMemoryLabelWords(labels) {
-  const known = labels.filter((label) => label !== "unknown");
+  const known = labels.filter((label) => !/^(unknown|no label information)$/i.test(label.trim()));
   if (!known.length) return "Microsoft 365 content without label information";
   const unknown = known.length < labels.length ? ", some without label information" : "";
   return `Microsoft 365 content labeled ${andList.format(known)}${unknown}`;

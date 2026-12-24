@@ -221,10 +221,13 @@ pub struct Message {
     pub role: Role,
     pub text: String,
     pub at_ms: u64,
-    /// The Microsoft 365 sensitivity labels of what it holds: its citations' and its
-    /// attachments'.
+    /// The Microsoft 365 sensitivity labels of its citations, attachments and quoted content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// For the owner's question: the labels of the Microsoft 365 content in the earlier turns it
+    /// was asked with. Its own text doesn't hold it, but its answer may.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_labels: Vec<String>,
     /// About how many tokens its text takes, estimated once, when it is first kept.
     #[serde(default, skip_serializing_if = "is_zero_tokens")]
     pub tokens: u64,
@@ -307,6 +310,7 @@ impl Message {
             text: kept_text(text),
             at_ms,
             labels: Vec::new(),
+            context_labels: Vec::new(),
             tokens: 0,
             by: None,
             task: None,
@@ -432,6 +436,25 @@ impl Message {
     /// The message, holding Microsoft 365 content when `m365`.
     pub fn holding_m365(mut self, m365: bool) -> Self {
         self.m365 |= m365;
+        self
+    }
+
+    /// A question and its answer can both be quoted again. Preserve any separate unknown
+    /// origin (such as a worker with Work IQ) before adding the quote's known labels.
+    pub(crate) fn with_quote_labels(mut self, labels: &[String]) -> Self {
+        if !labels.is_empty() {
+            if self.m365 && self.labels.is_empty() && self.sources.is_empty() {
+                self.labels.push(crate::workiq::content::UNKNOWN.into());
+            }
+            self.labels.extend_from_slice(labels);
+            self.m365 = true;
+        }
+        self
+    }
+
+    /// The question, asked with earlier turns that hold content labelled `labels`.
+    pub(crate) fn with_context_labels(mut self, labels: &[String]) -> Self {
+        self.context_labels = labels.to_vec();
         self
     }
 }
@@ -636,6 +659,7 @@ impl Conversation {
         }
         self.with = with;
         self.updated_ms = question.at_ms;
+        self.m365 |= question.m365;
         self.push(question);
         true
     }
@@ -742,6 +766,7 @@ impl Conversation {
         message.text = String::new();
         message.tokens = 0;
         message.labels = Vec::new();
+        message.context_labels = Vec::new();
         message.sources = Vec::new();
         message.withheld = 0;
         message.m365 = false;

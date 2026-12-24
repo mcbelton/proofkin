@@ -3,6 +3,7 @@ function hasUnsavedText() {
   if ($("#chat-input").value || $("#composer-input").value || $("#develop-input")?.value) return true;
   // The text box, not the copy stored when switching away, owns the active draft.
   for (const [conversation, text] of chat.drafts) if (conversation !== chat.active && text) return true;
+  if (chat.quotedDrafts?.size) return true;
   return Array.from(document.querySelectorAll("dialog[open] :is(input, textarea)")).some(({ type, value }) =>
     value && !["button", "checkbox", "color", "hidden", "image", "radio", "range", "reset", "submit"].includes(type));
 }
@@ -924,8 +925,8 @@ function init() {
     renderChatRecipients();
     updateChatAudience();
   });
-  $("#chat-input").addEventListener("input", () => {
-    if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true);
+  $("#chat-input").addEventListener("input", (edit) => {
+    if (state.mode === "chat" && chat.active === "ask") updateChatQuestion(true, edit?.inputType);
   });
   $("#chat-input").addEventListener("keydown", (press) => {
     const { key: pressed, isComposing, shiftKey } = press;

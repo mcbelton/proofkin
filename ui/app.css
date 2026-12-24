@@ -767,6 +767,7 @@ textarea { resize: vertical; }
 .effort-checks { margin-top: 4px; }
 .input-row { display: flex; gap: 10px; align-items: flex-end; }
 .input-row textarea { flex: 1; min-height: 44px; max-height: 220px; }
+#chat-input { max-height: calc(12lh + 16px); }
 /* A plan needs the width: the text box spans the composer, its check results and
    Run plan go underneath. So does a message box with Write | Preview over it and its hint
    under it (Chat, Develop): Send goes under them on the right, as on GitHub's comment boxes,
