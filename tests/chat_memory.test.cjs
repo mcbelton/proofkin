@@ -849,10 +849,12 @@ async function memorySettingsCases() {
   const release = hold();
   const saving = save();
   assert.ok(busyHeld($("#chat-memory-model-save")));
+  assert.ok(busyHeld(choose), "the panel's button is held, never disabled, while it saves (#2670)");
   await save();
   release();
   await saving;
   await tick();
+  assert.equal(choose.getAttribute("aria-disabled"), null);
   const model = { provider: "claude", model: "Haiku", labels: ["General", "Public", "Staff"] };
   assert.deepEqual(posts("/api/chat/settings").map((r) => r.body), [{ memory_model: model }, { memory_model: model }]);
   assert.ok(!dialog.open && choose.hidden);

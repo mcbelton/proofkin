@@ -4472,7 +4472,7 @@ details.form-section { display: block; }
 /* Documents, knowledge topics and links with a message (#1840, ui/app/63-attach.js): a box's
    + button and its menu, what is attached with Remove, the form that picks a topic, a link or a
    Microsoft 365 file, what a sent message carried, and a draft's offers to save one as a topic. */
-.attach-plus { min-width: 32px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
+.attach-plus { min-width: 32px; min-height: 24px; justify-content: center; font-size: 18px; font-weight: 600; line-height: 1; }
 .attach-plus.menu-btn::after { content: none; }
 .input-row > .menu-wrap { flex: none; display: flex; align-self: flex-end; }
 .input-row > .menu-wrap[hidden] { display: none; }

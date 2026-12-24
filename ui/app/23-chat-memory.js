@@ -562,8 +562,7 @@ async function saveChatMemorySetting(kind, body) {
   error.textContent = "";
   chatList.memorySaving = true;
   const restore = markBusy(button, off ? "Turning off…" : "Saving…");
-  $("#chat-memory-choose").disabled = true;
-  if (kind !== "panel-off") $("#chat-memory-panel-off").disabled = true;
+  const release = holdButtons([$("#chat-memory-choose"), $("#chat-memory-panel-off")]);
   renderChatMemorySettings();
   const revision = chatList.settingsRevision;
   let answer;
@@ -586,8 +585,7 @@ async function saveChatMemorySetting(kind, body) {
   } finally {
     restore();
     chatList.memorySaving = false;
-    $("#chat-memory-choose").disabled = false;
-    $("#chat-memory-panel-off").disabled = false;
+    release();
     renderChatMemorySettings();
   }
   if (answer.deleted?.length) {
