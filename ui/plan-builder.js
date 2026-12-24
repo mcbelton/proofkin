@@ -919,6 +919,8 @@ const planBuilder = (() => {
     for (const box of root().querySelectorAll("[data-marks]")) {
       box.replaceChildren(...(byCard.get(box.dataset.marks) ?? []).map(problemLine));
     }
+    // Without a result the panel belongs to the pending check or its request error.
+    if (!check) return;
     const summary = $("#plan-editor-check");
     if (!editor().value.trim()) {
       summary.hidden = true;
@@ -928,11 +930,10 @@ const planBuilder = (() => {
     const cards = incomplete.size;
     const errors = problemsOf(check).filter((p) => p.error).length;
     // Info notes ask nothing of the plan (#2034).
-    const asks = check?.problems.filter((p) => !p.info).length;
+    const asks = check.problems.filter((p) => !p.info).length;
     const head = cards ? el("p", { class: "warn", text: `Not ready yet: ${nOf(cards, "card")} still ${cards === 1 ? "needs" : "need"} something.` })
-      : !check ? el("p", { class: "muted", text: "Checking the plan…" })
-        : !asks ? el("p", { class: "ok", text: `✓ Ready to run: ${nOf(check.steps, "step")}, ${nOf(check.claims, "claim")}` })
-          : el("p", { class: errors ? "bad" : "warn", text: errors ? `Can't run yet: ${nOf(errors, "problem")}, marked where they are.` : "Ready to run, with warnings (marked where they are)." });
+      : !asks ? el("p", { class: "ok", text: `✓ Ready to run: ${nOf(check.steps, "step")}, ${nOf(check.claims, "claim")}` })
+        : el("p", { class: errors ? "bad" : "warn", text: errors ? `Can't run yet: ${nOf(errors, "problem")}, marked where they are.` : "Ready to run, with warnings (marked where they are)." });
     summary.replaceChildren(...[head, rest.length ? el("ul", {}, ...rest.map((p) => el("li", { class: problemLevel(p) }, problemLine(p)))) : null].filter(Boolean));
   }
 
@@ -1029,6 +1030,7 @@ const planBuilder = (() => {
 
   /// The plan check's result, for the cards.
   function checked(res) {
+    if (!res && !check) return;
     check = res;
     marks();
     agentPicks();

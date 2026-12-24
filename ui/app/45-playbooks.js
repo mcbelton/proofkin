@@ -486,21 +486,59 @@ function planCheckEstimate(estimate) {
   ];
 }
 
-/// Checks the plan against connected peers, folders, checks, squads, knowledge and
-/// skills; shows the problems in `box` (under the plan's `input`), with buttons for
-/// the fixes the check offers (in the plan builder, on the cards), then its info notes
-/// and what its model steps run on and cost; true if it can run.
-async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
-  const building = input.id === "plan-editor-text" && planBuilder.active();
-  const graphing = input.id === "plan-editor-text";
+function hidePlanCheck(box) {
+  box.hidden = true;
+  box.removeAttribute("aria-busy");
+  box.replaceChildren();
+}
+
+/// Invalidate the previous check as soon as the text changes, even during the typing
+/// pause. The editor's views share a panel, independent of the composer's.
+function pendingPlanCheck(box, input, text) {
+  box.planCheckSeq = (box.planCheckSeq ?? 0) + 1;
+  const editor = input.id === "plan-editor-text";
+  if (!box.hasAttribute("aria-busy")) planLayer()?.checked(input, text, []);
+  if (editor && planBuilder.active()) planBuilder.checked(null);
   if (!text.trim()) {
-    box.hidden = true;
-    planLayer()?.checked(input, text, []);
-    if (building) planBuilder.checked(null);
-    if (graphing) planBuilder.graphChecked?.(null, text);
-    return false;
+    hidePlanCheck(box);
+    if (editor) planBuilder.graphChecked?.(null, text);
+  } else {
+    box.hidden = false;
+    box.setAttribute("aria-busy", "true");
+    box.replaceChildren(el("p", { class: "muted", text: "Checking the plan…" }));
   }
-  const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
+  return box.planCheckSeq;
+}
+
+/// Checks the plan against connected peers, folders, checks, squads, knowledge and
+/// skills. Run plan needs its own answer even if another check now owns the panel.
+async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-input")) {
+  const seq = pendingPlanCheck(box, input, text);
+  if (!text.trim()) return false;
+  // Run plan sends trimmed text. Watch the box's original value for changes.
+  const value = input.value;
+  const current = () => box.planCheckSeq === seq && input.value === value;
+  try {
+    const res = await api("/api/plans/check", { method: "POST", body: JSON.stringify({ text }) });
+    if (!current()) return res.ok;
+    return drawPlanCheck(res, text, box, input);
+  } catch (err) {
+    if (current()) showRequestError(box, err);
+    throw err;
+  } finally {
+    // A programmatic change (for instance a plan starting) needn't fire input.
+    // Retire this check, but never clear a newer check's busy state.
+    if (box.planCheckSeq === seq) {
+      if (input.value === value) box.removeAttribute("aria-busy");
+      else hidePlanCheck(box);
+    }
+  }
+}
+
+/// Shows the problems under the plan, with buttons for the fixes the check offers
+/// (in the builder, on the cards), then its info notes and model costs.
+function drawPlanCheck(res, text, box, input) {
+  const graphing = input.id === "plan-editor-text";
   // The plan editor's check also says what the last draft found that the check of the text
   // alone can't, such as a `// decision:` line the draft dropped (#2728).
   if (graphing) Object.assign(res, planDraftProblems(text, res));
@@ -508,11 +546,10 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
   planLayer()?.checked(input, text, res.problems);
   // And marked on its step in the Graph view.
   if (graphing) planBuilder.graphChecked?.(res, text);
-  if (building) {
+  if (graphing && planBuilder.active()) {
     planBuilder.checked(res);
     return res.ok;
   }
-  box.hidden = false;
   const notes = res.problems.filter((p) => p.info);
   const problems = res.problems.filter((p) => !p.info);
   const ready = el("p", { class: "ok", text: `✓ Ready to run: ${nOf(res.steps, "step")}, ${nOf(res.claims, "claim")}` });
@@ -533,11 +570,16 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
   return res.ok;
 }
 
-let planCheckTimer = null;
 function schedulePlanCheck() {
-  clearTimeout(planCheckTimer);
-  if (state.mode !== "plan") return;
-  planCheckTimer = setTimeout(() => checkPlan($("#composer-input").value).catch(() => {}), 900);
+  const box = $("#plan-problems");
+  clearTimeout(box.planCheckTimer);
+  if (state.mode !== "plan" && !box.hasAttribute("aria-busy")) return;
+  const input = $("#composer-input");
+  const text = state.mode === "plan" ? input.value : "";
+  const seq = pendingPlanCheck(box, input, text);
+  if (text.trim()) box.planCheckTimer = setTimeout(() => {
+    if (box.planCheckSeq === seq) checkPlan(input.value).catch(() => {});
+  }, 900);
 }
 
 // ---------- how a plan's run is tracked ----------
@@ -1537,9 +1579,12 @@ let editorTimer = null;
 function onPlanEditorInput() {
   syncEditorModels();
   clearTimeout(editorTimer);
+  const input = $("#plan-editor-text");
+  const box = $("#plan-editor-check");
+  const seq = pendingPlanCheck(box, input, input.value);
   editorTimer = setTimeout(() => {
+    if (box.planCheckSeq === seq) checkPlan(input.value, box, input).catch(() => {});
     renderPalette();
-    checkPlan($("#plan-editor-text").value, $("#plan-editor-check"), $("#plan-editor-text")).catch(() => {});
   }, 600);
 }
 
