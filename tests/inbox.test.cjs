@@ -2549,9 +2549,57 @@ async function serverFind() {
   assert.equal(words($("#inbox-done-summary")), "Done (2)");
   await showFold("inbox-done", false);
 
+  // Find reads a request as Done while the held list still counts it as Waiting.
+  // Archiving it takes it from the held list's Waiting, not its Done (#3670).
+  let version = 9;
+  let moved = { ...all[0], state: "done", done_at: "2026-12-22T13:00:00Z", done_by: "phone" };
+  answer = (call, body) => {
+    const archived = moved.state === "archived";
+    const totals = {
+      version, counts: { waiting: 55 }, views: { waiting: 55, triaged: 1, done: archived ? 2 : 3, ignored: 1, archived: archived ? 1 : 0 },
+    };
+    if (call === "GET /api/inbox?limit=50&q=elsewhere") {
+      return { body: { ...page([moved], 1, null), ...totals, fold_matches: { done: 1, archived: 0 } } };
+    }
+    const delta = { collection: "inbox", full: false, changed: [moved], ...totals };
+    if (call === "GET /api/inbox?limit=50&since=8" || call === "GET /api/inbox?limit=50&since=9") {
+      return { body: { ...delta, since: version - 1, total: 60 } };
+    }
+    if (call === "GET /api/inbox?limit=50&q=elsewhere&since=9") {
+      return { body: { ...delta, since: 9, total: 1, fold_matches: { done: 0, archived: 1 } } };
+    }
+    if (call === "POST /api/inbox/bulk") {
+      assert.deepEqual(body, { action: "archive", ids: ["p0"] });
+      moved = { ...moved, state: "archived", done_at: null, done_by: null };
+      version = 10;
+      return { body: { results: [{ id: "p0", ok: true }] } };
+    }
+    if (call === "GET /api/inbox/requests/p0") return { body: { ...moved, places: [moved.place] } };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  await fire($("#inbox-rows"), "pointerenter");
+  await S.loadInbox({ live: true });
+  find("elsewhere");
+  await settled();
+  assert.equal(words($("#inbox-count")), "56 waiting", "the other device's move waits for the pointer");
+  assert.equal(words($("#inbox-done-summary")), "Done (2) · 1 match");
+  await showFold("inbox-done");
+  await fire(control(rowOf("p0"), "archive"), "click");
+  assert.equal(words($("#inbox-count")), "55 waiting");
+  find("");
+  await settled();
+  assert.equal(words($("#inbox-done-summary")), "Done (2)");
+  $("#inbox-h").focus();
+  await fire($("#inbox-rows"), "pointerleave");
+  assert.equal(words($("#inbox-count")), "55 waiting");
+  assert.equal(words($("#inbox-done-summary")), "Done (2)");
+  assert.equal(words($("#inbox-archived-summary")), "Archived (1)");
+  await showFold("inbox-done", false);
+
   // The only matches are in a closed fold. Neither the first page nor the whole view's
   // Delete all count is the number the agent found (#3563).
-  let version = 8;
   for (const label of ["Ignored", "Archived", "Snoozed"]) {
     const fold = label.toLowerCase();
     const fields = fold === "snoozed" ? { state: "waiting", snoozed: { until_ms: null } } : { state: fold };

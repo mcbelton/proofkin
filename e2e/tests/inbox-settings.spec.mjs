@@ -70,7 +70,7 @@ test("the paged Inbox shows my moves and Undo but holds another device's move un
     request.done_by = request.state === "done" ? "boss" : null;
     request.done_at = request.state === "done" ? "2026-12-22T14:00:00Z" : null;
     request.stamp = String(++version);
-    return route.fulfill({ json: { results: [{ id: request.id, ok: true }] } });
+    return route.fulfill({ json: { results: [{ id: request.id, ok: true }], undo_ms: 600_000 } });
   });
   await page.setViewportSize({ width: 1280, height: 1080 });
   await page.evaluate(() => { location.hash = "#inbox"; });

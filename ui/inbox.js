@@ -3036,9 +3036,11 @@ function inboxShowMoves(ids, found) {
   if (!latest || !inboxState.info) return;
   const moved = latest.requests.filter((r) => ids.has(r.id));
   const info = inboxState.info;
-  // The previous row can be on a page read only through Find.
+  // Find can hold a newer row than the one these counts include. Use its row only
+  // when the Inbox's pages don't have the request.
   const returned = new Set(moved.map((r) => r.id));
-  inboxCountMoves(info, inboxHeldRequests().filter((r) => returned.has(r.id)), moved);
+  const before = keptMerge(inboxHeldRequests(), { changed: info.requests });
+  inboxCountMoves(info, before.filter((r) => returned.has(r.id)), moved);
   info.requests = keptMerge(info.requests, { changed: moved });
   if (inboxState.pending) inboxState.pending = inboxWithSnoozed(latest);
   // A move can remove a match from Find without removing it from the Inbox.
