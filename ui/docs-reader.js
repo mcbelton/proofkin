@@ -1,12 +1,11 @@
 // The Documents view's reader. It runs only in the documents sandbox: /preview/{cap}/, served
-// with crate::docs::DOCS_CSP, an opaque origin with no network. The page that opens it gets the
-// sandbox's address and the documents' paths, never their text. The reader draws the documents
-// of #docs-data with ui/markdown.js (markup in them stays text) and their Mermaid diagrams with
+// with crate::docs::DOCS_CSP, an opaque origin with no network. The page that opens it supplies
+// a private port for reading listed documents. Older views have their text in #docs-data.
+// The reader draws the documents with ui/markdown.js and their Mermaid diagrams with
 // the vendored Mermaid (vendor/mermaid, run with securityLevel "strict"), whose SVG it cleans
 // again before showing it. It draws one document at a time: the first at once, each other one
 // when it is opened. A relative link between documents opens the other one in the reader, at
-// the heading it names. It talks to nothing outside its frame: it sends no messages and
-// makes no requests.
+// the heading or anchor it names.
 "use strict";
 
 const docsReader = (() => {
@@ -353,6 +352,39 @@ const docsReader = (() => {
     if (changed) node.replaceChildren(...parts);
   }
 
+  /// Read only empty anchors in rendered prose, never code or diagram source. No HTML is parsed.
+  function explicitAnchors(root) {
+    const empty = /<a\s+id\s*=\s*(["'])([^"'<>\s]+)\1\s*><\/a>/gi;
+    function collect(node, names) {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3 && child.data.includes("<")) {
+          child.data = child.data.replace(empty, (_, quote, name) => {
+            names.push(name.toLowerCase());
+            return "";
+          });
+        } else if (child.localName === "strong" || child.localName === "em") {
+          collect(child, names);
+        }
+      }
+    }
+    const targets = new Map();
+    // Walk backwards so consecutive anchor-only paragraphs all point to the next visible block.
+    const blocks = root.querySelectorAll("p, li, th, td, h1, h2, h3, h4, h5, h6");
+    for (const block of [...blocks].reverse()) {
+      if (block.closest("figure")) continue;
+      const names = [];
+      collect(block, names);
+      if (!names.length) continue;
+      let target = block;
+      if (block.localName === "p" && !block.children.length && !block.textContent.trim() && block.nextElementSibling) {
+        target = block.nextElementSibling;
+        block.remove();
+      }
+      for (const name of names) targets.set(name, target);
+    }
+    return targets;
+  }
+
   /// `text` (Markdown) as a document: its element, its outline (headings with ids and their
   /// GitHub anchors), its diagrams (a figure per ```mermaid block) and `drawn`, which resolves
   /// once they are drawn with `renderer` (Mermaid; null when this build has none). `link(href,
@@ -371,9 +403,11 @@ const docsReader = (() => {
       },
     });
     root.className = "md doc-body";
+    const targets = explicitAnchors(root);
     const used = new Map();
     const anchors = new Map();
     for (const entry of outline) {
+      entry.text = entry.node.textContent;
       const base = `h-${slug(entry.text)}`;
       const n = (used.get(base) ?? 0) + 1;
       used.set(base, n);
@@ -384,6 +418,10 @@ const docsReader = (() => {
       const seen = anchors.get(anchor) ?? 0;
       anchors.set(anchor, seen + 1);
       entry.anchor = seen ? `${anchor}-${seen}` : anchor;
+      if (entry.anchor && !targets.has(entry.anchor)) targets.set(entry.anchor, entry.node);
+    }
+    for (const [name, node] of targets) {
+      if (!node.id) node.id = `doc-anchor-${name}`;
     }
     // A link would leave the sandbox, which can't open one: its address shows beside its text,
     // or alone when it is its text (an autolink, <https://…>).
@@ -403,10 +441,11 @@ const docsReader = (() => {
       for (const cell of wrap.querySelectorAll("th, td")) keepWords(cell);
     }
     const drawn = drawAll(diagrams, renderer, theme, still);
-    return { root, outline, diagrams, drawn };
+    return { root, outline, targets, diagrams, drawn };
   }
 
-  const docTitle = (doc) => doc.text.match(/^#\s+(.+?)\s*#*\s*$/m)?.[1] ?? doc.path.split("/").pop();
+  const docTitle = (doc) => doc.text?.match(/^#\s+(.+?)\s*#*\s*$/m)?.[1] ?? doc.path.split("/").pop();
+  const size = (doc) => `${(doc.bytes / 1e6).toFixed(1)} MB`;
 
   function snippet(text, at, length) {
     const start = Math.max(0, at - 40);
@@ -420,7 +459,7 @@ const docsReader = (() => {
     if (!q) return [];
     const found = [];
     for (const doc of docs) {
-      const lower = doc.text.toLowerCase();
+      const lower = (doc.text ?? "").toLowerCase();
       const at = lower.indexOf(q);
       if (at < 0 && !doc.path.toLowerCase().includes(q)) continue;
       let count = 0;
@@ -436,12 +475,25 @@ const docsReader = (() => {
 
   // ---------- the reader ----------
 
-  /// Starts the reader in `root` with `data` ({ title, source, documents: [{ path, text }],
-  /// review, findings: [{ id, title, severity, document, place, suggestion, product }] }).
-  function start(root, data, { renderer = null } = {}) {
+  /// `read(path)` supplies the text on first open unless the document already has it.
+  function start(root, data, { renderer = null, read } = {}) {
     const docs = (Array.isArray(data?.documents) ? data.documents : [])
-      .filter((d) => d && typeof d.path === "string" && typeof d.text === "string");
-    for (const doc of docs) doc.title = docTitle(doc);
+      .filter((d) => typeof d?.path === "string")
+      .map((d) => ({ ...d, title: docTitle(d) }));
+    const limit = `${data?.limit_bytes / 2 ** 20} MiB per document`;
+    const notShown = (doc) => `not shown: ${size(doc)}, over the view's ${limit}`;
+    const summary = h("p", { class: "muted small" });
+    function updateSummary() {
+      const n = data.total ?? docs.length;
+      const listed = docs.length < n ? `${docs.length.toLocaleString("en-US")} of ` : "";
+      const large = docs.filter((doc) => doc.too_large).length;
+      const leftOut = data.left_out ?? [];
+      summary.textContent = [data.source,
+        `${listed}${n.toLocaleString("en-US")} document${n === 1 ? "" : "s"}${listed ? " listed" : ""}`,
+        leftOut.length ? `left out: ${leftOut.join("; ")}` : "",
+        large ? `${large} too large to open` : "", "read only"].filter(Boolean).join(" · ");
+    }
+    updateSummary();
     // A model's review of the documents (#1041): its findings show beside their documents.
     const review = typeof data?.review === "string" ? data.review : "review/ai-review.md";
     const findings = (Array.isArray(data?.findings) ? data.findings : [])
@@ -455,6 +507,8 @@ const docsReader = (() => {
     applyTheme();
 
     const status = h("p", { class: "reader-status visually-hidden", role: "status" });
+    const loading = h("p", { class: "small", role: "status" });
+    const error = h("p", { class: "form-error", role: "alert" });
     const announce = (text) => {
       status.textContent = "";
       status.textContent = text;
@@ -527,23 +581,41 @@ const docsReader = (() => {
     // The documents' tree.
     const buttons = new Map();
     const byPath = new Map(docs.map((doc) => [doc.path, doc]));
-    /// A link in `from` to `href` (a path, #heading or both): a button that opens the document
-    /// it names in the reader, at the heading it names; to anything else (a folder, a file that
+    /// A link in `from` to `href` (a path, #anchor or both): a button that opens the document
+    /// it names in the reader, at the target it names; to anything else (a folder, a file that
     /// isn't one of the documents) its text with its address.
     const docLink = (from, href, label) => {
       const target = resolveLink(from.path, href);
-      const doc = target ? byPath.get(target.path) : null;
+      // Some authors write a repository path (docs/page.md) even from within docs/.
+      let doc = target && byPath.get(target.path);
+      if (target && !doc) {
+        const repo = data.project ? `${from.path.split("/").slice(0, 2).join("/")}/` : "";
+        const file = resolveLink("", href);
+        if (file) doc = byPath.get(repo + file.path);
+      }
       if (!doc) return h("span", { class: "ext-link" }, label, " ", h("span", { class: "ext-url", text: `<${href}>` }));
+      if (doc.too_large) {
+        return h("span", {}, label, h("span", { class: "muted", text: ` (${notShown(doc)})` }));
+      }
       return h("button", {
         type: "button", class: "doc-xref", "data-path": doc.path, "data-anchor": target.anchor || null,
-        onclick: () => follow(doc, target.anchor),
+        onclick: (e) => follow(doc, target.anchor, e.currentTarget),
       }, label);
     };
-    const docButton = (doc) => {
+    const labelButton = (b, doc) => {
       const name = doc.path.split("/").pop();
-      const b = h("button", { type: "button", class: "doc-link", "data-path": doc.path, onclick: () => open(doc) },
-        h("span", { class: "doc-link-title", text: doc.title }),
-        doc.title === name ? null : h("span", { class: "doc-link-file", text: name }));
+      const count = (doc.path === review ? findings : findings.filter((f) => f.document === doc.path)).length;
+      b.replaceChildren(h("span", { class: "doc-link-title", text: doc.title }));
+      if (doc.title !== name) b.append(h("span", { class: "doc-link-file", text: name }));
+      if (doc.too_large) b.append(h("span", { class: "badge", text: `Too large · ${size(doc)}` }));
+      if (count) b.append(h("span", { class: "doc-link-findings", text: `${count} review finding${count === 1 ? "" : "s"}` }));
+    };
+    const docButton = (doc) => {
+      const b = h("button", {
+        type: "button", class: "doc-link", "data-path": doc.path,
+        onclick: () => open(doc),
+      });
+      labelButton(b, doc);
       buttons.set(doc.path, b);
       return b;
     };
@@ -575,9 +647,9 @@ const docsReader = (() => {
       const q = query.value.trim();
       count.textContent = !q ? "" : found.length === 1 ? "1 document matches" : found.length ? `${found.length} documents match` : "No document matches";
       results.replaceChildren(...found.map((r) => h("li", {},
-        h("button", { type: "button", class: "search-result", onclick: () => open(r.doc, { find: q }) },
+        h("button", { type: "button", class: "search-result", onclick: (e) => open(r.doc, { find: q, button: e.currentTarget }) },
           h("span", { class: "doc-link-title", text: r.doc.path }),
-          h("span", { class: "muted small", text: `${r.count} match${r.count === 1 ? "" : "es"}${r.snippet ? `: ${r.snippet}` : ""}` })))));
+          h("span", { class: "muted small", text: r.count ? `${r.count} match${r.count === 1 ? "" : "es"}: ${r.snippet}` : "Path matches" })))));
     };
     query.addEventListener("input", showResults);
     query.addEventListener("keydown", (e) => {
@@ -597,10 +669,6 @@ const docsReader = (() => {
     const tree = h("nav", { class: "reader-tree", "aria-label": "Documents" }, docs.length
       ? list(rootFolder)
       : h("p", { class: "muted small", text: "There are no documents here." }));
-    for (const [path, b] of buttons) {
-      const n = (path === review ? findings : findings.filter((f) => f.document === path)).length;
-      if (n) b.append(h("span", { class: "doc-link-findings", text: `${n} review finding${n === 1 ? "" : "s"}` }));
-    }
 
     /// The review's findings beside `doc`: those about it, or on the review itself, all of
     /// them, each with a way to its section or its document.
@@ -628,22 +696,81 @@ const docsReader = (() => {
             h("p", { class: "muted small", text: `Where: ${f.place ? `${f.document} › ${f.place}` : f.document}${f.product ? " · the product should change" : ""}` }),
             h("p", { class: "finding-suggestion", text: `Suggestion: ${f.suggestion}` }),
             section ? h("button", { type: "button", class: "btn small", "aria-label": `Go to ${section.text} (${f.id})`, onclick: () => goTo(section.node) }, "Go to the section") : null,
-            target ? h("button", { type: "button", class: "btn small", "aria-label": `Open ${target.path} (${f.id})`, onclick: () => open(target) }, `Open ${target.path}`) : null);
+            target ? h("button", { type: "button", class: "btn small", "aria-label": `Open ${target.path} (${f.id})`, onclick: (e) => open(target, { button: e.currentTarget }) }, `Open ${target.path}`) : null);
         })));
     }
 
-    function open(doc, { focus = true, find = "", anchor = "" } = {}) {
+    async function load(doc) {
+      if (!read) throw new Error("Use Show documents to open this view again.");
+      const answer = await read(doc.path);
+      if (answer?.path !== doc.path || (!answer.too_large && typeof answer.text !== "string")) {
+        throw new Error("The agent didn't return the requested document.");
+      }
+      if (answer.too_large) {
+        doc.too_large = true;
+        doc.bytes = answer.bytes;
+        updateSummary();
+      } else {
+        doc.text = answer.text;
+        doc.title = docTitle(doc);
+        if (query.value.trim()) showResults();
+      }
+      labelButton(buttons.get(doc.path), doc);
+    }
+
+    // Keep the previous document usable while reading. A later choice wins, even if the
+    // first read finishes last. Its text still belongs to this view's cache.
+    let navigation = 0;
+    function navigate() {
+      error.replaceChildren();
+      loading.textContent = "";
+      return ++navigation;
+    }
+
+    async function open(doc, { focus = true, find = "", anchor = "", button = buttons.get(doc.path) } = {}) {
+      if (button?.getAttribute("aria-disabled") === "true") return;
+      const ticket = navigate();
+      if (!doc.too_large && typeof doc.text !== "string") {
+        loading.textContent = `Loading ${doc.path}…`;
+        const busy = h("span", { text: " Loading…" });
+        button.setAttribute("aria-disabled", "true");
+        button.append(busy);
+        try {
+          doc.reading ??= load(doc).finally(() => { delete doc.reading; });
+          await doc.reading;
+        } catch (err) {
+          if (ticket === navigation) {
+            error.replaceChildren(h("strong", { text: "Error: " }), `Couldn't open ${doc.path}: ${message(err)}`);
+          }
+          return;
+        } finally {
+          busy.remove();
+          button.removeAttribute("aria-disabled");
+          if (ticket === navigation) loading.textContent = "";
+        }
+        if (ticket !== navigation) return;
+      }
       current = doc;
       const g = ++generation;
-      shown = renderDocument(doc.text, {
-        renderer, theme: theme(), still: () => g === generation, ui,
-        link: (href, label) => docLink(doc, href, label),
-      });
-      article.replaceChildren(h("p", { class: "doc-path", id: "doc-path", text: doc.path }), shown.root);
       for (const [path, b] of buttons) {
         if (path === doc.path) b.setAttribute("aria-current", "page");
         else b.removeAttribute("aria-current");
       }
+      const path = h("p", { class: "doc-path", id: "doc-path", text: doc.path });
+      article.scrollTop = 0;
+      if (doc.too_large) {
+        shown = null;
+        article.replaceChildren(path, h("p", { text: notShown(doc) }));
+        toc.replaceChildren();
+        findingsBox.hidden = true;
+        if (focus) article.focus();
+        return;
+      }
+      shown = renderDocument(doc.text, {
+        renderer, theme: theme(), still: () => g === generation, ui,
+        link: (href, label) => docLink(doc, href, label),
+      });
+      article.replaceChildren(path, shown.root);
       const levels = shown.outline.map((o) => o.level);
       const base = levels.length ? Math.min(...levels) : 1;
       const entries = shown.outline.filter((o) => o.level - base < 3);
@@ -652,39 +779,31 @@ const docsReader = (() => {
           h("button", { type: "button", class: "toc-link", onclick: () => goTo(o.node) }, o.text))))
         : h("p", { class: "muted small", text: "This document has no headings." }));
       showFindings(doc);
-      article.scrollTop = 0;
       const hit = find ? [...shown.root.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, td, th, pre, figcaption")]
         .find((n) => n.textContent.toLowerCase().includes(find.toLowerCase())) : null;
-      const at = headingAt(anchor);
+      const at = shown.targets.get(anchor);
       if (hit) {
         hit.classList.toggle("search-hit", true);
         goTo(hit);
-      } else if (at) goTo(at.node);
+      } else if (at) goTo(at);
       else if (focus) article.focus();
       return shown;
     }
 
-    /// The heading of the document shown whose GitHub anchor is `anchor`, if any.
-    function headingAt(anchor) {
-      return anchor ? shown?.outline.find((o) => o.anchor === anchor) ?? null : null;
-    }
-
-    /// Follows a link to `doc` at the heading `anchor` names: another document is drawn first;
-    /// within the one shown, it goes to the heading, or to the document's start.
-    function follow(doc, anchor) {
-      if (doc !== current) {
-        open(doc, { anchor });
-        return;
-      }
-      const at = headingAt(anchor);
-      if (at) goTo(at.node);
+    /// Draw another document first; within the one shown, go straight to the target or the start.
+    function follow(doc, anchor, button) {
+      if (doc !== current) return open(doc, { anchor, button });
+      const at = shown.targets.get(anchor);
+      if (at) goTo(at);
       else {
+        navigate();
         article.scrollTop = 0;
         article.focus();
       }
     }
 
     function goTo(node) {
+      navigate();
       node.setAttribute("tabindex", "-1");
       node.scrollIntoView?.({ block: "start" });
       node.focus();
@@ -695,11 +814,13 @@ const docsReader = (() => {
       h("button", { type: "button", class: "skip-link", onclick: () => article.focus() }, "Skip to the document"),
       h("header", { class: "reader-head" },
         h("p", { class: "reader-title", text: data?.title || "Documents" }),
-        h("p", { class: "muted small", text: `${data?.source ? `${data.source} · ` : ""}${docs.length} document${docs.length === 1 ? "" : "s"} · read only` })),
+        summary, loading, error),
       h("aside", { class: "reader-side" },
         h("div", { class: "search", role: "search" },
           h("label", { for: "doc-search", text: "Search the documents" }), query,
-          h("p", { class: "muted small", id: "doc-search-hint", text: "Enter opens the first match; Escape clears." }),
+          h("p", { class: "muted small", id: "doc-search-hint" },
+            docs.some((d) => d.text == null) ? "Search paths and the text of documents you've opened. " : "",
+            "Enter opens the first match; Escape clears."),
           count, results),
         tree),
       article, h("div", { class: "reader-right" }, findingsBox, toc), status, dialog);
@@ -720,14 +841,55 @@ const docsReader = (() => {
     return { open, search: (q) => search(docs, q), get current() { return current; }, get shown() { return shown; }, ui };
   }
 
-  if (typeof document !== "undefined" && document.getElementById?.("docs-data")) {
-    let data = null;
-    try {
-      data = JSON.parse(document.getElementById("docs-data").textContent);
-    } catch {
-      data = { documents: [] };
+  // The sandbox has no API access. Only accept a port from the agent's page, and use a
+  // separate reply port per read so overlapping opens can finish in either order.
+  function connect(root, renderer) {
+    const disconnected = "Can't reach the Documents view. Use Show documents to open it again.";
+    const timer = setTimeout(() => {
+      root.replaceChildren(h("p", { class: "form-error", role: "alert", text: disconnected }));
+    }, 15000);
+    function receive(event) {
+      if (event.origin !== location.origin || event.data !== "proofkin-documents" || !event.ports[0]) return;
+      removeEventListener("message", receive);
+      const port = event.ports[0];
+      const read = (path) => new Promise((resolve, reject) => {
+        const { port1, port2 } = new MessageChannel();
+        // The host's API timeout is ten minutes. Also handle the host tab going away.
+        const timeout = setTimeout(() => {
+          port1.close();
+          reject(new Error(disconnected));
+        }, 11 * 60 * 1000);
+        port1.onmessage = ({ data }) => {
+          clearTimeout(timeout);
+          port1.close();
+          if (data?.error) reject(new Error(data.error));
+          else resolve(data);
+        };
+        port.postMessage(path, [port2]);
+      });
+      port.onmessage = ({ data }) => {
+        clearTimeout(timer);
+        start(root, data, { renderer, read });
+      };
+      port.postMessage(location.pathname);
     }
-    start(document.getElementById("docs-root"), data, { renderer: mermaidRenderer(globalThis.mermaid) });
+    addEventListener("message", receive);
+  }
+
+  const root = typeof document !== "undefined" && document.getElementById?.("docs-root");
+  if (root) {
+    const renderer = mermaidRenderer(globalThis.mermaid);
+    if (typeof location === "object" && location.hash.includes("&on-demand")) {
+      connect(root, renderer);
+    } else {
+      let data;
+      try {
+        data = JSON.parse(document.getElementById("docs-data").textContent);
+      } catch {
+        root.replaceChildren(h("p", { class: "form-error", role: "alert", text: "Couldn't read the document list." }));
+      }
+      if (data) start(root, data, { renderer });
+    }
   }
 
   return { diagramInfo, sanitizeSvg, mermaidRenderer, renderDocument, search, start, themeFromHash, NO_MERMAID };

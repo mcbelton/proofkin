@@ -260,6 +260,14 @@ const findings = [
   assert.ok(!$("#docs-review").hidden);
   assert.ok($("#docs-findings").hidden);
 
+  // A review that can't be read says why, beside the documents, not that it has no findings.
+  answer = () => ({ body: { url: "/preview/cap4/", source: "shared folder app", documents, review: true, findings: [], findings_error: "access denied" } });
+  docsView.open({ share: "app" });
+  await settle();
+  assert.equal($("#docs-error").textContent, "");
+  assert.ok(!$("#docs-frame").hidden && !$("#docs-findings").hidden && $("#docs-improve").hidden);
+  assert.equal($("#docs-findings-list").textContent, "Couldn't read the findings of review/ai-review.md: access denied");
+
   // Nothing of the review is drawn as HTML on the page.
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML/.test(source("docs.js")));
   console.log("ok: docs findings");

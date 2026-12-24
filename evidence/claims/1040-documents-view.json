@@ -3,7 +3,7 @@
     {
       "id": "UI-DOCUMENTS-VIEW-1040",
       "area": "ui",
-      "claim": "The Documents view (issue #1040) shows a folder's Markdown documents (README.md, then spec/, design/, review/ and docs/) with a tree, search and a table of contents. The documents come from a run's result (the documents its steps' patches created), from a folder this agent shares (read only, no symbolic links) or from a linked repository at a branch or a pull request's head, read through GitHub with the profile's account. POST /api/documents needs the token. It answers the address of a sandbox and the documents' paths, never their text. The sandbox is like the previews': an opaque origin (no allow-same-origin) with no network, under crate::docs::DOCS_CSP, both on its page and on the reader's files under /docs-sandbox/, which serves nothing else. In its page the documents are inert JSON data. The page shows it in a frame sandboxed the same way.",
+      "claim": "The Documents view (issue #1040) shows a folder's Markdown documents (README.md, then spec/, design/, review/ and docs/) with a tree, search and a table of contents. The documents come from a run's result (the documents its steps' patches created), from a folder this agent shares (read only, no symbolic links) or from a linked repository at a branch or a pull request's head, read through GitHub with the profile's account. POST /api/documents needs the token. It answers the address of a sandbox and the documents' paths, never their text. The sandbox is like the previews': an opaque origin (no allow-same-origin) with no network, under crate::docs::DOCS_CSP, both on its page and on the reader's files under /docs-sandbox/, which serves nothing else. In its page the list and findings are inert JSON data. The page shows it in a frame sandboxed the same way.",
       "tests": [
         "ui::the_documents_view_lists_a_design_packages_documents_and_serves_them_in_the_sandbox",
         "lib::docs::a_folders_documents_are_its_markdown_in_the_documented_folders_without_links",
@@ -14,12 +14,29 @@
       ]
     },
     {
+      "id": "UI-DOCUMENTS-OPEN-3692",
+      "area": "ui",
+      "claim": "POST /api/documents lists each document with its size, even past 400 documents or 2 MiB in total, up to the limits of UI-DOCUMENTS-BOUNDS-3692. POST /api/documents/open requires the token, checks access again and returns text only for a listed document of at most 2 MiB. Larger documents report their size without text and unlisted paths get a 404.",
+      "tests": [
+        "ui::documents_open_individually_up_to_two_mib_regardless_of_their_total_size",
+        "ui::documents_open_past_400_but_only_for_listed_paths_with_current_access"
+      ]
+    },
+    {
       "id": "UI-DOCUMENTS-DIAGRAMS-1040",
       "area": "ui",
-      "claim": "In the Documents view's sandbox (ui/docs-reader.js, issue #1040), Markdown is drawn with ui/markdown.js, so markup in a document stays text, its links to other documents are buttons that open them in the reader and its other links show their address as text. Each Mermaid block becomes a diagram figure: its title, a description and its source for screen readers, and Open large (zoom with + - 0), Copy SVG and Copy Mermaid source. The vendored, pinned Mermaid (vendor/mermaid, with its license) draws it with securityLevel strict, and its SVG is cleaned again of scripts, event handlers, frames, media and links out. A block that doesn't parse shows Mermaid's error and its source. Without Mermaid in the build, each diagram says so and shows its source. The reader's code makes no requests, sends no messages and reaches no other window.",
+      "claim": "In the Documents view's sandbox (ui/docs-reader.js, issue #1040), Markdown is drawn with ui/markdown.js. Empty <a id=\"x\"></a> anchors in prose mark places without showing the tags (#3693). Links within and between documents scroll to and focus the marked passage, including a paragraph starting with bold text or a heading following a standalone anchor. Other raw HTML, including anchors with href, extra attributes or content, and examples in code stay text. Links to available documents open them in the reader and links outside the list show their address as text. Each Mermaid block becomes a diagram figure: its title, a description and its source for screen readers, and Open large (zoom with + - 0), Copy SVG and Copy Mermaid source. The vendored, pinned Mermaid (vendor/mermaid, with its license) draws it with securityLevel strict, and its SVG is cleaned again of scripts, event handlers, frames, media and links out. A block that doesn't parse shows Mermaid's error and its source. Without Mermaid in the build, each diagram says so and shows its source. The reader makes no network requests and reaches no other window.",
       "tests": [
         "ui::the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox",
         "ui::task_text_shows_as_markdown_and_markup_stays_text"
+      ]
+    },
+    {
+      "id": "UI-DOCUMENTS-ON-DEMAND-3692",
+      "area": "ui",
+      "claim": "The Documents reader (#3692) lists all paths the agent answered, says what a limit left out, counts oversized documents and explains them in the tree, on open and at links. The page accepts only available paths on a private port and posts them to /api/documents/open with the original source. The reader opens the first document, reads others on demand, refreshes search as text arrives, follows anchors after loading, shows failures and lets the latest navigation win. Older inline documents still work.",
+      "tests": [
+        "ui::the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox"
       ]
     },
     {
