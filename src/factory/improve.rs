@@ -1442,7 +1442,7 @@ mod tests {
         failing.runs[0].output = Some(format!("The margin is 12%. Token {token}"));
         f.store.save_evaluation(&failing).unwrap();
         let task = FailedTask {
-            at: "2026-11-25T10:00:00Z".into(),
+            at: now(),
             agent: "fin-analyst@1.0.0".into(),
             worker: "fin-analyst".into(),
             attempts: Some(3),
