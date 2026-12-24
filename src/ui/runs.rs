@@ -355,7 +355,10 @@ pub(super) async fn get_run(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    run_details(&s, &id).map(Json).map_err(|e| {
+    run_details(&s, id).await.map(Json).map_err(|e| {
+        if e.is::<tokio::task::JoinError>() {
+            return internal(e);
+        }
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("{e:#}") })),
@@ -395,10 +398,17 @@ pub(super) async fn run_file(
 
 /// Saved run `id`: its summary, verdict, Markdown report, re-checked signatures, the steps
 /// with something to preview and where the steps' Microsoft 365 work context came from.
-pub(super) fn run_details(s: &Shared, id: &str) -> Result<Value> {
+pub(super) async fn run_details(s: &AppState, id: String) -> Result<Value> {
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || read_run_details(&s, &id)).await?
+}
+
+fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
     let dir = s.info.profile.runs_dir();
     let run = RunRecord::load(&dir, id)?;
-    let (run, checks) = run.reverified(Some(&dir.join(&run.id)));
+    let report = run.reverified(Some(&dir.join(&run.id)));
+    let resume = run_resume_json(s, id, &report);
+    let (run, checks) = report;
     let checks: Vec<Value> = checks
         .into_iter()
         .map(|(step, r)| match r {
@@ -427,13 +437,10 @@ pub(super) fn run_details(s: &Shared, id: &str) -> Result<Value> {
     // How many documents its steps created (POST /api/documents shows them).
     let documents = crate::docs::from_patches(patches.iter().map(|(_, p)| p.as_str())).len();
     let mut summary = run.summary();
-    // Only the list sees the runs that resume this one.
-    summary.resumed_by = RunRecord::list(&dir)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|r| r.id == run.id)
-        .map(|r| r.resumed_by)
-        .unwrap_or_default();
+    // Keep the freshly verified summary; only its incoming links need the index.
+    if let Some(indexed) = s.runs_index.snapshot().iter().find(|r| r.id == run.id) {
+        summary.resumed_by.clone_from(&indexed.resumed_by);
+    }
     Ok(json!({
         "summary": summary,
         "verdict": run.verdict_line(),
@@ -445,7 +452,7 @@ pub(super) fn run_details(s: &Shared, id: &str) -> Result<Value> {
         "tracked": run.tracked,
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
-        "resume": run_resume_json(s, id),
+        "resume": resume,
         // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
         "e2e": run.e2e_reports().count(),
         // Performance reports: GET /api/runs/{id}/perf shows them.
@@ -456,17 +463,12 @@ pub(super) fn run_details(s: &Shared, id: &str) -> Result<Value> {
 /// What resuming run `id` would reuse and run, where each failed step's work could be sent
 /// back to and the other peers and folders it could run on that the plan check accepts (see
 /// [`crate::resume::Resumed::preview`]), or why it can't be resumed.
-fn run_resume_json(s: &Shared, id: &str) -> Value {
+fn run_resume_json(s: &Shared, id: &str, report: &crate::resume::Reverified) -> Value {
     let profile = &s.info.profile;
     if let Some(why) = crate::resume::still_going(&profile.runs_in_progress_dir(), id) {
         return json!({ "refused": why });
     }
-    match crate::resume::prepare_profile(
-        profile,
-        id,
-        &s.agent.id().to_string(),
-        &crate::resume::Ask::default(),
-    ) {
+    match crate::resume::prepare_preview(profile, id, &s.agent.id().to_string(), report) {
         Ok(resumed) => {
             let peers = s.agent.peers();
             let squads = s.squads.lock().unwrap().clone();
@@ -907,6 +909,45 @@ pub(super) async fn audit(
 mod tests {
     use super::*;
     use crate::runs::RunSummary;
+
+    #[tokio::test]
+    async fn opening_one_of_1000_runs_keeps_its_resume_links_without_reading_the_others() {
+        use crate::runs::RECORD_LOADS;
+
+        let boss = crate::ui::images::tests::boss().await;
+        let dir = boss.server.shared.info.profile.runs_dir();
+        let text = "work @worker Do it";
+        let plan = Plan::parse(text).unwrap();
+        let states = BTreeMap::from([("work".to_owned(), StepState::Waiting)]);
+        let boss_id = boss.agent.id().to_string();
+        let mut run = RunRecord::new("boss", &boss_id, text, &plan, &states, 0);
+        for n in 1..=1000 {
+            run.id = format!("run-{n:04}");
+            run.resumes = match n {
+                3 | 5 => Some("run-0001".into()),
+                4 => Some("run-0002".into()),
+                _ => None,
+            };
+            run.save(&dir).unwrap();
+        }
+        let (_, list) = boss.get("/api/runs?limit=20").await;
+        assert_eq!(list["total"], 1000);
+        let runs = RunRecord::list(&dir).unwrap();
+        let expected = runs.iter().find(|r| r.id == "run-0001").unwrap();
+        assert_eq!(expected.resumed_by, ["run-0005", "run-0003"]);
+
+        RECORD_LOADS.lock().unwrap().insert(dir.clone(), Vec::new());
+        let (status, details) = boss.get("/api/runs/run-0001").await;
+        let loads = RECORD_LOADS.lock().unwrap().remove(&dir).unwrap();
+        assert_eq!(status, 200, "{details}");
+        assert_eq!(details["summary"]["id"], expected.id);
+        assert_eq!(details["summary"]["resumed_by"], json!(expected.resumed_by));
+        assert_eq!(loads.len(), 1, "only the requested record, once");
+        assert_eq!(loads[0].0, expected.id);
+        // This test's runtime has one async worker, the test thread.
+        assert_ne!(loads[0].1, std::thread::current().id());
+        boss.agent.shutdown().await;
+    }
 
     fn summary(n: u64) -> RunSummary {
         RunSummary {
