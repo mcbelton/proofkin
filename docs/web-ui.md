@@ -1552,9 +1552,20 @@ conversation](chat-context.md) has the details). No responder gets a conversatio
   conversation's first question has one too, with nothing used or withheld.
 - **The Context chip** under each answer (and under word of why none came) says how many parts
   its context used and withheld ("Context: 1 used, 2 withheld", or "Context: question only").
-  It is a button: it opens the answer's receipt under it, in words ("Turn · no room was left
-  for it"), naming the question a turn starts with where the page has read it; Escape, or the
-  chip again, closes it. An answer asked before receipts were kept has no chip.
+  It is a button: it opens the answer's receipt under it, "What went with the question", in
+  words; Escape, or the chip again, closes it. An answer asked before receipts were kept has
+  no chip. The receipt names what went as the memory panel does, never by id:
+  - a memory item by its words ("Fact: Alice owns the launch budget."), as a link to the turn it
+    comes from; one the memory no longer holds as "an item the memory no longer holds";
+  - a turn by its question, as a link that shows the turn in the conversation;
+  - a message the conversation no longer holds as "a deleted message".
+
+  A turn that went as part of the memory's sum says so ("as part of the memory's sum") and is
+  listed once, not under both Used and Withheld. So is a turn of which only passages went,
+  under Used, with why the rest stayed out. Each withheld entry says why, in words, as the
+  receipt keeps it: its labels, another responder's Microsoft 365 content, or the budget ("no
+  room was left for it in the budget"). The ids stay in the receipt's JSON and are not shown on
+  the page.
 - **Working memory** ([#2065](https://github.com/mcbelton/proofkin/issues/2065)):
   each conversation can keep typed items (goals, decisions, facts, open questions and more),
   each citing the messages it comes from, in `chats/<conversation>/memory.json`. An item the
@@ -1739,7 +1750,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `GET /api/chat/conversations` | Lists the conversations at hand, the latest active first, each with its `title`, `named_by` (`message`, `answer` or `owner`), `with` (`{"kind": "ask", "target", "name"}` for the responder asked last, or `{"kind": "private", "members"}`), `created_ms`, `last_activity_ms`, `messages` (how many), `m365`, `pinned` and `answering`; with how conversations are kept (`kept`), your `settings` and the `limits`. |
 | `GET /api/chat/archive` | Lists the archived ones, the latest active first, with `kept`. |
 | `GET /api/chat/conversations/{id}` | Shows a conversation, at hand or archived, with `last_activity_ms`, `answering`, `continued_from` and `continued_in` where it has them, and a page of its `messages`: its latest 50, or with `?before=<seq>` the 50 before message `seq`; `more` says whether older ones are left, and `message_count` how many it has. Each message has its `id`, `seq`, `role` (`owner`, `answer` or `peer`), `text` and `at_ms` and, where they apply, `tokens`, `labels`, `context_labels` (a question's, of the earlier turns it was asked with), `by`, `task`, `ended` (`failed` or `cancelled`), `model`, `sources`, `withheld`, `account`, `images`, `edited_ms` or `deleted_ms` (when you edited or deleted it) and an answer's `receipt`; with its answers' next steps, `actions` and `proposing` (see [Next steps from an answer](work-iq.md#next-steps-from-an-answer), which has their routes). |
-| `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld` (see [Receipts](chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
+| `GET /api/chat/conversations/{id}/receipts/{answer}` | The receipt of the answer with id `answer`: `answer`, `question`, `task`, `at_ms`, `budget` (`tokens`, `window` when it is known, and `from`: `window`, `fallback` or `cap`), `tokens` (`context`, `question`, `attachments`), `rung`, `used` and `withheld`, with `shown`, which names what was used and withheld (see [Receipts](chat-context.md#receipts)). 404 when it has none, as an answer asked before receipts were kept. |
 | `POST /api/chat/conversations/{id}/title` | Renames it: `{"title"}`, one line of at most 80 characters. |
 | `POST /api/chat/conversations/{id}/pin` | Pins it, `{"pinned": true}`, or unpins it; 400 while it is archived. |
 | `POST /api/chat/conversations/{id}/archive` | Archives it, `{"archived": true}` (400 while an answer is coming in it), or restores it, `{"archived": false}`; `archived` names a conversation archived to make room. |

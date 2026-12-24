@@ -2,7 +2,8 @@
 //! responder (see [`super::context`]), one JSON line each in the append-only `receipts.jsonl`
 //! of its folder (see [`super::folder`]). A receipt names its answer, its question, the
 //! messages its context used and those it withheld, with why, by their ids; the tokens of each
-//! part, and the budget. It holds no message's text.
+//! part, and the budget. It holds no message's text: what the owner's page names them by is
+//! derived when it is served (see [`shown`]).
 //!
 //! Keeping one appends its line and rewrites nothing; a last line a crash cut short while it was
 //! written is dropped on read, and cut off before the next append, which reads back from the
@@ -18,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use super::context::{Budget, Left, Pack, Rung, Used};
 use super::turn_log::estimate_tokens;
 use crate::attachments::AttachedText;
+
+pub mod shown;
 
 /// The receipts' file, in a conversation's folder.
 pub const RECEIPTS: &str = "receipts.jsonl";

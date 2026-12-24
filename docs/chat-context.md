@@ -167,6 +167,28 @@ conversation's history page (`GET /api/chat/conversations/{id}`), or alone by th
 (`GET /api/chat/conversations/{id}/receipts/{answer}`; 404 when the answer has none, as one
 asked before receipts were kept).
 
+Beside what the receipt keeps, the page gets `shown`
+([#3687](https://github.com/mcbelton/proofkin/issues/3687)): the same parts under `used` and
+`withheld`, each listed once and named as the
+[memory's panel](conversation-memory.md) names it. It is made each time the receipt is served,
+and never kept in `receipts.jsonl`:
+
+- a pinned item or the summary has its `items`, each with its `id`, `kind`, `text`, `status` and
+  the messages it `cites`. They are the items as the memory holds them now, which may have
+  changed since the question; one it no longer holds is `gone`, without words. So is one that went
+  before the memory was lost or corrupt and made anew (its `began_ms`), though another item has
+  its id now;
+- a turn, or passages of one, has its `turn`: its question's `id` and `seq`, to link to, and its
+  `question` on one line, cut to 60 characters. It never has the answer's text. When the
+  conversation no longer holds the question it is `deleted`, without words; when only the answer
+  was deleted, `answer_deleted`;
+- a turn that went as part of the memory's sum, which the receipt keeps as withheld
+  (`summarized`), is under `used`, marked `summed`; passages recalled from it are one entry with
+  it;
+- a turn left out for room of which passages went is under `used` only, with `why` the rest of it
+  stayed out;
+- each other entry withheld has its `why`, and its `labels` when they are why.
+
 ## On the page
 
 Under each answer in **Ask an agent** (and under word of why none came), a **Context** chip
@@ -175,10 +197,22 @@ says how many parts its context used and withheld ("Context: 1 used, 2 withheld"
 chip again) closes it. The receipt lists the budget and what set it ("Budget: 20,000 tokens,
 your limit (the model window is 128,000 tokens)."), the tokens of the context, the question and
 its attachments, how far down the ladder the context went, and each part it used, with its
-tokens and whether it was cut, and withheld, with why ("Turn · no room was left for it"), by its
-messages' ids. Where the page has read the question a turn starts with, it names it too. An
-answer asked before receipts were kept has no chip. An open receipt stays open as the
-conversation is drawn again.
+tokens and whether it was cut, and withheld, with why ("Turn · no room was left for it in the
+budget"). An answer asked before receipts were kept has no chip. An open receipt stays open as
+the conversation is drawn again.
+
+The receipt names each part as **What it remembers** does, from `shown`, and never shows an id:
+
+- a memory item by its kind and words ("Fact: Alice owns the launch budget."), linked to the
+  first turn it comes from that the conversation still holds. One you forgot since says so, and
+  one the memory no longer holds is "an item the memory no longer holds";
+- a turn by its question, linked to the turn. A message the conversation no longer holds is
+  "a deleted message", without a link;
+- a turn that went in the memory's sum once, under Used, "as part of the memory's sum";
+- a turn of which only passages went once, under Used, with why the rest stayed out.
+
+A link shows its turn in the conversation, reading the older pages first when it, or the question
+of the answer an item cites, is among them, and focuses it. The turn stays framed while a receipt or What it remembers is open.
 
 The page gives each question its id, a ULID, when you send it, and sends the same id when you
 send the same question to the same responder again after a send failed, which may have reached
