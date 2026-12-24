@@ -1109,7 +1109,7 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
                 .await
                 .map(Value::String)
         }
-        "get_run" => get_run(s, args),
+        "get_run" => get_run(s, args).await,
         "lessons" => Ok(lessons(&profile, tools.here)),
         develop::READ_ATTACHMENT => read_attachment(s, tools, &profile, args),
         "check_plan" => {

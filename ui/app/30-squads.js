@@ -998,22 +998,28 @@ async function loadRunLists({ hold = null, path = "/api/runs?lists=true" } = {})
   return res;
 }
 
-/** Evidence run `r`'s card (GET /api/runs), tagged with what the pane's find bar reads of it. */
-function runCard(r) {
+function runCardSummary(r) {
   const verdict = r.pull_request_checks_passed ? "PR checks passed"
     : r.claims ? (r.passed ? "Pass" : "Fail") : "No claims";
+  const counts = `${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`;
+  return { title: r.title, verdict, counts };
+}
+
+/** Evidence run `r`'s card (GET /api/runs), tagged with what the pane's find bar reads of it. */
+function runCard(r) {
+  const summary = runCardSummary(r);
   const status = r.passed || r.pull_request_checks_passed ? "done" : r.claims ? "failed" : "skipped";
   const links = [];
   if (r.resumes) links.push(" · Resumes run ", resumeRunLink(r.resumes));
   if (r.resumed_by?.length) links.push(" · Resumed by run ", ...r.resumed_by.flatMap((id, i) => [i ? ", " : null, resumeRunLink(id)]));
   const card = el("li", { class: "run-item", id: `run-${r.id}` },
     // Named by what it shows, its title and verdict (WCAG 2.5.3); its id is in its title.
-    el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id), title: `Evidence run ${r.id}` },
+    el("button", { type: "button", class: "run-open", onclick: () => openRun(r.id, summary), title: `Evidence run ${r.id}` },
       // What it was about is prose: its id only when it has no title.
       el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
       " ",
-      el("span", { class: `tag ${status}`, text: verdict })),
-    el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links));
+      el("span", { class: `tag ${status}`, text: summary.verdict })),
+    el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${summary.counts}`, ...links));
   // What the pane's find bar (ui/pane-find.js) reads of it.
   return typeof paneFindTag === "function" ? paneFindTag(card, paneFindRunRecord(r, status)) : card;
 }
@@ -1227,7 +1233,7 @@ function runStatsRunNode(run, i) {
     el("div", { class: "run-stats-run-head" },
       el("h3", { id: `${id}-h` }, ...(run.plan != null ? [`Plan ${run.plan} · run `] : ["Run "]), runId(run.run)),
       saved ? el("button", {
-        type: "button", class: "btn small", "aria-label": `Open evidence run ${run.run}`, onclick: () => openRun(run.run),
+        type: "button", class: "btn small", "aria-label": `Open evidence run ${run.run}`, onclick: () => openRun(run.run, { title }),
       }, "Open evidence run") : null),
     title ? el("p", { class: "small" }, ...wholeWords(title)) : null,
     el("p", { class: "task-meta" }, ...meta),

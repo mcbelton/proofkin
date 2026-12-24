@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-API-DETAIL-INDEX",
+      "area": "web ui",
+      "claim": "With 1,000 saved runs, GET /api/runs/{id} loads only the requested record, once, off the async worker. Its newest-first resumed_by links match a full scan. Indexed links survive unreadable records, and the report and resume preview use fresh signature checks, not the saved verdict.",
+      "tests": [
+        "lib::ui::runs::opening_one_of_1000_runs_keeps_its_resume_links_without_reading_the_others",
+        "ui::the_run_report_and_resume_preview_recheck_the_saved_work",
+        "ui::opening_short_and_long_evidence_runs_among_901_saved_runs"
+      ]
+    }
+  ]
+}

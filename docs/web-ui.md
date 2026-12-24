@@ -954,7 +954,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   and run without it**, or **Refuse and stop step**, which asks first
   ([more](knowledge-sharing.md#4-approval-beyond-the-scope)).
 - **Evidence runs**: every plan run, and every task kept as evidence, with what it was
-  about and its verdict. Open one to read its report (claims, checks, commits, signatures)
+  about and its verdict. Open one and the dialog shows **Loading the run…** right away,
+  with the title, verdict and step counts it already knows. Opening it again while it loads
+  shares the same request. If the read fails, the dialog says why and offers **Try again**.
+  Read its report (claims, checks, commits, signatures)
   and a fresh signature check, or **Download** its `run.json` for anyone to verify
   (`proofkin runs verify --file`). Its work can go in a pull request from there
   ([after the run](pull-request-steps.md)), or a new

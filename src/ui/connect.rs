@@ -1205,8 +1205,10 @@ async fn call_tool(s: &AppState, params: &Value) -> Result<Value, String> {
             },
             Err(e) => Err(format!("{e}")),
         },
-        "get_run" => text_arg(&args, "run_id")
-            .and_then(|id| run_details(s, &id).map_err(|e| format!("{e:#}"))),
+        "get_run" => match text_arg(&args, "run_id") {
+            Ok(id) => run_details(s, id).await.map_err(|e| format!("{e:#}")),
+            Err(error) => Err(error),
+        },
         "import_spec" => import_spec(s, &args).await,
         "factory_templates" => Ok(json!({ "templates": crate::factory::templates::list() })),
         "factory_list" => super::factory::agents(s).map_err(api_error),

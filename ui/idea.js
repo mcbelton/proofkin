@@ -1071,7 +1071,7 @@ function ideaRunNode(r) {
       }, "Open prototype") : null,
       ended ? el("button", {
         type: "button", class: "btn small", "aria-label": `Evidence run of ${label}`,
-        onclick: () => openRun(r.run),
+        onclick: () => openRun(r.run, { title: label, verdict: r.verdict }),
       }, "Evidence run") : null));
 }
 
