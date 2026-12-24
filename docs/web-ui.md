@@ -985,10 +985,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   up ([the run performance ledger](evidence-driven-development.md#the-run-performance-ledger)).
 - <a id="web-ui-resume"></a>**Resume…**: a plan whose run stopped (a step failed, was
   cancelled or didn't run) has **Resume…** on its card in **Tasks** and in its evidence
-  run ([resuming a run](plans.md#run-resume)). Opening the evidence run doesn't wait for
+  run ([resuming a run](plans.md#run-resume)), which says why instead while the run is being
+  resumed or if it is another agent's. Opening the evidence run doesn't wait for
   a resume preview. Each time you open **Resume…**, the dialog shows **Loading the resume
   preview…** while `GET /api/runs/{id}/resume-preview` checks the saved work and available
-  peers and squads afresh. It then lists the steps it reuses and those that run, each
+  peers and squads afresh; once loaded, the focus stays where it is. It then lists the steps it reuses and those that run, each
   with why, and for each failed step how it goes on: **Run it again** (the default),
   where it ran or on another peer or folder the plan check accepts (`#any:folder`
   among them; for a step with `apply=`, the peers other than the one that made the applied

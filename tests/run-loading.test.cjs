@@ -126,6 +126,7 @@ async function resumePreview() {
   assert.ok($("#resume-loading").hidden);
   assert.match($("#resume-lists").textContent, /Reused \(1\).*build.*Runs \(1\).*ship/);
   assert.ok(!submit.hasAttribute("aria-disabled"));
+  assert.equal(document.activeElement, $("#resume-cancel"), "a loaded preview leaves the focus on Cancel");
   await fire($("#resume-cancel"), "click");
   assert.equal(document.activeElement, button);
 
@@ -157,6 +158,32 @@ async function resumePreview() {
   assert.equal(submit.getAttribute("aria-disabled"), "true");
   await fire($("#resume-cancel"), "click");
   assert.equal($("#run-report").textContent, details.report);
+}
+
+async function moveWaitingStep() {
+  app.confirmDialog = async () => true;
+  const button = $("#run-resume button");
+  const ship = {
+    step: "ship", peer: "w1", on: "@w1:app", movable: true, places: ["@w2:app"], send_back: [], timeout_secs: null, timed_out: null,
+  };
+  const preview = {
+    steps: [{ step: "build", status: "done" }, { step: "ship", status: "cancelled" }],
+    reused: ["build"], runs: ["ship"], failed: [ship],
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  for (const moved of [false, true]) {
+    const moving = app.resumeWaitingStep({ id: 7, plan: 3, step: "ship" }, button);
+    await settle();
+    assert.equal(calls.at(-1).url, "/api/tasks/7");
+    calls.at(-1).resolve({ run: "r1" });
+    await settle();
+    assert.equal(calls.at(-1).url, "/api/runs/r1/resume-preview");
+    if (moved) $("#resume-submit").focus();
+    calls.at(-1).resolve(preview);
+    await moving;
+    assert.equal(document.activeElement, moved ? $("#resume-submit") : document.getElementById("resume-on-ship"));
+    await fire($("#resume-cancel"), "click");
+  }
 }
 
 async function lateReplies() {
@@ -206,7 +233,7 @@ async function reopenDuringRefresh() {
   assert.match($("#run-signatures").textContent, /invalid signature/);
 }
 
-loading().then(retry).then(switchBack).then(resumePreview).then(lateReplies).then(reopenDuringRefresh).then(() => {
+loading().then(retry).then(switchBack).then(resumePreview).then(moveWaitingStep).then(lateReplies).then(reopenDuringRefresh).then(() => {
   console.log("ok: the evidence run opens immediately and shares a pending read");
 }).catch((err) => {
   console.error(err);

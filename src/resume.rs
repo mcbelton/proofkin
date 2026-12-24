@@ -169,6 +169,12 @@ pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
     None
 }
 
+/// Why the agent `boss_id` can't resume run `id`, if `owner`, another agent, ran it.
+pub(crate) fn another_agents(id: &str, owner: &str, boss_id: &str) -> Option<String> {
+    (owner != boss_id)
+        .then(|| format!("run {id} is another agent's: only the agent that ran it resumes it"))
+}
+
 const AUTO_DELAYS: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(20 * 60)];
 /// How many times the boss resumes a run by itself.
 pub const AUTO_TRIES: usize = AUTO_DELAYS.len();
@@ -803,8 +809,8 @@ fn prepare_with(
         Some((run, _)) => run.clone(),
         None => RunRecord::load(runs_dir, id)?,
     };
-    if earlier.boss_id != boss_id {
-        bail!("run {id} is another agent's: only the agent that ran it resumes it");
+    if let Some(why) = another_agents(id, &earlier.boss_id, boss_id) {
+        bail!(why);
     }
     let written = Plan::parse(&earlier.plan_text)
         .with_context(|| format!("run {id}'s plan doesn't parse now"))?;

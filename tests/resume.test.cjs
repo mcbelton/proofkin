@@ -133,6 +133,10 @@ assert.deepStrictEqual(resumeRunState(details(false)),
   { resumes: null, resumedBy: [], offer: false, why: null });
 assert.deepStrictEqual(resumeRunState(details(false, { resumes: "r0", resumed_by: ["r2"] })),
   { resumes: "r0", resumedBy: ["r2"], offer: false, why: null });
+// Another agent's run, or one being resumed now, says why it offers no Resume….
+const refused = "run r1 is being resumed by run r2, which is still going";
+assert.deepStrictEqual(resumeRunState({ ...details(false), resume_refused: refused }),
+  { resumes: null, resumedBy: [], offer: false, why: refused });
 // A team run this agent led for boss's team step goes on when boss resumes its plan.
 const led = [{ plan: 4, step: "build", status: "failed", run: "r1", for_peer: "boss" }];
 assert.deepStrictEqual(resumeRunState(details(true), led),

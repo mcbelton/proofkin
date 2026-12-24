@@ -14207,6 +14207,7 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(graph[1]["after"], json!(["impl"]), "{details}");
     assert!(details.get("resume").is_none());
     assert_eq!(details["can_resume"], true);
+    assert_eq!(details["resume_refused"], Value::Null);
     let preview = format!("/api/runs/{id}/resume-preview");
     let resume = get(preview.clone()).await;
     assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{resume}");
@@ -14314,7 +14315,9 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(next["plan"], started["plan"], "{active}");
     assert_eq!(next["step_outcomes"]["review"], Value::Null, "{active}");
     assert_eq!(get(preview.clone()).await["refused"], why);
-    assert_eq!(get(format!("/api/runs/{id}")).await["can_resume"], false);
+    let details = get(format!("/api/runs/{id}")).await;
+    assert_eq!(details["can_resume"], false);
+    assert_eq!(details["resume_refused"], why);
 
     // impl writes the changelog; the review passes on its new work.
     gate.add_permits(1);

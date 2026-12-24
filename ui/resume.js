@@ -199,16 +199,19 @@ function resumeOffer(steps, tasks, runs = []) {
 
 /** What the evidence run dialog says of resuming run `run` (GET /api/runs/ID), with all tasks
  * (`tasks`): the run it resumes, the runs that resume it, whether it offers Resume… (not once
- * a run resumes it: that one goes on from it). A team run this agent led for a peer's team
- * step is that peer's to resume, with the plan the step is in. */
+ * a run resumes it: that one goes on from it), and why it can't be resumed, unless every
+ * step is done. A team run this agent led for a peer's team step is that peer's to resume,
+ * with the plan the step is in. */
 function resumeRunState(run, tasks = []) {
+  const refused = run.resume_refused ?? null;
   const resumedBy = run.summary?.resumed_by ?? [];
   const lead = tasks.find((t) => t.for_peer && t.run && t.run === run.summary?.id)?.for_peer ?? null;
   return {
     resumes: run.summary?.resumes ?? null,
     resumedBy,
     offer: Boolean(run.can_resume) && !resumedBy.length && !lead,
-    why: run.can_resume && lead ? `it ran ${lead}'s team step, so ${lead} resumes the plan that step is in` : null,
+    why: lead && (run.can_resume || refused)
+      ? `it ran ${lead}'s team step, so ${lead} resumes the plan that step is in` : refused,
   };
 }
 
@@ -315,7 +318,10 @@ async function resumeWaitingStep(task, button) {
       if (!run) throw new Error("This plan stopped but has no saved run to resume.");
       return openResumeDialog(run, button);
     });
-    if (opened) document.getElementById(`resume-on-${task.step}`)?.focus();
+    // Only from where the dialog put the focus: the user may have moved it while it loaded.
+    if (opened && document.activeElement === $("#resume-cancel")) {
+      document.getElementById(`resume-on-${task.step}`)?.focus();
+    }
   } catch (err) {
     toast(err.message, "error");
   }
@@ -375,7 +381,6 @@ async function openResumeDialog(runId, opener) {
   submit.removeAttribute("aria-describedby");
   renderResumeSteps();
   renderResumeLists();
-  ($("#resume-failed input, #resume-failed select") ?? submit).focus();
   return true;
 }
 
