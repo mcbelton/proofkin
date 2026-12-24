@@ -61,11 +61,13 @@ impl Query {
     }
 }
 
-/// The words whose hashes go on the wire, in the order they appear in the question.
+/// The words whose hashes go on the wire: the owner's first, then any room left for quotes.
 pub(crate) fn query_words(question: &str) -> Vec<String> {
     let (question, _) = crate::redact::redact(question);
+    let (typed, quote) = crate::chats::recall::question_parts(&question);
     let mut seen = BTreeSet::new();
-    words(&question)
+    words(&typed)
+        .chain(words(&quote))
         .filter(|word| seen.insert(word.clone()))
         .take(MAX_TERMS)
         .collect()

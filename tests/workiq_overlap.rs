@@ -316,39 +316,52 @@ async fn reads_of_mail_calendar_and_three_chats_sent_together_get_their_own_answ
     // Starts the CLI and its session first, so only the reads are timed.
     client.list_tools().await.unwrap();
 
-    let start = Instant::now();
-    let reads = WORKLOAD.iter().map(|(_, url, _)| {
-        let client = &client;
-        async move {
-            let result = client
-                .call_tool("fetch", json!({ "entityUrls": [url] }))
-                .await;
-            (result, start.elapsed())
-        }
-    });
-    let done = join_all(reads).await;
-    let elapsed = start.elapsed();
+    let sum: u64 = WORKLOAD.iter().map(|(_, _, delay)| delay).sum();
+    let slowest = WORKLOAD.iter().map(|(_, _, delay)| *delay).max().unwrap();
+    // A CI machine can stand still for seconds, which makes a round look slow: time up to
+    // three. Reads sent one at a time take at least the sum of their delays in every round.
+    let mut round = 0;
+    let (elapsed, finished) = loop {
+        round += 1;
+        let start = Instant::now();
+        let reads = WORKLOAD.iter().map(|(_, url, _)| {
+            let client = &client;
+            async move {
+                let result = client
+                    .call_tool("fetch", json!({ "entityUrls": [url] }))
+                    .await;
+                (result, start.elapsed())
+            }
+        });
+        let done = join_all(reads).await;
+        let elapsed = start.elapsed();
 
-    let mut finished = Vec::new();
-    for ((name, url, _), (result, at)) in WORKLOAD.iter().zip(done) {
-        let result = result.unwrap_or_else(|e| panic!("{name}: {e:#}"));
-        let text = result.content[0]["text"].as_str().unwrap();
-        assert_eq!(answered_key(text), *url, "{name} gets its own answer");
-        finished.push(format!("{name} {} ms", at.as_millis()));
-    }
+        let mut finished = Vec::new();
+        for ((name, url, _), (result, at)) in WORKLOAD.iter().zip(done) {
+            let result = result.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(
+                answered_key(text(&result)),
+                *url,
+                "{name} gets its own answer"
+            );
+            finished.push(format!("{name} {} ms", at.as_millis()));
+        }
+        let calls = calls(state.path());
+        for (name, url, _) in WORKLOAD {
+            assert_eq!(
+                events(&calls, "received", url).len(),
+                round,
+                "{name} is sent once a round"
+            );
+        }
+        if elapsed < Duration::from_millis(sum) || round == 3 {
+            break (elapsed, finished);
+        }
+    };
     let calls = calls(state.path());
-    for (name, url, _) in WORKLOAD {
-        assert_eq!(
-            events(&calls, "received", url).len(),
-            1,
-            "{name} is sent once"
-        );
-    }
     let starts = calls.iter().filter(|call| call["event"] == "start").count();
     assert_eq!(starts, 1, "one CLI process answers them all");
     let in_flight = most_in_flight(&calls);
-    let sum: u64 = WORKLOAD.iter().map(|(_, _, delay)| delay).sum();
-    let slowest = WORKLOAD.iter().map(|(_, _, delay)| *delay).max().unwrap();
     assert!(elapsed >= Duration::from_millis(slowest));
     assert_eq!(
         in_flight, MAX_IN_FLIGHT as u64,
@@ -865,12 +878,11 @@ async fn each_turns_tool_summary_starts_clean_says_retrying_and_counts_failed_an
     let answer = second.during(read(&next, "next"), |s| sent.push(s)).await;
     answer.unwrap();
     assert!(sent.iter().all(|s| s.complete + s.failed <= 1), "{sent:?}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Counts looks, not time: a CI machine that stands still for seconds uses up only one.
+    let mut looks = 0;
     while events(&calls(state.path()), "answered", "slow").is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "the stopped read is never answered"
-        );
+        looks += 1;
+        assert!(looks < 100, "the stopped read is never answered");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;

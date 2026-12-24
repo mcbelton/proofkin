@@ -549,7 +549,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   For model responders, **Look up context in peers' shared notes** is on by default.
   A question quoting Microsoft 365 content skips the preview and lookup, even when ticked.
   After you pause typing for 400 ms, the composer previews the words it hashes and the
-  peers it would ask. The responder, model and reasoning choices stay in place as you type.
+  peers it would ask. Your words come first, then quoted lines if there's room. Link text
+  counts, but URLs don't. The responder, model and reasoning choices stay in place as you type.
   The last preview for the responder stays visible, marked **Updating…**, and the button
   says **Checking…** while the new preview loads. With lookup on, you can send only after
   the preview matches your question. A change to which connected peers can receive the lookup

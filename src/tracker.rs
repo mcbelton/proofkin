@@ -191,6 +191,7 @@ pub use settling::{
     Closing, RepositoryRuns, SyncResult, Synced, WaitingRun, WaitingSub, settle, settle_other,
     sync, waiting_other,
 };
+pub(crate) use settling::{settle_other_with, settle_with, sync_with};
 pub(crate) use suggest::suggest_next;
 pub use suggest::{
     Context as SuggestContext, FailedRun, ReadyItem, Suggested, Suggestion, failed_runs,
@@ -387,6 +388,10 @@ struct Issue {
     open: bool,
     /// Closed as completed, not as not planned or a duplicate (#2975).
     completed: bool,
+    reopened: bool,
+    /// The event that last reopened it, while it counts as reopened (sub-issues are read
+    /// without it).
+    last_reopen: Option<String>,
     body: String,
     parent: Option<u64>,
     parent_repo: Option<String>,
@@ -398,6 +403,14 @@ struct Issue {
     summary: (u64, u64),
     /// Its labels' names (the sub-issues of an issue are read without them).
     labels: Vec<String>,
+}
+
+impl Issue {
+    /// Whether someone reopened it after the reopen `accepted` (an event's ID). GitHub keeps
+    /// saying an issue was reopened, even when the run did it before working on it.
+    fn reopened_since(&self, accepted: Option<&String>) -> bool {
+        self.reopened && (self.last_reopen.is_none() || self.last_reopen.as_ref() != accepted)
+    }
 }
 
 /// What a plan draft reads from GitHub about its issue.
@@ -471,6 +484,20 @@ fn op(field: &'static str, input_type: &'static str, input: Value) -> Op {
         input,
         select: "clientMutationId",
     }
+}
+
+/// [`op`], answering with the issue's last reopen (see [`Run::note_reopen`]).
+fn issue_op(field: &'static str, input_type: &'static str, input: Value) -> Op {
+    Op {
+        select: "issue { id timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { id } } } }",
+        ..op(field, input_type, input)
+    }
+}
+
+/// The event that last reopened issue `v`, if it was read with it.
+fn last_reopen(v: &Value) -> Option<String> {
+    let id = v.pointer("/timelineItems/nodes/0/id")?.as_str()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// The comment `body` on issue `subject` (its id) that a run's tracking posts, marked as its
@@ -771,15 +798,25 @@ pub struct TrackedRun {
     /// that is In progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_before: Option<String>,
-    /// The issues it worked on that were closed as completed when it passed with merged pull
-    /// requests, with its own issue that a run made, which it closes as completed itself: those
-    /// it finished, which supersede what failed runs left open on them (#2975). Empty if it
-    /// finished none, as a plan that leaves its issue open, if it didn't pass, if GitHub
-    /// couldn't tell, or if its tracking didn't end in time. None only for a run saved before
-    /// #2975, which counts as having finished every issue of its work, as the tracker took it
-    /// then.
+    /// Issues confirmed completed when it passed with merged pull requests, including its
+    /// own step and run issues. None only for runs saved before #2975.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed: Option<Vec<IssueRef>>,
+    /// Each close skipped or refused, naming the issue and why, even if a retry worked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_problems: Vec<String>,
+    /// Unconfirmed closes of a passed, merged run, by GitHub node ID. Unlike the
+    /// history in `close_problems`, these are removed once settled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_closes: BTreeMap<String, IssueRef>,
+    /// When each of `pending_closes` started, in seconds since the Unix epoch, so retries
+    /// stop after a time however often the agent restarts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_since: BTreeMap<String, u64>,
+    /// The reopens the run accepted, by its issues' GitHub node IDs: the event that last
+    /// reopened each before the run worked on it. Any later one is a person's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accepted_reopens: BTreeMap<String, String>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -912,8 +949,22 @@ impl TrackedRun {
                     .unwrap_or_default()
             ));
         }
-        lines.extend(self.problems.iter().map(|p| format!("tracker: {p}")));
+        lines.extend(self.warnings(0).map(|p| format!("tracker: {p}")));
         lines
+    }
+
+    /// Keeps when each pending close started: `now` for a new one, none for one settled.
+    fn date_pending(&mut self, now: u64) {
+        self.pending_since
+            .retain(|node, _| self.pending_closes.contains_key(node));
+        for node in self.pending_closes.keys() {
+            self.pending_since.entry(node.clone()).or_insert(now);
+        }
+    }
+
+    /// Problems since tracking started, including close decisions made at the end.
+    pub(crate) fn warnings(&self, known: usize) -> impl Iterator<Item = &String> {
+        self.problems.iter().skip(known).chain(&self.close_problems)
     }
 }
 
@@ -926,6 +977,10 @@ struct StepIssue {
     url: String,
     item: Option<String>,
     open: bool,
+    /// Already reopened when we took it up, or reopened by this run.
+    reopened: bool,
+    /// The event of that reopen.
+    last_reopen: Option<String>,
 }
 
 impl From<&Issue> for StepIssue {
@@ -937,6 +992,8 @@ impl From<&Issue> for StepIssue {
             url: i.url.clone(),
             item: i.item.clone(),
             open: i.open,
+            reopened: i.reopened,
+            last_reopen: i.last_reopen.clone(),
         }
     }
 }
@@ -985,6 +1042,9 @@ struct Run {
     /// The issues it worked on that it finished, as [`TrackedRun::completed`] says, once it
     /// passed and read them: none until then.
     completed: Vec<IssueRef>,
+    close_problems: Vec<String>,
+    /// Set only while finishing a passed run with all its pull requests merged.
+    pending_closes: Option<BTreeMap<String, IssueRef>>,
 }
 
 /// What a run's tracking does once GitHub's limit for creating content allows it (see
@@ -1166,40 +1226,32 @@ fn made_by_a_run(issue: &Issue) -> bool {
     issue.body.contains(RUN_MARKER)
 }
 
-/// The step issues runs in this process work on now, by host, repository and number.
-/// Another run on the same issue makes its own sub-issue for a step they share instead
-/// of taking one in use; once a run has ended, a later run (the same plan again, after
-/// a failure) takes its sub-issues up again.
-static IN_USE: std::sync::Mutex<std::collections::BTreeSet<(String, String, u64)>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+type IssueKey = (String, String, u64);
 
-/// Whether a run in this process works on issue `repo#number` on `host` now as one of its
-/// steps' issues (see [`IN_USE`]).
-fn step_in_use(host: &str, repo: &str, number: u64) -> bool {
-    let key = (host.to_owned(), repo.to_ascii_lowercase(), number);
-    IN_USE
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .contains(&key)
-}
-
-/// A run's claim on its step issues (see [`IN_USE`]), given up when the run is dropped:
+/// A run's claim on its step issues, given up when the run is dropped:
 /// when it has ended, or was cancelled.
-#[derive(Debug)]
 struct Claim {
+    api: Arc<dyn Api>,
     host: String,
-    issues: HashSet<(String, String, u64)>,
+    issues: HashSet<IssueKey>,
 }
 
 impl Claim {
-    fn new(config: &TrackerConfig) -> Self {
+    fn new(tracker: &Tracker) -> Self {
         Self {
-            host: config.host.clone(),
+            api: tracker.api.clone(),
+            host: tracker.config.host.clone(),
             issues: HashSet::new(),
         }
     }
 
+    /// Only take over a free sub-issue. Explicitly named or resumed issues, on the
+    /// other hand, can be shared and must count every live run.
     fn take(&mut self, issue: &Issue) -> bool {
+        self.register(issue, false)
+    }
+
+    fn register(&mut self, issue: &Issue, shared: bool) -> bool {
         let key = (
             self.host.clone(),
             issue.repo.to_ascii_lowercase(),
@@ -1208,10 +1260,12 @@ impl Claim {
         if self.issues.contains(&key) {
             return true;
         }
-        let mut used = IN_USE.lock().unwrap_or_else(|err| err.into_inner());
-        if !used.insert(key.clone()) {
+        let mut used = self.api.working().steps();
+        let count = used.entry(key.clone()).or_default();
+        if *count > 0 && !shared {
             return false;
         }
+        *count += 1;
         self.issues.insert(key);
         true
     }
@@ -1220,16 +1274,26 @@ impl Claim {
     /// issues.
     fn others_use(&self, repo: &str, number: u64) -> bool {
         let key = (self.host.clone(), repo.to_ascii_lowercase(), number);
-        !self.issues.contains(&key) && step_in_use(&key.0, &key.1, key.2)
+        let used = self.api.working().steps();
+        used.get(&key).copied().unwrap_or(0) > usize::from(self.issues.contains(&key))
+    }
+
+    fn release(&mut self) {
+        let mut used = self.api.working().steps();
+        for key in self.issues.drain() {
+            if let Some(count) = used.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    used.remove(&key);
+                }
+            }
+        }
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut used = IN_USE.lock().unwrap_or_else(|err| err.into_inner());
-        for key in &self.issues {
-            used.remove(key);
-        }
+        self.release();
     }
 }
 
@@ -1237,18 +1301,33 @@ impl Drop for Claim {
 /// runs work on each, and the board status it goes back to once none does (see [`Working`]).
 /// Those of every run in this process are in [`WORKING`]; a fake GitHub in tests has its own.
 #[derive(Default)]
-pub struct WorkingIssues(std::sync::Mutex<WorkingMap>);
+pub struct WorkingIssues {
+    runs: std::sync::Mutex<WorkingMap>,
+    steps: std::sync::Mutex<BTreeMap<IssueKey, usize>>,
+}
 
 /// Each issue runs work on, by host, repository and number: how many, and the status to go
 /// back to.
-type WorkingMap = BTreeMap<(String, String, u64), (usize, Option<String>)>;
+type WorkingMap = BTreeMap<IssueKey, (usize, Option<String>)>;
 
 /// The issues the runs in this process work on now.
-static WORKING: WorkingIssues = WorkingIssues(std::sync::Mutex::new(BTreeMap::new()));
+static WORKING: WorkingIssues = WorkingIssues {
+    runs: std::sync::Mutex::new(BTreeMap::new()),
+    steps: std::sync::Mutex::new(BTreeMap::new()),
+};
 
 impl WorkingIssues {
     fn lock(&self) -> std::sync::MutexGuard<'_, WorkingMap> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.runs.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn steps(&self) -> std::sync::MutexGuard<'_, BTreeMap<IssueKey, usize>> {
+        self.steps.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn step_in_use(&self, host: &str, repo: &str, number: u64) -> bool {
+        let key = (host.to_owned(), repo.to_ascii_lowercase(), number);
+        self.steps().contains_key(&key)
     }
 
     /// How many runs work on issue `repo#number` on `host` now.
@@ -1331,6 +1410,8 @@ mod tests {
             url: "https://github.com/acme/app/issues/160".into(),
             open: true,
             completed: false,
+            reopened: false,
+            last_reopen: None,
             body,
             parent: None,
             parent_repo: None,
@@ -1366,6 +1447,8 @@ mod tests {
             url: "https://github.com/acme/app/issues/13".into(),
             open: true,
             completed: false,
+            reopened: false,
+            last_reopen: None,
             body: "GET /orders".into(),
             parent: None,
             parent_repo: None,

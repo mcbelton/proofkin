@@ -41,8 +41,10 @@ ship after ok pr @alice:shop
   applies).
 - After a [fan-in](evidence-driven-development.md#fan-in-steps), a pull request step opens one pull request with all the
   work the fan-in joins: from the fan-in's branch, which has the work of each step it
-  applies. The pull request closes the issue of each of those steps too, on a
-  [tracked run](lifecycle.md#tracked-work).
+  applies. On a [tracked run](lifecycle.md#tracked-work), the pull request lists `Closes #N`
+  for its own step and every step whose work it carries, following `apply=` back through
+  reviews and every input of a fan-in. It leaves out the run's `track:` issue and work an
+  earlier pull request already carried (#3611).
 - **Run the tests a step adds before its pull request opens.** In a Rust folder, a model
   step whose work goes to a pull request uses `verify=fmt,clippy,changed`: its worker runs
   `fmt`, `clippy` and the tests the change adds or edits, with the unit tests of the source

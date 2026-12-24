@@ -68,6 +68,8 @@ const BUSY: Duration = Duration::from_secs(3);
 /// chunk's length counts.
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
+/// A quote-only term's share of the last turn's per-term weight, not an absolute weight.
+const QUOTE_WEIGHT: f64 = 0.9;
 /// Reciprocal Rank Fusion's constant: a hit ranked `r` in a ranking adds `1 / (RRF_K + r)`.
 const RRF_K: f64 = 60.0;
 /// How many chunks' vectors are computed in one call of the embedding model.
@@ -267,6 +269,19 @@ impl Index {
         meaning: &str,
         limit: usize,
     ) -> Result<Vec<Hit>> {
+        self.recall_with_quotes(conversation, terms, own, 0, meaning, limit)
+    }
+
+    /// As [`Self::recall`], with `quote_terms` trailing words found only in quoted lines.
+    pub(super) fn recall_with_quotes(
+        &self,
+        conversation: &str,
+        terms: &str,
+        own: usize,
+        quote_terms: usize,
+        meaning: &str,
+        limit: usize,
+    ) -> Result<Vec<Hit>> {
         if !self.dir.is_dir() {
             return Ok(Vec::new());
         }
@@ -290,7 +305,7 @@ impl Index {
             return Ok(Vec::new());
         }
         self.with_ready(Behind::One(conversation), |conn| {
-            let lexical = ranked(conn, conversation, &terms, own, limit)?;
+            let lexical = ranked(conn, conversation, &terms, own, quote_terms, limit)?;
             let Some((model, asked)) = &asked else {
                 return Ok(lexical);
             };
@@ -1135,15 +1150,15 @@ fn hits(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
 /// term across the whole index, which takes long in a large one.
 ///
 /// The first `own` terms are the question's own, each weighing in full. The others, what the
-/// question follows up (the working memory's entities, the last turn), each weigh `own` over
-/// their count, at most in full: together no more than the question's own, so a passage with
-/// the question's words isn't outranked by one with many words of the turn before. Without a
-/// term of the question's own, or with only those, each weighs in full, as bm25 weighs them.
+/// question follows up (entities, the last turn, quotes), share at most that much weight.
+/// Each gets `own` over their count, capped at one, or one when there are no own terms.
+/// A word found only in a quote gets a fraction of that, even for a short quote.
 fn ranked(
     conn: &Connection,
     conversation: &str,
     terms: &[String],
     own: usize,
+    quote_terms: usize,
     limit: usize,
 ) -> Result<Vec<Hit>> {
     if terms.is_empty() || limit == 0 {
@@ -1154,9 +1169,10 @@ fn ranked(
         0 => 1.0,
         own => (own as f64 / (terms.len() - own).max(1) as f64).min(1.0),
     };
-    let weights: Vec<f64> = (0..terms.len())
-        .map(|term| if term < own { 1.0 } else { others })
-        .collect();
+    let mut weights = vec![others; terms.len()];
+    weights[..own].fill(1.0);
+    let first_quote = terms.len().saturating_sub(quote_terms).max(own);
+    weights[first_quote..].fill(others * QUOTE_WEIGHT);
     let any: Vec<String> = terms.iter().map(|term| quoted(term)).collect();
     let query = format!(
         "conversation : ^{} AND text : ({})",
@@ -2025,7 +2041,7 @@ mod tests {
 
         let alone = bm25.recall(&c.id, asked, usize::MAX, asked, 10).unwrap();
         let conn = bm25.existing().unwrap().unwrap();
-        let ranking = ranked(&conn, &c.id, &recall_terms(asked), usize::MAX, 10).unwrap();
+        let ranking = ranked(&conn, &c.id, &recall_terms(asked), usize::MAX, 0, 10).unwrap();
         assert_eq!(alone, ranking);
         let found: Vec<&str> = alone.iter().map(|hit| hit.message.as_str()).collect();
         assert_eq!(

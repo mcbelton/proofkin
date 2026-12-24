@@ -21,6 +21,10 @@
 //! draft with the message alone, and says why. Thread and mail text reach the model only in
 //! [`crate::boundary::wrap`] envelopes, as data, never instructions, and never as the grounds
 //! of a claim. Nothing here is kept beyond the draft.
+//!
+//! A repository question's conversation is read here too, when the owner has it sent to the
+//! task that answers the question (#3053). What that task gets of it is kept, in its plan and
+//! run (see [`crate::inbox::actions::repo_question::answer::Conversation`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
@@ -200,6 +204,9 @@ pub struct Message {
     pub text: String,
     /// Before or after the question.
     pub when: When,
+    /// Whether the limits cut its text, maybe inside a word.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 /// A mail of the conversation.
@@ -227,6 +234,9 @@ pub struct Mail {
     pub latest: bool,
     /// Whether it is the mail the draft was asked for.
     pub asked: bool,
+    /// Whether the limits cut its text, maybe inside a word.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 impl Mail {
@@ -274,7 +284,11 @@ impl Line for Message {
         &self.text
     }
     fn cut_to(self, text: String) -> Self {
-        Self { text, ..self }
+        Self {
+            text,
+            cut: true,
+            ..self
+        }
     }
 }
 
@@ -286,7 +300,11 @@ impl Line for Mail {
         &self.text
     }
     fn cut_to(self, text: String) -> Self {
-        Self { text, ..self }
+        Self {
+            text,
+            cut: true,
+            ..self
+        }
     }
 }
 
@@ -378,6 +396,9 @@ pub struct ThreadRead {
     /// How many messages after the question the read found, those the draft doesn't get
     /// included.
     pub found_after: usize,
+    /// How many of the messages the read found its own limits left out (see
+    /// [`around_question`]).
+    pub over_limits: usize,
     /// Why reading back through the chat stopped early, if it did.
     pub stopped: Option<Stopped>,
 }
@@ -449,6 +470,7 @@ impl ThreadRead {
                 } else {
                     When::After
                 },
+                cut: false,
             })
             .filter(|message| !message.text.is_empty())
             .collect();
@@ -546,7 +568,9 @@ pub async fn read_thread(
         }
     };
     let found_after = found.iter().filter(|m| m.when == When::After).count();
+    let count = found.len();
     let (messages, capped) = around_question(found);
+    let over_limits = count - messages.len();
     let before = messages.iter().filter(|m| m.when == When::Before).count();
     let stopped = if capped {
         Some(Stopped::Chars)
@@ -558,6 +582,7 @@ pub async fn read_thread(
     Ok(ThreadRead {
         messages,
         found_after,
+        over_limits,
         stopped,
     })
 }
@@ -715,6 +740,7 @@ fn collect<'a>(
             } else {
                 When::After
             },
+            cut: false,
         });
     }
 }
@@ -841,6 +867,7 @@ pub async fn read_conversation(
             text: mail_text(item),
             latest: false,
             asked: id == asked.id,
+            cut: false,
         });
     }
     mails.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
@@ -1163,6 +1190,9 @@ pub struct Context {
     pub chosen_out: usize,
     /// How many older ones the limits left out.
     pub over_limits: usize,
+    /// How many of a chat's messages the read of it had left out already, by its own limits.
+    #[serde(skip)]
+    pub unread: usize,
     /// How many of the conversation's mails were left out because one of the reply's
     /// recipients wasn't on them.
     pub not_on: usize,
@@ -1343,6 +1373,7 @@ impl Context {
                     ));
                 }
                 self.since = Some(Since::Messages(read.after()));
+                self.unread += read.over_limits;
                 let mut reading = read.reading();
                 let (chosen, out) = chosen(read.messages, choice, |m| m.id.as_deref());
                 self.chosen_out += out;
