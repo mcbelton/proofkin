@@ -42,6 +42,19 @@ keep a history of their changes. Each entry reads like *Changed by you yesterday
 UI*: who changed it (you, a peer by its name, or Proofkin), when, and where from (web UI, CLI,
 peer or automatic).
 
+**History…** shows changes in words, not raw JSON
+([#3790](https://github.com/mcbelton/proofkin/issues/3790)).
+
+- For [Inbox handlers](inbox.md#data-handling-and-retention), each line names the action
+  and, where it applies, the repository. If you remove a repository's own policy, the line
+  shows the policy it inherits, even if it stays the same: *File an issue or work item in
+  owner/repo: from auto to the action's setting (auto)*. A separate line says when `auto`
+  acts if that changed.
+- Other settings show the path to each changed field (*Brief › Sources: from 3 to 5*) or
+  what a list gained and lost (*Labels: added Finance; removed General*). Values include
+  *Not set*, *Empty*, *On* and *Off*. A complex list item gets a short summary.
+- For entries longer than five lines, **Show all N changes** reveals the rest.
+  **Show fewer changes** returns to the first five.
 - **It keeps the last 20 changes per setting, with no time limit.** An older entry is dropped
   when a twenty-first change is made, and no entry is dropped because it is old.
 - **Each entry keeps the value before the change**, so the history can show what it was.
