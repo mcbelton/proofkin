@@ -22852,6 +22852,14 @@ fn a_relative_link_opens_the_other_document_in_the_reader_at_its_heading() {
     run_docs_markdown_case("links");
 }
 
+/// A diagram's description, which only a screen reader hears, is positioned: the reader's
+/// document pane holds it, so one far down a long document doesn't stretch the reader's page
+/// into blank space (#3694).
+#[test]
+fn the_documents_reader_holds_a_diagrams_description_in_the_pane_that_scrolls() {
+    run_docs_markdown_case("diagram");
+}
+
 /// README.md stays a short front page, at most 50 KiB, so GitHub's repository page shows all
 /// of it (#3205); every relative link and #anchor in README.md and docs/**/*.md, and the app's
 /// links into the docs (src/repo_fit.rs, src/ui/connect.rs), resolve to a file git tracks with

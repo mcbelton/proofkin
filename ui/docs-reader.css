@@ -92,9 +92,11 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
   grid-area: side; overflow: auto; overscroll-behavior: contain; padding: 12px;
   border-right: 1px solid var(--border); background: var(--surface);
 }
+/* Positioned, so it holds its diagrams' descriptions (.visually-hidden): one far down a long
+   document would otherwise stretch the page past the panes, into blank space (#3694). */
 .reader-main {
-  grid-area: main; overflow: auto; overscroll-behavior: contain; padding: 16px 24px 48px;
-  background: var(--surface);
+  grid-area: main; position: relative; overflow: auto; overscroll-behavior: contain;
+  padding: 16px 24px 48px; background: var(--surface);
 }
 .reader-main:focus { outline: none; }
 .reader-main:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
