@@ -178,6 +178,7 @@ async fn documents(
 ) -> Result<Json<Value>, ApiError> {
     let patches;
     let api;
+    let mut left_out = Vec::new();
     let (docs, title, source) = if let Some(run) = &body.run {
         validate_name(run).map_err(|_| bad_request("invalid run"))?;
         if let Some(step) = &body.step {
@@ -213,11 +214,16 @@ async fn documents(
             .get(name)
             .map(|share| share.path.clone())
             .ok_or_else(|| bad_request(format!("this agent shares no folder '{name}'")))?;
-        let docs = tokio::task::spawn_blocking(move || crate::docs::from_dir(&path))
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
-        (docs, name.clone(), format!("shared folder {name}"))
+        let (docs, walk) = tokio::task::spawn_blocking(move || {
+            let mut walk = crate::docs::Walk::default();
+            crate::docs::from_dir(&path, &mut walk).map(|docs| (docs, walk))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        let source = format!("shared folder {name}");
+        left_out.extend(walk.left_out(&source));
+        (docs, name.clone(), source)
     } else if let Some(name) = &body.repo {
         let (repo, creds) = linked(s, name)?;
         let branch = body
@@ -231,9 +237,11 @@ async fn documents(
             (None, None) => crate::docs::At::Branch(repo.branch.clone()),
         };
         api = crate::tracker::GhApi::new(creds);
-        let (docs, label) = crate::docs::from_github(&api, &repo.slug, &at)
+        let mut walk = crate::docs::Walk::default();
+        let (docs, label) = crate::docs::from_github(&api, &repo.slug, &at, &mut walk)
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
+        left_out.extend(walk.left_out(&repo.slug));
         (docs, repo.slug.clone(), label)
     } else if let Some(name) = &body.project {
         let profile = s.info.profile.reload().map_err(internal)?;
@@ -255,8 +263,10 @@ async fn documents(
                 .find(|r| r.slug.eq_ignore_ascii_case(slug))
                 .map_or("HEAD", |r| r.branch.as_str());
             let at = crate::docs::At::Branch(branch.to_owned());
-            match crate::docs::from_github(&api, slug, &at).await {
+            let mut walk = crate::docs::Walk::default();
+            match crate::docs::from_github(&api, slug, &at, &mut walk).await {
                 Ok((docs, label)) => {
+                    left_out.extend(walk.left_out(slug));
                     repos.push((slug.clone(), docs));
                     labels.push(label);
                 }
@@ -277,6 +287,12 @@ async fn documents(
              or a project",
         ));
     };
+    let total = docs.len();
+    let (docs, more) = crate::docs::keep_first(docs, crate::docs::MAX_DOCS);
+    if more > 0 {
+        let [more, most] = [more, crate::docs::MAX_DOCS].map(|n| crate::llm::thousands(n as u64));
+        left_out.insert(0, format!("{more} past the first {most} documents"));
+    }
     if let Some(path) = open {
         let Some(doc) = docs.get(path) else {
             return Err((
@@ -297,7 +313,11 @@ async fn documents(
         return Ok(Json(json!({ "path": path, "bytes": bytes, "text": text })));
     }
     if docs.is_empty() {
-        return Err(bad_request(crate::docs::NONE_HERE));
+        let mut none = crate::docs::NONE_HERE.to_owned();
+        if !left_out.is_empty() {
+            none += &format!("; not read: {}", left_out.join("; "));
+        }
+        return Err(bad_request(none));
     }
     // Only the review is needed for the findings the owner can pick from (#1041).
     let review = docs.get(crate::docs_review::REVIEW);
@@ -326,9 +346,9 @@ async fn documents(
         "title": title,
         "source": source,
         "documents": documents,
-        "total": documents.len(),
+        "total": total,
         "limit_bytes": crate::docs::MAX_BYTES,
-        "left_out": [],
+        "left_out": left_out,
         "review": crate::docs_review::REVIEW,
         "findings": findings,
     });

@@ -16,7 +16,7 @@
     {
       "id": "UI-DOCUMENTS-OPEN-3692",
       "area": "ui",
-      "claim": "POST /api/documents lists every document with its size, even past 400 documents or 2 MiB in total. POST /api/documents/open requires the token, checks access again and returns text only for a listed document of at most 2 MiB. Larger documents report their size without text and unlisted paths get a 404.",
+      "claim": "POST /api/documents lists each document with its size, even past 400 documents or 2 MiB in total, up to the limits of UI-DOCUMENTS-BOUNDS-3692. POST /api/documents/open requires the token, checks access again and returns text only for a listed document of at most 2 MiB. Larger documents report their size without text and unlisted paths get a 404.",
       "tests": [
         "ui::documents_open_individually_up_to_two_mib_regardless_of_their_total_size",
         "ui::documents_open_past_400_but_only_for_listed_paths_with_current_access"
@@ -34,7 +34,7 @@
     {
       "id": "UI-DOCUMENTS-ON-DEMAND-3692",
       "area": "ui",
-      "claim": "The Documents reader (#3692) lists all paths, counts oversized documents and explains them in the tree, on open and at links. The page accepts only available paths on a private port and posts them to /api/documents/open with the original source. The reader opens the first document, reads others on demand, refreshes search as text arrives, follows anchors after loading, shows failures and lets the latest navigation win. Older inline documents still work.",
+      "claim": "The Documents reader (#3692) lists all paths the agent answered, says what a limit left out, counts oversized documents and explains them in the tree, on open and at links. The page accepts only available paths on a private port and posts them to /api/documents/open with the original source. The reader opens the first document, reads others on demand, refreshes search as text arrives, follows anchors after loading, shows failures and lets the latest navigation win. Older inline documents still work.",
       "tests": [
         "ui::the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox"
       ]

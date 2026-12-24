@@ -123,9 +123,9 @@ async function readerChannel() {
   const url = "/preview/cap/";
   const calls = [];
   const data = {
-    url, source: "app at #12", total: 450, limit_bytes: 2 ** 21,
+    url, source: "app at #12", total: 5450, limit_bytes: 2 ** 21,
     documents: Array.from({ length: 449 }, (_, i) => ({ path: `docs/${i}.md`, bytes: 20, too_large: false })),
-    left_out: [], review: true, findings: [],
+    left_out: ["5,000 past the first 450 documents", "another"], review: true, findings: [],
   };
   data.documents.push({ path: "review/ai-review.md", bytes: 3100000, too_large: true });
   const page = {
@@ -149,7 +149,8 @@ async function readerChannel() {
   $("#docs-at").value = "#12";
   await fire($("#docs-form"), "submit");
   assert.equal($("#docs-error").textContent, "");
-  assert.equal($("#docs-status").textContent, "450 documents of app at #12 · 1 too large to open");
+  const leftOut = "left out: 5,000 past the first 450 documents; another · 1 too large to open";
+  assert.equal($("#docs-status").textContent, `450 of 5,450 documents listed from app at #12 · ${leftOut}`);
   assert.match($("#docs-findings-list").textContent, /too large to read its findings/);
   assert.equal($("#docs-review-docs").querySelectorAll("option").at(-1).value, "docs/448.md");
   const root = new Element("div");
@@ -177,7 +178,7 @@ async function readerChannel() {
   try {
     await fire(frame, "load");
     for (let i = 0; i < 100 && !root.querySelector(".doc-body"); i++) await settle();
-    assert.match(root.querySelector(".reader-head").textContent, /450 documents · 1 too large to open/);
+    assert.ok(root.querySelector(".reader-head").textContent.includes(`450 of 5,450 documents listed · ${leftOut}`));
     assert.equal(root.querySelectorAll(".doc-link").length, 450);
     assert.equal(root.querySelector(".doc-body").textContent, "From the agent");
     await fire(root.querySelector('.doc-link[data-path="docs/1.md"]'), "click");

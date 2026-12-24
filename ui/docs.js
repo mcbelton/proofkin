@@ -178,8 +178,8 @@ const docsView = (() => {
           reply.close();
         }
       };
-      const { title, source, documents, total, limit_bytes, findings } = data;
-      port1.postMessage({ title, source, documents, total, limit_bytes, findings, project: !!body.project });
+      const { title, source, documents, total, limit_bytes, left_out, findings } = data;
+      port1.postMessage({ title, source, documents, total, limit_bytes, left_out, findings, project: !!body.project });
     };
     frame.contentWindow.postMessage("proofkin-documents", "*", [port2]);
     return port1;
@@ -372,9 +372,14 @@ const docsView = (() => {
       frame.src = url + themeHash();
       frame.hidden = false;
       $("#docs-tab").hidden = false;
-      const count = `${n} document${n === 1 ? "" : "s"}`;
+      const total = res.total ?? n;
+      const count = `${total.toLocaleString("en-US")} document${total === 1 ? "" : "s"}`;
       const large = res.documents.filter((doc) => doc.too_large).length;
-      $("#docs-status").textContent = `${count} of ${res.source}${large ? ` · ${large} too large to open` : ""}`;
+      const leftOut = res.left_out ?? [];
+      $("#docs-status").textContent = [
+        n < total ? `${n.toLocaleString("en-US")} of ${count} listed from ${res.source}` : `${count} of ${res.source}`,
+        leftOut.length ? `left out: ${leftOut.join("; ")}` : "",
+        large ? `${large} too large to open` : ""].filter(Boolean).join(" · ");
       const kind = Object.keys(body).find((k) => k !== "branch" && k !== "pull");
       showReview(res, kind, body[kind]);
       rememberShown(body);

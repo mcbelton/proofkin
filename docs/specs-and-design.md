@@ -286,8 +286,14 @@ Escape clears) and a table of contents per document. The documents come from one
   tracks (else its default branch). Each project in Settings has a **Documents** button. A
   repository it can't read is named in the view's source line; the others still show.
 
-The view lists every document, regardless of their number or total size. It doesn't follow
-symbolic links. The **2 MiB limit is per document**. The view counts how many are too large
+The view lists documents regardless of their total size, up to limits that only generated
+documentation should reach. It lists the first **5,000 documents** in reading order, and
+reads up to **50,000 files and folders** in a shared folder or in each repository to find
+them. Past either limit, the dialog and the reader say what was left out, for example,
+"5,000 of 7,312 documents listed · left out: 2,312 past the first 5,000 documents". The view
+doesn't follow symbolic links.
+
+The **2 MiB limit is per document**. The view counts how many are too large
 to open, and the tree marks each one **Too large** with its size. Selecting one shows why
 instead of loading its text. A link to it gives the same explanation beside the link text,
 for example, "not shown: 3.1 MB, over the view's 2 MiB per document".
@@ -357,10 +363,12 @@ shows Mermaid's error with its source under it.
   documents.
 
 `POST /api/documents` answers the sandbox's address, `total`, `limit_bytes` and a `documents`
-list with each `path`, its size in `bytes` and a `too_large` flag. Even oversized documents
-are listed, so `left_out` is empty. Neither the answer nor the sandbox page includes the
-documents' full text. To show [review findings](#review-documents-with-a-model) right away,
-the agent reads `review/ai-review.md` when listing the documents if it is within the limit.
+list with each `path`, its size in `bytes` and a `too_large` flag. Oversized documents are
+listed too. `total` counts the documents found, and `left_out` has a line for each limit
+reached (empty when there is none). A document left out can't be opened either. Neither the
+answer nor the sandbox page includes the documents' full text. To show
+[review findings](#review-documents-with-a-model) right away, the agent reads
+`review/ai-review.md` when listing the documents if it is within the limit.
 
 The agent's page makes both calls with the UI token. The sandbox never gets the token.
 When the reader asks for a document, the page sends `POST /api/documents/open` with the

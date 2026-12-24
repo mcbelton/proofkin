@@ -22432,6 +22432,66 @@ async fn documents_open_past_400_but_only_for_listed_paths_with_current_access()
     agent.shutdown().await;
 }
 
+/// Past 5,000 documents, the view lists the first in reading order, says how many it left out
+/// and opens none of those. A run's patch stands in for generated documentation.
+#[tokio::test]
+async fn documents_past_the_count_limit_are_left_out_with_a_note_and_do_not_open() {
+    let home = tempfile::tempdir().unwrap();
+    let text = "docs @worker write them";
+    let plan = proofkin::plan::Plan::parse(text).unwrap();
+    let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &Default::default(), 0);
+    let runs = Profile::open_in(home.path(), "solo").unwrap().runs_dir();
+    run.save(&runs).unwrap();
+    let patch: String = (0..5_001)
+        .map(|i| format!("docs/{i:04}.md"))
+        .chain(["spec/SPEC.md".to_owned()])
+        .map(|path| {
+            format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n\
+                 +++ b/{path}\n@@ -0,0 +1 @@\n+text\n"
+            )
+        })
+        .collect();
+    std::fs::create_dir_all(runs.join(&run.id)).unwrap();
+    std::fs::write(runs.join(&run.id).join("docs.patch"), patch).unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let body = json!({"run": run.id, "step": "docs"});
+    let listed = request(
+        port,
+        "POST",
+        "/api/documents",
+        &host,
+        Some(&token),
+        Some(&body.to_string()),
+    )
+    .await
+    .json();
+    let documents = listed["documents"].as_array().unwrap();
+    assert_eq!(listed["total"], 5_002);
+    assert_eq!(documents.len(), 5_000);
+    assert_eq!(
+        listed["left_out"],
+        json!(["2 past the first 5,000 documents"])
+    );
+    assert_eq!(documents[0]["path"], "spec/SPEC.md");
+    assert_eq!(documents[4_999]["path"], "docs/4998.md");
+    for (path, status) in [("docs/4998.md", 200), ("docs/4999.md", 404)] {
+        let body = json!({"run": run.id, "step": "docs", "path": path});
+        let opened = request(
+            port,
+            "POST",
+            "/api/documents/open",
+            &host,
+            Some(&token),
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(opened.status, status, "{path}: {}", opened.body);
+    }
+    agent.shutdown().await;
+}
+
 /// The Documents view (#1040) lists a shared design package's documents, README first.
 /// The sandbox and its scripts have their own content security policy. Neither the
 /// list nor the sandbox page contains the documents' text.

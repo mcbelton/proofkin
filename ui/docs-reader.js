@@ -485,8 +485,12 @@ const docsReader = (() => {
     const summary = h("p", { class: "muted small" });
     function updateSummary() {
       const n = data.total ?? docs.length;
+      const listed = docs.length < n ? `${docs.length.toLocaleString("en-US")} of ` : "";
       const large = docs.filter((doc) => doc.too_large).length;
-      summary.textContent = [data.source, `${n} document${n === 1 ? "" : "s"}`,
+      const leftOut = data.left_out ?? [];
+      summary.textContent = [data.source,
+        `${listed}${n.toLocaleString("en-US")} document${n === 1 ? "" : "s"}${listed ? " listed" : ""}`,
+        leftOut.length ? `left out: ${leftOut.join("; ")}` : "",
         large ? `${large} too large to open` : "", "read only"].filter(Boolean).join(" · ");
     }
     updateSummary();

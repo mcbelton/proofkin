@@ -27,6 +27,10 @@ pub const DOCS_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-sr
 
 /// Most bytes the reader opens in one document.
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Most documents the view lists, far more than people write by hand.
+pub const MAX_DOCS: usize = 5_000;
+/// Most files and folders read in one folder or repository to find them.
+pub const MAX_ENTRIES: usize = 50_000;
 /// The folders whose Markdown documents the view shows, besides `README.md`.
 pub const FOLDERS: [&str; 4] = ["spec", "design", "review", "docs"];
 pub const README: &str = "README.md";
@@ -40,6 +44,40 @@ pub(crate) type Documents<'a> = BTreeMap<String, Document<'a>>;
 pub(crate) struct Document<'a> {
     pub bytes: u64,
     origin: Origin<'a>,
+}
+
+/// How many more files and folders a source's walk may read, and whether it met more.
+pub(crate) struct Walk {
+    left: usize,
+    cut: bool,
+}
+
+impl Default for Walk {
+    fn default() -> Self {
+        Self {
+            left: MAX_ENTRIES,
+            cut: false,
+        }
+    }
+}
+
+impl Walk {
+    /// Whether the walk may read the entry it has just met.
+    fn enter(&mut self) -> bool {
+        self.cut |= self.left == 0;
+        self.left = self.left.saturating_sub(1);
+        !self.cut
+    }
+
+    /// What the view says it left out of `source`, when the walk stopped early.
+    pub fn left_out(&self, source: &str) -> Option<String> {
+        self.cut.then(|| {
+            format!(
+                "anything past the first {} files and folders of {source}",
+                crate::llm::thousands(MAX_ENTRIES as u64)
+            )
+        })
+    }
 }
 
 enum Origin<'a> {
@@ -156,6 +194,15 @@ pub(crate) fn ordered(docs: Documents<'_>) -> Vec<(String, Document<'_>)> {
     list
 }
 
+/// The first `most` of `docs` in reading order, and how many others there are.
+pub(crate) fn keep_first(docs: Documents<'_>, most: usize) -> (Documents<'_>, usize) {
+    let more = docs.len().saturating_sub(most);
+    if more == 0 {
+        return (docs, 0);
+    }
+    (ordered(docs).into_iter().take(most).collect(), more)
+}
+
 /// A project's documents (#1158): those of each of its repositories, given as `owner/repo`
 /// with theirs, under `owner/repo/`.
 pub(crate) fn combine(repos: Vec<(String, Documents<'_>)>) -> Documents<'_> {
@@ -185,8 +232,9 @@ pub(crate) fn from_patches<'a>(patches: impl IntoIterator<Item = &'a str>) -> Do
     docs
 }
 
-/// The documents in `dir`, without following links or reading file contents.
-pub(crate) fn from_dir(dir: &Path) -> Result<Documents<'static>> {
+/// The documents in `dir`, as far as `walk` goes, without following links or reading file
+/// contents.
+pub(crate) fn from_dir(dir: &Path, walk: &mut Walk) -> Result<Documents<'static>> {
     let mut docs = Documents::new();
     if !dir.symlink_metadata()?.is_dir() {
         return Ok(docs);
@@ -204,7 +252,7 @@ pub(crate) fn from_dir(dir: &Path) -> Result<Documents<'static>> {
             },
         );
     }
-    for top in FOLDERS {
+    'walk: for top in FOLDERS {
         let root = dir.join(top);
         if std::fs::symlink_metadata(&root).map_or(true, |m| !m.is_dir()) {
             continue;
@@ -216,6 +264,9 @@ pub(crate) fn from_dir(dir: &Path) -> Result<Documents<'static>> {
             }
             for entry in std::fs::read_dir(&folder)? {
                 let entry = entry?;
+                if !walk.enter() {
+                    break 'walk;
+                }
                 let kind = entry.file_type()?;
                 let Ok(name) = entry.file_name().into_string() else {
                     continue;
@@ -366,8 +417,12 @@ fn collect<'a>(
     entries: &Value,
     docs: &mut Documents<'a>,
     more: &mut Vec<String>,
+    walk: &mut Walk,
 ) {
     for entry in entries.as_array().into_iter().flatten() {
+        if !walk.enter() {
+            return;
+        }
         let Some(name) = entry["name"].as_str().filter(|n| !n.contains('/')) else {
             continue;
         };
@@ -381,7 +436,7 @@ fn collect<'a>(
                 }
             }
             Some("tree") => match entry["object"].get("entries") {
-                Some(children) => collect(api, slug, &path, children, docs, more),
+                Some(children) => collect(api, slug, &path, children, docs, more, walk),
                 None => more.push(path),
             },
             _ => {}
@@ -389,12 +444,13 @@ fn collect<'a>(
     }
 }
 
-/// The documents of GitHub repository `slug` (owner/repo) at `at`, read with `api`, and
-/// what they are ("acme/app at main", "acme/app pull request #12 (feature, 1a2b3c4)").
+/// The documents of GitHub repository `slug` (owner/repo) at `at`, read with `api` as far as
+/// `walk` goes (GraphQL's trees have no `truncated` flag of their own), and what they are ("acme/app at main", "acme/app pull request #12 (feature, 1a2b3c4)").
 pub(crate) async fn from_github<'a>(
     api: &'a dyn BlobApi,
     slug: &str,
     at: &At,
+    walk: &mut Walk,
 ) -> Result<(Documents<'a>, String)> {
     let (owner, name) = slug
         .split_once('/')
@@ -451,9 +507,12 @@ pub(crate) async fn from_github<'a>(
     }
     let mut more = Vec::new();
     for f in FOLDERS {
-        collect(api, slug, f, &repo[f]["entries"], &mut docs, &mut more);
+        let entries = &repo[f]["entries"];
+        collect(api, slug, f, entries, &mut docs, &mut more, walk);
     }
-    while let Some(folder) = more.pop() {
+    while !walk.cut
+        && let Some(folder) = more.pop()
+    {
         let query = format!(
             "query Docs($owner: String!, $name: String!, $folder: String!) \
              {{ repository(owner: $owner, name: $name) {{ folder: object(expression: $folder) \
@@ -469,7 +528,7 @@ pub(crate) async fn from_github<'a>(
         if !entries.is_array() {
             bail!("GitHub could not list {slug}/{folder}");
         }
-        collect(api, slug, &folder, entries, &mut docs, &mut more);
+        collect(api, slug, &folder, entries, &mut docs, &mut more, walk);
     }
     Ok((docs, label))
 }
@@ -520,7 +579,7 @@ mod tests {
                 .unwrap();
             std::os::unix::fs::symlink(outside.path(), d.join("design/linked")).unwrap();
         }
-        let docs = ordered(from_dir(d).unwrap());
+        let docs = ordered(from_dir(d, &mut Walk::default()).unwrap());
         let paths: Vec<_> = docs.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
@@ -582,9 +641,10 @@ mod tests {
                 std::fs::write(file, format!("# {path}")).unwrap();
             }
         }
+        let read = |dir: &Path| from_dir(dir, &mut Walk::default()).unwrap();
         let docs = ordered(combine(vec![
-            ("acme/web".to_owned(), from_dir(web.path()).unwrap()),
-            ("acme/api".to_owned(), from_dir(api.path()).unwrap()),
+            ("acme/web".to_owned(), read(web.path())),
+            ("acme/api".to_owned(), read(api.path())),
         ]));
         let paths: Vec<_> = docs.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
@@ -599,6 +659,70 @@ mod tests {
             "each repository's documents in reading order, under its owner/repo/"
         );
         assert_eq!(docs[3].1.text().await.unwrap(), "# spec/SPEC.md");
+    }
+
+    #[test]
+    fn a_folders_walk_stops_at_its_limit_and_says_so_only_when_there_is_more() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "README.md",
+            "spec/SPEC.md",
+            "docs/a/one.md",
+            "docs/a/two.md",
+        ] {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "text").unwrap();
+        }
+        let read = |left| {
+            let mut walk = Walk { left, cut: false };
+            let docs = from_dir(dir.path(), &mut walk).unwrap();
+            (docs.len(), walk.left_out("shared folder app"))
+        };
+        // The walk meets SPEC.md, the folder a, then its two documents.
+        assert_eq!(read(4), (4, None));
+        let more = "anything past the first 50,000 files and folders of shared folder app";
+        assert_eq!(read(3), (3, Some(more.to_owned())));
+        assert_eq!(read(1), (2, Some(more.to_owned())));
+    }
+
+    #[test]
+    fn past_the_count_limit_the_first_documents_in_reading_order_are_kept() {
+        let docs = || {
+            ["docs/a.md", "design/workflows.md", "README.md", "spec/z.md"]
+                .map(|path| {
+                    let origin = Origin::File(PathBuf::new());
+                    (path.to_owned(), Document { bytes: 1, origin })
+                })
+                .into_iter()
+                .collect::<Documents>()
+        };
+        let (kept, more) = keep_first(docs(), 2);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["README.md", "spec/z.md"]);
+        assert_eq!(more, 2);
+        let (kept, more) = keep_first(docs(), 4);
+        assert_eq!((kept.len(), more), (4, 0));
+    }
+
+    #[tokio::test]
+    async fn a_repositorys_walk_stops_at_its_limit_without_asking_for_deeper_folders() {
+        let api = Fake::default();
+        // design/ has five entries with adr/0001.md, and docs/ has five nested folders. The
+        // last one's entries need a query of their own.
+        let mut walk = Walk {
+            left: 9,
+            cut: false,
+        };
+        let (docs, _) = from_github(&api, "acme/app", &At::Pull(12), &mut walk)
+            .await
+            .unwrap();
+        assert_eq!(docs.len(), 3);
+        assert!(walk.left_out("acme/app").is_some());
+        assert_eq!(
+            api.calls.lock().unwrap().len(),
+            2,
+            "the pull request and its tree only"
+        );
     }
 
     #[test]
@@ -716,7 +840,8 @@ mod tests {
     #[tokio::test]
     async fn a_linked_repositorys_documents_are_read_at_a_branch_or_a_pull_requests_head() {
         let api = Fake::default();
-        let (docs, label) = from_github(&api, "acme/app", &At::Branch("main".into()))
+        let mut walk = Walk::default();
+        let (docs, label) = from_github(&api, "acme/app", &At::Branch("main".into()), &mut walk)
             .await
             .unwrap();
         assert_eq!(label, "acme/app at main");
@@ -735,7 +860,10 @@ mod tests {
         assert!(docs[README].text().await.is_err());
         assert!(!docs["design/architecture.md"].too_large());
         assert!(api.opened.lock().unwrap().is_empty());
-        let (docs, label) = from_github(&api, "acme/app", &At::Pull(12)).await.unwrap();
+        let (docs, label) = from_github(&api, "acme/app", &At::Pull(12), &mut walk)
+            .await
+            .unwrap();
+        assert_eq!(walk.left_out("acme/app"), None);
         assert_eq!(docs["docs/a/b/c/d/e/deep.md"].bytes, 17);
         assert_eq!(docs["design/adr/0001.md"].text().await.unwrap(), "# ADR");
         assert_eq!(*api.opened.lock().unwrap(), ["acme/app/dddd"]);
@@ -747,12 +875,13 @@ mod tests {
             "read at the head commit"
         );
 
-        let err = from_github(&api, "acme/app", &At::Pull(13))
+        let err = from_github(&api, "acme/app", &At::Pull(13), &mut walk)
             .await
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "acme/app has no pull request #13");
-        let err = from_github(&api, "acme/app", &At::Branch("main:secret".into()))
+        let secret = At::Branch("main:secret".into());
+        let err = from_github(&api, "acme/app", &secret, &mut walk)
             .await
             .err()
             .unwrap();
