@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-DETAIL-TIMING",
+      "area": "web ui",
+      "claim": "Among 930 saved runs with signed work and patches, 11 connected peers, two squads and repository plan conventions, the median of three warm HTTP detail reads is under 300 ms for a finished eight-step run and for cancelled four-step runs with three or no steps done, with or without 927 unrelated pull request receipts. Each read verifies the signed patches and returns can_resume instead of the preview. Separately timed previews skip receipts unless a pull request step is unfinished, and offer other peers and squads for the cancelled work steps.",
+      "tests": [
+        "lib::ui::runs::timing::warm_run_details_among_930_runs_verify_patches_and_offer_other_placements"
+      ]
+    },
+    {
+      "id": "RUNS-RESUME-PREVIEW",
+      "area": "web ui",
+      "claim": "GET /api/runs/{id}/resume-preview returns 404 for a missing run and a no-store preview or refusal for a saved run, refusing a run already resumed. The dialog reads it on opening and ignores a late reply after reopening. Starting a resume rejects a patch changed since preview and checks current squads: a removed placement is refused and a newly added squad can run the step without another preview.",
+      "tests": [
+        "ui::a_resume_rechecks_squads_changed_since_its_preview",
+        "ui::a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api",
+        "ui::a_stopped_run_resumes_through_the_api",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    },
+    {
+      "id": "RUNS-DETAIL-REVERIFY",
+      "area": "web ui",
+      "claim": "After a successful detail request, changing a step's signed attempt count in run.json makes the next request report an invalid signature for that step only.",
+      "tests": [
+        "ui::reopening_a_run_rejects_a_signed_record_changed_since_the_first_request"
+      ]
+    }
+  ]
+}

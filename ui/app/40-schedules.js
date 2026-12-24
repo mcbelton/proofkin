@@ -351,7 +351,8 @@ async function fillRunDialog(dialog, load) {
   const report = $("#run-report");
   let run;
   try {
-    run = await api(`/api/runs/${encodeURIComponent(id)}`);
+    // Share only the pending read in openRun, never a completed one from a page refresh.
+    run = await api(`/api/runs/${encodeURIComponent(id)}`, { cache: "no-store", answered: {} });
     if (!current()) return;
     $("#run-download").hidden = false;
     $("#run-download").onclick = (e) => downloadRun(id, e.currentTarget);

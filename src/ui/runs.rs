@@ -355,15 +355,17 @@ pub(super) async fn get_run(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    run_details(&s, id).await.map(Json).map_err(|e| {
-        if e.is::<tokio::task::JoinError>() {
-            return internal(e);
-        }
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("{e:#}") })),
-        )
-    })
+    run_details(&s, id).await.map(Json).map_err(run_read_error)
+}
+
+fn run_read_error(e: anyhow::Error) -> ApiError {
+    if e.is::<tokio::task::JoinError>() {
+        return internal(e);
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": format!("{e:#}") })),
+    )
 }
 
 /// Saved run `id`'s run.json as it is, to download: anyone can re-check its
@@ -403,12 +405,15 @@ pub(super) async fn run_details(s: &AppState, id: String) -> Result<Value> {
     tokio::task::spawn_blocking(move || read_run_details(&s, &id)).await?
 }
 
-fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
+fn verified_run(s: &Shared, id: &str) -> Result<crate::resume::Reverified> {
     let dir = s.info.profile.runs_dir();
     let run = RunRecord::load(&dir, id)?;
-    let report = run.reverified(Some(&dir.join(&run.id)));
-    let resume = run_resume_json(s, id, &report);
-    let (run, checks) = report;
+    Ok(run.reverified(Some(&dir.join(&run.id))))
+}
+
+fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
+    let dir = s.info.profile.runs_dir();
+    let (run, checks) = verified_run(s, id)?;
     let checks: Vec<Value> = checks
         .into_iter()
         .map(|(step, r)| match r {
@@ -437,9 +442,13 @@ fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
     // How many documents its steps created (POST /api/documents shows them).
     let documents = crate::docs::from_patches(patches.iter().map(|(_, p)| p.as_str())).len();
     let mut summary = run.summary();
+    // Only a button hint. The preview and the start each check reuse and placement anew.
+    let stopped = summary.steps_done < summary.steps
+        && run.boss_id == s.agent.id().to_string()
+        && crate::resume::still_going(&s.info.profile.runs_in_progress_dir(), id).is_none();
     // Keep the freshly verified summary; only its incoming links need the index.
-    if let Some(indexed) = s.runs_index.snapshot().iter().find(|r| r.id == run.id) {
-        summary.resumed_by.clone_from(&indexed.resumed_by);
+    if let Some(links) = resumed_by(s, &run.id) {
+        summary.resumed_by = links;
     }
     Ok(json!({
         "summary": summary,
@@ -452,12 +461,34 @@ fn read_run_details(s: &Shared, id: &str) -> Result<Value> {
         "tracked": run.tracked,
         "pull_requests": run_pulls_json(s, &run),
         "workiq": run_workiq_json(&run),
-        "resume": resume,
+        "can_resume": stopped && summary.resumed_by.is_empty(),
         // End-to-end test reports: GET /api/runs/{id}/e2e shows them.
         "e2e": run.e2e_reports().count(),
         // Performance reports: GET /api/runs/{id}/perf shows them.
         "perf": run.perf_reports().count(),
     }))
+}
+
+fn resumed_by(s: &Shared, id: &str) -> Option<Vec<String>> {
+    let runs = s.runs_index.snapshot();
+    // newest_first orders the snapshot by descending run id.
+    let at = runs.binary_search_by(|r| id.cmp(&r.id)).ok()?;
+    Some(runs[at].resumed_by.clone())
+}
+
+/// Read and verify the saved run independently of both the report and a subsequent resume.
+pub(super) async fn resume_preview(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let preview = tokio::task::spawn_blocking(move || {
+        let report = verified_run(&s, &id)?;
+        Ok(run_resume_json(&s, &id, &report))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(run_read_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
 }
 
 /// What resuming run `id` would reuse and run, where each failed step's work could be sent
@@ -470,6 +501,13 @@ fn run_resume_json(s: &Shared, id: &str, report: &crate::resume::Reverified) -> 
     }
     match crate::resume::prepare_preview(profile, id, &s.agent.id().to_string(), report) {
         Ok(resumed) => {
+            // Another tab may have resumed it since the report opened. Starting a resume
+            // still checks the saved records under the start lock, not this index.
+            if let Some(links) = resumed_by(s, id)
+                && let Some(next) = links.first()
+            {
+                return json!({ "refused": format!("run {id} was already resumed in run {next}") });
+            }
             let peers = s.agent.peers();
             let squads = s.squads.lock().unwrap().clone();
             let profile = s.profile_now();
@@ -905,6 +943,9 @@ pub(super) async fn audit(
         json!({ "enabled": true, "entries": entries, "next": page.next }),
     ))
 }
+
+#[cfg(test)]
+mod timing;
 
 #[cfg(test)]
 mod tests {

@@ -3,7 +3,7 @@
     {
       "id": "UI-EVIDENCE-RUN-LOADING",
       "area": "web-ui",
-      "claim": "An evidence run's card opens its dialog with the summary and a busy loading state within 100 ms on the test page (#3691). Reopening shares the pending read. The dialog offers a retry on failure, and late answers don't reopen it or overwrite a newer view.",
+      "claim": "An evidence run's card opens its dialog with the summary and a busy loading state within 100 ms on the test page (#3691). Reopening shares a pending read but never a completed one, even during a page refresh. The dialog offers a retry on failure, and late answers don't reopen it or overwrite a newer view. The report needs no resume preview (#3887). Each opening of Resume… asks for a fresh preview, ignoring late replies and preventing submission while loading or after a refusal or error.",
       "tests": [
         "ui::an_evidence_run_shows_loading_at_once_and_shares_a_pending_read"
       ]

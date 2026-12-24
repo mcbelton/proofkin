@@ -763,25 +763,18 @@ fn signed_work(
 /// fail or get skipped for missing model work, or if a record it reuses doesn't check out
 /// now (its signature, or its patch's hash), saying which step and why.
 pub fn prepare(runs_dir: &Path, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(runs_dir, id, boss_id, ask, BTreeMap::new(), None)
+    prepare_with(runs_dir, id, boss_id, ask, None, None)
 }
 
 /// As [`prepare`], with the profile's receipts for PRs that steps already opened.
 pub fn prepare_profile(profile: &Profile, id: &str, boss_id: &str, ask: &Ask) -> Result<Resumed> {
-    prepare_with(
-        &profile.runs_dir(),
-        id,
-        boss_id,
-        ask,
-        retry::for_run(profile, id)?,
-        None,
-    )
+    prepare_with(&profile.runs_dir(), id, boss_id, ask, Some(profile), None)
 }
 
-/// A run and the checks just made by [`RunRecord::reverified`] for its report.
+/// A run and the checks just made by [`RunRecord::reverified`].
 pub(crate) type Reverified = (RunRecord, Vec<(String, Result<String>)>);
 
-/// Only for the report's preview. An actual resume always reads and checks the run anew.
+/// Only for a preview request. An actual resume always reads and checks the run anew.
 pub(crate) fn prepare_preview(
     profile: &Profile,
     id: &str,
@@ -793,7 +786,7 @@ pub(crate) fn prepare_preview(
         id,
         boss_id,
         &Ask::default(),
-        retry::for_run(profile, id)?,
+        Some(profile),
         Some(report),
     )
 }
@@ -803,7 +796,7 @@ fn prepare_with(
     id: &str,
     boss_id: &str,
     ask: &Ask,
-    mut receipts: BTreeMap<String, Receipt>,
+    profile: Option<&Profile>,
     report: Option<&Reverified>,
 ) -> Result<Resumed> {
     let earlier = match report {
@@ -855,6 +848,15 @@ fn prepare_with(
             .map(|e| anyhow!("step {step} of run {id} doesn't check out: {e:#}"))
     };
 
+    // Receipts are filed by task across the whole profile. Only an unfinished PR step
+    // can continue one, and an actual resume must read it anew.
+    let mut receipts = if let Some(profile) = profile
+        && plan.steps.iter().any(|step| step.pr && !done(&step.id))
+    {
+        retry::for_run(profile, id)?
+    } else {
+        BTreeMap::new()
+    };
     let mut pulls: BTreeMap<_, _> = plan
         .steps
         .iter()

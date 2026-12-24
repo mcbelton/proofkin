@@ -195,7 +195,7 @@ pub use running_ui::{
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
-    open_run_pull_request, run_details, run_file, run_links, runs_stats,
+    open_run_pull_request, resume_preview, run_details, run_file, run_links, runs_stats,
 };
 use schedules::{
     ToggleBody, add_schedule, edit_schedule, list_schedules, preview_when, remove_project,
@@ -2831,6 +2831,7 @@ async fn start_inner(
         .route("/api/runs/{id}/perf/issues", post(checks::file_perf_issues))
         .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
+        .route("/api/runs/{id}/resume-preview", get(resume_preview))
         .route("/api/runs/{id}/resume", post(resume_run))
         .route(
             "/api/runs/{id}/queued-resume",

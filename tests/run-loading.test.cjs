@@ -3,24 +3,29 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 const { loadApp, statement } = require("./app-loader.cjs");
 const { body, document, fire, mount, Node } = require("./fake-page.cjs");
 
 const index = fs.readFileSync(path.join(__dirname, "..", "ui", "index.html"), "utf8");
 mount(index, "dialog", 'id="run-dialog"', { ready: false });
+mount(index, "dialog", 'id="resume-dialog"');
 const app = loadApp({ document, Node, state: { runs: [] } }, statement("let shownTopic"));
+vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", "resume.js"), "utf8"), app, { filename: "resume.js" });
+app.initResumeDialog();
+const pageApi = app.api;
 const calls = [];
 Object.assign(app, {
   api: (url) => new Promise((resolve, reject) => calls.push({ url, resolve, reject })),
   stamp: () => "Today",
-  renderRunResume() {},
   renderMarkdown: (text) => document.createTextNode(text),
   toast: (text) => assert.fail(text),
 });
 const $ = app.$;
+$("#resume-form").reset = () => { $("#resume-note").value = ""; };
 const dialog = $("#run-dialog");
 const row = { id: "r1", title: "Check the build", claims: 2, proven: 1, passed: false, steps_done: 2, steps: 3 };
-const details = { verdict: "One claim failed", summary: row, signatures: [], report: "The full report" };
+const details = { verdict: "One claim failed", summary: row, signatures: [], report: "The full report", can_resume: true };
 
 async function loading() {
   body.append(app.runCard(row));
@@ -95,6 +100,65 @@ async function switchBack() {
   assert.equal($("#run-report").textContent, details.report);
 }
 
+async function resumePreview() {
+  const button = $("#run-resume button");
+  assert.equal(button.textContent, "Resume…");
+  const resume = $("#resume-dialog");
+  const submit = $("#resume-submit");
+  const preview = {
+    steps: [{ step: "build", status: "done" }, { step: "ship", status: "cancelled" }],
+    reused: ["build"], runs: ["ship"], failed: [],
+  };
+  function open() {
+    const before = calls.length;
+    const opening = fire(button, "click");
+    assert.equal(calls.length, before + 1);
+    assert.equal(calls.at(-1).url, "/api/runs/r1/resume-preview");
+    assert.ok(resume.open && !$("#resume-loading").hidden);
+    assert.equal(submit.getAttribute("aria-disabled"), "true");
+    assert.equal($("#resume-error").textContent, "");
+    assert.equal($("#resume-lists").textContent, "");
+    return opening;
+  }
+  const first = open();
+  calls.at(-1).resolve(preview);
+  await first;
+  assert.ok($("#resume-loading").hidden);
+  assert.match($("#resume-lists").textContent, /Reused \(1\).*build.*Runs \(1\).*ship/);
+  assert.ok(!submit.hasAttribute("aria-disabled"));
+  await fire($("#resume-cancel"), "click");
+  assert.equal(document.activeElement, button);
+
+  const pending = open();
+  const older = calls.at(-1);
+  await fire($("#resume-form"), "submit");
+  assert.equal(calls.at(-1), older, "can't submit the previous preview while loading");
+  await fire($("#resume-cancel"), "click");
+  const reopened = open();
+  const refused = "step build of run r1 doesn't check out: its signature doesn't match its record";
+  calls.at(-1).resolve({ refused });
+  await reopened;
+  older.resolve(preview);
+  await pending;
+  assert.ok($("#resume-loading").hidden);
+  assert.equal($("#resume-error").textContent, refused);
+  assert.equal(submit.getAttribute("aria-disabled"), "true");
+  assert.equal($("#resume-lists").textContent, "", "a late preview can't replace a new refusal");
+  const before = calls.length;
+  await fire($("#resume-form"), "submit");
+  assert.equal(calls.length, before);
+  await fire($("#resume-cancel"), "click");
+
+  const failed = open();
+  calls.at(-1).reject(new Error("The agent didn't answer."));
+  await failed;
+  assert.ok(resume.open && $("#resume-loading").hidden);
+  assert.equal($("#resume-error").textContent, "The agent didn't answer.");
+  assert.equal(submit.getAttribute("aria-disabled"), "true");
+  await fire($("#resume-cancel"), "click");
+  assert.equal($("#run-report").textContent, details.report);
+}
+
 async function lateReplies() {
   const older = app.openRun("older", { title: "Nightly build", verdict: "Passed" });
   assert.match(dialog.textContent, /Nightly build · Passed/);
@@ -122,7 +186,27 @@ async function lateReplies() {
   assert.ok(!dialog.open, "a late answer never reopens the dialog");
 }
 
-loading().then(retry).then(switchBack).then(lateReplies).then(() => {
+async function reopenDuringRefresh() {
+  let reads = 0;
+  Object.assign(app, {
+    api: pageApi, signIn: Promise.resolve(), authLost: false, token: "token",
+    fetch: async () => {
+      reads++;
+      const check = { step: "build", ok: reads === 1, text: reads === 1 ? "intact" : "invalid signature" };
+      return { ok: true, status: 200, json: async () => ({ ...details, signatures: [check] }) };
+    },
+  });
+  const refresh = app.beginLoad();
+  await app.openRun(row.id);
+  assert.match($("#run-signatures").textContent, /intact/);
+  dialog.close();
+  await app.openRun(row.id);
+  app.endLoad(refresh);
+  assert.equal(reads, 2);
+  assert.match($("#run-signatures").textContent, /invalid signature/);
+}
+
+loading().then(retry).then(switchBack).then(resumePreview).then(lateReplies).then(reopenDuringRefresh).then(() => {
   console.log("ok: the evidence run opens immediately and shares a pending read");
 }).catch((err) => {
   console.error(err);
