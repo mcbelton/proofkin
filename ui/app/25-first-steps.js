@@ -1711,7 +1711,7 @@ function taskNode(t, planGoing = false) {
     node.append(el("div", { class: "task-actions" },
       el("button", {
         type: "button", class: "btn small", "aria-label": `Open the evidence run of task #${t.id}`, "data-focus": `run:${t.id}`,
-        onclick: () => openRun(t.run),
+        onclick: () => openRun(t.run, { title: t.title || title }),
       }, "Evidence run")));
   }
   if (summary) node.append(taskDetailsNode(t, title));
@@ -1934,7 +1934,10 @@ function planNode(planId, steps, plans = null) {
     priority.badge ?? null,
     el("span", { class: "head-actions" },
       ...planIssueLinks(steps),
-      runId ? el("button", { type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", "data-focus": `plan-run:${planId}`, onclick: () => openRun(runId) }, "Evidence run") : null,
+      runId ? el("button", {
+        type: "button", class: "btn small", "aria-label": "Open the plan's evidence run", "data-focus": `plan-run:${planId}`,
+        onclick: () => openRun(runId, { title: `Plan ${planId}`, counts: words }),
+      }, "Evidence run") : null,
       el("button", {
         "data-icon": "plans",
         type: "button", class: "btn small", id: `plan-graph-btn-${planId}`, "aria-label": "View graph of the plan's steps",
