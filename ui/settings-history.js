@@ -185,12 +185,15 @@ function settingsHistoryLines({ change: { before, after }, setting, label }) {
     if (was === now) return;
     const values = [was, now].filter((v) => v != null);
     if (values.every((v) => typeof v === "object" && !Array.isArray(v))) {
+      const shown = lines.length;
       const fields = settingsHistoryFields(was, now);
       for (const [key, a, b] of fields) {
         const field = settingsHistoryField(key);
         compare(a, b, path ? `${path} › ${field}` : field);
       }
-      if (fields.length || values.length === 2) return;
+      // Fields that are all null read as absent ones: only the same fields on both sides are equal.
+      const same = values.length === 2 && values.every((v) => Object.keys(v).length === fields.length);
+      if (lines.length > shown || same) return;
     } else if (values.every(Array.isArray)) {
       if (JSON.stringify(was) === JSON.stringify(now)) return;
       const added = settingsHistoryUnmatched(now ?? [], was ?? []);

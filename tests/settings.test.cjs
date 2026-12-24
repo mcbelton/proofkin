@@ -4061,6 +4061,23 @@ async function historyCases() {
   entry().querySelector("[data-history-restore]").focus();
   await sandbox.loadSettingsHistory();
   assert.equal(document.activeElement, entry().querySelector("[data-history-restore]"), "not the toggle");
+
+  // A field whose own fields are all null still differs from none, and from an empty one.
+  const unset = { brief: { sources: null }, same: { note: null } };
+  nested.changes = [
+    change(23, today, "you", "web UI", { brief: null, same: { note: null } }, unset, { restorable: true }),
+    change(22, today, "you", "web UI", unset, { brief: null, same: { note: null } }, { why_not: later }),
+    change(21, today, "you", "web UI", { brief: {}, same: { note: null } }, unset, { why_not: later }),
+    change(20, today, "you", "web UI", null, { sources: null }, { why_not: later }),
+  ];
+  history = { keep: 20, settings: [nested] };
+  await sandbox.loadSettingsHistory();
+  assert.deepEqual($("#settings-history-list").children.map(visibleLines), [
+    ["Brief: from Not set to Sources: Not set"],
+    ["Brief: from Sources: Not set to Not set"],
+    ["Brief: from Empty to Sources: Not set"],
+    ["Before: Not set", "After: Sources: Not set"],
+  ]);
   await fire($("#settings-history-close"), "click");
 }
 
