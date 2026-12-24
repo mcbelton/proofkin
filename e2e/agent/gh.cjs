@@ -410,9 +410,11 @@ function git(...gitArgs) {
   }
 }
 
-/** The Docs query (src/docs.rs) lists blob metadata. Only opening a document reads its text. */
+/** The Docs query (src/docs.rs) asks for the revision's commit and lists blob metadata. Only
+ * opening a document reads its text. */
 function gitObject(expression) {
   const type = git("cat-file", "-t", expression)?.toString().trim();
+  if (type === "commit") return { oid: git("rev-parse", expression).toString().trim() };
   if (type === "blob") {
     const oid = git("rev-parse", expression).toString().trim();
     return { oid, isBinary: false, byteSize: Number(git("cat-file", "-s", oid).toString()) };
