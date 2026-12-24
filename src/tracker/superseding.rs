@@ -15,7 +15,7 @@
 //! it ended, so a running plan is never among them. [`close_superseded`] then closes the step
 //! issues of each that Proofkin made for it (their step marker names the run), leaving alone
 //! those already closed, those a person named (`issue=#N`), those a later run took over, and
-//! those a run in this process still works on (see [`IN_USE`]). A run that passed does so when
+//! those a run in this process still works on (see [`WorkingIssues`]). A run that passed does so when
 //! it ends (see [`Run::finish`]), and so does Fix main first once the plan that fixed an
 //! incident passed and main is green again (see [`crate::fix_main`]).
 
@@ -97,6 +97,14 @@ enum Ended {
 }
 
 impl RunFacts {
+    pub(super) fn pending_tracker(&self) -> Option<(&str, &str)> {
+        let tracked = self.tracked.as_ref()?;
+        if tracked.run.pending_closes.is_empty() || self.done_by().is_none() {
+            return None;
+        }
+        tracked.run.issue.as_ref()?.location()
+    }
+
     /// What superseding needs of `run`.
     pub fn of(run: &RunRecord) -> Self {
         let tracked = run.tracked.as_ref().map(|tracked| TrackedFacts {
@@ -165,6 +173,8 @@ pub struct ClosedSteps {
     pub issues: Vec<IssueRef>,
     pub(super) ids: Vec<String>,
     pub run_issue: Option<u64>,
+    /// The event that last reopened that issue before it was superseded, if one did.
+    pub run_issue_reopen: Option<String>,
     /// What went wrong closing some of them.
     pub problems: Vec<String>,
 }
@@ -217,7 +227,13 @@ fn completed(run: &RunRecord) -> Vec<IssueRef> {
         return Vec::new();
     };
     match &tracked.completed {
-        Some(done) => done.clone(),
+        Some(done) if !done.is_empty() => {
+            // Generated step issues also appear in the close record (#3611). Only
+            // the plan's work issues count towards superseding another run (#2975).
+            let work = work_of(run, tracked).all;
+            done.iter().filter(|i| work.contains(i)).cloned().collect()
+        }
+        Some(_) => Vec::new(),
         None if succeeded(run) => work_of(run, tracked).all,
         None => Vec::new(),
     }
@@ -619,20 +635,20 @@ pub fn superseded_in<'a>(
 /// (see [`crate::fix_main`]), so the runs it superseded there stay superseded. A record saved
 /// before #2975, which doesn't say what it finished, counts as having finished it already.
 pub fn keep_finished(runs_dir: &Path, run: &str, issue: &IssueRef) -> Result<()> {
-    let mut record = RunRecord::load(runs_dir, run)?;
-    let Some(done) = record.tracked.as_mut().and_then(|t| t.completed.as_mut()) else {
-        return Ok(());
-    };
-    let at = place(issue);
-    if done
-        .iter()
-        .any(|d| d.url == issue.url || (at.is_some() && place(d) == at))
-    {
-        return Ok(());
-    }
-    done.push(issue.clone());
-    record.save(runs_dir)?;
-    Ok(())
+    RunRecord::update_saved(runs_dir, run, |record| {
+        let Some(done) = record.tracked.as_mut().and_then(|t| t.completed.as_mut()) else {
+            return Ok(false);
+        };
+        let at = place(issue);
+        if done
+            .iter()
+            .any(|d| d.url == issue.url || (at.is_some() && place(d) == at))
+        {
+            return Ok(false);
+        }
+        done.push(issue.clone());
+        Ok(true)
+    })
 }
 
 /// Those of the issues `work` that are closed as completed now, the issues a plan of that work
@@ -658,19 +674,6 @@ pub(super) async fn finished_issues(tracker: &Tracker, work: &[IssueRef]) -> Res
         );
     }
     Ok(done)
-}
-
-/// Whether a run in this process works on `issue` now (see [`IN_USE`]).
-fn in_use(host: &str, issue: &Issue) -> bool {
-    let key = (
-        host.to_owned(),
-        issue.repo.to_ascii_lowercase(),
-        issue.number,
-    );
-    IN_USE
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .contains(&key)
 }
 
 /// "pull request [#9](…)", or "pull requests [#9](…) and [#10](…)".
@@ -702,7 +705,7 @@ fn superseded_comment(run: &Superseded, step: &str, by: &DoneBy) -> String {
 /// requests, its board item Done: those its saved state names and those among its issue's
 /// sub-issues, each with the marker of one of its steps to close that names it (see
 /// [`made_for_step`]). Issues on another host than the tracker's are left as they are, and so
-/// are those a run in this process works on (see [`IN_USE`]). Each closes only once its comment
+/// are those a run in this process works on (see [`WorkingIssues`]). Each closes only once its comment
 /// is made, so one whose comment GitHub refused stays open, for the next try. Its own issue is
 /// settled only when it was superseded whole (see [`Superseded::whole`]). Fails, closing
 /// nothing, when the issues can't be read; a comment or a close GitHub refused is in
@@ -774,7 +777,13 @@ pub async fn close_superseded(
                 None => continue,
             },
         };
-        if !issue.open || in_use(&host, issue) || !seen.insert(issue.id.clone()) {
+        if !issue.open
+            || tracker
+                .api
+                .working()
+                .step_in_use(&host, &issue.repo, issue.number)
+            || !seen.insert(issue.id.clone())
+        {
             continue;
         }
         comments.push(tracking_comment(
@@ -783,11 +792,12 @@ pub async fn close_superseded(
         ));
         closing.push(issue);
     }
+    let to_settle = run_issue
+        .as_ref()
+        .filter(|i| run.whole() && i.open && made_by_a_run(i));
     let mut closed = ClosedSteps {
-        run_issue: run_issue
-            .as_ref()
-            .filter(|i| run.whole() && i.open && made_by_a_run(i))
-            .map(|i| i.number),
+        run_issue: to_settle.map(|i| i.number),
+        run_issue_reopen: to_settle.and_then(|i| i.last_reopen.clone()),
         ..ClosedSteps::default()
     };
     if comments.is_empty() {
@@ -844,27 +854,42 @@ pub async fn close_superseded(
 }
 
 /// Keeps run issue `number` among the open run issues of `config`'s repository in `store`, which
-/// close once all their sub-issues are (see [`settle_tracker`]).
-pub(super) fn keep_to_settle(store: &OpenRuns, config: &TrackerConfig, number: u64) -> Result<()> {
-    store.update(config, |numbers| {
-        if numbers.contains(&number) {
-            false
-        } else {
+/// close once all their sub-issues are (see [`settle_tracker`]), unless a person reopens them
+/// after `reopen`, the event that last reopened the issue before.
+pub(super) fn keep_to_settle(
+    store: &OpenRuns,
+    config: &TrackerConfig,
+    number: u64,
+    reopen: Option<String>,
+) -> Result<()> {
+    store.update(config, |numbers, reopens| {
+        let new = !numbers.contains(&number);
+        if new {
             numbers.push(number);
-            true
         }
+        let accepted = reopen.is_some() && reopens.get(&number) != reopen.as_ref();
+        reopens.extend(reopen.map(|event| (number, event)));
+        new || accepted
     })
 }
 
 /// Settles the issue `number` of a run `close_superseded` closed the step issues of, in
 /// `tracker`'s repository (see [`ClosedSteps::run_issue`]): closed now if all its sub-issues are,
-/// else kept among the profile's open run issues, settled later (see [`settle`]).
-pub async fn settle_superseded(profile: &Profile, tracker: &Tracker, number: u64) -> Result<()> {
+/// else kept among the profile's open run issues, settled later (see [`settle`]). `reopen` is
+/// its [`ClosedSteps::run_issue_reopen`].
+pub async fn settle_superseded(
+    profile: &Profile,
+    tracker: &Tracker,
+    number: u64,
+    reopen: Option<String>,
+) -> Result<()> {
     let config = &tracker.config;
     let (store, _) = Slot::for_repo(profile, &config.repo, &config.host, Slot::Main)?;
-    keep_to_settle(&store, config, number)?;
+    keep_to_settle(&store, config, number, reopen)?;
+    let (_, reopens) = store.load(config)?;
     let mut tracker = tracker.clone();
     tracker.config.open_runs = vec![number];
+    tracker.config.accepted_reopens = reopens;
     settle_tracker(&store, &mut tracker).await.map(|_| ())
 }
 
@@ -1149,7 +1174,10 @@ mod tests {
             200,
         )
         .await;
-        assert_eq!(r3.completed, Some(vec![issue(10)]));
+        assert_eq!(
+            r3.completed,
+            Some(vec![issue(10), r3.steps["ship"].clone(), r3.issue.unwrap()])
+        );
         assert!(!fake.open(10));
         let not_planned = || -> Vec<String> {
             fake.calls("closeIssue")
@@ -1181,7 +1209,14 @@ mod tests {
             300,
         )
         .await;
-        assert_eq!(r4.completed, Some(vec![issue(20)]));
+        assert_eq!(
+            r4.completed,
+            Some(vec![
+                issue(20),
+                r4.steps["merge"].clone(),
+                r4.issue.unwrap()
+            ])
+        );
         assert_eq!(not_planned(), [format!("I{layout}"), format!("I{check}")]);
         assert!(!fake.open(check) && !fake.open(r2_issue));
         let found = superseded_by(&runs);
@@ -1241,7 +1276,10 @@ mod tests {
             200,
         )
         .await;
-        assert_eq!(r2.completed, Some(Vec::new()));
+        assert_eq!(
+            r2.completed,
+            Some(vec![r2.steps["save"].clone(), r2.steps["ship"].clone()])
+        );
         assert!(fake.open(30));
         assert!(fake.open(form));
         let closed = fake.calls("closeIssue");
@@ -1297,7 +1335,14 @@ mod tests {
             200,
         )
         .await;
-        assert_eq!(r2.completed, Some(vec![own.clone()]));
+        assert_eq!(
+            r2.completed,
+            Some(vec![
+                r2.steps["fix"].clone(),
+                r2.steps["ship"].clone(),
+                own.clone(),
+            ])
+        );
         let closed = fake.calls("closeIssue");
         let reason = |id: String| {
             closed
@@ -1536,7 +1581,7 @@ mod tests {
         let path = dir.path().join("tracker.json");
         repo.save(&path).unwrap();
         let store = OpenRuns::Linked(path.clone());
-        keep_to_settle(&store, &repo, 11).unwrap();
+        keep_to_settle(&store, &repo, 11, None).unwrap();
 
         let mut tracker = Tracker::connect(fake.clone(), repo.clone()).await.unwrap();
         tracker.config.open_runs = vec![11];
@@ -1823,9 +1868,9 @@ mod tests {
             done: vec![issue(10)],
         };
         let key = ("github.com".to_owned(), "acme/app".to_owned(), busy);
-        IN_USE.lock().unwrap().insert(key.clone());
+        fake.working.steps().insert(key.clone(), 1);
         let closed = close_superseded(&tracker, &run, &by).await;
-        IN_USE.lock().unwrap().remove(&key);
+        fake.working.steps().remove(&key);
         let closed = closed.unwrap();
 
         assert_eq!(closed.issues, [issue(28_131), issue(28_135)]);

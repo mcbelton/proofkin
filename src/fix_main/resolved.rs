@@ -108,7 +108,7 @@ impl Intake<'_> {
             problems.extend(steps.problems);
             closed += steps.issues.len();
             if let Some(issue) = steps.run_issue {
-                settle.push((tracker, issue));
+                settle.push((tracker, issue, steps.run_issue_reopen));
             }
         }
         // A step issue left open keeps its run issue open: the next look tries again before
@@ -155,8 +155,9 @@ impl Intake<'_> {
                 ),
             );
         }
-        for (tracker, issue) in settle {
-            if let Err(e) = tracker::settle_superseded(self.profile, &tracker, issue).await {
+        for (tracker, issue, reopen) in settle {
+            if let Err(e) = tracker::settle_superseded(self.profile, &tracker, issue, reopen).await
+            {
                 self.boss.tell(
                     "warn",
                     &format!(

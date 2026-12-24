@@ -309,7 +309,8 @@ impl LinkedBoards {
         self.link.hide_plan_details = plan_details.map_or(hidden, |shown| !shown);
         self.info.hide_plan_details = self.link.hide_plan_details;
         if let Some(old) = old.filter(|config| !config.open_runs.is_empty()) {
-            OpenRuns::Other(profile.tracker_runs_path()).update(&old, |numbers| {
+            OpenRuns::Other(profile.tracker_runs_path()).update(&old, |numbers, reopens| {
+                reopens.extend(old.accepted_reopens.clone());
                 let before = numbers.len();
                 for number in &old.open_runs {
                     if !numbers.contains(number) {

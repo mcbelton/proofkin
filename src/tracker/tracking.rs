@@ -121,22 +121,31 @@ impl Tracking {
         self.kept.set_keep(Box::new(keep));
     }
 
+    /// Lets the run's issues go without ending it on them, as when its agent stops.
+    #[cfg(test)]
+    pub(super) async fn stop(self) {
+        drop(self.tx);
+        self.task.await.unwrap();
+    }
+
     /// Ends the run on its issues (waiting for the updates before it) and returns
     /// where it is tracked, with every problem.
     pub async fn finish(self, run: &RunRecord) -> TrackedRun {
-        let mut fallback = self.kept.now();
         let section = self.section();
         let _ = self.tx.send(Msg::Finish(Box::new(run.clone()), section));
         drop(self.tx);
-        match tokio::time::timeout(FINISH_TIMEOUT, self.task).await {
+        let mut tracked = match tokio::time::timeout(FINISH_TIMEOUT, self.task).await {
             Ok(Ok(tracked)) => tracked,
             _ => {
+                let mut fallback = self.kept.unconfirmed(run);
                 fallback
                     .problems
                     .push("tracking didn't catch up in time: the issues may be behind".into());
                 fallback
             }
-        }
+        };
+        tracked.date_pending(crate::runs::unix_now());
+        tracked
     }
 }
 
@@ -207,7 +216,21 @@ type KeepTracked = Box<dyn Fn(&TrackedRun) + Send + Sync>;
 #[derive(Default)]
 struct KeptNow {
     tracked: TrackedRun,
+    /// GitHub node IDs for settlement if the worker doesn't finish in time.
+    steps: BTreeMap<String, String>,
+    parent: Option<String>,
     keep: Option<KeepTracked>,
+}
+
+impl KeptNow {
+    fn changed(&mut self, tracked: TrackedRun) {
+        if self.tracked != tracked {
+            self.tracked = tracked;
+            if let Some(keep) = &self.keep {
+                keep(&self.tracked);
+            }
+        }
+    }
 }
 
 /// A tracked run's issues as they are now (see [`Run::tracked`]), and what keeps them for a
@@ -216,19 +239,48 @@ struct KeptNow {
 pub(super) struct Kept(Arc<std::sync::Mutex<KeptNow>>);
 
 impl Kept {
-    fn now(&self) -> TrackedRun {
-        self.lock().tracked.clone()
+    pub(super) fn github(&self, run: &Run) {
+        let mut kept = self.lock();
+        kept.steps = run
+            .steps
+            .iter()
+            .map(|(step, issue)| (step.clone(), issue.id.clone()))
+            .collect();
+        kept.parent = run.own_issue.then(|| run.issue.id.clone());
+        kept.changed(run.tracked());
+    }
+
+    /// The tracking task may still be catching up. Settlement re-reads each issue
+    /// and waits for live runs before it attempts any writes.
+    fn unconfirmed(&self, run: &RunRecord) -> TrackedRun {
+        let kept = self.lock();
+        let mut tracked = kept.tracked.clone();
+        if superseding::succeeded(run) && run::merged_pulls(run).is_some() {
+            for step in &run.steps {
+                let id = &step.step.id;
+                if matches!(step.state, StepState::Done { .. })
+                    && let Some(node) = kept.steps.get(id)
+                    && let Some(issue) = tracked.steps.get(id)
+                {
+                    tracked.pending_closes.insert(node.clone(), issue.clone());
+                }
+            }
+            if let (Some(node), Some(issue)) = (&kept.parent, &tracked.issue) {
+                tracked.pending_closes.insert(node.clone(), issue.clone());
+            }
+            for issue in tracked.pending_closes.values() {
+                tracked.close_problems.push(format!(
+                    "Could not confirm closing {}: tracking didn't catch up in time",
+                    issue.url
+                ));
+            }
+        }
+        tracked
     }
 
     /// The run's issues are `tracked` now: kept if they changed.
     pub(super) fn changed(&self, tracked: TrackedRun) {
-        let mut kept = self.lock();
-        if kept.tracked != tracked {
-            kept.tracked = tracked;
-            if let Some(keep) = &kept.keep {
-                keep(&kept.tracked);
-            }
-        }
+        self.lock().changed(tracked);
     }
 
     /// Has `keep` keep them as they are now, then each change.
@@ -533,11 +585,12 @@ pub(super) async fn take_up_with(
     run.post_record(Wait::Paced).await;
     let mut ops = Vec::new();
     if !run.issue.open {
-        ops.push(op(
+        ops.push(issue_op(
             "reopenIssue",
             "ReopenIssueInput",
             json!({ "issueId": run.issue.id }),
         ));
+        run.issue.reopened = true;
         run.issue.open = true;
     }
     let resumes = info.resumes.clone().unwrap_or_default();
@@ -597,11 +650,11 @@ async fn taken_up(
         )
         .await?;
     let run_issue = &existing[repo.as_str()][&issue.number];
-    let mut claim = Claim::new(&tracker.config);
+    let mut claim = Claim::new(&tracker);
     let mut steps = BTreeMap::new();
     for (step, (repo, number)) in wanted {
         let issue = &existing[repo][&number];
-        claim.take(issue);
+        claim.register(issue, true);
         steps.insert(step.clone(), issue.clone());
     }
     let mut problems = tracked.problems.clone();
@@ -642,6 +695,8 @@ async fn taken_up(
         refs: IssueRefs::default(),
         kept: Kept::default(),
         completed: Vec::new(),
+        close_problems: Vec::new(),
+        pending_closes: None,
     };
     run.seed_record().await;
     if let Some(late) = &tracked.late {
