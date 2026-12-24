@@ -1807,12 +1807,16 @@
     {
       "id": "SCH-1",
       "area": "squads",
-      "claim": "Plans and playbooks run on their own at set times (every N minutes, hours or days, daily, on weekdays or given days, in local time) while the agent runs: due schedules start without overlapping themselves, a run missed while the agent was off runs once when it starts (when its peers are back), and each run is a saved evidence run whose verdict is recorded; schedules are managed from the CLI and the web UI (add, pause, resume, run now, delete).",
+      "claim": "Plans and playbooks run on their own at set times (every N minutes, hours or days, daily, on weekdays or given days, in local time) while the agent runs: due schedules start without overlapping themselves, a run missed while the agent was off runs once when it starts (when its peers are back), and each run is a saved evidence run whose verdict is recorded; schedules are managed from the CLI and the web UI (add, pause, resume, run now, delete). A scheduled run that goes on after the agent restarts stays its own schedule's (by the link kept with the run, never by its plan or origin alone): Tasks and Schedules show the same run going on, Run now says it is already running, a tick that finds the schedule due starts nothing (the step runs once, the plan and run stay the same), and when it ends, cancelled too, its verdict and its one saved evidence run are recorded on that schedule, which then starts again as usual; a stopped agent's scheduler starts nothing more.",
       "tests": [
         "lib::schedule::when_reads_intervals_times_and_days",
         "lib::schedule::next_run_follows_the_last_run",
         "lib::schedule::the_scheduler_runs_due_schedules_once_at_a_time_and_records_verdicts",
-        "ui::ui_runs_plans_and_shows_squads"
+        "lib::schedule::a_run_that_went_on_after_a_restart_holds_its_own_schedule_until_it_ends",
+        "lib::ui::a_scheduled_runs_checkpoint_keeps_its_own_schedule_across_a_restart",
+        "lib::ui::plan_runs::a_scheduled_run_that_goes_on_after_a_restart_stays_its_own_schedules",
+        "ui::ui_runs_plans_and_shows_squads",
+        "ui::a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules"
       ],
       "live": ["boss ran a missed scheduled plan on its own as an evidence run"]
     },
@@ -1938,9 +1942,12 @@
     {
       "id": "SCH-2",
       "area": "squads",
-      "claim": "A due scheduled run that can't start (e.g. its peer is still reconnecting after a restart) is tried again every two minutes for an hour, then recorded as missed with why; Run now says why it can't start; resuming counts from now without a made-up run; a run that crashes never leaves its schedule stuck as running; schedules are edited in the web UI with a picker that previews the next runs.",
+      "claim": "A due scheduled run that can't start (e.g. its peer is still reconnecting after a restart) is tried again every two minutes for an hour, then recorded as missed with why; Run now says why it can't start; resuming counts from now without a made-up run; a run that crashes never leaves its schedule stuck as running, nor does a run kept by an older release without its schedule's link or one that can't go on after a restart (its schedule is free and its last result says the run didn't go on after the restart, with why when known); a run's end is never recorded on a schedule that replaced its own under the same name; schedules are edited in the web UI with a picker that previews the next runs.",
       "tests": [
         "lib::schedule::the_scheduler_runs_due_schedules_once_at_a_time_and_records_verdicts",
+        "lib::schedule::a_run_that_went_on_after_a_restart_holds_its_own_schedule_until_it_ends",
+        "lib::ui::a_scheduled_runs_checkpoint_keeps_its_own_schedule_across_a_restart",
+        "lib::ui::plan_runs::a_scheduled_run_that_goes_on_after_a_restart_stays_its_own_schedules",
         "lib::store::writes_are_atomic_and_locks_exclusive",
         "ui::ui_runs_plans_and_shows_squads"
       ]

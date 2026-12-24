@@ -490,7 +490,7 @@ pub(super) async fn start_plan_with_images(
     images: plan_images::PlanImages,
 ) -> Result<StartedPlan, String> {
     bring_clones_up(s, &text).await;
-    start_plan_now_with(s, text, None, None, images)
+    start_plan_now_with(s, text, None, None, images, None)
 }
 
 /// Brings the clones of the linked repositories plan `text`'s folders use up to date (see
@@ -514,16 +514,37 @@ pub(super) fn start_plan_now(
     via: Option<&'static str>,
     session: Option<&str>,
 ) -> Result<StartedPlan, String> {
-    start_plan_now_with(s, text, via, session, plan_images::PlanImages::default())
+    let images = plan_images::PlanImages::default();
+    start_plan_now_with(s, text, via, session, images, None)
 }
 
-/// [`start_plan_now`] with `images`, kept with the plan and its steps' tasks once checked.
+/// [`start_plan_now`] for the run of a schedule `link` names: its plan, shown as the
+/// schedule's on Tasks, and kept with that link so it stays the schedule's after a restart.
+pub(super) fn start_scheduled_plan(
+    s: &AppState,
+    text: String,
+    link: crate::schedule::ScheduleLink,
+) -> Result<StartedPlan, String> {
+    let images = plan_images::PlanImages::default();
+    start_plan_now_with(
+        s,
+        text,
+        Some(plan_runs::SCHEDULE_VIA),
+        None,
+        images,
+        Some(link),
+    )
+}
+
+/// [`start_plan_now`] with `images`, kept with the plan and its steps' tasks once checked, and
+/// the schedule run that started it, if any.
 fn start_plan_now_with(
     s: &AppState,
     text: String,
     via: Option<&'static str>,
     session: Option<&str>,
     images: plan_images::PlanImages,
+    schedule: Option<crate::schedule::ScheduleLink>,
 ) -> Result<StartedPlan, String> {
     let active = s
         .agent
@@ -613,6 +634,7 @@ fn start_plan_now_with(
         },
         by_watch: develop::follow::started_by_watch(s, session),
         via: via.map(str::to_owned),
+        schedule,
         ..PlanProgress::default()
     };
     if let Some(session) = session {

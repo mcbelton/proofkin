@@ -6400,6 +6400,354 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
     boss.shutdown().await;
 }
 
+/// A scheduled plan run that goes on after its boss restarts stays its schedule's: Tasks and
+/// Schedules show the same run going on, Run now says it is already running, and a tick that
+/// finds the schedule due again starts nothing (its worker runs the step once, and the plan and
+/// run stay the same). When the step ends, the schedule records the run's verdict and links to
+/// the one evidence run saved, then starts again as usual. The schedule's times are moved back
+/// in this test's own profile, not on any clock other tests read.
+#[tokio::test]
+async fn a_scheduled_run_goes_on_after_its_boss_restarts_and_stays_its_schedules() {
+    use proofkin::schedule::{Schedule, ScheduleStore};
+    let home = tempfile::tempdir().unwrap();
+    let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+    let trust = |name: &str, key: &SecretKey, delegate: bool| TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate: delegate,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 100,
+        access: Access::ReadOnly,
+        shares: vec!["data".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    };
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let worked = Arc::new(Gated {
+        gates: [("check".to_owned(), gate.clone())].into(),
+        started: Default::default(),
+        ended: Default::default(),
+        stopped: Default::default(),
+    });
+    let mut worker = AgentConfig::new("worker", worker_key.clone());
+    worker.network = Network::Local;
+    worker.bind = Some("127.0.0.1:0".parse().unwrap());
+    worker.trust.allow(trust("boss", &boss_key, true));
+    worker.executor = Some(worked.clone());
+    worker.shares = ShareStore::with_data(home.path().join("data"));
+    let (worker, _we) = Agent::bind(worker).await.unwrap();
+
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let in_progress = profile.runs_in_progress_dir();
+    let schedules = profile.schedules_path();
+    // The boss, and the same boss again after a restart (its key and profile).
+    let start_boss = || {
+        let (key, home, worker_key, worker) = (
+            boss_key.clone(),
+            home.path().to_owned(),
+            worker_key.clone(),
+            worker.clone(),
+        );
+        async move {
+            let profile = Profile::open_in(&home, "boss").unwrap();
+            let mut config = AgentConfig::new("boss", key);
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config.trust.allow(trust("worker", &worker_key, false));
+            config.task_ids = Some(profile.task_ids_path());
+            config.task_grace = Duration::from_secs(3600);
+            let (boss, events) = Agent::bind(config).await.unwrap();
+            let info = UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: home.clone(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            };
+            let server = ui::start(
+                boss.clone(),
+                events,
+                info,
+                None,
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            boss.connect(worker.addr()).await.unwrap();
+            tokio::time::timeout(wait(), async {
+                while boss.peers().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the worker connects");
+            let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+            let (port, token) = rest.split_once("/#t=").unwrap();
+            (boss, port.parse::<u16>().unwrap(), token.to_owned())
+        }
+    };
+    let call = |port: u16, token: String, method: &'static str, path: String| async move {
+        let host = format!("127.0.0.1:{port}");
+        request(port, method, &path, &host, Some(&token), None).await
+    };
+    let listed = |port: u16, token: String, name: &'static str| async move {
+        let all = call(port, token, "GET", "/api/schedules".into())
+            .await
+            .json();
+        all["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no schedule {name}: {all}"))
+    };
+    let checks = |state: &Value| -> Vec<Value> {
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["step"] == "check")
+            .cloned()
+            .collect()
+    };
+    let kept = || {
+        std::fs::read_dir(&in_progress)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read(e.path()).ok().map(|b| (e.path(), b)))
+            .filter_map(|(p, b)| Some((p, serde_json::from_slice::<Value>(&b).ok()?)))
+            .collect::<Vec<_>>()
+    };
+    let ran_checks = || {
+        let started = worked.started.lock().unwrap();
+        started.iter().filter(|p| *p == "check").count()
+    };
+
+    let (boss, port, token) = start_boss().await;
+    let host = format!("127.0.0.1:{port}");
+    let body = json!({ "name": "nightly", "when": "every 1h", "plan": "check @worker check" });
+    let added = request(
+        port,
+        "POST",
+        "/api/schedules",
+        &host,
+        Some(&token),
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let ran = call(
+        port,
+        token.clone(),
+        "POST",
+        "/api/schedules/nightly/run".into(),
+    )
+    .await;
+    assert_eq!(ran.status, 200, "{}", ran.body);
+    tokio::time::timeout(wait(), async {
+        while ran_checks() == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the scheduled step started on the worker");
+    let (checkpoint, file) = kept().pop().expect("the run is kept while it goes");
+    let run_id = file["run_id"].as_str().unwrap().to_owned();
+    let plan = file["plan"].as_u64().unwrap();
+    assert_eq!(file["via"], "Schedule", "{file}");
+    assert_eq!(file["schedule"]["name"], "nightly", "{file}");
+    let before = call(port, token.clone(), "GET", "/api/state".into())
+        .await
+        .json();
+    let task = checks(&before).pop().expect("the step shows on Tasks");
+    assert_eq!(
+        (task["plan"].as_u64(), &task["via"]),
+        (Some(plan), &json!("Schedule"))
+    );
+    let task_id = task["id"].as_u64().unwrap();
+
+    // The boss stops while the step runs. Its schedule ran two hours ago and runs hourly, so
+    // it is due again when the boss starts: its times move back here, the run's link with them.
+    boss.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let shift = 2 * 3600;
+    let mut last_run_unix = 0;
+    ScheduleStore::update(&schedules, |store| {
+        let nightly = store.get_mut("nightly").unwrap();
+        assert_eq!(
+            nightly.last_result.as_deref(),
+            Some("running"),
+            "{nightly:?}"
+        );
+        nightly.created_unix -= shift + 3600;
+        nightly.anchor_unix = None;
+        last_run_unix = nightly.last_run_unix.unwrap() - shift;
+        nightly.last_run_unix = Some(last_run_unix);
+        // A schedule that is due too and can't start (no such peer): a tick records it.
+        let mut probe = Schedule::new("probe", "every 1h", "probe @nobody probe", "test").unwrap();
+        probe.created_unix -= shift;
+        store.add(probe);
+        Ok(())
+    })
+    .unwrap();
+    let (_, mut file) = kept().pop().unwrap();
+    assert_eq!(file["run_id"], run_id.as_str(), "the same run is kept");
+    for (at, by) in [("created_unix", shift + 3600), ("run_unix", shift)] {
+        let moved = file["schedule"][at].as_i64().unwrap() - by;
+        file["schedule"][at] = json!(moved);
+    }
+    assert_eq!(file["schedule"]["run_unix"], last_run_unix);
+    std::fs::write(&checkpoint, file.to_string()).unwrap();
+
+    let (boss, port, token) = start_boss().await;
+    let now = call(port, token.clone(), "GET", "/api/state".into())
+        .await
+        .json();
+    let feed = now["feed"].to_string();
+    assert!(
+        feed.contains(&format!("Plan run {run_id} goes on after the restart")),
+        "{feed}"
+    );
+    let task = checks(&now).pop().expect("the step still shows on Tasks");
+    assert_eq!(task["id"].as_u64(), Some(task_id));
+    assert_eq!(
+        (task["plan"].as_u64(), &task["via"]),
+        (Some(plan), &json!("Schedule"))
+    );
+    assert_ne!(task["status"], "cancelled", "{task}");
+    let nightly = listed(port, token.clone(), "nightly").await;
+    assert_eq!(
+        (&nightly["running"], &nightly["last_status"]),
+        (&json!(true), &json!("running")),
+        "{nightly}"
+    );
+    let again = call(
+        port,
+        token.clone(),
+        "POST",
+        "/api/schedules/nightly/run".into(),
+    )
+    .await;
+    assert_eq!(again.status, 400, "{}", again.body);
+    assert!(again.body.contains("already running"), "{}", again.body);
+
+    // A tick finds both schedules due: it tries the probe, and leaves the running one be.
+    let (p, t) = (port, token.clone());
+    let probe = tokio::time::timeout(wait(), async {
+        loop {
+            let probe = listed(p, t.clone(), "probe").await;
+            if probe["last_result"].is_string() {
+                return probe;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("a tick ran the due schedules");
+    assert!(
+        probe["last_result"]
+            .as_str()
+            .unwrap()
+            .starts_with("not run yet"),
+        "{probe}"
+    );
+    let nightly = listed(port, token.clone(), "nightly").await;
+    assert_eq!(nightly["running"], true, "{nightly}");
+    assert_eq!(nightly["last_result"], "running", "{nightly}");
+    assert_eq!(nightly["last_run_unix"], last_run_unix, "not started again");
+    let now = call(port, token.clone(), "GET", "/api/state".into())
+        .await
+        .json();
+    assert_eq!(checks(&now).len(), 1, "{now}");
+    assert!(
+        !now["feed"]
+            .to_string()
+            .contains("Scheduled plan 'nightly' started"),
+        "{}",
+        now["feed"]
+    );
+    let files = kept();
+    assert_eq!(files.len(), 1, "one run is kept");
+    assert_eq!(
+        (files[0].1["run_id"].as_str(), files[0].1["plan"].as_u64()),
+        (Some(run_id.as_str()), Some(plan))
+    );
+    assert_eq!(ran_checks(), 1, "the worker ran the step once");
+
+    // The step ends: the schedule records the run's verdict and links to its evidence run.
+    gate.add_permits(1);
+    let (p, t) = (port, token.clone());
+    let nightly = tokio::time::timeout(wait(), async {
+        loop {
+            let nightly = listed(p, t.clone(), "nightly").await;
+            if nightly["running"] == false && nightly["last_result"] != "running" {
+                return nightly;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the scheduled run ended");
+    let verdict = nightly["last_result"].as_str().unwrap();
+    assert!(verdict.contains("1/1 steps done"), "{nightly}");
+    assert_eq!(nightly["last_run_id"], run_id.as_str(), "{nightly}");
+    assert_eq!(nightly["last_run_unix"], last_run_unix);
+    let detail = call(port, token.clone(), "GET", format!("/api/runs/{run_id}")).await;
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(detail.json()["verdict"], verdict);
+    let runs = call(port, token.clone(), "GET", "/api/runs".into())
+        .await
+        .json();
+    let runs = runs["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "saved once: {runs:?}");
+    assert_eq!(runs[0]["id"], run_id.as_str());
+    assert_eq!(ran_checks(), 1);
+    assert!(kept().is_empty(), "nothing kept once it ended");
+
+    // Free again, the schedule starts as usual.
+    gate.add_permits(1);
+    let next = call(
+        port,
+        token.clone(),
+        "POST",
+        "/api/schedules/nightly/run".into(),
+    )
+    .await;
+    assert_eq!(next.status, 200, "{}", next.body);
+    let (p, t) = (port, token.clone());
+    let nightly = tokio::time::timeout(wait(), async {
+        loop {
+            let nightly = listed(p, t.clone(), "nightly").await;
+            if nightly["last_run_id"].is_string() && nightly["last_run_id"] != run_id.as_str() {
+                return nightly;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the next scheduled run ended");
+    assert!(
+        nightly["last_result"]
+            .as_str()
+            .unwrap()
+            .contains("1/1 steps done"),
+        "{nightly}"
+    );
+    assert!(nightly["last_run_unix"].as_i64().unwrap() > last_run_unix);
+    assert_eq!(ran_checks(), 2);
+    boss.shutdown().await;
+}
+
 /// Issue #1800: a restart its owner asked for (`proofkin --upgrade`'s request to the agent's
 /// sign-in service) goes ahead at once while a plan run only waits for its step on a peer. The
 /// run goes on after the restart as the same run: its step is waited for again, not sent
