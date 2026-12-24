@@ -692,10 +692,12 @@ the owner's to edit and send. It drafts from:
 - the question's topic's MCP tools (`topics[].mcp`), which the model may call while it drafts,
   and its skills (`topics[].skills`), as the stand-in's own answer gets them;
 - the MCP tools on for drafts (`draft_sources.mcp`), which the model may call too, to settle
-  what the material doesn't before it asks the owner. Each time, Proofkin asks their servers
-  first, and offers only the tools they say only read; `left_out` names each other one, and
-  why. A stand-in whose model runs on Codex, which can't use MCP servers here, drafts without
-  any tool and says so. The model is never offered a tool that isn't on for drafts or the topic's. The calls are
+  what the material doesn't before it asks the owner. Each time, Proofkin asks the servers of
+  these and of the topic's tools first, and offers only the tools they say only read;
+  `left_out` names each other one, and why. A tool turned off for one draft isn't offered to
+  it, also when it is the topic's. A stand-in whose model runs on Codex, which can't use MCP
+  servers here, drafts without any tool and says so. The model is never offered a tool that
+  isn't on for drafts or the topic's. The calls are
   part of the draft's one model call, within its time limit, and count in the question's model
   use as that one call. Each tool called is named with its server among the sources and in
   `used`, and one whose call failed in `left_out`;
@@ -1064,7 +1066,8 @@ the owner sees where each fact came from.
   without asking the model ([#3801](https://github.com/mcbelton/proofkin/issues/3801)): "Your
   answers are saved." shows under them. If a save fails, the page says why and offers **Save
   answers**, and while anything typed isn't saved the browser asks before the page reloads or
-  closes.
+  closes. **Send to asker**, saving to a topic, **React** and **Mark done** save them first; if
+  that fails, nothing is sent or marked done, and the reply stays open and says why.
 - **They stay with the entry across a reload** and reach the next draft until the
   message is answered or done. They stay with it after that, for the owner to remember, as
   [Questions for the owner first](#questions-for-the-owner-first) says. Unlike the rest of an

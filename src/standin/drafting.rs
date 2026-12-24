@@ -16,14 +16,14 @@
 //!   there, the knowledge base, the answers they remembered for later (see
 //!   [`super::remembering`]) and the owner's memory, as far as they bear on the message and
 //!   under the same rule for labels, the skills on for drafts, and the MCP tools on for
-//!   drafts, each only when its server says now that it only reads. The model may call those
-//!   tools in the draft's one call, and no other; each it called is named among the sources
-//!   and in the line of what the draft used. Facts come only from the
-//!   question and that material, never from the thread; when someone answered the question
-//!   after it was asked, or the asker withdrew or changed it, the draft says so instead of
-//!   answering it again. Where people outside the stand-in's audience asked or can read the
-//!   reply, it drafts from the question, its thread and the answers sent there only. A note
-//!   ("shorter") says how the owner wants it.
+//!   drafts. Each MCP tool, the topic's too, is offered only when its server says now that it
+//!   only reads. The model may call those tools in the draft's one call, and no other; each it
+//!   called is named among the sources and in the line of what the draft used. Facts come only
+//!   from the question and that material, never from the thread; when someone answered the
+//!   question after it was asked, or the asker withdrew or changed it, the draft says so
+//!   instead of answering it again. Where people outside the stand-in's audience asked or can
+//!   read the reply, it drafts from the question, its thread and the answers sent there only.
+//!   A note ("shorter") says how the owner wants it.
 //! - Redraft rewrites the owner's current text, their edits included, as their note asks, in
 //!   one call, with the question's thread and nothing else.
 //!
@@ -1213,27 +1213,54 @@ impl Gathered {
         });
     }
 
-    /// Offers the model the MCP tools `on` for drafts besides those it has, only those that
-    /// only read as their servers list them now (see [`super::setup::only_reading`]); the
+    /// Offers the model the MCP tools it has (the topic's, and those the owner added) together
+    /// with those `on` for drafts, each once: without those `choice` turns off, and only those
+    /// that only read as their servers list them now (see [`super::setup::only_reading`]); the
     /// draft goes without the rest, saying why.
-    async fn offer(&mut self, profile: &Profile, mut on: BTreeMap<String, McpServer>) {
-        for (name, server) in &mut on {
-            if let Some(has) = self.mcp.get(name) {
-                server.tools.retain(|tool| !has.tools.contains(tool));
+    async fn offer(&mut self, profile: &Profile, on: BTreeMap<String, McpServer>, choice: &Choice) {
+        let mut all = std::mem::take(&mut self.mcp);
+        let had: Vec<(String, Vec<String>)> = all
+            .iter()
+            .map(|(name, server)| (name.clone(), server.tools.clone()))
+            .collect();
+        for (name, server) in on {
+            match all.get_mut(&name) {
+                Some(has) => {
+                    for tool in server.tools {
+                        if !has.tools.contains(&tool) {
+                            has.tools.push(tool);
+                        }
+                    }
+                }
+                None => {
+                    all.insert(name, server);
+                }
             }
         }
-        // A server with no tools named would offer all of its tools.
-        on.retain(|_, server| !server.tools.is_empty());
-        if on.is_empty() {
-            return;
+        for (name, server) in &mut all {
+            server
+                .tools
+                .retain(|tool| choice.is_on(&tool_key(name, tool), true));
         }
-        let (kept, left_out) = super::setup::only_reading(profile, on).await;
+        // A server with no tools named would offer all of its tools.
+        all.retain(|_, server| !server.tools.is_empty());
+        let (kept, left_out) = super::setup::only_reading(profile, all).await;
         self.context.without.extend(left_out);
-        for (name, server) in kept {
-            match self.mcp.get_mut(&name) {
-                Some(has) => has.tools.extend(server.tools),
-                None => {
-                    self.mcp.insert(name, server);
+        self.mcp = kept;
+        // The line of what the draft used names only the tools it was offered.
+        for (name, mut tools) in had {
+            let before = tools.len();
+            let offered = self.mcp.get(&name);
+            tools.retain(|tool| offered.is_some_and(|server| server.tools.contains(tool)));
+            let key = format!("mcp:{name}");
+            let source = self.context.sources.iter_mut().find(|s| s.key == key);
+            if let Some(source) = source
+                && tools.len() < before
+            {
+                if tools.is_empty() {
+                    source.why = Some("none of its tools is offered".to_owned());
+                } else {
+                    source.label = format!("MCP {name} ({})", tools.join(", "));
                 }
             }
         }
@@ -1684,13 +1711,7 @@ async fn gather(
             }
         }
     }
-    let mut on = allowed.mcp;
-    for (name, server) in &mut on {
-        server
-            .tools
-            .retain(|tool| choice.is_on(&tool_key(name, tool), true));
-    }
-    gathered.offer(profile, on).await;
+    gathered.offer(profile, allowed.mcp, choice).await;
     if !recall.knowledge.is_empty() {
         gathered.recall = Some(recall);
     }
@@ -4520,6 +4541,84 @@ mod tests {
         assert!(drafted.left_out.contains(&failed), "{:?}", drafted.left_out);
         let used = "Tool search_tickets";
         assert!(!drafted.used.contains(used), "{}", drafted.used);
+    }
+
+    /// #3799: a topic's tool is offered only while its server says it only reads, also when no
+    /// tool is on for drafts: one that may change things, or that the server no longer lists,
+    /// is left out, saying why, and isn't named as used.
+    #[tokio::test]
+    async fn a_topics_tool_that_may_change_things_or_is_gone_is_never_offered_to_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let log = with_tickets(&profile, &dir, &[]);
+        profile
+            .update_shares(|shares| {
+                let mut shared = shares.shares.iter_mut();
+                let app = shared.find(|share| share.name == "app").unwrap();
+                let tickets = app.mcp.get_mut("tickets").unwrap();
+                tickets.tools.push("old_ticket".to_owned());
+                Ok(())
+            })
+            .unwrap();
+        StandIn::update(&profile.standin_path(), |standin| {
+            let tools = strings(&["get_ticket", "close_ticket", "old_ticket"]);
+            standin.topics[0].mcp = [("tickets".to_owned(), tools)].into();
+            Ok(())
+        })
+        .unwrap();
+        let topic = Some("payments-release");
+        let entry = taken(&profile, EXPORTS, 8, "no answer", topic);
+        let model = ToolModel::default();
+
+        let drafted = model.draft(&profile, &entry, Choice::default()).await;
+
+        assert_eq!(model.offered(), ["tickets/get_ticket"]);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "get_ticket\n");
+        for left_out in [
+            "the tool close_ticket of tickets: 'close_ticket' of the MCP server 'tickets' can \
+             change things",
+            "the tool old_ticket of tickets: the MCP server 'tickets' doesn't list a tool \
+             'old_ticket' now",
+        ] {
+            let said = drafted.left_out.iter().any(|why| why.starts_with(left_out));
+            assert!(said, "{left_out}: {:?}", drafted.left_out);
+        }
+        let named = "MCP tickets (get_ticket)";
+        assert!(drafted.used.contains(named), "{}", drafted.used);
+    }
+
+    /// #3799: a tool that both the question's topic and the drafts have, turned off for one
+    /// draft, isn't offered to it; the topic's other tools are, and a server left with none
+    /// isn't, as it would offer them all.
+    #[tokio::test]
+    async fn a_tool_turned_off_for_a_draft_is_not_offered_as_the_topics_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        with_tickets(&profile, &dir, &["get_ticket"]);
+        let topic_has = |tools: &[&str]| {
+            StandIn::update(&profile.standin_path(), |standin| {
+                standin.topics[0].mcp = [("tickets".to_owned(), strings(tools))].into();
+                Ok(())
+            })
+            .unwrap();
+        };
+        topic_has(&["get_ticket", "search_tickets"]);
+        let topic = Some("payments-release");
+        let entry = taken(&profile, EXPORTS, 8, "no answer", topic);
+        let model = ToolModel::default();
+        let off = || Choice {
+            off: [tool_key("tickets", "get_ticket")].into(),
+            ..Choice::default()
+        };
+
+        model.draft(&profile, &entry, off()).await;
+        assert_eq!(model.offered(), ["tickets/search_tickets"]);
+
+        topic_has(&["get_ticket"]);
+        let drafted = model.draft(&profile, &entry, off()).await;
+        assert_eq!(model.offered(), Vec::<String>::new());
+        assert!(!drafted.used.contains("MCP tickets"), "{}", drafted.used);
+        assert!(!model.last_prompt().contains("Your tools only read."));
     }
 
     /// #3799, rule 6: with people outside the stand-in's audience in the chat, the model is

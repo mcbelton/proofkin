@@ -1337,6 +1337,125 @@ atEachWidth("Answers that can't be saved say why, stay typed, and have the page 
   }
 });
 
+/// Holds each request to the route `path` of m4 (`keeps` or `drafts` set it) until the case
+/// lets it go: the function that lets the first one held go, once it is asked.
+function holds(path) {
+  const route = routes[`POST /api/standin/queue/m4m4m4m4/${path}`];
+  const held = [];
+  routes[`POST /api/standin/queue/m4m4m4m4/${path}`] = async (body) => {
+    await new Promise((resolve) => held.push(resolve));
+    return route(body);
+  };
+  return async () => {
+    for (let i = 0; i < 500 && !held.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(held.length, `${path} is asked`);
+    return held.shift();
+  };
+}
+/// Waits until `n` answers were sent to save, and what came back shows.
+async function savesSent(n) {
+  for (let i = 0; i < 500 && answerBodies().length < n; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(answerBodies().length, n);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+/// m4's reply with its questions open, an answer typed to the first and not saved yet.
+async function answering() {
+  await asks();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+}
+const boxOf = (question) => part("m4m4m4m4", "questions-list").querySelectorAll("textarea").find((f) => f.getAttribute("data-question") === question);
+const keptNow = () => agent.queue.find((e) => e.id === "m4m4m4m4").kept_answers.map((a) => a.answer);
+
+atEachWidth("An answer changed and saved while the model drafts stays, not the one the draft was sent", async () => {
+  keeps();
+  await answering();
+  // The agent keeps what the draft was sent, then what was saved since.
+  drafts("m4m4m4m4", { kind: "answer", why: "you said which release", answer: "It's in the wiki.", sources: [], questions: [ASKED[1]],
+    kept_answers: [{ ...ASKED[0], answer: "The 2.1 release" }] });
+  const drafted = holds("draft");
+  const drafting = fire(part("m4m4m4m4", "draft"), "click");
+  const land = await drafted();
+  assert.deepEqual(draftBodies(), [{ answers: [{ question: ASKED[0].question, answer: "The 2.0 release" }] }]);
+  await type(boxOf(ASKED[0].question), "The 2.1 release");
+  await savesSent(1);
+  land();
+  await drafting;
+  assert.equal(boxOf(ASKED[0].question).value, "The 2.1 release");
+  // Saved already, it isn't saved again, as the older one would be.
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.deepEqual(answerBodies(), [[{ question: ASKED[0].question, answer: "The 2.1 release" }]]);
+  assert.deepEqual(keptNow(), ["The 2.1 release"]);
+});
+
+atEachWidth("An answer cleared while its first save is under way is saved cleared", async () => {
+  keeps();
+  const saves = holds("answers");
+  await answering();
+  const first = await saves();
+  await type(part("m4m4m4m4", "question-0"), "");
+  first();
+  (await saves())();
+  await savesSent(2);
+  assert.deepEqual(answerBodies(), [
+    [{ question: ASKED[0].question, answer: "The 2.0 release" }],
+    [{ question: ASKED[0].question, answer: "" }],
+  ]);
+  assert.deepEqual(keptNow(), [], "the old answer isn't kept");
+  assert.equal(said(part("m4m4m4m4", "questions-saved")), "Your answers are saved.");
+});
+
+atEachWidth("Send, React and Mark done save the answers just typed first, and keep the reply open when they can't be saved", async () => {
+  const finish = (key) => () => {
+    const m4 = agent.queue.find((e) => e.id === "m4m4m4m4");
+    const entry = agentDone("m4m4m4m4", { ...m4, waits: false, done_ms: AT });
+    return { queue: agent.queue, reacted: true, [key]: entry };
+  };
+  const { m4 } = messages();
+  const queue = [...agent.queue];
+  const log = [...agent.log];
+  const suggests = (kind) => ASKED.map((q) => ({ ...q, ...kind }));
+  const ways = [
+    ["answer", "answered", {}, () => sendReply("m4m4m4m4"), "error"],
+    ["react", "entry", { kind: "react", emoji: "thumbs-up" }, () => fire(part("m4m4m4m4", "react"), "click"), "kind-error"],
+    ["done", "done", { kind: "fyi" }, () => fire(part("m4m4m4m4", "kind-done"), "click"), "kind-error"],
+    ["done", "done", {}, () => fire(cardOf("m4m4m4m4").querySelector(".standin-done"), "click"), null],
+  ];
+  for (const [path, key, kind, act, error] of ways) {
+    agent.queue = queue.map((e) => (e.id === "m4m4m4m4" ? { ...m4 } : e));
+    agent.log = log.map((e) => (e.id === "m4m4m4m4" ? { ...m4 } : e));
+    await asks(suggests(kind));
+    await reload();
+    await open("m4m4m4m4");
+    await press("m4m4m4m4", ".standin-questions-answer");
+    await type(part("m4m4m4m4", "text"), "The notes are in the wiki.");
+    if (path === "react") {
+      // The emoji isn't kept with the questions: the draft that asks them brings it.
+      drafts("m4m4m4m4", { ...kind, why: "a thumbs-up will do", answer: "", questions: ASKED, kept_answers: [], sources: [] });
+      await fire(part("m4m4m4m4", "skip"), "click");
+    }
+    await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+    routes["POST /api/standin/queue/m4m4m4m4/answers"] = { refused: { error: "the disk is full" } };
+    routes[`POST /api/standin/queue/m4m4m4m4/${path}`] = finish(key);
+    requests.length = 0;
+    await act();
+    const why = "Couldn't save your answers: the disk is full. Nothing else was done. Try again, or clear the answers.";
+    assert.equal(said(error ? part("m4m4m4m4", error) : $("#standin-queue-error")), why, path);
+    assert.deepEqual(posts().map((r) => r.path), ["/api/standin/queue/m4m4m4m4/answers"], `${path} isn't asked`);
+    assert.ok(shows(replyOf("m4m4m4m4")), "the reply stays open");
+    assert.equal(part("m4m4m4m4", "question-0").value, "The 2.0 release");
+    assert.ok(!part("m4m4m4m4", "question-0").readOnly, "and can be changed");
+    keeps();
+    requests.length = 0;
+    await act();
+    assert.deepEqual(posts().map((r) => r.path), ["answers", path].map((p) => `/api/standin/queue/m4m4m4m4/${p}`));
+    assert.deepEqual(answerBodies(), [[{ question: ASKED[0].question, answer: "The 2.0 release" }]]);
+    assert.deepEqual(agent.log.find((e) => e.id === "m4m4m4m4").kept_answers.map((a) => a.answer), ["The 2.0 release"], "kept with the message");
+    assert.equal(replyOf("m4m4m4m4"), null, "the reply goes with its message");
+  }
+});
+
 // ---------- one button per intent, in view as the reply opens (#3803) ----------
 
 /// The buttons the reply to `id` shows, in order.

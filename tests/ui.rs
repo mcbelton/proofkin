@@ -36187,6 +36187,32 @@ fn standin_answers_that_cannot_be_saved_warn_before_the_page_goes() {
     );
 }
 
+/// At both widths (#3801), an answer changed and saved while the model drafts stays when the
+/// draft lands, instead of the older one the draft was sent.
+#[test]
+fn a_standin_answer_changed_while_the_model_drafts_stays() {
+    standin_reply_case(
+        "An answer changed and saved while the model drafts stays, not the one the draft was sent",
+    );
+}
+
+/// At both widths (#3801), an answer cleared while its first save is under way is saved again,
+/// cleared, so the agent doesn't keep the old one.
+#[test]
+fn a_standin_answer_cleared_during_its_save_is_saved_cleared() {
+    standin_reply_case("An answer cleared while its first save is under way is saved cleared");
+}
+
+/// At both widths (#3801), Send, React and Mark done save the answers typed just before with the
+/// message first, and when that fails do nothing else and keep the reply open, saying why.
+#[test]
+fn completing_a_standin_reply_saves_the_typed_answers_first() {
+    standin_reply_case(
+        "Send, React and Mark done save the answers just typed first, and keep the reply open \
+         when they can't be saved",
+    );
+}
+
 /// At both widths (#3803), the reply shows one button per intent with no draft, with questions,
 /// with an answer typed and with a written draft: Draft, named for what it sends, Draft without
 /// the questions only while they show, Redraft only over text, and one that sends.

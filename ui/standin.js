@@ -5931,8 +5931,9 @@ async function standinDone(entry, button) {
   const before = standinListedIds();
   let answer;
   try {
-    answer = await standinBusy(button, "Marking done…", () =>
-      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/done`, { method: "POST" }));
+    const done = () => api(`/api/standin/queue/${encodeURIComponent(entry.id)}/done`, { method: "POST" });
+    const reply = standinComposers.get(entry.id);
+    answer = await standinBusy(button, "Marking done…", () => (reply ? standinAnswersFirst(reply, done) : done()));
   } catch (err) {
     $("#standin-queue-error").textContent = err.message;
     if (standinState.selected === entry.id) button.focus();
@@ -6072,9 +6073,9 @@ const STANDIN_COMPOSE_PREVIEW = 120;
 // (`shownTo`); what the form held then (`initial`); the kind of response the last draft
 // suggested (`kind`, #3044); and the stand-in's questions for the owner on show (`questions`,
 // #3045), the answers to them the agent keeps (`keptAnswers`, by question), and the save of
-// those typed since (`saveTimer`, `saving`, `saveAgain`, #3801). In memory only: but for those
-// answers, nothing of a reply is saved or sent until the owner sends or saves it, and reloading
-// the page drops it.
+// those typed since (`saveTimer`, `saving`, `saveAgain`, and `savedSince`, those saved since the
+// last draft began, #3801). In memory only: but for those answers, nothing of a reply is saved
+// or sent until the owner sends or saves it, and reloading the page drops it.
 const standinComposers = new Map();
 
 /// The values of the reply `state`'s fields, to tell whether it changed since it started.
@@ -6133,7 +6134,7 @@ function standinComposeNew(entry, mode) {
   const state = {
     id: entry.id, entry, mode, who, prefix: p, parts, form: null, hidden: false, gone: false, busy: null,
     drafted: false, sources: [], leftOut: [], searched: null, used: null, before: null,
-    kind: null, questions: [], keptAnswers: new Map(), cleared: false, saveTimer: null, saving: null, saveAgain: false,
+    kind: null, questions: [], keptAnswers: new Map(), cleared: false,     saveTimer: null, saving: null, saveAgain: false, savedSince: [],
     context: { read: null, loading: false, pick: draftContextPick(null) },
     shownTo: standinSendable(entry) ? entry.send_to.shown : null, initial: null,
   };
@@ -6518,7 +6519,7 @@ function standinComposeResume(state) {
 async function standinComposeDrop(state) {
   const sends = () => buttonBusy(state.parts.submit) || state.parts["save-edit"]?.hasAttribute("data-busy");
   if (sends()) return false;
-  if (standinAnswersUnsaved(state).length) {
+  if (standinAnswersPending(state)) {
     await standinAnswersSave(state);
     if (sends() || standinComposers.get(state.id) !== state) return false;
   }
@@ -6743,6 +6744,7 @@ async function standinComposeDraft(state, redraft, how = {}) {
     // A save of the answers under way lands first, so the draft's are the last.
     if (state.saving) await state.saving;
     if (standinComposers.get(state.id) !== state || state.busy !== busy) return;
+    state.savedSince = [];
     if (!redraft && !how.skip) answers = standinComposeAnswers(state);
     if (answers.length) {
       body.answers = answers;
@@ -6803,10 +6805,19 @@ async function standinComposeDraft(state, redraft, how = {}) {
     const kept = standinKeptAnswers(drafted.kept_answers);
     // Kept as the agent keeps them (without secrets), they are saved as typed.
     for (const { question, answer } of answers) if (kept.has(question)) kept.set(question, answer);
+    // An answer saved while the model drafted is newer than the one the draft was sent.
+    for (const { question, answer } of state.savedSince) {
+      if (answer) kept.set(question, answer);
+      else kept.delete(question);
+    }
+    // Set before the boxes show again: one that differs from these was changed since, and stays.
+    for (const { question } of [...answers, ...state.savedSince]) {
+      state.keptAnswers.set(question, kept.get(question) ?? "");
+    }
     standinComposeQuestionsShow(state, asked, kept);
     standinEntryNow({ ...state.entry, questions: asked, kept_answers: drafted.kept_answers ?? [] });
   } else {
-    standinAnswersKept(state, answers);
+    standinAnswersKept(state, [...answers, ...state.savedSince]);
   }
   // The draft had what was cleared: the next one waits for an answer again.
   state.cleared = false;
@@ -6979,6 +6990,12 @@ function standinAnswersKept(state, answers) {
   }
 }
 
+/// Whether the agent may not have the answers in the reply `state` as they are now: some aren't
+/// saved, or a save is under way of what may have been changed back since.
+function standinAnswersPending(state) {
+  return Boolean(state.saving) || standinAnswersUnsaved(state).length > 0;
+}
+
 /// Saves the answers typed in the reply `state` once the owner stops typing; until then, the
 /// page warns before it goes.
 function standinAnswersLater(state) {
@@ -6990,9 +7007,10 @@ function standinAnswersLater(state) {
 }
 
 /// Saves the answers typed in the reply `state` with its message (#3801), asking no model: one
-/// save at a time, what was typed meanwhile next. It says so under the questions; one that
-/// fails says why, with Save answers to try again, and keeps what was typed. An emptied box
-/// opens its question again. What resolves once nothing is left to save, or a save failed.
+/// save at a time, what was changed meanwhile next, also back to what was kept before. It says
+/// so under the questions; one that fails says why, with Save answers to try again, and keeps
+/// what was typed. An emptied box opens its question again. What resolves once those there at
+/// the last call are saved, or a save failed.
 function standinAnswersSave(state) {
   clearTimeout(state.saveTimer);
   if (state.saving) {
@@ -7014,18 +7032,38 @@ function standinAnswersSave(state) {
         });
         failed = null;
         standinAnswersKept(state, answers);
+        state.savedSince.push(...answers);
         standinEntryNow(saved);
       } catch (err) {
         failed = err;
       }
     } while (state.saveAgain && standinComposers.get(state.id) === state);
     state.saving = null;
-    parts["questions-saved"].textContent = failed || standinAnswersUnsaved(state).length ? "" : "Your answers are saved.";
+    const left = standinAnswersUnsaved(state).length > 0;
+    parts["questions-saved"].textContent = failed || left ? "" : "Your answers are saved.";
     parts["questions-error"].textContent = failed ? `Couldn't save your answers: ${failed.message}` : "";
     parts["save-answers"].hidden = !failed;
-    standinUnloadWatch();
+    if (left && !failed) standinAnswersLater(state);
+    else standinUnloadWatch();
   })();
   return state.saving;
+}
+
+/// Does `complete`, which answers the message of the reply `state` or marks it done, and so
+/// drops its open questions, once the answers typed are saved with it; they can't be changed
+/// meanwhile. When they can't be saved, it doesn't, and fails saying why.
+async function standinAnswersFirst(state, complete) {
+  const fields = state.mode === "answer" ? standinComposeAnswerFields(state) : [];
+  for (const field of fields) field.readOnly = true;
+  try {
+    if (standinAnswersPending(state)) await standinAnswersSave(state);
+    if (standinAnswersUnsaved(state).length) {
+      throw new Error(`${standinSentence(state.parts["questions-error"].textContent)} Nothing else was done. Try again, or clear the answers.`.trim());
+    }
+    return await complete();
+  } finally {
+    for (const field of fields) field.readOnly = false;
+  }
 }
 
 /// Save answers, after a save failed: tries again, and gives focus back to the questions once
@@ -7068,7 +7106,7 @@ function standinEntryNow(entry) {
 /// are typed and not saved.
 function standinUnloadWatch() {
   if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  if ([...standinComposers.values()].some((state) => standinAnswersUnsaved(state).length)) {
+  if ([...standinComposers.values()].some(standinAnswersPending)) {
     window.addEventListener("beforeunload", standinBeforeUnload);
   } else {
     window.removeEventListener("beforeunload", standinBeforeUnload);
@@ -7077,7 +7115,7 @@ function standinUnloadWatch() {
 
 /// The browser's own "Leave site?" question, unless the reply that had unsaved answers is gone.
 function standinBeforeUnload(e) {
-  if (![...standinComposers.values()].some((state) => standinAnswersUnsaved(state).length)) {
+  if (![...standinComposers.values()].some(standinAnswersPending)) {
     standinUnloadWatch();
     return;
   }
@@ -7145,8 +7183,8 @@ async function standinComposeReact(state, button) {
     .filter((b) => b !== button && !b.disabled));
   let answer;
   try {
-    answer = await standinBusy(button, "Reacting…", () =>
-      api(`/api/standin/queue/${encodeURIComponent(state.id)}/react`, { method: "POST", body: JSON.stringify({ emoji: kind.emoji }) }));
+    answer = await standinBusy(button, "Reacting…", () => standinAnswersFirst(state, () =>
+      api(`/api/standin/queue/${encodeURIComponent(state.id)}/react`, { method: "POST", body: JSON.stringify({ emoji: kind.emoji }) })));
   } catch (err) {
     if (standinComposers.get(state.id) === state) parts["kind-error"].textContent = err.message;
     return;
@@ -7179,8 +7217,8 @@ async function standinComposeMarkDone(state, button) {
     .filter((b) => b !== button && !b.disabled));
   let answer;
   try {
-    answer = await standinBusy(button, "Marking done…", () =>
-      api(`/api/standin/queue/${encodeURIComponent(state.id)}/done`, { method: "POST" }));
+    answer = await standinBusy(button, "Marking done…", () => standinAnswersFirst(state, () =>
+      api(`/api/standin/queue/${encodeURIComponent(state.id)}/done`, { method: "POST" })));
   } catch (err) {
     if (standinComposers.get(state.id) === state) parts["kind-error"].textContent = err.message;
     return;
@@ -7226,7 +7264,8 @@ async function standinComposeConfirmMove(state) {
   return yes;
 }
 
-/// The reply `state` sent, saved, or both, as ticked (Answer…). Errors show by the field the
+/// The reply `state` sent, saved, or both, as ticked (Answer…), once the answers typed to the
+/// stand-in's questions are saved (see [`standinAnswersFirst`]). Errors show by the field the
 /// server names, keeping what was typed; a send that failed is in the log too. Done, the reply
 /// goes, the question leaves Waiting for you, and while it was the message shown, the next
 /// that waits shows, focus on its Answer….
@@ -7243,10 +7282,10 @@ async function standinComposeAnswer(state) {
   const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.hide, parts.cancel].filter((b) => !b.disabled));
   let answer;
   try {
-    answer = await standinBusy(parts.submit, send ? "Sending…" : "Saving…", (key) =>
+    answer = await standinBusy(parts.submit, send ? "Sending…" : "Saving…", (key) => standinAnswersFirst(state, () =>
       api(`/api/standin/queue/${encodeURIComponent(entry.id)}/answer`, {
         method: "POST", body: JSON.stringify(body), headers: send ? { "Idempotency-Key": key } : undefined,
-      }));
+      })));
   } catch (err) {
     standinComposeError(state, err);
     standinComposeShow(state);
