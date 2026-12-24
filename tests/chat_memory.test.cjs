@@ -248,7 +248,7 @@ const sandbox = {
 };
 loadApp(sandbox, statement("const chat ="), statement("const PRIVATE_CHAT ="), statement("const chatOptionSignatures ="),
   statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="),
-  statement("const chatActions ="), statement("const CHAT_MEMORY_KEY ="), statement("const andList ="));
+  statement("const chatActions ="), statement("const CHAT_MEMORY_KEY ="), statement("const andList ="), statement("const undoOffers ="));
 for (const file of ["chat-audience.js", "m365.js", "models.js", "settings.js"]) vm.runInContext(read(file), sandbox, { filename: file });
 Object.assign(sandbox, {
   showAuthError: () => assert.fail("the agent refused the page's token"),
@@ -880,7 +880,42 @@ async function memorySettingsCases() {
   assert.equal(item("fact").querySelector(".chat-memory-text").textContent, "The launch is in Lisbon.");
   assert.match(item("fact").querySelector(".chat-memory-from").textContent, /Where will we launch/);
 
+  // An agent with only Claude and no model configured offers the provider's own default, never
+  // chosen for the owner. Before any visit to Settings, a save whose retention deletes a
+  // conversation still ends: Undo is in the list, and in the retention's form once it is there.
+  const { models, providers } = me;
+  Object.assign(me, { models: {}, providers: ["claude"] });
+  await fire($("#chat-memory-panel-off"), "click");
+  await tick();
+  await fire(choose, "click");
+  assert.deepEqual(select.querySelectorAll("option").map((o) => [o.value, o.textContent]),
+    [["", "Choose a model"], ["claude:", "Default model (claude)"]]);
+  assert.equal(select.value, "");
+  assert.ok(!$("#chat-memory-model-save").disabled);
+  select.value = "claude:";
+  routes = {
+    "POST /api/chat/settings": (request) => {
+      const { body } = served(request)(request);
+      return { body: { ...body, deleted: ["m2"] } };
+    },
+  };
+  await save();
+  await tick();
+  routes = {};
+  assert.deepEqual(posts("/api/chat/settings").at(-1).body, { memory_model: { provider: "claude", labels: ["General", "unlabeled"] } });
+  assert.ok(!dialog.open && choose.hidden, "the picker closes and the panel is read again");
+  assert.equal(toasts.at(-1), "Light model saved");
+  assert.match($("#chat-undo").textContent, /1 conversation deleted by the retention/);
+  assert.equal($("#chat-retention-form"), null);
+
   sandbox.settingsApply("#settings/chat");
+  await tick();
+  assert.ok($("#chat-retention-form").querySelector('[data-undo="chat-retention"]'));
+  await fire($("#chat-memory-model-change"), "click");
+  assert.equal(select.value, "claude:", "the saved default is the one chosen");
+  await fire($("#chat-memory-model-cancel"), "click");
+  Object.assign(me, { models, providers });
+  await sandbox.saveChatMemorySetting("panel-off", { memory_model: model });
   await tick();
   assert.ok(!$("#settings-chat").hidden);
   const now = (kind) => $(`#setting-chat-memory-${kind}-value .setting-now-value`).textContent;

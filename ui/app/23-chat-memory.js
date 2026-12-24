@@ -438,10 +438,12 @@ function chatMemoryModels(me) {
     // An empty Copilot list means none are available, even with a configured default.
     if (provider === "copilot" && !me.offers?.copilot?.length) continue;
     const { models, defaultModel } = chatModelMenu(me, provider);
-    if (!models.length && defaultModel && !me.offers?.[provider]?.length) models.push({ id: defaultModel });
+    // Claude and Codex list no models: with none configured, the choice is the provider's own
+    // default, which has no name.
+    if (!models.length && !me.offers?.[provider]?.length) models.push({ id: defaultModel ?? "" });
     for (const model of models) {
       choices.push({
-        value: `${provider}:${model.id}`, text: `${modelOptionText(model)} (${providerLabel(provider)})`,
+        value: `${provider}:${model.id}`, text: `${modelOptionText(model) || "Default model"} (${providerLabel(provider)})`,
         light: /haiku|luna|flash|mini/i.test(`${model.id} ${model.name ?? ""}`),
       });
     }
@@ -471,7 +473,7 @@ async function fillChatMemoryModels(select, saved) {
     }
   }
   const choices = chatMemoryModels(me);
-  const current = saved && choices.find((c) => sameModel(c.value, `${saved.provider}:${saved.model}`));
+  const current = saved && choices.find((c) => sameModel(c.value, `${saved.provider}:${saved.model ?? ""}`));
   const options = choices.map(({ value, text }) => el("option", { value, text }));
   if (!current) options.unshift(el("option", {
     value: "", text: saved?.model ? `${saved.model} (unavailable)` : "Choose a model", disabled: true,
@@ -508,9 +510,12 @@ function submitChatMemoryModel() {
     return;
   }
   const [provider, ...name] = select.value.split(":");
+  const model = name.join(":");
   const labels = [...$("#chat-memory-labels").querySelectorAll("input:checked")].map((n) => n.value);
   labels.push(...$("#chat-memory-other-labels").value.split(",").map((s) => s.trim()).filter(Boolean));
-  return saveChatMemorySetting("model", { memory_model: { provider, model: name.join(":"), labels: [...new Set(labels)] } });
+  return saveChatMemorySetting("model", {
+    memory_model: { provider, ...(model ? { model } : {}), labels: [...new Set(labels)] },
+  });
 }
 
 function openChatMemoryChars(event) {

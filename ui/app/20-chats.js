@@ -2020,7 +2020,7 @@ function chatRetentionDeleted(ids) {
   chatList.undo = undo;
   undo.offer = offerUndo({
     key: "chat-retention",
-    host: $("#chat-retention-form"),
+    host: $("#chat-retention-form") ?? el("div"),
     what: `${nOf(ids.length, "conversation")} deleted by the retention`,
     ms: undo.ms,
     restore: async () => {
@@ -2030,6 +2030,11 @@ function chatRetentionDeleted(ids) {
     },
     focusAfter: () => $("#chat-retention-on"),
   });
+  // Deleted before the first visit to Settings (a save from the chat): its form takes the Undo then.
+  deferUntilSettings(() => {
+    const node = undoOffered("chat-retention");
+    if (node) $("#chat-retention-form").append(node);
+  }, "chat-retention-undo");
 }
 
 /** The session ended: the page forgets the owner's conversations (private chat is the owner's
