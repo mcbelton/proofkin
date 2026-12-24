@@ -4211,6 +4211,11 @@ details.form-section { display: block; }
 .standin-messages-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .standin-messages-tools .field { flex: 1 1 200px; min-width: 0; max-width: 360px; }
 .standin-messages-tools input[type="search"] { width: 100%; min-height: 28px; }
+/* Where the three fields fit in one row (200px each and two gaps), the questions' checkbox starts
+   lower, level with the search box and not with its label. */
+@container (min-width: 632px) {
+  #standin-questions-only-field { margin-top: 28px; }
+}
 .standin-messages-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .standin-messages-status p { margin: 0; overflow-wrap: anywhere; }
 #standin-messages-error:empty, #standin-log-error:empty, #standin-queue-error:empty { display: none; }
