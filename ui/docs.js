@@ -2,10 +2,9 @@
 // and the README) with their Mermaid diagrams. They come from a run's result, a folder this
 // agent shares (read only), a linked repository at a branch or a pull request, or each
 // repository of a project (#1158), read through GitHub with the profile's account.
-// POST /api/documents puts them in a sandbox like the
-// previews' (an opaque origin with no network) and answers its address and the documents'
-// paths: their text never reaches this page, only the sandboxed frame, which draws them with
-// docs-reader.js: the first document at once, each other one when it is opened. Until the
+// POST /api/documents lists them for a sandbox like the previews' (an opaque origin with no
+// network). This page relays a listed document to that frame as data, only when opened.
+// docs-reader.js draws the first document at once, each other one when it is opened. Until the
 // frame has loaded, the reader's place shows what goes on (#1403).
 // Loaded before app.js; it uses app.js's helpers ($, el, api, state, github…) once the page
 // has started: docsView.init() is called from app.js's init().
@@ -14,6 +13,8 @@
 const docsView = (() => {
   let opener = null;
   let url = "";
+  let listing = null;
+  let readerPort = null;
   /// What the view shows: its documents' paths and the review's findings (as text).
   let shown = null;
   /// The folder to suggest to the playbook: the shared folder's or the repository's name.
@@ -56,7 +57,8 @@ const docsView = (() => {
   }
 
   function themeHash() {
-    return `#theme=${document.documentElement.dataset.theme === "dark" ? "dark" : "light"}`;
+    const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+    return `#theme=${theme}${listing ? "&on-demand" : ""}`;
   }
 
   /// Full screen: the dialog takes the whole window, so the reader does.
@@ -152,19 +154,53 @@ const docsView = (() => {
     else frame.removeAttribute("aria-busy");
   }
 
-  /// The frame has loaded its reader, which has drawn the first document: it shows, in place of
-  /// the progress, and takes the focus unless the focus moved while it loaded.
+  // Only the private port goes to the opaque origin. Check the preview's address before
+  // sending the list, and take neither the source nor an arbitrary path from the frame.
+  function connectReader(frame, { body, data }) {
+    const { port1, port2 } = new MessageChannel();
+    const allowed = new Set(data.documents.filter((d) => !d.too_large).map((d) => d.path));
+    port1.onmessage = (hello) => {
+      if (hello.data !== data.url) {
+        port1.close();
+        return;
+      }
+      port1.onmessage = async ({ data: path, ports: [reply] }) => {
+        if (!reply) return;
+        try {
+          if (!allowed.has(path)) throw new Error("This document isn't available in this view.");
+          const answer = await api("/api/documents/open", {
+            method: "POST", body: JSON.stringify({ ...body, path, revisions: data.revisions }),
+          });
+          reply.postMessage(answer);
+        } catch (err) {
+          reply.postMessage({ error: err.message });
+        } finally {
+          reply.close();
+        }
+      };
+      const { title, source, documents, total, limit_bytes, left_out, findings } = data;
+      port1.postMessage({ title, source, documents, total, limit_bytes, left_out, findings, project: !!body.project });
+    };
+    frame.contentWindow.postMessage("proofkin-documents", "*", [port2]);
+    return port1;
+  }
+
+  /// The frame replaces the progress and takes focus unless focus moved while it loaded.
   function frameLoaded() {
+    const frame = $("#docs-frame");
+    if (listing && !readerPort) readerPort = connectReader(frame, listing);
     if (!loading) return;
     loading = false;
     setLoading(null);
-    const frame = $("#docs-frame");
     const active = document.activeElement;
     if (dialog().open && (active === focusWas || !active || active === document.body)) frame.focus();
     focusWas = null;
   }
 
   function clearFrame() {
+    readerPort?.close();
+    readerPort = null;
+    listing = null;
     url = "";
     generation += 1;
     loading = false;
@@ -189,7 +225,7 @@ const docsView = (() => {
   /// Beside the documents: what to review with a model, and the review's findings to pick.
   function showReview(res, kind, value) {
     shown = {
-      documents: res.documents ?? [],
+      documents: (res.documents ?? []).map((doc) => typeof doc === "string" ? doc : doc.path),
       findings: Array.isArray(res.findings) ? res.findings : [],
       review: Boolean(res.review),
     };
@@ -205,7 +241,11 @@ const docsView = (() => {
     $("#docs-improve").hidden = !any;
     $("#docs-findings-all").hidden = !any;
     if (!any) {
-      list.replaceChildren(el("li", { class: "muted small", text: `${reviewPath} has no findings: nothing to improve.` }));
+      const large = res.documents.find((doc) => doc.path === reviewPath && doc.too_large);
+      const text = large ? `${reviewPath} is too large to read its findings.`
+        : res.findings_error ? `Couldn't read the findings of ${reviewPath}: ${res.findings_error}`
+        : `${reviewPath} has no findings: nothing to improve.`;
+      list.replaceChildren(el("li", { class: "muted small", text }));
       return;
     }
     list.replaceChildren(...shown.findings.map((f, i) => {
@@ -318,6 +358,10 @@ const docsView = (() => {
     try {
       const res = await api("/api/documents", { method: "POST", body: JSON.stringify(body) });
       if (ticket !== generation) return;
+      if (!res.url || !Array.isArray(res.documents)) throw new Error("The agent didn't return a Documents view.");
+      readerPort?.close();
+      readerPort = null;
+      listing = res.limit_bytes != null ? { body, data: res } : null;
       url = res.url;
       const frame = $("#docs-frame");
       const n = res.documents.length;
@@ -329,7 +373,14 @@ const docsView = (() => {
       frame.src = url + themeHash();
       frame.hidden = false;
       $("#docs-tab").hidden = false;
-      $("#docs-status").textContent = `${n} document${n === 1 ? "" : "s"} of ${res.source}`;
+      const total = res.total ?? n;
+      const count = `${total.toLocaleString("en-US")} document${total === 1 ? "" : "s"}`;
+      const large = res.documents.filter((doc) => doc.too_large).length;
+      const leftOut = res.left_out ?? [];
+      $("#docs-status").textContent = [
+        n < total ? `${n.toLocaleString("en-US")} of ${count} listed from ${res.source}` : `${count} of ${res.source}`,
+        leftOut.length ? `left out: ${leftOut.join("; ")}` : "",
+        large ? `${large} too large to open` : ""].filter(Boolean).join(" · ");
       const kind = Object.keys(body).find((k) => k !== "branch" && k !== "pull");
       showReview(res, kind, body[kind]);
       rememberShown(body);
@@ -345,16 +396,29 @@ const docsView = (() => {
     }
   }
 
-  // A new tab is cut off from this page before it loads, like a preview's.
+  // A new tab has no opener. For on-demand reads it hosts its own sandboxed frame and
+  // port, bound to this listing even if the dialog closes or opens a different source.
   function openTab() {
     if (!url) return;
     const tab = window.open("", "_blank");
-    if (tab) {
-      tab.opener = null;
-      tab.location.replace(url + themeHash());
-    } else {
-      window.open(url + themeHash(), "_blank", "noopener");
+    if (!tab) {
+      $("#docs-error").textContent = "Allow this page to open a new tab, then try again.";
+      return;
     }
+    tab.opener = null;
+    const view = listing;
+    if (!view) return tab.location.replace(url + themeHash());
+    tab.document.title = $("#docs-frame").title;
+    tab.document.head.append(el("link", { rel: "stylesheet", href: "/docs-sandbox/docs-reader.css" }));
+    const frame = el("iframe", {
+      class: "docs-tab-frame", title: tab.document.title, sandbox: "allow-scripts",
+      allow: "clipboard-write", referrerpolicy: "no-referrer", src: url + themeHash(),
+    });
+    frame.addEventListener("load", () => {
+      const port = connectReader(frame, view);
+      tab.addEventListener("pagehide", () => port.close(), { once: true });
+    }, { once: true });
+    tab.document.body.append(frame);
   }
 
   // The frame follows the page's theme: the reader redraws when its address's hash changes.
