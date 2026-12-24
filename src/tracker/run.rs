@@ -1882,6 +1882,13 @@ pub(super) fn pulls_merged(run: &RunRecord) -> Vec<Merged> {
         .collect()
 }
 
+/// The pull requests `run`'s pull request steps merged, by number and URL (see
+/// [`pulls_merged`]).
+pub(crate) fn pulls_merged_by(run: &RunRecord) -> Vec<(u64, String)> {
+    let merged = pulls_merged(run).into_iter();
+    merged.map(|pull| (pull.number, pull.url)).collect()
+}
+
 /// What run `run` says on its issue as it ends, when it leaves the issue open and no other run
 /// works on it (#2813): that no plan works on it now and, if it is on the board, the status it
 /// is back to (`status`); what merged (`pulls`); and what is left: the claims not proven, and

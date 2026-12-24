@@ -181,6 +181,7 @@ impl ReadyRun {
         }
         let ctx = RunContext {
             run_id: Some(run_id.clone()),
+            work: info.work.clone(),
             chain: Vec::new(),
             issues: tracking
                 .as_ref()

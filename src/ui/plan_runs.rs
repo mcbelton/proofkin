@@ -1314,6 +1314,7 @@ async fn run_plan_here(
     let ctx = crate::plan::RunContext {
         run_id: Some(run_id.clone()),
         plan: Some(plan_id),
+        work: info.work.clone(),
         chain: Vec::new(),
         record_pull_request_checks: true,
         issues: tracking

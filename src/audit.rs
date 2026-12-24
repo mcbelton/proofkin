@@ -654,7 +654,7 @@ impl PeerNameRecord {
 
 /// What the boss did of its own with a `P0` issue of a repository it links (#1879, Fix main
 /// first, see [`crate::fix_main`]): it took the issue, found it flaky or a real break, started
-/// no other plan for it, or started its plan; it proposed reverting the pull request that broke
+/// no other plan for it, or none at all, or started its plan; it proposed reverting the pull request that broke
 /// main, and the owner approved or declined it; or the owner had a held pull request merge
 /// anyway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,8 +688,12 @@ pub enum FixMainEvent {
     /// passed when re-run (#3120). The boss closed the issue, drafting no plan and labeling
     /// nothing flaky.
     GithubFailure,
-    /// A plan already fixing main takes it into account: no other plan starts.
+    /// A plan already fixing main takes it into account, or the plan it names works on it
+    /// already (#3851): no other plan starts.
     Joined,
+    /// It was closed, or lost its `P0`, while its plan was drafted: that plan didn't start
+    /// (#3851).
+    Dropped,
     Planned,
     /// No fix merged within the limit: the boss proposed reverting the pull request that broke
     /// main, and asked the owner.
@@ -730,6 +734,13 @@ impl FixMainRecord {
                 "The boss found {issue} GitHub's failure, not the tests': the jobs GitHub \
                  cancelled past its time limit passed when re-run, so it closed the issue, \
                  drafting no plan"
+            ),
+            FixMainEvent::Joined if self.plan.is_some() => {
+                format!("The boss started no other plan for {issue}: {plan} works on it already")
+            }
+            FixMainEvent::Dropped => format!(
+                "The boss started no plan for {issue}: it was closed, or lost its P0, while its \
+                 plan was drafted"
             ),
             FixMainEvent::Joined => format!(
                 "The boss started no other plan for {issue}: the plan already fixing main takes \
