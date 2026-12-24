@@ -71,30 +71,31 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 export async function runStream(agent, { seconds = 60, idle = false, every = EVERY } = {}) {
   const sent = { progress: 0, standin: 0, inbox: 0, stand_ins: 0 };
-  const start = Date.now();
+  const start = performance.now();
   const end = start + seconds * 1000;
   if (idle) {
-    await sleep(end - Date.now());
+    await sleep(end - performance.now());
     return sent;
   }
+  const now = Math.floor(agent.nowMs / 1000);
   const sends = {
     progress: async (n) => {
       const { stand_ins } = await call(agent, "POST", "/api/test/progress", { text: progressText(n), phase: "running" });
       sent.stand_ins = Math.max(sent.stand_ins, stand_ins);
     },
-    standin: (n) => call(agent, "POST", "/api/test/standin", standinEntry(n, Math.floor(Date.now() / 1000))),
-    inbox: (n) => call(agent, "POST", "/api/test/inbox", inboxItem(n, Math.floor(Date.now() / 1000))),
+    standin: (n) => call(agent, "POST", "/api/test/standin", standinEntry(n, now)),
+    inbox: (n) => call(agent, "POST", "/api/test/inbox", inboxItem(n, now)),
   };
   const kinds = Object.keys(sends).filter((kind) => every[kind] > 0);
   // Each kind's own schedule: its nth send at start + n × its interval, the first one at once.
   await Promise.all(kinds.map(async (kind) => {
     for (let n = 0; start + n * every[kind] < end; n++) {
-      await sleep(start + n * every[kind] - Date.now());
+      await sleep(start + n * every[kind] - performance.now());
       await sends[kind](n);
       sent[kind] += 1;
     }
   }));
-  await sleep(end - Date.now());
+  await sleep(end - performance.now());
   return sent;
 }
 

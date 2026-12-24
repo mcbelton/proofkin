@@ -164,27 +164,26 @@ struct Entry {
 }
 
 impl Collection {
+    #[cfg(test)]
+    pub fn new(name: &'static str) -> Self {
+        Self::at(name, 1_738_324_800_000)
+    }
+
     /// A collection named `name` (in its answers, events and `ETag`: letters, digits, `-` and
     /// `_`), that keeps its last [`DEFAULT_CAPACITY`] changed items.
-    pub fn new(name: &'static str) -> Self {
-        Self::with_capacity(name, DEFAULT_CAPACITY)
+    pub fn at(name: &'static str, now: u64) -> Self {
+        Self::open(name, DEFAULT_CAPACITY, None, now)
     }
 
-    /// [`Collection::new`], keeping the last `capacity` changed items: a `since` from before
-    /// them gets the whole collection.
-    pub fn with_capacity(name: &'static str, capacity: usize) -> Self {
-        Self::open(name, capacity, None)
-    }
-
-    /// [`Collection::new`], whose versions go on after its last start's: it keeps in folder
+    /// [`Collection::at`], whose versions go on after its last start's: it keeps in folder
     /// `dir` (the file `<name>.version`) a version beyond any it gave, and starts at the later
     /// of that and the time. A file that can't be read or written leaves the time.
-    pub fn kept_in(name: &'static str, dir: &Path) -> Self {
+    pub fn kept_in(name: &'static str, dir: &Path, now: u64) -> Self {
         let file = dir.join(format!("{name}.version"));
-        Self::open(name, DEFAULT_CAPACITY, Some((file, RESERVE)))
+        Self::open(name, DEFAULT_CAPACITY, Some((file, RESERVE)), now)
     }
 
-    fn open(name: &'static str, capacity: usize, kept: Option<(PathBuf, u64)>) -> Self {
+    fn open(name: &'static str, capacity: usize, kept: Option<(PathBuf, u64)>, now: u64) -> Self {
         assert!(
             !name.is_empty()
                 && name
@@ -192,7 +191,6 @@ impl Collection {
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "a collection's name goes in its ETag: {name:?}"
         );
-        let now = u64::try_from(super::now_ms()).unwrap_or(u64::MAX / 2);
         let saved = kept
             .as_ref()
             .and_then(|(file, _)| std::fs::read_to_string(file).ok())
@@ -661,7 +659,7 @@ mod tests {
 
     #[test]
     fn a_since_the_record_cant_answer_gets_the_whole_collection_and_says_so() {
-        let log = Collection::with_capacity("standin-queue", 3);
+        let log = Collection::open("standin-queue", 3, None, 100);
         let start = log.version();
         log.record([("a", Change::Added), ("b", Change::Added)]);
         let first = log.version();
@@ -764,9 +762,10 @@ mod tests {
     fn a_kept_collection_starts_after_every_version_its_last_start_gave() {
         let dir = tempfile::tempdir().unwrap();
         // The clock went back an hour since the last start, which saved a version ahead of it.
-        let ahead = u64::try_from(super::super::now_ms()).unwrap() + 3_600_000;
+        let now = 1_738_324_800_000;
+        let ahead = now + 3_600_000;
         std::fs::write(dir.path().join("inbox.version"), ahead.to_string()).unwrap();
-        let first = Collection::kept_in("inbox", dir.path());
+        let first = Collection::kept_in("inbox", dir.path(), now);
         assert!(
             first.version() >= ahead,
             "starts at the version kept, not the time"
@@ -775,14 +774,14 @@ mod tests {
         let given = first.version();
         drop(first);
         assert!(
-            Collection::kept_in("inbox", dir.path()).version() > given,
+            Collection::kept_in("inbox", dir.path(), now).version() > given,
             "a restart, the clock still behind, starts after every version given"
         );
 
         // A start that records more changes than it kept room for keeps room again first.
         let file = dir.path().join("standin-log.version");
         std::fs::write(&file, ahead.to_string()).unwrap();
-        let busy = Collection::open("standin-log", DEFAULT_CAPACITY, Some((file, 2)));
+        let busy = Collection::open("standin-log", DEFAULT_CAPACITY, Some((file, 2)), now);
         for i in 0..5 {
             busy.record([(format!("m{i}"), Change::Added)]);
         }
@@ -791,7 +790,7 @@ mod tests {
         let given = busy.version();
         assert_eq!(given, ahead + 7);
         drop(busy);
-        assert!(Collection::kept_in("standin-log", dir.path()).version() > given);
+        assert!(Collection::kept_in("standin-log", dir.path(), now).version() > given);
     }
 
     #[test]

@@ -57,6 +57,7 @@ mod chat_tools;
 mod chats;
 mod checks;
 mod cleared_tasks;
+mod clock;
 mod compress;
 mod connect;
 mod decisions;
@@ -168,10 +169,12 @@ use plan_runs::{
     resume_run_for, retry_pull_request, run_pull_request_ci, running_plans, spawn_plan,
     start_resumed, start_scheduler,
 };
+#[cfg(test)]
+use plan_start::step_view;
 use plan_start::{
     PlanBody, StartedPlan, apply_state, create_plan_route, owner_approval, show_review_round,
     show_tracked, start_plan, start_plan_for, start_plan_with_images, start_scheduled_plan,
-    step_view, wait_problems,
+    step_view_at, wait_problems,
 };
 use plan_view::{PlanRunView, StepCard};
 use playbooks::{
@@ -851,6 +854,7 @@ fn peer_usage_json(
 
 struct Shared {
     agent: Agent,
+    clock: clock::Clock,
     lessons: repo_lessons::Schedule,
     trust_edits: Mutex<()>,
     listed_peers: Mutex<PeerListing>,
@@ -1040,9 +1044,9 @@ impl CheckTimes {
     const FRESH: Duration = Duration::from_secs(60);
 
     /// The history, read again from `runs_dir` if it is older than [`Self::FRESH`].
-    fn now(&mut self, runs_dir: &std::path::Path) -> &crate::check_history::CheckHistory {
+    fn now(&mut self, runs_dir: &std::path::Path, now: u64) -> &crate::check_history::CheckHistory {
         if self.read.is_none_or(|at| at.elapsed() >= Self::FRESH) {
-            self.history.refresh(runs_dir, crate::runs::unix_now());
+            self.history.refresh(runs_dir, now);
             self.read = Some(std::time::Instant::now());
         }
         &self.history
@@ -1185,10 +1189,7 @@ impl RunLists {
 }
 
 fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    clock::Clock::default().ms()
 }
 
 fn bad_request(msg: impl ToString) -> ApiError {
@@ -1249,11 +1250,8 @@ fn restarting(error: &anyhow::Error) -> ApiError {
 /// The number the events of a UI server that starts now count on from: a thousand for each
 /// millisecond since 1970, so an agent that restarts numbers its events past the last one a
 /// page heard from it before, and the page reads its state again as its stream opens (#3182).
-fn first_event_seq() -> u64 {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis());
-    u64::try_from(ms.saturating_mul(1000)).unwrap_or(u64::MAX / 2)
+fn first_event_seq(ms: u64) -> u64 {
+    ms.checked_mul(1000).unwrap_or(u64::MAX / 2)
 }
 
 impl Shared {
@@ -1293,7 +1291,7 @@ impl Shared {
     }
 
     fn push_feed(&self, item: Value) {
-        self.push_feed_at(item, now_ms());
+        self.push_feed_at(item, self.clock.ms());
     }
 
     fn upgrade_feed(&self, activity: crate::agent::UpgradeActivity) {
@@ -1363,7 +1361,7 @@ impl Shared {
                 std::fs::metadata(self.info.profile.peer_usage_path())
                     .and_then(|meta| meta.modified())
                     .ok(),
-                crate::peer_usage::day_key(crate::peer_usage::today()),
+                crate::peer_usage::day_key(self.clock.today()),
             ),
         }
     }
@@ -1534,10 +1532,10 @@ impl Shared {
         // What each peer's tasks used of this agent's accounts, and its caps (#1212).
         let usage = crate::peer_usage::Ledger::load(&self.info.profile.peer_usage_path())
             .unwrap_or_default();
-        let today = crate::peer_usage::today();
+        let today = self.clock.today();
         // The times each peer is usually away, as this agent learned them (#1943).
         let absences = self.agent.usual_absences();
-        let now = crate::runs::unix_now();
+        let now = self.clock.secs();
         let trusted: Vec<Value> = allowlist
             .peers
             .iter()
@@ -1616,7 +1614,7 @@ impl Shared {
             .collect();
         let saved = self.squads.lock().unwrap();
         let mut times = self.check_times.lock().unwrap();
-        let history = times.now(&self.info.profile.runs_dir());
+        let history = times.now(&self.info.profile.runs_dir(), now);
         // What each check typically costs each peer, by folder, and what an older peer, or one
         // that withholds its machine's readings (#1214), leaves out of its machine report
         // (issue #1112).
@@ -1771,7 +1769,7 @@ impl Shared {
         // The last hour of each peer's machine, by machine ID, oldest first: the page draws it
         // from these events only, so `GET /api/state` leaves it out (#3182).
         msg["machine_history"] = json!(self.agent.machine_history());
-        msg["now_ms"] = json!(crate::check_history::now_ms());
+        msg["now_ms"] = json!(self.clock.ms());
         self.send(msg);
         *listed = listing;
     }
@@ -1945,11 +1943,11 @@ impl Shared {
     fn show_team_run(&self, from: &str, task_id: u64, run: &str, steps: &[crate::plan::Step]) {
         let plan_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let mut ids = HashMap::new();
-        let plan_run = PlanRunView::starting(now_ms(), &[]);
+        let plan_run = PlanRunView::starting(self.clock.ms(), &[]);
         for step in steps {
             let id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
             ids.insert(step.id.clone(), id);
-            let mut view = step_view(id, plan_id, step, None);
+            let mut view = step_view_at(id, plan_id, step, None, self.clock.ms());
             view.for_peer = Some(from.to_owned());
             view.plan_run = plan_run.clone();
             self.add_task(&view);
@@ -1979,7 +1977,7 @@ impl Shared {
         else {
             return;
         };
-        let ended = now_ms();
+        let ended = self.clock.ms();
         for id in ids.values() {
             self.update_task(*id, |t| {
                 if !t.finished() {
@@ -2060,7 +2058,14 @@ pub async fn start_with_invites(
     bind: SocketAddr,
     invites: Option<mpsc::Receiver<crate::invite::Activity>>,
 ) -> Result<UiServer> {
-    start_inner(agent, events, info, executor, bind, None, invites).await
+    #[cfg(feature = "test-peers")]
+    let fixture_ms = crate::test_peers::FIXTURE_MS.get().copied();
+    #[cfg(not(feature = "test-peers"))]
+    let fixture_ms = None;
+    start_inner(
+        agent, events, info, executor, bind, None, invites, fixture_ms,
+    )
+    .await
 }
 
 /// [`start`], with `work` as the Work IQ the UI's imports search (none: Work IQ's hosted
@@ -2073,9 +2078,34 @@ pub async fn start_with_work(
     bind: SocketAddr,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
 ) -> Result<UiServer> {
-    start_inner(agent, events, info, executor, bind, work, None).await
+    start_inner(agent, events, info, executor, bind, work, None, None).await
 }
 
+/// The performance fixture's loopback UI, with its clock at `now_ms`. The clock applies to
+/// this UI only, not to the process.
+#[doc(hidden)]
+pub async fn start_for_fixture(
+    agent: Agent,
+    events: mpsc::UnboundedReceiver<Event>,
+    info: UiInfo,
+    executor: Option<Arc<dyn Executor>>,
+    now_ms: u64,
+) -> Result<UiServer> {
+    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    start_inner(
+        agent,
+        events,
+        info,
+        executor,
+        bind,
+        None,
+        None,
+        Some(now_ms),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn start_inner(
     agent: Agent,
     mut events: mpsc::UnboundedReceiver<Event>,
@@ -2084,13 +2114,15 @@ async fn start_inner(
     bind: SocketAddr,
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     mut invites: Option<mpsc::Receiver<crate::invite::Activity>>,
+    fixture_ms: Option<u64>,
 ) -> Result<UiServer> {
     // The profile name is inserted as plain text in the expired-link banner.
     validate_name(&info.profile.name)?;
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
-    let (tasks, mut stopped, kept_id) = load_tasks(&info.profile.tasks_path());
+    let clock = clock::Clock::new(fixture_ms, agent.loopback_only(), bind);
+    let (tasks, mut stopped, kept_id) = load_tasks(&info.profile.tasks_path(), clock);
     // The images of tasks that weren't kept across the restart went with them.
     forget_images_of_others(&info.profile.task_images(), &tasks);
     // Ids go on from the kept tasks' (a plan's id is one too), and from cleared ones'.
@@ -2108,20 +2140,22 @@ async fn start_inner(
         |_| info.profile.config.peer_names.clone(),
         |p| p.config.peer_names,
     ));
-    let github_kept = github::github_cache(&info.profile);
-    let tracker_kept = github::tracker_cache(&info.profile);
-    let repo_accounts = repo_settings::kept(&info.profile);
+    let github_kept = github::github_cache(&info.profile).with_clock(clock);
+    let tracker_kept = github::tracker_cache(&info.profile).with_clock(clock);
+    let repo_accounts = repo_settings::kept(&info.profile).with_clock(clock);
     let runs_index = crate::runs::index::RunIndex::open(&info.profile.runs_dir());
     {
         // Read once, off the server's workers, so the first page doesn't wait for it.
         let index = runs_index.clone();
         tokio::task::spawn_blocking(move || index.build());
     }
-    let start_steps = start::kept(info.profile.clone());
+    let start_steps = start::kept(info.profile.clone()).with_clock(clock);
     // Where the collections the page keeps in step keep their versions across restarts (#3181).
     let versions_dir = info.profile.dir.join("collection-versions");
+    let version = clock.millis();
     let shared = Arc::new_cyclic(|me| Shared {
         agent,
+        clock,
         lessons: repo_lessons::Schedule::new(),
         trust_edits: Mutex::new(()),
         listed_peers: Mutex::default(),
@@ -2132,14 +2166,14 @@ async fn start_inner(
         port: AtomicU16::new(0),
         feed: Mutex::new(VecDeque::new()),
         next_feed_id: AtomicU64::new(1),
-        feed_changes: versioned::Collection::new("feed"),
+        feed_changes: versioned::Collection::at("feed", version),
         peer_names,
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
         chats: chats::Chats::default(),
-        standin_versions: standin_versions::Versions::kept_in(&versions_dir),
+        standin_versions: standin_versions::Versions::kept_in(&versions_dir, version),
         tasks: Mutex::new(tasks),
-        state_changes: Mutex::new(live::StateChanges::new(&versions_dir)),
+        state_changes: Mutex::new(live::StateChanges::new(&versions_dir, version)),
         cleared: Mutex::default(),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
@@ -2150,7 +2184,7 @@ async fn start_inner(
         line: crate::plan::Line::default(),
         next_task_id: AtomicU64::new(next_task_id),
         tx,
-        event_seq: Mutex::new(first_event_seq()),
+        event_seq: Mutex::new(first_event_seq(version)),
         previews: crate::preview::Previews::default(),
         scheduler: std::sync::OnceLock::new(),
         staging: tools::Staging::default(),
@@ -2175,7 +2209,7 @@ async fn start_inner(
         develop: develop::Leads::default(),
         chat_recall: chat_recall::Sessions::default(),
         tunnel: tunnel::Tunnel::new(),
-        ops: ops::kept(me.clone()),
+        ops: ops::kept(me.clone()).with_clock(clock),
         start: start_steps,
         ideas,
         capacity: reviews,
@@ -2185,7 +2219,7 @@ async fn start_inner(
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
         repo_accounts,
-        inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
+        inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir), version),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);

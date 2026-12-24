@@ -4465,6 +4465,9 @@ No test needs a real model, Teams or Microsoft 365:
   chats too) and messages with mentions, messages the owner has read, messages from bots, from
   the owner, from other stand-ins and from senders in another tenant, channel deltas and thread
   replies, errors and HTTP 429, and posts that fail or that the tenant refuses (HTTP 403).
+- **A fixed date for the [whole-page tests](web-ui.md).** `PROOFKIN_TEST_NOW=1738324800000`
+  gives the fixture, page and loopback test agent the same noon UTC on 31 January 2025, so
+  retention keeps the same stand-in messages whenever the tests run.
 
 What the unit tests prove:
 

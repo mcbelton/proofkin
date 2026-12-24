@@ -94,9 +94,9 @@ pub(super) struct StateSnapshot {
 }
 
 impl StateChanges {
-    pub fn new(dir: &std::path::Path) -> Self {
+    pub fn new(dir: &std::path::Path, now: u64) -> Self {
         Self {
-            collection: Collection::kept_in("state", dir),
+            collection: Collection::kept_in("state", dir, now),
             previous: None,
         }
     }
@@ -203,11 +203,12 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     let profile = s.profile_now();
     let approvals = s.agent.approvals();
     let waiting = waiting + approvals.len();
+    let now = s.clock.secs();
     v["counts"] = json!({ "tasks": tasks.len(), "approvals": approvals.len() });
     if profile.config.owner.is_none() {
-        v["counts"]["inbox"] = inbox::reading_status(&profile);
+        v["counts"]["inbox"] = inbox::reading_status(&profile, now);
     }
-    match inbox::needs_you(&profile) {
+    match inbox::needs_you(&profile, now) {
         Ok(inbox) => v["counts"]["needs_you"] = json!(waiting + inbox),
         Err(error) => {
             v["counts"]["needs_you"] = Value::Null;

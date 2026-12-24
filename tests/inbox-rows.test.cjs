@@ -13,13 +13,14 @@
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const { $, EventSource, context, idle, load, navigate, pageErrors, serveFrom, toasts, useVirtualClock } =
+const { clock, nowMs, checkFirstView, expectReads, runWithAgent } = require("./perf-page.cjs");
+if (process.argv.length === 2) return runWithAgent("one_changed_inbox_request_redraws_only_its_row_at_ten_times_todays_volume");
+const { $, EventSource, context, document, idle, load, navigate, pageErrors, requests, serveFrom, toasts } =
   require("./whole-page.cjs");
 
 const [base, token] = process.argv.slice(2);
 assert.ok(base && token, "usage: node tests/inbox-rows.test.cjs BASE TOKEN");
 serveFrom(base, token);
-const clock = useVirtualClock(Date.now());
 const page = (code) => vm.runInContext(code, context);
 let finished = false;
 process.on("exit", (code) => {
@@ -57,18 +58,25 @@ function compare(before, heldBefore, after, except) {
   EventSource.last.send({ type: "opened", seq }, "opened");
   await idle();
   await clock.advance(350);
+  await idle();
+  checkFirstView("10");
+  const from = requests.length;
   navigate("#inbox");
   await idle();
   await clock.advance(350);
   await idle();
   noErrors("the Inbox opened");
   // From here on the clock stands still.
-  const pageSize = page("INBOX_PAGE");
   const info = page("inboxState.info");
-  assert.ok(info.total >= 1000, `the agent counts the fixture's requests: ${info.total}`);
+  expectReads(requests.slice(from), ["/api/inbox?limit=50", "/api/inbox/runs", "/api/inbox/follows", "/api/inbox/actions"]);
+  assert.equal(info.total, 1000);
+  assert.equal(info.requests.length, 50);
   const first = rows();
-  assert.ok(first.size > 0 && first.size <= pageSize,
-    `a page of rows drawn, not all ${info.total}: ${first.size}`);
+  assert.deepEqual([...first.keys()], [
+    "17e092af", "42ad2a17", "310ace1d", "8c170168", "bd9febd4", "8345d36b", "8f752aea", "4c49e484", "b4cebdd7",
+  ]);
+  assert.equal($("#inbox-list").querySelectorAll("*").length, 176);
+  assert.equal(document.getElementsByTagName("*").length, 1846);
 
   // Ignored on the agent, read again as the collection's event reads it.
   const selected = () => page("inboxState.selected");
@@ -76,9 +84,11 @@ function compare(before, heldBefore, after, except) {
   assert.ok(target, "a waiting request is drawn");
   const heldBefore = new Map([...first.keys()].map((id) => [id, held(id)]));
   await page(`api("/api/inbox/requests/${target}/ignore", { method: "POST" })`);
+  const refresh = requests.length;
   await page("loadInbox({ live: true })");
   await idle();
   noErrors("the live update");
+  expectReads(requests.slice(refresh), [`/api/inbox?limit=50&since=${nowMs}`, "/api/inbox/runs", "/api/inbox/follows"]);
   assert.equal(JSON.parse(held(target)).state, "ignored", "the page read the change");
   const changed = rows();
   assert.notEqual(changed.get(target), first.get(target), "the changed request's row is drawn again");

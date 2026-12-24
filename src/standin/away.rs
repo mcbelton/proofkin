@@ -400,7 +400,10 @@ impl Absence {
     /// The absence `setting` gives now for `profile`'s owner, in the machine's time zone, from
     /// what the agent last read of the automatic replies (see [`Watcher`]).
     pub fn now(setting: Away, profile: &Profile) -> Self {
-        let now = Local::now().timestamp();
+        Self::for_profile(setting, profile, Local::now().timestamp())
+    }
+
+    pub(crate) fn for_profile(setting: Away, profile: &Profile, now: i64) -> Self {
         if setting != Away::Auto {
             return Self::at(setting, &State::default(), now, &Local);
         }

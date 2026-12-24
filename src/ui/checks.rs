@@ -83,6 +83,7 @@ pub(super) async fn run_checks(
         task.prompt.clone(),
         peer.name.clone(),
         None,
+        s.clock.ms(),
     );
     view.progress = Some(Progress::new(
         crate::protocol::Phase::Running,

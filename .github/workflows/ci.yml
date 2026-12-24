@@ -566,7 +566,7 @@ jobs:
             exit 1
           fi
           for try in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev; then
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev libfaketime; then
               exit 0
             fi
             if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
@@ -590,6 +590,50 @@ jobs:
           PROOFKIN_STRICT_LOAD_BUDGET: "1"
         shell: bash scripts/ci_capped.sh {0}
         run: cargo test --release --locked --test ui -- the_first_view_keeps_its_load_budget a_tasks_progress_event_redraws_only_its_card --nocapture --test-threads=1
+      # Reuse the release build. Only the test binary and its children (including the Node
+      # fixture and page) see the offset, never Cargo, file timestamps or elapsed timers.
+      - name: Whole-page tests at 00:30 and 12:00 UTC (#3612)
+        timeout-minutes: 10
+        shell: bash scripts/ci_capped.sh {0}
+        env:
+          TZ: UTC
+          PROOFKIN_RESOURCE_FLOORS: "off"
+        run: |
+          set -o pipefail
+          ui=$(cargo test --release --locked --test ui --no-run --message-format=json |
+            jq -r 'select(.target.name == "ui" and .profile.test) | .executable')
+          test -x "$ui"
+          lib=$(dpkg -L libfaketime | grep '/libfaketime\.so\.1$')
+          tests=(
+            the_whole_page_agents_task_times_follow_the_fixture_clock
+            the_first_view_keeps_its_load_budget_at_todays_volume
+            the_first_view_keeps_its_load_budget_at_ten_times_todays_volume
+            the_first_view_keeps_its_element_budget_at_todays_volume
+            a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume
+            one_changed_inbox_request_redraws_only_its_row_at_ten_times_todays_volume
+            the_page_builds_each_dialog_once_on_first_use
+            the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order
+            an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed
+            the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages
+          )
+          # libtest accepts a filter that matches nothing. Don't silently lose a renamed test.
+          test "$("$ui" --list --exact "${tests[@]}" | grep -c ': test$')" -eq "${#tests[@]}"
+          failed=0
+          for clock in 00:30 12:00; do
+            echo "::group::Whole-page tests at $clock UTC"
+            target=$(date -u -d "$clock" +%s)
+            printf -v offset '%+ds' "$((target - $(date -u +%s)))"
+            shifted=(env LD_PRELOAD="$lib" FAKETIME="$offset" FAKETIME_DONT_FAKE_MONOTONIC=1 NO_FAKE_STAT=1)
+            actual=$("${shifted[@]}" node -p 'new Date().toISOString().slice(11, 16)')
+            if [ "$actual" != "$clock" ]; then
+              echo "::error::Node saw $actual UTC instead of $clock UTC"
+              failed=1
+            else
+              "${shifted[@]}" "$ui" --exact "${tests[@]}" --test-threads=1 --nocapture || failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
 
   # Whether the pull request changes what the image is built from.
   changes:

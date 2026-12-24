@@ -557,7 +557,7 @@ pub(super) fn start_task_with(
         Route::Peer(_, name) => name.clone(),
         Route::Squad(_, choice) => choice.peer.name.clone(),
     };
-    let mut view = standalone_task(id, body.provider, prompt, target, via);
+    let mut view = standalone_task(id, body.provider, prompt, target, via, s.clock.ms());
     if !chat && !matches!(route, Route::Local(_)) {
         view.folder = Some(
             task.share
@@ -679,6 +679,7 @@ pub(super) fn standalone_task(
     prompt: String,
     target: String,
     via: Option<&'static str>,
+    started_ms: u128,
 ) -> TaskView {
     TaskView {
         id,
@@ -690,7 +691,7 @@ pub(super) fn standalone_task(
         folder: None,
         status: "running",
         output: None,
-        started_ms: now_ms(),
+        started_ms,
         finished_ms: None,
         plan: None,
         step: None,
@@ -739,7 +740,7 @@ pub(super) fn standalone_task(
 pub(super) fn finish_task(shared: &Shared, id: u64, settled: Settled) {
     shared.running.lock().unwrap().remove(&id);
     shared.update_task(id, |t| {
-        t.finished_ms = Some(now_ms());
+        t.finished_ms = Some(shared.clock.ms());
         t.evidence = settled.evidence;
         t.run = settled.run;
         t.progress = None;
@@ -1067,7 +1068,7 @@ pub(super) async fn cancel_running(
             .map_err(Clone::clone);
     }
     shared.update_task(id, |t| {
-        t.finished_ms = Some(now_ms());
+        t.finished_ms = Some(shared.clock.ms());
         t.status = "cancelled";
         t.output = Some(if t.workiq && why.is_none() {
             chat::workiq_stopped(shared, by)

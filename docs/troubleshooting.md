@@ -950,10 +950,14 @@ each job does to stay short (issue #1120):
   `ci.yml`; for other pull requests it shows as skipped. It builds with buildx and keeps its
   layers in GitHub Actions' cache, and the Dockerfile builds the dependencies in a layer of
   their own, so they compile again only when the manifest or lock file changes.
-- **The strict latency gate in a job of its own** (#2324). The `latency` job builds the
-  library's tests in release mode and runs only the chat memory's strict latency gate (a
-  context built in under 150 ms at p95), alongside `test`, so the suite never slows it. Its
-  release build has a cache of its own, saved from `main`. In the test parts that p95 is report-only.
+- **The strict latency gate in a job of its own** (#2324). The `latency` job runs the chat
+  memory's strict latency gate (a context built in under 150 ms at p95) and the web UI's
+  strict load budget in a release build, alongside `test`, so the suite never slows them.
+  Its build has a cache of its own, saved from `main`. In the test parts that p95 is report-only.
+  The job reuses the built UI tests to run the whole-page cases at both 00:30 and 12:00 UTC
+  (#3612). Only the tests and their child processes see the shifted clock. The fixture,
+  page and loopback test agent still start at noon UTC on 31 January 2025
+  (`PROOFKIN_TEST_NOW=1738324800000`), so both runs must show the same cards and counts.
 - **One run per push.** Pull requests run the Windows tests inside the `ci` run, as its
   `windows` job (a call of `windows.yml`), only when the pull request has the `windows`
   label; without it the job shows as skipped. Adding the `windows` label starts a

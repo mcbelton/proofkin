@@ -162,6 +162,22 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     #[cfg(feature = "test-peers")]
     if let Some(peers) = &test_peers {
         peers.allow(&profile)?;
+        if args.ui
+            && args.network == Network::Local
+            && args.listen.is_some_and(|a| a.ip().is_loopback())
+            && args.ui_listen.is_none_or(|ip| ip.is_loopback())
+            && let Some(ms) = std::env::var_os("PROOFKIN_TEST_NOW")
+        {
+            let ms: u64 = ms.to_string_lossy().parse().context("PROOFKIN_TEST_NOW")?;
+            anyhow::ensure!(
+                chrono::DateTime::from_timestamp_millis(i64::try_from(ms)?).is_some(),
+                "PROOFKIN_TEST_NOW is outside the supported range"
+            );
+            anyhow::ensure!(
+                proofkin::test_peers::FIXTURE_MS.set(ms).is_ok(),
+                "the fixture clock is already set"
+            );
+        }
     }
     #[cfg(not(feature = "test-peers"))]
     if std::env::var_os("PROOFKIN_TEST_PEERS").is_some_and(|path| !path.is_empty()) {

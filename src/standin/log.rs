@@ -1265,7 +1265,16 @@ pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> 
 /// [`prune`] now, with the retention period `profile`'s stand-in configuration sets.
 pub fn prune_now(profile: &Profile) -> Result<usize> {
     let standin = StandIn::load(&profile.standin_path())?;
-    prune(profile, crate::runs::unix_now(), standin.retention_secs())
+    prune(profile, retention_now(), standin.retention_secs())
+}
+
+/// Both the stand-in log and Inbox are pruned before the fixture's UI opens.
+pub(crate) fn retention_now() -> u64 {
+    #[cfg(feature = "test-peers")]
+    if let Some(ms) = crate::test_peers::FIXTURE_MS.get() {
+        return ms / 1000;
+    }
+    crate::runs::unix_now()
 }
 
 /// Prunes `profile`'s stand-in log now and then once a day, for as long as the agent runs

@@ -754,7 +754,7 @@ fn shown_settings(settings: &chats::Settings) -> Value {
 /// how conversations are kept (`kept`), the owner's `settings` and the `limits`.
 pub(super) async fn list(State(s): State<AppState>) -> Result<Response, ApiError> {
     let store = Conversations::of(&s.info.profile);
-    let kept = store.kept(now()).map_err(internal)?;
+    let kept = store.kept(s.clock.millis()).map_err(internal)?;
     let answering = s.chats.answering();
     let conversations: Vec<Value> = store
         .list()
@@ -776,7 +776,7 @@ pub(super) async fn list(State(s): State<AppState>) -> Result<Response, ApiError
 /// conversations are kept.
 pub(super) async fn list_archived(State(s): State<AppState>) -> Result<Response, ApiError> {
     let store = Conversations::of(&s.info.profile);
-    let kept = store.kept(now()).map_err(internal)?;
+    let kept = store.kept(s.clock.millis()).map_err(internal)?;
     let answering = s.chats.answering();
     let conversations: Vec<Value> = store
         .archived()
