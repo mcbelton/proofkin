@@ -42077,6 +42077,21 @@ fn the_inbox_marks_one_or_many_done_and_undo_restores_each_state() {
     assert!(stdout.starts_with("ok: Mark done"), "{stdout}");
 }
 
+/// Issue #3670: a live read overtakes the owner's refresh while the pointer holds the list.
+#[test]
+fn the_paged_inbox_shows_the_owners_moves_and_undo_while_other_changes_wait() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("held-moves")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: only the owner's moves"), "{stdout}");
+}
+
 /// Issue #2893: the Inbox panel's compact rows and reading pane. Each request is one row, a
 /// button showing what it is about, its state (done elsewhere, with what became of it), why it
 /// is the owner's, how many hidden characters its text holds, and where, when and in how many

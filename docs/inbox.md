@@ -2289,10 +2289,12 @@ values, the panel counts matches among the pages read so far.
 A request whose action waits for your sign-off or a draft's grade is read and listed even when
 it is past those pages, and **Needs you** counts the waiting requests past them as one item.
 A look that finds something new shows "3 new – show" at the top of the list instead of
-changing it, and an
-update that comes while the pointer or the focus is in the list waits until both have left it:
-the rows under them are never reordered or removed. Paging never takes away the row selected,
-checked or last used.
+changing it, and an update that comes while the pointer or the focus is in the list waits until
+both have left it: the rows under them are never reordered or removed. Your own **Mark done**,
+**Archive**, **Unarchive** and **Undo** moves are the exception: they show at once, even while the
+pointer or the focus is in the list, including the new fold counts, because you just asked for
+them. Only other live changes, such as new requests and what other devices do, wait. Paging never
+takes away the row selected, checked or last used.
 
 ### Keyboard
 
