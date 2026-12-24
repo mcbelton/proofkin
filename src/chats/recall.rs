@@ -12,6 +12,8 @@
 //!   question's own words, with that name, weigh more than the others: each of those weighs
 //!   at most as much as one of them, and all together no more than they do, so a long last
 //!   turn can't outrank what is asked (#2067, which the chat memory's evals measured).
+//!   Quoted lines contribute context, not pointers or the owner's words; URLs contribute
+//!   nothing (#3686).
 //! - **Excerpts** ([`excerpts`]) pass the audience projection the pack applies: a passage goes
 //!   only when the responder may see its turn, as its row in the index says
 //!   ([`super::context::Responder::sees_indexed`]) and as the turn log says now
@@ -26,14 +28,17 @@
 //!   passes each call back to this agent to answer (see
 //!   [`crate::agent::Agent::send_recalling_question`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use anyhow::Result;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use super::Conversation;
 use super::context::{Excerpt, Responder, Seen};
-use super::index::{Index, MAX_TERMS, is_term};
+use super::index::{Hit, Index, MAX_TERMS, is_term};
 use super::memory::{Item, Kind, Memory, Status};
 use crate::boundary;
 use crate::workiq::content::Audience;
@@ -69,19 +74,55 @@ const POINTED: [&str; 10] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
     /// Its terms, space-separated: the most recent salient entity's name when the question
-    /// points at it, the question's words, the other entities' names, then the last turn's;
-    /// without stopwords, each once, at most [`MAX_TERMS`].
+    /// points at it, the question's own words, the other entities' names, the last turn, then
+    /// quoted lines; without URLs or stopwords, each once, at most [`MAX_TERMS`].
     pub text: String,
     /// How many of `text`'s first terms are the question's own: the name of the entity it
     /// points at, and its words. Each of the others weighs less (see [`Index::recall`]).
     pub asked: usize,
+    /// How many trailing terms came only from quoted lines.
+    quoted: usize,
     /// What the question means, for an embedding model: the entity's name it points at, then
-    /// the question.
+    /// what the owner typed, without URLs.
     pub meaning: String,
     /// The working memory's entity item the question points at, by its id.
     pub entity: Option<String>,
     /// The messages that entity cites: their passages go first.
     cites: Vec<String>,
+}
+
+/// Keep link labels, not destinations. Also drop bare URLs, including their queries and fragments.
+fn without_urls(text: &str) -> Cow<'_, str> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            // Markdown destinations can be angle-bracketed and followed by a title.
+            r"(?i)(\])\([ \t]*(?:<[^<>\r\n]*>|(?:[^\s()]|\([^\s()]*\))+)",
+            r#"(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^\r\n)]*\)))?[ \t]*\)"#,
+            // Markdown emphasis can put an underscore just before the scheme. Require
+            // a path or query on a bare host so filenames like main.rs stay searchable.
+            r"|(?:(?:\b|_)(?:[a-z][a-z0-9+.-]*://|mailto:|www\.",
+            r"|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?[/?])|//[\w-]+\.)",
+            r#"[^\s<>"]+"#,
+        ))
+        .expect("valid URL pattern")
+    });
+    URL.replace_all(text, "$1 ")
+}
+
+/// Search copies only: recall and the peer lookup give the owner's words first choice of
+/// the limited number of terms, even when the owner typed below a quote.
+pub(crate) fn question_parts(question: &str) -> (String, String) {
+    let mut typed = String::new();
+    let mut quoted = String::new();
+    for line in question.split_inclusive('\n') {
+        let part = if line.trim_start().starts_with('>') {
+            &mut quoted
+        } else {
+            &mut typed
+        };
+        part.push_str(&without_urls(line));
+    }
+    (typed, quoted)
 }
 
 /// The words of `text`, lowercase: its runs of letters and digits.
@@ -118,7 +159,8 @@ pub fn query(question: &str, seen: &Seen<'_>, memory: Option<&Memory>) -> Query 
     };
     entities.sort_by(|a, b| (latest(b), b.revision).cmp(&(latest(a), a.revision)));
 
-    let asked = words(question);
+    let (typed, quote) = question_parts(question);
+    let asked = words(&typed);
     let named = asked
         .windows(2)
         .find(|pair| pair[0] == "the" && POINTED.contains(&pair[1].as_str()))
@@ -129,9 +171,11 @@ pub fn query(question: &str, seen: &Seen<'_>, memory: Option<&Memory>) -> Query 
             named
                 .as_deref()
                 .and_then(|noun| {
-                    entities
-                        .iter()
-                        .find(|item| words(&item.text).iter().any(|w| w.starts_with(noun)))
+                    entities.iter().find(|item| {
+                        words(&without_urls(&item.text))
+                            .iter()
+                            .any(|w| w.starts_with(noun))
+                    })
                 })
                 .or(entities.first())
         })
@@ -139,8 +183,8 @@ pub fn query(question: &str, seen: &Seen<'_>, memory: Option<&Memory>) -> Query 
         .copied();
 
     let mut taken = HashSet::new();
-    let mut take = |terms: &mut Vec<String>, text: &str| {
-        for word in words(text) {
+    let mut take = |terms: &mut Vec<String>, candidates: Vec<String>| {
+        for word in candidates {
             if terms.len() < MAX_TERMS && is_term(&word) && taken.insert(word.clone()) {
                 terms.push(word);
             }
@@ -148,26 +192,42 @@ pub fn query(question: &str, seen: &Seen<'_>, memory: Option<&Memory>) -> Query 
     };
     let mut terms: Vec<String> = Vec::new();
     if let Some(entity) = entity {
-        take(&mut terms, &entity.text);
+        take(&mut terms, words(&without_urls(&entity.text)));
     }
-    take(&mut terms, question);
+    take(&mut terms, asked);
     let asked = terms.len();
     for item in &entities {
-        take(&mut terms, &item.text);
+        take(&mut terms, words(&without_urls(&item.text)));
     }
     if let Some(last) = seen.turns.last() {
-        take(&mut terms, last.question);
-        take(&mut terms, last.answer);
+        take(&mut terms, words(&without_urls(last.question)));
+        take(&mut terms, words(&without_urls(last.answer)));
     }
+    let before_quote = terms.len();
+    take(&mut terms, words(&quote));
     Query {
         text: terms.join(" "),
         asked,
+        quoted: terms.len() - before_quote,
         meaning: match entity {
-            Some(entity) => format!("{}\n{}", entity.text.trim(), question.trim()),
-            None => question.trim().to_owned(),
+            Some(entity) => format!("{}\n{}", without_urls(&entity.text).trim(), typed.trim()),
+            None => typed.trim().to_owned(),
         },
         entity: entity.map(|item| item.id.clone()),
         cites: entity.map(|item| item.sources.clone()).unwrap_or_default(),
+    }
+}
+
+impl Query {
+    fn hits(&self, index: &Index, conversation: &str) -> Result<Vec<Hit>> {
+        index.recall_with_quotes(
+            conversation,
+            &self.text,
+            self.asked,
+            self.quoted,
+            &self.meaning,
+            SEARCHED,
+        )
     }
 }
 
@@ -200,13 +260,7 @@ pub fn excerpts(
         }
     }
     let mut found: Vec<Excerpt> = Vec::new();
-    for hit in index.recall(
-        &conversation.id,
-        &query.text,
-        query.asked,
-        &query.meaning,
-        SEARCHED,
-    )? {
+    for hit in query.hits(index, &conversation.id)? {
         if !responder.sees_indexed(&hit.audience) {
             continue;
         }
@@ -706,6 +760,84 @@ mod tests {
             "{found:?}"
         );
         assert!(found.len() > 3, "the others are found too: {found:?}");
+    }
+
+    #[test]
+    fn recall_and_lookup_omit_emphasized_urls_bare_hosts_with_paths_and_link_destinations() {
+        let question = "Review [Minutes](<docs/team notes.pdf> \"Download\")\r\n\
+                        > _https://teams.microsoft.com/l/message/123_ \
+                        outlook.office365.com/owa/?itemid=abc#reply [Agenda](../plan \"Open\")";
+        let search = query(question, &Seen::default(), None);
+        assert_eq!(search.text, "review minutes agenda");
+        assert_eq!(search.asked, 2);
+        assert_eq!(words(&search.meaning), ["review", "minutes"]);
+        assert_eq!(
+            crate::chat_context::query_words(question),
+            ["review", "minutes", "agenda"]
+        );
+
+        let plain = "Review src/main.rs?\r\nCheck version 1.2.3";
+        let search = query(plain, &Seen::default(), None);
+        assert_eq!(search.meaning, plain);
+        assert_eq!(search.text, "review src main rs check version 1 2 3");
+    }
+
+    #[test]
+    fn typed_words_outrank_a_long_quote_and_links_contribute_only_their_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let outlook = "https://outlook.office365.com/owa/?ItemID=AAMk%2Fexample&viewmodel=Read";
+        let teams = "https://teams.microsoft.com/l/message/19%3Agroup/17482?tenantId=abc#reply";
+        let holiday = "winter break travel plans flights hotels trains tickets packing luggage \
+                       airport shuttle rental cars museums beaches";
+        let talk = kept(
+            &store,
+            vec![
+                ("Notes", local(1, holiday)),
+                ("Vacation", local(2, "Forecast")),
+                ("Harbor", local(3, teams)),
+            ],
+        );
+        let labels = Audience::Local;
+        let seen = talk.seen_by(&Responder::Model { labels: &labels });
+        let memory = remembered(
+            &talk,
+            1,
+            &[(Kind::Entity, "Calendar http://host.org/path", &[0])],
+        );
+        let question = format!(
+            "> It [Vacation]({outlook}) {teams}\r\n  > {holiday}\n\n\
+             [Forecast](HTTP://weather.example.com/report)?"
+        );
+        let search = query(&question, &seen, Some(&memory));
+        assert_eq!(search.entity, None, "a quoted 'it' isn't a pointer");
+        assert_eq!(search.asked, 1);
+        assert_eq!(
+            search.text,
+            format!("forecast calendar harbor vacation {holiday}")
+        );
+        assert_eq!(words(&search.meaning), ["forecast"]);
+        assert_eq!(
+            crate::chat_context::query_words(&question),
+            words(
+                "forecast vacation winter break travel plans flights hotels trains tickets \
+                   packing luggage airport shuttle rental cars"
+            )
+        );
+
+        let hits = search.hits(&store.index(), &talk.id).unwrap();
+        assert_eq!(hits[0].text, "Forecast", "{hits:?}");
+        let score = |text: &str| hits.iter().find(|hit| hit.text == text).unwrap().score;
+        assert!(score(holiday) > 0.0);
+        // Identical length, frequency and document count: only the query weights differ.
+        assert!(score("Vacation") <= score("Harbor"));
+        assert!(score("Vacation") < score("Forecast"));
+
+        // Even when the context is short enough that last-turn words get full weight.
+        let short = query("Forecast details\n> Vacation", &seen, None);
+        let hits = short.hits(&store.index(), &talk.id).unwrap();
+        assert_eq!(hits[0].text, "Forecast", "{hits:?}");
+        assert_eq!(hits.last().unwrap().text, "Vacation", "{hits:?}");
     }
 
     /// #2066 Done when 3 and 4: excerpts pass the pack's audience projection. A peer never gets
