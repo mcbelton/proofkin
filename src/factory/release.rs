@@ -1787,7 +1787,8 @@ pub(crate) mod tests {
                 run.passed = !fail;
                 run.secs = 10.0;
                 run.attempts = 1;
-                run.finished = Some("2026-11-24T09:20:00Z".into());
+                // The store drops a run's output `OUTPUT_DAYS` after this.
+                run.finished = Some(now());
                 let output = format!("ok, run {i}");
                 let mut evidence = Evidence::new(
                     EvidenceKind::Task,
