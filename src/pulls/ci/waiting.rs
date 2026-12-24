@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 
-use super::github_failure;
+use super::{check_run_conclusion, github_failure};
 use crate::github::jobs::job_timeouts;
 use crate::github::{Repeat, retry_transient};
 use crate::tracker::GhApi;
@@ -123,6 +124,22 @@ async fn workflow_text(api: &GhApi, slug: &str, path: &str, head: &str) -> Resul
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
+/// `gh run view` lists the latest jobs of this workflow run. Another job passing,
+/// or an earlier green attempt of this job, doesn't settle the failed check.
+pub(super) fn passed_since(jobs: &[Value], name_hash: &str, job: u64) -> bool {
+    jobs.iter()
+        .filter(|other| {
+            other["name"]
+                .as_str()
+                .is_some_and(|name| crate::evidence::sha256_hex(name.as_bytes()) == name_hash)
+        })
+        .filter_map(|other| Some((other["databaseId"].as_u64()?, other)))
+        .max_by_key(|(id, _)| *id)
+        .is_some_and(|(id, other)| {
+            id > job && check_run_conclusion(other).as_deref() == Some("SUCCESS")
+        })
+}
+
 /// What a CI-fix round does about a failed job while the job's run goes on (see
 /// [`while_running`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +155,8 @@ pub(super) enum WhileRunning {
 
 /// What a CI-fix round does about failed check `check`, a GitHub Actions job, while its run
 /// goes on with status `status` (any but `completed`), with the job's own log when GitHub gave
-/// it (`own`), and whether it waited past the run's workflow's `timeout` (`past`):
+/// it (`own`), else any GitHub failure its annotation named, and whether it waited past
+/// the run's workflow's `timeout` (`past`):
 /// - a log whose failure isn't GitHub's goes to the model at once;
 /// - else, while the run's other jobs are queued or running and within the timeout, it waits:
 ///   for the run to complete, to re-run a job that failed for GitHub's reasons, or for the
@@ -149,13 +167,14 @@ pub(super) fn while_running(
     check: &str,
     status: &str,
     own: Option<&str>,
+    annotation: Option<&str>,
     past: bool,
     timeout: Duration,
 ) -> WhileRunning {
     let github = match own.map(github_failure) {
         Some(None) => return WhileRunning::ReadNow,
         Some(Some(why)) => Some(why),
-        None => None,
+        None => annotation.map(str::to_owned),
     };
     let timeout = crate::check_history::span(u64::try_from(timeout.as_millis()).unwrap_or(0));
     let stopped = if status == "waiting" {
@@ -193,8 +212,23 @@ pub(super) fn while_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    #[test]
+    fn only_a_newer_success_of_the_same_job_ends_the_log_wait() {
+        let jobs = [
+            json!({"databaseId": 716, "name": "lint", "status": "completed", "conclusion": "success"}),
+            json!({"databaseId": 714, "name": "test", "status": "completed", "conclusion": "success"}),
+            json!({"databaseId": 715, "name": "test", "status": "in_progress"}),
+        ];
+        let name = crate::evidence::sha256_hex(b"test");
+        assert!(!passed_since(&jobs, &name, 713));
+        assert!(!passed_since(&jobs[..2], &name, 714));
+        assert!(!passed_since(&jobs[..2], &name, 715));
+        assert!(passed_since(&jobs[..2], &name, 713));
+    }
 
     fn workflows(files: &[(&str, &str)]) -> BTreeMap<String, String> {
         files
@@ -251,7 +285,7 @@ mod tests {
             https://bob:hunter2secret@example.com/tool.tar.gz\n";
         let own = super::super::own_log_text(raw.as_bytes()).unwrap();
         let WhileRunning::Wait(note) =
-            while_running("test", "in_progress", Some(&own), false, HOUR)
+            while_running("test", "in_progress", Some(&own), None, false, HOUR)
         else {
             panic!("a failed download waits for the run");
         };
@@ -280,7 +314,7 @@ mod tests {
         for status in ["in_progress", "queued", "waiting"] {
             for past in [false, true] {
                 assert_eq!(
-                    while_running("test", status, Some(failed_test), past, HOUR),
+                    while_running("test", status, Some(failed_test), None, past, HOUR),
                     WhileRunning::ReadNow,
                     "{status} {past}"
                 );
@@ -288,7 +322,7 @@ mod tests {
         }
         for status in ["in_progress", "queued", "pending", "requested"] {
             assert_eq!(
-                while_running("test", status, Some(shutdown), false, 6 * HOUR),
+                while_running("test", status, Some(shutdown), None, false, 6 * HOUR),
                 WhileRunning::Wait(format!(
                     "`test` failed for GitHub's reasons ({why}): waiting for its run's other \
                      jobs to finish before re-running it (up to the workflow's timeout, 6 h)"
@@ -296,7 +330,14 @@ mod tests {
                 "{status}"
             );
             assert_eq!(
-                while_running("test", status, None, false, 75 * Duration::from_secs(60)),
+                while_running(
+                    "test",
+                    status,
+                    None,
+                    None,
+                    false,
+                    75 * Duration::from_secs(60)
+                ),
                 WhileRunning::Wait(
                     "waiting for the log of failed check `test` while its run's other jobs go \
                      on (up to the workflow's timeout, 1 h 15 min)"
@@ -306,7 +347,7 @@ mod tests {
             );
         }
         assert_eq!(
-            while_running("test", "in_progress", Some(shutdown), true, 6 * HOUR),
+            while_running("test", "in_progress", Some(shutdown), None, true, 6 * HOUR),
             WhileRunning::GiveUp {
                 why: format!(
                     "`test` failed for GitHub's reasons ({why}), but its run didn't complete \
@@ -316,7 +357,7 @@ mod tests {
             }
         );
         assert_eq!(
-            while_running("test", "in_progress", None, true, 6 * HOUR),
+            while_running("test", "in_progress", None, None, true, 6 * HOUR),
             WhileRunning::GiveUp {
                 why: "the failed job's run didn't complete within its workflow's timeout (6 h), \
                       and GitHub didn't provide the job's log"
@@ -325,7 +366,7 @@ mod tests {
             }
         );
         assert_eq!(
-            while_running("test", "waiting", None, false, 6 * HOUR),
+            while_running("test", "waiting", None, None, false, 6 * HOUR),
             WhileRunning::GiveUp {
                 why: "the failed job's run waits for a person to approve a deployment, and \
                       GitHub didn't provide the job's log"
@@ -334,7 +375,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            while_running("test", "waiting", Some(shutdown), false, 6 * HOUR),
+            while_running("test", "waiting", Some(shutdown), None, false, 6 * HOUR),
             WhileRunning::GiveUp { github: true, .. }
         ));
     }
