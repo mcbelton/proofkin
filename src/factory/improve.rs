@@ -1440,6 +1440,8 @@ mod tests {
         let mut failing = f.evaluated(mine, true);
         let token = format!("ghp_{}", "a1B2".repeat(9));
         failing.runs[0].output = Some(format!("The margin is 12%. Token {token}"));
+        // It ended just now: the output of a run that ended long ago is dropped when read.
+        failing.runs[0].finished = Some(now());
         f.store.save_evaluation(&failing).unwrap();
         let task = FailedTask {
             at: "2026-11-25T10:00:00Z".into(),
