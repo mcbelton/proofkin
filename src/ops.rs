@@ -318,7 +318,7 @@ pub fn monitor_stats(
         .map(|m| {
             let mine: Vec<&Sample> = samples.iter().filter(|s| s.monitor == m.name).collect();
             let ok = mine.iter().filter(|s| s.ok).count();
-            let availability = (!mine.is_empty()).then(|| ok as f64 * 100.0 / mine.len() as f64);
+            let availability = (!mine.is_empty()).then_some(ok as f64 * 100.0 / mine.len() as f64);
             let mut ms: Vec<u64> = mine.iter().filter(|s| s.ok).map(|s| s.ms).collect();
             ms.sort_unstable();
             MonitorStats {
