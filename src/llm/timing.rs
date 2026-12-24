@@ -377,10 +377,18 @@ fn program_class(program: &str, rest: &[&str]) -> ShellClass {
     }
 }
 
-/// A check's build and run times, where its output says how long the build took: cargo's
+/// A check's build and run times, from the claims runner's measurements or cargo's
 /// `Finished … in 1m 05s` line, followed by the run (`Running …` of cargo test, `Starting …` of
 /// nextest). None for a check that only builds or doesn't say.
 pub fn check_split(output: &str, ms: u64) -> Option<(u64, u64)> {
+    if let Some((_, times)) = output.lines().next()?.rsplit_once("claims build: ")
+        && let Some((build, run)) = times.split_once("ms; tests: ")
+        && let Ok(build) = build.parse::<u64>()
+        && let Some(run) = run.strip_suffix("ms").and_then(|s| s.parse::<u64>().ok())
+        && build.checked_add(run) == Some(ms)
+    {
+        return Some((build, run));
+    }
     let mut built = None;
     for line in output.lines() {
         let line = line.trim_start();
@@ -823,7 +831,12 @@ impl Attempts {
 
     /// Attempt `attempt`'s checks, as they ran.
     pub fn checked(&mut self, attempt: u32, results: &[CheckResult]) {
-        self.entry(attempt).checks = results.iter().map(CheckTime::of).collect();
+        // A reused run's time already counts in the model session.
+        self.entry(attempt).checks = results
+            .iter()
+            .filter(|r| r.reuse_note().is_none())
+            .map(CheckTime::of)
+            .collect();
     }
 
     /// Each attempt's timing.

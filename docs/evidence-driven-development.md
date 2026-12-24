@@ -70,7 +70,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 | Step option | What it does |
 | --- | --- |
-| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). `verify=hooks` runs the repository's own pre-commit and commit-msg hooks on the step's changes, from the base branch's hook config (see [the `hooks` check](#the-hooks-check)). A check whose files the step's change doesn't touch, such as `clippy` on a Markdown-only change, isn't run and is signed as not affected ([checks a change doesn't affect](#checks-not-affected)). |
+| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder or [verifies a passing tool run on the identical tree](check-time.md#a-check-the-model-already-ran). It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). `verify=hooks` runs the repository's own pre-commit and commit-msg hooks on the step's changes, from the base branch's hook config (see [the `hooks` check](#the-hooks-check)). A check whose files the step's change doesn't touch, such as `clippy` on a Markdown-only change, isn't run and is signed as not affected ([checks a change doesn't affect](#checks-not-affected)). |
 | `force=a,b` | A comma list of checks (`force=clippy`) the step runs even when its change touches none of their files, so a worker doesn't skip them as not affected ([checks a change doesn't affect](#checks-not-affected)). A forced check is added to the step even when its `verify=` doesn't list it: the step's checks are its `verify=` list plus its forced ones, each once. It is signed passed or failed, never not affected. Not on pull request steps, sign-offs, team steps, `@workiq` steps or `access=read`, which can't have checks. A repository's [plan conventions](plan-conventions.md) can force checks too (`force:`). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. A Copilot run that reaches that limit on the step's last attempt, having changed files, goes on once more from where it stopped (*going on past the 1 h limit (once)*), and the step's checks then decide as usual; a second time-out fails the step ([a model run that stops](#model-run-stops)). |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
@@ -189,7 +189,13 @@ A failing owner-defined check is rerun on a clean checkout of the starting commi
 available. The comparison runs once per task or pull request round for that check and
 starting commit. Later attempts reuse its result and note. If the check fails there too,
 a step feeding a pull request or a review round leaves it to the pull request's CI;
-otherwise failed checks still block the work. Such a check shows as ⚠️ with its reason, in the
+otherwise failed checks still block the work. A claims check that timed out **while building**
+its tests isn't rerun there (#3802). Where the step leaves timeouts to a pull request whose
+CI runs the tests, the check says "the claims' tests didn't build in time on this worker; CI
+decides" and its record lists `claims` as left to that CI. Otherwise the timeout blocks the
+attempt ([check time](check-time.md#the-claims-checks-build-and-tests)). One
+that timed out running its tests, or failed, is compared as above. A check left to CI this
+way shows as ⚠️ with its reason, in the
 same words in the pull request's Proof, the run report (`report.md`, `proofkin runs show`) and
 the step's result on the plan card: "⚠️ `claims`: exit 1 in 1230.3s; it fails on this worker
 without the change too, so the pull request's CI decides" (without "so the pull request's CI
@@ -565,7 +571,8 @@ review @alice:app verify=test Check the change:
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
   (outside the model's sandbox, with your rights), and
   says whether it passed, with the end of its output: at most 10 runs a task, its retries
-  included, each up to 30 minutes, the runtime's limit. At `full` access it also runs check
+  included, normally up to 30 minutes each. The Rust claims check and `changed` give builds
+  and tests [separate limits](check-time.md#the-claims-checks-build-and-tests). At `full` access it also runs check
   `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
   need the loopback the sandbox blocks (see [the shell sandbox](security-model.md#the-shell-sandbox-full)); a
   CI fix gets the tool too, with its round's checks and named tests (a CI fix of the claims,
@@ -575,16 +582,38 @@ review @alice:app verify=test Check the change:
   tests to CI, the tool's says *left to CI* too. The tool shares the
   workers' check slots. The 30 minutes
   start when the check runs, not when it starts waiting for a slot. The tool reports the
-  wait separately from the time the command ran. It sends progress to clients that ask for
-  it so they can keep waiting. A provider's transport deadline is separate from the check
+  wait separately from the time the command ran, and a result says how long its build took
+  apart from its run (*built in 16 min; ran in 21 s*, #3800). A call that names tests from
+  several targets builds them in one Cargo run, and its description tells the model to name
+  every test in one call after its last edit. Calls received during a successful test build
+  can reuse matching targets, and say so. Review steps are told to make all their edits
+  first, then check once. In plan steps and pull request rounds, if the model edited only
+  documentation (`docs/**` or `*.md`) since the last passing check, it doesn't run tests or
+  claims again. The runtime and CI still check the final work
+  ([check time](check-time.md#what-run_check-reports)). The tool sends progress to clients that
+  ask for it so they can keep waiting. A provider's transport deadline is separate from the check
   limit. The time the model waits for checks doesn't count toward a Copilot run's hour.
   A call the client cancels stops its check and still counts toward the limit;
   a cancelled call that hasn't started never runs or counts. Closing the server's input also
   stops a running check, and the server ends within seconds. In a step checked with `deps`,
   the tool runs `deps` first after a `Cargo.toml` changed, and a failing `deps` is the answer
   (see **Updating Rust dependencies**). These runs help the model find mistakes before it
-  finishes; they aren't evidence. The runtime runs the checks again after the model, and only
-  those runs count.
+  finishes. What the model says about them is never evidence, but the tool's own record of a
+  passing run can stand in for the runtime's (#3798): the runtime runs the checks again after
+  the model, except a check the tool passed on the identical tree, which it reuses. The tool
+  records each run with a fingerprint of the workspace (its tracked and untracked,
+  not-ignored files), taken before the check starts and again when it ends; the two must
+  match. After the model, before it runs a check, the runtime fingerprints the workspace
+  again: a passing run of that check with the same fingerprint, command, environment and
+  toolchain counts as its run, and the record and card say *clippy: passed (reused the checks
+  tool's run at 14:02:11 UTC on this tree)*. A failed run, a different tree, or a check the
+  tool didn't run runs as before. `changed` is reused only when the tool ran `changed`
+  itself and all selected tests passed, not for named tests, a subset, no tests or a
+  selection left to CI. Claims checks, the claims gate and `perf` never are, nor are
+  built-in checks other than `changed`. `PROOFKIN_REUSE_TOOL_CHECKS=0` turns this off. The
+  evidence is as strong: a reused result is signed by the same worker, for the same command on
+  the identical tree ([check time](check-time.md#a-check-the-model-already-ran)). Only the
+  runtime's runs and the tool's verified record count.
   The worker starts the tool from a binary of its own release. Where another agent of a
   shared install upgraded the install's binary, it uses the binary it runs from while that
   binary can still be started, on Linux and Windows. Otherwise the install's binary refuses to
@@ -592,7 +621,10 @@ review @alice:app verify=test Check the change:
   the agent after the upgrade**. It never serves another release's agent without saying so
   (#2781).
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
-  this machine (3 checks running)**. A step's own `timeout=` doesn't count that wait, nor
+  this machine (3 checks running)**. A light check, one whose last five finished runs have a median
+  under 30 s, or at least three with CPU time under 30 s and peak memory under 1 GiB, doesn't
+  queue, so fmt doesn't wait behind builds; one that overruns 60 s waits next time
+  ([quick checks](check-time.md#quick-checks), #3797). A step's own `timeout=` doesn't count that wait, nor
   the time the runtime's checks run: it counts them apart, and each check keeps its own
   limit ([check time and timeouts](check-time.md)). It does count the time the model
   waits for its own checks, as part of the time its model works.
@@ -746,7 +778,8 @@ sandbox, like a CI job on your machine. So only peers with `full` access to that
 request them. Their environment has no inherited credential variables (`GH_TOKEN`,
 `ANTHROPIC_API_KEY`, ...). Check commands and the processes they start run at below-normal
 priority (Below Normal on Windows, niceness 10 or lower priority on Unix), so builds and
-tests leave CPU time for the agent's connections. Each check may run for up to 30 minutes,
+tests leave CPU time for the agent's connections. Each check normally has a 30-minute limit
+(`changed` and Rust claims have [separate build and test limits](check-time.md)),
 and on a timeout or cancellation everything it started is killed: on Windows the job object
 that holds all of its processes ends them, even one whose parent has already exited.
 

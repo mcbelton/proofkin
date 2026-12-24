@@ -20,13 +20,14 @@
 //! None of its tests run then, and the check passes saying so (see [`choose`]).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::evidence::{CheckProgress, CheckResult};
+use crate::check_slots::CheckSlots;
+use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::spec::CHANGED;
 
@@ -63,12 +64,16 @@ pub enum Target {
 }
 
 impl Target {
-    fn args(&self) -> String {
+    pub(crate) fn arguments(&self) -> Vec<String> {
         match self {
-            Self::Lib => "--lib".to_owned(),
-            Self::Bins => "--bins".to_owned(),
-            Self::Test(name) => format!("--test {name}"),
+            Self::Lib => vec!["--lib".to_owned()],
+            Self::Bins => vec!["--bins".to_owned()],
+            Self::Test(name) => vec!["--test".to_owned(), name.clone()],
         }
+    }
+
+    fn args(&self) -> String {
+        self.arguments().join(" ")
     }
 }
 
@@ -118,6 +123,9 @@ pub struct Skipped {
     pub selected: usize,
     pub tests: Vec<String>,
     pub files: Vec<String>,
+    /// A successful check can still have left everything to CI, skipped an ignored
+    /// test or discounted a failure on the base. None is a reusable test pass.
+    pub(crate) all_passed: bool,
 }
 
 impl Skipped {
@@ -703,9 +711,16 @@ pub struct Start<'a> {
     pub root: &'a Path,
 }
 
+// Different Cargo targets can list the same test name.
+type Outcomes = BTreeMap<Unit, BTreeMap<String, Outcome>>;
+
+fn outcome(results: &Outcomes, test: &Selected) -> Option<Outcome> {
+    results.get(&test.unit)?.get(&test.name).copied()
+}
+
 /// What the runs of some tests found.
 struct Ran {
-    outcomes: BTreeMap<String, Outcome>,
+    outcomes: Outcomes,
     /// The end of the output of each run that failed, with its command.
     failed_runs: Vec<String>,
     /// A run that failed without saying which tests failed (a build error, say).
@@ -714,27 +729,149 @@ struct Ran {
     stopped: Option<CheckResult>,
 }
 
-/// The `cargo test --no-run` commands that build the test binaries of `targets` of `package`
-/// (its folder, empty for the step's folder), each short enough for any shell.
-fn build_commands(package: &str, targets: &[&Target], locked: bool) -> Vec<String> {
-    let mut head = "cargo test".to_owned();
-    if locked {
-        head += " --locked";
+/// A build a second tool call arrived during. Only that call can use it; there is no
+/// cache across edits. Cargo still checks freshness on every listing and exact run.
+#[derive(Clone)]
+pub(crate) struct Build {
+    pub(crate) began: Instant,
+    pub(crate) ended: Instant,
+    dir: PathBuf,
+    command: Vec<String>,
+    targets: Vec<Target>,
+    result: CheckResult,
+}
+
+/// Build and test process times, not time in the machine's check queue.
+#[derive(Default)]
+pub(crate) struct Builds {
+    pub(crate) completed: Vec<Build>,
+    pub(crate) waited: Option<(Duration, Build)>,
+    pub(crate) reused: bool,
+    pub(crate) build_ms: u64,
+    pub(crate) run_ms: u64,
+    pub(crate) slot_wait: Option<Duration>,
+}
+
+impl Builds {
+    pub(crate) fn record_run(&mut self, output: &str, millis: u64, waited: Option<Duration>) {
+        let (build, run) = crate::llm::timing::check_split(output, millis).unwrap_or((0, millis));
+        self.build_ms += build;
+        self.run_ms += run;
+        self.add_wait(waited);
     }
-    if !package.is_empty() {
-        head += &format!(" --manifest-path \"{package}/Cargo.toml\"");
-    }
-    let mut commands = Vec::new();
-    let mut command = head.clone();
-    for target in targets {
-        let args = target.args();
-        if command.len() + args.len() + 10 > MAX_COMMAND && command != head {
-            commands.push(std::mem::replace(&mut command, head.clone()) + " --no-run");
+
+    /// A build-only folder check (such as clippy) can also hold up a queued call. It
+    /// doesn't build test targets, so never substitute it for a test build.
+    pub(crate) fn record_check(
+        &mut self,
+        dir: &Path,
+        began: Instant,
+        result: &CheckResult,
+        waited: Option<Duration>,
+    ) {
+        use crate::llm::timing::{ShellClass, shell_class};
+        if shell_class(&result.command) == ShellClass::Build {
+            self.build_ms += result.millis;
+            self.add_wait(waited);
+            self.completed.push(Build {
+                began,
+                ended: Instant::now(),
+                dir: dir.to_owned(),
+                command: vec![result.command.clone()],
+                targets: Vec::new(),
+                result: result.clone(),
+            });
+        } else {
+            self.record_run(&result.output, result.millis, waited);
         }
-        command += &format!(" {args}");
     }
-    commands.push(command + " --no-run");
-    commands
+
+    fn add_wait(&mut self, waited: Option<Duration>) {
+        if let Some(waited) = waited {
+            *self.slot_wait.get_or_insert(Duration::ZERO) += waited;
+        }
+    }
+
+    /// Build all requested targets together, before any target lists or runs its tests.
+    /// No targets means the command's default selection (an unqualified test name).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn build(
+        &mut self,
+        slots: Result<&CheckSlots, &anyhow::Error>,
+        name: &str,
+        dir: &Path,
+        env: &[(String, String)],
+        command: &[String],
+        targets: &[Target],
+        timeout: Duration,
+        progress: &mut impl FnMut(CheckProgress),
+    ) -> CheckResult {
+        let mut missing = targets.to_vec();
+        if let Some((_, previous)) = &self.waited
+            && previous.dir == dir
+            && previous.command == command
+            && previous.result.passed
+        {
+            if !targets.is_empty() {
+                missing.retain(|target| {
+                    !previous.targets.is_empty() && !previous.targets.contains(target)
+                });
+                self.reused |= missing.len() < targets.len();
+            }
+            if previous.targets == targets || (!targets.is_empty() && missing.is_empty()) {
+                self.reused = true;
+                progress(CheckProgress::Starting);
+                let mut result = previous.result.clone();
+                result.name = name.to_owned();
+                return result;
+            }
+        }
+        let argv = build_argv(command, &missing);
+        let text = argv.join(" ");
+        let options = CheckOptions {
+            env: env.to_vec(),
+            program: Some(argv),
+            ..Default::default()
+        };
+        let mut began = None;
+        let (result, waited) = crate::evidence::run_check_options(
+            slots,
+            name,
+            &text,
+            dir,
+            timeout,
+            &options,
+            |state| {
+                if matches!(state, CheckProgress::Starting) {
+                    began = Some(Instant::now());
+                }
+                progress(state);
+            },
+        )
+        .await;
+        self.add_wait(waited);
+        self.build_ms += result.millis;
+        if let Some(began) = began {
+            self.completed.push(Build {
+                began,
+                ended: Instant::now(),
+                dir: dir.to_owned(),
+                command: command.to_vec(),
+                targets: missing,
+                result: result.clone(),
+            });
+        }
+        result
+    }
+}
+
+/// Build all the selected test binaries together. The claims gate runs Cargo's default
+/// selection, so it needs no target filters.
+pub(crate) fn build_argv(command: &[String], targets: &[Target]) -> Vec<String> {
+    let mut argv = command.to_vec();
+    argv.extend(targets.iter().flat_map(Target::arguments));
+    argv.push("--no-run".to_owned());
+    argv
 }
 
 /// How check changed's runs are limited: its builds of the test binaries and its tests each
@@ -761,10 +898,8 @@ fn timed_out_while(mut result: CheckResult, part: &str) -> CheckResult {
     result
 }
 
-/// The part of check changed that timed out when its build of the test binaries did.
-const BUILDING: &str = "building the tests";
-/// The part of check changed that timed out when its tests did.
-const RUNNING: &str = "running the tests";
+pub(crate) const BUILDING: &str = "building the tests";
+pub(crate) const RUNNING: &str = "running the tests";
 
 /// Runs `tests` in `dir`, by unit, with the environment variables `env`. It first builds
 /// their test binaries, each build for at most `build`, and moves the tests' deadline `until`
@@ -775,6 +910,7 @@ async fn run_tests(
     env: &[(String, String)],
     build: Duration,
     until: &mut Instant,
+    builds: &mut Builds,
     progress: &mut impl FnMut(CheckProgress),
 ) -> Ran {
     let locked = dir.join("Cargo.lock").is_file();
@@ -788,33 +924,54 @@ async fn run_tests(
         unexplained: false,
         stopped: None,
     };
-    let options = crate::evidence::CheckOptions {
-        env: env.to_vec(),
-        ..Default::default()
-    };
-    let slots = crate::check_slots::CheckSlots::for_user();
-    let mut by_package: BTreeMap<&str, Vec<&Target>> = BTreeMap::new();
+    let slots = CheckSlots::for_user();
+    let mut by_package: BTreeMap<&str, Vec<Target>> = BTreeMap::new();
     for unit in by_unit.keys() {
         by_package
             .entry(&unit.package)
             .or_default()
-            .push(&unit.target);
+            .push(unit.target.clone());
     }
     // A package whose build failed runs none of its tests: they would only fail the same way.
     let mut unbuilt: Vec<&str> = Vec::new();
     for (package, targets) in by_package {
-        for command in build_commands(package, &targets, locked) {
+        let mut command = vec!["cargo".to_owned(), "test".to_owned()];
+        if locked {
+            command.push("--locked".to_owned());
+        }
+        if !package.is_empty() {
+            command.extend([
+                "--manifest-path".to_owned(),
+                format!("{package}/Cargo.toml"),
+            ]);
+        }
+        // Split only for command-line limits, never just because a target changed.
+        let mut rest = targets.as_slice();
+        while !rest.is_empty() {
+            let mut len = command.join(" ").len() + " --no-run".len();
+            let count = rest
+                .iter()
+                .take_while(|t| {
+                    len += t.args().len() + 1;
+                    len <= MAX_COMMAND
+                })
+                .count()
+                .max(1);
+            let (batch, remaining) = rest.split_at(count);
+            rest = remaining;
             let began = Instant::now();
-            let (result, _) = crate::evidence::run_check_options(
-                slots.as_ref(),
-                CHANGED,
-                &command,
-                dir,
-                build,
-                &options,
-                &mut *progress,
-            )
-            .await;
+            let result = builds
+                .build(
+                    slots.as_ref(),
+                    CHANGED,
+                    dir,
+                    env,
+                    &command,
+                    batch,
+                    build,
+                    progress,
+                )
+                .await;
             *until += began.elapsed();
             if result.stop_reason().is_some() {
                 ran.stopped = Some(timed_out_while(result, BUILDING));
@@ -823,7 +980,8 @@ async fn run_tests(
             if !result.passed {
                 ran.unexplained = true;
                 ran.failed_runs.push(format!(
-                    "$ {command}\n{}",
+                    "$ {}\n{}",
+                    result.command,
                     crate::evidence::tail(&result.output, RUN_KEPT)
                 ));
                 unbuilt.push(package);
@@ -845,7 +1003,7 @@ async fn run_tests(
                 live: Some(live),
                 ..Default::default()
             };
-            let (result, _) = crate::evidence::run_check_options(
+            let (result, waited) = crate::evidence::run_check_options(
                 slots.as_ref(),
                 CHANGED,
                 &command,
@@ -855,23 +1013,24 @@ async fn run_tests(
                 &mut *progress,
             )
             .await;
+            // Even a completed batch can have more test lines than the saved tail.
+            let mut said = String::new();
+            while let Ok(line) = lines.try_recv() {
+                said += &line;
+            }
+            builds.record_run(&said, result.millis, waited);
+            let found = outcomes(&said);
             if result.stop_reason().is_some() {
-                let mut said = String::new();
-                while let Ok(line) = lines.try_recv() {
-                    said += &line;
-                }
-                let found = outcomes(&said);
                 if found.values().any(|o| *o == Outcome::Failed) {
                     ran.failed_runs.push(format!(
                         "$ {command}\n{}",
                         crate::evidence::tail(&said, RUN_KEPT)
                     ));
                 }
-                ran.outcomes.extend(found);
+                ran.outcomes.entry(unit.clone()).or_default().extend(found);
                 ran.stopped = Some(timed_out_while(result, RUNNING));
                 return ran;
             }
-            let found = outcomes(&result.output);
             if !result.passed {
                 ran.unexplained |= !found.values().any(|o| *o == Outcome::Failed);
                 ran.failed_runs.push(format!(
@@ -879,7 +1038,7 @@ async fn run_tests(
                     crate::evidence::tail(&result.output, RUN_KEPT)
                 ));
             }
-            ran.outcomes.extend(found);
+            ran.outcomes.entry(unit.clone()).or_default().extend(found);
         }
     }
     ran
@@ -901,9 +1060,17 @@ pub(crate) async fn run(
     env: &[(String, String)],
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
-    run_reporting(dir, start, ci, timeout, env, progress)
-        .await
-        .0
+    run_reporting(
+        dir,
+        start,
+        ci,
+        timeout,
+        env,
+        &mut Builds::default(),
+        progress,
+    )
+    .await
+    .0
 }
 
 /// Runs the `changed` check as [`run`] does, and says what of its selection it didn't run
@@ -914,13 +1081,14 @@ pub(crate) async fn run_reporting(
     ci: Option<PullRequestCi>,
     timeout: Duration,
     env: &[(String, String)],
+    builds: &mut Builds,
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Skipped) {
     let limits = Limits {
         build: timeout,
         tests: timeout,
     };
-    run_limited(dir, start, ci, limits, env, &mut progress).await
+    run_limited(dir, start, ci, limits, env, builds, &mut progress).await
 }
 
 /// Runs the `changed` check as [`run_reporting`] does, within `limits`.
@@ -930,6 +1098,7 @@ async fn run_limited(
     ci: Option<PullRequestCi>,
     limits: Limits,
     env: &[(String, String)],
+    builds: &mut Builds,
     mut progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Skipped) {
     let started = Instant::now();
@@ -988,8 +1157,8 @@ async fn run_limited(
     let tests: Vec<&Selected> = selection.tests.iter().collect();
     let mut skipped = Skipped {
         selected: tests.len(),
-        tests: Vec::new(),
         files: selection.unmapped.clone(),
+        ..Skipped::default()
     };
     if tests.is_empty() {
         notes.insert(
@@ -1000,7 +1169,16 @@ async fn run_limited(
         );
         return (done(true, notes.join("\n")), skipped);
     }
-    let mut ran = run_tests(dir, &tests, env, limits.build, &mut until, &mut progress).await;
+    let mut ran = run_tests(
+        dir,
+        &tests,
+        env,
+        limits.build,
+        &mut until,
+        builds,
+        &mut progress,
+    )
+    .await;
     if let Some(stopped) = ran.stopped.take() {
         return (stopped_after(stopped, &ran, &tests, notes), skipped);
     }
@@ -1020,11 +1198,11 @@ async fn run_limited(
     let failed: Vec<&Selected> = tests
         .iter()
         .copied()
-        .filter(|t| ran.outcomes.get(&t.name) == Some(&Outcome::Failed))
+        .filter(|t| outcome(&ran.outcomes, t) == Some(Outcome::Failed))
         .collect();
     let missing: Vec<String> = tests
         .iter()
-        .filter(|t| !ran.outcomes.contains_key(&t.name))
+        .filter(|t| outcome(&ran.outcomes, t).is_none())
         .map(|t| t.name.clone())
         .collect();
     if !missing.is_empty() {
@@ -1034,6 +1212,10 @@ async fn run_limited(
         ));
     }
     skipped.tests = missing;
+    skipped.all_passed = skipped.is_empty()
+        && tests
+            .iter()
+            .all(|t| outcome(&ran.outcomes, t) == Some(Outcome::Passed));
     // A failed test the commit the step started from has may fail there too.
     let (added, existing): (Vec<&Selected>, Vec<&Selected>) =
         failed.iter().copied().partition(|t| t.added);
@@ -1047,13 +1229,14 @@ async fn run_limited(
             env,
             limits.build,
             &mut until,
+            builds,
             &mut progress,
         )
         .await
         {
             Ok(before) => {
                 for test in &existing {
-                    if before.get(&test.name) == Some(&Outcome::Failed) {
+                    if outcome(&before, test) == Some(Outcome::Failed) {
                         anyway.push(test.name.clone());
                     } else {
                         counted.push(test.name.clone());
@@ -1103,7 +1286,7 @@ fn stopped_after(
     stopped.name = CHANGED.to_owned();
     let failed: Vec<String> = tests
         .iter()
-        .filter(|t| ran.outcomes.get(&t.name) == Some(&Outcome::Failed))
+        .filter(|t| outcome(&ran.outcomes, t) == Some(Outcome::Failed))
         .map(|t| t.name.clone())
         .collect();
     let timed_out = format!("check {CHANGED} timed out after ");
@@ -1137,6 +1320,7 @@ fn stopped_after(
 /// built for at most `build` and run until the tests' deadline `until`, which its build moves
 /// on as [`run_tests`] does. It builds into the step's folder's `target` unless
 /// `CARGO_TARGET_DIR` says where, so what both share is built once.
+#[allow(clippy::too_many_arguments)]
 async fn on_start(
     dir: &Path,
     start: &Start<'_>,
@@ -1144,8 +1328,9 @@ async fn on_start(
     env: &[(String, String)],
     build: Duration,
     until: &mut Instant,
+    builds: &mut Builds,
     progress: &mut impl FnMut(CheckProgress),
-) -> Result<BTreeMap<String, Outcome>, String> {
+) -> Result<Outcomes, String> {
     let wt = crate::worktree::Worktree::for_check(start.repo, start.root, start.commit)
         .await
         .map_err(|e| crate::runs::one_line(&format!("{e:#}")))?;
@@ -1157,7 +1342,7 @@ async fn on_start(
     if !target_set && let Some(target) = target.to_str() {
         env.push(("CARGO_TARGET_DIR".to_owned(), target.to_owned()));
     }
-    let ran = run_tests(&base_dir, tests, &env, build, until, progress).await;
+    let ran = run_tests(&base_dir, tests, &env, build, until, builds, progress).await;
     if let Some(stopped) = ran.stopped {
         return Err(crate::runs::one_line(&stopped.output));
     }
@@ -1209,10 +1394,13 @@ mod tests {
             cost: None,
         };
         let ran = |outcomes: &[(&str, Outcome)], unexplained: bool| Ran {
-            outcomes: outcomes
-                .iter()
-                .map(|(n, o)| ((*n).to_owned(), *o))
-                .collect(),
+            outcomes: BTreeMap::from([(
+                added.unit.clone(),
+                outcomes
+                    .iter()
+                    .map(|(n, o)| ((*n).to_owned(), *o))
+                    .collect(),
+            )]),
             failed_runs: vec!["$ cargo test --lib\nerror".into()],
             unexplained,
             stopped: None,
@@ -1628,6 +1816,18 @@ mod more;
         assert!(fixed.passed, "{}", fixed.output);
         assert!(fixed.output.contains("`new_api_works`"), "{}", fixed.output);
         assert!(!fixed.output.contains("Failed"), "{}", fixed.output);
+
+        // A passing namesake in the second target cannot erase the first failure.
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            format!("{lib}\n#[test]\nfn new_api_works() {{ panic!() }}\n"),
+        )
+        .unwrap();
+        let both = run_changed(dir, &base, root.path()).await;
+        assert!(
+            !both.passed && both.output.contains("Failed: `new_api_works`."),
+            "{both:?}"
+        );
     }
 
     /// Issue #1319: a test that fails with the change and on the commit the step started from
@@ -1694,7 +1894,7 @@ mod more;
             "CARGO_TARGET_DIR".to_owned(),
             root.path().join("target").to_string_lossy().into_owned(),
         )];
-        let changed = |build: u64| {
+        let changed = async |build: u64| {
             let start = Start {
                 commit: &base,
                 prefix: Path::new(""),
@@ -1705,7 +1905,16 @@ mod more;
                 build: Duration::from_secs(build),
                 tests: Duration::from_secs(10),
             };
-            run_limited(dir, Some(start), None, limits, &env, |_| {})
+            run_limited(
+                dir,
+                Some(start),
+                None,
+                limits,
+                &env,
+                &mut Builds::default(),
+                |_| {},
+            )
+            .await
         };
 
         let (mut hung, _) = changed(3).await;
@@ -1753,7 +1962,16 @@ mod more;
             build: crate::evidence::CHECK_TIMEOUT,
             tests: Duration::from_secs(10),
         };
-        let (mut result, _) = run_limited(dir, Some(start), None, limits, &env, |_| {}).await;
+        let (mut result, _) = run_limited(
+            dir,
+            Some(start),
+            None,
+            limits,
+            &env,
+            &mut Builds::default(),
+            |_| {},
+        )
+        .await;
         assert_eq!(result.stop_reason(), None, "{}", result.output);
         assert!(!result.passed, "{}", result.output);
         for part in ["Failed: `tests::fails`.", "running the tests"] {
