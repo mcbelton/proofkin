@@ -1506,25 +1506,44 @@ still to make once GitHub allows it, looking first for any GitHub made meanwhile
 follows its step from where it is, even one that ended before the restart. If the run ends
 first, its tracking problems name the steps left without one, as above.
 
-**A run that passed closes its step issues.** A pull request can miss a step issue: one made
-after the tasks that would have carried it were sent, or one the run's saved state lost. So
-when a run that passed ends and its pull request steps' pull requests all merged, it closes
-as completed its own step issues that are still open (#1695). It finds them among its issue's
-sub-issues: each has its step's marker and names its run (this one, or the run it resumes).
-Each gets a comment naming the pull request:
+**A run that passed closes its step issues.** The pull request body lists a `Closes` line
+for the pull request step and each step whose work it carries, following `apply=` through
+reviews and every input of a fan-in, even across members. An issue made after the pull
+request task was sent can miss that list (#1695, #3611).
+
+Once the run passes and all its pull requests have merged, the tracker closes any of its
+done steps' issues still open, whether or not it can match each step to a pull request.
+It checks the issues it recorded even if they aren't linked under the run issue. It also
+looks for sub-issues with the step's marker naming this run or the one it resumes. A
+closing comment looks like this:
 
 ```text
 ✅ Plan 136 (run `20261205-235915-688d4`) passed and pull request #12 merged, so step `api` is done: this issue is closed as completed.
 ```
 
-Then the run's issue closes too, unless another of its sub-issues is still open or you named
-it with `track: #N`: a run closes only an issue it made. These stay as they are:
+The run issue closes once all its sub-issues are closed. Only run issues Proofkin made
+for a run close this way, not a person's `track: #N` issue or its continuation. The tracker
+leaves a reopened issue open and waits on an issue another run still uses. A step that
+didn't finish as done doesn't get this close. Without a pass and confirmed merges, a
+commit still waits for a pull request; steps with no changes can close as they finish.
 
-- the step issues of a run that failed, that has no pull request step, or whose pull requests
-  didn't all merge;
-- the issue of a step that didn't end done;
-- one whose step's work waits for a pull request the run didn't open;
-- one a person reopened after the run closed it.
+**If an issue stays open**, look in the feed and the evidence run's `report.md`. The run's
+`run.json` keeps the reasons for skipped or failed closes in `tracked.close_problems`.
+After a pass with all pull requests merged, `tracked.completed` lists confirmed completions
+and `tracked.pending_closes` lists issues to check again, including closes the tracker
+didn't have time to confirm.
+
+Each periodic tracker check and **Check now** (`proofkin tracker sync --profile boss`)
+retries pending closes, even after a restart. The tracker checks the steps before the run
+issue, even if the run issue is already closed. A GitHub 5xx leaves the close pending for
+another check. A closed issue or one someone reopened leaves the retry list, and so does one
+that no longer exists (deleted or transferred), is on another host, or whose number is now
+another issue's. A reopen the run itself made, as when it resumes, doesn't count:
+`tracked.accepted_reopens` names it. A step issue a later run took over leaves the list too,
+as its text names that run. After 7 days (`tracked.pending_since` says when each started), an issue
+that still can't be closed leaves it too: close it by hand. The web UI logs retries in the
+feed, each problem once until it changes; the command prints them. The record keeps the
+original problem and the latest retry problem for each issue, even after it closes.
 
 **Earlier runs that didn't pass.** Runs on the same issue, such as
 [Fix main first](fix-main-first.md)'s tries on a `P0` issue, each make step issues, and those of a

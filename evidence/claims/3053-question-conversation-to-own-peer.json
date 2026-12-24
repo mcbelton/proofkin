@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "QUESTION-CONVERSATION-OFF-3053",
+      "area": "inbox",
+      "claim": "Sending a repository question's conversation to the answering task is a setting of the repository-question handler that is off by default (issue #3053): a handler without it reads as off, and while it is off nothing around the question is read, the plan is the one it was before and goes to the squad.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_is_neither_read_nor_sent_unless_the_owner_turns_it_on"
+      ]
+    },
+    {
+      "id": "QUESTION-CONVERSATION-OWN-PEER-3053",
+      "area": "inbox",
+      "claim": "With the setting on and a squad member that is the owner's own peer, the answering task is pinned to that member and gets what was said around the question (issue #3053): each message in an untrusted-text envelope of its own, secrets redacted, one the reader's cap cuts or a hidden character splits included, within the context reader's caps on messages and characters, only as the owner's Context choice of the request says, a mail's conversation only with the mails its asker was on, and read within the handler's Work IQ calls a day: past them, nothing is read and the task and the record say so.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_goes_to_the_owners_own_peer_enveloped_redacted_and_capped",
+        "lib::inbox::actions::asked_kinds::a_mailed_questions_conversation_sends_only_the_mails_its_asker_was_on",
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_past_the_handlers_work_iq_budget_is_not_read",
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_is_sent_only_as_the_owners_context_choice_says",
+        "lib::inbox::actions::asked_kinds::a_secret_the_cap_cuts_or_a_hidden_character_splits_never_reaches_the_answering_task"
+      ]
+    },
+    {
+      "id": "QUESTION-CONVERSATION-LEFT-OUT-3053",
+      "area": "inbox",
+      "claim": "With the setting on and no squad member that is the owner's own peer, the conversation isn't read, the question goes alone to the squad, and the task's text and the handler's record say the conversation was left out and why (issue #3053).",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_questions_conversation_is_left_out_saying_why_when_no_member_is_the_owners_own_peer"
+      ]
+    },
+    {
+      "id": "PIN-OWN-3053",
+      "area": "plans",
+      "claim": "A step with pin=own runs only on the peer it names, and only while that peer is the owner's own on a company-managed machine (issue #3053): the plan check, a move to another peer and placement refuse any other, saying why, and it is written only on a model step pinned to a peer.",
+      "tests": [
+        "lib::plan::own_peer::only_the_owners_own_peer_on_a_managed_machine_is_picked_or_the_reason_says_why_not",
+        "lib::plan::own_peer::the_plan_check_and_move_to_keep_pin_own_on_the_owners_own_managed_peer",
+        "lib::plan::parsing::pin_own_is_strict_and_only_for_the_owners_own_peer",
+        "lib::plan::routing::a_step_pinned_to_a_connected_peer_placement_leaves_out_says_why",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
+      "id": "QUESTION-CONVERSATION-FORM-3053",
+      "area": "web-ui",
+      "claim": "The handler form shows Send the question's conversation to the answering task only for the repository-question handler, unticked until the owner ticks it, saves it with the handler's other settings, shows it again when the handler is changed, and shows a refusal of it under it (issue #3053).",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    }
+  ]
+}

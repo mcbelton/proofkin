@@ -25,6 +25,7 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
         host,
         project,
         open_runs: Vec::new(),
+        accepted_reopens: BTreeMap::new(),
         hide_plan_details: false,
         new_issues: NewIssues::default(),
     };
@@ -64,6 +65,7 @@ impl Tracker {
             self.config.new_issues.add = old.new_issues.add.clone();
             if old.same_repo(&self.config) {
                 self.config.open_runs = old.open_runs;
+                self.config.accepted_reopens = old.accepted_reopens;
                 self.config.new_issues.after = old.new_issues.after;
             }
         } else if let Some(old) = BoardsLink::load(&boards)? {

@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::delegation::{CancelOnDrop, reply_result};
 use super::peer_upgrade::{Restarting, UPGRADING, Work, WorkKind};
-use super::{Agent, Delivered, Event, Inner, PeerGone, PendingTask, peer_control};
+use super::{Agent, Delivered, Event, Inner, PeerGone, PendingTask, SendCheck, peer_control};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::llm::{Executor, LlmTask};
 use crate::protocol::{Message, Origin};
@@ -232,7 +232,7 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, false, None, None)
+        self.ask_approval(peer, task_id, ask, false, None, None, None)
             .await
     }
 
@@ -246,10 +246,13 @@ impl Agent {
         task_id: u64,
         ask: &ApprovalAsk,
     ) -> Result<Delivered> {
-        self.ask_approval(peer, task_id, ask, true, None, None)
+        self.ask_approval(peer, task_id, ask, true, None, None, None)
             .await
     }
 
+    /// Asks for approval `ask`, or waits for it again (`rejoin`). `resend` is asked before the
+    /// request goes to its approver, now and each time it is sent again.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn ask_approval(
         &self,
         peer: Option<EndpointId>,
@@ -258,9 +261,15 @@ impl Agent {
         rejoin: bool,
         steps: Option<ApprovalSteps>,
         review: Option<crate::signoff::Review>,
+        resend: Option<SendCheck>,
     ) -> Result<Delivered> {
         ensure!(!self.standby(), "{}", peer_control::STANDBY);
         self.inner.reserve_task_id(task_id);
+        if let Some(peer) = peer
+            && let Some(why) = self.refused_send(peer, task_id, resend.as_ref())
+        {
+            bail!(why);
+        }
         let (reply, rx) = oneshot::channel();
         let me = self.id();
         let target = peer.unwrap_or(me);
@@ -279,6 +288,7 @@ impl Agent {
                 work: None,
                 reply,
                 request: request.clone(),
+                resend,
                 progress: None,
                 rejoining: false,
                 queued: false,
@@ -830,6 +840,7 @@ impl Inner {
                 work: None,
                 reply,
                 request: None,
+                resend: None,
                 progress: None,
                 rejoining: false,
                 queued: false,

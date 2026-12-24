@@ -740,6 +740,9 @@ impl Inner {
     /// count as that once (see `Outages::reached`).
     /// The grace of one that goes on is whole again once `peer` stays back that long (see
     /// [`Self::renew_grace`]).
+    ///
+    /// One that may no longer go to `peer` (see `PendingTask::resend`) fails, saying why, and
+    /// `peer` is told to stop it.
     fn send_pending_again(
         self: &Arc<Self>,
         peer: EndpointId,
@@ -768,6 +771,11 @@ impl Inner {
                 let Some(request) = pending.request.clone() else {
                     return false;
                 };
+                if let Some(why) = pending.resend.as_ref().and_then(|check| check(&trust)) {
+                    let _ = handle.tx.send(Message::TaskCancel { task_id: *task_id });
+                    failing.insert(*task_id, why);
+                    return true;
+                }
                 if let Message::TaskRequest { task, origin, .. } = &request {
                     if task.question_only
                         && !task.m365.is_empty()
@@ -3419,6 +3427,67 @@ pub(super) mod tests {
             assert!(boss.departure(name).is_some_and(|gone| gone.removed));
         }
         assert!(boss.peers().is_empty());
+    }
+
+    /// A task with a check of whether it may still go to its peer (#3053) is asked it before each
+    /// sending again: when the peer connects again, and when a restarted run rejoins it. While
+    /// it may, it is sent again; once not, it isn't, its peer is told to stop it, and it fails
+    /// saying why.
+    #[tokio::test]
+    async fn a_task_its_peer_may_no_longer_get_is_stopped_rather_than_sent_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let mut first = connected_peer(&boss, peer, 1);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let still = allowed.clone();
+        let check: crate::agent::SendCheck =
+            Arc::new(move |_| (!still.load(Ordering::SeqCst)).then(|| "not yours".to_owned()));
+        // What was sent of a task: its request (true), or that it is to stop.
+        let messages = |sent: &mut mpsc::UnboundedReceiver<Message>| -> Vec<(bool, u64)> {
+            std::iter::from_fn(|| sent.try_recv().ok())
+                .filter_map(|message| match message {
+                    Message::TaskRequest { task_id, .. } => Some((true, task_id)),
+                    Message::TaskCancel { task_id } => Some((false, task_id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (task, origin) = step_task("work", None);
+        let mut step = boss
+            .send_ranked_task(
+                peer,
+                task,
+                origin,
+                crate::protocol::Rank::default(),
+                Some(check.clone()),
+            )
+            .unwrap();
+        let id = step.task_id();
+        assert_eq!(messages(&mut first), [(true, id)]);
+        let back = |conn_id: u64| {
+            let _lost = boss.inner.unregister(peer, conn_id - 1).unwrap();
+            let sent = connected_peer(&boss, peer, conn_id);
+            boss.inner
+                .send_pending_again(peer, conn_id, Some(&[id]), |_| true);
+            sent
+        };
+        assert_eq!(messages(&mut back(2)), [(true, id)], "it still may");
+        allowed.store(false, Ordering::SeqCst);
+        let mut sent = back(3);
+        assert_eq!(messages(&mut sent), [(false, id)]);
+        assert_eq!(step.reply.try_recv().unwrap().unwrap_err(), "not yours");
+
+        let rejoin = |id: u64| {
+            let (task, origin) = step_task("work", None);
+            boss.rejoin_checked_task(peer, id, task, origin, Some(check.clone()))
+        };
+        let mut refused = rejoin(901);
+        assert_eq!(refused.reply.try_recv().unwrap().unwrap_err(), "not yours");
+        assert_eq!(messages(&mut sent), [(false, 901)]);
+        allowed.store(true, Ordering::SeqCst);
+        let _rejoined = rejoin(902);
+        assert_eq!(messages(&mut sent), [(true, 902)]);
     }
 
     /// Issue #2260: back from a lost connection, a member says in its hello which of the boss's

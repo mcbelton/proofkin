@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "TRK-CLOSE-RETRY-OWNERSHIP-3611",
+      "area": "tracking",
+      "claim": "A retried close of a step issue Proofkin made goes ahead only while the issue's text still names its step and the run, or a run it resumed however many resumes ago. One a later run took over stays open, even after that run stopped, and leaves the retry list with one warning.",
+      "tests": [
+        "lib::tracker::settling::settle_leaves_a_step_issue_a_later_run_took_over",
+        "lib::tracker::settling::settle_closes_a_step_issue_that_names_a_run_resumed_before"
+      ]
+    },
+    {
+      "id": "TRK-CLOSE-RETRY-REOPENS-3611",
+      "area": "tracking",
+      "claim": "A reopen the run itself made, or one from before it took the issue over, doesn't stop a later tracker check from closing the issue, whether as a merged run's pending close or as a run issue waiting for its sub-issues. A reopen after that leaves the issue open.",
+      "tests": [
+        "lib::tracker::settling::settle_retries_closing_issues_the_run_itself_reopened",
+        "lib::tracker::settling::settle_retries_closing_an_issue_reopened_before_the_run_took_it_over",
+        "lib::tracker::settling::a_waiting_run_issue_the_run_reopened_settles_unless_a_person_reopens_it"
+      ]
+    }
+  ]
+}

@@ -1398,6 +1398,28 @@ impl Planner for Plans {
         ))
     }
 
+    async fn own_member(
+        &self,
+        text: &str,
+        repo: &str,
+    ) -> Result<Result<String, crate::plan::NoOwnPeer>, String> {
+        let s = self.0.upgrade().ok_or(STOPPED)?;
+        let plan = crate::plan::Plan::parse(text).map_err(|e| format!("{e:#}"))?;
+        let step = plan.steps.first().ok_or("the plan has no step")?;
+        s.agent.settle_peers().await;
+        let recipients = crate::plan::Recipients::of(&s.agent, &s.profile_now());
+        let squads = s.squads.lock().unwrap().clone();
+        let mut peers = s.agent.peers();
+        peers.retain(|peer| s.agent.departure(&peer.name).is_none());
+        Ok(crate::plan::own_member(
+            step,
+            repo,
+            &peers,
+            &squads,
+            &recipients,
+        ))
+    }
+
     async fn start(&self, text: &str) -> Result<Started, String> {
         let s = self.0.upgrade().ok_or(STOPPED)?;
         let started = super::start_plan_for(&s, text.to_owned(), Some(VIA), None).await?;

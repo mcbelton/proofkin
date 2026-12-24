@@ -46,6 +46,7 @@ use serde_json::{Map, Value};
 use super::act::{Action, Change};
 use super::assigned_work::AssignedWork;
 use super::handlers::{ActionKind, ActionPolicy, Follow, Handler, Mode};
+use crate::draft_context;
 use crate::inbox::{Item, Ref, Request, Triage};
 use crate::profile::Profile;
 use crate::repo_account::{Cli, CredentialStore};
@@ -335,6 +336,20 @@ pub struct About<'a> {
     /// left today.
     pub asking: &'a Asking<'a>,
     pub model_calls_left: u32,
+    /// Reads what was said around an item, for a built-in whose setting sends it on (see
+    /// [`super::repo_question`]).
+    pub conversation: &'a dyn Conversation,
+}
+
+/// Reads what was said around an item of a request, as a reply's draft reads it (see
+/// [`crate::draft_context`]): by the owner's Context choices for the request, each Work IQ call
+/// taken from the handler's daily share first.
+#[async_trait::async_trait]
+pub trait Conversation: Send + Sync {
+    /// The Teams chat or thread, or the mail's conversation, around `item`, with what couldn't
+    /// be read and why; none for an item with none, or in a channel whose team Proofkin doesn't
+    /// know.
+    async fn read(&self, item: &Item) -> Option<draft_context::Context>;
 }
 
 /// Something a built-in handler read about a request, for the model: what it is, like "pull

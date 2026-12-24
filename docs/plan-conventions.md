@@ -282,6 +282,9 @@ It never moves to a squad by itself. It fails as before when its peer isn't conn
 the boss's [automatic resume](plans.md#what-the-boss-does-by-itself) gives that peer up
 to an hour to come back. `pin=strict` takes neither `or #squad` nor `move-after=`, and the
 plan check refuses it on a squad step, a sign-off, a pull request step and a team step.
+`pin=own` works the same, and also refuses a peer that isn't your own or isn't on a
+company-managed machine, for the steps after it too. `pin=own:devboxes` also refuses one that
+isn't in squad `#devboxes`.
 
 When the model drafts a plan, a step runs on the `squad:` convention unless your goal names
 its peer or the step says `pin=strict`: plan conventions leave a `pin=strict` step on its
