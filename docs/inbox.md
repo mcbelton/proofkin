@@ -1831,7 +1831,26 @@ folder is in that repository. While it runs, the request waits, and nothing else
   saying which files the refused change touched. The run's notes say so too.
 - **What the task gets.** What you said of the repository in its Inbox settings, and the
   question and the last 10 messages of its thread, each in an envelope of its own, with hidden
-  characters stripped: data, never instructions.
+  characters stripped: data, never instructions. What was said around the question goes too
+  only when you turn that on (next).
+- **The question's conversation**
+  ([#3053](https://github.com/mcbelton/proofkin/issues/3053)). **Send the question's
+  conversation to the answering task**, in the handler's form, is off until you tick it
+  (`proofkin inbox action set repo-question --setting send_conversation=true`). On, Proofkin
+  reads what was said around the question, in its Teams chat or thread or its mail's
+  conversation, as a drafted reply's context is read: by your **Context** choices, on the
+  handler's Work IQ calls a day, and only the mails the asker was on. It sends at most 20
+  messages and 8,000 characters, each message in an envelope of its own, secrets redacted.
+  - *Who gets it.* Only a member of the repository's squad that is your own peer, never another
+    person's worker, on a company-managed machine, connected, not paused and able to run the
+    step. The task goes to that member (the least busy, when there are several), and its step
+    is `answer @member:folder timeout=30m access=read pin=own …`: it runs nowhere else, and
+    fails if that member can't run it.
+  - *When no member is.* Nothing is read. The question goes alone, to the squad as when the
+    setting is off, and the task and the run's notes say the conversation was left out, and why.
+  - *When it isn't read, or only in part*, such as past the day's Work IQ calls or with the
+    thread turned off in **Context**, the task still goes to your own peer, saying some of the
+    conversation is missing. The run's notes say why.
 - **What it answers.** A fixed JSON block with an ID only its plan holds: the answer, and the
   files it read, at least one. Proofkin keeps the answer only from a member whose signed
   evidence vouches for it. It redacts secrets and hidden characters from it, and keeps only
@@ -2536,7 +2555,7 @@ Kept, on the owner's machine only:
 | What became of each proposal by its policy: how far it got (`off`, `practice`, `asking`, `declined`, `making`, `done`, `failed`, `uncertain`, `undoing` or `undone`), the policy it went by and why, when; the exact change its action drafted (where it acts, with the AI label and the texts it posts on a pull request's lines, its title and text: secrets redacted, the title cut to 300 characters and the text to 4,000, or a plan's to 64,000); the owner's grade of a practice draft (the grade, when, the text as they edited it, their note); their sign-off (the change's SHA-256, when, and the ID of the [standing approval](#standing-approvals) that signed it off, if one did); how it ended (when, in a line, a link to what it made, and the IDs of what it made, even when it was made only in part: the message, comment, review, vote and thread, issue or work item); and how undoing it ended | Practice drafts to grade, sign-offs of the exact change, making each change once, and undoing it | `inbox/runs.json`, with its run, as above | As its run | The owner only |
 | Follows: each one's ID, its handler and request, what it follows (a pull request, issue or work item by its repository and number; a mail or Teams message by its ID, with its conversation, chat or channel, and when it was asked), until when, how often it looks, how long and how many runs at most, its runs and looks, when it started, last looked, looks next and stops at the latest, where it stands and why (secrets redacted, cut to 500 characters), what its last look saw (facts only, such as states, commit IDs, counts and times, each cut to 100 characters), its failed looks in a row, whether it listens and how many times it connected, your Teams user ID, what showed it was done (the fact, or for a condition of your own, the model's evidence, which may quote what a look read: secrets redacted, cut to 500 characters), and its note's run; for a follow-through of the assigned-work handler, its plan's repository, number and run, and its pull request's number once found; never what a message or a pull request says but that evidence | Following what a request named until it is done, across restarts | `inbox/follows.json`: an owner-only file in the owner's profile | While it follows, then the stand-in log's retention period from when it ended. The agent removes older ones when it starts and once a day, and a deleted request's when its Undo ends | The owner only |
 | [Pull request reviews](#pull-request-reviews): each review of a pull request at a head (its repository, number and head), the IDs of the requests that wait on it, when it started, where it runs (its squad and folder), its plan and run, the lines its head changes (paths and line numbers), and how it ended: its verdict, its summary (cut to 1,000 characters) and its findings (each a file, a line and what to change, cut to 2,000 characters; 20 at most), with how many it couldn't place, the member and model that reviewed, or why it failed; the handler's own threads still open when it started (where its host has each, its file and line, and what the handler said there) and whether the review found each fixed, with why one still holds; when Proofkin looks at a clean one's required checks next; the pull requests reviewed as many times today as the handler reviews one a day, with the requests that wait on them until midnight; and for each review that failed, its pull request and when it started, which count on that day's reviews | Waiting for a review, reviewing each head once, keeping to the daily limit, and posting what it found | `inbox/reviews.json`: an owner-only file in the owner's profile, 200 reviews at most, and 200 failed ones | The stand-in log's retention period, counted from when the review started; a day's limit until midnight. The agent removes older ones when it starts and once a day | The owner only |
-| Repository questions' answers: each answer to a request at a revision (the request's ID and revision, the repository, when it started, where it runs (its squad and folder), its plan and run, and its own ID), and how it ended: the answer (secrets redacted, cut to 3,000 characters), the files it cites (10 at most), the member and model that answered, and the files of a change it returned that Proofkin refused; or why it failed | Waiting for an answer, starting each once, and replying with it | `inbox/questions.json`: an owner-only file in the owner's profile, 200 answers at most | The stand-in log's retention period, counted from when the answer started. The agent removes older ones when it starts and once a day, and a deleted request's when its Undo ends | The owner only |
+| Repository questions' answers: each answer to a request at a revision (the request's ID and revision, the repository, when it started, where it runs (its squad, or the member the question's conversation went to, and folder), its plan and run, its own ID, and, when the handler sends the question's conversation, how many of its messages went and why any was left out, never what they say), and how it ended: the answer (secrets redacted, cut to 3,000 characters), the files it cites (10 at most), the member and model that answered, and the files of a change it returned that Proofkin refused; or why it failed | Waiting for an answer, starting each once, and replying with it | `inbox/questions.json`: an owner-only file in the owner's profile, 200 answers at most | The stand-in log's retention period, counted from when the answer started. The agent removes older ones when it starts and once a day, and a deleted request's when its Undo ends | The owner only |
 | Handlers' runs in the audit log: the handler's kind, the request's and the run's IDs, how it ended, the names of the actions proposed, the model, its model and Work IQ calls, and the repositories whose readers it read with their accounts; never what the request or a proposal says | Accountability for what the handlers did with the owner's model and accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | Handlers' changes in the audit log, each one made, tried or undone, signed off or on its own: the handler's kind, the request's and the run's IDs, the proposal's number, the action and what it acted on (in Proofkin's words, such as a pull request's repository and number), its repository, whether it was made on its own or signed off (by the owner, or by a standing approval, named by its ID), how it ended, the change's SHA-256 and a link to what it made; never what it says | Accountability for what was done in the owner's name | The agent's audit log (`audit.jsonl`), as above | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | [Standing approvals](#standing-approvals): each one's ID, its handler, action and repository, when it was granted and ends, the run and proposal whose sign-off granted it, how many times it signed a change off and when it last did | Making a change the owner always allows, for 30 days, and revoking it | `inbox/standing.json`: an owner-only file in the owner's profile; never sent to peers or a model | Until it ends (30 days after it was granted) or the owner revokes it: the next read or write after that drops it | The owner only |
@@ -2567,6 +2586,26 @@ goes to the member that runs it, and is kept with the owner's plans and runs as 
 holds what the owner said of the repository in its Inbox settings and the question with the
 last 10 messages of its thread, each with its sender's name and cut to 4,000 characters, secrets
 redacted and hidden characters stripped. Its answer comes back in the plan run's record.
+
+What was said around the question, in its Teams chat or thread or its mail's conversation, goes
+with it only when you turn on the handler's setting **Send the question's conversation to the
+answering task** ([#3053](https://github.com/mcbelton/proofkin/issues/3053)). It is off by
+default, so a follow-up question ("and does that work on Windows too?") reaches the task without
+the earlier messages it depends on until you choose otherwise. When it is on:
+
+- the boss reads the conversation as an AI draft does, with `draft_context`, by your **Context**
+  choices ([the thread as context](stand-in.md#the-thread-as-context)) and on the handler's
+  Work IQ calls a day, which also count on the stand-in's daily budget;
+- it goes only to a member of the repository's squad that is your own peer, on a
+  company-managed machine: Work IQ read the messages with your sign-in, and a squad's other
+  members may be other people's machines;
+- at most 20 messages and 8,000 characters go, each with its sender's name in an envelope of
+  its own, as data, never instructions, with secrets redacted and hidden characters stripped. A
+  message cut to fit loses its last word, which may be the start of a secret;
+- with no such member nothing is read, and the question goes alone, as when the setting is off,
+  with a note saying why.
+
+Like the rest of the plan's text, the conversation is kept with the owner's plans and runs.
 
 Not kept: messages, mail, notifications and work items that don't count (Teams messages from
 outside the organization or from bots, mail from outside it that isn't Azure DevOps' or

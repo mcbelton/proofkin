@@ -1136,14 +1136,15 @@ pub(crate) async fn run_plan_reporting(
         let remaking = route.is_some_and(|route| route.remake);
         // What it would be sent holds Microsoft 365 content (#2311): only a managed machine
         // gets it, as the work it continues from goes with its labels. So do the results of a
-        // step in a work repository's folder.
+        // step in a work repository's folder. A step for the owner's own peer (`pin=own`) may
+        // hold such content in its task (#3053).
         let kept_labels = route
             .and_then(|route| route.kept.as_ref())
             .map(|kept| kept.labels.clone())
             .unwrap_or_default();
         let recipients = fresh_recipients(agent, ctx);
         let carries = super::managed::Carries {
-            m365: sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
+            m365: step.pin.own || sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
             work: super::managed::work_given(
                 plan,
                 step,

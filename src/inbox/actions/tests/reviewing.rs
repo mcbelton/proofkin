@@ -17,7 +17,7 @@ use crate::inbox::actions::act::{ItemText, KEEPS_APPROVALS, Planner, Reply, Repl
 use crate::inbox::actions::policies as by_policy;
 use crate::inbox::actions::pr_review::{self, PrReview};
 use crate::inbox::actions::runs::Status;
-use crate::plan::{Plan, StepState};
+use crate::plan::{NoOwnPeer, Plan, StepState};
 use crate::runs::{RunRecord, StepRecord};
 use crate::standin::listening::ListenedChat;
 use crate::standin::{StandIn, Tone};
@@ -55,6 +55,8 @@ fn base() -> String {
 #[derive(Default)]
 pub(super) struct WebUi {
     started: Mutex<Vec<String>>,
+    /// The squad's member that is Alice's own peer, if any (see [`Planner::own_member`]).
+    own: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -70,7 +72,7 @@ impl Planner for WebUi {
     }
 
     async fn works_in(&self, text: &str) -> std::result::Result<WorkRepos, String> {
-        let repo = if text.contains("#devboxes:widgets") {
+        let repo = if text.contains("#devboxes:widgets") || text.contains("@mine:widgets") {
             WIDGETS
         } else {
             APP
@@ -79,6 +81,14 @@ impl Planner for WebUi {
             known: vec![repo_ref(repo)],
             unknown: Vec::new(),
         })
+    }
+
+    async fn own_member(
+        &self,
+        text: &str,
+    ) -> std::result::Result<std::result::Result<String, NoOwnPeer>, String> {
+        assert!(text.contains("#devboxes:widgets"), "{text}");
+        Ok(self.own.clone().ok_or(NoOwnPeer::None))
     }
 
     async fn start(&self, text: &str) -> std::result::Result<Started, String> {
@@ -93,6 +103,14 @@ impl Planner for WebUi {
 }
 
 impl WebUi {
+    /// One whose squad has `mine`, Alice's own peer, as a member.
+    pub(super) fn with_own_peer() -> Self {
+        Self {
+            own: Some("mine".to_owned()),
+            ..Self::default()
+        }
+    }
+
     /// The plans it started, by their text, oldest first.
     pub(super) fn plans(&self) -> Vec<String> {
         self.started.lock().unwrap().clone()

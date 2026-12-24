@@ -305,7 +305,9 @@ profile's: name each server's tools one by one, and pick ones that only read; Wo
 one. With --until or --until-condition, it follows what each request names (a pull request, a
 work item or issue, a mail or Teams thread) until that is done, looking every 15 minutes, for 72
 hours and 10 runs at most unless you say otherwise. A built-in handler's own settings are
---setting NAME=VALUE: pr-review's max_lines, max_files, max_reviews_per_day, squad and tone.")]
+--setting NAME=VALUE: pr-review's max_lines, max_files, max_reviews_per_day, squad and tone, and
+repo-question's send_conversation=true, which sends what was said around a question to the task
+that answers it, only on a squad member that is your own peer, on a company-managed machine.")]
     Add {
         /// The kind of request it handles, as triage names it: letters, digits, '-', '_' and
         /// '.'.

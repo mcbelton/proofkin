@@ -20,20 +20,28 @@
 //! anyway, Proofkin refuses it, and the answer's draft says so and waits for the owner's
 //! sign-off, whatever the policy. An answer that can't start or failed declines the request,
 //! without a reply: a later triage asks again.
+//!
+//! The owner may have the task get what was said around the question too (see [`Settings`],
+//! #3053), which is off by default. It then goes only to a member of the squad that is the
+//! owner's own peer, on a company-managed machine, never to another person's worker; with none,
+//! the question goes alone, and the task and the run's notes say why.
 
 pub mod answer;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
 use super::act::{self, NO_PLANNER, Planner};
 use super::builtin::{About, BuiltIn, Declined, Gathered, ReplyTo, Ruled, Scope};
-use super::handlers::{ActionKind, ActionPolicy, Mode, Policy};
+use super::handlers::{ActionKind, ActionPolicy, FieldError, Mode, Policy};
 use super::limits;
 use super::pr_review::task::Place;
 use crate::inbox::{InboxRepos, Item, Request, Source, Triage, redacted};
 use crate::profile::Profile;
-use answer::{Answered, Asking, Question, Stand};
+use answer::{Answered, Asking, Conversation, Question, Stand};
 
 /// Its name, as a handler made from it names it (`builtin` in `handlers.json`).
 pub const NAME: &str = "repo-question";
@@ -56,6 +64,33 @@ const ONLY_THE_REPOSITORY: &str =
 /// Why it declines a question it may reply to nowhere.
 const NO_REPLY: &str = "replying is off where it was asked, so the handler has nowhere to \
                         answer it: it started no task";
+
+/// The handler's own settings, kept in the handler made from it (see
+/// [`super::Handler::settings`]). One left out is at its default, and one this version doesn't
+/// know is kept as it is, unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Whether what was said around the question, in its Teams chat or thread or its mail's
+    /// conversation, goes with it to the answering task (#3053): then the task runs only on a
+    /// member of the squad that is the owner's own peer, on a company-managed machine, and with
+    /// none, the question goes alone (see [`answer::Conversation`]). Off unless the owner turns
+    /// it on.
+    pub send_conversation: bool,
+}
+
+impl Settings {
+    /// The settings `kept` (a handler's) set, the others at their defaults; or why they aren't
+    /// valid, naming the setting that isn't (see [`FieldError`]).
+    pub fn of(kept: &Map<String, Value>) -> anyhow::Result<Self> {
+        serde_json::from_value(Value::Object(kept.clone())).map_err(|_| {
+            FieldError::wrap(
+                "settings.send_conversation",
+                anyhow::anyhow!("send_conversation is true or false"),
+            )
+        })
+    }
+}
 
 /// The repository-question handler (see the module's documentation).
 pub struct RepoQuestion {
@@ -106,6 +141,29 @@ impl BuiltIn for RepoQuestion {
 
     fn mode(&self) -> Mode {
         Mode::Practice
+    }
+
+    /// Whether it sends the question's conversation to the answering task (see [`Settings`]).
+    fn settings(
+        &self,
+        settings: &Map<String, Value>,
+    ) -> anyhow::Result<Vec<(&'static str, String)>> {
+        let sent = match Settings::of(settings)?.send_conversation {
+            true => {
+                "sent to the answering task, only on a squad member that is your own peer, on a \
+                 company-managed machine"
+            }
+            false => "not sent to the answering task",
+        };
+        Ok(vec![("the question's conversation", sent.to_owned())])
+    }
+
+    /// The question's conversation isn't sent (see [`Settings::default`]).
+    fn defaults(&self) -> Map<String, Value> {
+        match serde_json::to_value(Settings::default()) {
+            Ok(Value::Object(defaults)) => defaults,
+            _ => Map::new(),
+        }
     }
 
     fn instructions(&self) -> &'static str {
@@ -202,24 +260,46 @@ impl RepoQuestion {
         let owner = crate::standin::owner_name(profile);
         let said = said(profile, repo)?;
         let key = answer::new_key();
-        let asking = Asking {
-            owner: &owner,
-            repo,
-            said: &said,
-            items: &about.items,
-            to,
-            key: &key,
+        let text = |conversation: &Conversation| {
+            let asking = Asking {
+                owner: &owner,
+                repo,
+                said: &said,
+                items: &about.items,
+                to,
+                key: &key,
+                conversation,
+            };
+            answer::plan(&asking, &place)
         };
-        let text = answer::plan(&asking, &place);
-        let works = planner.works_in(&text).await?;
+        let settings = Settings::of(&about.handler.settings)
+            .map_err(|e| format!("its settings aren't valid: {e:#}"))?;
+        let mut conversation = Conversation::Off;
+        if settings.send_conversation {
+            conversation = match planner.own_member(&text(&conversation)).await? {
+                Ok(member) => Conversation::Sent {
+                    member,
+                    said: Vec::new(),
+                    missing: Vec::new(),
+                },
+                Err(why) => Conversation::LeftOut(why),
+            };
+        }
+        let works = planner.works_in(&text(&conversation)).await?;
         act::works_only_in(&works, repo)?;
-        let started = planner.start(&text).await?;
+        // Read only once there is a member to send it to, and the task can run there.
+        if let Conversation::Sent { member, .. } = conversation {
+            let read = about.conversation.read(about.items[to]).await;
+            conversation = Conversation::sent(member, read, &about.items);
+        }
+        let started = planner.start(&text(&conversation)).await?;
         let question = Question {
             request: about.request.id.clone(),
             revision: about.request.revision,
             repo: repo.to_owned(),
             started: about.now,
-            on: place.to_string(),
+            on: conversation.on(&place),
+            conversation: conversation.kept(),
             plan: started.plan,
             run: started.run,
             key,
@@ -311,12 +391,24 @@ fn ruled(question: &Question, answered: &Answered, to: usize, left_out: Vec<Stri
         1 => "1 file".to_owned(),
         n => format!("{n} files"),
     };
+    let mut got = String::new();
+    if let Some(shared) = &question.conversation {
+        got = match shared.messages {
+            0 => String::new(),
+            1 => ", with 1 message of the question's conversation".to_owned(),
+            n => format!(", with {n} messages of the question's conversation"),
+        };
+        let left_out = shared.left_out.iter();
+        dropped.extend(left_out.map(|why| {
+            format!("the question's conversation, or part of it, was left out of the task: {why}")
+        }));
+    }
     Ruled {
         replies: vec![ReplyTo { to, text }],
         asks: refusal,
         own: ActionKind::ALL.to_vec(),
         summary: format!(
-            "Answered the question about {} from {read} on {}, by {}",
+            "Answered the question about {} from {read} on {}, by {}{got}",
             question.repo, question.on, answered.by
         ),
         dropped,

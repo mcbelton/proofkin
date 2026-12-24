@@ -21,6 +21,10 @@
 //! draft with the message alone, and says why. Thread and mail text reach the model only in
 //! [`crate::boundary::wrap`] envelopes, as data, never instructions, and never as the grounds
 //! of a claim. Nothing here is kept beyond the draft.
+//!
+//! A repository question's conversation is read here too, when the owner has it sent to the
+//! task that answers the question (#3053). What that task gets of it is kept, in its plan and
+//! run (see [`crate::inbox::actions::repo_question::answer::Conversation`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
@@ -200,6 +204,9 @@ pub struct Message {
     pub text: String,
     /// Before or after the question.
     pub when: When,
+    /// Whether the limits cut its text, maybe inside a word.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 /// A mail of the conversation.
@@ -227,6 +234,9 @@ pub struct Mail {
     pub latest: bool,
     /// Whether it is the mail the draft was asked for.
     pub asked: bool,
+    /// Whether the limits cut its text, maybe inside a word.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 impl Mail {
@@ -274,7 +284,11 @@ impl Line for Message {
         &self.text
     }
     fn cut_to(self, text: String) -> Self {
-        Self { text, ..self }
+        Self {
+            text,
+            cut: true,
+            ..self
+        }
     }
 }
 
@@ -286,7 +300,11 @@ impl Line for Mail {
         &self.text
     }
     fn cut_to(self, text: String) -> Self {
-        Self { text, ..self }
+        Self {
+            text,
+            cut: true,
+            ..self
+        }
     }
 }
 
@@ -449,6 +467,7 @@ impl ThreadRead {
                 } else {
                     When::After
                 },
+                cut: false,
             })
             .filter(|message| !message.text.is_empty())
             .collect();
@@ -715,6 +734,7 @@ fn collect<'a>(
             } else {
                 When::After
             },
+            cut: false,
         });
     }
 }
@@ -841,6 +861,7 @@ pub async fn read_conversation(
             text: mail_text(item),
             latest: false,
             asked: id == asked.id,
+            cut: false,
         });
     }
     mails.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));

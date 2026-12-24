@@ -101,7 +101,7 @@ const planText = (() => {
       draft: "draft=on opens a draft, marked ready once checks and reviews allow it",
       merge: "merge=owner leaves the merge to the owner; merge=hold holds it until you release it",
       "move-after": "minutes a pinned step waits on its peer before it moves to its squad (or #squad)",
-      pin: "pin=strict keeps a pinned step on its peer: it never moves to a squad",
+      pin: "pin=strict keeps a pinned step on its peer; pin=own also needs it to be your own peer",
       os: "systems its runs need (linux, windows, macos): the plan check warns if no member runs one",
       access: "access=read: its member runs its model read-only, with no shell and no writes",
     },
@@ -188,8 +188,8 @@ const planText = (() => {
     approversValue: "Use approvers=auto, ask, people or none.",
     changesOption: "Only a sign-off says how often its approver may ask for changes (changes=).",
     moveAfterOption: "move-after= is for a model step pinned to a peer (@peer:folder move-after=N): how long it waits on its peer before it moves to its squad.",
-    pinOption: "pin=strict is for a model step pinned to a peer (@peer:folder), without or #squad or move-after=.",
-    pinValue: "Use pin=strict to keep the step on its peer.",
+    pinOption: "pin= is for a model step pinned to a peer (@peer:folder), without or #squad or move-after=.",
+    pinValue: "Use pin=strict to keep the step on its peer, or pin=own to keep it on your own peer.",
     accessOption: "access=read is for a model step that only reads its folder: without verify=, attempts=, apply=, base= or mcp=.",
     accessValue: "Use access=read to have the step's model only read its folder.",
     fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
@@ -403,7 +403,7 @@ const planText = (() => {
       }
       if (optionOf(part) === "pin") {
         if (!movesFromPeer(step) || step.fallback || valuesOf(step, "move-after").length) return { error: ERRORS.pinOption };
-        if (valueOf(part) !== "strict") return { error: ERRORS.pinValue };
+        if (!["strict", "own"].includes(valueOf(part))) return { error: ERRORS.pinValue };
       }
       if (optionOf(part) === "access") {
         if (valueOf(part) !== "read") return { error: ERRORS.accessValue };
@@ -810,7 +810,7 @@ const planText = (() => {
       const pins = valuesOf(s, "pin");
       if (valuesOf(s, "move-after").length && (!movesFromPeer(s) || pins.length)) need("step", i, "target", ERRORS.moveAfterOption);
       if (pins.length && (!movesFromPeer(s) || s.fallback)) need("step", i, "target", ERRORS.pinOption);
-      else if (pins.some((v) => v !== "strict")) need("step", i, "target", ERRORS.pinValue);
+      else if (pins.some((v) => !["strict", "own"].includes(v))) need("step", i, "target", ERRORS.pinValue);
       const access = valuesOf(s, "access");
       if (access.some((v) => v !== "read")) need("step", i, "target", ERRORS.accessValue);
       else if (access.length && NOT_WITH_ACCESS.some((o) => valuesOf(s, o).length)) need("step", i, "target", ERRORS.accessOption);

@@ -684,7 +684,14 @@ pub(super) fn pick_peer(
     let recipients = kept
         .filter(|work| !work.labels.is_empty())
         .map(|_| fresh_recipients(agent, ctx));
-    let leaves_out = |p: &PeerInfo| left_out(step, p, ctx, kept, recipients.as_ref());
+    // By the allowlist as it is now, a step for the owner's own peer goes to no one else's
+    // (`pin=own`, #3053).
+    let own = step.pin.own.then(|| fresh_recipients(agent, ctx));
+    let leaves_out = |p: &PeerInfo| {
+        own.as_ref()
+            .and_then(|recipients| super::own_peer::refusal(step, p, recipients))
+            .or_else(|| left_out(step, p, ctx, kept, recipients.as_ref()))
+    };
     if let Target::Peer(name) = &step.target
         && let Some(peer) = all.iter().find(|p| &p.name == name)
         && let Some(why) = leaves_out(peer)
@@ -1138,6 +1145,10 @@ mod tests {
         };
         let plain = RunContext::default();
         assert_eq!(pick(review, &plain, None).unwrap().peer.name, "w1");
+        let own = &Plan::parse("answer @w1:app pin=own Answer it")
+            .unwrap()
+            .steps[0];
+        assert_eq!(pick(own, &plain, None).unwrap().peer.name, "w1");
         let kept = |patch: Option<&str>| StepRoute {
             kept: Some(KeptWork {
                 patch: patch.map(Into::into),
@@ -1173,6 +1184,16 @@ mod tests {
             assert_eq!(format!("{error:#}"), why);
             assert!(!error.is::<PeerGone>(), "{error:#}");
         }
+        // Another person's by the allowlist as it is when the step is sent (#3053).
+        let trusted = agent.trusted();
+        let mut others = trusted.get_by_name("w1").unwrap().clone();
+        others.own = false;
+        agent.allow(others);
+        assert_eq!(
+            format!("{:#}", pick(own, &plain, None).unwrap_err()),
+            "w1 isn't your own peer, and pin=own keeps the step on one of yours"
+        );
+        assert_eq!(pick(review, &plain, None).unwrap().peer.name, "w1");
         agent.shutdown().await;
     }
 }

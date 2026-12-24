@@ -1306,11 +1306,14 @@ pub fn preflight(
         // machine isn't, for Microsoft 365 content, a work repository's folder there or the
         // results of a step in one, with a fallback squad or not.
         let carries = super::managed::Carries {
-            m365: step.m365.is_some() || via_workiq,
+            m365: step.m365.is_some() || via_workiq || step.pin.own,
             work: super::managed::work_before(plan, step, peers, recipients),
         };
         if matches!(step.target, Target::Peer(_)) {
             for peer in &candidates {
+                if let Some(why) = super::own_peer::refusal(step, peer, recipients) {
+                    report(Some(step), true, why);
+                }
                 if let Some(why) = super::managed::pinned_refusal(step, peer, recipients, &carries)
                 {
                     report(Some(step), true, why);

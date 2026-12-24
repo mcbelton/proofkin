@@ -1066,7 +1066,8 @@ impl RunMoves {
 
 /// Why step `step` of `plan` can't move to `to` (Move to…, #1050), with `peers` connected:
 /// it must be a step a model runs on a peer (not a sign-off, team, availability or
-/// `@workiq` step), and `to` must be able to run it (provider, folder, checks and access),
+/// `@workiq` step, nor one with `pin=own`, #3053), and `to` must be able to run it (provider,
+/// folder, checks and access),
 /// and the pull request steps that open its branch with it. A pull request step moves once
 /// its pull request (`pull`) is open, to a place that can take it over (#1309).
 pub fn move_refusal(
@@ -1090,6 +1091,8 @@ pub fn move_refusal(
         Some("an availability step changes its own peer")
     } else if step.is_workiq() {
         Some("a @workiq step is asked of Work IQ")
+    } else if step.pin.own {
+        Some("pin=own keeps it on the peer it names")
     } else {
         None
     };

@@ -97,6 +97,7 @@ pub mod merge_queue;
 mod merges;
 mod network;
 mod os_runs;
+mod own_peer;
 mod owner_merge;
 mod parsing;
 mod peer_approvals;
@@ -135,6 +136,7 @@ pub(crate) use fan_in::applied;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
 pub use managed::hand_refusal;
+pub use own_peer::{NoOwnPeer, own_member};
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
 pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at};
@@ -483,7 +485,8 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
     /// How a step pinned to a peer without a fallback squad treats its peer staying away
-    /// (`pin=strict`, `move-after=N`, #1943): see [`Pin`].
+    /// (`pin=strict`, `move-after=N`, #1943), and whether it runs only on the owner's own peer
+    /// (`pin=own`, #3053): see [`Pin`].
     #[serde(default, skip_serializing_if = "Pin::is_default")]
     pub pin: Pin,
     /// The operating systems its runs need (`os=linux`, `os=linux,windows`, #2332), as peers
@@ -507,6 +510,10 @@ pub struct Step {
 pub struct Pin {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
+    /// Only while the peer is the owner's own, on a company-managed machine (`pin=own`, #3053):
+    /// strict too. See [`own_peer`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_after: Option<u64>,
 }

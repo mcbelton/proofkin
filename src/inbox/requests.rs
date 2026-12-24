@@ -2742,6 +2742,7 @@ mod tests {
             repo: "github.com/contoso-labs/widgets".to_owned(),
             started: NOW,
             on: "#devboxes:widgets".to_owned(),
+            conversation: None,
             plan: 1,
             run: "run-1".to_owned(),
             key: "q1".to_owned(),

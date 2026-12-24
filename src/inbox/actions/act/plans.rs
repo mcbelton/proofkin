@@ -45,6 +45,7 @@ use crate::inbox::actions::build_failure;
 use crate::inbox::actions::handlers::ActionKind;
 use crate::inbox::actions::runs::{On, Proposal};
 use crate::inbox::{Ref, cut};
+use crate::plan::NoOwnPeer;
 use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoHost};
 use crate::tracker::WorkRepos;
@@ -83,6 +84,13 @@ pub trait Planner: Send + Sync {
     /// report its folders now (see [`crate::tracker::work_repositories`]); or why that can't
     /// be told, in words.
     async fn works_in(&self, text: &str) -> Result<WorkRepos, String>;
+
+    /// The member of the squad the plan `text`'s first step runs on that is the owner's own peer
+    /// and can run it, or why there is none (see [`crate::plan::own_member`]); or why that can't
+    /// be told, in words. None, by default.
+    async fn own_member(&self, _text: &str) -> Result<Result<String, NoOwnPeer>, String> {
+        Ok(Err(NoOwnPeer::None))
+    }
 
     /// Starts the plan `text` on the owner's peers, as Run plan starts one; or why it didn't
     /// start, in words.
