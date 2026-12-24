@@ -9531,6 +9531,26 @@ fn plan_editor_case(file: &str, section: &str) {
     assert_eq!(stdout.trim(), format!("ok: {section}"));
 }
 
+#[test]
+fn plan_mode_keeps_the_current_checks_problems_underlines_and_note() {
+    plan_editor_case("tests/plan_check.test.cjs", "composer");
+}
+
+#[test]
+fn the_plan_editors_text_view_keeps_the_current_checks_problems_underlines_and_note() {
+    plan_editor_case("tests/plan_check.test.cjs", "text");
+}
+
+#[test]
+fn the_plan_builder_keeps_the_current_checks_summary_and_card_fixes() {
+    plan_editor_case("tests/plan_check.test.cjs", "builder");
+}
+
+#[test]
+fn run_plan_uses_its_own_check_even_when_a_preview_answers_first() {
+    plan_editor_case("tests/plan_check.test.cjs", "run");
+}
+
 /// Issue #2671: the plan editor's page has an address for each of its views
 /// (#plan/edit/builder, text, describe and graph), and #plan/edit alone opens it on the view
 /// used last; the Tasks pane's find and filters leave its addresses alone.
