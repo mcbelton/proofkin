@@ -177,12 +177,14 @@ function wireModeSwitch() {
 /** Puts the message box in `mode` (chat, task, plan or develop), as its switch does: that mode's
  * radio checked and the switch's one tab stop, and the box drawn for it. */
 function setComposerMode(mode) {
+  const wasPlan = state.mode === "plan";
   state.mode = mode;
   for (const b of $(".segmented").querySelectorAll('[role="radio"]')) {
     b.setAttribute("aria-checked", String(b.dataset.mode === mode));
     b.tabIndex = b.dataset.mode === mode ? 0 : -1;
   }
   renderTaskOptions();
+  if (wasPlan !== (mode === "plan")) schedulePlanCheck();
 }
 
 function updateComposer() {

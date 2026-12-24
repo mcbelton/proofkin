@@ -772,6 +772,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   The plan is checked as you go, and problems with a clear fix come with a button that
   makes it (in the builder, on the card they are about).
+  In Plan mode and the editor's Text and Builder views, the problems panel shows the check
+  of the current text. While you edit, **Checking the plan…** replaces the previous result
+  and the panel is marked busy for screen readers. Late answers for older text can't change
+  the panel, the underlines, the note at the cursor or the fixes on Builder cards.
+  **Run plan** checks the plan again before it runs.
   The editor never loses work: the plan, the view you edit it in and Describe's fields are
   kept in your browser as you change them (never in the page's address), and come back when
   the editor opens again after a reload, Back or Forward, or in another tab of the same
