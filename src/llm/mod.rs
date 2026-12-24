@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod changes;
 pub mod copilot;
 pub mod images;
+pub mod mcp_calls;
 pub mod policy;
 pub mod timing;
 

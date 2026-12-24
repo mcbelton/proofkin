@@ -3145,6 +3145,10 @@ async fn start_inner(
         .route("/api/standin/queue/{id}/react", post(standin::queue_react))
         .route("/api/standin/queue/{id}/draft", post(standin::queue_draft))
         .route(
+            "/api/standin/queue/{id}/answers",
+            post(standin::queue_answers),
+        )
+        .route(
             "/api/standin/queue/{id}/context",
             get(standin::queue_context),
         )
@@ -3152,6 +3156,12 @@ async fn start_inner(
             "/api/standin/queue/{id}/answer",
             post(standin::queue_answer),
         )
+        .route(
+            "/api/standin/queue/{id}/remember",
+            post(standin::queue_remember),
+        )
+        .route("/api/standin/memory", get(standin::memory_list))
+        .route("/api/standin/memory/{id}", delete(standin::memory_forget))
         .route("/api/standin/queue/{id}/send", post(standin::draft_send))
         .route("/api/standin/queue/{id}/edit", post(standin::draft_edit))
         .route(

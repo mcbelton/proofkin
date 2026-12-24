@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-REMEMBER-FOR-LATER",
+      "area": "stand-in",
+      "claim": "The owner can remember an answer they gave to a question the stand-in's draft asked them, also once its message is answered or done. Nothing is saved until they choose it, and then only that question and its answer, as the stand-in's log keeps them, once: as a memory item in an owner-only file with the labels they pick, which they can list and forget, or as an FAQ entry of a topic they pick, marked with those labels besides the ones it has (unlabeled for Microsoft 365 content without one, so askers who may not get that still don't get the topic), which reaches a later draft for a like question as an earlier answer. A memory item reaches it too, where the draft may use the owner's memory: the draft answers from it, cites it and doesn't ask again, until the owner forgets it. One with a label the stand-in's askers may not get never reaches the model, and the draft says why it went without it. A changed answer can be remembered again and takes the memory item's place. An unknown message, question or topic, a question still open, an answer remembered already, labels that aren't names, and, for a topic, labels the stand-in's askers may not get or its sharing goes beyond, are refused naming the field, saving nothing. POST /api/standin/queue/{id}/remember does it for the owner's page only, and refuses a request that doesn't say the labels.",
+      "tests": [
+        "lib::standin::remembering::only_the_answer_the_owner_chooses_becomes_a_memory_item_once_with_its_labels",
+        "lib::standin::remembering::a_changed_or_forgotten_answer_can_be_remembered_again",
+        "lib::standin::remembering::an_answer_remembered_in_a_topic_is_an_faq_entry_and_marks_it_with_the_labels",
+        "lib::standin::remembering::a_label_remembered_in_a_topic_never_hides_its_unlabeled_content",
+        "lib::standin::remembering::what_cant_be_remembered_as_asked_is_refused_and_changes_nothing",
+        "lib::standin::drafting::an_answer_remembered_in_a_topic_reaches_a_later_draft_for_a_like_question",
+        "lib::standin::drafting::a_remembered_answer_settles_a_like_question_in_another_message",
+        "lib::standin::drafting::a_remembered_answer_labeled_beyond_the_askers_labels_is_left_out",
+        "ui::the_standin_api_remembers_an_answer_after_its_message_is_done_only_when_asked"
+      ]
+    }
+  ]
+}

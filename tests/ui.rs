@@ -35832,9 +35832,9 @@ fn a_standin_replys_topics_follow_the_topics_as_they_change() {
     standin_reply_case("A reply's topics follow the topics added and removed while it is written");
 }
 
-/// At both widths, a draft shows the kind of response it suggests and why above Your answer,
-/// with that kind's action (Send for a confirmation) and Draft a reply anyway, which asks for
-/// kind "answer"; Undo brings back the suggestion, and Send posts Your answer to the asker.
+/// At both widths, a draft shows the kind of response it suggests and why above Your answer; a
+/// confirmation has no button of its own, as Send to asker sends it; Undo brings back the
+/// suggestion.
 #[test]
 fn a_standin_draft_shows_its_suggested_kind_and_why_with_that_kinds_action() {
     standin_reply_case(
@@ -35878,13 +35878,14 @@ fn a_standin_held_draft_that_sends_no_text_shows_its_suggestion_without_send() {
 }
 
 /// At both widths, the stand-in's questions show above Your answer, each with where it comes
-/// from and a box, focus on the first; Draft again sends only the answers given, trimmed, an
-/// answered question stays with its answer, and Skip and draft sends kind "answer" without them.
+/// from and a box, focus on the first; Draft with your answers sends only the answers given,
+/// trimmed, an answered question stays with its answer, and Draft without the questions sends
+/// kind "answer" without them.
 #[test]
-fn the_standin_drafts_questions_take_answers_that_draft_again_sends() {
+fn the_standin_drafts_questions_take_answers_that_the_next_draft_sends() {
     standin_reply_case(
-        "The stand-in's questions show with where each comes from; Draft again sends the answers \
-         given, Skip and draft none",
+        "The stand-in's questions show with where each comes from; Draft with your answers sends \
+         those given, Draft without the questions none",
     );
 }
 
@@ -35898,7 +35899,7 @@ fn the_standin_drafts_open_questions_and_kept_answers_come_back_after_a_reload()
     );
 }
 
-/// At both widths, clearing an answer the agent kept sends it empty with Draft again, so the
+/// At both widths, clearing an answer the agent kept sends it empty with the next draft, so the
 /// question is open again and the old answer doesn't come back; each answer box takes at most
 /// the 1,000 characters Draft takes.
 #[test]
@@ -35906,6 +35907,142 @@ fn clearing_a_kept_standin_answer_opens_its_question_again() {
     standin_reply_case(
         "Clearing a kept answer opens its question again, and each answer box takes what Draft \
          takes",
+    );
+}
+
+/// At both widths (#3801), a row says how many questions for the owner its message has, the
+/// status line how many messages have some, and the checkbox lists only those.
+#[test]
+fn the_standin_messages_count_and_filter_the_questions_for_the_owner() {
+    standin_reply_case(
+        "A row counts the questions for you, and Waiting for you can show only those",
+    );
+}
+
+/// At both widths (#3801), the reading pane lists the open questions with where each comes from
+/// and the draft's reason; Answer the questions, and Answer…, focus the first one still open,
+/// and the reply shows the reason kept with them.
+#[test]
+fn the_standin_reading_pane_lists_the_questions_and_opens_the_reply_at_the_first() {
+    standin_reply_case(
+        "The reading pane lists the questions for you, and Answer the questions opens the reply \
+         at the first open one",
+    );
+}
+
+/// At both widths (#3801), an answer typed is saved with no draft asked for and is there after a
+/// reload; emptied, it is saved so and its question counts as open again.
+#[test]
+fn a_typed_standin_answer_is_saved_without_a_draft_and_survives_a_reload() {
+    standin_reply_case(
+        "An answer typed is saved without Draft, comes back after a reload, and emptied opens \
+         its question again",
+    );
+}
+
+/// At both widths (#3801), a save of the answers that fails says why and keeps them typed, the
+/// page asks before it goes while any isn't saved, and Save answers tries again.
+#[test]
+fn standin_answers_that_cannot_be_saved_warn_before_the_page_goes() {
+    standin_reply_case(
+        "Answers that can't be saved say why, stay typed, and have the page warn before it goes \
+         until they are",
+    );
+}
+
+/// At both widths (#3803), the reply shows one button per intent with no draft, with questions,
+/// with an answer typed and with a written draft: Draft, named for what it sends, Draft without
+/// the questions only while they show, Redraft only over text, and one that sends.
+#[test]
+fn a_standin_reply_shows_one_button_per_intent_in_each_state() {
+    standin_reply_case(
+        "A reply shows one button per intent in each state: no draft, questions, answers and a \
+         written draft",
+    );
+}
+
+/// At both widths (#3803), Draft is disabled, saying why, while every answer box is empty; text
+/// in one, or a kept answer cleared, even once that is saved, enables it.
+#[test]
+fn a_standin_draft_waits_while_every_answer_is_empty() {
+    standin_reply_case(
+        "Draft waits, saying why, while every answer is empty, until one is typed or a kept one \
+         is cleared",
+    );
+}
+
+/// At both widths (#3803), what a draft went without is listed only where its Used line doesn't
+/// say it, and all of it is when an older agent gives no Used line.
+#[test]
+fn what_a_standin_draft_went_without_is_said_once() {
+    standin_reply_case(
+        "What a draft went without is said once, in the Used line or in the list under it",
+    );
+}
+
+/// At both widths (#3803), opening or resuming the reply scrolls to its start and to the draft
+/// buttons, which come after the questions and before Your answer.
+#[test]
+fn a_standin_reply_opens_with_its_draft_buttons_in_view() {
+    standin_reply_case(
+        "A reply opens at its start with the draft buttons in view, above Your answer",
+    );
+}
+
+/// At both widths (#3799), each question with an answer has Remember for later beside it. Save
+/// has the agent keep the answer as typed, then remembers it with the labels picked; Cancel and
+/// Escape save nothing. The page then says where the answer went, until it changes.
+#[test]
+fn an_answered_standin_question_is_remembered_with_its_labels_only_on_save() {
+    standin_reply_case(
+        "Remember for later saves an answer as a memory item with the labels picked, only once \
+         Save is pressed",
+    );
+}
+
+/// At both widths (#3799), Remember for later can add the answer to a topic's FAQ instead, the
+/// message's own topic first; a refusal shows by its field and keeps what was picked.
+#[test]
+fn an_answered_standin_question_goes_to_a_topics_faq_and_a_refusal_keeps_the_picks() {
+    standin_reply_case(
+        "Remember for later adds an answer to a topic's FAQ, and a refusal keeps what was picked",
+    );
+}
+
+/// At both widths (#3799), an answer the agent couldn't keep with its message isn't remembered,
+/// and the panel says why.
+#[test]
+fn an_unsaved_standin_answer_is_not_remembered() {
+    standin_reply_case(
+        "An answer the agent couldn't keep isn't remembered, and Remember for later says why",
+    );
+}
+
+/// At both widths (#3799), a message already done offers Remember for later in the reading
+/// pane, and a refresh keeps the open panel.
+#[test]
+fn a_done_standin_message_still_offers_remember_for_later() {
+    standin_reply_case(
+        "The reading pane offers Remember for later on a message already done, its panel kept \
+         through a refresh",
+    );
+}
+
+/// At both widths (#3799), Context… lists what Settings lets drafts look up, each with a box and
+/// why the draft goes without it, if so; one unticked is sent as off with that draft.
+#[test]
+fn a_standin_drafts_context_lists_what_settings_allow() {
+    standin_reply_case(
+        "Context… lists what Settings lets drafts look up, and turns one off for that draft only",
+    );
+}
+
+/// At both widths (#3801), the message picked is in the address; the address opens it after a
+/// reload, Back closes it, and a link to one no row lists reads it, or says it is gone.
+#[test]
+fn the_open_standin_message_is_in_the_address() {
+    standin_reply_case(
+        "The message open is in the address, which a reload, Back or a link opens again",
     );
 }
 
@@ -36996,6 +37133,22 @@ async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in
     standin_logged(&profile);
 
     standin_page("accessibility", port, &token).await;
+    agent.shutdown().await;
+}
+
+/// The Stand-in dialog's Drafts tab (tests/standin.test.cjs `draft-sources`, #3799) lists what
+/// drafts may use: memory and the knowledge base on, each tool by its server and each skill off
+/// until its switch is turned on. Nothing is sent before Save changes, which sends only what
+/// changed; a server that doesn't list its tools takes their names; a search never hides a
+/// skill that is on; and a refusal shows by its group in the server's words.
+#[tokio::test]
+async fn the_standin_drafts_tab_turns_each_source_on_or_off_and_saves_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, _cli_state) = standin_workiq_actions(&profile);
+
+    standin_page("draft-sources", port, &token).await;
     agent.shutdown().await;
 }
 
@@ -38276,6 +38429,285 @@ async fn the_standin_api_drafts_with_the_owners_answers_and_lists_them_with_the_
         .unwrap();
     assert_eq!(listed["kept_answers"], kept, "{listed}");
     assert_eq!(listed["questions"], open, "{listed}");
+    agent.shutdown().await;
+}
+
+/// The answers the owner types to a draft's questions are saved with the waiting message
+/// through `POST /api/standin/queue/<id>/answers` without a call of the model (#3801), only
+/// with the access token: the entry gives them after a reload, the next draft, given none,
+/// uses them, and an emptied one opens its question again. A bad answer is refused naming
+/// `answers`, and a message that doesn't wait naming `id`, changing nothing.
+#[tokio::test]
+async fn the_standin_api_saves_typed_answers_without_a_model_call_for_the_next_draft() {
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let (_bin, _cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let entry_path = "/api/standin/queue/b2b2b2b2";
+    let path = "/api/standin/queue/b2b2b2b2/answers";
+    let moved = "Did you move the review to Thursday?";
+    let answering = |answer: &str| json!({ "answers": [{ "question": moved, "answer": answer }] });
+    let unauthorized = call_ui(port, None, "POST", path, answering("yes")).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    let asked_before = model.prompts.lock().unwrap().len();
+    for (path, body, field) in [
+        (path, json!({ "answers": "yes" }), "answers"),
+        (path, answering(&"y".repeat(1001)), "answers"),
+        (path, json!({ "answers": [], "note": "" }), "answers.note"),
+        ("/api/standin/queue/nope/answers", answering("yes"), "id"),
+    ] {
+        let refused = standin_call(port, &token, "POST", path, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused save changed the log"
+    );
+
+    let kept = json!([{ "question": moved, "from": "", "answer": "yes, for the account plan" }]);
+    let body = answering("yes, for the account plan");
+    let saved = standin_call(port, &token, "POST", path, body, 200).await;
+    assert_eq!(saved["saved"]["kept_answers"], kept, "{saved}");
+    let entry = standin_call(port, &token, "GET", entry_path, Value::Null, 200).await;
+    assert_eq!(saved["saved"], entry, "the entry as its own read gives it");
+    let asked = model.prompts.lock().unwrap().len();
+    assert_eq!(asked, asked_before, "the model isn't asked");
+
+    let draft = format!("{entry_path}/draft");
+    let drafted = standin_call(port, &token, "POST", &draft, json!({}), 200).await;
+    assert_eq!(drafted["kept_answers"], kept, "{drafted}");
+    let prompt = model.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains("Alice Smith's answer: yes, for the account plan"),
+        "{prompt}"
+    );
+
+    let saved = standin_call(port, &token, "POST", path, answering(""), 200).await;
+    assert_eq!(saved["saved"]["kept_answers"], json!([]), "{saved}");
+    let open = json!([{ "question": moved, "from": "" }]);
+    assert_eq!(saved["saved"]["questions"], open, "{saved}");
+    agent.shutdown().await;
+}
+
+/// `GET /api/standin` lists what drafts may use, memory and the knowledge base on and each
+/// shared MCP tool and skill off until the owner turns it on (#3799). `PUT` turns each on or
+/// off, keeping what it doesn't name, in `standin.json`; one that can't be used is refused
+/// naming its field, changing nothing. The context of a queued question lists those that are
+/// on as `allowed`, apart from what the draft reads (`sources` and `used`).
+#[tokio::test]
+async fn the_standin_api_sets_what_drafts_may_use_and_context_lists_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, _cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let settings = "/api/standin";
+    let context = "/api/standin/queue/b2b2b2b2/context";
+    let on = |state: &Value| -> Vec<String> {
+        let set = &state["draft_sources"];
+        let mut on: Vec<String> = ["memory", "knowledge"]
+            .into_iter()
+            .filter(|key| set[key].as_bool().unwrap())
+            .map(str::to_owned)
+            .collect();
+        for server in set["mcp"].as_array().unwrap() {
+            for tool in server["tools"].as_array().unwrap() {
+                if tool["on"] == true {
+                    let (server, tool) = (&server["server"], &tool["name"]);
+                    on.push(format!(
+                        "tool:{}/{}",
+                        server.as_str().unwrap(),
+                        tool.as_str().unwrap()
+                    ));
+                }
+            }
+        }
+        for skill in set["skills"].as_array().unwrap() {
+            if skill["on"] == true {
+                on.push(format!("skill:{}", skill["name"].as_str().unwrap()));
+            }
+        }
+        on
+    };
+    let allowed = |answer: &Value| -> Vec<String> {
+        let list = answer["allowed"].as_array().unwrap().iter();
+        list.map(|source| source["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let state = standin_call(port, &token, "GET", settings, Value::Null, 200).await;
+    assert_eq!(on(&state), ["memory", "knowledge"], "{state}");
+    let set = &state["draft_sources"];
+    assert_eq!(set["problem"], Value::Null, "{set}");
+    let wiki = &set["mcp"][0];
+    assert_eq!(wiki["server"], "team-wiki", "{set}");
+    assert_eq!(wiki["all_tools"], true, "{set}");
+    let tickets = &set["mcp"][1];
+    assert_eq!(tickets["server"], "tickets", "{set}");
+    assert_eq!(tickets["tools"][0]["name"], "get_ticket", "{set}");
+    assert_eq!(tickets["tools"][1]["name"], "search_tickets", "{set}");
+    assert_eq!(
+        set["mcp"].as_array().unwrap().len(),
+        2,
+        "Work IQ is left out: {set}"
+    );
+    assert_eq!(set["skills"], json!([]), "only the skills that are on");
+    let offered = state["offer"]["skills"].as_array().unwrap();
+    assert!(
+        offered.iter().any(|skill| skill["name"] == "release-notes"),
+        "{state}"
+    );
+    let before = standin_call(port, &token, "GET", context, Value::Null, 200).await;
+    assert_eq!(allowed(&before), ["memory", "knowledge"], "{before}");
+
+    let mcp = json!({ "tickets": ["search_tickets"], "team-wiki": ["search_pages"] });
+    let turned_on = json!({ "draft_sources": { "mcp": mcp, "skills": ["release-notes"] } });
+    standin_call(port, &token, "PUT", settings, turned_on, 200).await;
+    let memory_off = json!({ "draft_sources": { "memory": false } });
+    let state = standin_call(port, &token, "PUT", settings, memory_off, 200).await;
+    let picked = [
+        "knowledge",
+        "tool:team-wiki/search_pages",
+        "tool:tickets/search_tickets",
+        "skill:release-notes",
+    ];
+    assert_eq!(on(&state), picked, "{state}");
+    let file = || std::fs::read(profile.standin_path()).unwrap();
+    let saved = file();
+    let kept: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        kept["draft_sources"],
+        json!({ "memory": false, "mcp": mcp, "skills": ["release-notes"] })
+    );
+
+    let after = standin_call(port, &token, "GET", context, Value::Null, 200).await;
+    assert_eq!(allowed(&after), picked, "{after}");
+    assert_eq!(after["sources"], before["sources"], "{after}");
+    assert_eq!(after["used"], before["used"], "{after}");
+
+    for (change, field) in [
+        (json!("all"), "draft_sources"),
+        (json!({}), "draft_sources"),
+        (json!({ "email": true }), "draft_sources.email"),
+        (json!({ "memory": "yes" }), "draft_sources.memory"),
+        (json!({ "knowledge": 1 }), "draft_sources.knowledge"),
+        (json!({ "mcp": ["tickets"] }), "draft_sources.mcp"),
+        (
+            json!({ "mcp": { "workiq": ["fetch"] } }),
+            "draft_sources.mcp",
+        ),
+        (
+            json!({ "memory": true, "mcp": { "tickets": ["delete_ticket"] } }),
+            "draft_sources.mcp",
+        ),
+        (json!({ "skills": ["no-such"] }), "draft_sources.skills"),
+    ] {
+        let body = json!({ "draft_sources": change });
+        let refused = standin_call(port, &token, "PUT", settings, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+        assert_eq!(file(), saved, "{field}: a refused change was saved");
+    }
+    agent.shutdown().await;
+}
+
+/// Remember for later through the web UI's API (#3799), for the owner's page only (401
+/// without the access token). An answer given to a draft stays in the message's log entry once
+/// it is marked done, and nothing is saved until the owner chooses it. Then it is a memory
+/// item, listed until forgotten, or an FAQ entry of a topic, with the labels picked; the entry
+/// says which. A request without its question, labels, place or topic is refused naming that
+/// field, saving nothing.
+#[tokio::test]
+async fn the_standin_api_remembers_an_answer_after_its_message_is_done_only_when_asked() {
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model).await;
+    let (_bin, _cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let knowledge = || profile.knowledge().read("payments-release").unwrap();
+    proofkin::standin::StandIn::update(&profile.standin_path(), |standin| {
+        standin.topics = vec![proofkin::standin::Topic::new(
+            "releases",
+            "The payments release",
+            &["payments-release".to_owned()],
+            &[],
+            &[],
+            proofkin::standin::TopicMode::Answer,
+        )?];
+        Ok(())
+    })
+    .unwrap();
+    let before = knowledge();
+    let moved = "Did you move the review to Thursday?";
+    let approver = "Who approves it now?";
+    let answers = json!({ "answers": [
+        { "question": moved, "answer": "yes, for the account plan" },
+        { "question": approver, "answer": "Dana" },
+        { "question": "Which day suits Megan?", "answer": "" },
+    ] });
+    let path = |act: &str| format!("/api/standin/queue/b2b2b2b2/{act}");
+    let (remember, memory) = (path("remember"), "/api/standin/memory");
+    standin_call(port, &token, "POST", &path("draft"), answers, 200).await;
+    standin_call(port, &token, "POST", &path("done"), json!({}), 200).await;
+
+    let log = "/api/standin/log/b2b2b2b2";
+    let done = standin_call(port, &token, "GET", log, Value::Null, 200).await;
+    assert_eq!(done["waits"], false, "{done}");
+    assert_eq!(done["questions"], json!([]), "{done}");
+    let kept = json!([
+        { "question": moved, "from": "", "answer": "yes, for the account plan" },
+        { "question": approver, "from": "", "answer": "Dana" },
+    ]);
+    assert_eq!(done["kept_answers"], kept, "{done}");
+
+    let chosen = json!({ "question": moved, "labels": ["Confidential"], "to": "memory" });
+    let unauthorized = call_ui(port, None, "POST", &remember, chosen.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+    for (body, field) in [
+        (json!({ "labels": [], "to": "memory" }), "question"),
+        (json!({ "question": moved, "to": "memory" }), "labels"),
+        (json!({ "question": moved, "labels": [] }), "to"),
+        (
+            json!({ "question": moved, "labels": [], "to": "topic" }),
+            "topic",
+        ),
+    ] {
+        let refused = standin_call(port, &token, "POST", &remember, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+    }
+    let items = standin_call(port, &token, "GET", memory, Value::Null, 200).await;
+    assert_eq!(items["items"], json!([]), "nothing saved until asked");
+    assert_eq!(knowledge(), before);
+
+    let saved = standin_call(port, &token, "POST", &remember, chosen, 200).await;
+    let items = standin_call(port, &token, "GET", memory, Value::Null, 200).await;
+    let item = &items["items"][0];
+    assert_eq!(item["question"], moved, "{items}");
+    assert_eq!(item["answer"], "yes, for the account plan", "{items}");
+    assert_eq!(item["labels"], json!(["Confidential"]), "{items}");
+    let remembered = &saved["remembered"]["kept_answers"][0]["remembered"];
+    assert_eq!(remembered["item"], item["id"], "{saved}");
+    assert_eq!(remembered["at_ms"], item["at_ms"], "{saved}");
+    assert_eq!(knowledge(), before, "a memory item goes to no topic");
+
+    let chosen = json!({
+        "question": approver, "labels": ["General"], "to": "topic", "topic": "releases",
+    });
+    let saved = standin_call(port, &token, "POST", &remember, chosen, 200).await;
+    let remembered = &saved["remembered"]["kept_answers"][1]["remembered"];
+    assert_eq!(remembered["saved"]["topic"], "releases", "{saved}");
+    let text = knowledge();
+    let faq = format!("## FAQ: {approver}\n\nDana\n");
+    assert!(text.contains(&faq), "{text}");
+    assert!(text.contains("labels: General\n"), "{text}");
+
+    let forget = format!("{memory}/{}", item["id"].as_str().unwrap());
+    standin_call(port, &token, "DELETE", &forget, Value::Null, 200).await;
+    let items = standin_call(port, &token, "GET", memory, Value::Null, 200).await;
+    assert_eq!(items["items"], json!([]), "{items}");
     agent.shutdown().await;
 }
 

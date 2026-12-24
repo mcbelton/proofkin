@@ -148,12 +148,36 @@ export const MESSAGES = Array.from({ length: MESSAGE_COUNT }, (_, i) => message(
 export const WAITING = MESSAGES.filter((entry, i) => waitsAtFirst(entry, i)).map((entry) => entry.id).reverse();
 
 /** A fresh state of the stand-in's lists for one test: the log, newest first, the IDs that
- * wait, every write Messages sent (`writes`: { method, path, body }), and the requests held
- * until a test lets them through (`gates`: "METHOD path" to a promise, see `holdRequest`). */
+ * wait, every write Messages sent (`writes`: { method, path, body }), the requests held
+ * until a test lets them through (`gates`: "METHOD path" to a promise, see `holdRequest`), and
+ * what the model asks the owner before it drafts (`asks`, by message ID, see `askFirst`). */
 export function messagesState() {
   const log = MESSAGES.map((entry) => structuredClone(entry));
   for (const entry of log) if (WAITING.includes(entry.id)) entry.send_to = sendTo(entry.chat_name ?? "meeting", entry.where);
-  return { log, waiting: new Set(WAITING), writes: [], gates: new Map() };
+  return { log, waiting: new Set(WAITING), writes: [], gates: new Map(), asks: new Map() };
+}
+
+/** Has the model, asked for a draft of the answer to the message `id`, ask the owner
+ * `questions` (`[{question, from}]`) first, for the reason `why`: a draft leaves out those
+ * answered, and drafts once none is open (#3801). */
+export function askFirst(state, id, questions, why) {
+  state.asks.set(id, questions.map((q) => ({ ...q, kind: "answer", why })));
+}
+
+/** Message `entry` of `state` with the owner's `answers` kept as src/standin/drafting.rs keeps
+ * them: one emptied opens its question again. */
+function withAnswers(state, entry, answers) {
+  const asked = state.asks.get(entry.id) ?? [];
+  const kept = new Map((entry.kept_answers ?? []).map((a) => [a.question, a.answer]));
+  for (const { question, answer } of answers) {
+    if (answer) kept.set(question, answer);
+    else kept.delete(question);
+  }
+  return {
+    ...entry,
+    questions: asked.filter((q) => !kept.has(q.question)),
+    kept_answers: asked.filter((q) => kept.has(q.question)).map((q) => ({ ...q, answer: kept.get(q.question) })),
+  };
 }
 
 /** Holds `method` `path` in `state` until the function it returns is called: the request is
@@ -225,7 +249,11 @@ export function answerMessages(state, method, path, body, query = new URLSearchP
   const secs = Math.floor(now / 1000);
   if (method !== "GET") state.writes.push({ method, path, body });
   if (method === "GET") {
-    if (path === "/api/standin/queue") return { status: 200, json: { queue: queueOf(state), reactions: [] } };
+    if (path === "/api/standin/queue") {
+      const all = queueOf(state);
+      const asking = all.filter((entry) => entry.questions?.length);
+      return { status: 200, json: { queue: query.get("questions") === "open" ? asking : all, with_questions: asking.length, reactions: [] } };
+    }
     if (path === "/api/standin/log") {
       const log = query.has("decision") || query.has("q") ? logKept(state.log, query) : state.log;
       return {
@@ -234,6 +262,11 @@ export function answerMessages(state, method, path, body, query = new URLSearchP
       };
     }
     if (path === "/api/standin/digest") return { status: 200, json: DIGEST };
+    // One message, as a link to it reads it (#3801).
+    const one = /^\/api\/standin\/(queue|log)\/([^/]+)$/.exec(path);
+    const entry = one ? state.log.find((e) => e.id === decodeURIComponent(one[2])) : null;
+    const waits = Boolean(entry) && state.waiting.has(entry.id);
+    if (entry && (one[1] === "log" || waits)) return { status: 200, json: { ...entry, waits } };
   }
   const action = /^\/api\/standin\/(queue|log)\/([^/]+)\/([a-z/]+)$/.exec(path);
   const id = action ? decodeURIComponent(action[2]) : null;
@@ -265,7 +298,17 @@ export function answerMessages(state, method, path, body, query = new URLSearchP
       const edited = change({ ...entry, draft: { ...entry.draft, answer: body.text, edited: secs } });
       return { status: 200, json: { draft: edited, queue: queueOf(state) } };
     }
+    if (list === "queue" && verb === "answers" && waits && body?.answers?.length) {
+      return { status: 200, json: { saved: { ...change(withAnswers(state, entry, body.answers)), waits } } };
+    }
     if (list === "queue" && verb === "draft" && waits && !entry.practice) {
+      if (state.asks.has(id) && !body?.text) {
+        const asked = change(withAnswers(state, entry, body?.answers ?? []));
+        const [{ kind, why }] = state.asks.get(id);
+        const answer = asked.questions.length ? "" : `A draft for ${id}: ${asked.kept_answers.map((a) => a.answer).join("; ")}.`;
+        const { questions, kept_answers } = asked;
+        return { status: 200, json: { kind, why, answer, questions, kept_answers, sources: [], left_out: [], searched: null } };
+      }
       const text = body?.text ? `${body.text} (${body.note})` : `A draft for ${id}.`;
       return { status: 200, json: { text, sources: [], left_out: [], searched: null, redraft: Boolean(body?.text) } };
     }

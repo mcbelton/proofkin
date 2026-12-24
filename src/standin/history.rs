@@ -8,12 +8,12 @@
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
-use super::StandIn;
+use super::{DraftSources, StandIn};
 use crate::profile::Profile;
 use crate::settings_history::{History, NotRestorable, Origin, Values};
 
 /// The stand-in's settings the history records, as its file names them.
-pub const FIELDS: [&str; 19] = [
+pub const FIELDS: [&str; 20] = [
     "enabled",
     "away",
     "label",
@@ -33,6 +33,7 @@ pub const FIELDS: [&str; 19] = [
     "digest_daily",
     "confidence_label",
     "go_live",
+    "draft_sources",
 ];
 
 const BRIEF: &str = "standin.brief.";
@@ -109,7 +110,16 @@ fn set(profile: &Profile, standin: &mut StandIn, setting: &str, value: Value) ->
         bail!("the stand-in has no setting {setting:?}");
     };
     match field {
-        // These check what they set, as `proofkin standin agent` and `teams replies` do.
+        // These check what they set, as `proofkin standin agent`, `teams replies` and the web
+        // UI's drafts' sources do.
+        "draft_sources" => {
+            let earlier = match value {
+                Value::Null => DraftSources::default(),
+                value => serde_json::from_value(value)
+                    .map_err(|e| anyhow!("the earlier value of {field} can't be set back: {e}"))?,
+            };
+            standin.draft_sources.set(profile, earlier)?;
+        }
         "agent" => {
             standin.set_agent(profile, value.as_str().unwrap_or_default())?;
         }
@@ -248,6 +258,42 @@ mod tests {
             (&changes[2].before, &changes[2].after),
             (&json!("Second"), &json!("First"))
         );
+    }
+
+    /// What drafts may use is recorded and restored as one setting. A restore that would turn on
+    /// a skill the profile no longer has is refused, and changes nothing.
+    #[test]
+    fn what_drafts_may_use_is_restored_unless_a_skill_of_it_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = crate::standin::tests::profile_with_topics(root.path());
+        profile
+            .skills()
+            .add("team-notes", "Keep them short.")
+            .unwrap();
+        let path = profile.standin_path();
+        let setting = "standin.draft_sources";
+        let skills = |skills: &[String], memory: bool| {
+            StandIn::update_from(&path, &Origin::web_ui(), |s| {
+                s.draft_sources.memory = Some(memory);
+                s.draft_sources.set_skills(&profile, skills)
+            })
+            .unwrap();
+            history(&profile).changes(setting).last().unwrap().id
+        };
+        let picked = ["team-notes".to_owned()];
+        skills(&picked, false);
+        let off = skills(&[], true);
+
+        let restored = restore(&profile, setting, off, Origin::web_ui()).unwrap();
+        assert_eq!(restored.draft_sources.memory, Some(false));
+        assert_eq!(restored.draft_sources.skills, picked);
+
+        let off = skills(&[], true);
+        assert!(profile.skills().remove("team-notes").unwrap());
+        let refused = restore(&profile, setting, off, Origin::web_ui()).unwrap_err();
+        assert!(refused.to_string().contains("team-notes"), "{refused}");
+        let kept = StandIn::load(&path).unwrap().draft_sources;
+        assert_eq!((kept.memory, kept.skills), (Some(true), Vec::new()));
     }
 
     /// A place's brief is recorded under the place, and a restore of it once the place is no

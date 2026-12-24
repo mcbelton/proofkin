@@ -61,7 +61,7 @@ const requests = [];
 const stray = [];
 const toasts = [];
 // The answer of each route the case expects, by "METHOD path": a value, or a function of the
-// request's body.
+// request's body; `{ refused: { error, field } }` refuses it.
 let routes = {};
 const fakeFetch = async (p, options = {}) => {
   const method = options.method ?? "GET";
@@ -73,6 +73,9 @@ const fakeFetch = async (p, options = {}) => {
     return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ error: `no route ${method} ${p}` }) };
   }
   const answer = typeof route === "function" ? await route(body) : route;
+  if (answer?.refused) {
+    return { ok: false, status: 400, statusText: "Bad Request", json: async () => answer.refused };
+  }
   return { ok: true, status: 200, statusText: "OK", json: async () => JSON.parse(JSON.stringify(answer)) };
 };
 
@@ -195,7 +198,7 @@ const reading = () => $("#standin-workspace").hasAttribute("data-reading");
 function reset(width) {
   narrow = width <= NARROW_AT;
   if ($("#confirm-dialog").open) $("#confirm-dialog").close();
-  vm.runInContext("standinComposers.clear(); standinQuestionsOpen.clear();", sandbox);
+  vm.runInContext("standinComposers.clear(); standinQuestionsOpen.clear(); standinRememberHosts.clear();", sandbox);
   requests.length = 0;
   stray.length = 0;
   toasts.length = 0;
@@ -215,12 +218,16 @@ function reset(width) {
   st.queue = JSON.parse(JSON.stringify(agent.queue));
   st.log = { log: JSON.parse(JSON.stringify(agent.log)), queue_days: 7 };
   st.logShown = 20;
+  st.queueAsking = 0;
+  st.linked = null;
+  st.addressed = null;
   st.reactions = [];
   st.digest = null;
   st.foldsOpen.clear();
   st.scoresOpen.clear();
   $("#standin-messages-search").value = "";
   $("#standin-log-kind").value = "";
+  $("#standin-questions-only").checked = false;
   $("#standin-queue-error").textContent = "";
   $("#standin-workspace").removeAttribute("data-reading");
   document.activeElement = null;
@@ -966,32 +973,24 @@ atEachWidth("A draft says which kind of response it suggests and why, above Your
   assert.equal(part("m4m4m4m4", "text").value, "Yes, still in the wiki.");
   assert.equal(focused(), part("m4m4m4m4", "text"));
   assert.equal(toasts.at(-1), "Drafted your answer: read it before you send it");
-  assert.equal(said(part("m4m4m4m4", "kind-send")), "Send");
-  assert.equal(said(part("m4m4m4m4", "anyway")), "Draft a reply anyway");
-  assert.equal(part("m4m4m4m4", "react"), null);
-  assert.equal(part("m4m4m4m4", "kind-done"), null);
-  for (const name of ["kind-send", "anyway"]) {
-    assert.equal(part("m4m4m4m4", name).getAttribute("aria-describedby"), "standin-compose-m4m4m4m4-kind-why");
-    assert.ok(!part("m4m4m4m4", name).className.split(" ").includes("primary"), "the form keeps one primary button");
-  }
-  // Draft a reply anyway asks for an answer in writing.
-  part("m4m4m4m4", "anyway").focus();
-  await fire(part("m4m4m4m4", "anyway"), "click");
-  assert.deepEqual(draftBodies(), [{}, { kind: "answer" }]);
+  assert.deepEqual(part("m4m4m4m4", "kind-body").querySelectorAll("button"), [], "Send to asker is its action");
+  assert.equal(said(part("m4m4m4m4", "draft")), "Draft");
+  part("m4m4m4m4", "draft").focus();
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.deepEqual(draftBodies(), [{}, {}]);
   assert.equal(words(part("m4m4m4m4", "kind-body").querySelector("p")), "Suggested: Answer in writing.");
   assert.equal(part("m4m4m4m4", "text").value, "The notes are in the wiki, under Release.");
   // Undo brings back the confirmation and its suggestion.
   await fire(part("m4m4m4m4", "undo"), "click");
   assert.equal(part("m4m4m4m4", "text").value, "Yes, still in the wiki.");
   assert.equal(words(part("m4m4m4m4", "kind-body").querySelector("p")), "Suggested: Confirm in writing.");
-  // Its Send sends Your answer to the asker.
+  // Send to asker sends it.
   routes["POST /api/standin/queue/m4m4m4m4/answer"] = ({ text }) => {
     const m4 = agent.queue.find((e) => e.id === "m4m4m4m4");
     const answered = agentDone("m4m4m4m4", { ...m4, waits: false, done_ms: AT, answers: [{ text, at_ms: AT, sent: { at: SECS, result: "posted" } }] });
     return { queue: agent.queue, answered };
   };
-  part("m4m4m4m4", "kind-send").focus();
-  await fire(part("m4m4m4m4", "kind-send"), "click");
+  await sendReply("m4m4m4m4");
   assert.deepEqual(posts().at(-1).body, { text: "Yes, still in the wiki.", send: true, topic: null, drafted: true });
   assert.equal(toasts.at(-1), "Sent your answer to Nestor Wilke");
 });
@@ -1006,13 +1005,13 @@ atEachWidth("An FYI leaves Your answer empty, whatever advice the model wrote, a
   await fire(part("m1m1m1m1", "draft"), "click");
   assert.equal(part("m1m1m1m1", "text").value, "", "advice about replying never reaches Your answer");
   assert.equal(words(part("m1m1m1m1", "kind-body").querySelector("p")), "Suggested: Nothing needed: it's for your information.");
-  assert.equal(said(part("m1m1m1m1", "kind-done")), "Mark done");
-  assert.equal(part("m1m1m1m1", "kind-send"), null);
+  assert.deepEqual(part("m1m1m1m1", "kind-body").querySelectorAll("button").map(said), ["Mark done"]);
+  assert.equal(said(part("m1m1m1m1", "draft")), "Draft a reply anyway");
   assert.equal(focused(), part("m1m1m1m1", "kind-done"));
   assert.equal(toasts.at(-1), "The stand-in suggests: Nothing needed: it's for your information");
   // Draft a reply anyway, when the model still suggests an FYI, leaves Your answer as it was.
   await type(part("m1m1m1m1", "text"), "Noted, thanks");
-  await fire(part("m1m1m1m1", "anyway"), "click");
+  await fire(part("m1m1m1m1", "draft"), "click");
   assert.deepEqual(draftBodies(), [{}, { kind: "answer" }]);
   assert.equal(part("m1m1m1m1", "text").value, "Noted, thanks", "the advice never takes the place of the owner's words");
   assert.equal(words(part("m1m1m1m1", "kind-body").querySelector("p")), "Suggested: Nothing needed: it's for your information.");
@@ -1083,11 +1082,12 @@ atEachWidth("A held draft that sends no text shows its suggestion, not the model
   assert.equal(part("m2m2m2m2", "text").value, "");
   assert.ok(shows(part("m2m2m2m2", "kind")));
   assert.equal(words(part("m2m2m2m2", "kind-body").querySelector("p")), "Suggested: Only you can decide.");
-  assert.deepEqual(part("m2m2m2m2", "kind-body").querySelectorAll("button").map(said), ["Draft a reply anyway"]);
+  assert.deepEqual(part("m2m2m2m2", "kind-body").querySelectorAll("button"), []);
+  assert.equal(said(part("m2m2m2m2", "draft")), "Draft a reply anyway");
   assert.deepEqual(posts(), []);
 });
 
-atEachWidth("The stand-in's questions show with where each comes from; Draft again sends the answers given, Skip and draft none", async () => {
+atEachWidth("The stand-in's questions show with where each comes from; Draft with your answers sends those given, Draft without the questions none", async () => {
   await open("m4m4m4m4");
   await press("m4m4m4m4", ".standin-answer");
   const asked = [
@@ -1102,7 +1102,7 @@ atEachWidth("The stand-in's questions show with where each comes from; Draft aga
     },
     { kind: "answer", why: "Nestor asks for a link", answer: "The notes are in the wiki.", sources: [] });
   await fire(part("m4m4m4m4", "draft"), "click");
-  assert.equal(toasts.at(-1), "The stand-in asks you first: answer its questions, then Draft again");
+  assert.equal(toasts.at(-1), "The stand-in asks you first: answer its questions, then Draft with your answers");
   const fields = replyOf("m4m4m4m4").children;
   assert.ok(fields.indexOf(part("m4m4m4m4", "questions")) < fields.indexOf(part("m4m4m4m4", "text").parentNode));
   assert.ok(shows(part("m4m4m4m4", "questions")));
@@ -1114,10 +1114,11 @@ atEachWidth("The stand-in's questions show with where each comes from; Draft aga
   assert.equal(focused(), part("m4m4m4m4", "question-0"), "focus goes to the first question");
   assert.equal(part("m4m4m4m4", "question-0").getAttribute("aria-describedby"),
     "standin-compose-m4m4m4m4-question-0-from standin-compose-m4m4m4m4-questions-hint");
-  // Draft again sends the answers given; the empty one stays open.
+  // Draft with your answers sends those given; the empty one stays open.
   await type(part("m4m4m4m4", "question-0"), "  The 2.0 release ");
-  part("m4m4m4m4", "again").focus();
-  await fire(part("m4m4m4m4", "again"), "click");
+  assert.equal(said(part("m4m4m4m4", "draft")), "Draft with your answers");
+  part("m4m4m4m4", "draft").focus();
+  await fire(part("m4m4m4m4", "draft"), "click");
   assert.deepEqual(draftBodies()[1], { answers: [{ question: asked[0].question, answer: "The 2.0 release" }] });
   assert.equal(part("m4m4m4m4", "text").value, "The 2.0 notes are in the wiki.");
   assert.deepEqual(questionsOf("m4m4m4m4"), [
@@ -1126,7 +1127,7 @@ atEachWidth("The stand-in's questions show with where each comes from; Draft aga
   ], "a question answered stays, with its answer, to change");
   assert.equal(focused(), part("m4m4m4m4", "text"));
   assert.equal(toasts.at(-1), "Drafted your answer: read it before you send it");
-  // Skip and draft drafts an answer without them.
+  // Draft without the questions drafts an answer without them.
   await fire(part("m4m4m4m4", "skip"), "click");
   assert.deepEqual(draftBodies()[2], { kind: "answer" });
   assert.equal(part("m4m4m4m4", "text").value, "The notes are in the wiki.");
@@ -1164,7 +1165,526 @@ atEachWidth("Clearing a kept answer opens its question again, and each answer bo
   assert.equal(part("m4m4m4m4", "question-0").getAttribute("maxlength"), "1000", "the agent takes at most 1,000 characters an answer");
   drafts("m4m4m4m4", { kind: "owner", why: "Waits for your answer", answer: "", questions: [{ question: kept, from: "the question" }], kept_answers: [], sources: [] });
   await type(part("m4m4m4m4", "question-0"), "");
-  await fire(part("m4m4m4m4", "again"), "click");
+  await fire(part("m4m4m4m4", "draft"), "click");
   assert.deepEqual(draftBodies(), [{ answers: [{ question: kept, answer: "" }] }], "the cleared answer is sent empty, so the agent drops it");
   assert.deepEqual(questionsOf("m4m4m4m4"), [{ question: kept, answer: "", from: "From: the question" }], "the old answer doesn't come back");
+});
+
+// ---------- the questions for you in the list and the reading pane (#3801) ----------
+
+const ASKED = [
+  { question: "Which release does Nestor mean?", from: "Nestor Wilke in Design review", kind: "answer", why: "Nestor asks for a link" },
+  { question: "Are the notes final?", from: "Megan Bowen's earlier message", kind: "answer", why: "Nestor asks for a link" },
+];
+/// The agent's message m4 asks `questions`, with the answers `kept`, and the page has read it.
+async function asks(questions = ASKED, kept = []) {
+  agentChanges("m4m4m4m4", (e) => ({ ...e, questions, kept_answers: kept }));
+  await refresh();
+}
+/// The agent keeps the answers sent for m4 as its API does: one answered is no longer open,
+/// and one emptied is open again.
+function keeps() {
+  routes["POST /api/standin/queue/m4m4m4m4/answers"] = ({ answers }) => {
+    agentChanges("m4m4m4m4", (e) => {
+      const kept = new Map(e.kept_answers.map((a) => [a.question, a.answer]));
+      for (const { question, answer } of answers) {
+        if (answer) kept.set(question, answer);
+        else kept.delete(question);
+      }
+      return {
+        ...e,
+        questions: ASKED.filter((q) => !kept.has(q.question)),
+        kept_answers: ASKED.filter((q) => kept.has(q.question)).map((q) => ({ ...q, answer: kept.get(q.question) })),
+      };
+    });
+    return { saved: agent.queue.find((e) => e.id === "m4m4m4m4") };
+  };
+}
+const answerBodies = () => posts().filter((r) => r.path.endsWith("/answers")).map((r) => r.body.answers);
+/// Waits until the answers typed in m4's reply are saved, or couldn't be, without Draft.
+async function saveEnds() {
+  const ended = () => said(part("m4m4m4m4", "questions-error")) || said(part("m4m4m4m4", "questions-saved")) === "Your answers are saved.";
+  assert.ok(!ended(), "nothing is said of the answers typed until they are saved");
+  for (let i = 0; i < 500 && !ended(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(ended(), "the answers typed are saved");
+}
+/// The page read again from the start: nothing typed is kept on it.
+async function reload() {
+  vm.runInContext("standinComposers.clear();", sandbox);
+  S.standinState.selected = null;
+  $("#standin-workspace").removeAttribute("data-reading");
+  await refresh();
+  S.renderStandinQueue();
+}
+
+atEachWidth("A row counts the questions for you, and Waiting for you can show only those", async () => {
+  await asks();
+  assert.match(said(rowOf("m4m4m4m4")), /Questions for you \(2\)/);
+  for (const id of ["m1m1m1m1", "m2m2m2m2", "m3m3m3m3"]) assert.doesNotMatch(said(rowOf(id)), /Questions for you/);
+  assert.equal(said($("#standin-messages-status")), "4 messages wait for you. 1 has questions for you.");
+  const only = $("#standin-questions-only");
+  assert.ok(shows(only));
+  // The agent filters the messages it hasn't sent yet; this one doesn't count pages.
+  routes["GET /api/standin/queue?limit=20&questions=open"] = () => ({ queue: agent.queue.filter((e) => e.questions?.length), reactions: [] });
+  only.checked = true;
+  await fire(only, "change");
+  assert.deepEqual(rows(), ["m4m4m4m4"]);
+  assert.equal(said($("#standin-messages-status")), "1 of 4 messages matches. 1 has questions for you.");
+  await view("all");
+  assert.ok(!shows(only), "All messages doesn't offer it");
+  assert.equal(rows().length, 5, "nor filters by it");
+  await view("waiting");
+  assert.deepEqual(rows(), ["m4m4m4m4"]);
+  await fire($("#standin-messages-reset"), "click");
+  assert.ok(!only.checked);
+  assert.equal(rows().length, 4);
+});
+
+atEachWidth("The reading pane lists the questions for you, and Answer the questions opens the reply at the first open one", async () => {
+  await asks();
+  await open("m4m4m4m4");
+  const list = cardOf("m4m4m4m4").querySelector(".standin-open-questions");
+  assert.ok(shows(list));
+  assert.equal(said(list.querySelector("h5")), "Questions for you (2)");
+  assert.deepEqual(list.querySelectorAll("li").map(words), [
+    "Which release does Nestor mean? From: Nestor Wilke in Design review Why: Nestor asks for a link.",
+    "Are the notes final? From: Megan Bowen's earlier message Why: Nestor asks for a link.",
+  ]);
+  await press("m4m4m4m4", ".standin-questions-answer");
+  assert.equal(focused(), part("m4m4m4m4", "question-0"));
+  assert.equal(cardOf("m4m4m4m4").querySelector(".standin-open-questions"), null, "the reply has their boxes");
+  // The kind and the reason kept with the questions show in the reply.
+  assert.ok(shows(part("m4m4m4m4", "kind")));
+  assert.match(words(part("m4m4m4m4", "kind-body")), /Why: Nestor asks for a link\./);
+  assert.deepEqual(posts(), []);
+  // One answered already: the first open one takes focus, by Answer… too.
+  await asks([ASKED[1]], [{ ...ASKED[0], answer: "The 2.0 release" }]);
+  await reload();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.equal(focused().getAttribute("data-question"), ASKED[1].question);
+  // With none open, the reply's text does, and the reason still shows.
+  await asks([], ASKED.map((q) => ({ ...q, answer: "Yes" })));
+  await reload();
+  await open("m4m4m4m4");
+  assert.equal(cardOf("m4m4m4m4").querySelector(".standin-open-questions"), null);
+  await press("m4m4m4m4", ".standin-answer");
+  assert.equal(focused(), part("m4m4m4m4", "text"));
+  assert.match(words(part("m4m4m4m4", "kind-body")), /Why: Nestor asks for a link\./);
+});
+
+atEachWidth("An answer typed is saved without Draft, comes back after a reload, and emptied opens its question again", async () => {
+  keeps();
+  await asks();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+  await saveEnds();
+  assert.deepEqual(answerBodies(), [[{ question: ASKED[0].question, answer: "The 2.0 release" }]]);
+  assert.deepEqual(draftBodies(), [], "no model is asked");
+  assert.equal(said(part("m4m4m4m4", "questions-saved")), "Your answers are saved.");
+  assert.equal(focused(), part("m4m4m4m4", "question-0"), "saving leaves focus where the owner types");
+  assert.match(said(rowOf("m4m4m4m4")), /Questions for you \(1\)/);
+  await reload();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  const field = () => replyOf("m4m4m4m4").querySelectorAll("textarea").find((f) => f.getAttribute("data-question") === ASKED[0].question);
+  assert.equal(field().value, "The 2.0 release");
+  assert.equal(focused().getAttribute("data-question"), ASKED[1].question);
+  await type(field(), "");
+  await saveEnds();
+  assert.deepEqual(answerBodies().at(-1), [{ question: ASKED[0].question, answer: "" }]);
+  assert.match(said(rowOf("m4m4m4m4")), /Questions for you \(2\)/);
+});
+
+atEachWidth("Answers that can't be saved say why, stay typed, and have the page warn before it goes until they are", async () => {
+  const listeners = new Map();
+  sandbox.window = {
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: (name, fn) => listeners.get(name) === fn && listeners.delete(name),
+  };
+  /// Whether the page goes without the browser asking first.
+  const leaves = () => {
+    let asked = false;
+    listeners.get("beforeunload")?.({ preventDefault: () => { asked = true; } });
+    return !asked;
+  };
+  try {
+    await asks();
+    await open("m4m4m4m4");
+    await press("m4m4m4m4", ".standin-questions-answer");
+    assert.ok(leaves());
+    await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+    assert.ok(!leaves(), "it warns while the answer isn't saved yet");
+    await saveEnds();
+    assert.deepEqual(stray.splice(0), ["POST /api/standin/queue/m4m4m4m4/answers"]);
+    const error = part("m4m4m4m4", "questions-error");
+    assert.equal(error.getAttribute("role"), "alert");
+    assert.equal(said(error), "Couldn't save your answers: no route POST /api/standin/queue/m4m4m4m4/answers");
+    assert.equal(part("m4m4m4m4", "question-0").value, "The 2.0 release");
+    assert.ok(!leaves());
+    keeps();
+    const again = part("m4m4m4m4", "save-answers");
+    assert.ok(shows(again));
+    again.focus();
+    await fire(again, "click");
+    assert.equal(said(error), "");
+    assert.ok(!shows(again));
+    assert.equal(focused(), part("m4m4m4m4", "question-1"), "focus goes to the next open question");
+    assert.ok(leaves(), "nothing is lost now");
+  } finally {
+    delete sandbox.window;
+  }
+});
+
+// ---------- one button per intent, in view as the reply opens (#3803) ----------
+
+/// The buttons the reply to `id` shows, in order.
+const buttonsOf = (id) => replyOf(id).querySelectorAll("button").filter(shows).map(said);
+
+atEachWidth("A reply shows one button per intent in each state: no draft, questions, answers and a written draft", async () => {
+  const ends = ["Hide", "Cancel", "Send to asker"];
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.deepEqual(buttonsOf("m4m4m4m4"), ["Draft", "Context…", ...ends]);
+  // Redraft is there only while Your answer has text.
+  await type(part("m4m4m4m4", "text"), "Mine");
+  assert.deepEqual(buttonsOf("m4m4m4m4"), ["Draft", "Context…", "Redraft", ...ends]);
+  await type(part("m4m4m4m4", "text"), "  ");
+  assert.deepEqual(buttonsOf("m4m4m4m4"), ["Draft", "Context…", ...ends]);
+  await asks();
+  await reload();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  assert.deepEqual(buttonsOf("m4m4m4m4"), ["Draft", "Draft without the questions", "Context…", ...ends]);
+  await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+  assert.deepEqual(buttonsOf("m4m4m4m4"),
+    ["Remember for later", "Draft with your answers", "Draft without the questions", "Context…", ...ends]);
+  drafts("m4m4m4m4", {
+    kind: "answer", why: "Nestor asks for a link", answer: "The 2.0 notes are in the wiki.", questions: [],
+    kept_answers: [{ question: ASKED[0].question, answer: "The 2.0 release" }], sources: [],
+  });
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.deepEqual(buttonsOf("m4m4m4m4"),
+    ["Remember for later", "Draft with your answers", "Draft without the questions", "Undo", "Context…", "Redraft", ...ends]);
+});
+
+atEachWidth("Draft waits, saying why, while every answer is empty, until one is typed or a kept one is cleared", async () => {
+  keeps();
+  await asks([ASKED[1]], [{ ...ASKED[0], answer: "The 2.0 release" }]);
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  const draft = part("m4m4m4m4", "draft");
+  const why = part("m4m4m4m4", "draft-why");
+  assert.ok(!draft.disabled, "an answer kept is one to draft with");
+  // Cleared, it is what a new draft goes without, also once that is saved.
+  const field = replyOf("m4m4m4m4").querySelectorAll("textarea").find((f) => f.getAttribute("data-question") === ASKED[0].question);
+  await type(field, "");
+  assert.ok(!draft.disabled);
+  assert.equal(said(draft), "Draft");
+  await saveEnds();
+  assert.ok(!draft.disabled, "saved, the draft still has it to go without");
+  assert.equal(said(why), "");
+  drafts("m4m4m4m4", { kind: "owner", why: "Waits for your answer", answer: "", questions: ASKED, kept_answers: [], sources: [] });
+  await fire(draft, "click");
+  // Every box empty and nothing changed: only Draft without the questions drafts.
+  assert.ok(draft.disabled);
+  assert.equal(said(why), "Answer a question to draft with it, or draft without the questions.");
+  assert.ok(draft.getAttribute("aria-describedby").split(" ").includes(why.id));
+  assert.ok(!part("m4m4m4m4", "skip").disabled);
+  await fire(part("m4m4m4m4", "note"), "keydown", { key: "Enter" });
+  assert.equal(draftBodies().length, 1, "Enter in the note doesn't get past it");
+  await type(part("m4m4m4m4", "question-0"), "   ");
+  assert.ok(draft.disabled, "spaces are no answer");
+  await type(part("m4m4m4m4", "question-0"), "The 2.1 release");
+  assert.ok(!draft.disabled);
+  assert.equal(said(why), "");
+});
+
+atEachWidth("What a draft went without is said once, in the Used line or in the list under it", async () => {
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  const thread = "the thread couldn't be read: Microsoft Graph said no";
+  const file = "notes.docx: it is labelled Confidential";
+  const answer = { kind: "answer", why: "Nestor asks for a link", answer: "In the wiki.", sources: [] };
+  drafts("m4m4m4m4",
+    { ...answer, left_out: [thread] },
+    { ...answer, used: `Used the message alone. Drafted without ${thread}`, left_out: [thread] },
+    { ...answer, used: `Used the message alone. Drafted without ${thread}`, left_out: [thread, file] });
+  const without = () => part("m4m4m4m4", "sources").querySelectorAll("li").map(words);
+  const times = () => words(part("m4m4m4m4", "sources")).split("couldn't be read").length - 1;
+  // An older agent gives no Used line: the list says it.
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.equal(without().length, 1);
+  assert.equal(times(), 1);
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.deepEqual(without(), []);
+  assert.equal(times(), 1);
+  assert.doesNotMatch(words(part("m4m4m4m4", "sources")), /Drafted without:/, "no heading over an empty list");
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.equal(without().length, 1, "only what the Used line doesn't say");
+  assert.match(without()[0], /notes\.docx/);
+  assert.equal(times(), 1);
+});
+
+atEachWidth("A reply opens at its start with the draft buttons in view, above Your answer", async () => {
+  await asks();
+  await open("m4m4m4m4");
+  const scrolled = [];
+  Element.prototype.scrollIntoView = function scrollIntoView({ block }) { scrolled.push([this.id, block]); };
+  try {
+    await press("m4m4m4m4", ".standin-questions-answer");
+    const opened = [
+      ["standin-compose-m4m4m4m4", "start"],
+      ["standin-compose-m4m4m4m4-draft-row", "nearest"],
+      ["standin-compose-m4m4m4m4-question-0", "nearest"],
+    ];
+    assert.deepEqual(scrolled.splice(0), opened);
+    assert.equal(focused(), part("m4m4m4m4", "question-0"));
+    const order = replyOf("m4m4m4m4").querySelectorAll("*");
+    const at = (name) => order.indexOf(part("m4m4m4m4", name));
+    assert.ok(at("questions") < at("draft") && at("draft") < at("context-toggle") && at("context-toggle") < at("text"));
+    // Resume shows it the same way.
+    await fire(part("m4m4m4m4", "hide"), "click");
+    scrolled.length = 0;
+    await fire(heldOf("m4m4m4m4").querySelector(".standin-compose-resume"), "click");
+    assert.deepEqual(scrolled, opened);
+  } finally {
+    delete Element.prototype.scrollIntoView;
+  }
+});
+
+// ---------- Remember for later, and what drafts may use in Context… (#3799) ----------
+
+const ANSWERED = { ...ASKED[0], answer: "The 2.0 release" };
+/// The agent remembers an answer of m4 as its API does.
+function remembers() {
+  routes["POST /api/standin/queue/m4m4m4m4/remember"] = ({ question, labels, to, topic }) => {
+    const remembered = { at_ms: AT, labels, ...(to === "memory" ? { item: "item1" } : { saved: { topic, knowledge: topic } }) };
+    agentChanges("m4m4m4m4", (e) => ({
+      ...e, kept_answers: e.kept_answers.map((a) => (a.question === question ? { ...a, remembered } : a)),
+    }));
+    return { remembered: agent.log.find((e) => e.id === "m4m4m4m4"), queue: agent.queue };
+  };
+}
+const rememberBodies = () => posts().filter((r) => r.path.endsWith("/remember")).map((r) => r.body);
+/// What m4's card shows of Remember for later, a slot for each question answered.
+const slots = () => cardOf("m4m4m4m4").querySelectorAll(".standin-remember").filter(shows);
+const saidOf = (slot) => slot.querySelector(".standin-remember-said");
+/// Opens Remember for later in `slot`, and gives its panel.
+async function remembering(slot) {
+  const toggle = slot.querySelector(".standin-remember-toggle");
+  assert.ok(shows(toggle));
+  toggle.focus();
+  await fire(toggle, "click");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  const panel = slot.querySelector(".standin-remember-panel");
+  assert.equal(toggle.getAttribute("aria-controls"), panel.id);
+  assert.ok(shows(panel));
+  return panel;
+}
+/// Picks the radio or ticks the box `value` of `panel`.
+async function picks(panel, value) {
+  const inputs = panel.querySelectorAll("input");
+  const input = inputs.find((i) => i.value === value);
+  if (input.type === "radio") for (const other of inputs) if (other.name === input.name) other.checked = false;
+  input.checked = true;
+  await fire(input, "change");
+}
+
+atEachWidth("Remember for later saves an answer as a memory item with the labels picked, only once Save is pressed", async () => {
+  S.standinState.info = {
+    topics: [{ name: "release" }], labels: { labels: ["General", "Unlabeled"] },
+    offer: { knowledge: [{ name: "release", m365_labels: ["Internal", "general"] }] },
+  };
+  keeps();
+  remembers();
+  await asks();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  assert.deepEqual(slots(), [], "a question with no answer offers nothing");
+  await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+  assert.equal(slots().length, 1);
+  const [slot] = slots();
+  assert.equal(slot.parentNode, part("m4m4m4m4", "question-0").parentNode, "it is beside its question");
+  const toggle = slot.querySelector(".standin-remember-toggle");
+  assert.equal(toggle.getAttribute("aria-label"), `Remember for later: ${ASKED[0].question}`);
+  // The labels are those askers may get and the knowledge base's, each once, none ticked.
+  let panel = await remembering(slot);
+  assert.deepEqual(panel.querySelectorAll(".standin-remember-label").map((b) => [b.value, Boolean(b.checked)]),
+    [["General", false], ["Internal", false]]);
+  // Cancel drops the picks, and Escape closes the panel and not the reply.
+  await picks(panel, "General");
+  await fire(panel.querySelector(".standin-remember-cancel"), "click");
+  assert.equal(focused(), toggle);
+  panel = await remembering(slot);
+  assert.ok(!panel.querySelector(".standin-remember-label").checked);
+  await fire(panel.querySelector(".standin-remember-save"), "keydown", { key: "Escape" });
+  assert.ok(!shows(panel));
+  assert.ok(shows(replyOf("m4m4m4m4")));
+  assert.deepEqual(rememberBodies(), [], "nothing is saved until Save");
+  panel = await remembering(slot);
+  await picks(panel, "Internal");
+  await type(panel.querySelector('input[type="text"]'), "Project X, internal");
+  const save = panel.querySelector(".standin-remember-save");
+  save.focus();
+  await fire(save, "click");
+  // The answer just typed is kept with the message first: the agent remembers what it keeps.
+  assert.deepEqual(posts().map((r) => r.path.split("/").at(-1)), ["answers", "remember"]);
+  assert.deepEqual(rememberBodies(), [{ question: ASKED[0].question, labels: ["Internal", "Project X"], to: "memory" }]);
+  const where = `Remembered ${stamp(AT)} as a memory item, with the labels Internal, Project X.`;
+  assert.equal(said(saidOf(slot)), where);
+  assert.ok(!shows(toggle) && !shows(panel));
+  assert.equal(focused(), saidOf(slot));
+  assert.equal(part("m4m4m4m4", "question-0").value, "The 2.0 release");
+  // Changed, the answer can be remembered again; typed back, it is the one remembered.
+  await type(part("m4m4m4m4", "question-0"), "The 2.1 release");
+  assert.ok(shows(toggle));
+  await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+  assert.ok(!shows(toggle));
+  await reload();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.equal(said(saidOf(slots()[0])), where, "a reload still says where it went");
+});
+
+atEachWidth("Remember for later adds an answer to a topic's FAQ, and a refusal keeps what was picked", async () => {
+  S.standinState.info = { topics: [{ name: "design" }, { name: "release" }] };
+  await asks([], [ANSWERED]);
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  const [slot] = slots();
+  const panel = await remembering(slot);
+  const topic = panel.querySelector("select");
+  assert.ok(!shows(topic), "a memory item needs no topic");
+  await picks(panel, "topic");
+  assert.ok(shows(topic));
+  assert.equal(topic.value, "release", "the message's own topic is picked first");
+  const labels = panel.querySelector('input[type="text"]');
+  await type(labels, "Secret");
+  routes["POST /api/standin/queue/m4m4m4m4/remember"] = { refused: { error: "askers may not get Secret", field: "labels" } };
+  await fire(labels, "keydown", { key: "Enter" });
+  assert.equal(said($(`#${labels.id}-error`)), "askers may not get Secret");
+  assert.equal(labels.getAttribute("aria-invalid"), "true");
+  assert.equal(focused(), labels);
+  assert.equal(labels.value, "Secret");
+  assert.ok(panel.querySelectorAll("input").find((i) => i.value === "topic").checked);
+  remembers();
+  await type(labels, "");
+  await fire(panel.querySelector(".standin-remember-save"), "click");
+  assert.deepEqual(rememberBodies().at(-1), { question: ASKED[0].question, labels: [], to: "topic", topic: "release" });
+  assert.equal(said(saidOf(slot)), `Saved ${stamp(AT)} to the topic release as an FAQ entry.`);
+  assert.equal(toasts.at(-1), "Saved to the topic release as an FAQ entry");
+  assert.ok(shows(replyOf("m4m4m4m4")), "the message still waits, its reply as it was");
+});
+
+atEachWidth("An answer the agent couldn't keep isn't remembered, and Remember for later says why", async () => {
+  await asks();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-questions-answer");
+  await type(part("m4m4m4m4", "question-0"), "The 2.0 release");
+  routes["POST /api/standin/queue/m4m4m4m4/answers"] = { refused: { error: "the disk is full" } };
+  const panel = await remembering(slots()[0]);
+  await fire(panel.querySelector(".standin-remember-save"), "click");
+  assert.deepEqual(rememberBodies(), []);
+  assert.ok(shows(panel));
+  assert.equal(said(panel.querySelectorAll(".form-error").find((p) => said(p))), "Couldn't save your answers: the disk is full");
+});
+
+atEachWidth("The reading pane offers Remember for later on a message already done, its panel kept through a refresh", async () => {
+  await asks([], [ANSWERED]);
+  await open("m4m4m4m4");
+  assert.equal(cardOf("m4m4m4m4").querySelector(".standin-answered"), null, "while it waits, the reply has it");
+  agentDone("m4m4m4m4", { ...agent.log.find((e) => e.id === "m4m4m4m4"), waits: false });
+  await refresh();
+  if (!cardOf("m4m4m4m4")) await open("m4m4m4m4");
+  assert.match(words(cardOf("m4m4m4m4").querySelector(".standin-answered")),
+    /^Your answers to its questions Which release does Nestor mean\? Your answer: The 2\.0 release/);
+  const labels = (await remembering(slots()[0])).querySelector('input[type="text"]');
+  await type(labels, "Internal");
+  await refresh();
+  assert.ok(shows(labels));
+  assert.equal(labels.value, "Internal");
+  assert.equal(focused(), labels);
+  remembers();
+  await fire(labels, "keydown", { key: "Enter" });
+  assert.deepEqual(rememberBodies(), [{ question: ASKED[0].question, labels: ["Internal"], to: "memory" }]);
+  assert.equal(said(saidOf(slots()[0])), `Remembered ${stamp(AT)} as a memory item, with the label Internal.`);
+  assert.equal(focused(), saidOf(slots()[0]));
+});
+
+atEachWidth("Context… lists what Settings lets drafts look up, and turns one off for that draft only", async () => {
+  let allowed = [
+    { key: "memory", kind: "memory", label: "Your memory", on: true, default_on: true },
+    { key: "tool:wiki/search", kind: "tool", label: "Tool search of wiki", on: true, default_on: true, why: "its server is paused" },
+  ];
+  routes["GET /api/standin/queue/m4m4m4m4/context"] = () => ({
+    sources: [{ key: "thread", kind: "thread", label: "This thread", on: true, default_on: true, count: 0 }], thread: [], allowed,
+  });
+  const shown = async () => {
+    await open("m4m4m4m4");
+    await press("m4m4m4m4", ".standin-answer");
+    await fire(part("m4m4m4m4", "context-toggle"), "click");
+    return part("m4m4m4m4", "context-body").querySelector(".draft-context-allowed");
+  };
+  const list = await shown();
+  assert.ok(shows(list));
+  assert.deepEqual(list.querySelectorAll("li").map(words), ["Your memory", "Tool search of wiki"]);
+  assert.match(words(list), /Tool search of wiki: its server is paused\./);
+  const memory = list.querySelector('input[data-source="memory"]');
+  assert.ok(memory.checked);
+  memory.focus();
+  memory.checked = false;
+  await fire(memory, "change");
+  assert.equal(focused().getAttribute("data-source"), "memory");
+  assert.ok(!focused().checked);
+  drafts("m4m4m4m4", { kind: "answer", why: "Nestor asks for a link", answer: "In the wiki.", sources: [] });
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.deepEqual(draftBodies(), [{ context: { off: ["memory"] } }]);
+  allowed = [];
+  await reload();
+  assert.match(words(await shown()), /It looks nothing else up: everything in Drafts is off\./);
+});
+
+atEachWidth("The message open is in the address, which a reload, Back or a link opens again", async () => {
+  const past = ["#settings/standin"];
+  sandbox.location = { get hash() { return past.at(-1); } };
+  sandbox.history = {
+    state: null,
+    pushState: (_state, _title, hash) => past.push(hash),
+    replaceState: (_state, _title, hash) => { past[past.length - 1] = hash; },
+  };
+  const follow = vm.runInContext("standinFollow", sandbox);
+  try {
+    await asks();
+    await open("m4m4m4m4");
+    assert.deepEqual(past, ["#settings/standin", "#settings/standin/message/m4m4m4m4"]);
+    // A reload opens it from the address.
+    await reload();
+    await follow(past.at(-1));
+    assert.equal(S.standinState.selected, "m4m4m4m4");
+    assert.ok(shows(cardOf("m4m4m4m4").querySelector(".standin-open-questions")));
+    // The browser's Back closes it.
+    past.pop();
+    await follow(past.at(-1));
+    assert.ok(!reading());
+    assert.equal(past.at(-1), "#settings/standin");
+    // A link to a message no row lists reads it on its own; one that is gone says so.
+    routes["GET /api/standin/log/m9m9m9m9"] = message("m9m9m9m9", 9000, ADELE, { question: "When did we ship 1.0?" });
+    past.push("#settings/standin/message/m9m9m9m9");
+    await follow(past.at(-1));
+    assert.match(said(cardOf("m9m9m9m9")), /When did we ship 1\.0\?/);
+    past.push("#settings/standin/message/gone");
+    await follow(past.at(-1));
+    assert.deepEqual(stray.splice(0), ["GET /api/standin/log/gone", "GET /api/standin/queue/gone"]);
+    assert.equal(said($("#standin-reader-body")), "This message isn't in the stand-in's log or queue any more.");
+    // Elsewhere, the stand-in leaves the address alone.
+    past.push("#settings/github");
+    await follow(past.at(-1));
+    assert.equal(past.at(-1), "#settings/github");
+    assert.deepEqual(posts(), []);
+  } finally {
+    delete sandbox.location;
+    delete sandbox.history;
+  }
 });

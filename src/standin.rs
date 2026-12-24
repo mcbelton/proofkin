@@ -85,6 +85,8 @@ pub mod chats;
 pub mod confidence;
 pub mod conversations;
 pub mod digest;
+mod draft_lookups;
+pub mod draft_sources;
 pub mod drafting;
 pub mod drafts;
 pub mod going_live;
@@ -99,6 +101,7 @@ pub mod places;
 pub mod polls;
 pub mod practice;
 pub mod reactions;
+pub mod remembering;
 mod responding;
 pub mod rule_of_two;
 mod settings;
@@ -112,6 +115,7 @@ pub mod writing;
 
 pub use audience::{Outside, Outsiders};
 pub use conversations::{MAX_AWAY_MESSAGE_CHARS, Told, UNTIL_UNKNOWN};
+pub use draft_sources::DraftSources;
 use judging::DAY_SECS;
 pub use judging::{
     ASK_NOTE, Asker, CLARIFYING, Decision, Judgment, Lacking, MAX_THREAD_CHARS,
@@ -316,6 +320,10 @@ pub struct StandIn {
     /// [`GoLive`] and [`going_live`]).
     #[serde(default, skip_serializing_if = "GoLive::is_unset")]
     pub go_live: GoLive,
+    /// What the drafts of the owner's answers may use besides the thread and the question's
+    /// topic: memory, the knowledge base, MCP tools and skills (see [`draft_sources`]).
+    #[serde(default, skip_serializing_if = "DraftSources::is_unset")]
+    pub draft_sources: DraftSources,
     /// The live places a run of their eval cases sent back to practice, each with why: the
     /// run, its share passed and the cases that failed (see [`going_live::SentBack`]); a
     /// place's goes when it goes live again.
@@ -1018,6 +1026,7 @@ impl StandIn {
             ("escalation", escalation),
             ("limits", self.limits.describe()),
             ("go live", self.go_live.describe()),
+            ("drafts", self.draft_sources.describe()),
             ("agent", self.describe_agent(profile)),
             ("model", model),
             ("retention", self.describe_retention()),

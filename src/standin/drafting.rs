@@ -5,17 +5,25 @@
 //! - Draft asks the stand-in's model, in one call, for the answer the owner sends, in their
 //!   voice, from the question, understood with the messages before and after it in its chat
 //!   or thread (see [`crate::draft_context`]); the knowledge of the question's topic, when it
-//!   has one the stand-in answers from where it was asked, and that topic's MCP tools;
-//!   the owner's earlier answers to like questions (the FAQ entries of the topics it answers
-//!   from there, and the answers sent from the queue in the same chat); and, where that topic
-//!   has Microsoft 365 search sources, what Work IQ finds again for each source's query and
-//!   scope (never for the asker's words, and never for a question with no topic), on the
+//!   has one the stand-in answers from where it was asked, and that topic's skills and MCP
+//!   tools; the owner's earlier answers to like questions (the FAQ entries of the topics it
+//!   answers from there, and the answers sent from the queue in the same chat); where that
+//!   topic has Microsoft 365 search sources, what Work IQ finds again for each source's query
+//!   and scope (never for the asker's words, and never for a question with no topic), on the
 //!   stand-in's Work IQ budget, when its sensitivity labels are ones the stand-in's askers may
-//!   get. Facts come only from the question and that material, never from the thread; when
-//!   someone answered the question after it was asked, or the asker withdrew or changed it,
-//!   the draft says so instead of answering it again. Where people outside the stand-in's
-//!   audience can read the reply, it drafts from the question, its thread and the answers
-//!   sent there only. A note ("shorter") says how the owner wants it.
+//!   get; and what it looks up for the message (#3799, see [`super::draft_lookups`]), where
+//!   the owner's settings let it (see [`StandIn::draft_sources_for`]): the other topics allowed
+//!   there, the knowledge base, the answers they remembered for later (see
+//!   [`super::remembering`]) and the owner's memory, as far as they bear on the message and
+//!   under the same rule for labels, the skills on for drafts, and the MCP tools on for
+//!   drafts, each only when its server says now that it only reads. The model may call those
+//!   tools in the draft's one call, and no other; each it called is named among the sources
+//!   and in the line of what the draft used. Facts come only from the
+//!   question and that material, never from the thread; when someone answered the question
+//!   after it was asked, or the asker withdrew or changed it, the draft says so instead of
+//!   answering it again. Where people outside the stand-in's audience asked or can read the
+//!   reply, it drafts from the question, its thread and the answers sent there only. A note
+//!   ("shorter") says how the owner wants it.
 //! - Redraft rewrites the owner's current text, their edits included, as their note asks, in
 //!   one call, with the question's thread and nothing else.
 //!
@@ -29,13 +37,18 @@
 //! and its reason says the model wrote no reply.
 //!
 //! Before that, when the conversation leaves something only the owner can say (what they did,
-//! decided or know), the draft asks them up to [`MAX_QUESTIONS`] short questions instead of
-//! guessing, each naming the message it comes from, and has no text yet (#3045). The owner's
+//! decided or know) and what it looked up doesn't settle it, the draft asks them up to
+//! [`MAX_QUESTIONS`] short questions instead of guessing, each naming the message it comes
+//! from and what was checked for it, or that nothing was because people outside the audience
+//! asked or can read the answer ([`NOT_CHECKED`]), and has no text yet (#3045). The owner's
 //! answers, sent with the next draft, reach the model in a section of their own, as the
 //! owner's facts, apart from the thread's text, which stays data; the draft cites them as
-//! sources. An empty answer leaves its question open. The questions and answers are kept with
-//! the message (see [`AskedOwner`]) until it is answered or done. Draft a reply anyway asks
-//! nothing.
+//! sources. An empty answer leaves its question open. The questions, with the kind and the
+//! reason of the draft that asked them, and the answers are kept with the message (see
+//! [`AskedOwner`]); once it is answered or done, the open ones are dropped, and the answered
+//! ones stay for the owner to remember, if they choose to (see [`super::remembering`]).
+//! [`save_answers`] keeps answers as the owner types them, without asking the model. Draft a
+//! reply anyway asks nothing.
 //!
 //! The owner's choice (see [`Choice`]) turns off the thread, the topic or its searches, leaves
 //! out single messages, or adds other MCP tools of the topics allowed there; each draft says
@@ -48,7 +61,7 @@
 //! and sends it, with the stand-in's AI label and the line saying they reviewed it (see
 //! [`super::answers::Answer::drafted`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -59,13 +72,17 @@ use serde_json::Value;
 use super::answers::{MAX_ANSWER, Refused};
 use super::away::Failure;
 use super::chats::ChatKind;
+use super::draft_lookups::{self as lookups, Found};
+use super::draft_sources::{Allowed, KNOWLEDGE, MEMORY, OUTSIDE, skill_key, tool_key};
 use super::listening::Place;
 use super::log::{self, AskedOwner, Entry, Posting};
 use super::reactions::Emoji;
 use super::sources::Origin;
 use super::{Asking, ModelUse, StandIn, Topic, cut, invisible, mentions, one_line, owner_name};
-use crate::draft_context::{self, Choice, Context, ThreadRead, search_key, topic_key};
+use crate::draft_context::{self, Choice, Context, Source, ThreadRead, search_key, topic_key};
 use crate::factory::memory::{Memory, Recall, WorkerMemory, may_have};
+use crate::llm::Provider;
+use crate::llm::mcp_calls::McpCalls;
 use crate::mcp::McpServer;
 use crate::profile::Profile;
 use crate::workiq::audit::{CallContext, Purpose};
@@ -89,7 +106,7 @@ const MAX_ONE_EARLIER: usize = 800;
 const MAX_FOUND_CHARS: usize = 4_000;
 /// The rule that takes a message for a question people outside the stand-in's audience asked,
 /// or can read the reply to (see [`super::Judgment::rule`]).
-const RULE_AUDIENCE: u8 = 6;
+pub(super) const RULE_AUDIENCE: u8 = 6;
 /// The rule that takes a message for a question about a never-answer subject.
 const RULE_NEVER: u8 = 5;
 /// What a reason says when topic routing sent the question to a never-answer subject.
@@ -108,6 +125,17 @@ pub const MAX_OWNER_ANSWER: usize = 1_000;
 const MAX_FROM: usize = 200;
 /// What a question asked the owner comes from when the model names no message.
 const FROM_THE_QUESTION: &str = "the question";
+/// What a question asked the owner says where rule 6 kept a draft from looking anything up.
+const NOT_CHECKED: &str = "Not checked: your memory, knowledge, skills and tools, as people \
+                           outside the stand-in's audience asked or can read the answer.";
+/// What tells that a question says so already.
+const SAYS_NOT_CHECKED: &str = "outside the stand-in's audience";
+/// The most characters of what a question says was checked, when the model didn't say it.
+const MAX_CHECKED: usize = 160;
+/// The most characters of a source's title, when it is text rather than a name.
+const MAX_TITLE: usize = 200;
+/// Why a draft goes without a topic's knowledge that bears on the message.
+const NONE_FOR_IT: &str = "none of it is for the question";
 /// Why a draft that asks the owner questions has no text yet, when the model says nothing.
 const WAITS_FOR_ANSWERS: &str = "it turns on what only you can say: answer the questions, then \
                                  draft again";
@@ -201,6 +229,14 @@ pub enum From {
     Microsoft365,
     /// The owner's answer to a question a draft asked them about the message.
     Owner,
+    /// A knowledge base topic that bears on the message.
+    Knowledge,
+    /// An item of the owner's memory, or an answer they remembered for later.
+    Memory,
+    /// A tool of an MCP server the draft called.
+    Tool,
+    /// A skill whose instructions the draft followed.
+    Skill,
 }
 
 /// A source the draft says it used: where it comes from, its title, and what more says which.
@@ -221,6 +257,10 @@ impl DraftSource {
             From::Answer => format!("your answer to {:?}", self.title),
             From::Microsoft365 => format!("the Microsoft 365 search {:?}", self.title),
             From::Owner => format!("your answer to the stand-in's question {:?}", self.title),
+            From::Knowledge => format!("the knowledge base topic {}", self.title),
+            From::Memory => format!("your memory {:?}", self.title),
+            From::Tool => format!("the tool {}", self.title),
+            From::Skill => format!("the skill {}", self.title),
         };
         match &self.detail {
             Some(detail) => format!("{what} ({detail})"),
@@ -239,6 +279,10 @@ impl DraftSource {
             (From::Answer, None) => "an earlier answer".to_owned(),
             (From::Microsoft365, _) => "what the topic's Microsoft 365 search found".to_owned(),
             (From::Owner, _) => "the owner's answer to a question about the message".to_owned(),
+            (From::Knowledge, _) => format!("the knowledge base topic {}", self.title),
+            (From::Memory, _) => "an item of the owner's memory".to_owned(),
+            (From::Tool, _) => format!("the tool {}", self.title),
+            (From::Skill, _) => format!("the skill {}", self.title),
         }
     }
 }
@@ -265,7 +309,8 @@ pub struct Drafted {
     /// The owner's answers to the questions drafts asked them, kept with the message: the
     /// draft took them as the owner's own facts.
     pub kept_answers: Vec<AskedOwner>,
-    /// The sources it says it used, in the order offered; none for a redraft.
+    /// The sources it says it used, in the order offered, then the skills it was given; none
+    /// for a redraft.
     pub sources: Vec<DraftSource>,
     /// Whether it rewrote the owner's text as their note asks.
     pub redraft: bool,
@@ -458,36 +503,75 @@ impl Request {
     /// for more than [`MAX_KEPT_QUESTIONS`] answers, an empty question or one longer than
     /// [`MAX_QUESTION`] characters, and an answer longer than [`MAX_OWNER_ANSWER`].
     pub fn answering(mut self, answers: Vec<Answering>) -> Result<Self> {
-        if answers.len() > MAX_KEPT_QUESTIONS {
-            return Err(Refused::error(
-                "answers",
-                format!("give at most {MAX_KEPT_QUESTIONS} answers"),
-            ));
-        }
-        for given in &answers {
-            let question = one_line(&given.question);
-            if question.is_empty() {
-                return Err(Refused::error(
-                    "answers",
-                    "each answer names the question it answers",
-                ));
-            }
-            if question.chars().count() > MAX_QUESTION {
-                return Err(Refused::error(
-                    "answers",
-                    format!("a question is at most {MAX_QUESTION} characters"),
-                ));
-            }
-            if given.answer.trim().chars().count() > MAX_OWNER_ANSWER {
-                return Err(Refused::error(
-                    "answers",
-                    format!("answer each question in at most {MAX_OWNER_ANSWER} characters"),
-                ));
-            }
-        }
+        check_answers(&answers)?;
         self.answers = answers;
         Ok(self)
     }
+}
+
+/// Refuses, naming the field `answers`, what [`Request::answering`] refuses.
+fn check_answers(answers: &[Answering]) -> Result<()> {
+    if answers.len() > MAX_KEPT_QUESTIONS {
+        return Err(Refused::error(
+            "answers",
+            format!("give at most {MAX_KEPT_QUESTIONS} answers"),
+        ));
+    }
+    for given in answers {
+        let question = one_line(&given.question);
+        if question.is_empty() {
+            return Err(Refused::error(
+                "answers",
+                "each answer names the question it answers",
+            ));
+        }
+        if question.chars().count() > MAX_QUESTION {
+            return Err(Refused::error(
+                "answers",
+                format!("a question is at most {MAX_QUESTION} characters"),
+            ));
+        }
+        if given.answer.trim().chars().count() > MAX_OWNER_ANSWER {
+            return Err(Refused::error(
+                "answers",
+                format!("answer each question in at most {MAX_OWNER_ANSWER} characters"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the owner's `answers` to the questions drafts asked them about the question `id`
+/// waiting in `profile`'s queue at `now`, as they typed them so far, without asking the model:
+/// the next draft uses them as if it were given them. An empty answer opens its question
+/// again, and is left out for a question the message no longer has; the questions not named
+/// stay as they are. Refused, naming the field, for a question that doesn't wait (`id`), and
+/// for what [`Request::answering`] refuses (`answers`). Returns the entry as changed.
+pub fn save_answers(profile: &Profile, id: &str, answers: &[Answering], now: u64) -> Result<Entry> {
+    let waiting =
+        || log::waiting(profile, id, now).map_err(|e| Refused::error("id", format!("{e:#}")));
+    let entry = waiting()?;
+    check_answers(answers)?;
+    log::keep_asked(profile, &entry.id, |entry| {
+        let asked = &entry.asked_owner;
+        if entry.done.is_some() {
+            return asked.clone();
+        }
+        let known = |given: &Answering| {
+            let question = log::redacted(&given.question);
+            asked
+                .iter()
+                .any(|asked| same_question(&asked.question, &question))
+        };
+        let answers: Vec<Answering> = answers
+            .iter()
+            .filter(|given| !given.answer.trim().is_empty() || known(given))
+            .cloned()
+            .collect();
+        kept_with(with_answers(asked, &answers), Vec::new())
+    })?;
+    // Answered or done while this was saved: nothing was kept, and it says so.
+    waiting()
 }
 
 /// The draft of the answer to the question `id` waiting in `profile`'s queue at `now`, as
@@ -620,6 +704,12 @@ pub async fn context(profile: &Profile, request: &Request, reach: &dyn Reach) ->
     context
 }
 
+/// What the owner's settings let the draft `request` asks for use besides what [`context`]
+/// lists (see [`StandIn::draft_sources_for`]).
+pub fn allowed(profile: &Profile, request: &Request) -> Allowed {
+    request.standin.draft_sources_for(profile, &request.entry)
+}
+
 /// The draft `request` asks for, with `asking` and `reach` (see [`draft`]).
 pub async fn draft_requested(
     profile: &Profile,
@@ -638,7 +728,7 @@ pub async fn draft_requested(
     } = request;
     let owner = owner_name(profile);
     let given = with_answers(&entry.asked_owner, &answers);
-    let (prompt, gathered) = match (&text, &note) {
+    let (prompt, mut gathered) = match (&text, &note) {
         (Some(text), Some(note)) => {
             let read = read(reach, &entry, &choice).await;
             let context = Context::of_thread(read, None, &BTreeMap::new(), &choice);
@@ -651,13 +741,16 @@ pub async fn draft_requested(
         }
         _ => {
             let mut gathered = gather(profile, &standin, &entry, &choice, reach).await;
+            if asking.provider == Provider::Codex {
+                gathered.without_tools();
+            }
             // The owner's answers come after the material, so its numbers stay as they were.
             gathered.items.extend(given.iter().filter_map(|asked| {
                 let answer = asked.answer.as_deref()?;
                 Some(Item {
                     source: DraftSource {
                         from: From::Owner,
-                        title: asked.question.clone(),
+                        title: bare_question(&asked.question).to_owned(),
                         detail: None,
                     },
                     body: cut(answer.trim(), MAX_OWNER_ANSWER),
@@ -684,8 +777,16 @@ pub async fn draft_requested(
     };
     let mut used = ModelUse::default();
     let failed = |why: String| anyhow::Error::new(DraftFailed(why));
+    let calls = McpCalls::default();
     let output = asking
-        .run(DRAFTING, prompt, gathered.mcp, &[], &mut used)
+        .run_noting(
+            DRAFTING,
+            prompt,
+            gathered.mcp.clone(),
+            &[],
+            &mut used,
+            &calls,
+        )
         .await
         .map_err(failed)?;
     let written: Written =
@@ -694,24 +795,35 @@ pub async fn draft_requested(
                 "{DRAFTING}: the model's answer isn't the JSON asked for"
             ))
         })?;
+    let tools = gathered.called(&calls);
     // A redraft rewrites the owner's text, so it is written too, and asks nothing.
     let written_only = asked_written || text.is_some();
-    let new = if written_only {
+    let mut new = if written_only {
         Vec::new()
     } else {
-        questions_of(&written.questions, &given)
+        questions_of(&written.questions, &given, &gathered)
     };
     let suggested = if new.is_empty() {
         suggested(&written, written_only).map_err(|why| failed(format!("{DRAFTING}: {why}")))?
     } else {
         asking_first(&written)
     };
-    let asked = kept_with(given, new);
-    let sources = cited(&written.sources, gathered.items);
-    log::add_model_use(profile, &entry.id, &used)?;
-    if asked != entry.asked_owner {
-        log::keep_asked(profile, &entry.id, &asked)?;
+    for asked in &mut new {
+        asked.kind = Some(suggested.kind);
+        asked.why = Some(suggested.why.clone());
     }
+    let mut sources = cited(&written.sources, gathered.items);
+    sources.extend(tools);
+    sources.extend(gathered.skills.into_iter().map(|name| DraftSource {
+        from: From::Skill,
+        title: name,
+        detail: None,
+    }));
+    log::add_model_use(profile, &entry.id, &used)?;
+    let kept = log::keep_asked(profile, &entry.id, |now| {
+        kept_since(&entry.asked_owner, &now.asked_owner, given, new)
+    })?;
+    let asked = kept.asked_owner;
     let (kept_answers, questions) = asked.into_iter().partition(|asked| asked.answer.is_some());
     Ok(Drafted {
         id: entry.id,
@@ -827,9 +939,19 @@ fn suggested(written: &Written, asked_written: bool) -> Result<Suggested, String
     })
 }
 
-/// Whether the questions `a` and `b` are the same, on one line, in any case.
-fn same_question(a: &str, b: &str) -> bool {
-    one_line(a).eq_ignore_ascii_case(&one_line(b))
+/// Whether the questions `a` and `b` are the same, on one line, in any case, whatever each says
+/// was checked for it: two drafts of one message can check different things.
+pub(super) fn same_question(a: &str, b: &str) -> bool {
+    let (a, b) = (one_line(a), one_line(b));
+    bare_question(&a).eq_ignore_ascii_case(bare_question(&b))
+}
+
+/// The question `asked` the owner without what a draft said it checked for it (`Checked: …`,
+/// or [`NOT_CHECKED`]), which says nothing of the answer: as it is kept for later.
+pub(super) fn bare_question(asked: &str) -> &str {
+    let ends = [" Checked: ", " Not checked: "];
+    let end = ends.iter().filter_map(|said| asked.find(said)).min();
+    end.map_or(asked, |end| asked[..end].trim_end())
 }
 
 /// The question `asked` as a list line, with the message it comes from when it names one (a
@@ -848,7 +970,7 @@ fn asked_line(asked: &AskedOwner) -> String {
 fn with_answers(kept: &[AskedOwner], answers: &[Answering]) -> Vec<AskedOwner> {
     let mut asked = kept.to_vec();
     for given in answers {
-        let question = cut(&one_line(&given.question), MAX_QUESTION);
+        let question = cut(&one_line(&log::redacted(&given.question)), MAX_QUESTION);
         let answer = Some(given.answer.trim())
             .filter(|answer| !answer.is_empty())
             .map(|answer| cut(answer, MAX_OWNER_ANSWER));
@@ -861,6 +983,9 @@ fn with_answers(kept: &[AskedOwner], answers: &[Answering]) -> Vec<AskedOwner> {
                 question,
                 from: String::new(),
                 answer,
+                kind: None,
+                why: None,
+                remembered: None,
             }),
         }
     }
@@ -870,8 +995,16 @@ fn with_answers(kept: &[AskedOwner], answers: &[Answering]) -> Vec<AskedOwner> {
 /// The questions for the owner the model's `questions` give (objects with `question` and
 /// `from`, or plain text), at most [`MAX_QUESTIONS`], each on one line and once, leaving out
 /// those the owner answered in `asked`; a question that names no message comes from the
-/// question.
-fn questions_of(questions: &Value, asked: &[AskedOwner]) -> Vec<AskedOwner> {
+/// question. Each says what was checked, as `gathered` has it when the model left it out, or,
+/// where people outside the audience kept the draft from looking anything up, that nothing
+/// was (see [`NOT_CHECKED`]).
+fn questions_of(questions: &Value, asked: &[AskedOwner], gathered: &Gathered) -> Vec<AskedOwner> {
+    let (checked, says) = if gathered.outside {
+        (NOT_CHECKED.to_owned(), SAYS_NOT_CHECKED)
+    } else {
+        let checked = format!("Checked: {}.", gathered.checked.join(", "));
+        (cut(&checked, MAX_CHECKED), " Checked: ")
+    };
     let mut found: Vec<AskedOwner> = Vec::new();
     for given in questions.as_array().into_iter().flatten() {
         let (question, from) = match given {
@@ -882,9 +1015,14 @@ fn questions_of(questions: &Value, asked: &[AskedOwner]) -> Vec<AskedOwner> {
             ),
             _ => continue,
         };
-        let question = cut(&one_line(&cleaned(question)), MAX_QUESTION);
+        // Redacted as the log keeps it, so the owner's answer names the question kept.
+        let mut question = cut(&one_line(&log::redacted(&cleaned(question))), MAX_QUESTION);
         if question.is_empty() {
             continue;
+        }
+        if !question.contains(says) {
+            let room = MAX_QUESTION - checked.chars().count() - 2;
+            question = format!("{} {checked}", cut(&question, room));
         }
         let answered = asked
             .iter()
@@ -905,6 +1043,9 @@ fn questions_of(questions: &Value, asked: &[AskedOwner]) -> Vec<AskedOwner> {
             question,
             from,
             answer: None,
+            kind: None,
+            why: None,
+            remembered: None,
         });
         if found.len() == MAX_QUESTIONS {
             break;
@@ -946,6 +1087,37 @@ fn kept_with(given: Vec<AskedOwner>, new: Vec<AskedOwner>) -> Vec<AskedOwner> {
     let over = kept.len().saturating_sub(MAX_KEPT_QUESTIONS);
     kept.drain(..over);
     kept
+}
+
+/// The questions a message keeps after a draft (see [`kept_with`]) that took a while: `before`
+/// are those it had when the draft began, and `now` those it has. An answer the owner saved,
+/// changed or emptied meanwhile stays as they left it, over the draft's `given`, and answers
+/// the draft's `new` question it is the same as.
+fn kept_since(
+    before: &[AskedOwner],
+    now: &[AskedOwner],
+    mut given: Vec<AskedOwner>,
+    mut new: Vec<AskedOwner>,
+) -> Vec<AskedOwner> {
+    let find = |asked: &[AskedOwner], question: &str| {
+        asked
+            .iter()
+            .position(|asked| same_question(&asked.question, question))
+    };
+    for saved in now {
+        let was = find(before, &saved.question).and_then(|at| before[at].answer.as_deref());
+        if was == saved.answer.as_deref() {
+            continue;
+        }
+        match find(&given, &saved.question) {
+            Some(at) => given[at].answer = saved.answer.clone(),
+            None => given.push(saved.clone()),
+        }
+        if saved.answer.is_some() {
+            new.retain(|asked| !same_question(&asked.question, &saved.question));
+        }
+    }
+    kept_with(given, new)
 }
 
 /// The sources of `items` that `numbers` (from 1, as numbers or text) name, each once, in the
@@ -1002,8 +1174,8 @@ struct Item {
 }
 
 /// What a draft gets besides the question: what it reads and goes without, and why (see
-/// [`Context`]), the topic's knowledge recalled for it, the rest of the material, the
-/// Microsoft 365 searches it ran, and the MCP servers of the tools it may use.
+/// [`Context`]), the knowledge recalled for it, the rest of the material, the Microsoft 365
+/// searches it ran, and the MCP servers of the tools it may use.
 #[derive(Default)]
 struct Gathered {
     context: Context,
@@ -1011,6 +1183,112 @@ struct Gathered {
     items: Vec<Item>,
     searched: Vec<String>,
     mcp: BTreeMap<String, McpServer>,
+    /// The names of the skills it follows, and their instructions.
+    skills: Vec<String>,
+    instructions: String,
+    /// What was looked up for the message, whatever it found, as a question for the owner
+    /// names it, like `your memory`.
+    checked: Vec<String>,
+    /// Whether people outside the audience asked or can read the answer (rule 6), so nothing
+    /// was looked up.
+    outside: bool,
+}
+
+impl Gathered {
+    /// Adds `item`, used under `key` and named `label` in the line of what the draft used.
+    fn add(&mut self, key: String, kind: draft_context::Kind, label: String, item: Item) {
+        self.used(key, kind, label);
+        self.items.push(item);
+    }
+
+    /// Names what the draft uses under `key` as `label` in the line of what it used.
+    fn used(&mut self, key: String, kind: draft_context::Kind, label: String) {
+        self.context.sources.push(Source {
+            key,
+            kind,
+            label,
+            on: true,
+            default_on: true,
+            why: None,
+        });
+    }
+
+    /// Offers the model the MCP tools `on` for drafts besides those it has, only those that
+    /// only read as their servers list them now (see [`super::setup::only_reading`]); the
+    /// draft goes without the rest, saying why.
+    async fn offer(&mut self, profile: &Profile, mut on: BTreeMap<String, McpServer>) {
+        for (name, server) in &mut on {
+            if let Some(has) = self.mcp.get(name) {
+                server.tools.retain(|tool| !has.tools.contains(tool));
+            }
+        }
+        // A server with no tools named would offer all of its tools.
+        on.retain(|_, server| !server.tools.is_empty());
+        if on.is_empty() {
+            return;
+        }
+        let (kept, left_out) = super::setup::only_reading(profile, on).await;
+        self.context.without.extend(left_out);
+        for (name, server) in kept {
+            match self.mcp.get_mut(&name) {
+                Some(has) => has.tools.extend(server.tools),
+                None => {
+                    self.mcp.insert(name, server);
+                }
+            }
+        }
+    }
+
+    /// Drafts with no MCP tool, saying so: Codex, which refuses a task with MCP servers, would
+    /// fail each draft while one is on.
+    fn without_tools(&mut self) {
+        let why = "the stand-in's model runs on Codex, which can't use MCP servers here";
+        for (name, server) in std::mem::take(&mut self.mcp) {
+            let line = format!("the tools of {name} ({}): {why}", server.tools.join(", "));
+            self.context.went_without(&format!("mcp:{name}"), why, line);
+        }
+    }
+
+    /// The tools the model called, as `calls` has them: each is named in the line of what the
+    /// draft used, or of what it went without when its call failed. Those it used are its
+    /// sources, and count as checked.
+    fn called(&mut self, calls: &McpCalls) -> Vec<DraftSource> {
+        let kind = draft_context::Kind::Tool;
+        let called = calls.of(&self.mcp);
+        for (server, tool) in &called.failed {
+            let line = format!("the tool {tool} of {server}: its call failed");
+            self.context.without.push(line);
+        }
+        if called.unnamed {
+            let label = "An MCP tool the model's provider didn't name".to_owned();
+            self.used("tool:".to_owned(), kind, label);
+        }
+        let mut sources = Vec::new();
+        for (server, tool) in called.used {
+            let title = format!("{tool} of {server}");
+            self.used(tool_key(&server, &tool), kind, format!("Tool {title}"));
+            self.checked.push(format!("the tool {title}"));
+            sources.push(DraftSource {
+                from: From::Tool,
+                title,
+                detail: None,
+            });
+        }
+        sources
+    }
+}
+
+/// The body of the material that is the knowledge base topics `names`, recalled in front of
+/// the prompt.
+fn recalled(names: &[String]) -> String {
+    let headed: Vec<String> = names
+        .iter()
+        .map(|name| format!("\"Knowledge: {name}\""))
+        .collect();
+    format!(
+        "The knowledge above headed {}, recalled for the question.",
+        headed.join(", ")
+    )
 }
 
 /// Where `standin` answers the question of `entry` (see [`Place`]): its watched channel, its
@@ -1045,31 +1323,40 @@ fn placed<'a>(
     let outside = entry.rule == RULE_AUDIENCE;
     let labels = standin.labels();
     let place = place_of(standin, entry);
-    let allowed: Vec<&Topic> = if outside {
-        without.push(
-            "the topics' knowledge, their FAQ entries and Microsoft 365: people outside the \
-             stand-in's audience asked the question or can read the answer"
-                .to_owned(),
-        );
-        Vec::new()
-    } else {
-        standin
-            .topics_in(&place)
-            .into_iter()
-            .filter(|topic| topic.not_allowed(kb, &labels).is_none())
-            .collect()
-    };
+    let mut allowed: Vec<&Topic> = Vec::new();
     let named = entry
         .topic
         .clone()
         .or_else(|| entry.draft.as_ref().map(|draft| draft.topic.clone()));
+    let mut told = false;
+    if outside {
+        without.push(format!(
+            "your memory, your knowledge base, the topics' knowledge and skills, their FAQ \
+             entries, your MCP tools and Microsoft 365: {OUTSIDE}"
+        ));
+    } else {
+        let asked = lookups::telling(&entry.question);
+        for topic in standin.topics_in(&place) {
+            let Some(why) = topic.not_allowed(kb, &labels) else {
+                allowed.push(topic);
+                continue;
+            };
+            let own = named
+                .as_deref()
+                .is_some_and(|name| topic.name.eq_ignore_ascii_case(name));
+            told |= own;
+            if own || lookups::topic_shares(&asked, topic, kb) > 0 {
+                without.push(format!("the topic {}: {}", topic.name, why.describe()));
+            }
+        }
+    }
     let topic = named.as_deref().and_then(|name| {
         allowed
             .iter()
             .find(|topic| topic.name.eq_ignore_ascii_case(name))
             .copied()
     });
-    if let (Some(name), None, false) = (&named, topic, outside) {
+    if let (Some(name), None, false) = (&named, topic, outside || told) {
         without.push(format!(
             "the topic {name}: the stand-in doesn't answer from it where the question was asked"
         ));
@@ -1175,42 +1462,85 @@ async fn gather(
         mcp,
         ..Gathered::default()
     };
+    gathered.outside = entry.rule == RULE_AUDIENCE;
     let labels = standin.labels();
     let topic = placed.topic;
-    if let Some(topic) = topic.filter(|t| gathered.context.is_on(&topic_key(&t.name))) {
-        let memory = Memory {
-            context: topic.knowledge.clone(),
-            ..Memory::default()
-        };
-        let recall = WorkerMemory::new(&profile.name, profile.knowledge(), memory)
-            .recall(&entry.question, |marked| may_have(&labels, marked));
-        if recall.knowledge.is_empty() {
-            let why = "none of it is for the question";
-            gathered.context.went_without(
-                &topic_key(&topic.name),
-                why,
-                format!("the topic {}'s knowledge: {why}", topic.name),
-            );
-        } else {
-            gathered.items.push(Item {
-                source: DraftSource {
-                    from: From::Topic,
-                    title: topic.name.clone(),
-                    detail: None,
-                },
-                body: "The knowledge above, recalled for the question.".to_owned(),
-            });
-            gathered.recall = Some(recall);
-        }
-    }
-    // A topic the owner turned off gives no FAQ entry either.
+    let allowed = standin.draft_sources_for(profile, entry);
+    let asked = lookups::telling(&entry.question);
+    // A topic the owner turned off gives no knowledge, FAQ entry or skill.
     let kept: Vec<&Topic> = placed
         .allowed
         .iter()
         .copied()
         .filter(|topic| choice.is_on(&topic_key(&topic.name), true))
         .collect();
+    let routed = topic.filter(|t| gathered.context.is_on(&topic_key(&t.name)));
+    let others = kept
+        .iter()
+        .copied()
+        .filter(|other| topic.is_none_or(|topic| topic.name != other.name));
+    let others = lookups::topics(&asked, others, &kb);
+    let base = if allowed.knowledge && choice.is_on(KNOWLEDGE, true) {
+        // The knowledge of a topic is read only through it, so what the place didn't pick, or
+        // the owner turned off, stays out.
+        let of_topics = standin
+            .topics
+            .iter()
+            .flat_map(|topic| &topic.knowledge)
+            .map(|name| name.to_lowercase())
+            .collect();
+        gathered.checked.push("your knowledge base".to_owned());
+        lookups::knowledge(&asked, &kb, &of_topics, &labels)
+    } else {
+        Found::default()
+    };
+    let mut context: Vec<String> = Vec::new();
+    for name in routed
+        .iter()
+        .chain(&others)
+        .flat_map(|topic| &topic.knowledge)
+        .chain(&base.found)
+    {
+        if !context.contains(name) {
+            context.push(name.clone());
+        }
+    }
+    let memory = Memory {
+        context,
+        ..Memory::default()
+    };
+    let recall = WorkerMemory::new(&profile.name, profile.knowledge(), memory)
+        .recall(&entry.question, |marked| may_have(&labels, marked));
+    let given: BTreeSet<&str> = recall.topics.iter().map(String::as_str).collect();
+    // The knowledge base topics named among the sources so far: each is named once.
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
+    let mut given_of = |knowledge: &'_ [String]| -> Vec<String> {
+        knowledge
+            .iter()
+            .filter_map(|name| given.get(name.as_str()).copied())
+            .filter(|name| listed.insert(name))
+            .map(str::to_owned)
+            .collect()
+    };
+    if let Some(topic) = routed {
+        let names = given_of(&topic.knowledge);
+        if names.is_empty() {
+            gathered.context.went_without(
+                &topic_key(&topic.name),
+                NONE_FOR_IT,
+                format!("the topic {}'s knowledge: {NONE_FOR_IT}", topic.name),
+            );
+        } else {
+            gathered.items.push(topic_item(topic, &names));
+        }
+    }
+    if !kept.is_empty() {
+        let names: Vec<&str> = kept.iter().map(|topic| topic.name.as_str()).collect();
+        let checked = format!("the knowledge of your topics ({})", names.join(", "));
+        gathered.checked.push(checked);
+    }
     gathered.items.extend(earlier(profile, entry, &kept, &kb));
+    gathered.checked.push("your earlier answers".to_owned());
     // Microsoft 365 is searched only for the question's own topic, with the queries and the
     // scopes of that topic's search sources the owner keeps on: never for the asker's words,
     // nor without a topic.
@@ -1232,14 +1562,19 @@ async fn gather(
             None => format!("the topic {name}'s search {query:?}"),
         });
         match reach.search(&query, from.as_deref()).await {
-            Ok(found) if may_have(&labels, &found.labels) => gathered.items.push(Item {
-                source: DraftSource {
-                    from: From::Microsoft365,
-                    title: query,
-                    detail: from,
-                },
-                body: crate::boundary::wrap("Microsoft 365", &found.text),
-            }),
+            Ok(found) if may_have(&labels, &found.labels) => {
+                gathered
+                    .checked
+                    .push(format!("Microsoft 365 for {query:?}"));
+                gathered.items.push(Item {
+                    source: DraftSource {
+                        from: From::Microsoft365,
+                        title: query,
+                        detail: from,
+                    },
+                    body: crate::boundary::wrap("Microsoft 365", &found.text),
+                });
+            }
             Ok(_) => {
                 let why = "what it found has sensitivity labels the stand-in's askers may not get";
                 let line = format!("Microsoft 365: {why}");
@@ -1251,7 +1586,128 @@ async fn gather(
             }
         }
     }
+    // What was looked up besides comes last, so the numbers of the rest stay as they were.
+    for other in others {
+        let names = given_of(&other.knowledge);
+        if !names.is_empty() {
+            let label = format!("Topic {}", other.name);
+            let item = topic_item(other, &names);
+            let kind = draft_context::Kind::Topic;
+            gathered.add(topic_key(&other.name), kind, label, item);
+        } else if !other.knowledge.iter().any(|n| given.contains(n.as_str())) {
+            let line = format!("the topic {}'s knowledge: {NONE_FOR_IT}", other.name);
+            gathered.context.without.push(line);
+        }
+    }
+    for name in &base.found {
+        if !given.contains(name.as_str()) {
+            gathered.context.without.push(format!(
+                "the knowledge base topic {name}: other knowledge is more about the question"
+            ));
+            continue;
+        }
+        let item = Item {
+            source: DraftSource {
+                from: From::Knowledge,
+                title: name.clone(),
+                detail: None,
+            },
+            body: recalled(std::slice::from_ref(name)),
+        };
+        let label = format!("Knowledge base topic {name}");
+        let kind = draft_context::Kind::Knowledge;
+        gathered.add(format!("{KNOWLEDGE}:{name}"), kind, label, item);
+    }
+    gathered.context.without.extend(base.left_out);
+    if allowed.memory && choice.is_on(MEMORY, true) {
+        // What the owner remembered for later comes first: they chose to have it used again.
+        let answers = lookups::answers(profile, &asked, &labels, &entry.id);
+        for one in answers.found {
+            let label = format!("Memory {}", lookups::named(&one.question));
+            let when = log::time(one.at);
+            let said = format!(
+                "Question: {}\nAnswer: {}\nRemembered: {when}",
+                one_line(&one.question),
+                one.answer.trim()
+            );
+            let item = Item {
+                source: DraftSource {
+                    from: From::Memory,
+                    title: cut(&one_line(&one.question), MAX_TITLE),
+                    detail: Some(format!("you remembered it {when}")),
+                },
+                body: crate::boundary::wrap("remembered answer", &said),
+            };
+            let key = format!("{MEMORY}:standin/{}", one.id);
+            gathered.add(key, draft_context::Kind::Memory, label, item);
+        }
+        gathered.context.without.extend(answers.left_out);
+        let remembered = lookups::memory(profile, &asked, &labels).await;
+        gathered.checked.push("your memory".to_owned());
+        for one in remembered.found {
+            let label = format!("Memory {}", lookups::named(&one.text));
+            let item = Item {
+                source: DraftSource {
+                    from: From::Memory,
+                    title: cut(&one.text, MAX_TITLE),
+                    detail: Some(format!("the chat {:?}", cut(&one.chat, MAX_TITLE))),
+                },
+                body: crate::boundary::wrap("memory", &one.said),
+            };
+            gathered.add(one.key, draft_context::Kind::Memory, label, item);
+        }
+        gathered.context.without.extend(remembered.left_out);
+    }
+    let mut names: Vec<String> = Vec::new();
+    let topics_own = routed.iter().flat_map(|topic| &topic.skills);
+    for name in topics_own.chain(&allowed.skills) {
+        if choice.is_on(&skill_key(name), true) && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let (instructions, skills) = lookups::skills(&profile.skills(), &names);
+    for name in &skills.found {
+        let kind = draft_context::Kind::Skill;
+        gathered.used(skill_key(name), kind, format!("Skill {name}"));
+    }
+    gathered.context.without.extend(skills.left_out);
+    gathered.skills = skills.found;
+    gathered.instructions = instructions;
+    if !gathered.outside {
+        for source in &allowed.sources {
+            if let (draft_context::Kind::Tool, Some(why)) = (source.kind, &source.why)
+                && choice.is_on(&source.key, true)
+            {
+                let tool = source.label.strip_prefix("Tool ").unwrap_or(&source.label);
+                let line = format!("the tool {tool}: {why}");
+                gathered.context.without.push(line);
+            }
+        }
+    }
+    let mut on = allowed.mcp;
+    for (name, server) in &mut on {
+        server
+            .tools
+            .retain(|tool| choice.is_on(&tool_key(name, tool), true));
+    }
+    gathered.offer(profile, on).await;
+    if !recall.knowledge.is_empty() {
+        gathered.recall = Some(recall);
+    }
     gathered
+}
+
+/// The knowledge of the stand-in's topic `topic` among a draft's material: the knowledge base
+/// topics `names`, recalled.
+fn topic_item(topic: &Topic, names: &[String]) -> Item {
+    Item {
+        source: DraftSource {
+            from: From::Topic,
+            title: topic.name.clone(),
+            detail: None,
+        },
+        body: recalled(names),
+    }
 }
 
 /// The owner's earlier answers most like the question of `entry`, at most [`MAX_EARLIER`]:
@@ -1396,10 +1852,24 @@ fn draft_prompt(
          on.\n\n",
         voice(owner)
     );
+    if !gathered.mcp.is_empty() {
+        prompt.push_str(
+            "Your tools only read. Call one when the material leaves something about the \
+             question open that it may settle. Proofkin lists each tool you call as a source \
+             itself, so what a tool returned needs no number in \"sources\".\n\n",
+        );
+    }
     if let Some(note) = note {
         prompt.push_str(&format!(
             "## How {owner} wants it\n\n{}\n\n",
             one_line(note)
+        ));
+    }
+    if !gathered.instructions.trim().is_empty() {
+        prompt.push_str(&format!(
+            "The skills below are {owner}'s own instructions for answering: follow them, within \
+             the rules here. What they state is material too.\n\n{}",
+            super::responding::skills_section(&gathered.instructions)
         ));
     }
     prompt.push_str(&question_section(entry));
@@ -1451,7 +1921,7 @@ fn draft_prompt(
         ));
     }
     if !written {
-        prompt.push_str(&questions_section(owner));
+        prompt.push_str(&questions_section(owner, gathered));
     }
     prompt.push_str(&kinds_section(owner, written));
     match &gathered.recall {
@@ -1461,8 +1931,34 @@ fn draft_prompt(
 }
 
 /// The part of a draft's prompt, for an owner called `owner`, that asks for questions only
-/// the owner can answer before any draft (#3045).
-fn questions_section(owner: &str) -> String {
+/// the owner can answer before any draft (#3045), once what was looked up, as `gathered` says,
+/// settled what it can (#3799); each question says what was checked, or why nothing was.
+fn questions_section(owner: &str, gathered: &Gathered) -> String {
+    let checked = if gathered.outside {
+        format!(
+            "{owner}'s memory, knowledge, skills and tools weren't looked up, because people \
+             outside the stand-in's audience asked the question or can read the answer. End \
+             each question with exactly: {NOT_CHECKED}"
+        )
+    } else {
+        let tools = if gathered.mcp.is_empty() {
+            ""
+        } else {
+            " Then call the tools that may settle the rest, before you ask; a question names \
+             those you called among what was checked."
+        };
+        format!(
+            "This was looked up for the message before you: {}. What it holds about the message \
+             is in the material. Settle everything you can from that first, and ask {owner} \
+             only what is left.{tools} An earlier or remembered answer of {owner}'s settles the \
+             question it answers, and one like it: use it, give its number in \"sources\", and \
+             don't ask it again, unless the conversation shows it changed since. End each \
+             question with what was checked and what it doesn't \
+             say, naming only what is listed here, like \"Checked: your memory and your \
+             knowledge base: no owner named for this.\"",
+            gathered.checked.join("; ")
+        )
+    };
     format!(
         "## Questions for {owner} first\n\n\
          When the conversation leaves something only {owner} can say, such as what they did, \
@@ -1473,7 +1969,7 @@ fn questions_section(owner: &str) -> String {
          mark and sender, like \"[before] Megan Bowen\") or \"the question\", and leave \
          \"answer\" empty. {owner} answers them, and you draft again with their answers. Don't \
          ask what {owner}'s answers or the material already say; when nothing needs asking, \
-         give \"questions\": [].\n\n"
+         give \"questions\": [].\n\n{checked}\n\n"
     )
 }
 
@@ -1557,8 +2053,9 @@ mod tests {
 
     use super::*;
     use crate::draft_context::{Message, When};
-    use crate::llm::{Executor, LlmTask, Provider, Ran, TaskContext};
+    use crate::llm::{Executor, LlmTask, Ran, TaskContext};
     use crate::standin::answers::tests::{CHAT, MESSAGE, NOW, alice};
+    use crate::standin::tests::strings;
     use crate::standin::{Asker, Decision, INSTRUCTIONS, Judgment, MODEL_TIMEOUT, Question, Reply};
 
     const QUESTION: &str = "Who approves the payments release?";
@@ -1631,9 +2128,11 @@ mod tests {
     }
 
     /// The stand-in's model: it answers `output` in a fenced JSON block, or fails without one,
-    /// recording each prompt.
+    /// recording each prompt. With `unless`, it answers `output` only to a prompt that holds
+    /// its text, and its value to any other.
     struct FakeModel {
         output: Option<Value>,
+        unless: Option<(&'static str, Value)>,
         prompts: Mutex<Vec<String>>,
     }
 
@@ -1641,7 +2140,18 @@ mod tests {
         fn new(output: Option<Value>) -> Self {
             Self {
                 output,
+                unless: None,
                 prompts: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// It answers `output` when the prompt says `fact`, and else asks the owner `question`.
+        fn asking_unless(fact: &'static str, output: Value, question: &str) -> Self {
+            let asks = json!({ "questions": [{ "question": question }], "kind": "owner",
+                "why": ONLY_YOU });
+            Self {
+                unless: Some((fact, asks)),
+                ..Self::new(Some(output))
             }
         }
 
@@ -1671,7 +2181,11 @@ mod tests {
 
         async fn execute(&self, task: &LlmTask, _: &TaskContext) -> Result<Ran> {
             self.prompts.lock().unwrap().push(task.prompt.clone());
-            match &self.output {
+            let output = match &self.unless {
+                Some((fact, other)) if !task.prompt.contains(fact) => Some(other),
+                _ => self.output.as_ref(),
+            };
+            match output {
                 Some(output) => Ok(Ran::new(format!("```json\n{output}\n```"), None)),
                 None => Err(anyhow::anyhow!("the provider is down")),
             }
@@ -2296,16 +2810,9 @@ mod tests {
     ) -> (Drafted, String) {
         let model = FakeModel::new(Some(output));
         let reach = FakeReach::with(&GUESSED);
-        let answers = answers
-            .iter()
-            .map(|(question, answer)| Answering {
-                question: (*question).to_owned(),
-                answer: (*answer).to_owned(),
-            })
-            .collect();
         let request = request(profile, id, None, None, NOW)
             .unwrap()
-            .answering(answers)
+            .answering(answering(answers))
             .unwrap();
         let request = if written { request.written() } else { request };
         let drafted = draft_requested(profile, request, &model.asking(), &reach)
@@ -2316,13 +2823,44 @@ mod tests {
         (drafted, prompts.remove(0))
     }
 
-    /// `question` asked the owner, coming from `from`, answered `answer` if given.
+    /// What a question of these tests' drafts says was checked, when the model didn't say it.
+    const CHECKED: &str = "Checked: your knowledge base, the knowledge of your topics \
+                           (payments-release), your earlier answers, your memory.";
+
+    /// `question` as a draft asks it: with [`CHECKED`], unless it says what was checked.
+    fn checked(question: &str) -> String {
+        if question.contains("hecked: ") {
+            question.to_owned()
+        } else {
+            format!("{question} {CHECKED}")
+        }
+    }
+
+    /// `question` asked the owner, coming from `from`, by a draft that gave the reason
+    /// [`ONLY_YOU`], answered `answer` if given.
     fn asked(question: &str, from: &str, answer: Option<&str>) -> AskedOwner {
         AskedOwner {
-            question: question.to_owned(),
+            question: checked(question),
             from: from.to_owned(),
             answer: answer.map(str::to_owned),
+            kind: Some(Kind::Owner),
+            why: Some(ONLY_YOU.to_owned()),
+            remembered: None,
         }
+    }
+
+    /// Why the drafts of these tests ask Alice first.
+    const ONLY_YOU: &str = "Adele guesses you moved it; only you know.";
+
+    /// Alice's `answers`, each a question and its answer, as the page gives them.
+    fn answering(answers: &[(&str, &str)]) -> Vec<Answering> {
+        answers
+            .iter()
+            .map(|(question, answer)| Answering {
+                question: (*question).to_owned(),
+                answer: (*answer).to_owned(),
+            })
+            .collect()
     }
 
     /// Logs [`REVIEW`] and drafts it once, the model asking Alice `questions` first: its entry.
@@ -2331,7 +2869,7 @@ mod tests {
         let output = json!({
             "questions": questions,
             "kind": "owner",
-            "why": "Adele guesses you moved it; only you know.",
+            "why": ONLY_YOU,
         });
         drafted_with(profile, &entry.id, &[], output, false).await;
         entry
@@ -2383,7 +2921,8 @@ mod tests {
         let shown = drafted.describe();
         assert!(
             shown.contains(&format!(
-                "Questions for you first:\n- {MOVED} (from [before] Adele Vance)\n"
+                "Questions for you first:\n- {} (from [before] Adele Vance)\n",
+                checked(MOVED)
             )),
             "{shown}"
         );
@@ -2487,7 +3026,7 @@ mod tests {
             .find("## Questions Alice Smith hasn't answered")
             .expect(&prompt);
         assert!(
-            prompt[still_open..].contains(&format!("- {WHICH_DAY} (from the question)")),
+            prompt[still_open..].contains(&format!("- {} (from the question)", checked(WHICH_DAY))),
             "{prompt}"
         );
         assert!(prompt.contains("never guess their answers"), "{prompt}");
@@ -2529,10 +3068,11 @@ mod tests {
 
     /// The questions and the owner's answers stay with the message across a reload of the
     /// queue, so a later draft that gives no answers still drafts from them; a send that
-    /// failed keeps them, and they are dropped once the question is done, and once another is
-    /// answered.
+    /// failed keeps them. Once the question is done, and once another is answered, the
+    /// answered ones stay with it, for the owner to remember, and only those still open are
+    /// dropped; so do those of a draft that ends after the question is done.
     #[tokio::test]
-    async fn the_answers_survive_a_reload_and_are_dropped_once_the_question_is_done() {
+    async fn the_answers_survive_a_reload_and_stay_once_the_question_is_answered_or_done() {
         let dir = tempfile::tempdir().unwrap();
         let profile = alice(&dir);
         let questions = json!([{ "question": MOVED, "from": "[before] Adele Vance" }]);
@@ -2545,7 +3085,10 @@ mod tests {
         drafted_with(&profile, &entry.id, &[(MOVED, YES)], output, false).await;
         let kept = vec![
             asked(MOVED, "[before] Adele Vance", Some(YES)),
-            asked(WHICH_DAY, "the question", None),
+            AskedOwner {
+                why: Some("The day is yours to pick.".to_owned()),
+                ..asked(WHICH_DAY, "the question", None)
+            },
         ];
 
         let queue = log::queue(&profile, NOW).unwrap();
@@ -2573,12 +3116,21 @@ mod tests {
         let logged = log::record_answer(&profile, &entry.id, failed).unwrap();
         assert_eq!(logged.asked_owner, kept, "a failed send keeps them");
         let done = log::mark_done(&profile, &entry.id, NOW).unwrap();
-        assert!(done.asked_owner.is_empty());
+        assert_eq!(done.asked_owner, kept[..1], "only the open one is dropped");
         let all = log::all(&profile).unwrap();
         let logged = all.iter().find(|e| e.id == entry.id).unwrap();
-        assert!(logged.asked_owner.is_empty(), "dropped once done");
+        assert_eq!(logged.asked_owner, kept[..1], "kept in the log once done");
+        let late = [
+            kept[0].clone(),
+            asked(WHICH_DAY, "the question", Some("Thursday")),
+            asked("Who else comes?", "the question", None),
+        ];
+        let logged = log::keep_asked(&profile, &entry.id, |_| late.to_vec()).unwrap();
+        assert_eq!(logged.asked_owner, late[..2], "a draft that ends late");
 
-        let other = asked_first(&profile, json!([MOVED])).await;
+        let other = asked_first(&profile, json!([MOVED, WHICH_DAY])).await;
+        let output = json!({ "kind": "answer", "why": "It moved.", "answer": "It's Thursday." });
+        drafted_with(&profile, &other.id, &[(MOVED, YES)], output, false).await;
         let sent = log::OwnerAnswer {
             at: NOW,
             text: "It's Thursday.".to_owned(),
@@ -2590,7 +3142,207 @@ mod tests {
             drafted: true,
         };
         let answered = log::record_answer(&profile, &other.id, sent).unwrap();
-        assert!(answered.asked_owner.is_empty(), "dropped once answered");
+        assert_eq!(
+            answered.asked_owner,
+            [asked(MOVED, "the question", Some(YES))],
+            "the answered one stays once the question is answered"
+        );
+    }
+
+    /// An answer remembered as an FAQ entry of a topic reaches the next draft for a like
+    /// question of that topic, as the owner's earlier answer.
+    #[tokio::test]
+    async fn an_answer_remembered_in_a_topic_reaches_a_later_draft_for_a_like_question() {
+        use crate::standin::remembering::{Remember, To, remember};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = asked_first(&profile, json!([MOVED])).await;
+        let output = json!({ "kind": "answer", "why": "It moved.", "answer": "It's Thursday." });
+        drafted_with(&profile, &entry.id, &[(MOVED, YES)], output, false).await;
+        log::mark_done(&profile, &entry.id, NOW).unwrap();
+        let topic = "payments-release";
+        let chosen = Remember {
+            question: MOVED.to_owned(),
+            labels: vec!["General".to_owned()],
+            to: To::Topic(topic.to_owned()),
+        };
+        let (recipients, squads) = Default::default();
+        remember(&profile, &entry.id, &chosen, &recipients, &squads, NOW).unwrap();
+
+        let later = taken(
+            &profile,
+            "Was the account review moved?",
+            8,
+            "no answer",
+            Some(topic),
+        );
+        let output = json!({ "answer": "Yes, to Thursday.", "sources": [1, 2, 3] });
+        let (drafted, prompt) = drafted_with(&profile, &later.id, &[], output, false).await;
+        assert!(
+            prompt.contains(&format!("Question: {MOVED}\nAnswer: {YES}")),
+            "{prompt}"
+        );
+        let faq = DraftSource {
+            from: From::Faq,
+            title: MOVED.to_owned(),
+            detail: Some(format!("the topic {topic}")),
+        };
+        assert!(drafted.sources.contains(&faq), "{:?}", drafted.sources);
+    }
+
+    /// The kind and the reason of the draft that asked the questions are kept with each, and
+    /// what the log keeps is what the draft gave, with the secrets the model repeated left out
+    /// of both, so the owner's answer finds its question (#3801).
+    #[tokio::test]
+    async fn the_kind_and_the_reason_are_kept_with_the_questions_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = taken(&profile, REVIEW, 8, "no answer", None);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let output = json!({
+            "questions": [{ "question": format!("Is {token} yours?"), "from": "the question" }],
+            "kind": "owner",
+            "why": format!("Only you know whose {token} is."),
+        });
+        let (drafted, _) = drafted_with(&profile, &entry.id, &[], output, false).await;
+
+        let logged = log::waiting(&profile, &entry.id, NOW).unwrap().asked_owner;
+        assert_eq!(logged[0].kind, Some(Kind::Owner));
+        let why = logged[0].why.as_deref().unwrap();
+        assert!(why.starts_with("Only you know whose"), "{why}");
+        assert!(!serde_json::to_string(&logged).unwrap().contains(&token));
+        assert_eq!(drafted.questions[0].question, logged[0].question);
+
+        let given = [(drafted.questions[0].question.as_str(), "No.")];
+        save_answers(&profile, &entry.id, &answering(&given), NOW).unwrap();
+        let logged = log::waiting(&profile, &entry.id, NOW).unwrap().asked_owner;
+        assert_eq!(logged.len(), 1, "answered, not kept as another question");
+        assert_eq!(logged[0].answer.as_deref(), Some("No."));
+    }
+
+    /// The owner's answers saved as they type are kept with the message without asking the
+    /// model, and the next draft, given none, uses them. An emptied answer opens its question
+    /// again, one to a question the message no longer has adds nothing, and nothing is saved
+    /// for a message that is done or with an answer that is too long (#3801).
+    #[tokio::test]
+    async fn saved_answers_are_used_by_the_next_draft_and_an_emptied_one_opens_its_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let questions = json!([
+            { "question": MOVED, "from": "[before] Adele Vance" },
+            { "question": WHICH_DAY, "from": "the question" },
+        ]);
+        let entry = asked_first(&profile, questions).await;
+        let used = log::waiting(&profile, &entry.id, NOW).unwrap().model_use;
+        let save = |answers: &[(&str, &str)]| {
+            save_answers(&profile, &entry.id, &answering(answers), NOW)
+                .map(|entry| (entry.asked_owner, entry.model_use))
+        };
+
+        let (kept, still) = save(&[(MOVED, YES), (WHICH_DAY, "Thursday")]).unwrap();
+        assert_eq!(kept[0], asked(MOVED, "[before] Adele Vance", Some(YES)));
+        assert_eq!(kept[1], asked(WHICH_DAY, "the question", Some("Thursday")));
+        assert_eq!(still, used, "the model isn't asked");
+        let (kept, _) = save(&[(WHICH_DAY, " "), ("Who told Megan?", "")]).unwrap();
+        assert_eq!(kept[0], asked(MOVED, "[before] Adele Vance", Some(YES)));
+        assert_eq!(kept[1], asked(WHICH_DAY, "the question", None));
+        assert_eq!(kept.len(), 2, "no question is added for an empty answer");
+
+        let output = json!({ "kind": "answer", "why": "It moved.", "answer": "It's Thursday." });
+        let (drafted, prompt) = drafted_with(&profile, &entry.id, &[], output, false).await;
+        assert!(
+            prompt.contains(&format!("Alice Smith's answer: {YES}")),
+            "{prompt}"
+        );
+        assert_eq!(drafted.questions, kept[1..]);
+
+        let error = save(&[(MOVED, &"y".repeat(MAX_OWNER_ANSWER + 1))]).unwrap_err();
+        assert_eq!(refusal(&error).0, "answers");
+        assert_eq!(
+            log::waiting(&profile, &entry.id, NOW).unwrap().asked_owner,
+            kept
+        );
+        log::mark_done(&profile, &entry.id, NOW).unwrap();
+        let error = save(&[(MOVED, YES)]).unwrap_err();
+        assert_eq!(refusal(&error).0, "id");
+        let all = log::all(&profile).unwrap();
+        let done = all.iter().find(|e| e.id == entry.id).unwrap();
+        assert_eq!(
+            done.asked_owner,
+            kept[..1],
+            "nothing more is kept once done"
+        );
+    }
+
+    /// A model during whose call Alice saves `answers` to the questions of the message `id`.
+    struct SavingMeanwhile<'a> {
+        profile: &'a Profile,
+        id: &'a str,
+        answers: Vec<Answering>,
+        output: Value,
+    }
+
+    #[async_trait]
+    impl Executor for SavingMeanwhile<'_> {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _: &LlmTask, _: &TaskContext) -> Result<Ran> {
+            save_answers(self.profile, self.id, &self.answers, NOW)?;
+            Ok(Ran::new(self.output.to_string(), None))
+        }
+    }
+
+    /// An answer the owner saves, changes or empties while a draft runs stays as they left it
+    /// when the draft ends, over the answers the draft began with, and it answers the same
+    /// question the draft asks again (#3801).
+    #[tokio::test]
+    async fn answers_saved_while_a_draft_runs_stay_as_the_owner_left_them() {
+        const TOLD: &str = "Did you tell the client?";
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = asked_first(&profile, json!([MOVED, WHICH_DAY, TOLD])).await;
+        save_answers(&profile, &entry.id, &answering(&[(TOLD, "yes")]), NOW).unwrap();
+        let model = SavingMeanwhile {
+            profile: &profile,
+            id: &entry.id,
+            answers: answering(&[(MOVED, "no, to Friday"), (WHICH_DAY, "Friday"), (TOLD, "")]),
+            output: json!({
+                "questions": [WHICH_DAY],
+                "kind": "owner",
+                "why": "The day is yours to pick.",
+            }),
+        };
+        let fake = FakeModel::new(None);
+        let asking = Asking {
+            executor: &model,
+            ..fake.asking()
+        };
+        let request = request(&profile, &entry.id, None, None, NOW)
+            .unwrap()
+            .answering(answering(&[(MOVED, YES)]))
+            .unwrap();
+        let drafted = draft_requested(&profile, request, &asking, &FakeReach::with(&GUESSED))
+            .await
+            .unwrap();
+
+        let logged = log::waiting(&profile, &entry.id, NOW).unwrap().asked_owner;
+        let shown: Vec<_> = logged
+            .iter()
+            .map(|asked| (bare_question(&asked.question), asked.answer.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (MOVED, Some("no, to Friday")),
+                (WHICH_DAY, Some("Friday")),
+                (TOLD, None),
+            ]
+        );
+        assert_eq!(drafted.kept_answers, logged[..2]);
+        assert_eq!(drafted.questions, logged[2..]);
     }
 
     /// Answers to the owner's questions are refused, naming the field `answers`, when there
@@ -3147,7 +3899,7 @@ mod tests {
     async fn an_unreadable_thread_drafts_from_the_message_alone_and_says_why() {
         let dir = tempfile::tempdir().unwrap();
         let profile = alice(&dir);
-        let entry = taken(&profile, QUESTION, 8, "no answer", None);
+        let entry = taken(&profile, REVIEW, 8, "no answer", None);
         let model = FakeModel::new(Some(json!({ "answer": DRAFT })));
         let reach = FakeReach {
             unreadable: Some("Work IQ answered 503".to_owned()),
@@ -3203,5 +3955,765 @@ mod tests {
             ),
             "{prompt}"
         );
+    }
+
+    /// The question of the lookup tests, and what settles it.
+    const EXPORTS: &str = "Who owns the billing exports?";
+    const OWNS: &str = "Dana Reed owns the billing exports.";
+    /// What the model asks when nothing settles it.
+    const WHO: &str = "Who owns the billing exports? Checked: your knowledge base: no owner named.";
+
+    /// The model of the lookup tests: it answers from [`OWNS`], citing the first of the
+    /// material, or else asks [`WHO`].
+    fn settling() -> FakeModel {
+        let answer = json!({ "answer": "Dana Reed owns them.", "sources": [1], "questions": [] });
+        FakeModel::asking_unless(OWNS, answer, WHO)
+    }
+
+    /// Alice's Ask conversation that remembers what `answers` say, one item each: `i1`, `i2`…
+    fn remembers(profile: &Profile, answers: Vec<crate::chats::Message>) {
+        use crate::chats::memory::Kind;
+        use crate::chats::memory::owner::tests::{noted, remember, talk};
+        let store = crate::chats::Conversations::of(profile);
+        let texts: Vec<String> = answers.iter().map(|answer| answer.text.clone()).collect();
+        let turns = answers.into_iter().map(|a| ("Who owns it?", a)).collect();
+        let (id, ids) = talk(&store, turns);
+        let items = (1..)
+            .zip(texts.iter().zip(&ids))
+            .map(|(n, (text, [_, answer]))| noted(&format!("i{n}"), Kind::Fact, text, &[answer]))
+            .collect();
+        remember(&store, &id, items);
+    }
+
+    /// #3799: a knowledge base topic that no stand-in topic uses, and that names who owns an
+    /// area, settles a message about that area: the draft answers from it, cites it, names it
+    /// in the line of what it used and asks nothing. The prompt says it was looked up, and to
+    /// ask only what is left, saying what was checked.
+    #[tokio::test]
+    async fn a_knowledge_base_topic_that_names_the_owner_settles_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let kb = profile.knowledge();
+        kb.write("billing-areas", OWNS, "").unwrap();
+        let entry = taken(&profile, EXPORTS, 8, "no answer", None);
+        let model = settling();
+
+        let drafted = drafted(&profile, &entry, &model, &FakeReach::default()).await;
+
+        assert_eq!(drafted.text, "Dana Reed owns them.");
+        assert_eq!(drafted.questions, []);
+        assert_eq!(
+            drafted.sources,
+            [DraftSource {
+                from: From::Knowledge,
+                title: "billing-areas".to_owned(),
+                detail: None,
+            }]
+        );
+        let named = "Knowledge base topic billing-areas";
+        assert!(drafted.used.contains(named), "{}", drafted.used);
+        assert!(drafted.left_out.is_empty(), "{:?}", drafted.left_out);
+        let prompt = &model.prompts()[0];
+        for part in [
+            "[1] the knowledge base topic billing-areas",
+            "your knowledge base; the knowledge of your topics (payments-release); your earlier \
+             answers; your memory.",
+            "ask Alice Smith only what is left",
+            "End each question with what was checked",
+        ] {
+            assert!(prompt.contains(part), "{part:?} isn't in {prompt}");
+        }
+        assert!(!prompt.contains("ships on Friday"), "{prompt}");
+        assert!(!prompt.contains("How new people join"), "{prompt}");
+    }
+
+    /// #3799: the same knowledge base topic, with a sensitivity label the stand-in's askers may
+    /// not get, stays out: the model isn't told of it and asks the owner, saying what was
+    /// checked, and the line of what the draft used names the topic and its label.
+    #[tokio::test]
+    async fn a_knowledge_base_topic_beyond_the_askers_labels_is_left_out_and_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let text = crate::knowledge::with_mark(OWNS, &["Confidential".to_owned()]);
+        let kb = profile.knowledge();
+        kb.write("billing-areas", &text, "").unwrap();
+        let entry = taken(&profile, EXPORTS, 8, "no answer", None);
+        let model = settling();
+
+        let drafted = drafted(&profile, &entry, &model, &FakeReach::default()).await;
+
+        assert_eq!(drafted.text, "");
+        assert_eq!(drafted.questions, [asked(WHO, "the question", None)]);
+        assert_eq!(
+            drafted.left_out,
+            [
+                "the knowledge base topic 'billing-areas' holds Microsoft 365 content (labels: \
+              Confidential) that the stand-in's askers may not get"
+            ]
+        );
+        assert!(
+            drafted.used.contains(&drafted.left_out[0]),
+            "{}",
+            drafted.used
+        );
+        let prompt = &model.prompts()[0];
+        assert!(!prompt.contains("Dana Reed"), "{prompt}");
+        assert!(!prompt.contains("billing-areas"), "{prompt}");
+    }
+
+    /// #3799: the skills of the question's topic reach the draft's prompt as they reach the
+    /// automatic answer's (see [`super::super::responding::skills_section`]), with the skills
+    /// on for drafts after them, each once; the draft names each among its sources and in the
+    /// line of what it used. One the profile no longer has is left out alone, saying so.
+    #[tokio::test]
+    async fn the_topics_skills_reach_the_draft_as_they_reach_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let store = profile.skills();
+        store.add("release-notes", "Name the release.").unwrap();
+        store.add("short-replies", "Two sentences.").unwrap();
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        StandIn::update(&profile.standin_path(), |standin| {
+            standin.topics[0].skills = names(&["release-notes", "gone"]);
+            standin.draft_sources.skills = names(&["short-replies", "release-notes"]);
+            Ok(())
+        })
+        .unwrap();
+        let entry = taken(&profile, QUESTION, 8, "no answer", Some("payments-release"));
+        let model = FakeModel::new(Some(json!({ "answer": DRAFT, "sources": [1] })));
+
+        let drafted = drafted(&profile, &entry, &model, &FakeReach::default()).await;
+
+        let both = store
+            .instructions(&names(&["release-notes", "short-replies"]))
+            .unwrap();
+        let section = super::super::responding::skills_section(&both);
+        let prompt = &model.prompts()[0];
+        assert!(section.contains("Name the release."), "{section}");
+        assert!(prompt.contains(&section), "{prompt}");
+        let named: Vec<String> = drafted.sources.iter().map(DraftSource::describe).collect();
+        assert_eq!(
+            named,
+            [
+                "the topic payments-release's knowledge",
+                "the skill release-notes",
+                "the skill short-replies"
+            ]
+        );
+        let used = "; Skill release-notes; Skill short-replies. Drafted without the skill gone: ";
+        assert!(drafted.used.contains(used), "{}", drafted.used);
+    }
+
+    /// #3799, rule 6: with people outside the stand-in's audience in the chat, no memory item,
+    /// knowledge base topic or skill reaches the model, though each is on and bears on the
+    /// message, and a question asked for that says so, also when the model left it out, within
+    /// a question's length.
+    #[tokio::test]
+    async fn with_people_outside_the_audience_no_lookup_reaches_the_model_and_questions_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        profile
+            .knowledge()
+            .write("billing-areas", OWNS, "")
+            .unwrap();
+        let answer =
+            crate::chats::memory::owner::tests::said("local", "The billing exports moved.");
+        remembers(&profile, vec![answer]);
+        profile
+            .skills()
+            .add("release-notes", "Name the release.")
+            .unwrap();
+        StandIn::update(&profile.standin_path(), |standin| {
+            standin.topics[0].skills = vec!["release-notes".to_owned()];
+            standin.draft_sources.skills = vec!["release-notes".to_owned()];
+            Ok(())
+        })
+        .unwrap();
+        let (rule, topic) = (RULE_AUDIENCE, Some("payments-release"));
+        let entry = taken(&profile, EXPORTS, rule, "outsiders", topic);
+        let said = format!("Is it Dana? {NOT_CHECKED}");
+        let long = "Which team? ".repeat(40);
+        let asks = json!({ "questions": ["Who owns them?", said, long], "kind": "owner",
+            "why": ONLY_YOU });
+        let model = FakeModel::new(Some(asks));
+
+        let drafted = drafted(&profile, &entry, &model, &FakeReach::default()).await;
+
+        let prompt = &model.prompts()[0];
+        for part in [
+            "Dana Reed",
+            "exports moved",
+            "Name the release.",
+            "## Skills",
+        ] {
+            assert!(!prompt.contains(part), "{part:?} is in {prompt}");
+        }
+        assert!(prompt.contains("weren't looked up"), "{prompt}");
+        assert_eq!(
+            drafted.questions[..2],
+            [
+                asked(
+                    &format!("Who owns them? {NOT_CHECKED}"),
+                    "the question",
+                    None
+                ),
+                asked(&said, "the question", None),
+            ]
+        );
+        let long = &drafted.questions[2].question;
+        assert!(long.ends_with(NOT_CHECKED), "{long}");
+        assert!(long.chars().count() <= MAX_QUESTION, "{long}");
+        assert_eq!(drafted.sources, []);
+        assert_eq!(
+            drafted.left_out,
+            [format!(
+                "your memory, your knowledge base, the topics' knowledge and skills, their FAQ \
+                 entries, your MCP tools and Microsoft 365: {OUTSIDE}"
+            )]
+        );
+    }
+
+    /// #3799: an item of the owner's memory that bears on the message settles the draft, which
+    /// cites it with its chat and names it in the line of what it used, its words staying in
+    /// a data envelope. One from Microsoft 365 content beyond the askers' labels is left out,
+    /// named for the owner only, and one about something else isn't given. With the memory
+    /// turned off for the draft, none is.
+    #[tokio::test]
+    async fn an_item_of_the_owners_memory_settles_the_draft_unless_its_labels_keep_it_out() {
+        use crate::chats::memory::owner::tests::{labeled, said};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        remembers(
+            &profile,
+            vec![
+                said("local", OWNS),
+                labeled("The billing exports are being sold.", "Confidential"),
+                said("local", "The offsite is in Lisbon."),
+            ],
+        );
+        let entry = taken(&profile, EXPORTS, 8, "no answer", None);
+        let model = settling();
+        let reach = FakeReach::default();
+
+        let first = drafted(&profile, &entry, &model, &reach).await;
+
+        assert_eq!(first.text, "Dana Reed owns them.");
+        assert_eq!(first.sources.len(), 1, "{:?}", first.sources);
+        assert_eq!(first.sources[0].from, From::Memory);
+        assert_eq!(first.sources[0].title, OWNS);
+        let named = format!("Memory {OWNS:?}");
+        assert!(first.used.contains(&named), "{}", first.used);
+        assert_eq!(
+            first.left_out,
+            [
+                "your memory \"The billing exports are being sold.\": it comes from Microsoft 365 \
+              content (labels: Confidential) that the stand-in's askers may not get"
+            ]
+        );
+        let prompt = &model.prompts()[0];
+        let item = format!(
+            "[1] an item of the owner's memory\n\n{}",
+            crate::boundary::wrap("memory", &format!("Fact: {OWNS}"))
+        );
+        assert!(prompt.contains(&item), "{prompt}");
+        assert!(!prompt.contains("being sold"), "{prompt}");
+        assert!(!prompt.contains("Lisbon"), "{prompt}");
+
+        let choice = Choice {
+            off: [MEMORY.to_owned()].into(),
+            ..Choice::default()
+        };
+        let off = drafted_choosing(&profile, &entry, choice, &model, &reach).await;
+        assert_eq!(off.questions, [asked(WHO, "the question", None)]);
+        assert!(!model.prompts()[1].contains("your memory;"));
+        assert!(!model.prompts()[1].contains(OWNS));
+    }
+
+    /// #3799: a draft gets the knowledge of every topic allowed where the question was asked
+    /// that bears on it, not only the one it was routed to, each cited by its own number. A
+    /// topic whose knowledge has a label the askers may not get stays out, and the draft says
+    /// so.
+    #[tokio::test]
+    async fn a_draft_uses_the_other_topics_allowed_there_that_bear_on_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let kb = profile.knowledge();
+        kb.write("approvers", "Dana approves each payments release.", "")
+            .unwrap();
+        let secret = crate::knowledge::with_mark(
+            "The payments release budget is cut.",
+            &["Confidential".to_owned()],
+        );
+        kb.write("budget", &secret, "").unwrap();
+        StandIn::update(&profile.standin_path(), |standin| {
+            for name in ["approvers", "budget", "onboarding"] {
+                standin.topics.push(Topic::new(
+                    name,
+                    &format!("What {name} covers"),
+                    &[name.to_owned()],
+                    &[],
+                    &[],
+                    crate::standin::TopicMode::Answer,
+                )?);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let entry = taken(&profile, QUESTION, 8, "no answer", Some("payments-release"));
+        let model = FakeModel::new(Some(json!({ "answer": DRAFT, "sources": [1, 2] })));
+
+        let drafted = drafted(&profile, &entry, &model, &FakeReach::default()).await;
+
+        let named: Vec<String> = drafted.sources.iter().map(DraftSource::describe).collect();
+        assert_eq!(
+            named,
+            [
+                "the topic payments-release's knowledge",
+                "the topic approvers's knowledge"
+            ]
+        );
+        assert!(
+            drafted.used.contains("; Topic approvers."),
+            "{}",
+            drafted.used
+        );
+        assert_eq!(
+            drafted.left_out,
+            [
+                "the topic budget: the knowledge base topic 'budget' holds Microsoft 365 content \
+              (labels: Confidential) that the stand-in's askers may not get"
+            ]
+        );
+        let prompt = &model.prompts()[0];
+        assert!(prompt.contains("Dana approves each payments release."));
+        assert!(!prompt.contains("budget is cut"), "{prompt}");
+        assert!(!prompt.contains("How new people join"), "{prompt}");
+    }
+
+    /// #3799: what the owner forgot, and what a private chat with other people remembers, is
+    /// never read for a draft, though it bears on the message: neither the model nor the line
+    /// of what the draft used has it.
+    #[tokio::test]
+    async fn what_the_owner_forgot_and_private_chats_remember_is_never_read() {
+        use crate::chats::memory::owner::tests::{noted, remember, said, talk};
+        use crate::chats::memory::{Kind, Status};
+        use crate::chats::{Message, With};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let store = crate::chats::Conversations::of(&profile);
+        let (id, ids) = talk(&store, vec![("Who owns it?", said("local", OWNS))]);
+        let mut forgotten = noted("i1", Kind::Fact, OWNS, &[&ids[0][1]]);
+        forgotten.status = Status::Forgotten;
+        remember(&store, &id, vec![forgotten]);
+        let with = With::Private {
+            members: vec!["k1".to_owned(), "k2".to_owned()],
+        };
+        let (chat, _) = store.start(with.clone(), 1, |_| false).unwrap();
+        let private = "The billing exports are being sold.";
+        let message = Message::question(private, 1, 1);
+        let chat = store.ask(&chat.id, with, message, &[]).unwrap().unwrap();
+        let of = &chat.messages.last().unwrap().id;
+        remember(
+            &store,
+            &chat.id,
+            vec![noted("i1", Kind::Fact, private, &[of])],
+        );
+        let entry = taken(&profile, EXPORTS, 8, "no answer", None);
+        let model = settling();
+
+        let drafted = drafted(&profile, &entry, &model, &FakeReach::default()).await;
+
+        assert_eq!(drafted.questions, [asked(WHO, "the question", None)]);
+        let prompt = &model.prompts()[0];
+        assert!(prompt.contains("your memory."), "{prompt}");
+        assert!(!prompt.contains(OWNS), "{prompt}");
+        assert!(!prompt.contains("being sold"), "{prompt}");
+        assert!(drafted.left_out.is_empty(), "{:?}", drafted.left_out);
+        assert!(!drafted.used.contains("Memory"), "{}", drafted.used);
+    }
+
+    /// The stand-in's model with MCP tools: it calls each tool it was given once, answers with
+    /// what they return, and else asks [`WHO`]. It says its calls as Copilot does.
+    #[derive(Default)]
+    struct ToolModel {
+        offered: Mutex<Vec<String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl ToolModel {
+        async fn draft(&self, profile: &Profile, entry: &Entry, choice: Choice) -> Drafted {
+            let model = FakeModel::new(None);
+            let asking = Asking {
+                executor: self,
+                ..model.asking()
+            };
+            self.offered.lock().unwrap().clear();
+            let request = request(profile, &entry.id, None, None, NOW)
+                .unwrap()
+                .choosing(choice);
+            draft_requested(profile, request, &asking, &FakeReach::default())
+                .await
+                .unwrap()
+        }
+
+        fn offered(&self) -> Vec<String> {
+            self.offered.lock().unwrap().clone()
+        }
+
+        fn last_prompt(&self) -> String {
+            self.prompts.lock().unwrap().last().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Executor for ToolModel {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+            self.prompts.lock().unwrap().push(task.prompt.clone());
+            assert_eq!(ctx.access, crate::Access::ReadOnly);
+            assert!(task.question_only, "no built-in tools");
+            let wait = std::time::Duration::from_secs(30);
+            let mut said = Vec::new();
+            for (name, server) in &ctx.mcp {
+                assert!(!server.tools.is_empty(), "{name} would offer all its tools");
+                let dir = Some(ctx.workspace.as_path());
+                let mut client = crate::mcp_client::McpClient::connect(server, dir, wait).await?;
+                for tool in &server.tools {
+                    let id = format!("{name}/{tool}");
+                    self.offered.lock().unwrap().push(id.clone());
+                    let timing = ctx.timing.as_ref().expect("the calls are noted");
+                    let now = std::time::Instant::now();
+                    let start = json!({ "toolCallId": id, "toolName": tool,
+                        "mcpServerName": format!("mcp-{name}"), "mcpToolName": tool });
+                    timing.note_copilot_event("tool.execution_start", &start, now);
+                    let answered = client.call(tool, json!({}), wait).await.unwrap();
+                    let end = json!({ "toolCallId": id, "success": !answered.is_error });
+                    timing.note_copilot_event("tool.execution_complete", &end, now);
+                    if !answered.is_error {
+                        said.push(answered.text);
+                    }
+                }
+            }
+            let output = if said.is_empty() {
+                json!({ "questions": [WHO], "kind": "owner", "why": ONLY_YOU })
+            } else {
+                json!({ "answer": said.join(" "), "sources": [] })
+            };
+            Ok(Ran::new(format!("```json\n{output}\n```"), None))
+        }
+    }
+
+    /// What tests/fixtures/tickets_mcp.mjs's `get_ticket` returns.
+    const TICKET: &str = "Ticket 42: Dana Reed owns the billing exports.";
+
+    /// Shares tests/fixtures/tickets_mcp.mjs with `profile`'s tasks as the MCP server tickets,
+    /// all its tools allowed, and turns on the tools `on` for drafts: the file with the names
+    /// of the tools it was called for.
+    fn with_tickets(profile: &Profile, dir: &tempfile::TempDir, on: &[&str]) -> PathBuf {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("tickets_mcp.mjs");
+        let log = dir.path().join("tickets.log");
+        let mut tickets = McpServer::local("node", vec![script.display().to_string()]);
+        tickets.tools = strings(&["get_ticket", "search_tickets", "close_ticket"]);
+        tickets
+            .env
+            .insert("TICKETS_MCP_LOG".to_owned(), log.display().to_string());
+        let folder = dir.path().join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        profile
+            .update_shares(|shares| {
+                shares.add("app", &folder, crate::Access::ReadOnly)?;
+                shares.add_mcp("app", "tickets", tickets)
+            })
+            .unwrap();
+        StandIn::update(&profile.standin_path(), |standin| {
+            let on = [("tickets".to_owned(), strings(on))].into();
+            standin.draft_sources.set_mcp(profile, on)
+        })
+        .unwrap();
+        log
+    }
+
+    /// #3799: a draft is offered the MCP tool the owner turned on for drafts, in its one model
+    /// call, and the tool it called is named, with its server, among the sources and in the
+    /// line of what it used. A tool that is off is never offered, nor one that is on but that
+    /// its server doesn't say only reads, which the draft says. Turned off for this draft, the
+    /// tool isn't offered either.
+    #[tokio::test]
+    async fn a_draft_calls_a_tool_the_owner_allows_and_cites_it_and_is_never_offered_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let log = with_tickets(&profile, &dir, &["get_ticket", "close_ticket"]);
+        let entry = taken(&profile, EXPORTS, 8, "no answer", None);
+        let model = ToolModel::default();
+
+        let drafted = model.draft(&profile, &entry, Choice::default()).await;
+
+        assert_eq!(model.offered(), ["tickets/get_ticket"]);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "get_ticket\n");
+        assert_eq!(drafted.text, TICKET);
+        assert_eq!(drafted.questions, []);
+        let source = DraftSource {
+            from: From::Tool,
+            title: "get_ticket of tickets".to_owned(),
+            detail: None,
+        };
+        assert_eq!(source.describe(), "the tool get_ticket of tickets");
+        assert_eq!(drafted.sources, [source]);
+        let named = "Tool get_ticket of tickets";
+        assert!(drafted.used.contains(named), "{}", drafted.used);
+        assert_eq!(
+            drafted.left_out,
+            [
+                "the tool close_ticket of tickets: 'close_ticket' of the MCP server 'tickets' can \
+              change things: its server doesn't say it only reads, and the stand-in uses only \
+              tools that only read"
+            ]
+        );
+        assert_eq!(drafted.model_use.calls, [DRAFTING]);
+        let prompt = model.last_prompt();
+        assert!(prompt.contains("Your tools only read."), "{prompt}");
+        assert!(prompt.contains("before you ask"), "{prompt}");
+
+        let choice = Choice {
+            off: [tool_key("tickets", "get_ticket")].into(),
+            ..Choice::default()
+        };
+        let off = model.draft(&profile, &entry, choice).await;
+        assert_eq!(model.offered(), Vec::<String>::new());
+        assert_eq!(off.questions, [asked(WHO, "the question", None)]);
+        assert_eq!(off.sources, []);
+        assert!(!off.used.contains(named), "{}", off.used);
+        assert!(!model.last_prompt().contains("Your tools only read."));
+    }
+
+    /// #3799: the tools of the question's topic and those on for drafts are offered together,
+    /// each once, and a tool whose call failed is no source: the draft says it went without it.
+    #[tokio::test]
+    async fn a_topics_tools_and_those_for_drafts_go_together_and_a_failed_call_is_no_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        with_tickets(&profile, &dir, &["search_tickets", "get_ticket"]);
+        StandIn::update(&profile.standin_path(), |standin| {
+            standin.topics[0].mcp = [("tickets".to_owned(), strings(&["get_ticket"]))].into();
+            Ok(())
+        })
+        .unwrap();
+        let topic = Some("payments-release");
+        let entry = taken(&profile, EXPORTS, 8, "no answer", topic);
+        let model = ToolModel::default();
+
+        let drafted = model.draft(&profile, &entry, Choice::default()).await;
+
+        assert_eq!(
+            model.offered(),
+            ["tickets/get_ticket", "tickets/search_tickets"]
+        );
+        let named: Vec<String> = drafted.sources.iter().map(DraftSource::describe).collect();
+        assert_eq!(named, ["the tool get_ticket of tickets"]);
+        let failed = "the tool search_tickets of tickets: its call failed".to_owned();
+        assert!(drafted.left_out.contains(&failed), "{:?}", drafted.left_out);
+        let used = "Tool search_tickets";
+        assert!(!drafted.used.contains(used), "{}", drafted.used);
+    }
+
+    /// #3799, rule 6: with people outside the stand-in's audience in the chat, the model is
+    /// offered no MCP tool, whether it is on for drafts or the topic's, so none is called and
+    /// no result reaches it: it asks, saying its tools weren't checked.
+    #[tokio::test]
+    async fn with_people_outside_the_audience_no_tool_result_reaches_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let log = with_tickets(&profile, &dir, &["get_ticket"]);
+        StandIn::update(&profile.standin_path(), |standin| {
+            standin.topics[0].mcp = [("tickets".to_owned(), strings(&["get_ticket"]))].into();
+            Ok(())
+        })
+        .unwrap();
+        let topic = Some("payments-release");
+        let entry = taken(&profile, EXPORTS, RULE_AUDIENCE, "outsiders", topic);
+        let model = ToolModel::default();
+
+        let drafted = model.draft(&profile, &entry, Choice::default()).await;
+
+        assert_eq!(model.offered(), Vec::<String>::new());
+        assert!(!log.exists(), "a tool was called");
+        assert_eq!(drafted.text, "");
+        assert_eq!(drafted.sources, []);
+        assert!(drafted.questions[0].question.ends_with(NOT_CHECKED));
+        assert!(
+            drafted.left_out[0].contains("your MCP tools"),
+            "{:?}",
+            drafted.left_out
+        );
+        let prompt = model.last_prompt();
+        assert!(!prompt.contains("Dana Reed"), "{prompt}");
+        assert!(!prompt.contains("tickets"), "{prompt}");
+    }
+
+    /// #3799: a question the model asked without saying what was checked says it anyway, with
+    /// the tool the draft called. Once answered, the same question isn't asked again, though
+    /// another draft checked something else for it.
+    #[tokio::test]
+    async fn each_question_says_what_was_checked_and_an_answered_one_is_not_asked_again() {
+        let mut gathered = Gathered {
+            checked: strings(&["your knowledge base", "your memory"]),
+            mcp: [("tickets".to_owned(), {
+                let mut tickets = McpServer::local("tickets", Vec::new());
+                tickets.tools = strings(&["get_ticket"]);
+                tickets
+            })]
+            .into(),
+            ..Gathered::default()
+        };
+        let calls = McpCalls::default();
+        let timing = crate::llm::timing::TimingRecorder::default();
+        timing.name_calls(calls.clone());
+        let call = json!({ "toolCallId": "1", "mcpServerName": "tickets",
+            "mcpToolName": "get_ticket" });
+        timing.note_copilot_event("tool.execution_start", &call, std::time::Instant::now());
+        gathered.called(&calls);
+
+        let found = questions_of(&json!([MOVED, WHO]), &[], &gathered);
+
+        let questions: Vec<&str> = found.iter().map(|asked| asked.question.as_str()).collect();
+        let says = "Checked: your knowledge base, your memory, the tool get_ticket of tickets.";
+        assert_eq!(questions, [format!("{MOVED} {says}"), WHO.to_owned()]);
+        let answered = [asked(MOVED, "the question", Some(YES))];
+        assert_ne!(answered[0].question, questions[0]);
+        assert_eq!(questions_of(&json!([MOVED]), &answered, &gathered), []);
+    }
+
+    /// #3799: Codex refuses a task with MCP servers, so a stand-in that runs on it drafts
+    /// without the tools that are on, saying so, instead of failing each draft.
+    #[tokio::test]
+    async fn a_draft_on_codex_goes_without_the_tools_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        with_tickets(&profile, &dir, &["get_ticket"]);
+        let entry = taken(&profile, EXPORTS, 8, "no answer", None);
+        let model = settling();
+        let asking = Asking {
+            provider: Provider::Codex,
+            ..model.asking()
+        };
+        let request = request(&profile, &entry.id, None, None, NOW).unwrap();
+
+        let drafted = draft_requested(&profile, request, &asking, &FakeReach::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            drafted.left_out,
+            [
+                "the tools of tickets (get_ticket): the stand-in's model runs on Codex, which \
+                 can't use MCP servers here"
+            ]
+        );
+        assert!(!model.prompts()[0].contains("Your tools only read."));
+    }
+
+    /// Remembers for later, `to`, with `labels`, Alice's answer [`OWNS`] to [`WHO`], which a
+    /// draft of the answer to [`EXPORTS`] asked her: then the entry of a like question in
+    /// another message.
+    async fn remembered_then_asked_again(
+        profile: &Profile,
+        to: crate::standin::remembering::To,
+        labels: &[&str],
+    ) -> Entry {
+        use crate::standin::remembering::{Remember, remember};
+        let entry = taken(profile, EXPORTS, 8, "no answer", None);
+        let first = drafted(profile, &entry, &settling(), &FakeReach::default()).await;
+        assert_eq!(first.questions, [asked(WHO, "the question", None)]);
+        let output = json!({ "answer": "Dana Reed owns them." });
+        drafted_with(profile, &entry.id, &[(WHO, OWNS)], output, false).await;
+        let chosen = Remember {
+            question: WHO.to_owned(),
+            labels: strings(labels),
+            to,
+        };
+        let (recipients, squads) = Default::default();
+        remember(profile, &entry.id, &chosen, &recipients, &squads, NOW).unwrap();
+        let again = "Whose are the billing exports these days?";
+        taken(profile, again, 8, "no answer", None)
+    }
+
+    /// #3799: Remember for later, then a like question in another message: the draft answers
+    /// from the remembered answer, cites it and asks nothing, whether it was remembered as a
+    /// memory item or as a topic's FAQ entry, and what the first draft had checked isn't part
+    /// of it. Once the owner forgets the memory item, the draft asks again.
+    #[tokio::test]
+    async fn a_remembered_answer_settles_a_like_question_in_another_message() {
+        use crate::standin::remembering::{To, forget, items};
+        let topic = "payments-release".to_owned();
+        let when = log::time(NOW);
+        for (to, from, detail) in [
+            (
+                To::Memory,
+                From::Memory,
+                format!("you remembered it {when}"),
+            ),
+            (
+                To::Topic(topic.clone()),
+                From::Faq,
+                format!("the topic {topic}"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = alice(&dir);
+            let later = remembered_then_asked_again(&profile, to, &[]).await;
+            let model = settling();
+
+            let second = drafted(&profile, &later, &model, &FakeReach::default()).await;
+
+            assert_eq!(second.text, "Dana Reed owns them.");
+            assert_eq!(second.questions, []);
+            let source = DraftSource {
+                from,
+                title: EXPORTS.to_owned(),
+                detail: Some(detail),
+            };
+            assert_eq!(second.sources, [source]);
+            let prompt = &model.prompts()[0];
+            let said = format!("Question: {EXPORTS}\nAnswer: {OWNS}");
+            assert!(prompt.contains(&said), "{prompt}");
+            assert!(prompt.contains("don't ask it again"), "{prompt}");
+            assert!(!prompt.contains("no owner named."), "{prompt}");
+            if from == From::Memory {
+                let named = format!("Memory {EXPORTS:?}");
+                assert!(second.used.contains(&named), "{}", second.used);
+                forget(&profile, &items(&profile).unwrap()[0].id).unwrap();
+                let third = drafted(&profile, &later, &model, &FakeReach::default()).await;
+                assert_eq!(third.questions, [asked(WHO, "the question", None)]);
+            }
+        }
+    }
+
+    /// #3799: a remembered answer the owner labeled beyond what the stand-in's askers may get
+    /// never reaches the model, which asks again; the draft says why it went without it.
+    #[tokio::test]
+    async fn a_remembered_answer_labeled_beyond_the_askers_labels_is_left_out() {
+        use crate::standin::remembering::To;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let later = remembered_then_asked_again(&profile, To::Memory, &["Confidential"]).await;
+        let model = settling();
+
+        let drafted = drafted(&profile, &later, &model, &FakeReach::default()).await;
+
+        assert_eq!(drafted.questions, [asked(WHO, "the question", None)]);
+        assert_eq!(
+            drafted.left_out,
+            [format!(
+                "your remembered answer to {EXPORTS:?}: you labeled it Confidential, which the \
+                 stand-in's askers may not get"
+            )]
+        );
+        assert!(!model.prompts()[0].contains("Dana Reed"));
     }
 }
