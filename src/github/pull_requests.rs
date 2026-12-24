@@ -506,19 +506,24 @@ impl GithubCredentials {
     }
 
     pub(crate) async fn pull_request_diff(&self, slug: &str, number: u64) -> Result<String> {
-        let mut cmd = self.gh_command();
-        cmd.args([
+        let args = [
             "api",
             "--hostname",
             &self.host,
             "--header",
             "Accept: application/vnd.github.diff",
             &format!("repos/{slug}/pulls/{number}"),
-        ]);
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .context("GitHub didn't answer the pull request diff request")?
-            .context("running the GitHub CLI (gh)")?;
+        ];
+        let out = RAW_API
+            .read(&args, |args| async move {
+                let mut cmd = self.gh_command();
+                cmd.args(args);
+                tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                    .await
+                    .context("GitHub didn't answer the pull request diff request")?
+                    .context("running the GitHub CLI (gh)")
+            })
+            .await?;
         if !out.status.success() {
             bail!(
                 "GitHub couldn't provide the pull request diff: {}",

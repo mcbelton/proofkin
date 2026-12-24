@@ -15,7 +15,9 @@ the kind of check:
 - **A commit status**, as classic Jenkins reports one: its context, state, description and
   target URL.
 
-Proofkin redacts all of it first. Then the round gives its model (issue #1657):
+Proofkin strips terminal colors from logs, whether `gh` returns the codes directly or writes
+them in caret notation (`^[[36;1m`), so it can match failed test names in either form (#3850).
+Proofkin redacts the data first. Then the round gives its model (issue #1657):
 
 - **The log, in its prompt**: whole when it is short, else an excerpt of its first failures
   and its last lines ([a long log](#a-long-log)). Of another app's check run or a status, the
@@ -51,6 +53,9 @@ time and ask a person (issues #1096, #1267 and #2968):
   a job that sets none or sets it by an expression, and when a workflow can't be read. A run
   that waits for a person to approve a deployment, or that outlasts its timeout, ends the wait.
 - **It reads the failed job's own log as soon as that job ends**, without waiting for the run.
+  Proofkin asks `gh api` to allow terminal escape sequences so colored logs reach the round
+  with `gh` 2.108 and later. If an older `gh` rejects the flag, Proofkin retries without it
+  and leaves it off until Proofkin restarts (issue #3850).
   A test failure can go to the model at once, unless the step first waits for a
   [known flake's re-run](pull-request-steps.md#known-flakes) or
   [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).

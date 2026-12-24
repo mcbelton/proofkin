@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "CI-RAW-JOB-LOG-3850",
+      "area": "pull-requests",
+      "claim": "A CI-fix round can read a failed job's own colored log while its run continues (issue #3850). Proofkin asks gh api to allow escape sequences, retries without the flag only when gh reports that flag unknown, and remembers that for the process. An HTTP 404 still means no log and doesn't disable the flag.",
+      "tests": [
+        "lib::pulls::ci::a_colored_job_log_reaches_the_round_while_the_run_continues",
+        "lib::pulls::ci::an_older_gh_retries_the_job_log_without_the_flag_and_remembers",
+        "lib::pulls::ci::a_missing_job_log_does_not_retry_or_disable_the_flag",
+        "pull_reviews::ci_fix_names_the_failed_linux_job_on_the_first_look_while_windows_runs"
+      ]
+    },
+    {
+      "id": "CI-LOG-COLORS-3850",
+      "area": "pull-requests",
+      "claim": "CI log excerpts and failed-test matching see plain lines whether gh returns raw colors or caret notation. Incomplete sequences and ordinary text are preserved.",
+      "tests": [
+        "lib::pulls::ci::excerpt::log_lines_lose_both_raw_and_caret_escape_sequences",
+        "lib::pulls::ci::excerpt::incomplete_or_invalid_sequences_stay_in_the_log_line",
+        "lib::pulls::ci::excerpt::caret_colors_do_not_change_the_test_named_by_a_failure"
+      ]
+    }
+  ]
+}

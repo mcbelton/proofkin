@@ -2,7 +2,7 @@
 //! calls made with the same account.
 
 use super::*;
-use crate::github::secondary_rate_limit;
+use crate::github::{RAW_API, secondary_rate_limit};
 
 /// GitHub's GraphQL API (the GitHub CLI; a fake in tests).
 #[async_trait]
@@ -331,17 +331,17 @@ impl GhApi {
     /// Downloads the bytes REST `endpoint` answers with (a release asset's), taking up to
     /// `wait`.
     pub(crate) async fn download(&self, endpoint: &str, wait: Duration) -> Result<Vec<u8>> {
-        let out = self
-            .call_without_body(
-                &[
-                    "--header",
-                    "Accept: application/octet-stream",
-                    endpoint,
-                    "--hostname",
-                    &self.creds.host,
-                ],
-                wait,
-            )
+        let args = [
+            "--header",
+            "Accept: application/octet-stream",
+            endpoint,
+            "--hostname",
+            &self.creds.host,
+        ];
+        let out = RAW_API
+            .read(&args, |args| async move {
+                self.call_without_body(&args, wait).await
+            })
             .await?;
         if !out.status.success() {
             bail!(
