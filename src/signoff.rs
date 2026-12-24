@@ -61,6 +61,7 @@ const DECLINE_DECISIONS: &str = "The owner decided these, each on its date and w
 
 pub(crate) struct Review {
     pub(crate) profile: Profile,
+    pub(crate) release_bump: Option<crate::plan::ReleaseBump>,
     pub(crate) origin: String,
     pub(crate) criteria: String,
     pub(crate) interrupted: bool,
@@ -1253,6 +1254,7 @@ mod tests {
 
         let review = Review {
             profile: profile.clone(),
+            release_bump: None,
             origin: "step build of run test".into(),
             criteria: "Review it".into(),
             interrupted: false,
@@ -1326,6 +1328,7 @@ mod tests {
         profile.save().unwrap();
         let review = Review {
             profile: profile.clone(),
+            release_bump: None,
             origin: "step ok of run test".into(),
             criteria: "Review it".into(),
             interrupted: false,
@@ -1431,6 +1434,7 @@ mod tests {
         profile.save().unwrap();
         let review = Review {
             profile: profile.clone(),
+            release_bump: None,
             origin: "Delegated sign-off ok of run test".into(),
             criteria: "Run the 200-run loops on Linux and Windows.".into(),
             interrupted: false,

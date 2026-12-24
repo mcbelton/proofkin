@@ -20580,6 +20580,11 @@ fn the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed() {
     needs_you_cases("items");
 }
 
+#[test]
+fn release_cards_time_each_stage_and_needs_you_opens_the_held_release() {
+    needs_you_cases("releases");
+}
+
 /// The Needs you strip is headed "N need you", and each row says what, where, why and since
 /// when, with the Needs you chip only and no dismiss; past five the rest fold under "N more".
 /// Its status line says what entered and left it, a row stays until it is resolved, the strip
@@ -24854,6 +24859,11 @@ fn address_now_on_a_lessons_pull_request_picks_its_worker_and_asks_before_one_th
 #[test]
 fn the_merging_card_turns_taking_over_dependency_bot_pull_requests_on_per_repository() {
     settings_cases("deps");
+}
+
+#[test]
+fn settings_change_automatic_releases_and_all_four_triggers_per_github_repository() {
+    settings_cases("releases");
 }
 
 /// Issue #2522: GitHub and the tracker › GitHub events, after Repository trackers, shows each
@@ -45230,6 +45240,166 @@ async fn a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_t
     );
 }
 
+fn release_fixture() -> TrackerFixture {
+    use proofkin::github::{Repo, RepoStore};
+
+    let fixture = TrackerFixture::new();
+    RepoStore {
+        repos: ["app", "web"]
+            .into_iter()
+            .map(|name| Repo {
+                name: name.into(),
+                slug: format!("acme/{name}"),
+                host: "github.com".into(),
+                path: fixture.home.path().join(name),
+                branch: "main".into(),
+            })
+            .collect(),
+    }
+    .save(&fixture.profile.repos_path())
+    .unwrap();
+    fixture
+}
+
+async fn release_auto(fixture: &TrackerFixture, args: &[&str]) -> Value {
+    let out = fixture
+        .command(&["release", "auto", "--repo", "acme/app", "--profile", "boss"])
+        .args(args)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn release_auto_parses_one_trigger_and_keeps_other_settings_across_invocations() {
+    let fixture = release_fixture();
+    let defaults = json!({"enabled": false, "trigger": "after-set", "workflows": []});
+    assert_eq!(release_auto(&fixture, &[]).await, defaults);
+    let configured = release_auto(
+        &fixture,
+        &[
+            "--after",
+            "5",
+            "--workflow",
+            "ci",
+            "--workflow",
+            "Windows CI",
+        ],
+    )
+    .await;
+    assert_eq!(
+        configured,
+        json!({"enabled": false, "trigger": {"after": 5}, "workflows": ["ci", "Windows CI"]})
+    );
+    let mut enabled = configured.clone();
+    enabled["enabled"] = json!(true);
+    assert_eq!(release_auto(&fixture, &["on"]).await, enabled);
+    assert_eq!(release_auto(&fixture, &["show"]).await, enabled);
+    for args in [
+        &["--after", "0"][..],
+        &["--after-set", "--urgent"],
+        &["--after", "3", "--schedule", "every 2h"],
+        &["--schedule", "never"],
+        &["--workflow", "ci", "--branch-protection"],
+        &["show", "--urgent"],
+    ] {
+        let out = fixture
+            .command(&["release", "auto", "--repo", "app", "--profile", "boss"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success() && !out.stderr.is_empty(), "{args:?}");
+    }
+    assert_eq!(release_auto(&fixture, &["off"]).await, configured);
+    assert_eq!(
+        release_auto(&fixture, &["--urgent"]).await["trigger"],
+        "urgent"
+    );
+    let scheduled = release_auto(&fixture, &["--schedule", "weekdays 08:30"]).await;
+    assert_eq!(scheduled["trigger"], json!({"schedule": "weekdays 08:30"}));
+    let reset = release_auto(&fixture, &["--after-set", "--branch-protection"]).await;
+    assert_eq!(reset, defaults);
+}
+
+#[tokio::test]
+async fn release_auto_round_trips_between_settings_and_the_cli_only_for_the_linked_repository() {
+    let fixture = release_fixture();
+    let home = fixture.home.path().join("profiles");
+    let (agent, port, token) = ui_of(&home, "boss").await;
+    let path = "/api/repos/app/release-auto";
+    let call = |method, path, body| call_ui(port, Some(&token), method, path, body);
+    let defaults = json!({"enabled": false, "trigger": "after-set", "workflows": []});
+    let read = call("GET", path, Value::Null).await;
+    assert_eq!(read.status, 200, "{}", read.body);
+    assert_eq!(read.json(), defaults);
+    let settings = json!({
+        "enabled": true, "trigger": {"schedule": "daily 09:00"}, "workflows": ["ci", "ux"]
+    });
+    let denied = call_ui(port, None, "PUT", path, settings.clone()).await;
+    assert_eq!(denied.status, 401);
+    let saved = call("PUT", path, settings.clone()).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.json(), settings);
+    let release = "/api/repos/app/release";
+    assert_eq!(
+        call_ui(port, None, "GET", release, Value::Null)
+            .await
+            .status,
+        401
+    );
+    let state = call("GET", release, Value::Null).await.json();
+    assert_eq!(state["stage"], "trigger");
+    assert!(state["entered_ms"].is_number());
+    let snapshot = call("GET", "/api/state", Value::Null).await.json();
+    assert_eq!(snapshot["releases"][0]["folder"], "app");
+    assert_eq!(snapshot["releases"][0]["entered_ms"], state["entered_ms"]);
+    assert!(
+        call("GET", "/api/repos/web/release", Value::Null)
+            .await
+            .json()
+            .is_null()
+    );
+    for body in [
+        json!({}),
+        json!({"enabled": false, "trigger": null}),
+        json!({"enabled": false, "trigger": {"after": 0}}),
+        json!({"trigger": {"schedule": "every 2m"}}),
+        json!({"trigger": {"schedule": "18446744073709551615d"}}),
+        json!({"trigger": "unknown"}),
+        json!({"workflows": ["ci", " "]}),
+        json!({"enabled": false, "workflow": ["ci"]}),
+    ] {
+        let bad = call("PUT", path, body).await;
+        assert_eq!(bad.status, 400, "{}", bad.body);
+        assert!(bad.json()["error"].is_string());
+    }
+    assert_eq!(release_auto(&fixture, &[]).await, settings);
+    let off = release_auto(&fixture, &["off"]).await;
+    assert_eq!(call("GET", path, Value::Null).await.json(), off);
+    let reset = call("PUT", path, json!({"workflows": []})).await;
+    assert_eq!(
+        reset.json(),
+        json!({"enabled": false, "trigger": {"schedule": "daily 09:00"}, "workflows": []})
+    );
+    let other = call("GET", "/api/repos/web/release-auto", Value::Null).await;
+    assert_eq!(other.json(), defaults);
+    let unknown = call("GET", "/api/repos/nope/release-auto", Value::Null).await;
+    assert_eq!(unknown.status, 404);
+    let mut linked = proofkin::github::RepoStore::load(&fixture.profile.repos_path()).unwrap();
+    linked.repos[0].slug = "acme/other".into();
+    linked.save(&fixture.profile.repos_path()).unwrap();
+    assert_eq!(call("GET", path, Value::Null).await.json(), defaults);
+    agent.shutdown().await;
+}
+
 /// Runs one part of tests/repo_settings.test.cjs (#2197) in node: Settings' Repository accounts
 /// and Repository trackers, and the plan check's privacy guard error.
 fn repo_settings_case(part: &str) {
@@ -45412,6 +45582,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "ui/app/30-squads.js",
             "for (const i of inputs) i.disabled = true;",
             "checkboxes, not buttons",
+        ),
+        (
+            "ui/app/35-plan-settings.js",
+            "fields.disabled = true;",
+            "the release settings' fields while they save, not buttons: Save is busy and has the focus",
         ),
         (
             "ui/app/40-schedules.js",

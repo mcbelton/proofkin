@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-AUTO-SETTINGS-3615",
+      "area": "evidence",
+      "claim": "Automatic releases are off by default for each linked repository. The release auto command and the Settings API share persistent settings for the switch, one trigger (merged item count, completed set, P0/P1 or schedule) and default branch workflows (branch protection unless overridden). Changing a trigger or workflows alone does not turn releases on. Invalid changes leave the saved choices intact, and another repository linked under the same name does not inherit them.",
+      "tests": [
+        "ui::release_auto_parses_one_trigger_and_keeps_other_settings_across_invocations",
+        "ui::release_auto_round_trips_between_settings_and_the_cli_only_for_the_linked_repository"
+      ]
+    }
+  ]
+}

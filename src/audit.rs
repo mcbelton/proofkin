@@ -90,7 +90,7 @@ pub struct AuditEntry {
     /// or `release` (its release can't run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_by: Option<String>,
-    /// What the boss's model said when it answered a delegated plan sign-off.
+    /// The model's answer or the release policy's reason for a delegated plan sign-off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_note: Option<String>,
     /// Not a task: the boss merged a plan's pull request for its owner (`origin` says which).
@@ -1787,26 +1787,28 @@ impl AuditLog {
     }
 
     fn append(&self, entry: &impl Serialize) {
-        let _guard = self.lock.lock().unwrap();
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            let mut line = serde_json::to_vec(entry)?;
-            line.push(b'\n');
-            file.write_all(&line)
-        })();
-        match result {
-            Ok(()) => WRITTEN.notify_waiters(),
-            Err(e) => eprintln!(
+        if let Err(e) = self.try_append(entry) {
+            eprintln!(
                 "warning: could not write audit log {}: {e}",
                 self.path.display()
-            ),
+            );
         }
+    }
+
+    pub(crate) fn try_append(&self, entry: &impl Serialize) -> std::io::Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        WRITTEN.notify_waiters();
+        Ok(())
     }
 
     /// The last `limit` task entries, oldest first. Unreadable lines are skipped.

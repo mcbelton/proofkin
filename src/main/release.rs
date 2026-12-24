@@ -1,7 +1,56 @@
 use super::*;
+use proofkin::repo_lessons::By;
+use proofkin::repo_lessons::release_auto::{Change, Settings, Trigger};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum AutoSetting {
+    On,
+    Off,
+    Show,
+}
+
+#[derive(ClapArgs)]
+pub(super) struct AutoArgs {
+    /// Show settings by default. Changing only a trigger or workflows keeps the switch as is.
+    #[arg(value_enum)]
+    setting: Option<AutoSetting>,
+    /// The linked repository: its folder name or owner/name.
+    #[arg(long)]
+    repo: String,
+    /// Start after N merged items (at least one).
+    #[arg(long, group = "trigger", value_name = "N")]
+    after: Option<std::num::NonZeroU32>,
+    /// Start after a set is complete (the default).
+    #[arg(long, group = "trigger")]
+    after_set: bool,
+    /// Start as soon as a P0 or P1 item merges.
+    #[arg(long, group = "trigger")]
+    urgent: bool,
+    /// Start on a plan schedule in the boss's local time, e.g. "weekdays 08:30".
+    #[arg(long, group = "trigger", value_name = "WHEN")]
+    schedule: Option<String>,
+    /// Replace the default branch workflows to wait for. Repeat for each name.
+    #[arg(long, value_name = "NAME")]
+    workflow: Vec<String>,
+    /// Follow the default branch's required workflows again (the default).
+    #[arg(long, conflicts_with = "workflow")]
+    branch_protection: bool,
+    /// Print settings as JSON.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    profile: ProfileArg,
+}
 
 #[derive(Subcommand)]
 pub(super) enum ReleaseCommand {
+    /// Show or change a linked repository's automatic release settings (off by default).
+    #[command(after_help = "\
+examples:
+  proofkin release auto --repo shop --profile boss
+  proofkin release auto on --after 5 --workflow ci --workflow ux --repo acme/shop --profile boss
+  proofkin release auto off --repo shop --profile boss")]
+    Auto(AutoArgs),
     /// Release notes: the pull requests merged into the default branch since the last
     /// release, each with its author and the issues it closed, grouped by the issues' kind
     /// labels (feature, enhancement, bug, documentation, task; else Other). Read with the
@@ -59,6 +108,7 @@ examples:
 
 pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
     match command {
+        ReleaseCommand::Auto(args) => auto(args)?,
         ReleaseCommand::Notes {
             repo,
             since,
@@ -103,6 +153,60 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
                 published.title, published.repo, published.commit, published.url
             );
         }
+    }
+    Ok(())
+}
+
+fn auto(args: AutoArgs) -> Result<()> {
+    let change = Change {
+        enabled: match args.setting {
+            Some(AutoSetting::On) => Some(true),
+            Some(AutoSetting::Off) => Some(false),
+            _ => None,
+        },
+        trigger: if args.after_set {
+            Some(Trigger::AfterSet)
+        } else if args.urgent {
+            Some(Trigger::Urgent)
+        } else if let Some(n) = args.after {
+            Some(Trigger::After(n))
+        } else {
+            args.schedule.map(Trigger::Schedule)
+        },
+        workflows: (args.branch_protection || !args.workflow.is_empty()).then_some(args.workflow),
+    };
+    let profile = Profile::open(&args.profile.name)?;
+    let repo = repo::linked_repo(&profile, &args.repo)?;
+    let settings = if change == Change::default() {
+        Settings::read(&profile, &repo)?
+    } else {
+        if matches!(args.setting, Some(AutoSetting::Show)) {
+            bail!("show cannot change the trigger or workflows");
+        }
+        let by = By {
+            name: profile.name.clone(),
+            id: profile.identity()?.public().to_string(),
+        };
+        change.save(&profile, &repo, &by, "the command line")?
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&settings)?);
+    } else {
+        let state = if settings.enabled { "on" } else { "off" };
+        let trigger = match settings.trigger {
+            Trigger::After(n) => format!("after {n} merged items"),
+            Trigger::AfterSet => "after a set".into(),
+            Trigger::Urgent => "as soon as a P0 or P1 item merges".into(),
+            Trigger::Schedule(when) => format!("{when} (local time)"),
+        };
+        let workflows = if settings.workflows.is_empty() {
+            "required by branch protection".into()
+        } else {
+            settings.workflows.join(", ")
+        };
+        println!("automatic releases of {}: {state}", repo.slug);
+        println!("  start: {trigger}");
+        println!("  default branch workflows: {workflows}");
     }
     Ok(())
 }

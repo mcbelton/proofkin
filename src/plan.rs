@@ -106,6 +106,7 @@ mod placement;
 pub mod priority;
 mod prompts;
 mod pull_requests;
+mod release_bump;
 pub mod releases;
 mod remakes;
 mod restarts;
@@ -149,6 +150,7 @@ pub use priority::{
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{applies, pr_ask, pr_branch_sources, pr_sources};
+pub use release_bump::ReleaseBump;
 pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
@@ -1919,6 +1921,8 @@ pub struct RunContext {
     pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// Only the repository's release flow supplies this, never the plan or a peer.
+    pub release_bump: Option<ReleaseBump>,
     /// The skills, with the factory, its pinned steps' releases are resolved with and checked
     /// again with before each is sent (#3048), when it has no `owner_profile`: a team run's,
     /// its leader's profile's, which prepared its plan.

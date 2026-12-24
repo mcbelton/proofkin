@@ -11,6 +11,7 @@ section is the source.
 - [Untrusted text](#untrusted-text)
 - [Unrelated text](#unrelated-text)
 - [Responsible AI](#responsible-ai)
+- [The boss approving a sign-off by itself](#the-boss-approving-a-sign-off-by-itself)
 - [Privacy](#privacy)
 - [Compliance](#compliance)
 - [Showing and posting](#showing-and-posting)
@@ -482,6 +483,21 @@ section is the source.
     ([improvement](agent-factory.md#12-improvement)).
   - No sensitive task content is copied into a proposal: it gets outcomes, case ids and
     redacted outputs, never a task's text.
+
+## The boss approving a sign-off by itself
+
+([#3615](https://github.com/mcbelton/proofkin/issues/3615).) Separate from delegated
+model reviews, the boss can approve a version bump without a model under the
+**bump sign-off policy** of a repository's [release flow](releases.md), which is off until the
+owner turns the flow on for that repository
+([turning it on](releases.md#turning-it-on)).
+
+- It approves a release's bump only when the signed patch is exactly a change of the
+  `version` lines of `Cargo.toml` and `Cargo.lock`. It refuses any other diff, and the
+  sign-off then waits for the owner as any does
+  ([the bump and its sign-off policy](releases.md#the-bump-and-its-sign-off-policy)).
+- Each decision, an approval or a refusal, goes in the audit log with its reason, and an
+  approval says that the policy gave it and no person did.
 
 ## Privacy
 
