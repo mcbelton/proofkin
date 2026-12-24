@@ -974,6 +974,8 @@ struct Shared {
     github_asked: Mutex<BTreeSet<PathBuf>>,
     /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
     tracker_state: cached::Cached<github::TrackerFound>,
+    /// Suggest next's last answer and single refresh per board.
+    suggestions: github::Suggestions,
     /// Settings' repository accounts, trackers and event subscriptions (#3536).
     repo_accounts: cached::Cached<repo_settings::AccountsFound>,
     /// The Inbox's version and its last read, which `GET /api/inbox?since=` answers from and
@@ -2184,6 +2186,7 @@ async fn start_inner(
         github_state: github_kept,
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
+        suggestions: Default::default(),
         repo_accounts,
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir)),
     });
@@ -3024,7 +3027,10 @@ async fn start_inner(
         )
         .route("/api/tracker/add/preview", post(preview_board_add))
         .route("/api/tracker/sync", post(sync_tracker))
-        .route("/api/tracker/suggest", post(tracker_suggest))
+        .route(
+            "/api/tracker/suggest",
+            get(github::last_suggestions).post(tracker_suggest),
+        )
         .route("/api/tracker/close", post(tracker_close))
         .route("/api/skills", get(list_skills).post(tools::add_skill))
         .route(

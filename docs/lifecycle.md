@@ -1534,7 +1534,7 @@ effort and items to plan together), read from the items' labels, needs, age and 
 plans running and the files they change, recent failed runs and the plan conventions. It
 never drafts or submits: each suggestion's **Draft with a model…** opens filled in with the
 item and target, and the answer is untrusted text, shown inert. Scripts use
-`POST /api/tracker/suggest` and `POST /api/tracker/close`; see
+`POST /api/tracker/suggest`, `GET /api/tracker/suggest` and `POST /api/tracker/close`; see
 [docs/board-items.md](board-items.md). Facts and labels that don't fit beside the title
 wrap onto lines of their own under it, where the title starts, and
 none is cut. An item in another item's tree shows only there; one whose parent isn't listed
@@ -1614,7 +1614,8 @@ leaves it out and says so in its comment. An issue whose plan failed or was canc
 be planned again, and says so (*plan 408 failed on it*).
 **Suggest next**, above the list, asks your profile's model which Ready items to plan next,
 and where (`POST /api/tracker/suggest`). While it waits the button says *Suggesting…* and
-can't be pressed again, and a status says what it is doing. It shows up to 3 suggestions,
+can't be pressed again. The last suggestions stay visible with their age and *updating…*
+until the page reads the result with `GET`. It shows up to 3 suggestions,
 best first, each marked *Model's suggestion N*, with its item and short bullets: why now,
 and its target (where it should run, its effort and the items to plan with it). An error
 or an empty answer says so. The model's words are shown as text, never as links, markup or
@@ -1663,9 +1664,10 @@ since its last read when it refreshes, one level of sub-issues, and closed ones 
 **What to plan next, and closing done items** (#2812). `POST /api/tracker/suggest` asks your
 profile's model which of the board's Ready items to plan next and where. A Ready item is an
 open issue whose board status is *Ready*; without a board, every open issue counts. Items
-whose sub-issues are all done are left out, and so are issues a plan running here works on.
-The model gets the Ready items, in Board items' order (by priority, severity and kind, then
-number), with their labels, needs and age, the plans running here with
+whose sub-issues are all done are left out, and so are issues a running plan or step works
+on or an open pull request closes. The model gets up to 40 Ready items, in Board items'
+order (by priority, severity and kind, then oldest first), with their labels, needs and age,
+the plans running here with
 the files they change, the runs that failed in the last 14 days, your squads, and the linked
 repositories' plan conventions. All of it goes to the model as external content. Its answer
 is checked before you see it. At most 3 suggestions are kept, best first, and each names a
@@ -1676,8 +1678,11 @@ field is `low`, `medium` or `high`, or null. `together` lists at most 3 other Re
 plan with it, each `{item, title}`, with `repo` (as a suggestion has) for an issue outside
 the tracker's repository. The answer says `"untrusted": true`, and the endpoint drafts, starts and
 changes nothing. With no Ready items, it answers an empty list without calling the model.
-An answer that isn't JSON is asked for again, and after the last try the endpoint answers
-502. `POST /api/tracker/close` with `{"number": N}` (and `"repo"` for another tracker
+The POST returns the last good answer immediately and starts or joins a refresh.
+Poll `GET /api/tracker/suggest` until `state_refreshing` is false. An answer that isn't
+JSON is asked for again; if the last try fails, `error` says why alongside the last good
+answer and its `state_at_ms`. See [Board items](board-items.md#api).
+`POST /api/tracker/close` with `{"number": N}` (and `"repo"` for another tracker
 repository) closes an item from **All sub-issues done**: it comments, closes the issue as
 completed and sets its board item to Done. It answers 409 while one of the item's sub-issues
 is still open (*still has 1 of its 2 sub-issues open*), when the issue has no sub-issues, or

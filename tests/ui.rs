@@ -21721,7 +21721,7 @@ fn board_items_show_labels_order_by_priority_filter_by_label_and_close_done_item
 }
 
 /// Runs one section of Board items' Suggest next cases (tests/board_suggest.test.cjs) in node,
-/// on a fake board and a fake POST /api/tracker/suggest.
+/// on a fake board and a fake /api/tracker/suggest.
 fn board_suggest_cases(section: &str) {
     let cases =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_suggest.test.cjs");
@@ -21745,6 +21745,13 @@ fn board_suggest_cases(section: &str) {
 #[test]
 fn board_items_suggest_next_shows_ranked_suggestions_with_reasons_and_targets() {
     board_suggest_cases("shown");
+}
+
+/// Issue #3613: the POST shows the last suggestions and their age. GET polls update them
+/// in place, keep them on error and stop when Board items closes.
+#[test]
+fn board_items_suggest_next_refreshes_the_last_suggestions_in_place() {
+    board_suggest_cases("refresh");
 }
 
 /// Issue #2812: all the model wrote in a suggestion stays text: markup, links and images show

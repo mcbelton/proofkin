@@ -62,6 +62,9 @@ pub(super) struct StepCard {
     /// `pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pull: Option<PullSeen>,
+    /// The issue references sent to this pull request step, including work it carries.
+    #[serde(skip)]
+    pub(super) closes: Vec<String>,
     /// For a failed step: why, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) failure: Option<String>,
@@ -842,7 +845,7 @@ pub(super) fn plan_issues<'a>(
 }
 
 /// The repository of an issue's link (`https://github.com/owner/repo/issues/N`).
-fn issue_repo(url: &str) -> Option<String> {
+pub(super) fn issue_repo(url: &str) -> Option<String> {
     let (_, address) = url.split_once("://")?;
     let (_, path) = address.split_once('/')?;
     let (repo, _) = path.rsplit_once("/issues/")?;

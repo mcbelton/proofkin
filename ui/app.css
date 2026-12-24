@@ -2733,8 +2733,8 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .tracker-suggest-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
 .tracker-suggest > p { margin: 4px 0 0; }
 #tracker-suggest-status:empty, #tracker-suggest-error:empty { display: none; }
-.tracker-suggestions { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.tracker-suggestion { min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); overflow-wrap: anywhere; }
+.tracker-suggestions { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 30vh; overflow-y: auto; overflow-anchor: none; }
+.tracker-suggestion { flex: none; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); overflow-wrap: anywhere; }
 .tracker-suggestion-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .tracker-suggestion-head > .btn { margin-left: auto; }
 .tracker-suggestion-origin { flex: none; }

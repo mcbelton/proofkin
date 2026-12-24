@@ -53,6 +53,7 @@ struct Inner<T> {
 
 struct Slot<T> {
     value: Option<T>,
+    error: Option<String>,
     at_ms: Option<u128>,
     at: Option<Instant>,
     refreshing: bool,
@@ -64,6 +65,8 @@ struct Slot<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Snapshot<T> {
     pub value: Option<T>,
+    /// The last refresh's error, even when the value is still the last good one.
+    pub error: Option<String>,
     /// When the state was worked out, in ms since the Unix epoch.
     pub at_ms: Option<u128>,
     /// Whether a refresh runs now.
@@ -107,6 +110,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
                 failure,
                 slot: Mutex::new(Slot {
                     value: None,
+                    error: None,
                     at_ms: None,
                     at: None,
                     refreshing: false,
@@ -138,9 +142,19 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
     /// [`Cached::get`], and whether this call started the refresh that runs: that one began
     /// after anything the caller saw before it.
     pub fn fetch(&self) -> (Snapshot<T>, bool) {
+        self.fetch_if(false)
+    }
+
+    /// An explicit request for fresh state. Unlike a change, it joins a refresh in
+    /// progress without scheduling a second one.
+    pub fn refresh_now(&self) -> Snapshot<T> {
+        self.fetch_if(true).0
+    }
+
+    fn fetch_if(&self, force: bool) -> (Snapshot<T>, bool) {
         let mut slot = self.inner.slot.lock().unwrap();
         let stale = slot.at.is_none_or(|at| at.elapsed() >= self.inner.max_age);
-        let started = stale && !slot.refreshing;
+        let started = (force || stale) && !slot.refreshing;
         if started {
             slot.refreshing = true;
             start(self.inner.clone());
@@ -207,6 +221,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
     pub fn set(&self, value: T) {
         let mut slot = self.inner.slot.lock().unwrap();
         let changed = slot.value.as_ref() != Some(&value);
+        slot.error = (self.inner.failure)(&value);
         slot.value = Some(value);
         slot.at = Some(Instant::now());
         slot.at_ms = Some(super::now_ms());
@@ -251,6 +266,7 @@ impl<T> Inner<T> {
 fn snapshot<T: Clone>(slot: &Slot<T>) -> Snapshot<T> {
     Snapshot {
         value: slot.value.clone(),
+        error: slot.error.clone(),
         at_ms: slot.at_ms,
         refreshing: slot.refreshing,
     }
@@ -297,6 +313,7 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
             && slot.at.is_none_or(|at| at <= began)
         {
             let failed = (inner.failure)(&value);
+            slot.error.clone_from(&failed);
             let kept = slot
                 .value
                 .as_ref()
@@ -375,6 +392,7 @@ mod tests {
             first,
             Snapshot {
                 value: None,
+                error: None,
                 at_ms: None,
                 refreshing: true,
             },
