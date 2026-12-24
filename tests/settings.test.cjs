@@ -376,8 +376,9 @@ const reviewsInfo = {
 answer("GET /api/reviews", () => reviewsInfo);
 // The chat's conversations are kept until the owner deletes them: no retention (#1744).
 answer("GET /api/chat/settings", {
-  settings: { retention_days: null }, due: 0,
-  limits: { at_hand: 50, archived: 1000, messages: 200, message_chars: 40000, retention_days: 3650 },
+  settings: { retention_days: null, memory_model: null, memory_chars: 2000 }, due: 0,
+  limits: { at_hand: 50, archived: 1000, messages: 200, message_chars: 40000, retention_days: 3650,
+    memory_chars: 20000, memory_chars_min: 500, memory_chars_default: 2000 },
 });
 // Settings' repositories (#2197): ada's account is the default on github.com, and bob's account
 // is octo/app's; the profile's tracker isn't linked, and octo/app tracks its runs in its own issues.
@@ -457,7 +458,8 @@ run(slice("let taskLimitFolder = null;", "/// Runs a team plan request"), "app.j
 run(slice("function limitSize(", "/** The limits form's fields"), "app.js");
 run(slice("// ---------- plan settings ----------", "// ---------- schedules ----------"), "app.js");
 run(slice("// ---------- Work IQ ----------", "// ---------- tracker ----------"), "app.js");
-// Data and retention's chat conversations (#1744): the setting's state, from the chat's part.
+// Chat memory and Data and retention share the chat settings.
+run(statement("const chat ="), "app.js");
 run(statement("const chatList ="), "app.js");
 // Repository accounts and Repository trackers (#2197).
 run(statement("const repoSettings ="), "app.js");
@@ -471,6 +473,7 @@ for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "devices.js", "inbox.js", "settings-history.js", "settings.js"]) run(read(file), file);
 sandbox.initSettingsHistory();
+sandbox.initChatMemorySettings();
 const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadDepsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
 
 // ---------- helpers ----------
@@ -537,7 +540,7 @@ async function sectionsCases() {
   const names = plain(S.SETTINGS_SECTIONS.map((s) => s.name));
   assert.deepEqual(names, ["This agent", "Peers and allowlist", "Shared folders and checks", "Models and providers",
     "GitHub and the tracker", "Work IQ and notices", "Inbox", "Stand-in", "Digital workers and the factory", "Remote access",
-    "Tools and MCP servers", "Data and retention"]);
+    "Tools and MCP servers", "Chat", "Data and retention"]);
   const links = document.querySelectorAll("#settings-nav a");
   assert.deepEqual(links.map((a) => a.textContent), names);
   for (const section of S.SETTINGS_SECTIONS) {
@@ -579,8 +582,17 @@ async function sectionsCases() {
     workiq: "Signed in · notices off", "inbox-actions": "1 handler: review", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", devices: "3 devices signed in: this one and 2 others", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
     "chat-context": "32,000 tokens (the default)",
+    "chat-memory-model": "Off", "chat-memory-chars": "2,000 characters (the default)",
   };
   for (const [id, value] of Object.entries(expected)) assert.equal(nowValue(id), value, id);
+  go("#settings/chat");
+  assert.ok($("#chat-memory-off").hidden);
+  assert.ok(!$("#chat-memory-model-change").disabled);
+  await fire($("#chat-memory-chars-change"), "click");
+  assert.ok($("#chat-memory-chars-dialog").open);
+  await fire($("#chat-memory-chars-dialog"), "keydown", { key: "Escape" });
+  assert.equal(document.activeElement, $("#chat-memory-chars-change"));
+  go("#settings/access");
   assert.match(nowValue("data-folder"), /^Profile boss · data in C:\/data · your tasks in C:\/work$/);
   // A value the page doesn't know yet says so.
   assert.equal(S.settingsValue("merge", {}), "Loading…");
@@ -2866,6 +2878,10 @@ async function standinTryCases() {
 async function dialogsCases() {
   S.initSettings(win);
   go("#settings/standin");
+  for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog"]) {
+    assert.ok(DIALOGS.includes(id), `${id} is among the guarded dialogs`);
+    assert.equal($(`#${id}`).firstElementChild.localName, "template", "memory controls wait for the picker to open");
+  }
   const confirm = sandbox.prepareDialog("#confirm-dialog");
   const ok = $("#confirm-ok");
   const no = $("#confirm-cancel");
@@ -3943,6 +3959,37 @@ async function historyCases() {
   });
   assert.deepEqual(kept, [], "Cancel sends nothing");
   await fire($("#settings-history-close"), "click");
+
+  // A chat settings change refreshes both memory cards' histories, even when only Chat is open.
+  go("#settings/chat");
+  const light = { provider: "copilot", model: "tiny", labels: ["General"] };
+  const model = { setting: "chat.memory_model", label: "Chat: memory model", changes: [
+    change(11, today, "you", "web UI", null, light, { restorable: true })] };
+  const limit = { setting: "chat.memory_chars", label: "Chat: memory size limit", changes: [
+    change(12, yesterday, "you", "web UI", null, 800, { restorable: true })] };
+  history.settings.push(model, limit);
+  const chatSettings = answers.get("GET /api/chat/settings");
+  Object.assign(chatSettings.settings, { memory_model: light, memory_chars: 800 });
+  await S.loadChatSettings();
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(words($('#settings-chat [data-history="chat.memory_chars"] .settings-history-when')),
+    "Changed by you yesterday, 09:00 · web UI");
+  await fire($('#settings-chat [data-history="chat.memory_model"] [data-history-open]'), "click");
+  assert.equal(words($("#settings-history-h")), "History of the chat memory model");
+  assert.match(words($("#settings-history-list")), /"labels":\["General"\]/);
+  answer("POST /api/settings/history/restore", (body) => {
+    assert.equal(body.setting, "chat.memory_model");
+    assert.equal(body.change, 11);
+    chatSettings.settings.memory_model = null;
+    return { keep: 20, settings: [{ ...model, changes: [
+      change(13, today, "you", "web UI", light, null, { restores: 11, restorable: true })] }] };
+  });
+  await fire($("#settings-history-list [data-history-restore]"), "click");
+  await tick();
+  assert.equal(nowValue("chat-memory-model"), "Off");
+  assert.equal(nowValue("chat-memory-chars"), "800 characters");
+  assert.ok($("#chat-memory-off").hidden);
 }
 
 // ---------- upgrades ----------

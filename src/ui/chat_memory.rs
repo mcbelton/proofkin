@@ -370,6 +370,7 @@ pub(super) async fn correction(
 mod tests {
     use std::sync::Mutex;
 
+    use axum::extract::Query;
     use serde_json::json;
     use tokio::sync::Semaphore;
 
@@ -379,8 +380,9 @@ mod tests {
     use crate::chats::memory::{Loaded, Memory};
     use crate::chats::{Message, With};
     use crate::llm::{Executor, Provider, Ran};
+    use crate::models::Offered;
     use crate::profile::Profile;
-    use crate::ui::{UiInfo, start};
+    use crate::ui::{UiInfo, chats, models, settings_history, start};
 
     /// A call this agent's executor got: its provider, model, whether it was a question only,
     /// its access, and its prompt.
@@ -393,10 +395,34 @@ mod tests {
         gate: Semaphore,
     }
 
+    impl Light {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                gate: Semaphore::new(0),
+            })
+        }
+    }
+
     #[async_trait::async_trait]
     impl Executor for Light {
         fn providers(&self) -> Vec<Provider> {
             vec![Provider::Copilot]
+        }
+
+        async fn list_models(&self, provider: Provider) -> Result<Vec<Offered>> {
+            assert_eq!(provider, Provider::Copilot);
+            Ok(vec![
+                Offered {
+                    id: "light-1".into(),
+                    ..Offered::default()
+                },
+                Offered {
+                    id: "blocked".into(),
+                    policy: Some("disabled".into()),
+                    ..Offered::default()
+                },
+            ])
         }
 
         async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
@@ -435,38 +461,8 @@ mod tests {
     #[tokio::test]
     async fn an_answer_is_kept_while_its_memory_update_runs_held_on_this_agent() {
         let root = tempfile::tempdir().unwrap();
-        let mut config = AgentConfig::new(
-            "owner",
-            Profile::open_in(root.path(), "owner")
-                .unwrap()
-                .identity()
-                .unwrap(),
-        );
-        config.network = Network::Local;
-        config.bind = Some("127.0.0.1:0".parse().unwrap());
-        let (agent, events) = Agent::bind(config).await.unwrap();
-        let light = Arc::new(Light {
-            calls: Mutex::new(Vec::new()),
-            gate: Semaphore::new(0),
-        });
-        let server = start(
-            agent.clone(),
-            events,
-            UiInfo {
-                profile: Profile::open_in(root.path(), "owner").unwrap(),
-                network: Network::Local,
-                serving: false,
-                access: Access::Full,
-                workspace: root.path().to_path_buf(),
-                providers: vec![Provider::Copilot],
-                accounts: Vec::new(),
-                workers: None,
-            },
-            Some(light.clone() as Arc<dyn Executor>),
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .await
-        .unwrap();
+        let light = Light::new();
+        let (agent, server) = served(root.path(), Some(light.clone())).await;
         let s = server.shared.clone();
         let store = Conversations::of(&s.info.profile);
         let peer = "7".repeat(64);
@@ -494,11 +490,14 @@ mod tests {
             "no light model named"
         );
 
-        store
-            .change_settings(json!({
-                "memory_model": { "provider": "copilot", "model": "light-1" },
-            }))
-            .unwrap();
+        let Json(choices) = models::get_own(State(s.clone())).await.unwrap();
+        assert_eq!(choices["providers"], json!(["copilot"]));
+        assert_eq!(choices["listed"]["copilot"][0]["id"], "light-1");
+        let model = json!({
+            "provider": "copilot", "model": "light-1", "labels": ["General", "unlabeled"]
+        });
+        let saved = save(&s, json!({ "memory_model": model })).await.unwrap();
+        assert_eq!(saved["memory_model"], model);
         let id = ask(2);
         super::super::chats::keep_answer(&s, &id, answer(2));
         let kept = store.get(&id).unwrap().unwrap();
@@ -525,6 +524,9 @@ mod tests {
         assert_eq!(covers.unwrap().id, answered.id);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].sources, std::slice::from_ref(&answered.id));
+        let panel = panel_now(&s, &id).unwrap();
+        assert_eq!(panel["light_model"], true);
+        assert_eq!(panel["items"][0]["text"], "The launch moved to May 4.");
         let calls = light.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 2, "one patch, one item weighed");
         assert!(calls[0].4.contains(PATCH_ASK));
@@ -547,8 +549,11 @@ mod tests {
         agent.shutdown().await;
     }
 
-    /// This agent and its web UI, on a profile in `root`, with no model of its own.
-    async fn served(root: &std::path::Path) -> (Agent, crate::ui::UiServer) {
+    /// This agent and its web UI, on a profile in `root`.
+    async fn served(
+        root: &std::path::Path,
+        executor: Option<Arc<dyn Executor>>,
+    ) -> (Agent, crate::ui::UiServer) {
         let profile = Profile::open_in(root, "owner").unwrap();
         let mut config = AgentConfig::new("owner", profile.identity().unwrap());
         config.network = Network::Local;
@@ -568,12 +573,165 @@ mod tests {
             agent.clone(),
             events,
             info,
-            None,
+            executor,
             "127.0.0.1:0".parse().unwrap(),
         )
         .await
         .unwrap();
         (agent, server)
+    }
+
+    async fn settings(s: &AppState) -> Value {
+        let query = Query(serde_json::from_value(json!({})).unwrap());
+        let Json(reply) = chats::settings(State(s.clone()), query).await.unwrap();
+        reply["settings"].clone()
+    }
+
+    async fn save(s: &AppState, body: Value) -> Result<Value, ApiError> {
+        let Json(reply) = chats::set_settings(State(s.clone()), Ok(Json(body))).await?;
+        Ok(reply["settings"].clone())
+    }
+
+    #[tokio::test]
+    async fn chat_memory_refuses_unavailable_models_without_saving_any_change() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = served(root.path(), Some(Light::new())).await;
+        let s = &server.shared;
+        for (provider, model, why) in [
+            ("other", "light-1", "This agent has no provider other"),
+            ("claude", "light-1", "This agent has no provider claude"),
+            (
+                "copilot",
+                "missing",
+                "This agent has no model missing on copilot",
+            ),
+            (
+                "copilot",
+                "blocked",
+                "This agent has no model blocked on copilot",
+            ),
+        ] {
+            let change = json!({
+                "memory_model": { "provider": provider, "model": model }, "memory_chars": 800
+            });
+            let (status, Json(error)) = save(s, change).await.unwrap_err();
+            assert_eq!(status, 400);
+            assert_eq!(error["error"], why);
+        }
+        let mut models = crate::models::Models::new();
+        crate::models::set_allowed(&mut models, Provider::Copilot, &["other".into()]).unwrap();
+        agent.set_models(models);
+        let change = json!({ "memory_model": { "provider": "copilot", "model": "light-1" } });
+        let (status, Json(error)) = save(s, change).await.unwrap_err();
+        assert_eq!(status, 400);
+        assert!(error["error"].as_str().unwrap().contains("light-1"));
+        let got = settings(s).await;
+        assert_eq!(got.get("memory_model"), Some(&Value::Null));
+        assert_eq!(got["memory_chars"], 2_000);
+        assert!(!crate::settings_history::History::path(&s.info.profile.dir).exists());
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn chat_memory_limits_include_both_endpoints_and_say_the_range_on_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = served(root.path(), None).await;
+        let s = &server.shared;
+        for chars in [500, 20_000] {
+            save(s, json!({ "memory_chars": chars })).await.unwrap();
+            assert_eq!(settings(s).await["memory_chars"], chars);
+        }
+        for chars in [-1_i64, 499, 20_001, 4_294_967_296] {
+            let (status, Json(error)) =
+                save(s, json!({ "memory_chars": chars })).await.unwrap_err();
+            assert_eq!(status, 400);
+            assert!(
+                error["error"].as_str().unwrap().contains("500 to 20000"),
+                "{error}"
+            );
+        }
+        assert_eq!(settings(s).await["memory_chars"], 20_000);
+        let reset = save(s, json!({ "memory_chars": null })).await.unwrap();
+        assert_eq!(reset["memory_chars"], 2_000);
+        drop(server);
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn chat_memory_settings_round_trip_and_record_only_changes_in_history() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = served(root.path(), Some(Light::new())).await;
+        let s = &server.shared;
+        let mut model = json!({
+            "provider": "copilot", "model": "light-1", "labels": ["General", "unlabeled"]
+        });
+        let body = json!({ "memory_model": model, "memory_chars": 800 });
+        for _ in 0..2 {
+            save(s, body.clone()).await.unwrap();
+        }
+        let got = settings(s).await;
+        assert_eq!(got["memory_model"], model);
+        assert_eq!(got["memory_chars"], 800);
+        model["labels"] = json!(["General"]);
+        save(s, json!({ "memory_model": model })).await.unwrap();
+        let listed = agent.listed().remove(&Provider::Copilot).unwrap();
+        agent.set_offers(Provider::Copilot, Vec::new());
+        let off = save(s, json!({ "memory_model": null })).await.unwrap();
+        assert_eq!(off.get("memory_model"), Some(&Value::Null));
+        assert_eq!(settings(s).await, off);
+        assert_eq!(off["memory_chars"], 800);
+
+        let query = Query(serde_json::from_value(json!({})).unwrap());
+        let Json(history) = settings_history::list(State(s.clone()), query)
+            .await
+            .unwrap();
+        let changes = |key: &str| {
+            &history["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["setting"] == key)
+                .unwrap()["changes"]
+        };
+        let sizes = changes("chat.memory_chars");
+        assert_eq!(sizes.as_array().unwrap().len(), 1);
+        assert!(sizes[0]["before"].is_null());
+        assert_eq!(sizes[0]["after"], 800);
+        assert_eq!(sizes[0]["restorable"], true);
+        let models = changes("chat.memory_model");
+        assert_eq!(models.as_array().unwrap().len(), 3);
+        assert_eq!(models[2]["after"], body["memory_model"]);
+        assert_eq!(models[1]["after"], model);
+        assert_eq!(models[1]["restorable"], false);
+        assert_eq!(models[0]["before"], model);
+        assert!(models[0]["after"].is_null());
+        assert_eq!(models[0]["by"]["kind"], "owner");
+        assert_eq!(models[0]["via"], "web_ui");
+        let restore = |setting: &str| {
+            let body = json!({ "setting": setting, "change": changes(setting)[0]["id"] });
+            settings_history::restore(
+                State(s.clone()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let error = restore("chat.memory_model").await.unwrap_err();
+        assert_eq!(error.0, 400);
+        assert_eq!(settings(s).await, off);
+        agent.set_offers(Provider::Copilot, listed);
+        let Json(restored) = restore("chat.memory_model").await.unwrap();
+        assert_eq!(
+            restored["settings"][0]["changes"][0]["restores"],
+            models[0]["id"]
+        );
+        assert_eq!(settings(s).await["memory_model"], model);
+        assert_eq!(restore("chat.memory_model").await.unwrap_err().0, 409);
+        let Json(_) = restore("chat.memory_chars").await.unwrap();
+        let got = settings(s).await;
+        assert_eq!(got["memory_chars"], 2_000);
+        assert_eq!(got["memory_model"], model);
+        drop(server);
+        agent.shutdown().await;
     }
 
     /// The web UI's answer to `method` `path` with `body`, sent with bearer `token` (none: no
@@ -631,7 +789,7 @@ mod tests {
         use reqwest::Method;
 
         let root = tempfile::tempdir().unwrap();
-        let (agent, server) = served(root.path()).await;
+        let (agent, server) = served(root.path(), None).await;
         let s = server.shared.clone();
         let store = Conversations::of(&s.info.profile);
         let local = With::Ask {

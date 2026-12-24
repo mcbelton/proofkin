@@ -1,6 +1,16 @@
 {
   "claims": [
     {
+      "id": "CHAT-MEMORY-SETTINGS-UI-3683",
+      "area": "chat conversations",
+      "claim": "When chat memory is off, What it remembers offers Choose a light model (#3683). The picker lists this agent's models with light ones first, starts with General and unlabeled, and requires an explicit model choice. The panel shows the next answer's memory update. Settings › Chat shows and changes the model and memory size limit, with history for each, and keeps the choice and shows the agent's words on refusal. Both places turn off updates without hiding existing items.",
+      "tests": [
+        "ui::the_chat_memory_panel_shows_items_with_their_turns_and_keeps_one_only_on_the_owners_click",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api",
+        "ui::settings_show_each_settings_last_change_and_restore_its_previous_value"
+      ]
+    },
+    {
       "id": "CHAT-MEMORY-PANEL-UI-1",
       "area": "chat conversations",
       "claim": "Beside an Ask an agent conversation, What it remembers shows the panel \"What this conversation remembers\" (#2067), as a column after the conversation's turns, under them where the room is narrow; hidden at first, this browser keeps the owner's choice, and nothing is read while it is hidden, nor shown for a private chat. It lists the conversation's working-memory items, each with its kind, what was done to it (resolved, pinned, edited, marked a correction, kept) and the Microsoft 365 labels of what it cites, and links to the turns it comes from by their questions' words: a question and its answer are one link, a message the conversation doesn't hold isn't linked, and a link shows its turn in the conversation, focused and framed, reading the conversation's older pages first when it is among them. Reading it says so, a failed read says why in the agent's words with Try again, and an empty or unreadable memory says what fills it or why it can't be read. It is read again on its conversation's live updates, when it shows again, and as the stream opens.",

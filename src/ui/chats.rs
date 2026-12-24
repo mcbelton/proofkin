@@ -32,6 +32,7 @@ use crate::agent::PrivateChat;
 use crate::chats::receipts::Receipt;
 use crate::chats::{self, Conversation, Conversations, Ended, Message, Role, With};
 use crate::images::NewImage;
+use crate::settings_history::Origin;
 
 /// How often the retention runs while the owner has one.
 const RETENTION_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -730,6 +731,13 @@ fn limits() -> Value {
     })
 }
 
+fn shown_settings(settings: &chats::Settings) -> Value {
+    let mut shown = json!(settings);
+    shown["memory_model"] = json!(settings.memory_model);
+    shown["memory_chars"] = json!(settings.memory_cap());
+    shown
+}
+
 /// `GET /api/chat/conversations`: the conversations at hand, the latest active first, each
 /// with its title, who it is with, when it was last active and whether an answer is coming;
 /// how conversations are kept (`kept`), the owner's `settings` and the `limits`.
@@ -747,7 +755,7 @@ pub(super) async fn list(State(s): State<AppState>) -> Result<Response, ApiError
     Ok(no_store(Json(json!({
         "conversations": conversations,
         "kept": kept,
-        "settings": settings,
+        "settings": shown_settings(&settings),
         "limits": limits(),
     })))
     .into_response())
@@ -1001,8 +1009,67 @@ pub(super) async fn settings(
         None => 0,
     };
     Ok(Json(
-        json!({ "settings": settings, "limits": limits(), "due": due }),
+        json!({ "settings": shown_settings(&settings), "limits": limits(), "due": due }),
     ))
+}
+
+/// Check only a newly chosen model: an unavailable old one must not prevent turning
+/// updates off or changing an unrelated setting. Never wait for a list under the chat lock.
+pub(super) async fn check_memory_model(s: &Shared, value: &Value) -> Result<(), ApiError> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let name = value["provider"]
+        .as_str()
+        .ok_or_else(|| bad_request("Choose a provider for the memory model."))?;
+    let provider = s
+        .executor
+        .as_ref()
+        .and_then(|e| e.providers().into_iter().find(|p| p.to_string() == name))
+        .ok_or_else(|| bad_request(format!("This agent has no provider {name}")))?;
+    let light: chats::memory::update::Light =
+        serde_json::from_value(value.clone()).map_err(bad_request)?;
+    light.check().map_err(refused)?;
+    let (listed, errors) = super::models::listed(s, &s.info.profile, &[provider]).await;
+    if errors.contains_key(&provider) {
+        return Err(bad_request(format!(
+            "This agent couldn't list models on {provider}. Try again."
+        )));
+    }
+    let choice = crate::models::choice(&s.agent.models(), provider);
+    let model = choice
+        .pick(light.model.as_deref())
+        .map_err(|error| match &light.model {
+            Some(id) => bad_request(format!("This agent doesn't allow model {id} on {provider}")),
+            None => refused(error),
+        })?;
+    let offered = match listed.get(&provider) {
+        Some(models) => models.iter().any(|m| {
+            m.policy.is_none()
+                && model
+                    .as_ref()
+                    .is_none_or(|id| m.id.eq_ignore_ascii_case(id))
+        }),
+        // Claude and Codex don't list models. Only their configured names and the
+        // provider's own default are known here.
+        None => {
+            !crate::models::lists_models(provider)
+                && model.as_ref().is_none_or(|id| {
+                    choice
+                        .allowed
+                        .iter()
+                        .chain(&choice.default)
+                        .any(|m| m.eq_ignore_ascii_case(id))
+                })
+        }
+    };
+    if !offered {
+        return Err(bad_request(match model {
+            Some(id) => format!("This agent has no model {id} on {provider}"),
+            None => format!("This agent has no model on {provider}"),
+        }));
+    }
+    Ok(())
 }
 
 /// `POST /api/chat/settings`: changes the owner's settings the body names, keeping the others
@@ -1018,8 +1085,11 @@ pub(super) async fn set_settings(
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(body) = body.map_err(|_| bad_request("Send the settings to change as JSON."))?;
+    check_memory_model(&s, &body["memory_model"]).await?;
     let store = Conversations::of(&s.info.profile);
-    let settings = store.change_settings(body).map_err(refused)?;
+    let settings = store
+        .update_settings(&Origin::web_ui(), |settings| settings.changed(body))
+        .map_err(refused)?;
     let answering = s.chats.answering();
     let deleted = store
         .sweep(now(), |id| answering.contains(id))
@@ -1030,7 +1100,7 @@ pub(super) async fn set_settings(
     s.chats.changed.notify_one();
     s.send(json!({ "type": "chats" }));
     Ok(Json(json!({
-        "settings": settings,
+        "settings": shown_settings(&settings),
         "limits": limits(),
         "deleted": deleted,
     })))

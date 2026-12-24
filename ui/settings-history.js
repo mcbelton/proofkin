@@ -1,5 +1,5 @@
 // Proofkin web UI: the settings history (#2622) in Settings. Each Inbox handler's policies, the
-// stand-in's settings and instructions, and each allowlisted peer show their last change in
+// stand-in's settings and instructions, chat memory and each allowlisted peer show their last change in
 // words ("Changed by you yesterday, 09:00 · web UI"), with History…, which lists the setting's
 // changes the agent keeps (its last 20) and offers Restore previous value on the change that
 // still holds; on any other it says why not. Uses app.js helpers: $, el, api, busyButton,
@@ -285,6 +285,11 @@ async function restoreSettingsHistory(item, button) {
   renderSettingsHistoryDialog();
   settingsHistoryFill();
   toast(`Restored the previous value of ${item.label}`);
+  if (item.setting.startsWith("chat.")) {
+    chatList.settingsRevision++;
+    loadChatSettings().then(settingsRefresh);
+    loadChatMemory();
+  }
   if (item.setting.startsWith("standin.") && typeof loadStandin === "function") loadStandin().catch(() => {});
   if (item.setting.startsWith("handler.") && typeof loadInboxHandlers === "function") loadInboxHandlers().catch(() => {});
   $("#settings-history-h").focus();

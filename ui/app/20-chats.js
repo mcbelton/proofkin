@@ -1142,6 +1142,7 @@ const chatList = {
   // Its context limit's form (#2064): the tokens typed (null: the limit saved), whether it saves,
   // and its error.
   context: { typed: null, saving: false, error: "" },
+  settingsError: "", settingsRevision: 0, memorySaving: false,
 };
 const CHAT_BUSY = {
   pin: "Pinning…", unpin: "Unpinning…", archive: "Archiving…", restore: "Restoring…", delete: "Deleting…",
@@ -1283,12 +1284,13 @@ async function loadChats() {
   chatList.loading = (async () => {
     do {
       chatList.again = false;
+      const revision = chatList.settingsRevision;
       try {
         const list = await api("/api/chat/conversations");
         if (authLost) return;
         chatList.conversations = list.conversations ?? [];
         chatList.kept = list.kept ?? null;
-        if (list.settings) chatList.settings = list.settings;
+        if (list.settings && revision === chatList.settingsRevision) chatList.settings = list.settings;
         if (list.limits) chatList.limits = list.limits;
         chatList.listError = "";
         if (!chatList.loaded) {
@@ -1304,6 +1306,7 @@ async function loadChats() {
       renderChatList();
       renderChatRetention();
       renderChatContextLimit();
+      renderChatMemorySettings();
     } while (chatList.again && !authLost);
   })();
   try {
@@ -1348,6 +1351,7 @@ function onChatsEvent(msg) {
     if (chat.privateShown?.id === id) chatReloadPrivate();
   } else {
     loadChatSettings();
+    loadChatMemory();
   }
   loadChats();
 }
@@ -1816,20 +1820,23 @@ async function chatLoadShelf(quiet = false) {
 }
 
 // ---------- Settings › Data and retention: chat conversations ----------
-/** Loads the owner's chat settings (their retention and context limit), as the agent keeps them,
- * for Settings › Data and retention. */
+/** Loads retention, context and memory for Settings › Data and retention and Settings › Chat. */
 async function loadChatSettings() {
+  const revision = chatList.settingsRevision;
   try {
     const answer = await api("/api/chat/settings");
-    if (authLost) return;
+    if (authLost || revision !== chatList.settingsRevision) return;
     chatList.settings = answer.settings ?? null;
+    chatList.settingsError = "";
     if (answer.limits) chatList.limits = answer.limits;
   } catch (err) {
-    if (authLost) return;
+    if (authLost || revision !== chatList.settingsRevision) return;
+    chatList.settingsError = err.message;
     chatList.retention.error = err.message;
   }
   renderChatRetention();
   renderChatContextLimit();
+  renderChatMemorySettings();
 }
 
 /** The most days the retention may be, as the agent says. */

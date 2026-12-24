@@ -1150,7 +1150,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   providers**, **GitHub and the tracker** (with how pull requests merge, and
   [projects](plans.md#projects-an-app-of-several-repositories)), **Work IQ and
   notices**, **Stand-in**, **Digital workers and the factory**, **Remote access** (the hosts
-  the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents)
+  the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents), **Chat**
   and **Data and retention**. Each section links to its own address, such as
   `#settings/github` or `#settings/workiq`, which you can bookmark or share with your other
   tabs. The cards this page names (the GitHub card, the Tracker card, the Work IQ card,
@@ -1333,8 +1333,10 @@ read reflects the change.
 
 Proofkin keeps a history of each change to an [Inbox](inbox.md#inbox) handler's policies (its actions
 with their policies, and when `auto` acts), a [stand-in](stand-in.md#stand-in) setting or its
-instructions (including each place's brief), and what an allowlisted peer may do
-([#2622](https://github.com/mcbelton/proofkin/issues/2622)). Each change says who made it
+instructions (including each place's brief), what an allowlisted peer may do
+([#2622](https://github.com/mcbelton/proofkin/issues/2622)), and the chat memory model and size
+limit (`chat.memory_model` and `chat.memory_chars`, [#3683](https://github.com/mcbelton/proofkin/issues/3683)).
+Each change says who made it
 (you, a peer by its name, or Proofkin itself), when, from where (the web UI, the CLI, a peer
 or automatic), and the value before and after. Each setting keeps its last 20 changes, with no
 time limit: the 21st drops the oldest, and none is dropped for its age. A save that changes
@@ -1360,7 +1362,7 @@ each with whether it can be restored now and why not (`?setting=KEY` lists one s
 answers that setting's history, or `409` with why it was refused (`404` for a change the
 history no longer keeps). Both answer only the owner's web UI session.
 
-In **Settings**, each Inbox handler's card, the stand-in's card and each allowlisted peer
+In **Settings**, the two chat memory cards, each Inbox handler's card, the stand-in's card and each allowlisted peer
 say who changed them last, when and from where, such as "Changed by you yesterday, 09:00 ·
 web UI". **History…** next to it lists that setting's kept changes, newest first, each with
 the value before and after (for a group of values, one line per value that changed). A
@@ -1558,6 +1560,12 @@ ranking with bm25's. See [Recall](chat-index.md#recall) and
   from, which shows that turn in the conversation. It says how many characters of the limit
   they take and whether an update is running or behind, and, with no items, why (no light
   model named, nothing noted yet, all forgotten, or a memory that can't be read).
+- **Choose a light model…** turns on memory updates for all Ask an agent conversations
+  when you save a model and the sensitivity labels it may read. **General** and **unlabeled**
+  start checked. An update normally asks that model one short question after an answer;
+  checking items and rebuilding memory can take more. In **Settings › Chat** (`#settings/chat`),
+  **Change…** edits the model and labels or the memory size limit. **Turn off** there or
+  **Turn off for all chats** in the panel stops updates and keeps what was already remembered.
 - **Edit** gives an item your words, on one line, secrets redacted, and its kind: it still
   cites the messages it cited, so it goes to the responders it went to, and no later update
   changes its words. **Pin** sends it with each question as a pinned item, to the responders
@@ -1684,7 +1692,7 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 | `POST /api/chat/conversations/{id}/memory/items/{item}/keep` | Keep this: in a knowledge topic, `{"to": "topic", "topic": "launch-notes"}`, with `scope` (`private`, `own`, `peers` with `peers` and `squads`, or `any`) to set its sharing, or in your decisions, `{"to": "decisions"}`. The line it writes names the conversation and the messages the item cites by their ids; the item records where it went, and an audit line says so by ids. 400 where it can't go ([details](conversation-memory.md#keep-this)). Answers the panel, with `kept` (`topic`, `at_ms`). |
 | `GET /api/chat/conversations/{id}/messages/{m}/images/{n}` | Serves image `n` (from 0) of its message `m`. |
 | `GET /api/chat/search?q=…` | Searches the titles and messages, at hand and archived, through the search index ([details](chat-index.md)): every word of `q`, each as the start of a word. `found`, the latest active first, at most 50 (`more` says whether there were more), each with `conversation`, `in_title`, `messages` (how many have the words) and `latest` (`at_ms`, `role` and `snippet`, its words around them). |
-| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, and `settings.memory_chars`, the working memory's limit, left out while it is the default 2,000 characters, and `settings.memory_model`, the light model that updates the working memories, left out while none is named, and `settings.embedding_model`, the local embedding model recall uses, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
+| `GET /api/chat/settings` | Shows your settings (`settings.retention_days`, `null` while it is off, `settings.context_tokens`, the chat context limit, left out while it is the default 32,000, `settings.memory_chars`, the working memory's limit in characters (default 2,000), `settings.memory_model`, the light model that updates the working memories (`null` while off), and `settings.embedding_model`, the local embedding model recall uses, left out while none is named), the `limits` (with `page`, `soft_messages`, `soft_bytes`, and the context limit's and the working memory limit's ranges), and `due`: how many conversations the retention would delete now (`?retention_days=N` for another number of days). |
 | `POST /api/chat/settings` | Changes only the settings its body names: the retention, `{"retention_days": N}`, or off, `{"retention_days": null}`; the context limit, `{"context_tokens": N}`, from 1,000 to 1,000,000, or the default, `{"context_tokens": null}`; the working memory's limit, `{"memory_chars": N}`, from 500 to 20,000 characters, or the default, `{"memory_chars": null}`; the light model on this agent that updates the working memories, `{"memory_model": {"provider": "copilot", "model": "...", "labels": [...]}}` (`model` and `labels` optional), or none, `{"memory_model": null}` ([details](chat-memory.md#the-light-model)); the local embedding model recall fuses with bm25, `{"embedding_model": {"url": "http://127.0.0.1:11434/v1/embeddings", "model": "..."}}` (its URL on this machine), or none, `{"embedding_model": null}` ([details](chat-index.md#embeddings)). A setting out of its range, or one there isn't, is refused. The retention runs at once; `deleted` names the conversations it deleted. |
 
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and

@@ -205,6 +205,17 @@
       "tests": [
         "lib::chats::context::a_turn_the_memory_left_out_goes_whole_to_a_responder_that_may_see_it"
       ]
+    },
+    {
+      "id": "CHAT-MEMORY-28",
+      "area": "chat conversations",
+      "claim": "The chat settings API (#3683) returns the light model or null and the effective character limit. It accepts a local model from the provider's list with its labels, so the next answer updates the memory panel, and refuses unavailable choices and limits outside 500 to 20,000. The settings history records each change separately, including label changes and turning memory off, and restores the last change.",
+      "tests": [
+        "lib::ui::chat_memory::an_answer_is_kept_while_its_memory_update_runs_held_on_this_agent",
+        "lib::ui::chat_memory::chat_memory_refuses_unavailable_models_without_saving_any_change",
+        "lib::ui::chat_memory::chat_memory_limits_include_both_endpoints_and_say_the_range_on_refusal",
+        "lib::ui::chat_memory::chat_memory_settings_round_trip_and_record_only_changes_in_history"
+      ]
     }
   ]
 }
