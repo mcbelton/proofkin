@@ -125,7 +125,7 @@ pub fn of_entries<'a>(
             } else {
                 attempts as f64 / ran as f64
             };
-            m.check_pass_rate = (checks > 0).then(|| passed as f64 / checks as f64);
+            m.check_pass_rate = (checks > 0).then_some(passed as f64 / checks as f64);
             m
         })
         .collect();
