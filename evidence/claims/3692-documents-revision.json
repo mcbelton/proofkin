@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-REVISION-3692",
+      "area": "ui",
+      "claim": "POST /api/documents answers the commit each GitHub repository was read at in revisions. The page sends them with each POST /api/documents/open, which checks access again and reads the document at the listed commit, so a commit pushed to the branch or pull request while the view is open doesn't mix with the list.",
+      "tests": [
+        "lib::docs::a_listed_document_opens_at_the_commit_it_was_listed_at_after_new_commits",
+        "ui::the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox"
+      ]
+    },
+    {
+      "id": "UI-DOCUMENTS-REVIEW-UNREAD-3692",
+      "area": "ui",
+      "claim": "When review/ai-review.md is listed but can't be read, POST /api/documents still lists every document and says why in findings_error, and the dialog shows that instead of saying the review has no findings.",
+      "tests": [
+        "ui::documents_stay_listed_when_the_review_cannot_be_read",
+        "ui::the_review_findings_show_beside_their_documents_and_the_picked_ones_fill_in_improve"
+      ]
+    }
+  ]
+}

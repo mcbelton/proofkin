@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "UI-DOCUMENTS-BOUNDS-3692",
+      "area": "ui",
+      "claim": "The Documents view lists at most 5,000 documents, the first in reading order, and reads at most 50,000 files and folders of a shared folder or of each GitHub repository to find them. When it reaches a limit, POST /api/documents says what it left out in left_out, and the dialog and the reader show it with how many of the documents found are listed. A document left out by the count limit gets a 404 from POST /api/documents/open.",
+      "tests": [
+        "ui::documents_past_the_count_limit_are_left_out_with_a_note_and_do_not_open",
+        "lib::docs::a_folders_walk_stops_at_its_limit_and_says_so_only_when_there_is_more",
+        "lib::docs::past_the_count_limit_the_first_documents_in_reading_order_are_kept",
+        "lib::docs::a_repositorys_walk_stops_at_its_limit_without_asking_for_deeper_folders",
+        "ui::the_documents_reader_draws_mermaid_blocks_and_keeps_their_script_in_the_sandbox"
+      ]
+    }
+  ]
+}
