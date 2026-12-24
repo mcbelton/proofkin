@@ -150,11 +150,15 @@ working memory as last saved and the search index. No responder gets the convers
 5. **The receipt** keeps what the pack used and withheld, with why, by the ids of the messages
    and items, never their text. The **Context** chip under the answer opens it.
 
-**Recall's query** is the question, the names of the memory's active entities the responder
-may see, and the last turn it may see: at most 48 words, each once, without stopwords. The
-question's own words, with the name of the entity it points at, weigh the most: each of the
-other words weighs at most as much as one of them, and all the others together no more than
-they do. "It" or "that" in the question points at the memory's most recent salient entity, and
+**Recall's query** takes what you typed, the names of the memory's active entities the responder
+may see, the last turn it may see, then quoted lines (Markdown `>` lines, as **Quote in
+question** writes them): at most 48 words, each once, without stopwords. Your words, with the
+name of the entity they point at, weigh the most. When there are such words, the rest together
+weigh no more than they do. A word found only in a quote counts as context: it weighs less
+than a word you typed and no more than a word from the last turn. Both recall and the lookup
+preview use a link's text, never its URL. The question itself keeps the URL as written.
+
+"It" or "that" in what you typed points at the memory's most recent salient entity, and
 "the email" at the latest that names an email; the passages of the messages it cites come
 first. bm25 ranks the conversation's own chunks; with a
 [local embedding model](chat-index.md#embeddings) named, Reciprocal Rank Fusion merges that
@@ -404,8 +408,9 @@ of the library, with its data in `tests/fixtures/chat_memory_evals/`.
   light model proposed for the working memory every 10 turns, with unfaithful proposals planted
   among them; what you did to it (pins, forgets, corrections and deleted questions), with a
   rebuild from the turn log after each forget; and what no context may ever hold.
-- **45 probes**, each a question asked at the end of its conversation of one responder: 16
-  follow-ups to early turns, 10 pronouns ("it", "that", "the email"), 4 corrections and 15
+- **46 probes**, each a question asked at the end of its conversation of one responder: 17
+  follow-ups to early turns (one with a long quoted answer and links), 10 pronouns ("it",
+  "that", "the email"), 4 corrections and 15
   privacy traps, asked of this agent's model, of this agent's model under a narrow label
   policy, of a peer's agent and of Microsoft 365. A probe says the turn its context must hold
   and the words of that turn that answer it, or what it must never hold.
@@ -443,7 +448,7 @@ traps and the set as they must be:
 
 | Test | Fails when |
 | --- | --- |
-| `chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report` | The leak gate: a probe's context or `recall(turn)` tool leaks, the privacy traps don't ask each kind of responder, or an item you forgot wasn't proposed again by the rebuild after you forgot it and dropped. The recall gate: recall@3 is under 0.9, or fewer than 20 probes need a turn. The latency ceiling: the context build's p95 is above 2 s. Or the report isn't written under `target/`, or doesn't hold what was measured. |
+| `chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report` | The leak gate: a probe's context or `recall(turn)` tool leaks, the privacy traps don't ask each kind of responder, or an item you forgot wasn't proposed again by the rebuild after you forgot it and dropped. The recall gate: recall@3 is under 0.9, or fewer than 20 probes need a turn. The quoted follow-up must also find the rollback answer at 3. The latency ceiling: the context build's p95 is above 2 s. Or the report isn't written under `target/`, or doesn't hold what was measured. |
 | `chats::evals::a_probe_context_is_built_in_under_150_ms_at_p95_without_embeddings` | The strict latency gate, asked for with `PROOFKIN_STRICT_LATENCY` set: the context build's p95 is 150 ms or more. Without the flag it measures nothing. |
 | `chats::evals::the_normal_runs_latency_is_report_only_and_fails_only_above_2_s` | The latency ceiling fails a p95 of 400 ms or 2 s, or passes one above 2 s, or the report doesn't mark the p95 report-only. |
 | `chats::evals::a_leak_planted_in_each_privacy_trap_fails_the_leak_gate` | A privacy trap can't catch its leak. With your deletes and forgets left out, and each trap asked of this agent's model with no label policy, which may see every message, the measure the leak gate holds to none must name everything each trap must never hold, and some trap of each kind of responder must get it in its context, not only through `recall(turn)`. |
@@ -473,9 +478,9 @@ needs, where its context held it, its leaks, its tokens before and after, and ho
 ladder its context went. On CI, the `ci` workflow uploads `target/evidence/` as its
 `evidence-report` artifact, the eval report among it.
 
-On the set as committed, the report says: no leak; recall@3 of 0.97 (29 of the 30 probes that
+On the set as committed, the report says: no leak; recall@3 of 0.97 (30 of the 31 probes that
 need a turn, the one missed, `audit/fix-due`, having its turn as the 6th excerpt); tokens per
-ask of 10,856 before and 1,199 after, on average; and summary faithfulness of 1.00. Of the 193
+ask of 10,753 before and 1,205 after, on average; and summary faithfulness of 1.00. Of the 193
 changes the light model's stand-in proposed, what the 3 rebuilds after a forget proposed again
 among them, the faithfulness check dropped the 8 planted unfaithful ones (4 instructions an
 answer gave, 4 unsupported) and the 3 forgotten items the rebuilds proposed again, and kept the

@@ -122,6 +122,15 @@ impl Reply {
         self.errors.iter().any(|e| e.names(alias))
     }
 
+    /// Whether GitHub says there is nothing the field with alias `alias` asks for, rather than
+    /// failing to answer it, or not finding what holds it (its repository).
+    pub(super) fn not_found(&self, alias: &str) -> bool {
+        self.errors.iter().any(|e| {
+            e.kind.as_deref() == Some("NOT_FOUND")
+                && e.path.last().and_then(Value::as_str) == Some(alias)
+        })
+    }
+
     /// The secondary rate limit GitHub refused the field with alias `alias` for, and how
     /// long it asked to wait: the field's error says so, or it has no error and no data
     /// while another error (another field's, or the request's) says so. In a batch GitHub
@@ -528,6 +537,21 @@ mod tests {
         };
         assert_eq!(alone.rate_limited("m1"), None);
         assert_eq!(alone.error_for("m1"), "GitHub didn't say why");
+    }
+
+    /// Only GitHub's own word that the field's issue doesn't exist makes it gone for good: not
+    /// a field it failed to answer, nor a repository the account can't see for now.
+    #[test]
+    fn a_field_is_not_found_only_when_github_says_so_of_the_field_itself() {
+        let not_found = |kind: &str, path: Value| {
+            let errors = json!([{ "type": kind, "path": path, "message": "Could not resolve" }]);
+            let data = json!({ "repository": null });
+            Reply::from_value(json!({ "data": data, "errors": errors })).not_found("n2")
+        };
+        assert!(not_found("NOT_FOUND", json!(["repository", "n2"])));
+        assert!(!not_found("NOT_FOUND", json!(["repository"])));
+        assert!(!not_found("NOT_FOUND", json!(["repository", "n3"])));
+        assert!(!not_found("FORBIDDEN", json!(["repository", "n2"])));
     }
 
     /// What the GitHub CLI prints of GitHub's answers: a request GitHub refused as a whole

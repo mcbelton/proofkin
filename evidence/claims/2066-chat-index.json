@@ -53,6 +53,16 @@
       ]
     },
     {
+      "id": "CHAT-RECALL-QUOTES",
+      "area": "chat conversations",
+      "claim": "Recall (#3686) ranks a passage matching the owner's words above one matching only a long Markdown quote. A quote-only word weighs less than a typed word and no more than a last-turn word. Recall and the peer lookup preview keep link labels but not URL parts, giving typed words priority over quoted lines.",
+      "tests": [
+        "lib::chats::recall::typed_words_outrank_a_long_quote_and_links_contribute_only_their_labels",
+        "lib::chats::recall::recall_and_lookup_omit_emphasized_urls_bare_hosts_with_paths_and_link_destinations",
+        "lib::chats::evals::the_eval_set_measured_once_passes_every_gate_and_writes_its_report"
+      ]
+    },
+    {
       "id": "CHAT-RECALL-2",
       "area": "chat conversations",
       "claim": "Recall's excerpts pass the pack's audience projection: a passage of a message the responder may not see never reaches it, neither as an excerpt in its pack nor through the recall(turn) tool, which answers such a turn with nothing of it.",

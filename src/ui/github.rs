@@ -914,7 +914,7 @@ pub(super) async fn stop_board_add(State(s): State<AppState>) -> Result<Json<Val
 /// Closes the run issues whose sub-issues are all closed, and says what the rest wait for.
 pub(super) async fn sync_tracker(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
-    let synced = tracker::sync(&profile)
+    let synced = tracker::sync_with(&profile, &|level, message| s.system(level, message))
         .await
         .map_err(|err| bad_request(format!("{err:#}")))?;
     if let Some(cleaned) = &synced.cleanup {
@@ -1205,9 +1205,10 @@ pub(super) fn settle_tracked_runs(shared: &AppState) {
             tick.tick().await;
             let Some(s) = weak.upgrade() else { break };
             let profile = s.profile_now();
+            let notify = |level: &str, message| s.system(level, message);
             let (linked, other, new) = tokio::join!(
-                tracker::settle(&profile),
-                tracker::settle_other(&profile),
+                tracker::settle_with(&profile, &notify),
+                tracker::settle_other_with(&profile, &notify),
                 tracker::add_new_issues(&profile),
             );
             let mut closed_any = false;

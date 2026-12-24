@@ -83,8 +83,10 @@ earlier turns that bear on the question in the context's excerpts
 ([how the context is packed](chat-context.md#how-it-is-packed)). A follow-up to a peer whose
 turns you turned off carrying gets none, as it gets no earlier turn.
 
-- **The query** is the question, the names of the working memory's active entities the
-  responder may see, and the last turn it may see, its question and answer, in that order.
+- **The query** is what you typed, the names of the working memory's active entities the
+  responder may see, the last turn it may see (question and answer), then lines you quoted
+  with `>`. Link text counts, but URLs don't. Words found only in quotes weigh less than
+  your own and no more than the last turn's. Only your own text can point at an entity.
   Its words go in once each, without stopwords ("the", "what", "that"…) and one-letter words,
   at most 48 of them, so a long last turn keeps it quick. The question's own words (with the
   name of the entity it points at, below) weigh more than the others: each of those weighs at
@@ -99,8 +101,8 @@ turns you turned off carrying gets none, as it gets no earlier turn.
   messages it cites go first among the excerpts. So "turn that into a reply" after an email
   analysis recalls the email's turn. With no entity the responder may see, nothing is
   pointed at, and the query is the question and the last turn.
-- With an [embedding model](#embeddings), the question itself (after the name of the entity it
-  points at) is what its vector is made of.
+- With an [embedding model](#embeddings), the vector is made from what you typed, after the
+  name of the entity it points at. Neither quoted lines nor URLs go into that vector.
 - **Who sees what**: a passage goes only to a responder that may see its message, as its row in
   the index says and as the turn log says now, under the same rules as the rest of the context
   ([Who sees what](chat-context.md#who-sees-what)). A passage its message no longer says (an

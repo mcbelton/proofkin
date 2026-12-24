@@ -2077,7 +2077,7 @@ impl ReadyResume {
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = t.finish(&run).await;
-            for problem in tracked.problems.iter().skip(known) {
+            for problem in tracked.warnings(known) {
                 eprintln!("tracker: {problem}");
             }
             run.tracked = Some(tracked);
