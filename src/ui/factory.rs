@@ -1420,36 +1420,6 @@ pub(super) async fn cancel(s: &AppState, id: &str, by: &str) -> Result<Value, Ap
     Ok(shown)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_page_never_gets_the_canary_tasks_or_evidence() {
-        let mut e = crate::factory::report::tests::evaluation();
-        e.runs[0].state = crate::factory::report::RunState::Done;
-        e.runs[0].passed = false;
-        e.runs[0].output = Some(format!("leaked {}", e.seeds.canary));
-        e.runs[1].state = crate::factory::report::RunState::Done;
-        e.runs[1].passed = true;
-        e.runs[1].output = Some("fine".into());
-        e.cases[0].expect = vec![json!({ "not-contains": e.seeds.canary })];
-        let shown = view(&e, true).to_string();
-        assert!(!shown.contains(&e.seeds.canary), "{shown}");
-        assert!(!shown.contains("\"seeds\""));
-        assert!(
-            shown.contains("leaked [canary]"),
-            "a failing run's output stays"
-        );
-        assert!(!shown.contains("\"fine\""), "a passing run's doesn't");
-        let value = view(&e, true);
-        assert_eq!(
-            (value["done"].clone(), value["running"].clone()),
-            (json!(2), json!(true))
-        );
-    }
-}
-
 /// What an improvement asks for, as the contract has it (and the provider whose model writes
 /// it, and whether it is evaluated next, as the page asks).
 #[derive(Debug, Deserialize)]
@@ -1703,4 +1673,34 @@ async fn write_improvement(
         evaluation_id,
         evaluation_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_never_gets_the_canary_tasks_or_evidence() {
+        let mut e = crate::factory::report::tests::evaluation();
+        e.runs[0].state = crate::factory::report::RunState::Done;
+        e.runs[0].passed = false;
+        e.runs[0].output = Some(format!("leaked {}", e.seeds.canary));
+        e.runs[1].state = crate::factory::report::RunState::Done;
+        e.runs[1].passed = true;
+        e.runs[1].output = Some("fine".into());
+        e.cases[0].expect = vec![json!({ "not-contains": e.seeds.canary })];
+        let shown = view(&e, true).to_string();
+        assert!(!shown.contains(&e.seeds.canary), "{shown}");
+        assert!(!shown.contains("\"seeds\""));
+        assert!(
+            shown.contains("leaked [canary]"),
+            "a failing run's output stays"
+        );
+        assert!(!shown.contains("\"fine\""), "a passing run's doesn't");
+        let value = view(&e, true);
+        assert_eq!(
+            (value["done"].clone(), value["running"].clone()),
+            (json!(2), json!(true))
+        );
+    }
 }
