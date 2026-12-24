@@ -1876,13 +1876,17 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
    newest first, each with what it changed and Restore previous value or why not. */
 .settings-history-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
 .settings-history-when { min-width: 0; overflow-wrap: anywhere; }
-.settings-history-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+#settings-history-desc { margin: 0; }
+#settings-history-error:empty { display: none; }
+/* Leave room inside the scroller for the buttons' focus outlines. */
+.settings-history-list { list-style: none; margin: 0 -4px -4px; padding: 0 4px 4px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; scroll-padding-block: 4px; }
 .settings-history-change { min-width: 0; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .settings-history-change:last-child { padding-bottom: 0; border-bottom: 0; }
 .settings-history-change p { margin: 0 0 4px; overflow-wrap: anywhere; }
 .settings-history-who { font-weight: 600; }
 .settings-history-value { white-space: pre-wrap; }
 .settings-history-change .btn { margin-top: 4px; }
+.settings-history-change .btn.link { display: block; min-height: 24px; }
 /* What a handler follows now, under its buttons (#2189): each follow a card as under a request. */
 .inbox-handler-follows { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
 .inbox-handler-follows-h { margin: 0; font-size: 12.5px; font-weight: 600; }

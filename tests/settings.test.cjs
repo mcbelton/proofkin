@@ -107,7 +107,8 @@
 // history:  the settings history (#2622): an Inbox handler's policies, the stand-in's settings
 //   and an allowlisted peer each show their last change in words ("Changed by you yesterday,
 //   09:00 · web UI"), read as the page opens and again once a card draws a change; History…
-//   lists the changes newest first with what each changed, and Restore previous value only on
+//   lists the changes newest first, naming actions, repositories, nested fields and list edits,
+//   with Show all for more than five lines (#3790), and Restore previous value only on
 //   the one that still holds ("Restoring…" meanwhile, the cards updated after), the others
 //   saying why not; a refusal shows in the dialog in the agent's words, a peer's restore asks
 //   first where it lets another person's peer act as you, and Close and Escape close it, the
@@ -3819,13 +3820,16 @@ async function historyCases() {
   assert.equal(words($("#settings-history-h")), "History of the handler review's policies");
   assert.equal(document.activeElement, $("#settings-history-h"));
   assert.match(words($("#settings-history-desc")), /^Its last 20 changes, newest first\./);
+  assert.equal($("#settings-history-error").textContent, "");
+  assert.match(read("app.css"), /#settings-history-error:empty\s*\{\s*display:\s*none;/,
+    "the empty alert takes no space between the description and the first change");
   let items = $("#settings-history-list").children;
   assert.deepEqual(items.map((li) => words(li.querySelector(".settings-history-who"))),
     ["Changed by you yesterday, 09:00 · web UI", "Changed by you on Nov 18, 09:00 · CLI"]);
   assert.deepEqual(items[0].querySelectorAll(".settings-history-value").map(words),
-    ['Actions: from {"review":{"policy":"ask"}} to {"review":{"policy":"practice"}}']);
+    ["Review: from ask to practice"]);
   assert.deepEqual(items[1].querySelectorAll(".settings-history-value").map(words),
-    ["Before: Not set", 'After: {"actions":{"review":{"policy":"ask"}},"auto":"away"}']);
+    ["Review: added at ask", "Auto actions act: from Not set to only while you're away"]);
   const restore = items[0].querySelector("[data-history-restore]");
   assert.equal(restore.textContent, "Restore previous value");
   assert.equal(restore.getAttribute("aria-describedby"), items[0].querySelector(".settings-history-who").id);
@@ -3850,7 +3854,7 @@ async function historyCases() {
   const cancelled = await writes(async () => {
     const asked = fire(restore, "click");
     await tick();
-    assert.match(words($("#confirm-dialog")), /Restore the handler review's earlier policies\?.* at ask, not practice\./);
+    assert.match(words($("#confirm-dialog")), /Restore the handler review's earlier policies\?.*Review at ask, not practice\./);
     confirmWith(false);
     await asked;
   });
@@ -3977,7 +3981,7 @@ async function historyCases() {
     "Changed by you yesterday, 09:00 · web UI");
   await fire($('#settings-chat [data-history="chat.memory_model"] [data-history-open]'), "click");
   assert.equal(words($("#settings-history-h")), "History of the chat memory model");
-  assert.match(words($("#settings-history-list")), /"labels":\["General"\]/);
+  assert.match(words($("#settings-history-list")), /Labels: added General/);
   answer("POST /api/settings/history/restore", (body) => {
     assert.equal(body.setting, "chat.memory_model");
     assert.equal(body.change, 11);
@@ -4008,6 +4012,138 @@ async function historyCases() {
   await tick();
   assert.equal(words($('#settings-chat [data-history="chat.memory_chars"] .settings-history-when')),
     "Changed by you at 10:30 · web UI");
+
+  // An explicit policy disappeared even though the action's own policy is the same (#3790).
+  const repo = "microsoft.ghe.com/bic/SophiaPlatform";
+  const file = "File an issue or work item";
+  const own = { policy: "auto", repos: { [repo]: "auto" } };
+  const work = { auto: "away", actions: { reply: own, comment: { policy: "practice" }, file: own } };
+  const inherited = { ...work, actions: { ...work.actions, file: { policy: "auto" } } };
+  const workItem = { setting: "handler.work-item.policies", label: "Inbox handler work-item: policies", changes: [
+    change(12, today, "you", "web UI", work, inherited, { restorable: true }),
+    change(11, yesterday, "you", "web UI",
+      { auto: "always", actions: { reply: own, file: { policy: "ask" }, review: { policy: "auto" } } },
+      work, { why_not: later }),
+  ] };
+  history = { keep: 20, settings: [workItem] };
+  await sandbox.openSettingsHistory(workItem.setting, "the handler work-item's policies", opener);
+  const visibleLines = (li) => li.querySelectorAll(".settings-history-value").filter(shown).map(words);
+  items = $("#settings-history-list").children;
+  assert.deepEqual(visibleLines(items[0]), [`${file} in ${repo}: from auto to the action's setting (auto)`]);
+  assert.deepEqual(visibleLines(items[1]), [
+    `${file}: from ask to auto`,
+    `${file} in ${repo}: from the action's setting (ask) to auto`,
+    "Review: removed (was auto)",
+    "Comment: added at practice",
+    "Auto actions act: from always to only while you're away",
+  ]);
+  assert.equal(items[1].querySelector("button[aria-expanded]"), null, "five lines need no toggle");
+  assert.doesNotMatch(words(dialog), /[{"]/);
+  assert.deepEqual(plain(sandbox.settingsHistoryRaises({ setting: workItem.setting, change: workItem.changes[0] })), [],
+    "restoring the same effective policy raises nothing");
+
+  // One repository, even if its spelling changed. Restore still warns about the effective
+  // policy and when auto acts, not the newly added action.
+  const earlier = { auto: "always", actions: { file: { policy: "ask", repos: { [repo.toLowerCase()]: "auto" } } } };
+  const current = { auto: "away", actions: {
+    file: { policy: "ask", repos: { [repo]: "practice" } }, review: { policy: "practice" },
+  } };
+  const spelled = { auto: "always", actions: { file: { policy: "ask", repos: { [repo]: "auto" } } } };
+  workItem.changes = [
+    change(14, today, "you", "web UI", earlier, current, { restorable: true }),
+    change(13, yesterday, "you", "CLI", spelled, earlier, { why_not: later }),
+  ];
+  await sandbox.loadSettingsHistory();
+  items = $("#settings-history-list").children;
+  assert.deepEqual(visibleLines(items[0]), [
+    `${file} in ${repo}: from auto to practice`,
+    "Review: added at practice",
+    "Auto actions act: from always to only while you're away",
+  ]);
+  assert.deepEqual(visibleLines(items[1]), [`${file}: repository name changed from ${repo} to ${repo.toLowerCase()}`]);
+  const warning = fire(items[0].querySelector("[data-history-restore]"), "click");
+  await tick();
+  assert.ok(words($("#confirm-dialog")).includes(
+    `${file} in ${repo.toLowerCase()} at auto, not practice; its auto actions acting always, not only while you are away.`));
+  confirmWith(false);
+  await warning;
+  await fire($("#settings-history-close"), "click");
+
+  const nested = { setting: "standin.example", label: "Stand-in: example", changes: [
+    change(13, today, "you", "web UI",
+      { brief: { sources: 3, same: true }, labels: ["General", "Keep"], enabled: false, note: null, daily_limit: 2 },
+      { brief: { sources: 5, same: true }, labels: ["Keep", "Finance"], enabled: true, note: "", daily_limit: 4,
+        groups: [{ name: 'The "team" {west}' }] }, { restorable: true }),
+    change(4, older, "you", "CLI", { groups: [] }, { groups: [{ name: "Very long ".repeat(50) }] }, { why_not: later }),
+  ] };
+  const labels = { setting: "standin.labels", label: "Stand-in: labels", changes: [
+    change(3, older, "you", "CLI", ["General"], ["Finance"], { restorable: true }),
+  ] };
+  const prefix = 'Use the "support" team for {region}. '.repeat(4);
+  const brief = { setting: "standin.brief.chat.1", label: "Stand-in: brief for chat 1", changes: [
+    change(2, older, "you", "CLI", `${prefix}Ask Jo.`, `${prefix}Ask Lee.`, { restorable: true }),
+  ] };
+  history = { keep: 20, settings: [nested, labels, brief] };
+  await sandbox.openSettingsHistory("standin.", "the stand-in's settings", standinOpener);
+  const entry = () => $("#settings-history-list").children[0];
+  const firstFive = ["Brief › Sources: from 3 to 5", "Labels: added Finance; removed General",
+    "Enabled: from Off to On", "Note: from Not set to Empty", "Daily limit: from 2 to 4"];
+  assert.deepEqual(visibleLines(entry()), firstFive);
+  items = $("#settings-history-list").children;
+  const [summary] = visibleLines(items[1]);
+  assert.match(summary, /^Groups: added Name: Very long .*…$/);
+  assert.ok(summary.length < 150, "a complex list item gets a short summary");
+  assert.deepEqual(visibleLines(items[2]), ["Labels: added Finance; removed General"]);
+  assert.deepEqual(visibleLines(items[3]), [`Before: ${prefix}Ask Jo.`, `After: ${prefix}Ask Lee.`],
+    "the owner's text is not rewritten or cut before the difference");
+  const toggle = () => entry().querySelector("button[aria-expanded]");
+  const pressToggle = async (key) => {
+    const button = toggle();
+    assert.equal(document.activeElement, button);
+    assert.ok(!button.disabled && !button.hasAttribute("tabindex"));
+    assert.ok(!(await fire(button, "keydown", { key })).defaultPrevented);
+    assert.ok(!(await fire(button, "keyup", { key })).defaultPrevented);
+    // The fake page doesn't synthesize a native button's keyboard click.
+    await fire(button, "click", { detail: 0 });
+    assert.equal(document.activeElement, button);
+    const more = document.getElementById(button.getAttribute("aria-controls"));
+    assert.equal(button.getAttribute("aria-expanded"), String(!more.hidden));
+  };
+  assert.equal(toggle().textContent, "Show all 6 changes");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  toggle().focus();
+  await pressToggle("Enter");
+  assert.equal(toggle().textContent, "Show fewer changes");
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.deepEqual(visibleLines(entry()), [...firstFive, "Groups: added Name: The 'team' (west)"]);
+  assert.doesNotMatch(words(entry()), /[{"]/);
+  await sandbox.loadSettingsHistory();
+  assert.equal(document.activeElement, toggle());
+  assert.equal(visibleLines(entry()).length, 6, "a refresh keeps the change open");
+  await pressToggle(" ");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.deepEqual(visibleLines(entry()), firstFive);
+  entry().querySelector("[data-history-restore]").focus();
+  await sandbox.loadSettingsHistory();
+  assert.equal(document.activeElement, entry().querySelector("[data-history-restore]"), "not the toggle");
+
+  // A field whose own fields are all null still differs from none, and from an empty one.
+  const unset = { brief: { sources: null }, same: { note: null } };
+  nested.changes = [
+    change(23, today, "you", "web UI", { brief: null, same: { note: null } }, unset, { restorable: true }),
+    change(22, today, "you", "web UI", unset, { brief: null, same: { note: null } }, { why_not: later }),
+    change(21, today, "you", "web UI", { brief: {}, same: { note: null } }, unset, { why_not: later }),
+    change(20, today, "you", "web UI", null, { sources: null }, { why_not: later }),
+  ];
+  history = { keep: 20, settings: [nested] };
+  await sandbox.loadSettingsHistory();
+  assert.deepEqual($("#settings-history-list").children.map(visibleLines), [
+    ["Brief: from Not set to Sources: Not set"],
+    ["Brief: from Sources: Not set to Not set"],
+    ["Brief: from Empty to Sources: Not set"],
+    ["Before: Not set", "After: Sources: Not set"],
+  ]);
+  await fire($("#settings-history-close"), "click");
 }
 
 // ---------- upgrades ----------
