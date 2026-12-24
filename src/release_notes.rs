@@ -777,6 +777,7 @@ mod tests {
             host: "github.example.com".into(),
             project: None,
             open_runs: Vec::new(),
+            accepted_reopens: Default::default(),
             hide_plan_details: false,
             new_issues: Default::default(),
         }

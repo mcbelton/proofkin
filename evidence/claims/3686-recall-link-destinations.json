@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CHAT-RECALL-LINK-DESTINATIONS",
+      "area": "chat conversations",
+      "claim": "Recall and the peer lookup preview (#3686) drop the destinations of real Markdown links only, also when one spans lines, keeping the label and whether each line is typed or quoted: an expression such as handlers[index](payload) in a code span or block keeps all its words. A bare host ending at its root slash is dropped as a URL, while a file name before a question mark stays.",
+      "tests": [
+        "lib::chats::recall::only_real_links_lose_their_destinations_even_across_lines_or_at_a_root_slash"
+      ]
+    }
+  ]
+}

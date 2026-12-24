@@ -1627,6 +1627,14 @@ fn the_eval_set_measured_once_passes_every_gate_and_writes_its_report() {
     .concat();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 
+    // The aggregate gate would still pass if the long quote displaced the rollback answer.
+    let quoted = measured
+        .probes
+        .iter()
+        .find(|probe| probe.id == "migration/quoted-update")
+        .expect("the quoted follow-up");
+    assert!(quoted.held.is_some_and(Held::at_3), "{quoted:?}");
+
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     assert!(markdown.starts_with(&target) && json.starts_with(&target));
     let text = std::fs::read_to_string(&markdown).unwrap();

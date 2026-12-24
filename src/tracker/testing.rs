@@ -64,6 +64,8 @@ pub(super) struct FakeIssue {
     pub(super) open: bool,
     /// Why it was closed, as closeIssue's stateReason (none, if closed: completed).
     pub(super) reason: Option<String>,
+    /// How many times it was reopened, each an event of its own.
+    pub(super) reopens: u64,
     pub(super) body: String,
     pub(super) parent: Option<u64>,
     pub(super) parent_repo: Option<&'static str>,
@@ -125,6 +127,8 @@ pub(super) struct Fake {
     pub(super) refuse_marks: bool,
     /// Issues GitHub refuses comments on, by number.
     pub(super) refuse_comments: Vec<u64>,
+    /// Each listed close fails once, before it changes the issue.
+    pub(super) fail_closes: Mutex<Vec<u64>>,
     /// Issues whose board status GitHub refuses to set, by number.
     pub(super) refuse_statuses: Mutex<Vec<u64>>,
     /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
@@ -258,6 +262,21 @@ impl Fake {
         }
     }
 
+    fn reopen_events(i: &FakeIssue) -> Value {
+        let last =
+            (i.reopens > 0).then(|| json!({ "id": format!("RE{}-{}", i.number, i.reopens) }));
+        json!({ "nodes": last.into_iter().collect::<Vec<_>>() })
+    }
+
+    /// Someone reopens issue `n`.
+    pub(super) fn reopen(&self, n: u64) {
+        let mut issues = self.issues.lock().unwrap();
+        let issue = issues.get_mut(&n).unwrap();
+        issue.open = true;
+        issue.reason = Some("REOPENED".into());
+        issue.reopens += 1;
+    }
+
     fn issue_json(&self, n: u64) -> Value {
         let issues = self.issues.lock().unwrap();
         let Some(i) = issues.get(&n) else {
@@ -267,7 +286,7 @@ impl Fake {
         let node = |i: &FakeIssue| {
             let mut node = json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title, "url": format!("https://github.com/acme/app/issues/{}", i.number),
                     "state": if i.open { "OPEN" } else { "CLOSED" }, "body": i.body,
-                    "stateReason": if i.open { None } else { Some(i.reason.as_deref().unwrap_or("COMPLETED")) } });
+                    "stateReason": if i.open { i.reason.as_deref() } else { Some(i.reason.as_deref().unwrap_or("COMPLETED")) } });
             if let Some((repo, number, stored)) =
                 self.foreign.filter(|(_, _, stored)| *stored == i.number)
             {
@@ -284,6 +303,7 @@ impl Fake {
             node
         };
         let mut v = node(i);
+        v["timelineItems"] = Fake::reopen_events(i);
         v["parent"] = i
             .parent
             .map(|p| json!({ "number": p, "repository": { "nameWithOwner": i.parent_repo } }))
@@ -533,6 +553,11 @@ impl Fake {
             }
             "closeIssue" => {
                 let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
+                let mut failures = self.fail_closes.lock().unwrap();
+                if let Some(at) = failures.iter().position(|n| *n == issue.number) {
+                    failures.remove(at);
+                    return json!({ "__error": "gh: HTTP 502" });
+                }
                 issue.open = false;
                 issue.reason = input["stateReason"].as_str().map(str::to_owned);
                 json!({ "clientMutationId": null })
@@ -540,14 +565,15 @@ impl Fake {
             "reopenIssue" => {
                 let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
                 issue.open = true;
-                issue.reason = None;
-                json!({ "clientMutationId": null })
+                issue.reason = Some("REOPENED".into());
+                issue.reopens += 1;
+                json!({ "issue": { "id": s("issueId"), "timelineItems": Fake::reopen_events(issue) } })
             }
             "updateIssue" => {
                 let issue = issues.get_mut(&Fake::number(&s("id"))).unwrap();
                 issue.title = s("title");
                 issue.body = s("body");
-                json!({ "clientMutationId": null })
+                json!({ "issue": { "id": s("id"), "timelineItems": Fake::reopen_events(issue) } })
             }
             "createLabel" if self.label_fails => {
                 json!({ "__error": "Resource not accessible by integration" })
@@ -683,6 +709,7 @@ impl Api for Fake {
             }
             "Issues" => {
                 let mut repo = serde_json::Map::new();
+                let mut errors = Vec::new();
                 for part in query.split(": issue(number: ").skip(1) {
                     let n: u64 = part.split(')').next().unwrap().parse().unwrap();
                     let slug = format!(
@@ -694,9 +721,23 @@ impl Api for Fake {
                         .foreign
                         .filter(|(repo, number, _)| *repo == slug && *number == n)
                         .map_or(n, |(_, _, stored)| stored);
-                    repo.insert(format!("n{n}"), self.issue_json(key));
+                    let issue = self.issue_json(key);
+                    if issue.is_null() {
+                        errors.push(GqlError {
+                            message: format!(
+                                "Could not resolve to an Issue with the number of {n}."
+                            ),
+                            kind: Some("NOT_FOUND".into()),
+                            path: vec![json!("repository"), json!(format!("n{n}"))],
+                        });
+                    }
+                    repo.insert(format!("n{n}"), issue);
                 }
-                json!({ "repository": repo })
+                return Ok(Reply {
+                    data: json!({ "repository": repo }),
+                    errors,
+                    retry_after: None,
+                });
             }
             "Waiting" => {
                 let mut repo = serde_json::Map::new();
@@ -1020,6 +1061,7 @@ pub(super) fn config() -> TrackerConfig {
             number: 4,
         }),
         open_runs: Vec::new(),
+        accepted_reopens: Default::default(),
         hide_plan_details: false,
         new_issues: NewIssues::default(),
     }

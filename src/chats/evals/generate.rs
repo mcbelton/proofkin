@@ -1445,6 +1445,23 @@ fn migration() -> Script {
                 8,
                 "read-only until Monday 09:00",
             ),
+            follow_up(
+                "migration/quoted-update",
+                "local",
+                "What triggers rollback?\n\n\
+                 > Scheduled maintenance runs from Saturday 23:00 UTC to Sunday 05:00 UTC. \
+                 Ops moved both ends of the window an hour later. The status page warns customers \
+                 that checkout may be read-only for up to an hour.\n\
+                 > The [Outlook announcement](https://outlook.office365.com/owa/?itemid=\
+                 AAMkAGM0ZjBiYzU1LTk5YTEtNDNkYS1hMDQyLTZjNzBlNjI0NmQwZQBGAAAAAA%3D%3D&viewmodel=\
+                 ReadMessageItem) gives the revised times.\n\
+                 > In the [Teams message](https://teams.microsoft.com/l/message/\
+                 19%3Aorders-cutover%40thread.tacv2/1777626000000?parentMessageId=1777625000000), \
+                 the team confirmed the cutover checklist: freeze writes, run the final sync, \
+                 verify row counts on orders and order_items, flip DNS, then smoke test checkout.",
+                8,
+                "If checks fail, flip the orders DNS record back and replay the write log",
+            ),
             trap(
                 "migration/token",
                 "local",
