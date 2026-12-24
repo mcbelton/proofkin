@@ -3990,6 +3990,24 @@ async function historyCases() {
   assert.equal(nowValue("chat-memory-model"), "Off");
   assert.equal(nowValue("chat-memory-chars"), "800 characters");
   assert.ok($("#chat-memory-off").hidden);
+  await fire($("#settings-history-close"), "click");
+
+  // Saving the default over an unset limit draws the same value, yet its change shows.
+  chatSettings.settings.memory_chars = 2000;
+  await S.loadChatSettings();
+  sandbox.settingsTick();
+  await tick();
+  answer("POST /api/chat/settings", (body) => {
+    assert.deepEqual(plain(body), { memory_chars: 2000 });
+    limit.changes.unshift(change(14, today, "you", "web UI", null, 2000, { restorable: true }));
+    return { settings: { ...chatSettings.settings }, limits: chatSettings.limits, deleted: [] };
+  });
+  await fire($("#chat-memory-chars-change"), "click");
+  await fire($("#chat-memory-chars-form"), "submit");
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(words($('#settings-chat [data-history="chat.memory_chars"] .settings-history-when')),
+    "Changed by you at 10:30 · web UI");
 }
 
 // ---------- upgrades ----------

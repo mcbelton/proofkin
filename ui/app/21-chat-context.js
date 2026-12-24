@@ -367,9 +367,10 @@ async function saveChatContextLimit(submit) {
   c.error = "";
   renderChatContextLimit();
   try {
-    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify({ context_tokens: tokens }) });
-    chatList.settings = answer.settings ?? { ...chatList.settings, context_tokens: tokens };
-    if (answer.limits) chatList.limits = answer.limits;
+    const changes = { context_tokens: tokens };
+    const revision = chatList.settingsRevision;
+    const answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify(changes) });
+    await chatSettingsSaved(revision, changes, answer);
     Object.assign(c, { typed: null, saving: false });
     // Saving runs the retention too.
     const deleted = answer.deleted ?? [];

@@ -960,6 +960,48 @@ async function memorySettingsCases() {
   assert.ok(item("fact"));
 }
 
+/** A memory model saved while another chat setting saves: whichever answer comes last, though it
+ * is the older, both changes stay. */
+async function overlappingSavesCases() {
+  const before = structuredClone(server.settings);
+  routes = { "GET /api/chat/settings?retention_days=30": () => ({ body: { due: 0 } }) };
+  const model = { provider: "copilot", model: "gpt-mini", labels: ["General"] };
+  const saves = {
+    memory_model: () => sandbox.saveChatMemorySetting("panel-off", { memory_model: model }),
+    context_tokens: () => {
+      P.chatList.context.typed = "50000";
+      return sandbox.saveChatContextLimit();
+    },
+    retention_days: () => {
+      Object.assign(P.chatList.retention, { choice: "days", days: "30" });
+      return sandbox.saveChatRetention();
+    },
+  };
+  for (const [first, second] of [["context_tokens", "memory_model"], ["retention_days", "memory_model"], ["memory_model", "context_tokens"]]) {
+    server.settings = structuredClone(before);
+    await sandbox.loadChatSettings();
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    routes["POST /api/chat/settings"] = (request) => {
+      const { body } = served(request)(request);
+      return { body: first in request.body ? held.then(() => body) : body };
+    };
+    const older = saves[first]();
+    await tick();
+    await saves[second]();
+    release();
+    await older;
+    await tick();
+    for (const key of [first, second]) {
+      assert.notDeepEqual(server.settings[key], before[key]);
+      assert.deepEqual(JSON.parse(JSON.stringify(P.chatList.settings[key])), server.settings[key], `${key} after ${first}'s answer came last`);
+    }
+  }
+  routes = {};
+  server.settings = before;
+  await sandbox.loadChatSettings();
+}
+
 async function stateCases() {
   // Nothing remembered yet: what fills it, as there is a light model to, or not.
   await open("m3");
@@ -970,6 +1012,7 @@ async function stateCases() {
   sandbox.onChatMemoryEvent({ type: "chat-memory", conversation: "m3" });
   await tick();
   await memorySettingsCases();
+  await overlappingSavesCases();
   // One that can't be read says why, and that the next update makes it again.
   Object.assign(server.memory.m3, { state: "corrupt", why: "expected value at line 1 column 1", light_model: true, items: [] });
   sandbox.onChatMemoryEvent({ type: "chat-memory", conversation: "m3" });

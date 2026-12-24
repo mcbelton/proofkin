@@ -5,7 +5,8 @@
 // still holds; on any other it says why not. Uses app.js helpers: $, el, api, busyButton,
 // confirmAsYou, confirmDialog, showRequestError, stamp and toast. The cards that show a change
 // (ui/inbox.js, ui/standin.js, ui/index.html's stand-in card and app.js's allowlist) call
-// settingsHistoryHolder and settingsHistoryWatch only when this script is on the page.
+// settingsHistoryHolder and settingsHistoryWatch only when this script is on the page, as chat
+// memory's saves call settingsHistoryChanged.
 "use strict";
 
 /// The history as the agent last answered it (`answer`), whether a card changed since
@@ -47,6 +48,12 @@ function settingsHistoryWatch(key, value) {
   const before = settingsHistory.seen.get(key);
   settingsHistory.seen.set(key, now);
   if (before !== undefined && before !== now) settingsHistory.stale = true;
+}
+
+/// Notes that a setting was saved here, so the history is read again even when the value its card
+/// draws stays the same.
+function settingsHistoryChanged() {
+  settingsHistory.stale = true;
 }
 
 /// The changes of setting `key`, or of each setting under it when it ends in "." (the

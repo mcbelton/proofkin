@@ -565,15 +565,16 @@ async function saveChatMemorySetting(kind, body) {
   $("#chat-memory-choose").disabled = true;
   if (kind !== "panel-off") $("#chat-memory-panel-off").disabled = true;
   renderChatMemorySettings();
+  const revision = chatList.settingsRevision;
   let answer;
   try {
     answer = await api("/api/chat/settings", { method: "POST", body: JSON.stringify(body) });
     if (authLost) return;
-    // A list or settings read begun before this save must not put the old model back.
-    chatList.settingsRevision++;
-    chatList.settings = answer.settings;
     chatList.settingsError = "";
-    if (answer.limits) chatList.limits = answer.limits;
+    // Saving the default over an unset limit is a change that the values shown don't tell.
+    if (typeof settingsHistoryChanged === "function") settingsHistoryChanged();
+    await chatSettingsSaved(revision, body, answer);
+    if (authLost) return;
   } catch (err) {
     if (authLost) return;
     if (dialog && !dialog.open) toast(err.message, "error");
