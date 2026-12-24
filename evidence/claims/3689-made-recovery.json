@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "UI-DEVELOP-SESSION-MADE-RECOVERY",
+      "area": "web ui",
+      "claim": "An older Lead session that followed more than 50 runs still lists the plans that started later than they were asked for (#3689): the first read recovers those Follow-through let go from the events that say they started, told or waiting to be told, and from what the session did while it kept watch.",
+      "tests": [
+        "lib::develop::an_older_session_recovers_the_deferred_starts_its_follow_through_let_go"
+      ]
+    },
+    {
+      "id": "UI-DEVELOP-MADE-ISSUE-LINK",
+      "area": "web ui",
+      "claim": "The chip of an issue a Lead session filed links to the address the tracker gives, on a GitHub Enterprise Server too, and has no link until it does.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}
