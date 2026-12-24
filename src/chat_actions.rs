@@ -3022,6 +3022,7 @@ mod tests {
             text: "Who approves the hotfix?".into(),
             latest: true,
             asked: false,
+            cut: false,
         };
         // Ben, whom the reply goes to, wasn't on Dana's mail: the reply would quote it to him.
         let mut reply = actions[2].clone();
@@ -3122,6 +3123,7 @@ mod tests {
             text: "Who approves the hotfix?".into(),
             latest: true,
             asked: false,
+            cut: false,
         };
 
         // Fitting words don't move it to a mail Ben, whom it goes to, wasn't on.

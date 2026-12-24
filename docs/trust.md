@@ -120,6 +120,22 @@ section is the source.
   and nothing outside the connected repositories; and they act on their own only while the
   owner is away
   ([questions and build failures](inbox.md#questions-and-build-failures)).
+- **The question's conversation goes to the answering task only by the owner's choice, and
+  only to the owner's own peers** ([#3053](https://github.com/mcbelton/proofkin/issues/3053)).
+  The Teams thread or mail conversation around a repository question is content Work IQ read
+  with the owner's sign-in. By default the answering task gets the question and the Inbox
+  request's items, not that conversation. The owner's per-handler setting **Send the question's
+  conversation to the answering task** (off by default) sends it. The boss then reads it
+  through the metered context reader (`draft_context`), by the owner's Context choices, on the
+  handler's Work IQ calls a day and within the reader's cap. It goes only to a squad member that
+  is the owner's own peer, on a company-managed machine, never to another person's worker: the
+  step's `pin=own:squad` has the boss check that, and that the member is still in the squad,
+  each time it sends the task, by the allowlist and the owner's profile as they are then: also
+  when the member connects again or the boss restarted. Each message
+  reaches the task in its own envelope, as data, with secrets redacted, one the cap cuts or a
+  hidden character splits included, and hidden characters stripped. With no such member nothing
+  is read, and the question goes alone, with a note saying why
+  ([sent to the repository's squad](inbox.md#data-handling-and-retention)).
 - **Hidden characters** ([#2710](https://github.com/mcbelton/proofkin/issues/2710)). Invisible
   format characters (Unicode category Cf: tag characters, zero-width and bidi characters,
   U+FEFF) are removed from the text in the envelope before a model reads it, and a note after
@@ -500,7 +516,11 @@ section is the source.
   checkpoints or the poll times. Each read counts on the Work IQ budget, one read per source
   per draft, and the outsiders rules are unchanged
   ([the thread as context](stand-in.md#the-thread-as-context),
-  [what is kept](stand-in.md#data-handling-and-retention)).
+  [what is kept](stand-in.md#data-handling-and-retention)). A repository question's
+  conversation is no draft's: when the owner has it sent to the answering task, what goes is
+  kept, redacted, in that task's plan and run
+  ([#3053](https://github.com/mcbelton/proofkin/issues/3053);
+  [sent to the repository's squad](inbox.md#data-handling-and-retention)).
 - **Try it keeps no attachment** ([#3561](https://github.com/mcbelton/proofkin/issues/3561)).
   Documents, Microsoft 365 files and links in Try it or `proofkin standin ask`, and images
   in Try it, go only to routing and answering. No trial is saved, posted, queued, logged by

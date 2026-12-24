@@ -538,7 +538,7 @@ async fn replies_in_teams_and_to_mail_carry_the_ai_label_by_practice_ask_and_aut
 
 /// A mail of a conversation, as Microsoft Graph lists it: `id`, from `by` (at contoso.com) to
 /// `to` and copying `cc` (addresses), sent `minutes` after `at`, saying `html`.
-fn conversation_mail(
+pub(super) fn conversation_mail(
     at: u64,
     (id, by, minutes): (&str, &str, u64),
     (to, cc): (&[&str], &[&str]),

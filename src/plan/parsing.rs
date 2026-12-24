@@ -1341,12 +1341,17 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         }
                     }
                     "pin" => {
-                        if value != "strict" {
+                        let squad = value.strip_prefix("own:");
+                        if !matches!(value, "strict" | "own")
+                            && !squad.is_some_and(crate::profile::name_ok)
+                        {
                             bail!(
-                                "pin= only takes 'strict' (it keeps the step on its peer); got {value:?}"
+                                "pin= only takes 'strict' (it keeps the step on its peer), 'own' (and only while that peer is your own) or 'own:<squad>' (and in that squad); got {value:?}"
                             );
                         }
                         pin.strict = true;
+                        pin.own = value != "strict";
+                        pin.squad = squad.map(str::to_owned);
                     }
                     "access" => {
                         if value != "read" {
@@ -1669,9 +1674,10 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     // is strict (#1943).
     let pinned = matches!(&target, Target::Peer(peer) if peer != "me") && !approve;
     if pin.strict {
+        let named = if pin.own { "pin=own" } else { "pin=strict" };
         if !pinned || pr || team {
             bail!(
-                "pin=strict is for a step a model runs pinned to a peer (@peer:folder): it keeps the step there; step '{id}' {}",
+                "{named} is for a step a model runs pinned to a peer (@peer:folder): it keeps the step there; step '{id}' {}",
                 if approve {
                     "is a person's sign-off"
                 } else if pr {
@@ -1685,11 +1691,11 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         }
         if fallback.is_some() {
             bail!(
-                "step '{id}' can't have both pin=strict and 'or #squad': pin=strict keeps it on its peer"
+                "step '{id}' can't have both {named} and 'or #squad': {named} keeps it on its peer"
             );
         }
         if pin.move_after.is_some() {
-            bail!("step '{id}' can't have both pin=strict and move-after=: it never moves");
+            bail!("step '{id}' can't have both {named} and move-after=: it never moves");
         }
     }
     if pin.move_after.is_some() && (!pinned || pr || team) {
@@ -3149,7 +3155,7 @@ p after a pr @bob:app {option}"
             (
                 Pin {
                     strict: true,
-                    move_after: None
+                    ..Pin::default()
                 },
                 None,
                 "Build it"
@@ -3158,8 +3164,8 @@ p after a pr @bob:app {option}"
         assert_eq!(
             step("build @w1:app move-after=30 Build it").pin,
             Pin {
-                strict: false,
-                move_after: Some(30)
+                move_after: Some(30),
+                ..Pin::default()
             }
         );
         assert_eq!(step("build @w1:app Build it").pin, Pin::default());
@@ -3193,6 +3199,46 @@ p after a pr @bob:app {option}"
             (
                 "a @w1:app Do it\nship after a pr @w1:app move-after=5",
                 "move-after= is for a step a model runs",
+            ),
+        ] {
+            let refused = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(refused.contains(error), "{text}: {refused}");
+        }
+    }
+
+    /// `pin=own` (#3053) keeps a step on its peer as `pin=strict` does, and says it is only for
+    /// the owner's own: it is taken where `pin=strict` is, and errors name it.
+    #[test]
+    fn pin_own_is_strict_and_only_for_the_owners_own_peer() {
+        let step = Plan::parse("build @w1:app pin=own Build it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(
+            step.pin,
+            Pin {
+                strict: true,
+                own: true,
+                squad: None,
+                move_after: None
+            }
+        );
+        assert_eq!(step.prompt, "Build it");
+        let member = Plan::parse("build @w1:app pin=own:qa Build it").unwrap();
+        let pin = &member.steps[0].pin;
+        assert!(pin.strict && pin.own, "{pin:?}");
+        assert_eq!(pin.squad.as_deref(), Some("qa"));
+        for (text, error) in [
+            ("build @w1:app pin=own: Build it", "pin= only takes"),
+            ("build @w1:app pin=strict:qa Build it", "pin= only takes"),
+            ("build #qa:app pin=own Build it", "pin=own is for a step"),
+            (
+                "build @w1:app or #qa pin=own Build it",
+                "both pin=own and 'or #squad'",
+            ),
+            (
+                "build @w1:app pin=own move-after=5 Build it",
+                "both pin=own and move-after=",
             ),
         ] {
             let refused = format!("{:#}", Plan::parse(text).unwrap_err());
