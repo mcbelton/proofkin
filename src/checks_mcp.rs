@@ -753,25 +753,30 @@ async fn check_inputs(hash: &mut Sha256, dir: &Path, command: &str) -> Result<()
             .split_whitespace()
             .nth(1)
             .filter(|s| s.starts_with('+'));
-        let mut tools = vec![("cargo", "-Vv"), ("rustc", "-Vv")];
+        let mut tools: Vec<(&str, &[&str])> = vec![("cargo", &["-Vv"]), ("rustc", &["-Vv"])];
         if command.contains("clippy") {
-            tools.push(("clippy-driver", "--version"));
+            tools.push(("clippy-driver", &["--version"]));
         }
         if command.contains("fmt") {
-            tools.push(("rustfmt", "--version"));
+            tools.push(("rustfmt", &["--version"]));
         }
-        for (tool, arg) in tools {
+        if command.contains("nextest") {
+            // Installed apart from the toolchain. Cargo finds the one the check runs.
+            tools.push(("cargo", &["nextest", "--version"]));
+        }
+        for (tool, args) in tools {
             let mut cmd = Command::new(tool);
             crate::evidence::check_environment(&mut cmd);
             cmd.current_dir(dir)
                 .args(override_name)
-                .arg(arg)
+                .args(args)
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true);
             let version = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await??;
             ensure!(
                 version.status.success() && !version.stdout.is_empty(),
-                "no {tool} version"
+                "no version from {tool} {}",
+                args.join(" ")
             );
             field(hash, &version.stdout);
         }
@@ -4611,6 +4616,35 @@ pub(crate) mod tests {
         assert!(runs.reuse(&package, check()).await.is_some());
         std::fs::write(repo.path().join("shared"), "c").unwrap();
         assert!(runs.reuse(&package, check()).await.is_none());
+    }
+
+    /// Cargo aliases outside the checkout stand in for two versions of the test runner, so
+    /// the test needs no cargo-nextest: Cargo, rustc and the checkout stay the same.
+    #[tokio::test]
+    async fn another_nextest_changes_the_fingerprint_of_only_the_checks_that_run_it() {
+        let outside = tempfile::tempdir().unwrap();
+        let repo = outside.path().join("repo");
+        write_files(&repo, &[("file", "a")]);
+        committed(&repo);
+        let snapshots = async |runner: &str| {
+            let alias = format!("[alias]\nnextest = \"{runner}\"\n");
+            write_files(outside.path(), &[(".cargo/config.toml", &alias)]);
+            let of = async |command| {
+                ToolCheck::Command("test", command)
+                    .snapshot(outside.path(), &repo)
+                    .await
+            };
+            (of("cargo nextest run").await, of("cargo test").await)
+        };
+        let (nextest, test) = snapshots("fmt").await;
+        assert!(nextest.is_some() && test.is_some());
+        assert_eq!(snapshots("fmt").await, (nextest.clone(), test.clone()));
+        let (other_nextest, same_test) = snapshots("clippy").await;
+        assert!(other_nextest.is_some());
+        assert_ne!(other_nextest, nextest);
+        assert_eq!(same_test, test);
+        // A runner that can't say its version is never taken for the same one.
+        assert_eq!(snapshots("no-such-runner").await, (None, test));
     }
 
     /// Issue #2790: a worker gives the tool of a task whose work goes to a pull request whose CI

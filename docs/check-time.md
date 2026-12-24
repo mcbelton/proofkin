@@ -248,9 +248,9 @@ the task's own tool when **all** of these hold:
 - Right before the runtime would run the check, it fingerprints the workspace again, and it
   is the same. It also has to be the same check command, the same environment the check
   inherits (including `PATH`, flags and overrides, so a toolchain another `rustup` proxy
-  selects counts), the same Proofkin version and the same folder. A check that ran before
-  can change the tree, such as `deps` updating `Cargo.lock`, so the runtime looks again
-  before each check.
+  selects counts), the same `cargo-nextest` version for a check that runs it, the same
+  Proofkin version and the same folder. A check that ran before can change the tree, such as
+  `deps` updating `Cargo.lock`, so the runtime looks again before each check.
 
 Anything else runs as before: a failed run, a different tree, a check the tool didn't run.
 Not reused, ever:
