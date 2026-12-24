@@ -69,6 +69,7 @@ use crate::tracker::{Api, GhApi};
 use crate::worktree::Worktree;
 use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, TaskContext};
 
+mod compaction;
 mod merge;
 mod proposals;
 pub mod release_auto;
@@ -1070,7 +1071,7 @@ fn failing_checks(rollup: &Value) -> Vec<String> {
 /// Gathers development lessons from each pull request of run `run` (of the prepared plan
 /// `plan`, whose facts `trace` kept) that merged, in a repository linked to `profile` that
 /// keeps skills and has lessons on (see the module's docs), then tends the lessons of each
-/// linked repository (see [`proposals::tend`]). Called once the run is saved, as the
+/// linked repository (see [`proposals::tend_scoped`]). Called once the run is saved, as the
 /// retrospective is: the model can take a while. What each gathering kept, each lessons pull
 /// request, and any problem, goes to `notice`.
 pub async fn finish(
@@ -1130,13 +1131,13 @@ async fn after_run(
     now: u64,
     notice: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
-    gather_each(executor, github, profile, pulls, run, notice).await?;
+    gather_each(executor, github, profile, pulls, run, now, notice).await?;
     let boss = By {
         name: run.boss.clone(),
         id: run.boss_id.clone(),
     };
     // The web UI's look has the agent's peers for repairs (#2816).
-    proposals::tend_each(github, None, profile, &boss, now, notice, notice).await;
+    proposals::tend_each(executor, github, None, profile, &boss, now, notice, notice).await;
     Ok(())
 }
 
@@ -1148,6 +1149,7 @@ async fn gather_each(
     profile: &Profile,
     pulls: &[MergedPull],
     run: &RunRecord,
+    now: u64,
     notice: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let repos = RepoStore::load(&profile.repos_path())?;
@@ -1155,8 +1157,19 @@ async fn gather_each(
         let Some(repo) = linked(&repos, pull) else {
             continue;
         };
+        // Gathering precedes the normal tend. A decline since the last look must
+        // count before we decide whether this new lesson fits or simply waits.
+        match proposals::check_decline(github, profile, repo, now).await {
+            Ok(Some(said)) => notice(said),
+            Ok(None) => {}
+            Err(error) => notice(format!(
+                "{}: couldn't check its development skill compaction: {}",
+                repo.slug,
+                line(&format!("{error:#}"))
+            )),
+        }
         let number = pull.pull.number;
-        match gather(executor, github, profile, repo, pull, run).await {
+        match gather(executor, github, profile, repo, pull, run, now).await {
             Ok(Some(judged)) if !judged.kept.is_empty() || !judged.warning.is_empty() => {
                 let n = judged.kept.len();
                 notice(format!(
@@ -1209,6 +1222,7 @@ async fn gather(
     repo: &Repo,
     pull: &MergedPull,
     run: &RunRecord,
+    now: u64,
 ) -> Result<Option<Judged>> {
     let number = pull.pull.number;
     let store = Store::read(&profile.dir, repo)?;
@@ -1249,7 +1263,7 @@ async fn gather(
         if store.gathered.contains(&number) {
             return Judged::default();
         }
-        let judged = judge(&proposals, pull, &used, &skill, store, run);
+        let judged = judge(&proposals, pull, &used, &skill, store, run, now);
         store.keep(number, &judged.kept);
         judged
     })?;
@@ -1549,8 +1563,9 @@ fn judge(
     pull: &MergedPull,
     used: &[&Round],
     skill: &Skill,
-    store: &Store,
+    store: &mut Store,
     run: &RunRecord,
+    now: u64,
 ) -> Judged {
     let threads: Vec<&str> = used
         .iter()
@@ -1618,15 +1633,27 @@ fn judge(
                     text,
                     evidence,
                     run: run.id.clone(),
-                    at_unix: crate::runs::unix_now(),
+                    at_unix: now,
                     review_trusted,
                 });
             }
         }
     }
+    // Only capacity depends on the rewrite. Keep the ordinary per-lesson checks above.
+    if store.pull.as_ref().is_some_and(|pull| pull.compaction) {
+        if !judged.kept.is_empty() {
+            judged.warning = proposals::size_warning(&skill.text, &skill.text);
+            judged.warning += ". Waiting for the open compaction before fitting new lessons";
+        }
+        return judged;
+    }
+    store.compaction.observe(&skill.text);
     let fit = proposals::fitted(&skill.text, judged.kept);
     judged.kept = fit.chosen;
     judged.warning = fit.warning;
+    if !fit.refused.is_empty() {
+        store.compaction.size_refused(now, &mut judged.warning);
+    }
     judged.refused.extend(fit.refused);
     judged
 }
@@ -1865,6 +1892,11 @@ fn audit(
     });
 }
 
+fn development_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "dev" || lower.ends_with("-dev")
+}
+
 /// The repository's development skill at `commit` of its clone at `clone`: of the skills it
 /// keeps in `.proofkin/skills/`, the one named `dev` or ending in `-dev`, else its only one.
 /// None when it keeps none there, or several and none of them so named.
@@ -1889,7 +1921,7 @@ async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> 
         let stem = file.rsplit('/').next().unwrap_or(file);
         let name = crate::skills::front_matter_name(text)
             .unwrap_or_else(|| stem.trim_end_matches(".md").to_owned());
-        let lower = name.to_ascii_lowercase();
+        let development = development_name(&name);
         let skill = if size > MAX_SKILL_BYTES {
             Err(anyhow!(
                 "Warning: {file} is {size} bytes with LF line endings, over the {MAX_SKILL_BYTES} \
@@ -1908,7 +1940,7 @@ async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> 
             })
         };
         // Never fall back to an unrelated skill when the development skill is too large.
-        if lower == "dev" || lower.ends_with("-dev") {
+        if development {
             return skill.map(Some);
         }
         count += 1;
@@ -1998,6 +2030,8 @@ struct Store {
     /// The lessons pull request open for the repository, if one is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pull: Option<LessonsPull>,
+    #[serde(skip_serializing_if = "compaction::State::is_empty")]
+    compaction: compaction::State,
     /// The lessons its owner rejected, oldest first: none is proposed again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejected: Vec<Rejected>,
@@ -2008,7 +2042,8 @@ pub(crate) static PULLS_CHANGED: LazyLock<tokio::sync::watch::Sender<()>> =
     LazyLock::new(|| tokio::sync::watch::Sender::new(()));
 
 pub(crate) fn open_pull(profile: &Profile, repo: &Repo) -> Result<Option<LessonsPull>> {
-    Ok(scheduled(profile, repo, crate::runs::unix_now())?.0)
+    let store = Store::read(&profile.dir, repo)?;
+    Ok(store.pull.filter(|_| !store.off))
 }
 
 impl Store {
@@ -2213,6 +2248,11 @@ mod tests {
                 .insert(number, json!({ "state": state, "mergeCommit": commit }));
         }
 
+        pub(super) fn closed_at(&self, number: u64, at: &str) {
+            self.set(number, "CLOSED", "");
+            self.pulls.lock().unwrap().get_mut(&number).unwrap()["closedAt"] = json!(at);
+        }
+
         /// The repository's branch moved on to `head`.
         pub(super) fn moved(&self, head: &str) {
             *self.head.lock().unwrap() = head.to_owned();
@@ -2265,7 +2305,27 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Api for FakeGithub {
-        async fn graphql(&self, _query: &str, variables: Value) -> Result<Reply> {
+        async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
+            if query.contains("query OpenCompactions") {
+                let opened = self.opened.lock().unwrap();
+                let pulls = self.pulls.lock().unwrap();
+                let nodes: Vec<_> = opened
+                    .iter()
+                    .filter_map(|pr| {
+                        let number = proposals::number_of(&pr.url)?;
+                        (pulls.get(&number)?["state"] == "OPEN").then(|| json!({
+                        "number": number, "headRefName": pr.branch, "isCrossRepository": false
+                    }))
+                    })
+                    .collect();
+                return Ok(Reply {
+                    data: json!({"repository": {"pullRequests": {
+                        "nodes": nodes, "pageInfo": {"hasNextPage": false, "endCursor": null}
+                    }}}),
+                    errors: Vec::new(),
+                    retry_after: None,
+                });
+            }
             let number = variables["number"].as_u64().unwrap();
             self.calls
                 .lock()
@@ -2641,6 +2701,7 @@ mod tests {
                 &self.profile,
                 &pulls,
                 run,
+                crate::runs::unix_now(),
                 &|line: String| notices.lock().unwrap().push(line),
             )
             .await

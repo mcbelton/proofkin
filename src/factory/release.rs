@@ -1788,7 +1788,7 @@ pub(crate) mod tests {
                 run.passed = !fail;
                 run.secs = 10.0;
                 run.attempts = 1;
-                // Now: the store drops the outputs of runs that ended over 30 days ago.
+                // Use `now()`: the store drops output `OUTPUT_DAYS` days after a run ends.
                 run.finished = Some(finished.clone());
                 let output = format!("ok, run {i}");
                 let mut evidence = Evidence::new(

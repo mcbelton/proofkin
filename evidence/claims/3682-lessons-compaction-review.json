@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-3682-2",
+      "area": "pull-requests",
+      "claim": "A lessons compaction the boss finds on GitHub without having validated it counts as one only if its merge changed nothing but the development skill's Lessons section and made the file smaller. Otherwise the skill can still get its compaction and the queue isn't flushed early (#3682).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_compaction_found_on_github_counts_only_if_its_merge_just_shrank_the_lessons"
+      ]
+    },
+    {
+      "id": "REPO-LESSONS-3682-3",
+      "area": "pull-requests",
+      "claim": "While a lessons compaction is open on GitHub, the boss opens no other lessons pull request, even if the development skill has since dropped below 90% of its limit or the boss has no record of the compaction (#3682).",
+      "tests": [
+        "lib::repo_lessons::proposals::an_open_compaction_on_github_holds_due_lessons_even_below_the_margin"
+      ]
+    }
+  ]
+}

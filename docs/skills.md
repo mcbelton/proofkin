@@ -336,10 +336,12 @@ It considers up to 20 waiting lessons at a time. The boss counts the whole skill
 bytes with LF line ends, including front matter, the Lessons heading and each line's
 evidence, as [the rules for repository skills](#rules-for-repository-skills) say. If the
 current or proposed skill exceeds 90% of the limit (58,983 bytes or more), the boss warns
-in its notices, audit and pull request. When gathering lessons it refuses a line that
-would put the skill over the limit and suggests merging or dropping old lessons to make
-room. It checks again against the latest branch before opening a pull request. A waiting
-lesson that no longer fits stays in the queue. If none fit, it opens no pull request.
+in its notices, audit and pull request. Unless a compaction is open, the boss refuses a
+new line that would put the skill over the limit and suggests merging or dropping old
+lessons to make room. It checks again against the latest branch before opening a pull
+request. A waiting lesson that no longer fits stays in the queue. If none fit, it opens
+no pull request to add them. To make room, the boss can
+[offer a compaction](#the-boss-offers-a-compaction-of-the-development-skill).
 
 A lesson's line renders as plain text and code spans only: link, image and HTML
 syntax a lesson quotes outside a code span (`[…](…)`, `![…](…)`, `<tag>`) goes in a code span
@@ -392,6 +394,37 @@ without merging. The boss remembers up to 1,000 rejected lessons for a repositor
 proposes one again: a later gathering refuses a lesson that says the same, and a waiting one is
 dropped.
 
+### The boss offers a compaction of the development skill
+
+When the development skill itself exceeds 90% of its limit (58,983 bytes or more with LF
+line endings) and has lessons, the boss offers a compaction as a lessons pull request
+([#3682](https://github.com/mcbelton/proofkin/issues/3682)). The first offer doesn't
+require a refused lesson, five waiting lessons or a week's wait.
+
+Only the development skill's `## Lessons` section changes. The model combines duplicates,
+shortens wordy lessons and drops lessons about code that no longer exists. The pull request
+names each merged or dropped lesson and says why. The boss checks that the file shrinks.
+It aims for under 80% (at most 52,428 bytes with LF line endings). If keeping valid guidance
+means missing that target, the pull request says so.
+
+**To approve**, review the diff. The repository's `pr_labels` and CI checks apply. Once
+the commit is ready, choose **Approve merge…** in **Settings › GitHub and the tracker ›
+Lessons pull requests**. Even with `auto`, the boss won't merge a compaction without
+your approval. With `off`, merge it yourself on GitHub. If the proposal needs edits or
+the skill changed on the base, the boss leaves it to you rather than repairing or
+replacing the pull request.
+
+While a compaction is open, no second lessons pull request opens. New lessons that pass
+the other checks join the queue even if they wouldn't fit the old skill. After the merge,
+the next draft proposes what fits, even if fewer than five lessons are waiting.
+
+**To decline**, close the pull request without merging it on GitHub. This keeps the queue
+intact. Lessons that fit can still be proposed as usual. Another compaction requires both
+a new lesson refused for lack of space after the close and seven days since the close.
+A refusal during that week counts, but the timer alone and old queued lessons don't.
+The feed gives the earliest possible date and time in UTC when the boss sees the close
+and when a lesson won't fit during the wait.
+
 ### The boss merges lessons
 
 The boss follows each open lessons pull request when it checks it (after each plan run, on a
@@ -419,7 +452,8 @@ span. A lessons pull request isn't a plan step, so no CI-fix round runs for it b
 apart from the [repair](#the-boss-has-lessons-pull-requests-repaired) below, it waits until you
 or someone else edits the line.
 
-Who merges it is each repository's merge setting:
+Each repository's merge setting decides who merges it. For a compaction, `auto` works
+like `ask`:
 
 - `auto`: the boss merges it once it has been ready for an hour, unless you hold or close it
   meanwhile. A lesson whose evidence includes a review thread written by someone other than
