@@ -94,8 +94,6 @@ known("What it remembers: each item's actions and quoted question are 18.8 px ta
   /^button\[data-focus="i\d+:(edit|keep|pin|cite-\d+)"\]$/, { ...at([MEMORY[0], MEMORY[1], MEMORY[2], MEMORY[4]], [1024, 1440]), [MEMORY[3]]: null });
 known("Show forgotten items is a text link under 24 px tall", 2, "target-size",
   "button#chat-memory-forgotten-toggle.btn.link ", at([MEMORY[4]], PHONE));
-known("Attach to the message is under 24 × 24 px on a phone", 2, "target-size",
-  "button#composer-images-add.btn.small ", at(["Next steps in Microsoft 365", MEMORY[0], MEMORY[1]], PHONE));
 known("An answer's links and results are under 24 px tall", 2, "target-size",
   /^(a|div\.result) "[^"]*" in #ask-turn-\d+$/, { "Next steps in Microsoft 365": PHONE, [MEMORY[0]]: [1024, 1440], ...at(MEMORY.slice(1), PHONE) });
 known("The panes' resizers are 16 px wide", 2, "target-size",

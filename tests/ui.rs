@@ -4181,6 +4181,146 @@ async fn the_runs_list_answers_20_of_1000_kept_runs_within_100_ms() {
     agent.shutdown().await;
 }
 
+/// Save signed runs through the live profile's index, then load the list as the page does.
+async fn indexed_evidence_runs(home: &std::path::Path, count: usize) -> (ChatPage, Profile) {
+    use proofkin::evidence::{Evidence, EvidenceKind};
+    use proofkin::plan::{Plan, StepState};
+    use proofkin::runs::RunRecord;
+
+    let page = page_of(home, "boss").await;
+    let profile = Profile::open_in(home, "boss").unwrap();
+    let worker = SecretKey::generate();
+    let record = |steps: u64| {
+        let text = (1..=steps)
+            .map(|i| format!("work{i} @worker Check item {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let plan = Plan::parse(&text).unwrap();
+        let mut states = std::collections::BTreeMap::new();
+        for i in 1..=steps {
+            let evidence = Evidence::new(
+                EvidenceKind::Task,
+                "worker",
+                worker.public(),
+                page.agent.id(),
+                i,
+            );
+            states.insert(
+                format!("work{i}"),
+                StepState::Done {
+                    peer: "worker".into(),
+                    output: "Checked".into(),
+                    evidence: Some(evidence.sign("Checked", &worker)),
+                    verified: true,
+                    patch: None,
+                    model: None,
+                    note: None,
+                    pull: None,
+                    built_on: None,
+                },
+            );
+        }
+        RunRecord::new(
+            "boss",
+            &page.id(),
+            &text,
+            &plan,
+            &states,
+            proofkin::runs::unix_now(),
+        )
+    };
+    let (short, long) = (record(3), record(14));
+    for n in 1..=count {
+        let mut run = if n == 2 { &long } else { &short }.clone();
+        run.id = format!("run-{n:04}");
+        run.resumes = match n {
+            3 | 5 => Some("run-0001".into()),
+            4 => Some("run-0002".into()),
+            _ => None,
+        };
+        run.save(&profile.runs_dir()).unwrap();
+    }
+    let list = page.call("GET", "/api/runs?limit=20", None).await;
+    assert_eq!(list.status, 200, "{}", list.body);
+    assert_eq!(list.json()["total"], count);
+    (page, profile)
+}
+
+/// #3691: measure the whole HTTP request, not profile creation or the initial index build.
+#[tokio::test]
+async fn opening_short_and_long_evidence_runs_among_901_saved_runs() {
+    let _timed = TIMED.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let (page, _) = indexed_evidence_runs(home.path(), 901).await;
+    for (id, steps) in [("run-0001", 3), ("run-0002", 14)] {
+        let path = format!("/api/runs/{id}");
+        let mut samples = [Duration::ZERO; 5];
+        for took in &mut samples {
+            let start = std::time::Instant::now();
+            let reply = page.call("GET", &path, None).await;
+            *took = start.elapsed();
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            let details = reply.json();
+            assert_eq!(details["summary"]["steps"], steps);
+            let signatures = details["signatures"].as_array().unwrap();
+            assert_eq!(signatures.len(), steps);
+            assert!(signatures.iter().all(|check| check["ok"] == true));
+            assert_eq!(
+                details["resume"]["refused"],
+                format!("every step of run {id} is done: there is nothing to resume")
+            );
+        }
+        samples.sort();
+        eprintln!(
+            "GET {path} ({steps} steps): {samples:?}, median {:?}",
+            samples[2]
+        );
+    }
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_run_report_and_resume_preview_recheck_the_saved_work() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, profile) = indexed_evidence_runs(home.path(), 5).await;
+    let dir = profile.runs_dir();
+    let runs = proofkin::runs::RunRecord::list(&dir).unwrap();
+    let expected = runs.iter().find(|r| r.id == "run-0001").unwrap();
+    assert_eq!(expected.resumed_by, ["run-0005", "run-0003"]);
+    for run in &runs {
+        if run.id != expected.id {
+            std::fs::write(dir.join(&run.id).join("run.json"), "invalid").unwrap();
+        }
+    }
+    // The index still has the original run. Both the report and the resume preview must
+    // check the work they read now, even when the saved verified flag says it was good.
+    use proofkin::plan::StepState;
+    let mut changed = proofkin::runs::RunRecord::load(&dir, &expected.id).unwrap();
+    let StepState::Done { output, .. } = &mut changed.steps[0].state else {
+        panic!("expected a completed step");
+    };
+    *output = "Changed".into();
+    changed.steps[1].state = StepState::Waiting;
+    std::fs::write(
+        dir.join(&expected.id).join("run.json"),
+        serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+    let reply = page.call("GET", "/api/runs/run-0001", None).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let details = reply.json();
+    assert_eq!(details["summary"]["resumed_by"], json!(expected.resumed_by));
+    assert_eq!(details["summary"]["steps_done"], 2);
+    assert_eq!(details["signatures"][0]["ok"], false);
+    assert!(
+        details["resume"]["refused"]
+            .as_str()
+            .unwrap()
+            .contains("step work1 of run run-0001 doesn't check out")
+    );
+    page.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_now() {
     use proofkin::evidence::{Evidence, EvidenceKind, GitCommit};
@@ -19496,6 +19636,19 @@ fn the_tasks_pane_has_one_find_bar_with_qualifiers_kept_in_storage_and_the_addre
         .arg(&cases)
         .output()
         .expect("node must be installed to run the pane find tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+#[test]
+fn an_evidence_run_shows_loading_at_once_and_shares_a_pending_read() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("run-loading.test.cjs"))
+        .output()
+        .expect("node must be installed to run the evidence run dialog tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
@@ -44699,6 +44852,11 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
             "ui/app/10-core.js",
             "for (const c of document.querySelectorAll(\"#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn\")) c.disabled = true;",
             "the session ended: nothing can be sent",
+        ),
+        (
+            "ui/app/23-chat-memory.js",
+            "save.disabled = true;",
+            "the models are still being listed",
         ),
         (
             "ui/app/30-squads.js",

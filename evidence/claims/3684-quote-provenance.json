@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "QUOTE-CONTEXT-LABELS",
+      "area": "chat conversations",
+      "claim": "This agent's answer to a plain follow-up keeps the labels of the protected answers its context could carry, or that they had none, so quoting it is checked as quoting those is. The follow-up itself keeps them apart, as context_labels, and isn't marked as a quote. A peer's own earlier answers ask for no grant, but those holding content without label information mark its next answer, and a turn asked with protected ones is withheld from a peer whose grant is gone (#3684).",
+      "tests": [
+        "lib::ui::chat::an_answer_drawn_from_a_protected_answer_keeps_its_labels_and_its_question_none",
+        "lib::ui::chat::a_peers_follow_up_marks_unknown_content_and_withholds_turns_drawn_from_protected_ones"
+      ]
+    },
+    {
+      "id": "QUOTE-RETRY-DIRECT",
+      "area": "chat conversations",
+      "claim": "Only a question that quotes a protected answer itself can't be asked again after it failed. A plain follow-up asked with protected turns can, and carries their labels again (#3684).",
+      "tests": [
+        "lib::ui::chat::a_failed_follow_up_of_a_protected_turn_is_asked_again_but_a_failed_quote_is_not"
+      ]
+    },
+    {
+      "id": "QUOTE-PAGE-TRACKING",
+      "area": "ui",
+      "claim": "In the question box, undo and redo bring a quote's source back with its text, and a paste doesn't. A deleted quote's source doesn't move to the same words in another quote. Formatting across the draft and a quote keeps the quoted words in it, so Send without the quote removes them; when an edit leaves it unclear where the quote ends, that button isn't offered. Words already quoted from one answer aren't quoted again from another. A draft with a quote waits in its conversation while another is open, and isn't there again once sent (#3684).",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    }
+  ]
+}

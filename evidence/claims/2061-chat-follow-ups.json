@@ -39,6 +39,32 @@
         "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
         "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel"
       ]
+    },
+    {
+      "id": "CHAT-QUESTION-QUOTE-1",
+      "area": "ui",
+      "claim": "Quote in question copies just the text selected within the answer, or the whole answer without such a selection, after the draft as one Markdown quote. A repeated press puts the caret after the existing quote instead of duplicating it. The box grows up to 12 rows. Numbered links keep their full web addresses at the end of the quote and Preview links their labels (issue #3685).",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "QUOTE-PAGE",
+      "area": "ui",
+      "claim": "Quote in question names the recipient and Microsoft 365 labels or missing label information, asks before sending to a peer that isn't the owner's own but not to an own peer or This agent, and sends the answer's message id, not client-supplied labels. A spacing edit keeps the source. Shared-notes lookup is skipped. A quote_withheld refusal leaves the draft and shows why without adding a turn. Send without the quote removes even several passages of one answer and sends only the remaining text. Removing the block forgets its source, even if pasted back (issue #3684).",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "QUOTE-RETRY",
+      "area": "chat conversations",
+      "claim": "A failed question carrying a protected quote isn't offered for a plain-text retry in Microsoft 365 Chat or Tasks. A restart preserves the labels and directs the owner back to Chat (#3684).",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::ask_again_is_offered_on_a_cancelled_chat_question_and_links_the_two_cards",
+        "lib::ui::kept_tasks::a_chat_questions_choices_and_links_are_kept_after_a_restart"
+      ]
     }
   ]
 }

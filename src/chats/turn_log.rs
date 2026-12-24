@@ -83,6 +83,8 @@ struct Line {
     at_ms: u64,
     text: String,
     labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    context_labels: Vec<String>,
     m365: bool,
     tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +121,7 @@ impl Line {
             at_ms: m.at_ms,
             text: m.text.clone(),
             labels: m.labels.clone(),
+            context_labels: m.context_labels.clone(),
             m365: m.m365,
             tokens: m.tokens,
             ended: m.ended,
@@ -143,6 +146,7 @@ impl Line {
             at_ms: self.at_ms,
             text: self.text,
             labels: self.labels,
+            context_labels: self.context_labels,
             m365: self.m365,
             tokens: self.tokens,
             ended: self.ended,

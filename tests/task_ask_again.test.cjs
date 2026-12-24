@@ -69,6 +69,7 @@ const tasks = () => [
   task(5, "failed", { output: "a task from Run task" }),
   task(6, "failed", { chat: { target: "workiq" }, workiq: true, target: "workiq" }),
   task(10, "failed", { plan: 10, step: "a", output: "the step failed" }),
+  task(12, "failed", { chat: { ...asked, quote_labels: ["Confidential"] } }),
 ];
 
 // ---------- what each card offers ----------
@@ -115,6 +116,7 @@ async function cardCases() {
   assert.match(button(3).getAttribute("title"), /same responder .* same provider, model and effort/);
   // The question with images says to ask it again from Chat.
   assert.ok(text(card(4)).includes("ask it again from Chat"), text(card(4)));
+  assert.match(text(card(12)), /quote the answer again in Chat/);
 
   // Ask again asks once through /api/chat/ask; while it runs, its button says so.
   let open;

@@ -19,6 +19,7 @@ const SETTINGS_SECTIONS = [
   { id: "workers", name: "Digital workers and the factory", reads: ["factory", "catalog", "skills"] },
   { id: "access", name: "Remote access", reads: ["tunnel", "devices"] },
   { id: "tools", name: "Tools and MCP servers", reads: ["skills", "tools", "connect"] },
+  { id: "chat", name: "Chat", reads: ["chat-settings", "history"] },
   { id: "data", name: "Data and retention", reads: ["standin", "chat-settings"] },
 ];
 
@@ -314,6 +315,25 @@ const SETTINGS = [
     what: "Lets agents on this computer (VS Code, Claude Code, any MCP or A2A client) hand work to your peers, with a token of their own.",
     words: "mcp a2a vs code claude token integration",
     value: ({ connect }) => connect && (connect.worker ? "Not for digital workers" : settingsOnOff(connect.on)),
+  },
+  {
+    id: "chat-memory-model", section: "chat", name: "Light model for chat memory",
+    what: "Updates what each Ask an agent conversation remembers after each answer. Turning it off stops updates but keeps existing items.",
+    words: "light model memory labels sensitivity corrections",
+    value: ({ chats }) => {
+      const light = chats?.memory_model;
+      return chats && (light ? `${light.model || "Default"} (${settingsProvider(light.provider)})` : "Off");
+    },
+  },
+  {
+    id: "chat-memory-chars", section: "chat", name: "Chat memory size limit",
+    what: "The most characters each conversation can keep in its working memory.",
+    words: "memory characters size limit",
+    value: ({ chats, chatLimits }) => {
+      const usual = chatLimits?.memory_chars_default ?? 2000;
+      const chars = chats?.memory_chars ?? usual;
+      return chats && `${chars.toLocaleString()} characters${chars === usual ? " (the default)" : ""}`;
+    },
   },
   {
     id: "data-folder", section: "data", name: "Profile and data folder",
