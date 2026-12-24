@@ -1922,6 +1922,10 @@ pub struct Progress {
     /// [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_tool: Option<Box<str>>,
+    /// A check of the merge before opening timed out and was left to CI. Unlike a
+    /// maintenance round's report, this short warning stays on the step's card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_warning: Option<Box<str>>,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]

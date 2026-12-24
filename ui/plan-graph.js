@@ -551,7 +551,10 @@ const planGraph = (() => {
   /// ones it asks for.
   function checksWords(n) {
     if (n.checkResults.length) {
-      return n.checkResults.map((c) => `${c.name} ${c.passed ? "passed" : "failed"}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`).join(", ");
+      return n.checkResults.map((c) => {
+        const result = c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed";
+        return `${c.name} ${result}${Number.isFinite(c.millis) ? ` (${span(c.millis)})` : ""}`;
+      }).join(", ");
     }
     if (n.notAffected.length) return "";
     if (n.checkLive.length) return n.checkLive.map((c) => `${c.name} ${hasOwn(CHECKING, c.status) ? CHECKING[c.status] : CHECKING.no_result}`).join(", ");

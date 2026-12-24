@@ -372,7 +372,7 @@ pub fn utc(secs: u64) -> String {
 /// or whose check failed on its worker without the change too (and so was deferred to that CI,
 /// #2853), proves what that CI's verdict does (see [`RunRecord::ci_gate`]), once its other
 /// checks pass. A check that failed only with the change leaves it unverified, whatever CI says.
-fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -> Verdict {
+fn step_verdict(record: &StepRecord, run: &RunRecord) -> Verdict {
     match &record.state {
         StepState::Waiting
         | StepState::WaitingForPeer { .. }
@@ -398,7 +398,7 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
                         || e.checks.iter().any(crate::evidence::CheckResult::deferred))
                     && e.checks.iter().all(|c| !c.blocks(true)) =>
             {
-                ci_gate(record)
+                run.ci_gate(record)
             }
             // A step whose change touched none of its checks' files is proven by the record
             // that says so (#2884), as by checks that passed.
@@ -407,7 +407,7 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
                     && (!e.checks.is_empty() || !e.not_affected.is_empty())
                     && e.checks_passed() =>
             {
-                Verdict::Proven
+                run.first_push_verdict(record, e)
             }
             _ => Verdict::Unverified,
         },
@@ -502,10 +502,7 @@ impl RunRecord {
                     .iter()
                     .filter(|s| s.step.claims.contains(&claim.id))
                     .collect();
-                let verdicts: Vec<Verdict> = steps
-                    .iter()
-                    .map(|s| step_verdict(s, |s| self.ci_gate(s)))
-                    .collect();
+                let verdicts: Vec<Verdict> = steps.iter().map(|s| step_verdict(s, self)).collect();
                 let verdict = if verdicts.is_empty() {
                     Verdict::Unverified
                 } else if verdicts.contains(&Verdict::Failed) {
@@ -539,6 +536,29 @@ impl RunRecord {
     /// unverified.
     fn ci_gate(&self, record: &StepRecord) -> Verdict {
         self.ci_decision(record).0
+    }
+
+    /// Work that passed locally may still have needed a recheck with a newer base.
+    /// If that timed out, only the CI of the push that deferred it can finish the check.
+    fn first_push_verdict(&self, work: &StepRecord, signed: &Evidence) -> Verdict {
+        for pr in self.steps.iter().filter(|s| s.step.pr) {
+            let StepState::Done {
+                evidence: Some(opening),
+                verified: true,
+                ..
+            } = &pr.state
+            else {
+                continue;
+            };
+            if opening.checks.iter().any(|check| {
+                check.timed_out_for_ci() && signed.checks.iter().any(|c| c.name == check.name)
+            }) && self.ships(pr, work)
+                && self.ci_gate(pr) != Verdict::Proven
+            {
+                return Verdict::Unverified;
+            }
+        }
+        Verdict::Proven
     }
 
     /// [`RunRecord::ci_gate`]'s verdict, with the merged pull request that decided it: the one
@@ -600,6 +620,10 @@ impl RunRecord {
     /// it, and no earlier pull request step of that folder it waits for already ships it. So
     /// in `work1 -> ship1 -> work2 -> ship2` only `ship2`'s CI decides for `work2`.
     fn ships(&self, pr: &StepRecord, record: &StepRecord) -> bool {
+        // A timeout on the first push belongs to that pull request itself.
+        if record.step.pr {
+            return pr.step.id == record.step.id;
+        }
         if !pr.step.pr || pr.step.share != record.step.share {
             return false;
         }
@@ -1283,7 +1307,7 @@ impl RunRecord {
             md += &format!(
                 "- Claims: {} ({})\n",
                 step.claims.join(", "),
-                step_verdict(s, |s| self.ci_gate(s)).label()
+                step_verdict(s, self).label()
             );
         }
         for line in self.deferred_lines(s) {

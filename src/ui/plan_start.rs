@@ -142,6 +142,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             // One that ended, tried again now (#2962), no longer shows its end.
             t.finished_ms = None;
             t.output = None;
+            t.note = None;
             if matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })) {
                 t.approval_wait = None;
             }
@@ -204,8 +205,14 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             {
                 progress.approvals = t.progress.as_ref().and_then(|p| p.approvals.clone());
             }
+            if t.pull_request {
+                if let Some(warning) = progress.as_mut().and_then(|p| p.opening_warning.take()) {
+                    t.note = Some(warning.into());
+                }
+            } else {
+                t.note = None;
+            }
             t.progress = progress;
-            t.note = None;
         }
         StepState::Done {
             peer,
@@ -228,6 +235,16 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.rerun = None;
             t.model = model.clone();
             t.note = note.clone();
+            if t.pull_request
+                && let Some(warning) = evidence
+                    .as_ref()
+                    .and_then(|e| crate::evidence::timed_out_note(&e.checks))
+            {
+                t.note = Some(match note {
+                    Some(note) => format!("{note} {warning}"),
+                    None => warning,
+                });
+            }
             t.evidence = evidence
                 .as_ref()
                 .map(|_| if *verified { "verified" } else { "unverified" });

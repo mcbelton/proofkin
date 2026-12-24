@@ -1621,6 +1621,8 @@ pub struct Asked {
     /// The pull requests its plan takes over (see [`PullRequestAsk::supersedes`]), which a
     /// GitHub pull request's description names.
     pub supersedes: Vec<String>,
+    /// Checks of the merge before opening that timed out and were left to CI.
+    pub opening_timeouts: Vec<crate::evidence::CheckResult>,
 }
 
 /// The agent and the model that did a pull request's work, as its description names them.
@@ -2265,6 +2267,9 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
                 format!(", noting `{note}`")
             }
         );
+    }
+    if let Some(note) = crate::evidence::timed_out_note(&asked.opening_timeouts) {
+        body += &format!("\n⚠️ {note}\n");
     }
     if signoffs.is_empty() {
         return body;
