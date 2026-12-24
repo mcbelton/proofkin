@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::chat::live_context;
 use super::event_relay::EventRelay;
 use super::{
-    Agent, Delivered, Event, Inner, LeadCall, PeerGone, PendingTask, is_plan_step, pause,
-    peer_control, peer_upgrade,
+    Agent, Delivered, Event, Inner, LeadCall, PeerGone, PendingTask, SendCheck, is_plan_step,
+    pause, peer_control, peer_upgrade,
 };
 use crate::llm::LlmTask;
 use crate::protocol::{Message, Origin, Progress, Rank};
@@ -570,7 +570,7 @@ impl Agent {
         task: LlmTask,
         origin: Option<Origin>,
     ) -> Result<Delegation> {
-        self.send_task_with(peer, None, task, origin, None, Rank::default())
+        self.send_task_with(peer, None, task, origin, None, Rank::default(), None)
     }
 
     /// [`Agent::send_task`] as task `task_id`, from [`Agent::new_task_id`]: its requester may
@@ -583,20 +583,38 @@ impl Agent {
         task: LlmTask,
         origin: Option<Origin>,
     ) -> Result<Delegation> {
-        self.send_task_with(peer, Some(task_id), task, origin, None, Rank::default())
+        let rank = Rank::default();
+        self.send_task_with(peer, Some(task_id), task, origin, None, rank, None)
     }
 
     /// [`Agent::send_task`] for a task that waits at `rank` in its peer's queue for a slot
     /// (#1839): a plan's step, at its plan's priority and its place in line.
-    /// [`Agent::rank_task`] changes it while it waits.
-    pub fn send_ranked_task(
+    /// [`Agent::rank_task`] changes it while it waits. `resend` is asked before it is sent again
+    /// to `peer`, once that connects again.
+    pub(crate) fn send_ranked_task(
         &self,
         peer: EndpointId,
         task: LlmTask,
         origin: Option<Origin>,
         rank: Rank,
+        resend: Option<SendCheck>,
     ) -> Result<Delegation> {
-        self.send_task_with(peer, None, task, origin, None, rank)
+        self.send_task_with(peer, None, task, origin, None, rank, resend)
+    }
+
+    /// Why task `task_id` isn't sent to `peer` again, if it isn't: `resend` tells, by the
+    /// allowlist as it is now. If `peer` is connected and still has it, it is told to stop it.
+    pub(super) fn refused_send(
+        &self,
+        peer: EndpointId,
+        task_id: u64,
+        resend: Option<&SendCheck>,
+    ) -> Option<String> {
+        let why = resend?(&self.trusted())?;
+        if let Some(handle) = self.inner.peers.lock().unwrap().get(&peer) {
+            let _ = handle.tx.send(Message::TaskCancel { task_id });
+        }
+        Some(why)
     }
 
     /// Sends `peer` a turn of a lead session (`task.lead`), as [`Agent::send_task`] does, and
@@ -611,8 +629,8 @@ impl Agent {
     ) -> Result<(Delegation, mpsc::UnboundedReceiver<LeadCall>)> {
         ensure!(task.lead.is_some(), "a lead turn names its session");
         let (calls, received) = mpsc::unbounded_channel();
-        let delegation =
-            self.send_task_with(peer, None, task, origin, Some(calls), Rank::default())?;
+        let rank = Rank::default();
+        let delegation = self.send_task_with(peer, None, task, origin, Some(calls), rank, None)?;
         Ok((delegation, received))
     }
 
@@ -632,11 +650,12 @@ impl Agent {
             "only a chat question recalls its conversation's turns"
         );
         let (calls, received) = mpsc::unbounded_channel();
-        let delegation =
-            self.send_task_with(peer, None, task, origin, Some(calls), Rank::default())?;
+        let rank = Rank::default();
+        let delegation = self.send_task_with(peer, None, task, origin, Some(calls), rank, None)?;
         Ok((delegation, received))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_task_with(
         &self,
         peer: EndpointId,
@@ -645,6 +664,7 @@ impl Agent {
         origin: Option<Origin>,
         lead: Option<mpsc::UnboundedSender<LeadCall>>,
         rank: Rank,
+        resend: Option<SendCheck>,
     ) -> Result<Delegation> {
         let work = self
             .inner
@@ -739,6 +759,7 @@ impl Agent {
                 work: Some(work),
                 reply,
                 request: Some(request.clone()),
+                resend,
                 progress: Some(progress_tx),
                 rejoining: false,
                 queued: false,
@@ -803,8 +824,21 @@ impl Agent {
         &self,
         peer: EndpointId,
         task_id: u64,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Delegation {
+        self.rejoin_checked_task(peer, task_id, task, origin, None)
+    }
+
+    /// [`Agent::rejoin_task`], unless `resend` tells why it may not go to `peer` again: the task
+    /// fails, saying why. It is asked now, and each time `peer` connects again.
+    pub(crate) fn rejoin_checked_task(
+        &self,
+        peer: EndpointId,
+        task_id: u64,
         mut task: LlmTask,
         origin: Option<Origin>,
+        resend: Option<SendCheck>,
     ) -> Delegation {
         self.name_pull_retry_profile(&mut task);
         self.inner.reserve_task_id(task_id);
@@ -835,6 +869,10 @@ impl Agent {
             }
         };
         let plan_step = is_plan_step(origin.as_ref());
+        if let Some(why) = self.refused_send(peer, task_id, resend.as_ref()) {
+            let _ = reply.send(Err(why));
+            return delegation;
+        }
         let request = Message::TaskRequest {
             task_id,
             task: Box::new(task),
@@ -855,6 +893,7 @@ impl Agent {
                 work: Some(work),
                 reply,
                 request: Some(request.clone()),
+                resend,
                 progress: Some(progress_tx),
                 rejoining,
                 queued: false,

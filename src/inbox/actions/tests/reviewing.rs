@@ -86,8 +86,10 @@ impl Planner for WebUi {
     async fn own_member(
         &self,
         text: &str,
+        repo: &str,
     ) -> std::result::Result<std::result::Result<String, NoOwnPeer>, String> {
         assert!(text.contains("#devboxes:widgets"), "{text}");
+        assert_eq!(repo, WIDGETS);
         Ok(self.own.clone().ok_or(NoOwnPeer::None))
     }
 

@@ -2743,6 +2743,7 @@ mod tests {
             started: NOW,
             on: "#devboxes:widgets".to_owned(),
             conversation: None,
+            context: Default::default(),
             plan: 1,
             run: "run-1".to_owned(),
             key: "q1".to_owned(),

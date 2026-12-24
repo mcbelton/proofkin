@@ -915,7 +915,11 @@ proofkin plan move 12 build '#devboxes' --profile boss # to a squad
   warn that it departs from it. `pin=own` does all `pin=strict` does, and runs the step only
   while its peer is your own (not another person's) and on a company-managed machine: the
   plan check, a move to another peer and the boss, when it sends the task, each refuse any
-  other. Proofkin writes it on a step that carries what only your own machines may get, such as
+  other. The boss checks again before it sends the task again, to a peer that connects again or
+  after the boss restarted. A step that comes after it, directly or through others, gets its
+  task and results, so it goes only to such peers too. `pin=own:devboxes` also keeps the step
+  on a member of squad `#devboxes`. Proofkin writes it on a step that carries what only your
+  own machines may get, such as
   [a repository question's conversation](inbox.md#questions-and-build-failures).
 - The web UI does it with `POST /api/plans/{id}/steps/{step}/move` and
   `{"to": "@peer"}` or `{"to": "#squad"}`, with `"why"` for a reason if you give one (at

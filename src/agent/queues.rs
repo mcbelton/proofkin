@@ -195,7 +195,7 @@ mod tests {
                 };
                 let task = LlmTask::new(Provider::Copilot, step);
                 let delegation = boss
-                    .send_ranked_task(peer, task, Some(origin), rank)
+                    .send_ranked_task(peer, task, Some(origin), rank, None)
                     .unwrap();
                 sent.push((peer, step, delegation));
             }

@@ -51,8 +51,9 @@ use super::round_moves::{
 };
 use super::routing::{
     StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
-    movable, moves_off_machine, own_tasks_in, pausing_rounds, pick_peer, queue_full_wait, rejoin,
-    routed, shift_left_out, shift_reason, step_move, unless_moved, within_pauses,
+    movable, moves_off_machine, own_recipients, own_tasks_in, pausing_rounds, pick_peer,
+    queue_full_wait, rejoin, routed, shift_left_out, shift_reason, step_move, unless_moved,
+    within_pauses,
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::{StepClock, TimeoutResumes};
@@ -1091,12 +1092,12 @@ pub(crate) async fn run_plan_reporting(
     let mut sent_releases: HashMap<String, releases::AgentRelease> = HashMap::new();
     // Its owner's squads as saved when each step is placed, not as they were when it started
     // (#1943): a member added since takes its next steps, and one removed takes none.
-    let live = LiveSquads::new(
+    let live = Arc::new(LiveSquads::new(
         squads,
         ctx.owner_profile
             .as_ref()
             .map(crate::profile::Profile::squads_path),
-    );
+    ));
     // A step moved elsewhere (#1050) takes its pull request steps with it.
     let moved_away = |step: &Step| {
         plan.steps
@@ -1137,14 +1138,16 @@ pub(crate) async fn run_plan_reporting(
         // What it would be sent holds Microsoft 365 content (#2311): only a managed machine
         // gets it, as the work it continues from goes with its labels. So do the results of a
         // step in a work repository's folder. A step for the owner's own peer (`pin=own`) may
-        // hold such content in its task (#3053).
+        // hold such content in its task (#3053), and one after it gets that task and results.
         let kept_labels = route
             .and_then(|route| route.kept.as_ref())
             .map(|kept| kept.labels.clone())
             .unwrap_or_default();
         let recipients = fresh_recipients(agent, ctx);
+        let own = super::own_peer::kept(plan, step);
         let carries = super::managed::Carries {
-            m365: step.pin.own || sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
+            own,
+            m365: own || sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
             work: super::managed::work_given(
                 plan,
                 step,
@@ -1799,11 +1802,20 @@ pub(crate) async fn run_plan_reporting(
                     let rejoined =
                         matches!(sent.work, SentWork::Task { .. }).then_some(sent.task_id);
                     let at_peer = rejoined.is_some() && sent.peer_id.is_some();
+                    // One for the owner's own peers goes there again only while it is one (#3053).
+                    let resend = sent
+                        .peer_id
+                        .as_deref()
+                        .and_then(|id| id.parse().ok())
+                        .and_then(|id| {
+                            super::own_peer::send_check(plan, step, &sent.peer, id, ctx, &live)
+                        });
                     // The ledger goes on with the same work as it was (#2267).
                     let sent_task = sent.task_id;
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
+                        resend,
                         &progress_tx,
                         &ctx.retro,
                         &ctx.ledger,
@@ -1944,11 +1956,18 @@ pub(crate) async fn run_plan_reporting(
                                     .or_else(|| {
                                         // What it shows holds Microsoft 365 content, or the
                                         // results of a step in a work repository's folder,
-                                        // which stay on managed machines (#2311).
-                                        let recipients = fresh_recipients(agent, ctx);
+                                        // which stay on managed machines (#2311), or those of
+                                        // a step for the owner's own peers (#3053).
+                                        let own = super::own_peer::kept(plan, step);
+                                        let recipients = match own {
+                                            true => own_recipients(agent, ctx),
+                                            false => fresh_recipients(agent, ctx),
+                                        };
                                         let carries = super::managed::Carries {
-                                            m365: sent_labels(ctx, plan, &states, step, &[])
-                                                .is_some(),
+                                            own,
+                                            m365: own
+                                                || sent_labels(ctx, plan, &states, step, &[])
+                                                    .is_some(),
                                             work: super::managed::work_given(
                                                 plan,
                                                 step,
@@ -2079,6 +2098,9 @@ pub(crate) async fn run_plan_reporting(
                                 .then(|| signoff_steps(plan, &earlier, &states));
                             let review =
                                 delegated_review(plan, step, &earlier, ctx, &sent_back_for);
+                            let resend = approver.and_then(|id| {
+                                super::own_peer::send_check(plan, step, &name, id, ctx, &live)
+                            });
                             (
                                 name,
                                 on_heap(move || async move {
@@ -2099,6 +2121,7 @@ pub(crate) async fn run_plan_reporting(
                                             false,
                                             approval_steps,
                                             review,
+                                            resend,
                                         )
                                         .await
                                 }),
@@ -3131,7 +3154,10 @@ pub(crate) async fn run_plan_reporting(
                     // It waits in its member's queue at its plan's priority and its place in
                     // line, which its member hears again when they change (#1839).
                     let rank = line.rank(&step.id);
-                    let sending = agent.send_ranked_task(peer.id, task, Some(origin), rank);
+                    let resend = super::own_peer::send_check(
+                        plan, original, &peer.name, peer.id, ctx, &live,
+                    );
+                    let sending = agent.send_ranked_task(peer.id, task, Some(origin), rank, resend);
                     let delegation = match sending {
                         Ok(delegation) => delegation,
                         Err(error) if error.is::<PeerPaused>() => {

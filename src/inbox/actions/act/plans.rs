@@ -86,9 +86,13 @@ pub trait Planner: Send + Sync {
     async fn works_in(&self, text: &str) -> Result<WorkRepos, String>;
 
     /// The member of the squad the plan `text`'s first step runs on that is the owner's own peer
-    /// and can run it, or why there is none (see [`crate::plan::own_member`]); or why that can't
-    /// be told, in words. None, by default.
-    async fn own_member(&self, _text: &str) -> Result<Result<String, NoOwnPeer>, String> {
+    /// and can run it in `repo` (`host/slug`), or why there is none (see
+    /// [`crate::plan::own_member`]); or why that can't be told, in words. None, by default.
+    async fn own_member(
+        &self,
+        _text: &str,
+        _repo: &str,
+    ) -> Result<Result<String, NoOwnPeer>, String> {
         Ok(Err(NoOwnPeer::None))
     }
 

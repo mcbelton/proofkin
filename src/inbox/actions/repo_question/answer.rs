@@ -8,7 +8,8 @@
 //!   step report that folder in the repository, and in no other (see
 //!   [`crate::inbox::actions::act::works_only_in`]). When the owner's setting sends the
 //!   question's conversation (#3053), it runs on the squad's member that is the owner's own peer
-//!   instead, pinned there: `answer @mine:widgets timeout=30m access=read pin=own …`.
+//!   instead, pinned there while it is both: `answer @mine:widgets timeout=30m access=read
+//!   pin=own:devboxes …`.
 //! - **Read only.** Its step is `access=read`: its member runs its model read-only in the
 //!   folder, whatever access the folder gives, with read tools only, no shell and no writes,
 //!   and only a member whose release does that runs it (see
@@ -37,14 +38,15 @@
 //!   [`waiting`]); one that ran longer than [`MAX_ANSWER_SECS`] counts as failed. A failed one
 //!   is forgotten once its request's run says why, so a later triage asks again. One about
 //!   another repository, which triage named before it named the request again, counts for
-//!   nothing: a new answer starts in its place.
+//!   nothing, nor does one that got the question's conversation by another **Context** choice
+//!   than the request's now: a new answer starts in its place.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::draft_context::{self, Line, When, newest};
+use crate::draft_context::{self, Choice, Line, Stopped, When, newest};
 use crate::inbox::actions::act::thread_path_ok;
 use crate::inbox::actions::pr_review::task::{Place, fenced};
 use crate::inbox::triage::one_line;
@@ -102,7 +104,7 @@ pub enum Conversation {
     /// The setting is on, but no member may get it: it isn't read, and the task says why.
     LeftOut(NoOwnPeer),
     /// It goes to `member`, the owner's own peer, which runs the task: the messages `said`,
-    /// oldest first, and why what is `missing` couldn't be read.
+    /// oldest first, and why what is `missing` isn't among them.
     Sent {
         member: String,
         said: Vec<Told>,
@@ -136,7 +138,8 @@ impl Conversation {
     /// What goes to `member` of what was `read` around the question (none: it has no
     /// conversation Proofkin can read): its messages or mails, but the question and `items`,
     /// which the task gets anyway, with secrets redacted, the newest within the reader's own
-    /// limits once redacted (see [`draft_context::MAX_CHARS`]).
+    /// limits once redacted (see [`draft_context::MAX_CHARS`]); and why any are missing, those
+    /// the limits left out or cut too, but not those the owner left out.
     pub fn sent(member: String, read: Option<draft_context::Context>, items: &[&Item]) -> Self {
         let Some(read) = read else {
             return Self::Sent {
@@ -152,6 +155,20 @@ impl Conversation {
                     || (item.source == Source::Teams && item.id.rsplit('/').next() == Some(id))
             })
         };
+        let mut missing: Vec<String> = read
+            .without
+            .iter()
+            .map(|why| cut(&redacted(&one_line(why)), 300))
+            .collect();
+        let stopped = read.reading.as_ref().and_then(|r| r.stopped.as_ref());
+        if let Some(stopped @ Stopped::Pages) = stopped {
+            missing.push(format!(
+                "the earlier messages of the chat: {}",
+                stopped.describe()
+            ));
+        }
+        let mut over_limits =
+            read.over_limits + read.unread > 0 || matches!(stopped, Some(Stopped::Chars));
         let messages = read.thread.into_iter().filter_map(|message| {
             let when = match message.when {
                 When::Before => ", before the question",
@@ -163,23 +180,29 @@ impl Conversation {
         let mails = read.mails.into_iter().filter_map(|mail| {
             (!mail.asked && !given(&mail.id)).then_some((mail.by, mail.text, mail.cut, ""))
         });
-        let said = messages
+        let all: Vec<Told> = messages
             .chain(mails)
-            .map(|(by, text, was_cut, when)| Told {
-                by: clean(&one_line(&by), false),
-                text: clean(&text, was_cut),
-                when,
+            .map(|(by, text, was_cut, when)| {
+                over_limits |= was_cut;
+                Told {
+                    by: clean(&one_line(&by), false),
+                    text: clean(&text, was_cut),
+                    when,
+                }
             })
             .filter(|told| !told.text.is_empty())
             .collect();
+        let (most, chars) = (draft_context::MAX_MESSAGES, draft_context::MAX_CHARS);
+        let said = newest(all.clone(), most, chars);
+        if over_limits || said != all {
+            missing.push(format!(
+                "what is past the limits of {most} messages and {chars} characters"
+            ));
+        }
         Self::Sent {
             member,
-            said: newest(said, draft_context::MAX_MESSAGES, draft_context::MAX_CHARS),
-            missing: read
-                .without
-                .iter()
-                .map(|why| cut(&redacted(&one_line(why)), 300))
-                .collect(),
+            said,
+            missing,
         }
     }
 
@@ -227,7 +250,7 @@ impl Conversation {
                 if !missing.is_empty() {
                     note.push_str(
                         "\n\nSome of the question's conversation, or all of it, isn't here: \
-                         Proofkin couldn't read it, or was told not to.",
+                         Proofkin couldn't read it, was told not to, or had no room for it.",
                     );
                 }
                 note
@@ -254,8 +277,8 @@ impl Conversation {
 
 /// `text` of the conversation as its task gets it, with its secrets redacted. What would hide
 /// one from the redaction goes first: in a text the limits cut (`was_cut`), the last word, which
-/// may be only its start, and the characters nobody sees that split it, the joiners its envelope
-/// keeps too.
+/// may be only its start, and the characters nobody sees that split it or part it from the word
+/// beside it (see [`unsplit`]), the joiners its envelope keeps too.
 fn clean(text: &str, was_cut: bool) -> String {
     let text = match text.strip_suffix('…') {
         Some(start) if was_cut => {
@@ -264,16 +287,79 @@ fn clean(text: &str, was_cut: bool) -> String {
         }
         _ => text.to_owned(),
     };
-    // Once as it came: a hidden character right before a secret, once gone, would join it to the
-    // word before, where the redaction doesn't find it.
-    let text = redacted(&text);
-    let shown: String = text
+    let clean = unsplit(&text);
+    let as_it_came = redacted(&text);
+    let shown: String = as_it_came
         .chars()
         .filter(|&c| !crate::hidden::is_format(c))
         .collect();
-    let clean = redacted(&shown);
     // With no secret split in it, its envelope strips it, and says how much.
-    if clean == shown { text } else { clean }
+    if clean == shown { as_it_came } else { clean }
+}
+
+/// `text` without its hidden characters (see [`crate::hidden`]) and with its secrets redacted.
+/// Such characters in a word may split a secret, or stand right before or after one: once gone,
+/// they join it to the word there, where the redaction doesn't find it. So a secret is looked
+/// for from each place they were in, and up to each.
+fn unsplit(text: &str) -> String {
+    /// Longer than any secret the redaction finds only where a word ends.
+    const WHOLE_WORD: usize = 64;
+    /// How far past a place a secret is looked for: longer than what any of its formats needs
+    /// to be told, so that a text with many such places takes no long.
+    const NEAR: usize = 1024;
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut pieces = vec![String::new()];
+    let (mut last, mut hidden) = (' ', false);
+    for c in text.chars() {
+        if crate::hidden::is_format(c) {
+            hidden = true;
+            continue;
+        }
+        let inside = !last.is_whitespace() && !c.is_whitespace() && (in_word(last) || in_word(c));
+        if hidden && inside {
+            pieces.push(String::new());
+        }
+        if let Some(piece) = pieces.last_mut() {
+            piece.push(c);
+        }
+        (last, hidden) = (c, false);
+    }
+    // From the last piece to the first, those done so far kept with the nearest last.
+    let mut done: Vec<String> = Vec::new();
+    for (at, piece) in pieces.into_iter().enumerate().rev() {
+        let most = piece.len() + WHOLE_WORD;
+        done.push(piece);
+        let mut near = String::new();
+        for part in done.iter().rev() {
+            if near.len() >= NEAR {
+                break;
+            }
+            near.extend(part.chars().take(NEAR));
+        }
+        // All of it at last, for a secret that needs more to be told, such as a key's block.
+        if at == 0 || redacted(&near) != near {
+            let all: String = done.iter().rev().map(String::as_str).collect();
+            let clean = redacted(&all);
+            if clean != all {
+                done = vec![clean];
+                continue;
+            }
+        }
+        let mut upto = String::new();
+        for n in (0..done.len()).rev() {
+            upto.push_str(&done[n]);
+            let clean = redacted(&upto);
+            if clean != upto {
+                done.truncate(n);
+                done.push(clean);
+                break;
+            }
+            if upto.len() > most {
+                break;
+            }
+        }
+    }
+    done.iter().rev().map(String::as_str).collect()
 }
 
 /// What became of the question's conversation, kept with its answer: how many of its messages
@@ -292,8 +378,8 @@ pub struct Shared {
 /// the repository, then the last [`MAX_MESSAGES`] messages of the question's thread, each in an
 /// envelope of its own: its lines are all indented under the step's, so that nothing in them is
 /// read as a line of the plan. With the question's conversation to send (see [`Conversation`]),
-/// the step is pinned to the member that gets it (`pin=own`, see [`crate::plan::Pin::own`]),
-/// and its messages come last.
+/// the step is pinned to the member that gets it, while it is the owner's own and in `place`'s
+/// squad (`pin=own:devboxes`, see [`crate::plan::Pin::own`]), and its messages come last.
 pub fn plan(asking: &Asking<'_>, place: &Place) -> String {
     let Asking {
         owner,
@@ -304,8 +390,8 @@ pub fn plan(asking: &Asking<'_>, place: &Place) -> String {
     } = *asking;
     let on = conversation.on(place);
     let pin = match conversation {
-        Conversation::Sent { .. } => " pin=own",
-        Conversation::Off | Conversation::LeftOut(_) => "",
+        Conversation::Sent { .. } => format!(" pin=own:{}", place.squad),
+        Conversation::Off | Conversation::LeftOut(_) => String::new(),
     };
     let first = format!(
         "{STEP} {on} timeout={STEP_TIMEOUT} access=read{pin} Answer a question about {repo} for \
@@ -569,6 +655,9 @@ pub struct Question {
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Shared>,
+    /// The owner's **Context** choice its conversation was read by.
+    #[serde(default, skip_serializing_if = "Choice::is_default")]
+    pub context: Choice,
     /// The plan it runs in, by its ID, and the plan's run.
     pub plan: u64,
     pub run: String,
@@ -589,6 +678,14 @@ impl Question {
     /// another repository, which triage named before it named the request again, isn't.
     pub fn of(&self, request: &str, revision: u32, repo: &str) -> bool {
         self.at(request, revision) && self.repo.eq_ignore_ascii_case(repo)
+    }
+
+    /// Whether it is the answer to `request` as it is now, about `repo` (see [`Self::of`]): one
+    /// that got the conversation by another **Context** choice may rest on what the owner left
+    /// out since.
+    fn answers(&self, request: &Request, repo: &str) -> bool {
+        self.of(&request.id, request.revision, repo)
+            && (self.conversation.is_none() || self.context == request.context)
     }
 
     /// In words: "the answer to the question about github.com/contoso-labs/widgets".
@@ -654,19 +751,14 @@ pub enum Stand {
     Failed(String),
 }
 
-/// How `profile`'s answer to `request` at `revision` about `repo` (`host/slug`) stands at `now`:
-/// as its plan run's record says, once it ended; failed once it ran longer than
-/// [`MAX_ANSWER_SECS`]. None has started when the only one is about another repository.
-pub fn stand(
-    profile: &Profile,
-    request: &str,
-    revision: u32,
-    repo: &str,
-    now: u64,
-) -> anyhow::Result<Stand> {
+/// How `profile`'s answer to `request` at its revision about `repo` (`host/slug`) stands at
+/// `now`: as its plan run's record says, once it ended; failed once it ran longer than
+/// [`MAX_ANSWER_SECS`]. None has started when the only one is about another repository, or got
+/// the question's conversation by another **Context** choice.
+pub fn stand(profile: &Profile, request: &Request, repo: &str, now: u64) -> anyhow::Result<Stand> {
     Questions::update(profile, |questions| {
         let mut found = questions.questions.iter_mut().rev();
-        let Some(question) = found.find(|kept| kept.of(request, revision, repo)) else {
+        let Some(question) = found.find(|kept| kept.answers(request, repo)) else {
             return Ok(Stand::None);
         };
         if question.state == State::Running {
@@ -744,7 +836,7 @@ pub fn waiting(profile: &Profile, request: &Request, now: u64) -> Option<String>
         .questions
         .iter()
         .rev()
-        .find(|kept| kept.of(&request.id, request.revision, repo))?;
+        .find(|kept| kept.answers(request, repo))?;
     let runs = question.state == State::Running
         && now.saturating_sub(question.started) <= MAX_ANSWER_SECS
         && !run_ended(profile, &question.run);

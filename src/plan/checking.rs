@@ -1305,13 +1305,20 @@ pub fn preflight(
         // Work stays on company-managed machines (#2311): never pinned to a member whose
         // machine isn't, for Microsoft 365 content, a work repository's folder there or the
         // results of a step in one, with a fallback squad or not.
+        let kept_own = super::own_peer::kept(plan, step);
         let carries = super::managed::Carries {
-            m365: step.m365.is_some() || via_workiq || step.pin.own,
+            own: kept_own,
+            m365: step.m365.is_some() || via_workiq || kept_own,
             work: super::managed::work_before(plan, step, peers, recipients),
         };
         if matches!(step.target, Target::Peer(_)) {
             for peer in &candidates {
-                if let Some(why) = super::own_peer::refusal(step, peer, recipients) {
+                let not_own =
+                    super::own_peer::refusal(step, peer, recipients, squads).or_else(|| {
+                        super::managed::not_own(&peer.id, recipients, &carries)
+                            .map(|why| format!("{} is {why}", peer.name))
+                    });
+                if let Some(why) = not_own {
                     report(Some(step), true, why);
                 }
                 if let Some(why) = super::managed::pinned_refusal(step, peer, recipients, &carries)
@@ -1364,11 +1371,15 @@ pub fn preflight(
                 })
                 .collect();
             if !kept.is_empty() && kept.len() == able.len() {
+                let is = match kept_own {
+                    true => "is one of your own peers on a managed machine",
+                    false => "is on a managed machine",
+                };
                 report(
                     Some(step),
                     true,
                     format!(
-                        "no online member of #{name} that can run it is on a managed machine: {}",
+                        "no online member of #{name} that can run it {is}: {}",
                         kept.join("; ")
                     ),
                 );

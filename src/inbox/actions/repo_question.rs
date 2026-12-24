@@ -216,8 +216,7 @@ impl BuiltIn for RepoQuestion {
         };
         let (profile, request, now) = (about.profile, about.request, about.now);
         let kept = |e: anyhow::Error| format!("the answers couldn't be kept: {e:#}");
-        let stand =
-            answer::stand(profile, &request.id, request.revision, repo, now).map_err(kept)?;
+        let stand = answer::stand(profile, request, repo, now).map_err(kept)?;
         match stand {
             Stand::None => Ok(match self.start(about, repo, to).await {
                 Ok(why) => Gathered::Waiting { why, until: None },
@@ -276,7 +275,7 @@ impl RepoQuestion {
             .map_err(|e| format!("its settings aren't valid: {e:#}"))?;
         let mut conversation = Conversation::Off;
         if settings.send_conversation {
-            conversation = match planner.own_member(&text(&conversation)).await? {
+            conversation = match planner.own_member(&text(&conversation), repo).await? {
                 Ok(member) => Conversation::Sent {
                     member,
                     said: Vec::new(),
@@ -300,6 +299,7 @@ impl RepoQuestion {
             started: about.now,
             on: conversation.on(&place),
             conversation: conversation.kept(),
+            context: about.request.context.clone(),
             plan: started.plan,
             run: started.run,
             key,

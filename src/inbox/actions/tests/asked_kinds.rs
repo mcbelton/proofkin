@@ -687,8 +687,9 @@ async fn a_questions_conversation_is_neither_read_nor_sent_unless_the_owner_turn
 /// On, with a member of the squad that is Alice's own peer (#3053): the task is pinned to it as
 /// her own peer's, and gets the chat's messages around the question, oldest first, each in an
 /// envelope of its own that its text can't close, with secrets redacted, the question only
-/// once, and no more than the reader's own limit in all. Each read is one of the handler's Work
-/// IQ calls. The answer keeps how many messages it got, never what they say.
+/// once, and no more than the reader's own limit in all, the task and the answer saying that
+/// some was left out. Each read is one of the handler's Work IQ calls. The answer keeps how
+/// many messages it got, never what they say.
 #[tokio::test]
 async fn a_questions_conversation_goes_to_the_owners_own_peer_enveloped_redacted_and_capped() {
     let alice = alice();
@@ -709,6 +710,7 @@ async fn a_questions_conversation_goes_to_the_owners_own_peer_enveloped_redacted
     let step = &parsed.steps[0];
     assert_eq!(step.target, crate::plan::Target::Peer("mine".into()));
     assert!(step.pin.own && step.read_only, "{:?}", step.pin);
+    assert_eq!(step.pin.squad.as_deref(), Some("devboxes"));
     let envelopes: Vec<&str> = plan
         .split("<external_content source=\"")
         .skip(1)
@@ -748,7 +750,12 @@ async fn a_questions_conversation_goes_to_the_owners_own_peer_enveloped_redacted
     let question = &kept.questions[0];
     assert_eq!(question.on, "@mine:widgets");
     let shared = question.conversation.clone().unwrap();
-    assert_eq!((shared.messages, shared.left_out.len()), (2, 0));
+    let limits = "what is past the limits of 20 messages and 8000 characters";
+    assert_eq!(
+        (shared.messages, shared.left_out),
+        (2, vec![limits.to_owned()])
+    );
+    assert!(plan.contains("or had no room for it."), "{plan}");
     let run = answered_q1(&alice, &web, &builtins, &id).await;
     assert!(
         run.summary
@@ -756,7 +763,42 @@ async fn a_questions_conversation_goes_to_the_owners_own_peer_enveloped_redacted
         "{}",
         run.summary
     );
-    assert!(run.dropped.is_empty(), "{run:?}");
+    assert_eq!(
+        run.dropped,
+        [format!(
+            "the question's conversation, or part of it, was left out of the task: {limits}"
+        )]
+    );
+}
+
+/// A chat with more messages than the reader takes (#3053): the task gets the newest it takes,
+/// and says, as the answer kept does, that it lacks the others.
+#[tokio::test]
+async fn a_questions_conversation_past_the_message_limit_says_some_is_missing() {
+    let alice = alice();
+    let web = Arc::new(WebUi::with_own_peer());
+    let builtins = answering(&alice, &web, sending(true));
+    let most = crate::draft_context::MAX_MESSAGES;
+    let said: Vec<(String, String)> = (0..most + 5)
+        .map(|n| (format!("a{n}"), format!("Said number {n}.")))
+        .collect();
+    let messages: Vec<(&str, &str, i64, &str)> = said
+        .iter()
+        .zip(1..)
+        .map(|((id, text), minutes)| (id.as_str(), "Dana", -minutes, text.as_str()))
+        .collect();
+    chat_around(&alice, &messages);
+
+    let (_, plan) = asks_q1(&alice, &web, &builtins).await;
+
+    assert!(plan.contains("Said number 0."), "{plan}");
+    assert!(!plan.contains(&said[most + 4].1), "{plan}");
+    assert!(plan.contains("or had no room for it."), "{plan}");
+    let kept = answer::Questions::load(&alice.profile).unwrap();
+    let shared = kept.questions[0].conversation.clone().unwrap();
+    assert!((1..=most).contains(&shared.messages), "{shared:?}");
+    let limits = format!("what is past the limits of {most} messages and 8000 characters");
+    assert!(shared.left_out.contains(&limits), "{shared:?}");
 }
 
 /// A question asked by mail sends its mail's conversation the same way: the later mail Ben was
@@ -907,7 +949,7 @@ async fn a_questions_conversation_is_sent_only_as_the_owners_context_choice_says
         assert!(plan.contains("answer @mine:widgets"), "{plan}");
         assert!(!plan.contains("it slips"), "{plan}");
         assert_eq!(plan.contains("moved to cargo"), sent == 1, "{plan}");
-        let told = plan.contains("isn't here: Proofkin couldn't read it, or was told not to.");
+        let told = plan.contains("isn't here: Proofkin couldn't read it, was told not to,");
         assert_eq!(told, sent == 0, "{plan}");
         assert_eq!(chat_reads(&alice) > 0, sent == 1);
         let kept = answer::Questions::load(&alice.profile).unwrap();
@@ -916,9 +958,62 @@ async fn a_questions_conversation_is_sent_only_as_the_owners_context_choice_says
     }
 }
 
+/// Alice changes the request's **Context** choice after its answer started (#3053): the answer
+/// made with the message she left out by now isn't used, and one starts without it. An answer
+/// that got nothing of the conversation, the setting off, is used whatever she chooses.
+#[tokio::test]
+async fn an_answer_made_by_an_earlier_context_choice_is_made_again() {
+    for on in [true, false] {
+        let alice = alice();
+        let web = Arc::new(WebUi::with_own_peer());
+        let builtins = answering(&alice, &web, sending(on));
+        chat_around(
+            &alice,
+            &[
+                ("a1", "Dana", -5, "Between us: it slips."),
+                ("a2", "Ben", -3, "The build moved to cargo."),
+            ],
+        );
+        let (id, plan) = asks_q1(&alice, &web, &builtins).await;
+        assert_eq!(plan.contains("it slips"), on, "{plan}");
+        answer_ends(&alice, &web, 1, "It slips.", &["README.md"], "");
+
+        let now = alice.now();
+        Requests::update(&alice.profile, |requests| {
+            let choice = Choice {
+                left_out: ["a1".to_owned()].into(),
+                ..Choice::default()
+            };
+            requests.choose_context(&id, choice)?;
+            let revision = requests.get(&id).unwrap().revision;
+            let again = triaged(
+                Verdict::Act,
+                Some(repo_question::KIND),
+                Some(WIDGETS),
+                revision,
+                now,
+            );
+            requests.record_triage(&id, again)
+        })
+        .unwrap();
+        let actions: Vec<Arc<dyn Action>> = vec![Fake::new(ActionKind::Reply)];
+        alice
+            .look_acting(&Model::new(vec![]), &builtins, &actions, &no_env)
+            .await;
+
+        let plans = web.plans();
+        assert_eq!(plans.len(), if on { 2 } else { 1 });
+        if let Some(again) = plans.get(1) {
+            assert!(again.contains("moved to cargo"), "{again}");
+            assert!(!again.contains("it slips"), "{again}");
+        }
+    }
+}
+
 /// A secret that redaction alone would miss never goes with the conversation (#3053): one that a
 /// character nobody sees splits, whether its envelope strips that one or, as a joiner, keeps it;
-/// one right after such a character, which without it would join the word before; and one the
+/// one right after such a character, which without it would join the word before, or right
+/// before one, which would join the word after, though one splits it as well; and one the
 /// reader's limit cuts to less than its format. The rest of both messages goes.
 #[tokio::test]
 async fn a_secret_the_cap_cuts_or_a_hidden_character_splits_never_reaches_the_answering_task() {
@@ -927,7 +1022,11 @@ async fn a_secret_the_cap_cuts_or_a_hidden_character_splits_never_reaches_the_an
     let builtins = answering(&alice, &web, sending(true));
     let token = format!("ghp_{}", "a1B2".repeat(9));
     let (start, end) = token.split_at(20);
-    let split = format!("Use {start}\u{200B}{end} or {start}\u{200D}{end}, else\u{200B}{token}.");
+    let (key, rest) = ("AKIAABCDE", "FGHIJKLMNOP");
+    let split = format!(
+        "Use {start}\u{200B}{end} or {start}\u{200D}{end}, else\u{200B}{token}. \
+         Then\u{200B}{start}\u{200B}{end}, by\u{200B}{key}\u{200B}{rest}\u{200B}too."
+    );
     // Dana's message, the nearest, goes whole; what is left cuts Ben's 20 characters into its
     // token, before the "…".
     let left = crate::draft_context::MAX_CHARS - "Dana".len() - split.chars().count();
@@ -942,9 +1041,12 @@ async fn a_secret_the_cap_cuts_or_a_hidden_character_splits_never_reaches_the_an
 
     let gone = "[REDACTED:github-token]";
     assert!(
-        plan.contains(&format!("Use {gone} or {gone}, else{gone}.")),
+        plan.contains(&format!(
+            "Use {gone} or {gone}, else{gone}. Then{gone}, by[REDACTED:aws-access-key]too."
+        )),
         "{plan}"
     );
+    assert!(!plan.contains(rest), "{plan}");
     assert!(!plan.contains("ghp_"), "{plan}");
     assert!(plan.contains("From Ben, after the question:"), "{plan}");
     assert!(plan.contains(" w w…\n"), "{plan}");

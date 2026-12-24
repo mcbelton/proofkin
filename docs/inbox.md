@@ -1844,13 +1844,16 @@ folder is in that repository. While it runs, the request waits, and nothing else
   - *Who gets it.* Only a member of the repository's squad that is your own peer, never another
     person's worker, on a company-managed machine, connected, not paused and able to run the
     step. The task goes to that member (the least busy, when there are several), and its step
-    is `answer @member:folder timeout=30m access=read pin=own …`: it runs nowhere else, and
-    fails if that member can't run it.
+    is `answer @member:folder timeout=30m access=read pin=own:squad …`: it runs nowhere else,
+    and fails if that member can't run it, isn't your own peer any more or left the squad. A
+    member whose folder is in another repository isn't picked.
   - *When no member is.* Nothing is read. The question goes alone, to the squad as when the
     setting is off, and the task and the run's notes say the conversation was left out, and why.
-  - *When it isn't read, or only in part*, such as past the day's Work IQ calls or with the
-    thread turned off in **Context**, the task still goes to your own peer, saying some of the
-    conversation is missing. The run's notes say why.
+  - *When it isn't read, or only in part*, such as past the day's Work IQ calls, past those
+    limits or with the thread turned off in **Context**, the task still goes to your own peer,
+    saying some of the conversation is missing. The run's notes say why.
+  - *When you change **Context** later.* An answer that got the conversation by your earlier
+    choice isn't used: a new one starts by the new choice.
 - **What it answers.** A fixed JSON block with an ID only its plan holds: the answer, and the
   files it read, at least one. Proofkin keeps the answer only from a member whose signed
   evidence vouches for it. It redacts secrets and hidden characters from it, and keeps only

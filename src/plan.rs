@@ -506,7 +506,7 @@ pub struct Step {
 /// (not connected, paused, on standby or asleep) it waits `move_after` minutes (default
 /// [`DEFAULT_MOVE_AFTER`]), then moves to its folder's squad, unless it is `strict`
 /// (`pin=strict`), when it waits for its peer as before.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
@@ -514,6 +514,9 @@ pub struct Pin {
     /// strict too. See [`own_peer`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// With `own`, only while the peer is in this squad too (`pin=own:devboxes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_after: Option<u64>,
 }

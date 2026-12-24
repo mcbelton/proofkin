@@ -396,6 +396,9 @@ pub struct ThreadRead {
     /// How many messages after the question the read found, those the draft doesn't get
     /// included.
     pub found_after: usize,
+    /// How many of the messages the read found its own limits left out (see
+    /// [`around_question`]).
+    pub over_limits: usize,
     /// Why reading back through the chat stopped early, if it did.
     pub stopped: Option<Stopped>,
 }
@@ -565,7 +568,9 @@ pub async fn read_thread(
         }
     };
     let found_after = found.iter().filter(|m| m.when == When::After).count();
+    let count = found.len();
     let (messages, capped) = around_question(found);
+    let over_limits = count - messages.len();
     let before = messages.iter().filter(|m| m.when == When::Before).count();
     let stopped = if capped {
         Some(Stopped::Chars)
@@ -577,6 +582,7 @@ pub async fn read_thread(
     Ok(ThreadRead {
         messages,
         found_after,
+        over_limits,
         stopped,
     })
 }
@@ -1184,6 +1190,9 @@ pub struct Context {
     pub chosen_out: usize,
     /// How many older ones the limits left out.
     pub over_limits: usize,
+    /// How many of a chat's messages the read of it had left out already, by its own limits.
+    #[serde(skip)]
+    pub unread: usize,
     /// How many of the conversation's mails were left out because one of the reply's
     /// recipients wasn't on them.
     pub not_on: usize,
@@ -1364,6 +1373,7 @@ impl Context {
                     ));
                 }
                 self.since = Some(Since::Messages(read.after()));
+                self.unread += read.over_limits;
                 let mut reading = read.reading();
                 let (chosen, out) = chosen(read.messages, choice, |m| m.id.as_deref());
                 self.chosen_out += out;

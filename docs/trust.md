@@ -123,7 +123,9 @@ section is the source.
   through the metered context reader (`draft_context`), by the owner's Context choices, on the
   handler's Work IQ calls a day and within the reader's cap. It goes only to a squad member that
   is the owner's own peer, on a company-managed machine, never to another person's worker: the
-  step's `pin=own` has the boss check that again each time it sends the task. Each message
+  step's `pin=own:squad` has the boss check that, and that the member is still in the squad,
+  each time it sends the task, by the allowlist and the owner's profile as they are then: also
+  when the member connects again or the boss restarted. Each message
   reaches the task in its own envelope, as data, with secrets redacted, one the cap cuts or a
   hidden character splits included, and hidden characters stripped. With no such member nothing
   is read, and the question goes alone, with a note saying why

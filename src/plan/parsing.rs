@@ -1341,13 +1341,17 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         }
                     }
                     "pin" => {
-                        if !matches!(value, "strict" | "own") {
+                        let squad = value.strip_prefix("own:");
+                        if !matches!(value, "strict" | "own")
+                            && !squad.is_some_and(crate::profile::name_ok)
+                        {
                             bail!(
-                                "pin= only takes 'strict' (it keeps the step on its peer) or 'own' (and only while that peer is your own); got {value:?}"
+                                "pin= only takes 'strict' (it keeps the step on its peer), 'own' (and only while that peer is your own) or 'own:<squad>' (and in that squad); got {value:?}"
                             );
                         }
                         pin.strict = true;
-                        pin.own = value == "own";
+                        pin.own = value != "strict";
+                        pin.squad = squad.map(str::to_owned);
                     }
                     "access" => {
                         if value != "read" {
@@ -3215,11 +3219,18 @@ p after a pr @bob:app {option}"
             Pin {
                 strict: true,
                 own: true,
+                squad: None,
                 move_after: None
             }
         );
         assert_eq!(step.prompt, "Build it");
+        let member = Plan::parse("build @w1:app pin=own:qa Build it").unwrap();
+        let pin = &member.steps[0].pin;
+        assert!(pin.strict && pin.own, "{pin:?}");
+        assert_eq!(pin.squad.as_deref(), Some("qa"));
         for (text, error) in [
+            ("build @w1:app pin=own: Build it", "pin= only takes"),
+            ("build @w1:app pin=strict:qa Build it", "pin= only takes"),
             ("build #qa:app pin=own Build it", "pin=own is for a step"),
             (
                 "build @w1:app or #qa pin=own Build it",
