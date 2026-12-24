@@ -3077,9 +3077,11 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
 - A scheduled run that goes on after the agent restarts is still its schedule's: the
   schedule shows it running, Run now and its next due time wait for it, and its result is
   recorded when it ends, cancelled or failed too. Its result never goes on a schedule that
-  replaced it under the same name. A run kept by an older release, or whose schedule was
-  removed or replaced, goes on as a plain plan: its schedule's last result says
-  `cancelled: the run didn't go on after the restart`.
+  replaced it under the same name. A run kept by an older release goes on as a plain plan,
+  and its schedule's last result says `cancelled: the run didn't go on after the restart`.
+  A run whose schedule was removed or replaced goes on as a plain plan too: the feed says
+  it isn't recorded on the schedule, and a schedule that replaced it keeps its own last
+  result.
 - The plan is checked like any other before it runs. If it can't start (say a peer it
   needs is still reconnecting after a restart), it is tried again every 2 minutes for an
   hour, then recorded as **missed** with the reason, and the schedule counts on from then.
@@ -3119,4 +3121,7 @@ takes it back as its own:
   says `cancelled: the run didn't go on after the restart`, followed by the reason when the
   run's record named the schedule. The same goes for a run an older release kept, which has
   no link to its schedule. It has no evidence link, because no evidence run was made. The
-  schedule then runs at its next due time, and **Run now** works again at once.
+  schedule then runs at its next due time, and **Run now** works again at once. If the
+  schedule was removed or replaced, nothing is released: the run goes on as a plain plan,
+  the feed says it isn't recorded on the schedule, and a schedule that replaced it keeps
+  its own last result.
