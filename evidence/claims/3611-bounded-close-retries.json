@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "TRK-BOUNDED-CLOSE-RETRIES-3611",
+      "area": "tracking",
+      "claim": "A merged run's pending close leaves the retry list with one warning when no later check can make it: GitHub says the issue no longer exists, it is on another host than the tracker, or another issue has its number. While a close waits, the feed says its problem once, and again only when it differs from the last one. A close still failing 7 days after it became pending, which the saved run dates, is left for a person: the feed and close_problems say so once, and later checks leave the issue open.",
+      "tests": [
+        "lib::tracker::settling::settle_drops_a_close_no_later_check_can_make_with_one_warning",
+        "lib::tracker::settling::settle_says_a_wait_once_and_leaves_the_issue_for_a_person_after_seven_days",
+        "lib::tracker::api::a_field_is_not_found_only_when_github_says_so_of_the_field_itself"
+      ]
+    }
+  ]
+}

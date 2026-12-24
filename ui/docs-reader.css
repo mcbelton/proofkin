@@ -62,6 +62,8 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
+.docs-tab-frame { display: block; width: 100%; height: 100%; border: 0; }
+.form-error { color: var(--danger); overflow-wrap: anywhere; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-sm); }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
@@ -86,7 +88,8 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
   grid-area: head; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px;
   padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface);
 }
-.reader-head p { margin: 0; }
+.reader-head p { margin: 0; overflow-wrap: anywhere; }
+.reader-head p:empty { position: absolute; }
 .reader-title { font-weight: 600; font-size: 15px; }
 .reader-side {
   grid-area: side; overflow: auto; overscroll-behavior: contain; padding: 12px;
@@ -145,6 +148,9 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
 }
 .doc-link:hover, .search-result:hover, .toc-link:hover { background: var(--surface-3); }
 .doc-link[aria-current="page"] { background: var(--accent-soft); color: var(--text); font-weight: 600; box-shadow: inset 3px 0 0 var(--accent); }
+.doc-link[aria-disabled="true"] { background: transparent; cursor: default; }
+.doc-link .badge { padding: 0 6px; border-radius: 999px; font-size: 12.5px; background: var(--warn-soft); color: var(--warn); }
+.doc-link-title, .doc-link-file, .doc-path { overflow-wrap: anywhere; }
 .doc-link-file { font-family: var(--mono); font-size: 12px; color: var(--muted); font-weight: 400; }
 .search-result .muted { overflow-wrap: anywhere; }
 .tree-list .tree-list { padding-left: 12px; }

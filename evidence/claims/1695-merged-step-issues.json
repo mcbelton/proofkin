@@ -8,6 +8,22 @@
         "lib::tracker::tracking::a_passed_run_closes_a_step_issue_its_saved_state_lost_once_its_pull_request_merged",
         "lib::tracker::tracking::a_run_restarted_after_its_late_step_issues_were_made_takes_them_up"
       ]
+    },
+    {
+      "id": "TRK-MERGED-FAN-IN-3611",
+      "area": "tracking",
+      "claim": "A merged pull request carries the step issues of the apply chains it joins across workers. After a pass the tracker closes outstanding issues and records completed step and run issues. Later settle passes retry unresolved closes, log the attempts and update the run, leaving reopened issues open.",
+      "tests": [
+        "lib::tracker::run::a_merged_fan_in_closes_and_records_every_step_and_the_run",
+        "lib::tracker::run::a_reopened_step_and_its_parent_say_why_they_stayed_open",
+        "lib::tracker::settling::settle_retries_a_server_error_on_later_passes_and_logs_each_close",
+        "lib::tracker::settling::issues_reopened_before_finish_stay_open_without_a_retry",
+        "lib::tracker::settling::settle_recovers_unconfirmed_closes_when_tracking_times_out",
+        "lib::tracker::settling::settle_finds_a_lost_step_after_the_run_issue_read_failed",
+        "lib::tracker::settling::settle_records_a_reopened_issue_and_never_closes_it_again",
+        "lib::tracker::settling::settle_waits_for_a_shared_step_even_when_its_parent_is_closed",
+        "lib::tracker::run::only_a_live_run_sharing_the_step_keeps_it_open"
+      ]
     }
   ]
 }

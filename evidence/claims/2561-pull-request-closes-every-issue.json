@@ -3,9 +3,11 @@
     {
       "id": "PR-CLOSES-2561-EVERY-STEP-ISSUE",
       "area": "pull requests",
-      "claim": "A plan that does several issues closes each of them (issue #2561): the pull request a pull request step opens closes the issue every step whose work it holds names with issue=, including the steps a fan-in (apply=a,b) joins that another member did, not only one step's issue, and on an untracked run too, where #N is an issue of the plan's tracker, else of the repository the folder links (host/owner/repo off github.com). A tracked run's pull request closes the issues its tracking gave, its own first, and no other; a plan that does one issue still closes it, and work its peer didn't commit isn't the pull request's.",
+      "claim": "A plan that does several issues closes each of them (issue #2561): the pull request a pull request step opens closes the issue every step whose work it holds names with issue=, including the steps a fan-in (apply=a,b) joins that another member did, not only one step's issue, and on an untracked run too, where #N is an issue of the plan's tracker, else of the repository the folder links (host/owner/repo off github.com). A tracked pull request step carries its own issue first, then the issues of the work its peer committed, following apply= through reviews and all inputs of a fan-in. Its Closes lines name each once, excluding the run's track: issue and work an earlier pull request already carried (#3611).",
       "tests": [
         "lib::plan::running::a_pull_request_after_a_fan_in_closes_the_issue_of_each_step_it_joins",
+        "lib::plan::running::a_pull_request_after_reviews_closes_every_step_issue_back_through_a_fan_in",
+        "lib::plan::running::applying_work_an_earlier_pull_request_shipped_does_not_close_its_issues_again",
         "lib::plan::running::a_single_issue_plans_pull_request_still_closes_its_issue"
       ]
     }

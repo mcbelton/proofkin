@@ -97,6 +97,7 @@ pub mod merge_queue;
 mod merges;
 mod network;
 mod os_runs;
+mod own_peer;
 mod owner_merge;
 mod parsing;
 mod peer_approvals;
@@ -136,6 +137,7 @@ pub(crate) use fan_in::applied;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
 pub use managed::hand_refusal;
+pub use own_peer::{NoOwnPeer, own_member};
 pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text};
 use parsing::{add_workiq, union};
 pub(crate) use parsing::{continuation_after, is_option, parse_timeout, step_text_at};
@@ -147,7 +149,7 @@ pub use priority::{
 };
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
-pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
+pub(crate) use pull_requests::{applies, pr_ask, pr_branch_sources, pr_sources};
 pub use release_bump::ReleaseBump;
 pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
@@ -159,6 +161,8 @@ pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
 pub use routing::{made_by, movable, squad_choice, squad_choice_with, squad_member};
+#[cfg(test)]
+pub(crate) use running::pr_task_issues;
 pub(crate) use running::run_plan_reporting;
 pub(crate) use running::unstarted_text;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
@@ -485,7 +489,8 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
     /// How a step pinned to a peer without a fallback squad treats its peer staying away
-    /// (`pin=strict`, `move-after=N`, #1943): see [`Pin`].
+    /// (`pin=strict`, `move-after=N`, #1943), and whether it runs only on the owner's own peer
+    /// (`pin=own`, #3053): see [`Pin`].
     #[serde(default, skip_serializing_if = "Pin::is_default")]
     pub pin: Pin,
     /// The operating systems its runs need (`os=linux`, `os=linux,windows`, #2332), as peers
@@ -505,10 +510,17 @@ pub struct Step {
 /// (not connected, paused, on standby or asleep) it waits `move_after` minutes (default
 /// [`DEFAULT_MOVE_AFTER`]), then moves to its folder's squad, unless it is `strict`
 /// (`pin=strict`), when it waits for its peer as before.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
+    /// Only while the peer is the owner's own, on a company-managed machine (`pin=own`, #3053):
+    /// strict too. See [`own_peer`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// With `own`, only while the peer is in this squad too (`pin=own:devboxes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_after: Option<u64>,
 }

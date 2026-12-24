@@ -209,7 +209,7 @@ fn diagnosis(plan: &Plan, step: &Step, sources: &[&Step]) -> bool {
 
 /// Whether the work of `step` starts from that of step `id`: its `apply=` steps, theirs and so
 /// on reach it (all of them, for a fan-in that applies several, #2309).
-fn applies(plan: &Plan, step: &Step, id: &str) -> bool {
+pub(crate) fn applies(plan: &Plan, step: &Step, id: &str) -> bool {
     let mut seen = HashSet::new();
     let mut todo: Vec<&str> = step.apply.iter().map(String::as_str).collect();
     while let Some(applied) = todo.pop() {
@@ -419,7 +419,7 @@ pub(super) fn pr_branch<'a>(
     git.map(|git| git.branch.as_str())
 }
 
-fn pr_commit<'a>(
+pub(super) fn pr_commit<'a>(
     state: Option<&'a StepState>,
     peer: &str,
 ) -> Option<&'a crate::evidence::GitCommit> {

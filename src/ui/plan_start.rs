@@ -351,7 +351,7 @@ pub(super) fn show_tracked(
             t.plan_issue = tracked.issue.clone();
         });
     }
-    for problem in tracked.problems.iter().skip(known) {
+    for problem in tracked.warnings(known) {
         shared.system("warn", format!("Tracker: {problem}"));
     }
 }

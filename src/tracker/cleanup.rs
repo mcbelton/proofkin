@@ -20,7 +20,7 @@
 //!
 //! Closed issues stay as they are, and so does everything a plan still running works on: the
 //! issues of the runs kept for a restart (see [`Profile::runs_in_progress_dir`]), of the runs
-//! they resume, and those runs in this process hold (see [`IN_USE`] and [`WorkingIssues`]).
+//! they resume, and those runs in this process hold (see [`WorkingIssues`]).
 //! The boss records the cleanup in its state ([`Profile::tracker_cleanups_path`]) once it ran
 //! with no problem, so it runs only once; after a problem, the next sync tries again, and what
 //! it did already isn't done twice: it acts only on open step issues and on In Progress items.
@@ -127,7 +127,7 @@ struct GoingOn {
 /// What the plans still running work on: their runs and the runs they resume, and their
 /// issues, by [`place`].
 #[derive(Debug, Default)]
-struct Busy {
+pub(super) struct Busy {
     runs: BTreeSet<String>,
     issues: BTreeSet<(String, String, u64)>,
 }
@@ -135,7 +135,7 @@ struct Busy {
 impl Busy {
     /// The runs kept in `dir` for a restart (see [`Profile::runs_in_progress_dir`]). Fails when
     /// one can't be read: the cleanup can't tell then what they work on.
-    fn read(dir: &Path) -> Result<Self> {
+    pub(super) fn read(dir: &Path) -> Result<Self> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -162,23 +162,17 @@ impl Busy {
         Ok(busy)
     }
 
-    fn has(&self, issue: &IssueRef) -> bool {
+    pub(super) fn has(&self, issue: &IssueRef) -> bool {
         place(issue).is_some_and(|at| self.issues.contains(&at))
     }
 }
 
-/// Whether a run in this process works on step issue `repo#number` of `tracker`'s now (see
-/// [`IN_USE`]).
+/// Whether a run in this process works on step issue `repo#number` of `tracker`'s now.
 fn in_use(tracker: &Tracker, repo: &str, number: u64) -> bool {
-    let key = (
-        tracker.config.host.clone(),
-        repo.to_ascii_lowercase(),
-        number,
-    );
-    IN_USE
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .contains(&key)
+    tracker
+        .api
+        .working()
+        .step_in_use(&tracker.config.host, repo, number)
 }
 
 /// The saved runs in `runs_dir` that were tracked on GitHub; those that don't load are left out.
@@ -539,7 +533,9 @@ async fn clean_up_with(
                     cleaned.closed.extend(closed.issues);
                     cleaned.problems.extend(closed.problems);
                     if let (Some(number), Some(profile)) = (closed.run_issue, profile)
-                        && let Err(err) = settle_superseded(profile, tracker, number).await
+                        && let Err(err) =
+                            settle_superseded(profile, tracker, number, closed.run_issue_reopen)
+                                .await
                     {
                         cleaned.problems.push(format!(
                             "closing run issue {}#{number}: {err:#}",

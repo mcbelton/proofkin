@@ -941,6 +941,11 @@ struct PeerHandle {
     close: Arc<Notify>,
 }
 
+/// Tells why a task may not be sent to its peer again, if it may not, by this agent's allowlist
+/// as it is then. It reads only its owner's saved files: it is asked while the peers and pending
+/// tasks are locked.
+pub(crate) type SendCheck = Arc<dyn Fn(&TrustStore) -> Option<String> + Send + Sync>;
+
 /// A task this agent delegated, waiting for `peer`'s result. Tied to the peer, not
 /// a connection, so it survives a duplicate connection being replaced.
 struct PendingTask {
@@ -953,6 +958,9 @@ struct PendingTask {
     /// The request, re-sent over every new connection to `peer` until answered: a
     /// request queued on a connection that is then replaced would otherwise be lost.
     request: Option<Message>,
+    /// Asked before each time the request is sent again: what it holds may stay on some peers
+    /// (`pin=own`, #3053).
+    resend: Option<SendCheck>,
     /// Where the peer's progress reports go (none for approvals).
     progress: Option<mpsc::UnboundedSender<Progress>>,
     /// A restarted plan step has not yet been sent over a connection.

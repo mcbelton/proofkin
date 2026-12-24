@@ -404,29 +404,28 @@ const asked = (query, what) =>
 function git(...gitArgs) {
   if (!ORIGIN) return null;
   try {
-    return execFileSync("git", ["--git-dir", ORIGIN, ...gitArgs], { stdio: ["ignore", "pipe", "ignore"] });
+    return execFileSync("git", ["--git-dir", ORIGIN, ...gitArgs], { stdio: ["ignore", "pipe", "ignore"], maxBuffer: 2 * 1024 * 1024 });
   } catch {
     return null;
   }
 }
 
-/** The object `expression` (`rev:path`) names, as the Docs query (src/docs.rs) reads it: a
- * blob's text, or a tree's entries, each with its path from the repository's root, and theirs;
- * null where the revision has none. */
+/** The Docs query (src/docs.rs) asks for the revision's commit and lists blob metadata. Only
+ * opening a document reads its text. */
 function gitObject(expression) {
   const type = git("cat-file", "-t", expression)?.toString().trim();
+  if (type === "commit") return { oid: git("rev-parse", expression).toString().trim() };
   if (type === "blob") {
-    const bytes = git("cat-file", "blob", expression) ?? Buffer.alloc(0);
-    const isBinary = bytes.includes(0);
-    return { text: isBinary ? null : bytes.toString("utf8"), isBinary, byteSize: bytes.length };
+    const oid = git("rev-parse", expression).toString().trim();
+    return { oid, isBinary: false, byteSize: Number(git("cat-file", "-s", oid).toString()) };
   }
   if (type !== "tree") return null;
-  const folder = expression.slice(expression.indexOf(":") + 1);
   const listed = (git("ls-tree", "-z", expression) ?? Buffer.alloc(0)).toString().split("\0").filter(Boolean);
   return {
     entries: listed.map((line) => {
       const [meta, name] = line.split("\t");
-      return { path: `${folder}/${name}`, type: meta.split(" ")[1], object: gitObject(`${expression}/${name}`) };
+      const [mode, type] = meta.split(" ");
+      return { name, mode: parseInt(mode, 8), type, object: gitObject(`${expression}/${name}`) };
     }),
   };
 }
@@ -542,6 +541,11 @@ function rest(method, endpoint) {
   }
   if (method === "GET" && at === `repos/${REPO}`) {
     return { full_name: REPO, default_branch: "main", private: true, html_url: URL, permissions: { admin: true, push: true, pull: true } };
+  }
+  if (method === "GET" && at.startsWith(`repos/${REPO}/git/blobs/`)) {
+    const oid = at.split("/").at(-1);
+    const bytes = /^[a-f0-9]{40}$/.test(oid) && git("cat-file", "blob", oid);
+    if (bytes) return { encoding: "base64", content: bytes.toString("base64") };
   }
   if (method === "GET" && /\/(pulls|issues|comments|runs|check-runs|statuses|reviews|labels|workflows)$/.test(at)) return [];
   return {};

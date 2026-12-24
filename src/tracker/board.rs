@@ -103,7 +103,10 @@ impl Tracker {
         said: Option<(&str, &str)>,
     ) -> Result<bool> {
         if self.api.working().runs(&self.config.host, repo, number) > 0
-            || step_in_use(&self.config.host, repo, number)
+            || self
+                .api
+                .working()
+                .step_in_use(&self.config.host, repo, number)
         {
             return Ok(false);
         }

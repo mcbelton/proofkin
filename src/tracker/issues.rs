@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Why [`Tracker::find_issues_in`] has no issue for a number.
+#[derive(Debug, Clone)]
+pub(super) struct Missing {
+    why: String,
+    /// GitHub says the repository has no such issue, rather than failing to answer.
+    pub(super) gone: bool,
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 impl Tracker {
     /// Connects `config` with `api`: checks the repository and opens the board.
     pub async fn connect(api: Arc<dyn Api>, config: TrackerConfig) -> Result<Tracker> {
@@ -154,7 +168,7 @@ impl Tracker {
 
     fn issue_fields(&self) -> String {
         let mut fields =
-            "id number title url state stateReason body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
+            "id number title url state stateReason timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) { nodes { ... on ReopenedEvent { id } } } body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
                           subIssues(first: 100) { nodes { id number title url state stateReason body repository { nameWithOwner } } }"
                 .to_owned();
         if let Some(board) = &self.board {
@@ -179,6 +193,11 @@ impl Tracker {
                 .to_owned()
         };
         let number = v.get("number")?.as_u64()?;
+        let state = v.get("state")?.as_str()?;
+        let reopened = text(v, "stateReason") == "REOPENED";
+        if !matches!(state, "OPEN" | "CLOSED") {
+            return None;
+        }
         let item = self.board.as_ref().and_then(|board| {
             v.pointer("/projectItems/nodes")
                 .and_then(Value::as_array)?
@@ -196,8 +215,10 @@ impl Tracker {
             number,
             title: text(v, "title"),
             url: text(v, "url"),
-            open: text(v, "state") == "OPEN",
-            completed: text(v, "state") == "CLOSED" && text(v, "stateReason") == "COMPLETED",
+            open: state == "OPEN",
+            completed: state == "CLOSED" && text(v, "stateReason") == "COMPLETED",
+            reopened,
+            last_reopen: last_reopen(v).filter(|_| reopened),
             body: text(v, "body"),
             parent: v.pointer("/parent/number").and_then(Value::as_u64),
             parent_repo: v
@@ -274,7 +295,7 @@ impl Tracker {
     pub(super) async fn find_issues(
         &self,
         numbers: &[u64],
-    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, String>)> {
+    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, Missing>)> {
         self.find_issues_in(&self.config.repo, numbers).await
     }
 
@@ -282,7 +303,7 @@ impl Tracker {
         &self,
         repo: &str,
         numbers: &[u64],
-    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, String>)> {
+    ) -> Result<(HashMap<u64, Issue>, BTreeMap<u64, Missing>)> {
         let (mut found, mut missing) = (HashMap::new(), BTreeMap::new());
         if numbers.is_empty() {
             return Ok((found, missing));
@@ -312,7 +333,12 @@ impl Tracker {
                     found.insert(*n, issue);
                 }
                 None => {
-                    missing.insert(*n, reply.error_for(&format!("n{n}")));
+                    let alias = format!("n{n}");
+                    let missed = Missing {
+                        why: reply.error_for(&alias),
+                        gone: reply.not_found(&alias),
+                    };
+                    missing.insert(*n, missed);
                 }
             }
         }
