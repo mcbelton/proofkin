@@ -1537,6 +1537,10 @@
                   </select>
                   <span class="muted small" id="standin-log-hint">What the stand-in decided for each question from Teams and peers.</span>
                 </div>
+                <div class="field" id="standin-questions-only-field" hidden>
+                  <label class="check"><input type="checkbox" id="standin-questions-only" aria-describedby="standin-questions-only-hint"> <span>Only messages with questions for you</span></label>
+                  <span class="muted small" id="standin-questions-only-hint">Those the stand-in needs an answer from you before it can draft a reply.</span>
+                </div>
               </div>
               <div class="standin-messages-status">
                 <p class="muted small" id="standin-messages-status" role="status"></p>
@@ -2240,6 +2244,7 @@
         <button type="button" role="tab" id="standin-tab-topics" data-tab="topics" aria-controls="standin-panel-topics" aria-selected="false" tabindex="-1">Topics</button>
         <button type="button" role="tab" id="standin-tab-listening" data-tab="listening" aria-controls="standin-panel-listening" aria-selected="false" tabindex="-1">Where it listens</button>
         <button type="button" role="tab" id="standin-tab-rules" data-tab="rules" aria-controls="standin-panel-rules" aria-selected="false" tabindex="-1">Who and limits</button>
+        <button type="button" role="tab" id="standin-tab-drafts" data-tab="drafts" aria-controls="standin-panel-drafts" aria-selected="false" tabindex="-1">Drafts</button>
         <button type="button" role="tab" id="standin-tab-try" data-tab="try" aria-controls="standin-panel-try" aria-selected="false" tabindex="-1">Try it</button>
       </div>
 
@@ -2810,6 +2815,51 @@
             <div class="dialog-actions">
               <button type="button" class="btn" id="standin-rules-cancel">Cancel</button>
               <button type="submit" class="btn primary" id="standin-rules-submit" data-icon="save">Save changes</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section role="tabpanel" id="standin-panel-drafts" aria-labelledby="standin-tab-drafts" class="tab-panel" tabindex="0" hidden>
+        <form id="standin-drafts-form" class="tool-form standin-form" novalidate aria-labelledby="standin-tab-drafts">
+          <p class="muted small standin-tab-about">What Draft may look up, besides a message's thread and its topics, before it asks you anything. When people outside the stand-in's audience asked, or can read the answer, it looks none of these up.</p>
+          <p class="small warn-text standin-drafts-problem" id="standin-drafts-problem" role="status"></p>
+          <section class="form-section" aria-labelledby="standin-drafts-own-h">
+            <fieldset class="field" id="standin-drafts-own" aria-describedby="standin-drafts-own-error">
+              <legend><h3 id="standin-drafts-own-h">Memory and knowledge</h3></legend>
+              <p class="form-section-about muted small">What you already keep in this profile. Both are on unless you turn them off.</p>
+              <div class="standin-switches" id="standin-drafts-own-list"></div>
+              <p class="form-error field-error" id="standin-drafts-own-error" role="alert"></p>
+            </fieldset>
+          </section>
+          <section class="form-section" aria-labelledby="standin-drafts-mcp-h">
+            <fieldset class="field" id="standin-drafts-mcp" aria-describedby="standin-drafts-mcp-error">
+              <legend><h3 id="standin-drafts-mcp-h">MCP tools</h3></legend>
+              <p class="form-section-about muted small">Each tool of this profile's MCP servers, off until you turn it on. A draft is offered only those their server says only read. What they return has no sensitivity labels to check, so turn on only those whose content askers may get.</p>
+              <div class="standin-mcp" id="standin-drafts-mcp-list"></div>
+              <p class="form-error field-error" id="standin-drafts-mcp-error" role="alert"></p>
+            </fieldset>
+          </section>
+          <section class="form-section" aria-labelledby="standin-drafts-skills-h">
+            <fieldset class="field" id="standin-drafts-skills" aria-describedby="standin-drafts-skills-error">
+              <legend><h3 id="standin-drafts-skills-h">Skills</h3></legend>
+              <p class="form-section-about muted small">Each skill this profile has, off until you turn it on. A draft also follows its topic's own skills.</p>
+              <div class="field standin-skill-find" id="standin-drafts-skill-find">
+                <label for="standin-drafts-skill-search">Search all skills</label>
+                <input type="search" id="standin-drafts-skill-search" autocomplete="off" spellcheck="false" aria-controls="standin-drafts-skills-list" aria-describedby="standin-drafts-skill-search-hint">
+                <span class="muted small" id="standin-drafts-skill-search-hint">Finds any skill of this profile by its name or what it does.</span>
+              </div>
+              <p class="muted small standin-skill-status" id="standin-drafts-skill-status" role="status"></p>
+              <div class="standin-switches" id="standin-drafts-skills-list"></div>
+              <p class="form-error field-error" id="standin-drafts-skills-error" role="alert"></p>
+            </fieldset>
+          </section>
+          <div class="form-footer">
+            <p class="form-error field-error" id="standin-drafts-error" role="alert"></p>
+            <p class="form-footer-note" id="standin-drafts-unsaved" role="status"></p>
+            <div class="dialog-actions">
+              <button type="button" class="btn" id="standin-drafts-cancel">Cancel</button>
+              <button type="submit" class="btn primary" id="standin-drafts-submit" data-icon="save">Save changes</button>
             </div>
           </div>
         </form>

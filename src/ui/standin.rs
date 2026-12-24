@@ -26,15 +26,18 @@ use super::pages::Page;
 use super::standin_pages;
 use super::standin_versions::{self, Asked};
 use super::{ApiError, AppState, bad_request, internal, versioned};
+use crate::mcp::McpServer;
 use crate::plan::timeout_text;
 use crate::profile::Profile;
 use crate::settings_history::Origin;
+use crate::shares::ShareStore;
 use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
 use crate::standin::listening::{Listed, Place};
 use crate::standin::log::{self, Entry, Mark};
 use crate::standin::polls::{self, Polls};
 use crate::standin::practice::{self, Grade, Grading};
+use crate::standin::remembering::{self, Remember, To};
 use crate::standin::{
     Away, Emoji, Inactive, MAX_AWAY_MESSAGE_CHARS, MAX_STYLE_CHARS, NOTHING_YET, Reactions,
     StandIn, Tone, Topic, TopicMode, TryFiles, UNTIL_UNKNOWN, Via, hosting_warning, owner_name,
@@ -183,6 +186,7 @@ fn state_of(profile: &Profile, standin: &StandIn, now: i64) -> Value {
             "shown": limits.describe(),
         },
         "go_live": super::standin_listening::go_live_of(&standin.go_live),
+        "draft_sources": draft_sources_of(profile, standin),
         "labels": {
             "labels": labels,
             "default": standin.labels.is_none(),
@@ -414,28 +418,99 @@ fn offer(profile: &Profile) -> Value {
             })
         })
         .collect();
-    let mut mcp: BTreeMap<String, Value> = BTreeMap::new();
-    if let Ok(shares) = profile.shares() {
-        for share in &shares.shares {
-            for (name, server) in &share.mcp {
-                if server.workiq || name.eq_ignore_ascii_case(crate::workiq::gateway::SERVER) {
-                    continue;
-                }
-                mcp.entry(name.clone()).or_insert_with(|| {
-                    json!({
-                        "name": name,
-                        "description": server.description,
-                        "tools": server.tools,
-                        "paused": server.paused || server.plugin_off,
-                    })
-                });
-            }
+    let shares = profile.shares().unwrap_or_default();
+    let mcp: Vec<Value> = shared_mcp(&shares)
+        .into_iter()
+        .map(|(name, server)| {
+            json!({
+                "name": name,
+                "description": server.description,
+                "tools": server.tools,
+                "paused": server.paused || server.plugin_off,
+            })
+        })
+        .collect();
+    json!({ "knowledge": knowledge, "skills": skills, "mcp": mcp })
+}
+
+/// The MCP servers `shares` configure but Work IQ, by name: the first shared folder's of each
+/// name.
+fn shared_mcp(shares: &ShareStore) -> BTreeMap<&str, &McpServer> {
+    let mut servers = BTreeMap::new();
+    for (name, server) in shares.shares.iter().flat_map(|share| &share.mcp) {
+        if !server.workiq && !name.eq_ignore_ascii_case(crate::workiq::gateway::SERVER) {
+            servers.entry(name.as_str()).or_insert(server);
         }
     }
+    servers
+}
+
+/// What `standin`'s drafts may use of `profile` besides the thread and the question's topic
+/// (see [`crate::standin::draft_sources`]): `memory` and `knowledge`, each tool of each shared
+/// MCP server (`mcp`), on or off, and the `skills` that are on, as [`offer`] lists every skill
+/// already. A tool or skill that is on but can't be used says `why`. A server that lets tasks call all its tools (`all_tools`) doesn't
+/// name them: only those that are on are listed. `problem` says why the servers can't be
+/// read, if they can't.
+fn draft_sources_of(profile: &Profile, standin: &StandIn) -> Value {
+    let set = &standin.draft_sources;
+    let (shares, problem) = match profile.shares() {
+        Ok(shares) => (shares, None),
+        Err(e) => (
+            ShareStore::default(),
+            Some(format!("the MCP settings couldn't be read: {e:#}")),
+        ),
+    };
+    let mut picked: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for tool in set.tools(profile).1 {
+        let shown = json!({ "name": tool.tool, "on": true, "why": tool.why });
+        picked.entry(tool.server).or_default().push(shown);
+    }
+    let mut mcp: Vec<Value> = shared_mcp(&shares)
+        .into_iter()
+        .map(|(name, server)| {
+            let mut on = picked.remove(name).unwrap_or_default();
+            let mut tools: Vec<Value> = server
+                .tools
+                .iter()
+                .map(|tool| {
+                    let at = on.iter().position(|on| on["name"] == tool.as_str());
+                    at.map(|at| on.remove(at))
+                        .unwrap_or_else(|| json!({ "name": tool, "on": false, "why": null }))
+                })
+                .collect();
+            // Those the server doesn't name: it allows all of them, or this one no longer.
+            tools.append(&mut on);
+            json!({
+                "server": name,
+                "description": server.description,
+                "paused": server.paused || server.plugin_off,
+                "all_tools": server.tools.is_empty(),
+                "tools": tools,
+            })
+        })
+        .collect();
+    // The servers left have tools that are on, but aren't set up any more.
+    mcp.extend(picked.into_iter().map(|(name, tools)| {
+        json!({
+            "server": name,
+            "description": "",
+            "paused": false,
+            "all_tools": false,
+            "tools": tools,
+        })
+    }));
+    let skills: Vec<Value> = set
+        .picked_skills(profile)
+        .into_iter()
+        .map(|skill| json!({ "name": skill.name, "on": true, "why": skill.why }))
+        .collect();
     json!({
-        "knowledge": knowledge,
+        "memory": set.uses_memory(),
+        "knowledge": set.uses_knowledge(),
+        "mcp": mcp,
         "skills": skills,
-        "mcp": mcp.into_values().collect::<Vec<_>>(),
+        "problem": problem,
+        "shown": set.describe(),
     })
 }
 
@@ -480,6 +555,10 @@ pub(super) enum Change {
     Retention(u32),
     DigestDaily(bool),
     ConfidenceLabel(bool),
+    DraftMemory(bool),
+    DraftKnowledge(bool),
+    DraftMcp(BTreeMap<String, Vec<String>>),
+    DraftSkills(Vec<String>),
 }
 
 impl Change {
@@ -510,6 +589,10 @@ impl Change {
             Self::Retention(days) => standin.set_retention(days)?,
             Self::DigestDaily(on) => standin.digest_daily = on,
             Self::ConfidenceLabel(on) => standin.confidence_label = Some(on),
+            Self::DraftMemory(on) => standin.draft_sources.memory = Some(on),
+            Self::DraftKnowledge(on) => standin.draft_sources.knowledge = Some(on),
+            Self::DraftMcp(mcp) => standin.draft_sources.set_mcp(profile, mcp)?,
+            Self::DraftSkills(skills) => standin.draft_sources.set_skills(profile, &skills)?,
         }
         Ok(())
     }
@@ -573,7 +656,7 @@ struct Changes {
 /// The changes `body` asks for (see [`Changes`]). Refused, naming the field, when a value
 /// isn't one the setting takes.
 fn changes_in(body: &Value) -> Result<Changes, ApiError> {
-    const SETTINGS: [&str; 16] = [
+    const SETTINGS: [&str; 17] = [
         "enabled",
         "away",
         "label",
@@ -589,6 +672,7 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         "retention",
         "digest_daily",
         "confidence_label",
+        "draft_sources",
         "never",
     ];
     let body = body
@@ -725,6 +809,11 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
             .ok_or_else(|| refused("confidence_label", "confidence_label is true or false"))?;
         add("confidence_label", Change::ConfidenceLabel(on));
     }
+    if let Some(value) = body.get("draft_sources") {
+        for (field, change) in draft_source_changes(value)? {
+            add(field, change);
+        }
+    }
     let name = body
         .get("name")
         .map(super::profile_name::checked)
@@ -733,6 +822,49 @@ fn changes_in(body: &Value) -> Result<Changes, ApiError> {
         name,
         settings: changes,
     })
+}
+
+/// The changes to what drafts may use that `value`, the field `draft_sources`, asks for, each
+/// with the field a refusal of it names: `memory` and `knowledge` true or false, `mcp` an
+/// object of each server's tools that are on, and `skills` a list of those that are on. What
+/// it doesn't name stays.
+fn draft_source_changes(value: &Value) -> Result<Vec<(&'static str, Change)>, ApiError> {
+    const KEYS: [&str; 4] = ["memory", "knowledge", "mcp", "skills"];
+    let given = object("draft_sources", value)?;
+    only("draft_sources", given, &KEYS)?;
+    if given.is_empty() {
+        return Err(refused(
+            "draft_sources",
+            "give one or more of memory, knowledge, mcp and skills",
+        ));
+    }
+    let on = |field: &str, value: &Value| {
+        value
+            .as_bool()
+            .ok_or_else(|| refused(field, format!("{field} is true or false")))
+    };
+    let mut changes = Vec::new();
+    if let Some(value) = given.get("memory") {
+        let field = "draft_sources.memory";
+        changes.push((field, Change::DraftMemory(on(field, value)?)));
+    }
+    if let Some(value) = given.get("knowledge") {
+        let field = "draft_sources.knowledge";
+        changes.push((field, Change::DraftKnowledge(on(field, value)?)));
+    }
+    if let Some(value) = given.get("mcp") {
+        let field = "draft_sources.mcp";
+        let mcp = object(field, value)?
+            .iter()
+            .map(|(server, tools)| Ok((server.clone(), list(field, tools)?)))
+            .collect::<Result<_, ApiError>>()?;
+        changes.push((field, Change::DraftMcp(mcp)));
+    }
+    if let Some(value) = given.get("skills") {
+        let field = "draft_sources.skills";
+        changes.push((field, Change::DraftSkills(list(field, value)?)));
+    }
+    Ok(changes)
 }
 
 /// The change to the escalation contact `value`, the field `escalation`, asks for, with the
@@ -1239,8 +1371,9 @@ fn with_writing(value: &mut Value) {
 /// (`held_draft`: its `text`, its sanitized Teams HTML `html`, which Send posts, its `topic`
 /// and `sources`), which the answer dialog opens with; and the questions the stand-in's drafts
 /// asked the owner about it (see [`drafting`]), those still open (`questions`, each with
-/// `question` and `from`) and those answered (`kept_answers`, each with its `answer`), for the
-/// dialog to refill.
+/// `question` and `from`, and the `kind` and `why` of the draft that asked it when it was
+/// kept) and those answered (`kept_answers`, see [`kept_answers_of`]), for the dialog to
+/// refill, and for the owner to remember once the question is done.
 pub(super) fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
     let (kept, open): (Vec<_>, Vec<_>) = entry
@@ -1248,7 +1381,7 @@ pub(super) fn entry_of(entry: &Entry, now: u64) -> Value {
         .iter()
         .partition(|asked| asked.answer.is_some());
     value["questions"] = json!(open);
-    value["kept_answers"] = json!(kept);
+    value["kept_answers"] = kept_answers_of(kept);
     value["question_shown"] = json!(entry.question_shown());
     value["question_html"] = json!(
         entry
@@ -1295,6 +1428,22 @@ pub(super) fn entry_of(entry: &Entry, now: u64) -> Value {
         value["reaction"]["waits"] = json!(reaction.waits());
     }
     value
+}
+
+/// The questions drafts asked the owner that they answered, `kept`, each with its `question`,
+/// `from` and `answer`, and, once the owner chose to remember it, where it went (`remembered`:
+/// its `labels`, and the memory `item`'s ID or the topic it was `saved` to) and when, in
+/// milliseconds (`at_ms`).
+fn kept_answers_of<'a>(kept: impl IntoIterator<Item = &'a log::AskedOwner>) -> Value {
+    kept.into_iter()
+        .map(|asked| {
+            let mut value = json!(asked);
+            if let Some(remembered) = &asked.remembered {
+                value["remembered"]["at_ms"] = json!(remembered.at.saturating_mul(1000));
+            }
+            value
+        })
+        .collect()
 }
 
 /// The questions in `profile`'s log whose suggested reaction waits for the owner at `now`
@@ -1475,9 +1624,11 @@ pub(super) async fn queue_answer(
 /// thread's messages it gets (`thread`, each with `id`, `at`, `by`, `text` and `when`), how
 /// the thread's read went (`reading`: how many it keeps `before` and `after` the question, and
 /// where it `stopped` early and `why`, if it did), what it goes without (`without`), how many
-/// came `since` the question, and the line of what it uses (`used`). It reads the thread
-/// through Work IQ once, a chat's earlier pages one more read each, and asks no model. Refuses
-/// what can't be drafted as Draft does, naming the field.
+/// came `since` the question, and the line of what it uses (`used`). `allowed` lists, in the
+/// form of `sources`, what else the owner's settings let the draft use (see
+/// [`drafting::allowed`]): apart, since what a draft takes from it is known only once it
+/// looks. It reads the thread through Work IQ once, a chat's earlier pages one more read each,
+/// and asks no model. Refuses what can't be drafted as Draft does, naming the field.
 pub(super) async fn queue_context(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -1489,19 +1640,22 @@ pub(super) async fn queue_context(
     let context = drafting::context(&profile, &request, &reach).await;
     let mut answer = serde_json::to_value(&context).map_err(internal)?;
     answer["used"] = json!(context.used());
+    answer["allowed"] = json!(drafting::allowed(&profile, &request).sources);
     Ok(Json(answer))
 }
 
 /// Drafts the owner's answer to the question `id` waiting in the queue with the stand-in's
 /// model, `{"note", "text", "context", "kind"}` all optional, as `proofkin standin queue draft
 /// <id>` does (see [`drafting`]): from the question, understood with its thread, the topic's
-/// knowledge, its searches and MCP tools, and the owner's earlier answers, as `note` asks; or,
-/// given `text` and `note`, rewrites the text as the note asks. `context` is the owner's
+/// knowledge, skills, searches and MCP tools, the owner's earlier answers, and what it looks
+/// up in the other topics allowed there, the knowledge base, the owner's memory and the skills
+/// on for drafts, as `note` asks; or, given `text` and `note`, rewrites the text as the note
+/// asks. `context` is the owner's
 /// choice of what it reads (`off`, `left_out` and `added`, see [`drafting::context`]'s keys).
 /// `kind`, only `"answer"`, asks for a written answer whatever kind of response the message
 /// needs (Draft a reply anyway), and asks the owner no questions. `answers`, a list of
 /// `{"question", "answer"}`, gives the owner's answers to the questions drafts asked them
-/// (see [`drafting::Answering`]): kept with the question until it is answered or done, and
+/// (see [`drafting::Answering`]): kept with the question, also once it is answered or done, and
 /// given to the model as the owner's own facts; an empty answer leaves its question open. One
 /// call of the stand-in's model, on the running agent's executor when it runs that provider
 /// (else one started for the draft). Nothing is sent.
@@ -1510,7 +1664,7 @@ pub(super) async fn queue_context(
 /// character, and `emoji_means`), and the draft (`answer`, also as `text`, empty for a kind
 /// that sends no text and while it asks questions), the questions for the owner still open
 /// (`questions`, each with `question` and `from`, the message it comes from) and the answers
-/// kept (`kept_answers`, each with its `answer` too), its `sources`, each with `shown`,
+/// kept (`kept_answers`, see [`kept_answers_of`]), its `sources`, each with `shown`,
 /// `left_out`, `used`, `model` and `model_use`. Refuses what can't be drafted, in its words,
 /// naming the field (`id`, `note`, `text`, `context`, `kind`, `answers`, or `never` for a
 /// question about a subject the stand-in never answers), without asking the model; a model
@@ -1554,15 +1708,7 @@ pub(super) async fn queue_draft(
         })?,
     };
     choice.check().map_err(|why| refused("context", why))?;
-    let answers: Vec<drafting::Answering> = match body.get("answers") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
-            refused(
-                "answers",
-                format!("answers is a list of {{\"question\", \"answer\"}}, each text: {e}"),
-            )
-        })?,
-    };
+    let answers = answers_given(body)?;
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
     let request = drafting::request(&profile, &id, note.as_deref(), text.as_deref(), now)
@@ -1593,11 +1739,141 @@ pub(super) async fn queue_draft(
     }
     answer["model_use"]["shown"] = json!(drafted.model_use.describe());
     answer["answer"] = json!(drafted.text);
+    answer["kept_answers"] = kept_answers_of(&drafted.kept_answers);
     if let Some(emoji) = drafted.emoji {
         answer["emoji_shown"] = json!(emoji.character());
         answer["emoji_means"] = json!(emoji.means());
     }
     Ok(Json(answer))
+}
+
+/// The owner's answers in `body`'s `answers`, none when it has none; refused naming the field
+/// when it isn't a list of `{"question", "answer"}`.
+fn answers_given(body: &Map<String, Value>) -> Result<Vec<drafting::Answering>, ApiError> {
+    match body.get("answers") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
+            refused(
+                "answers",
+                format!("answers is a list of {{\"question\", \"answer\"}}, each text: {e}"),
+            )
+        }),
+    }
+}
+
+/// Keeps the owner's answers to the questions drafts asked them about the question `id`
+/// waiting in the queue, `{"answers"}` as [`queue_draft`] takes them, without asking the model
+/// (see [`drafting::save_answers`]): the page saves them as the owner types, and the next
+/// draft uses them. An empty answer opens its question again, and the questions not named stay
+/// as they are. Refuses what can't be saved, in its words, naming the field (`id` or
+/// `answers`), changing nothing. Answers the entry as changed (`saved`), as
+/// `GET /api/standin/queue/{id}` gives it.
+pub(super) async fn queue_answers(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("answers", &body)?;
+    only("answers", body, &["answers"])?;
+    let answers = answers_given(body)?;
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let entry = drafting::save_answers(&profile, &id, &answers, now).map_err(refusal_of)?;
+    let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
+    Ok(Json(
+        json!({ "saved": waiting_entry(&standin, &entry, now) }),
+    ))
+}
+
+/// Remember for later: saves the owner's answer to the `question` a draft asked them about the
+/// message `id`, waiting, answered or done, with `{"question", "labels", "to", "topic"}` (see
+/// [`remembering`]): `to` is `memory`, a memory item, or `topic`, an FAQ entry of the
+/// stand-in topic `topic`. `labels`, the sensitivity labels the owner picked, is always given:
+/// an empty list for none. Only this request saves an answer, as the log keeps it. Refuses
+/// what can't be done as asked, in its words, naming the field (`id`, `question`, `labels`,
+/// `to` or `topic`), changing nothing. Answers the entry as changed (`remembered`) and the
+/// queue now.
+pub(super) async fn queue_remember(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body = object("remember", &body)?;
+    only("remember", body, &["question", "labels", "to", "topic"])?;
+    let question = match body.get("question") {
+        Some(given) => self::text("question", given)?,
+        None => return Err(refused("question", "say whose answer to remember")),
+    };
+    let labels = match body.get("labels") {
+        Some(given @ Value::Array(_)) => list("labels", given)?,
+        _ => {
+            return Err(refused(
+                "labels",
+                "labels is the list of sensitivity labels you picked, empty for none",
+            ));
+        }
+    };
+    let topic = match body.get("topic") {
+        None | Some(Value::Null) => None,
+        Some(given) => Some(self::text("topic", given)?),
+    };
+    let to = match (body.get("to").and_then(Value::as_str), topic) {
+        (Some("memory"), None) => To::Memory,
+        (Some("memory"), Some(_)) => {
+            return Err(refused("topic", "a memory item goes to no topic"));
+        }
+        (Some("topic"), topic) => To::Topic(topic.unwrap_or_default()),
+        _ => {
+            return Err(refused(
+                "to",
+                "to is \"memory\", for a memory item, or \"topic\", for an FAQ entry of a topic",
+            ));
+        }
+    };
+    let in_topic = matches!(to, To::Topic(_));
+    let chosen = Remember {
+        question,
+        labels,
+        to,
+    };
+    let profile = s.profile_now();
+    let recipients = crate::plan::Recipients::of(&s.agent, &profile);
+    let squads = s.squads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let now = crate::runs::unix_now();
+    let entry = remembering::remember(&profile, &id, &chosen, &recipients, &squads, now)
+        .map_err(refusal_of)?;
+    if in_topic {
+        // The knowledge list is part of the ops view.
+        s.send(json!({ "type": "ops" }));
+    }
+    Ok(Json(json!({
+        "remembered": entry_of(&entry, now),
+        "queue": queue_of(&profile, now)?,
+    })))
+}
+
+/// `item` as the page shows it, with when the owner remembered it in milliseconds (`at_ms`).
+fn memory_item_of(item: &remembering::Item) -> Value {
+    let mut value = json!(item);
+    value["at_ms"] = json!(item.at.saturating_mul(1000));
+    value
+}
+
+/// The answers the owner chose to remember as memory items (`items`), oldest first.
+pub(super) async fn memory_list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let items = remembering::items(&s.profile_now()).map_err(|e| internal(format!("{e:#}")))?;
+    let items: Vec<Value> = items.iter().map(memory_item_of).collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// Forgets the memory item `id` (see [`remembering::forget`]): the item as it was
+/// (`forgotten`). Refuses an ID no item has, naming the field `id`.
+pub(super) async fn memory_forget(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let item = remembering::forget(&s.profile_now(), &id).map_err(refusal_of)?;
+    Ok(Json(json!({ "forgotten": memory_item_of(&item) })))
 }
 
 /// Reacts to the question `id` waiting in the queue instead of replying, with `{"emoji",

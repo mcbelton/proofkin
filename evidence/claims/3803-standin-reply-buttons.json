@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-REPLY-BUTTONS-3803",
+      "area": "stand-in",
+      "claim": "The Stand-in's answer reply (issue #3803, ui/standin.js, tests/standin_reply.test.cjs, each case at a desktop width and at 390 px, every request stubbed) shows one button per intent: Draft, which reads Draft with your answers once an answer is typed or kept, and Draft a reply anyway where the last draft suggested a kind that sends no text and asked nothing; Draft without the questions only while the stand-in's questions show; Redraft only while Your answer has text; and Send to asker as the only button that sends. While the questions show and every answer is empty, Draft is disabled and a line says why, until one has text or an answer the agent kept is cleared. What a draft went without is listed only where the line saying what it used doesn't say it already.",
+      "tests": [
+        "ui::a_standin_reply_shows_one_button_per_intent_in_each_state",
+        "ui::a_standin_draft_waits_while_every_answer_is_empty",
+        "ui::what_a_standin_draft_went_without_is_said_once"
+      ]
+    },
+    {
+      "id": "STANDIN-REPLY-IN-VIEW-3803",
+      "area": "stand-in",
+      "claim": "As the Stand-in's answer reply opens or is resumed (issue #3803, ui/standin.js, ui/app.css), the page scrolls to its start and to the row with Draft and Context…, which come after the stand-in's questions and before Your answer. In a real browser at 1440 × 900 and 390 × 844 (the UX check, e2e/tests/standin-messages.spec.mjs), two questions' boxes, Draft, Draft without the questions and Context… show whole, with none of the pane's bars over them.",
+      "tests": [
+        "ui::a_standin_reply_opens_with_its_draft_buttons_in_view"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/standin-messages.spec.mjs Stand-in Messages*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

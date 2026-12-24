@@ -54,7 +54,8 @@ const MAX_NOTE_CHARS: usize = 1_000;
 const MAX_SECTION_NAME_CHARS: usize = 60;
 const NOTE_START: &str =
     "\n[... left out, as least related to the task, to keep knowledge within 24,000 characters: ";
-const STOP_WORDS: &[&str] = &[
+/// Common words, which say nothing of what a text is about.
+pub(crate) const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "you", "your",
     "not", "but", "all", "any", "can", "has", "have", "had", "its", "into", "may", "our", "out",
     "use", "will", "one", "should", "would", "could", "about", "which", "when", "what", "there",
@@ -92,6 +93,8 @@ pub struct WorkerMemory {
 pub struct Recall {
     /// The section put in front of the task (empty: none).
     pub knowledge: String,
+    /// The knowledge base topics it holds something of, in their order.
+    pub topics: Vec<String>,
     /// The Microsoft 365 labels of what it holds.
     pub labels: Vec<String>,
     /// What the task's signed evidence records of it: its hash, how many topics and their
@@ -116,13 +119,13 @@ impl Recall {
         sections: String,
         topics: impl Iterator<Item = &'a ContextTopic<'a>>,
     ) -> Self {
-        let mut results = 0;
+        let mut names = Vec::new();
         let mut labels = Vec::new();
         for topic in topics {
-            results += 1;
+            names.push(topic.name.to_owned());
             labels = union_labels(&labels, &topic.labels);
         }
-        if results == 0 {
+        if names.is_empty() {
             return Self::default();
         }
         let knowledge = format!("{HEADING}\n{sections}\n---\n");
@@ -130,10 +133,11 @@ impl Recall {
             used: Some(ContextUse {
                 source: SOURCE.to_owned(),
                 sha256: sha256_hex(knowledge.as_bytes()),
-                results,
+                results: names.len(),
                 labels: labels.clone(),
             }),
             knowledge,
+            topics: names,
             labels,
         }
     }

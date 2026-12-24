@@ -1,4 +1,4 @@
-// The Stand-in dialog's screens (#1849): its five tabs in sections, as the UX check opens them on
+// The Stand-in dialog's screens (#1849): its six tabs in sections, as the UX check opens them on
 // the test agent, whose stand-in has a topic, mention names and three places (seed.mjs). The test
 // agent has no model to judge a question, so Try it's result comes from a route of the check's own,
 // as POST /api/standin/try answers (src/ui/standin.rs). Its words keep their hyphens, which the

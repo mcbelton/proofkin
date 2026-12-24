@@ -420,6 +420,9 @@ struct TaskView {
     /// For a pull request step: the report of its latest maintenance round, while it runs.
     #[serde(skip)]
     last_round: Option<String>,
+    /// For a pull request step: the CI jobs re-run since that round, and why, while it runs.
+    #[serde(skip)]
+    rerun: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redo: Option<RedoView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -525,6 +528,8 @@ impl Serialize for TaskView {
             workiq_ask: Option<&'a chat::WorkIqAnswer>,
             #[serde(skip_serializing_if = "Option::is_none")]
             last_round: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rerun: Option<&'a str>,
             #[serde(skip_serializing_if = "StepCard::is_empty")]
             card: &'a StepCard,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -538,6 +543,7 @@ impl Serialize for TaskView {
             output: self.output.as_deref(),
             workiq_ask: self.workiq_ask.as_ref(),
             last_round: self.last_round.as_deref(),
+            rerun: self.rerun.as_deref(),
             card: &self.card,
             images: &self.images,
             attachments: &self.attachments,
@@ -980,6 +986,8 @@ struct Shared {
     github_asked: Mutex<BTreeSet<PathBuf>>,
     /// What `GET /api/tracker` found on the trackers last (#3180, see [`github`]).
     tracker_state: cached::Cached<github::TrackerFound>,
+    /// Suggest next's last answer and single refresh per board.
+    suggestions: github::Suggestions,
     /// Settings' repository accounts, trackers and event subscriptions (#3536).
     repo_accounts: cached::Cached<repo_settings::AccountsFound>,
     /// The Inbox's version and its last read, which `GET /api/inbox?since=` answers from and
@@ -2220,6 +2228,7 @@ async fn start_inner(
         github_state: github_kept,
         github_asked: Mutex::default(),
         tracker_state: tracker_kept,
+        suggestions: Default::default(),
         repo_accounts,
         release_cards: Mutex::default(),
         inbox_changes: inbox_changes::InboxChanges::new(Some(&versions_dir), version),
@@ -3068,7 +3077,10 @@ async fn start_inner(
         )
         .route("/api/tracker/add/preview", post(preview_board_add))
         .route("/api/tracker/sync", post(sync_tracker))
-        .route("/api/tracker/suggest", post(tracker_suggest))
+        .route(
+            "/api/tracker/suggest",
+            get(github::last_suggestions).post(tracker_suggest),
+        )
         .route("/api/tracker/close", post(tracker_close))
         .route("/api/skills", get(list_skills).post(tools::add_skill))
         .route(
@@ -3189,6 +3201,10 @@ async fn start_inner(
         .route("/api/standin/queue/{id}/react", post(standin::queue_react))
         .route("/api/standin/queue/{id}/draft", post(standin::queue_draft))
         .route(
+            "/api/standin/queue/{id}/answers",
+            post(standin::queue_answers),
+        )
+        .route(
             "/api/standin/queue/{id}/context",
             get(standin::queue_context),
         )
@@ -3196,6 +3212,12 @@ async fn start_inner(
             "/api/standin/queue/{id}/answer",
             post(standin::queue_answer),
         )
+        .route(
+            "/api/standin/queue/{id}/remember",
+            post(standin::queue_remember),
+        )
+        .route("/api/standin/memory", get(standin::memory_list))
+        .route("/api/standin/memory/{id}", delete(standin::memory_forget))
         .route("/api/standin/queue/{id}/send", post(standin::draft_send))
         .route("/api/standin/queue/{id}/edit", post(standin::draft_edit))
         .route(
@@ -4813,6 +4835,7 @@ mod tests {
             progress: None,
             waiting_since_ms: None,
             last_round: None,
+            rerun: None,
             redo: None,
             approval_wait: None,
             team: None,

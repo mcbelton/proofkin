@@ -51,7 +51,9 @@ time and ask a person (issues #1096, #1267 and #2968):
   a job that sets none or sets it by an expression, and when a workflow can't be read. A run
   that waits for a person to approve a deployment, or that outlasts its timeout, ends the wait.
 - **It reads the failed job's own log as soon as that job ends**, without waiting for the run.
-  A test failure goes to the model at once, with the log as the rest of this page describes.
+  A test failure can go to the model at once, unless the step first waits for a
+  [known flake's re-run](pull-request-steps.md#known-flakes) or
+  [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
 - **A failure for GitHub's reasons waits for the run to complete.** That is a server error, a
   runner that lost contact with GitHub or shut down, or an action or tool download that failed
   (the first `##[error]` of the log decides, as in [Pull request steps](pull-request-steps.md)). GitHub can't
@@ -71,7 +73,7 @@ jobs go on, or, for a failure for GitHub's reasons, the run's other jobs to fini
 re-runs the failed job, each with the workflow's timeout, e.g.:
 
 ```
-CI fix 1 of 2: waiting for the log of failed check `test` while its run's other jobs go on (up to the workflow's timeout, 1 h 15 min)
+CI fix (review rounds 0 of 3, CI fixes 1 of 2): waiting for the log of failed check `test` while its run's other jobs go on (up to the workflow's timeout, 1 h 15 min)
 ```
 
 ## The checks failing once it has its slot
@@ -87,15 +89,15 @@ So once the round has its slot, it reads the pull request's head and its checks 
   failed no longer counts. An attempt that still runs (queued or in progress) isn't a failure.
 - **The head moved.** If the pull request has another head, as when someone pushed to its
   branch, the round doesn't run, and the step waits for the new head's checks:
-  ``waiting for GitHub checks on `def5678` (CI fix 1 of 2 didn't run: the pull request's head moved from `abc1234` while it waited for a slot)``.
+  ``waiting for GitHub checks on `def5678` (CI fix (review rounds 0 of 3, CI fixes 1 of 2) didn't run: the pull request's head moved from `abc1234` while it waited for a slot)``.
 - **Nothing fails now.** If what it was queued for has passed since, or still runs, and no
   other check fails, the round doesn't run. The step waits for its checks as after a push:
-  ``waiting for GitHub checks on `abc1234` (CI fix 1 of 2 didn't run: no check fails there now)``.
+  ``waiting for GitHub checks on `abc1234` (CI fix (review rounds 0 of 3, CI fixes 1 of 2) didn't run: no check fails there now)``.
   A check that fails later gets a CI fix as any failed check does.
 - **Checks fail.** The round fixes the checks failing then, each with the log of its latest
   attempt: a check that failed while it waited is in its brief, and one that passed since is
   left out. When they aren't the checks it was queued for, its card says so:
-  `` CI fix 1 of 2: CI changed while the round waited for its slot: fixing failed check `ux` ``.
+  `` CI fix (review rounds 0 of 3, CI fixes 1 of 2): CI changed while the round waited for its slot: fixing failed check `ux` ``.
   It reads the log of a check it hasn't read without its slot: it gives the slot up while it
   reads it, which can wait for the check's run to go on
   ([when the failed job's run is still going](#when-the-failed-jobs-run-is-still-going)), then
@@ -103,9 +105,10 @@ So once the round has its slot, it reads the pull request's head and its checks 
   it holds a slot.
 
 A round that doesn't run uses none of the pull request's rounds: the next CI fix is still
-`CI fix 1 of 2`. A CI fix a person's **Retry** started stays asked for on its head when it
-doesn't run: it runs, without another Retry, once a check fails on that head again, and it is
-still the one fix Retry starts on that head once the rounds are used up. What the round's model
+`CI fix (review rounds 0 of 3, CI fixes 1 of 2)` in these examples. A CI fix a person's
+**Try another round** started stays requested on its head when it doesn't run: it runs
+once a check fails on that head again, and it is still the one fix the button starts
+on that head once both budgets are used up. What the round's model
 reads of CI, such as which tests failed, or whether CI reached the tests at all, comes from the
 latest attempt's log, never from an earlier attempt's.
 

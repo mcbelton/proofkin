@@ -14,6 +14,8 @@ use super::drafts::Draft;
 use super::listening::{OffSubject, Place};
 use super::*;
 use crate::attachments::AttachedText;
+use crate::llm::mcp_calls::McpCalls;
+use crate::llm::timing::TimingRecorder;
 
 /// Try it's checked images and already-read attachments. Neither is part of the question
 /// returned in the trial, nor of the knowledge an answer must be grounded in.
@@ -1698,6 +1700,21 @@ impl Asking<'_> {
         images: &[crate::images::NewImage],
         used: &mut ModelUse,
     ) -> std::result::Result<String, String> {
+        self.run_noting(step, prompt, mcp, images, used, &McpCalls::default())
+            .await
+    }
+
+    /// [`Asking::run`], naming in `calls` each tool of `mcp` the model calls, for a caller that
+    /// says which it used.
+    pub(super) async fn run_noting(
+        &self,
+        step: &str,
+        prompt: String,
+        mcp: BTreeMap<String, McpServer>,
+        images: &[crate::images::NewImage],
+        used: &mut ModelUse,
+        calls: &McpCalls,
+    ) -> std::result::Result<String, String> {
         let folder = EmptyFolder::new()
             .map_err(|e| format!("{step}: the model couldn't start: {}", brief_error(&e)))?;
         let mut task = LlmTask::new(self.provider, prompt);
@@ -1707,6 +1724,11 @@ impl Asking<'_> {
         task.mcp = mcp.keys().cloned().collect();
         task.images = images.to_vec();
         let mut ctx = TaskContext::new(Access::ReadOnly, folder.path());
+        if !mcp.is_empty() {
+            let timing = TimingRecorder::default();
+            timing.name_calls(calls.clone());
+            ctx.timing = Some(timing);
+        }
         ctx.mcp = mcp;
         used.calls.push(step.to_owned());
         match tokio::time::timeout(self.timeout, self.executor.execute(&task, &ctx)).await {
@@ -1983,11 +2005,7 @@ fn answer_prompt(
     brief: &str,
     question: &Question,
 ) -> String {
-    let skills = if skills.trim().is_empty() {
-        String::new()
-    } else {
-        format!("## Skills\n{skills}\n")
-    };
+    let skills = skills_section(skills);
     let thread = thread_section(
         question,
         &format!(
@@ -2043,6 +2061,16 @@ fn answer_prompt(
         about = one_line(&topic.description),
         text = crate::boundary::wrap("question", &question.text),
     )
+}
+
+/// The part of a prompt that gives a topic's skills (`skills`, as
+/// [`crate::skills::Skills::instructions`] gives them): empty without any.
+pub(super) fn skills_section(skills: &str) -> String {
+    if skills.trim().is_empty() {
+        String::new()
+    } else {
+        format!("## Skills\n{skills}\n")
+    }
 }
 
 /// The answer and sources in the model's `output`, in plain text with only links from the

@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-KNOWN-FLAKES",
+      "area": "pull-requests",
+      "claim": "A failure confined to a test on Fix main first's open flaky issue gets one re-run without spending a round. The card names each flaky test and its source, an issue or the plan conventions. Another target's failure or a failed re-run goes to a CI fix (#3617).",
+      "tests": [
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
+        "pull_reviews::an_open_flaky_issues_only_failure_is_rerun_once_without_spending_a_round",
+        "pull_reviews::a_different_targets_failure_starts_a_ci_fix_even_if_a_closed_issue_named_it",
+        "pull_reviews::a_known_flake_failing_again_starts_the_first_ci_fix_with_the_new_log"
+      ]
+    },
+    {
+      "id": "PR-CI-LEAVE-FLAKES-ALONE",
+      "area": "pull-requests",
+      "claim": "A mixed failure, even one past the evidence report excerpt, goes straight to a CI fix told to leave the known flakes that failed on this head from open issues and the repository's flaky: convention alone (#3617).",
+      "tests": [
+        "lib::pulls::ci::flakes::a_new_failure_past_the_reports_excerpt_prevents_a_flake_rerun",
+        "pull_reviews::a_mixed_failure_skips_the_rerun_and_tells_the_fix_to_leave_known_flakes_alone"
+      ]
+    }
+  ]
+}

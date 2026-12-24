@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-TOPIC-TOOLS-3799",
+      "area": "stand-in",
+      "claim": "A draft of the owner's answer (issue #3799, src/standin/drafting.rs) is offered the MCP tools of the question's topic under the same checks as those on for drafts: only those their server says only read as the draft starts, also when no tool is on for drafts, and none the owner turned off for that draft, whichever of the two has it on. The draft says why it goes without a tool that may change things or that its server no longer lists, its Used line names only the topic's tools it was offered, and a server left with no tool isn't given to the model.",
+      "tests": [
+        "lib::standin::drafting::a_topics_tool_that_may_change_things_or_is_gone_is_never_offered_to_a_draft",
+        "lib::standin::drafting::a_tool_turned_off_for_a_draft_is_not_offered_as_the_topics_either"
+      ]
+    },
+    {
+      "id": "STANDIN-ANSWERS-LATEST-3801",
+      "area": "stand-in",
+      "claim": "The page (issue #3801, ui/standin.js, tests/standin_reply.test.cjs, every request stubbed) keeps the owner's latest answers to the stand-in's questions: one changed and saved while the model drafts stays when the draft lands, and one cleared while its first save is under way is saved again, cleared. Send, React and Mark done, the reply's and the message's own, first save the answers typed and not saved yet; when that fails they do nothing else, say why, and keep the reply open with the answers.",
+      "tests": [
+        "ui::a_standin_answer_changed_while_the_model_drafts_stays",
+        "ui::a_standin_answer_cleared_during_its_save_is_saved_cleared",
+        "ui::completing_a_standin_reply_saves_the_typed_answers_first"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-SOURCES-3799",
+      "area": "stand-in",
+      "claim": "The stand-in's settings hold what the drafts of the owner's answers may use besides the thread and the question's topic (#3799): the owner's memory and the knowledge base, on unless turned off, and each tool of the shared MCP servers and each of the profile's skills, off unless turned on. StandIn::draft_sources_for gives what one draft may use: only sources that are on and can still be used, and none where people outside the stand-in's audience asked the question or can read the answer; it lists each source that is on, with why when it is withheld. Work IQ, a server or skill the profile doesn't have, all of a server's tools at once and a tool the server doesn't allow can't be turned on. A tool or skill that went since doesn't keep the owner from other changes. The settings history records and restores the setting, refusing to turn on again a skill the profile no longer has.",
+      "tests": [
+        "lib::standin::draft_sources::memory_and_the_knowledge_base_start_on_and_tools_and_skills_off",
+        "lib::standin::draft_sources::a_draft_may_use_only_the_sources_that_are_on",
+        "lib::standin::draft_sources::a_tool_or_skill_a_draft_may_not_use_cannot_be_turned_on",
+        "lib::standin::draft_sources::a_tool_or_skill_that_went_is_withheld_with_why",
+        "lib::standin::draft_sources::a_draft_for_people_outside_the_audience_may_use_none_of_them",
+        "lib::standin::history::what_drafts_may_use_is_restored_unless_a_skill_of_it_is_gone"
+      ]
+    },
+    {
+      "id": "STANDIN-DRAFT-SOURCES-API-3799",
+      "area": "stand-in",
+      "claim": "GET /api/standin gives draft_sources: memory, the knowledge base, each shared MCP tool by server (Work IQ left out), on or off, and the skills that are on, its offer listing every skill once (#3799). PUT /api/standin with draft_sources changes only what it names and saves it in standin.json; a wrong value, an unknown key, or a tool or skill that can't be used is refused naming the field, like draft_sources.mcp, and changes nothing. GET /api/standin/queue/{id}/context lists the sources that are on as allowed, apart from what the draft reads (sources and used), which the setting doesn't change.",
+      "tests": [
+        "ui::the_standin_api_sets_what_drafts_may_use_and_context_lists_it"
+      ]
+    }
+  ]
+}

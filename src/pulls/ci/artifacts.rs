@@ -879,16 +879,7 @@ mod tests {
             millis: None,
             kept: None,
         };
-        let mut report = CiLog {
-            text: "  TEST FAILED            agents::streams\n".to_owned(),
-            holds: "The job's log wasn't available; the failed tests of CI's evidence report"
-                .to_owned(),
-            source: "used the evidence report: the job's log wasn't available".to_owned(),
-            whole: None,
-            artifacts: Artifacts::default(),
-            kept: None,
-            claims: None,
-        };
+        let mut report = CiLog::from_report("  TEST FAILED            agents::streams\n");
         report.read_artifacts(&job, &repo, &creds).await;
         assert!(report.artifacts.skipped().is_empty() && report.artifacts.downloaded.is_empty());
     }

@@ -643,6 +643,7 @@ pub(super) async fn open_run_pull_request(
         progress: None,
         waiting_since_ms: None,
         last_round: None,
+        rerun: None,
         redo: None,
         approval_wait: None,
         team: None,

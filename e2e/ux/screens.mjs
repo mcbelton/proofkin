@@ -1055,6 +1055,17 @@ export const SCREENS = [
     },
   },
   {
+    name: "Stand-in dialog: Drafts",
+    root: "#standin-dialog",
+    measure: standinLayout,
+    open: async (page) => {
+      // What drafts may use (#3799): memory and the knowledge base, the MCP tools by server and
+      // the skills, each with its switch.
+      await openStandin(page, "drafts");
+      await expect(page.locator("#standin-drafts-memory")).toBeVisible();
+    },
+  },
+  {
     name: "Stand-in dialog: Try it",
     root: "#standin-dialog",
     measure: standinLayout,

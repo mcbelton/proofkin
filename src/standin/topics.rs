@@ -521,7 +521,7 @@ pub fn check_mcp(profile: &Profile, mcp: &BTreeMap<String, Vec<String>>, who: &s
 
 /// [`check_mcp`] for MCP tools picked `via` the command line or the web UI, whose refusals
 /// name no command line option or command.
-fn check_mcp_via(
+pub(super) fn check_mcp_via(
     profile: &Profile,
     mcp: &BTreeMap<String, Vec<String>>,
     who: &str,
@@ -625,7 +625,7 @@ pub fn trimmed_mcp(mcp: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<S
 }
 
 /// `list` trimmed, without empty entries, and each entry once, in the order given.
-fn names(list: &[String]) -> Vec<String> {
+pub(super) fn names(list: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for name in list {
         let name = name.trim();
