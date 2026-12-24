@@ -8,7 +8,9 @@
 //   don't break inside a word, at a hyphen or a slash either, and the table scrolls in its
 //   own box when it is wider than the page;
 // - `links`: a relative link between documents opens the other document in the reader, drawn
-//   first, at the heading it names (its GitHub anchor).
+//   first, at the heading it names (its GitHub anchor);
+// - `diagram`: the pane that scrolls a document holds its diagrams' descriptions, which only a
+//   screen reader hears, so they don't stretch the page (#3694).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -257,7 +259,20 @@ async function links() {
   console.log("ok: a relative link opens the other document in the reader, at the heading it names");
 }
 
-const sections = { bold, autolink, table, links };
+function diagram() {
+  const { root } = docsReader.renderDocument("# Architecture\n\n```mermaid\nflowchart LR\n  web --> api\n```");
+  const [figure] = named(root, "figure");
+  const described = all(figure).filter((n) => n.className === "visually-hidden");
+  assert.equal(described.length, 1, "a diagram's description is for a screen reader");
+  const css = source("docs-reader.css");
+  const rule = (selector) => css.match(new RegExp(`^\\${selector} \\{([^}]*)\\}`, "m"))?.[1] ?? "";
+  assert.match(rule(".visually-hidden"), /position: absolute/);
+  assert.match(rule(".reader-main"), /overflow: auto;/);
+  assert.match(rule(".reader-main"), /position: relative;/, "the pane holds the positioned text it scrolls");
+  console.log("ok: the reader's document pane holds its diagrams' descriptions");
+}
+
+const sections = { bold, autolink, table, links, diagram };
 assert.ok(sections[section], `unknown section ${section}`);
 (async () => sections[section]())().catch((err) => {
   console.error(err);

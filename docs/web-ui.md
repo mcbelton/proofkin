@@ -2132,6 +2132,14 @@ in one browser context, one shown and four hidden and then all shown, each save 
 sharing and hold one live stream at most; a hidden tab closes its stream and, shown again,
 shows a change made meanwhile, in its open private chat too; and a save the agent never
 answers gives its button back with the message once the page's clock passes 15 s.
+The `page-scroll` project (`e2e/tests/page-scroll.spec.mjs`) checks how far the page itself
+scrolls (#3694), in the light theme. At 1440 × 900, with a long Tasks pane, the page is as tall
+as the window and stays at its top after the wheel over the Tasks pane (which scrolls) and over
+the top bar, PageDown on an empty part of the page and a jump to **Evidence runs**. At 390 px
+wide the page ends with the pane it shows: a long conversation with a question still running,
+then the Tasks pane. Text only a screen reader hears (`.visually-hidden`) is positioned, so a
+new pane that scrolls in itself needs `position: relative` in its stylesheet (`ui/app.css`, or
+`ui/docs-reader.css` for the Documents reader), or that text stretches the page.
 The `live-data` project (`e2e/tests/live-data.spec.mjs`) checks rules 5 and 11 on the test
 agent at 1440 px: it presses **Pause live updates**, brings the page a peer's message, a step
 that finished and new evidence runs on its event stream, and resumes; then it drops the
@@ -2255,6 +2263,7 @@ npx playwright install chromium     # once; on Linux add --with-deps
 npx playwright test                 # all: the self-test and every screen in both themes
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
+npx playwright test --project page-scroll    # the page never scrolls past its panes
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here

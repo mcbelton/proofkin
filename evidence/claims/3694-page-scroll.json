@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "UI-PAGE-SCROLL-3694",
+      "area": "web ui",
+      "claim": "The web UI's page never scrolls past its panes into blank space: each pane that scrolls in itself also holds the text in it only a screen reader hears       (.visually-hidden, ui/app.css). At 1440 × 900 with a long Tasks pane the page is as tall as the window, and stays at its top after the wheel over the Tasks pane, which scrolls it alone, the wheel over the top bar, PageDown on an empty part of the page and a jump to Evidence runs, which scrolls the Tasks pane alone. At 390 px wide the page ends with the pane it shows: a long conversation with a question still running, or the Tasks pane. The Documents reader's document pane holds its diagrams' descriptions the same way (ui/docs-reader.css).",
+            "tests": [
+              "ui::the_documents_reader_holds_a_diagrams_description_in_the_pane_that_scrolls"
+            ],
+      "live": [
+        {
+          "check": "e2e/tests/page-scroll.spec.mjs on a wide window the page never scrolls behind a long Tasks pane, by the wheel, a key or a jump to a section",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/page-scroll.spec.mjs on a phone the page ends with the pane it shows, a long conversation with a running question or the Tasks pane",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

@@ -1,6 +1,14 @@
 {
   "claims": [
     {
+      "id": "INBOX-OWNER-MOVES-WHILE-HELD",
+      "area": "inbox",
+      "claim": "In a paged Inbox, Mark done, Archive and their reversals move the owner's row and update fold counts while the pointer stays in the list, even when a live read overtakes the action's refresh. Other devices' changes wait until the pointer and focus leave (#3670).",
+      "tests": [
+        "ui::the_paged_inbox_shows_the_owners_moves_and_undo_while_other_changes_wait"
+      ]
+    },
+    {
       "id": "INBOX-PAGING",
       "area": "inbox",
       "claim": "The Inbox panel's list shows its first 50 rows or groups (#2893), then Show 50 more under them with how many it shows of how many. Show more focuses the first new row. The keyboard and the checkboxes work across the rows shown. A live update holds requests that came in behind \"N new – show\" (a polite status), which adds them in their places and moves the focus to the first; while the pointer or the focus is in the list, it moves and removes no row there, and it is drawn once both have left.",
