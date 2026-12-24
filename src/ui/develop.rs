@@ -1753,8 +1753,17 @@ pub(in crate::ui) mod tests {
         let follows = &session["follow"];
         assert_eq!(
             (&follows["plans"], &follows["issues"], &follows["pending"]),
-            (&json!(2), &json!(2), &json!(0)),
+            (&json!(2), &json!(1), &json!(0)),
             "{follows}"
+        );
+        // The session heard about #50 too, but only filed #42.
+        assert_eq!(
+            session["made"],
+            json!([
+                { "kind": "issue", "repo": "acme/app", "number": 42 },
+                { "kind": "plan", "plan": 5 },
+                { "kind": "plan", "plan": 6 },
+            ])
         );
         f.agent.shutdown().await;
     }
@@ -1804,6 +1813,12 @@ pub(in crate::ui) mod tests {
         };
         let Json(paused) = set(&id, true).await.unwrap();
         assert_eq!(paused["follow"]["paused"], true);
+        let mut events = s.tx.subscribe();
+        follow::follow_run(&s, &id, 6, "kept");
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            let event: Value = serde_json::from_str(&event).unwrap();
+            event["type"] == "develop" && event["session"] == id
+        }));
         let broke = crate::plan::StepState::failed(None, "it broke".to_owned());
         follow::step_changed(&s, "run-1", 5, "build", &broke);
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -1814,6 +1829,8 @@ pub(in crate::ui) mod tests {
         );
         assert_eq!(session["follow"]["pending"], 0);
         assert!(session["follow"]["wake_ms"].is_null());
+        assert_eq!(session["made"][1], json!({ "kind": "plan", "plan": 6 }));
+        assert_eq!(session["follow"]["plans"], 2);
 
         let Json(resumed) = set(&id, false).await.unwrap();
         assert_eq!(resumed["follow"]["paused"], false);
@@ -2397,7 +2414,12 @@ pub(in crate::ui) mod tests {
             )
         );
         let kept = reply["result"]["waiting"].as_str().unwrap().to_owned();
-        let _ = f.messages(&id, 4).await;
+        let session = f.messages(&id, 4).await;
+        assert_eq!(
+            session["made"],
+            json!([]),
+            "neither refused nor waiting plans count"
+        );
         // Still open: it waits.
         after::check(&f.shared()).await;
         let listed = waiting(&f).await;
@@ -2441,6 +2463,9 @@ pub(in crate::ui) mod tests {
             .find(|t| t.via == Some(VIA))
             .and_then(|t| t.plan)
             .expect("the kept plan started");
+        let path = format!("/api/develop/sessions/{id}?limit=20");
+        let (_, _, page) = crate::ui::pages::http_get(&f.shared(), &path, None).await;
+        assert_eq!(page["made"], json!([{ "kind": "plan", "plan": started }]));
         let session = f.messages(&id, 6).await;
         let woke = &session["messages"][4];
         assert_eq!(kinds(woke), ["plan_started"], "{session}");

@@ -167,9 +167,22 @@ pub(super) fn update<T>(
     id: &str,
     change: impl FnOnce(&mut Session) -> T,
 ) -> Option<(Session, T)> {
-    match Sessions::of(&s.info.profile).update(id, |session| Ok(change(session))) {
+    let saved = Sessions::of(&s.info.profile).update(id, |session| Ok(change(session)));
+    updated(s, id, saved)
+}
+
+fn updated<T>(
+    s: &Shared,
+    id: &str,
+    saved: anyhow::Result<Option<(Session, T)>>,
+) -> Option<(Session, T)> {
+    match saved {
         Ok(Some((session, value))) => {
-            index(s, |index| index.put(&session));
+            if session.archived_ms.is_none() {
+                index(s, |index| index.put(&session));
+            } else {
+                index(s, |index| index.remove(id));
+            }
             Some((session, value))
         }
         Ok(None) => {
@@ -210,14 +223,18 @@ fn with_watching(s: &Shared, mut sessions: Vec<String>) -> Vec<String> {
 /// Session `session` follows run `run` of plan `plan`, which it ran (before the run starts,
 /// so it misses nothing).
 pub(in crate::ui) fn follow_run(s: &Shared, session: &str, plan: u64, run: &str) {
-    update(s, session, |session| session.follow.follow_run(plan, run));
+    let saved = Sessions::of(&s.info.profile).follow_run(session, plan, run);
+    // A kept plan can start without a wake to refresh the open session's chips.
+    if let Some((saved, ())) = updated(s, session, saved)
+        && (saved.follow.paused || saved.archived_ms.is_some())
+    {
+        s.send(json!({ "type": "develop", "session": session }));
+    }
 }
 
 /// Session `session` follows issue `number` of `repo`, which it filed.
 pub(super) fn follow_issue(s: &Shared, session: &str, repo: &str, number: u64) {
-    update(s, session, |session| {
-        session.follow.follow_issue(repo, number)
-    });
+    update(s, session, |session| session.filed_issue(repo, number));
 }
 
 /// Session `session`'s lead asked to draft a plan (`draft`): the session keeps it until it
@@ -301,7 +318,7 @@ pub(in crate::ui) fn follow_resumed(
 ) {
     let sessions = index(s, |index| index.of_run(earlier));
     for id in &sessions {
-        update(s, id, |session| session.follow.follow_run(plan, run));
+        follow_run(s, id, plan, run);
     }
     if let Some(why) = automatic {
         let text = format!(
@@ -956,16 +973,21 @@ pub(super) fn restored(s: &AppState, session: &Session) {
 }
 
 /// What the page shows of a session's follow-through: whether it is paused, how many plans
-/// and issues it follows, how many events wait and when they wake its lead (`held`: later
+/// and issues it made, how many events wait and when they wake its lead (`held`: later
 /// than they are due, for the hourly limit).
-pub(super) fn view(session: &Session) -> Value {
+pub(super) fn view(session: &Session, made: &[develop::Made]) -> Value {
     let follow = &session.follow;
-    let plans: BTreeSet<u64> = follow.runs.iter().map(|run| run.plan).collect();
+    // A run may also be tracked on an existing issue. It still wakes the lead, but
+    // doesn't count as an issue the session filed.
+    let plans = made
+        .iter()
+        .filter(|item| matches!(item, develop::Made::Plan { .. }))
+        .count();
     let wake_ms = follow.wake_at();
     json!({
         "paused": follow.paused,
-        "plans": plans.len(),
-        "issues": follow.issues.len(),
+        "plans": plans,
+        "issues": made.len() - plans,
         "pending": follow.pending.len() + follow.left_out as usize,
         "wake_ms": wake_ms,
         "held": wake_ms.is_some_and(|at| follow.due_ms.is_some_and(|due| at > due)),
