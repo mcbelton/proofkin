@@ -247,6 +247,127 @@ mod tests {
         assert_eq!(shown["approval"]["arguments"], json!({ "plan": "y" }));
     }
 
+    #[tokio::test]
+    async fn every_page_has_what_the_session_made_even_before_a_message_is_opened() {
+        use crate::ui::pages::http_get;
+
+        let f = super::super::tests::fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let store = Sessions::of(&s.info.profile);
+        let call = |name: &str, result: Value| ToolCall {
+            name: name.to_owned(),
+            arguments: json!({}),
+            result: result.to_string(),
+            error: false,
+        };
+        store
+            .update(&id, |session| {
+                let run = call("run_plan", json!({ "plan": 3569, "run": "first" }));
+                session
+                    .messages
+                    .push(Message::decided("a", "Ran it.", Some(run), 1));
+                for i in 1..=10 {
+                    session.ask("How is it going?", i * 2)?;
+                    session.answer(Message::answer("Running.", None, vec![], i * 2 + 1));
+                }
+                let filed = call(
+                    "file_issue",
+                    json!({
+                        "done": "filed #3603",
+                        "result": { "repo": "mcbelton/proofkin", "number": 3603, "title": "Fix" }
+                    }),
+                );
+                session.answer(Message::answer("Filed.", None, vec![filed], 22));
+                Ok(())
+            })
+            .unwrap();
+        let made = json!([
+            { "kind": "plan", "plan": 3569 },
+            { "kind": "issue", "repo": "mcbelton/proofkin", "number": 3603 },
+        ]);
+        assert_eq!(json!(store.list().unwrap()[0].made), made);
+        // The first GET of a pre-#3689 file must recover and persist the same list.
+        store
+            .update(&id, |session| {
+                session.made = None;
+                Ok(())
+            })
+            .unwrap();
+        let path = format!("/api/develop/sessions/{id}");
+        let (status, _, first) = http_get(&s, &format!("{path}?limit=20"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(ats(&first), (2..22).rev().collect::<Vec<_>>());
+        assert_eq!(first["messages"][0]["tool_calls"], 1);
+        assert!(first["messages"][0].get("tools").is_none());
+        assert_eq!(first["made"], made);
+        assert_eq!(first["follow"]["plans"], 1);
+        assert_eq!(first["follow"]["issues"], 1);
+        assert_eq!(json!(store.list().unwrap()[0].made), made);
+        let next = first["next"].as_str().unwrap();
+        let (_, _, older) = http_get(&s, &format!("{path}?limit=20&cursor={next}"), None).await;
+        assert_eq!(ats(&older), [1, 0]);
+        assert_eq!(older["messages"][1]["tool_calls"], 1);
+        assert_eq!(older["made"], made);
+        assert_eq!(http_get(&s, &path, None).await.2["made"], made);
+        f.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_shelf_action_before_the_first_get_recovers_cut_tool_results() {
+        let f = super::super::tests::fixture(false).await;
+        let s = f.shared();
+        let id = f.session().await;
+        let store = Sessions::of(&s.info.profile);
+        let call = |name: &str, result: Value| ToolCall {
+            name: name.to_owned(),
+            arguments: json!({}),
+            result: serde_json::to_string_pretty(&result).unwrap(),
+            error: false,
+        };
+        let long = "x".repeat(develop::MAX_TOOL_RESULT);
+        let run = call(
+            "run_plan",
+            json!({ "plan": 7, "run": "r", "steps": [long] }),
+        );
+        let filed = call(
+            "file_issue",
+            json!({
+                "done": "filed #8",
+                "result": {
+                    "repo": "acme/app", "number": 8, "url": "https://github.com/acme/app/issues/8",
+                    "title": "Fix it", "problems": [long]
+                }
+            }),
+        );
+        store
+            .update(&id, |session| {
+                session
+                    .messages
+                    .push(Message::decided("a", "Ran.", Some(run), 1));
+                session.answer(Message::answer("Filed.", None, vec![filed], 2));
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(&id, |session| {
+                session.made = None;
+                Ok(())
+            })
+            .unwrap();
+        let pinned = store.pin(&id, true).unwrap().unwrap();
+        let shown = view(&s, &pinned);
+        let made = json!([
+            { "kind": "plan", "plan": 7 },
+            { "kind": "issue", "repo": "acme/app", "number": 8 },
+        ]);
+        assert_eq!(shown["made"], made);
+        assert_eq!(shown["follow"]["plans"], 1);
+        assert_eq!(shown["follow"]["issues"], 1);
+        assert_eq!(json!(store.get(&id).unwrap().unwrap().made), made);
+        f.agent.shutdown().await;
+    }
+
     /// #3182: `GET /api/develop/sessions/{id}` without `limit`, `cursor` or `q` answers the
     /// whole session as before; with them, a page of summaries; and a message's own read
     /// answers it whole, as the whole session has it, or 404.

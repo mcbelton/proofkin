@@ -227,6 +227,7 @@ mod tests {
             updated_ms: 1,
             mode: Mode::AskFirst,
             messages,
+            made: Some(Vec::new()),
             follow: FollowThrough::default(),
             named_by: NamedBy::Message,
             pinned: false,
