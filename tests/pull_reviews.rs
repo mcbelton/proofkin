@@ -1263,6 +1263,10 @@ impl Fixture {
     }
 
     fn delegate(&self) -> Run {
+        self.send(self.pull_task())
+    }
+
+    fn pull_task(&self) -> LlmTask {
         let mut task = LlmTask::new(Provider::Copilot, "Open the pull request").in_share("app");
         task.pull_request = Some(Box::new(PullRequestAsk {
             branch: BRANCH.into(),
@@ -1286,7 +1290,7 @@ impl Fixture {
             supersedes: Vec::new(),
             lessons: None,
         }));
-        self.send(task)
+        task
     }
 
     /// Sends pull request step `task` to the worker, and follows it to its end.
@@ -11728,7 +11732,8 @@ fn an_open_flaky_issues_only_failure_is_rerun_once_without_spending_a_round() {
             assert!(progress.iter().all(|p| p.pull_round.is_none()));
             assert!(progress.iter().any(|p| {
                 p.text.contains("review rounds 0 of 3, CI fixes 0 of 2")
-                    && p.last_round.as_deref().is_some_and(|note| {
+                    && p.last_round.is_none()
+                    && p.rerun.as_deref().is_some_and(|note| {
                         note.contains("re-ran `test`")
                             && note.contains("only on a known flake")
                             && note.contains("`agents::reconnects` (#3604)")
@@ -11786,7 +11791,10 @@ fn a_known_flake_failing_again_starts_the_first_ci_fix_with_the_new_log() {
                 .as_str()
                 .unwrap()
                 .replace("CI log line 100", "TEST FAILED agents::reconnects (again)");
-            f.state["jobLog"] = json!("test reconnects ... FAILED\nTEST FAILED ui::closes");
+            f.state["jobLog"] = json!(
+                "Running tests/agents.rs (target/debug/deps/agents-1)\n\
+                 test reconnects ... FAILED\nTEST FAILED ui::closes"
+            );
             f.state["rerun"] = json!({"checks": checks, "failedJob": "714", "jobLog": again});
             let run = f.start();
             wait_for("the CI fix after the re-run", || {
@@ -11805,7 +11813,7 @@ fn a_known_flake_failing_again_starts_the_first_ci_fix_with_the_new_log() {
             assert!(
                 progress
                     .iter()
-                    .any(|p| p.last_round.as_deref().is_some_and(|note| {
+                    .any(|p| p.rerun.as_deref().is_some_and(|note| {
                         note.contains("re-ran `test`")
                             && note.contains("`agents::reconnects` (#3604)")
                             && note.contains("`ui::closes` (.proofkin/plan-conventions.md)")
@@ -11853,6 +11861,227 @@ fn a_mixed_failure_skips_the_rerun_and_tells_the_fix_to_leave_known_flakes_alone
             assert!(rules.contains("`ui::closes` (.proofkin/plan-conventions.md)"));
             assert!(!rules.contains("`ui::opens`"));
             assert!(log.contains("TEST FAILED ui::new_failure"));
+            f.shutdown().await;
+        },
+    );
+}
+
+impl Fixture {
+    /// The `test` check failed only on known flake `agents::reconnects`; its re-run passes.
+    fn fail_on_a_flake(&mut self) {
+        self.fail_ci_named("test");
+        self.state["flaky"] = json!([flaky_issue("agents::reconnects")]);
+        self.state["jobLog"] = json!(
+            self.state["jobLog"]
+                .as_str()
+                .unwrap()
+                .replace("CI log line 100", "TEST FAILED agents::reconnects")
+        );
+        self.state["rerun"] = json!({
+            "checks": [{
+                "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+                "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+            }],
+            "ciRollup": "SUCCESS",
+            "mergeStateStatus": "CLEAN",
+        });
+    }
+
+    /// The known flake was re-run once and passed, which took no model and no round.
+    async fn passes_its_free_rerun(&self) {
+        wait_for("the passing re-run", || !self.ready_comments().is_empty()).await;
+        assert_eq!(self.calls("RerunFailedJobs").len(), 1);
+        assert_eq!(self.reviewer.calls.load(Ordering::SeqCst), 0);
+        assert!(self.ci_comments().is_empty());
+    }
+}
+
+/// The re-run needs no model, so it doesn't wait for a slot, and while its run goes on, or
+/// someone else starts it again first, each look reads only that run.
+#[test]
+fn a_flakes_rerun_waits_for_its_run_without_a_slot_or_another_read_of_its_log() {
+    with_fake_gh(
+        "a_flakes_rerun_waits_for_its_run_without_a_slot_or_another_read_of_its_log",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            let held = f.hold_slots().await;
+            f.fail_on_a_flake();
+            f.state["runStatus"] = json!("in_progress");
+            f.state["rerunRefusals"] = json!(1);
+            f.save();
+            let (_, card) = f.says_after(0, "before re-running `test`").await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            f.wait_polls(3).await;
+            assert!(f.calls("RunAttempt").len() > 1);
+            assert!(f.calls("RerunRefused").is_empty());
+
+            f.state["runStatus"] = json!("completed");
+            f.save();
+            f.passes_its_free_rerun().await;
+            assert_eq!(f.calls("RerunRefused").len(), 1);
+            assert_eq!(f.calls("FailedJobLog").len(), 1);
+            drop(held);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_flakes_rerun_needs_a_person_while_its_run_waits_for_a_deployment_approval() {
+    with_fake_gh(
+        "a_flakes_rerun_needs_a_person_while_its_run_waits_for_a_deployment_approval",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            f.state["runStatus"] = json!("waiting");
+            let run = f.start();
+            let (_, card) = f.says_after(0, "approve or reject the deployment").await;
+            assert_eq!(card.waiting, Some(Waiting::Person));
+            f.wait_polls(2).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+
+            f.state["runStatus"] = json!("completed");
+            f.save();
+            f.passes_its_free_rerun().await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_flake_gets_its_free_rerun_once_the_ci_fixes_are_used_up() {
+    with_fake_gh(
+        "a_flake_gets_its_free_rerun_once_the_ci_fixes_are_used_up",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            let fixed = [f.reviewer.initial.as_str(), NOT_ON_BRANCH].map(|head| {
+                json!({
+                    "author": {"login": "Worker", "__typename": "User"},
+                    "body": format!("Fixed CI: `test`.\n\n<!-- proofkin-ci-round: {head} -->"),
+                })
+            });
+            f.state["conversation"] = json!(fixed);
+            f.state["ownJobLogs"] = json!([null, "TEST FAILED agents::reconnects"]);
+            let run = f.start();
+            f.passes_its_free_rerun().await;
+            let progress = f.finish(run, true).await;
+            assert_eq!(f.calls("OwnJobLog").len(), 2);
+            assert!(
+                progress
+                    .iter()
+                    .any(|p| p.rerun.is_some() && p.text.contains("CI fixes 2 of 2")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_open_flaky_issue_still_counts_when_the_plan_conventions_cant_be_read() {
+    with_fake_gh(
+        "an_open_flaky_issue_still_counts_when_the_plan_conventions_cant_be_read",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            fs::create_dir_all(f.clone.join(".proofkin").join("plan-conventions.md")).unwrap();
+            let run = f.start();
+            f.passes_its_free_rerun().await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A pull request that fixes a flaky test must not have its failure taken for the flake.
+#[test]
+fn a_flake_whose_issue_the_pull_request_closes_gets_a_ci_fix() {
+    with_fake_gh(
+        "a_flake_whose_issue_the_pull_request_closes_gets_a_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            f.state["state"] = json!("OPEN");
+            f.save();
+            let mut task = f.pull_task();
+            task.issues = vec!["acme/app#3604".into()];
+            let run = f.send(task);
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            assert!(!prompt.contains("Leave these known flaky tests alone"));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// GitHub gives a run's failed job's log while its other jobs go on. On a second attempt no
+/// re-run is left to wait for.
+#[test]
+fn a_flake_someone_else_reran_gets_its_ci_fix_while_its_run_goes_on() {
+    with_fake_gh(
+        "a_flake_someone_else_reran_gets_its_ci_fix_while_its_run_goes_on",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            f.state["runAttempt"] = json!(2);
+            f.state["runStatus"] = json!("in_progress");
+            let run = f.start();
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert_eq!(f.calls("RunAttempt").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn after_a_restart_a_ci_fix_still_leaves_the_flakes_its_rerun_saved_alone() {
+    with_fake_gh(
+        "after_a_restart_a_ci_fix_still_leaves_the_flakes_its_rerun_saved_alone",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_on_a_flake();
+            let failed = f.state["checks"].clone();
+            let mut running = failed.clone();
+            running[0]["status"] = json!("IN_PROGRESS");
+            running[0]["conclusion"] = Value::Null;
+            f.state["rerun"] = json!({"checks": running});
+            let run = f.start();
+            f.says_after(0, "re-ran `test`").await;
+            f.finish(run, false).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+
+            // The re-run fails on another test, and no longer on the flake.
+            let mut again = failed;
+            let url = again[0]["detailsUrl"]
+                .as_str()
+                .unwrap()
+                .replace("713", "714");
+            again[0]["detailsUrl"] = json!(url);
+            let log = f.state["jobLog"]
+                .as_str()
+                .unwrap()
+                .replace("agents::reconnects", "ui::new_failure");
+            f.state["rerun"] = json!({"checks": again, "failedJob": "714", "jobLog": log});
+            let run = f.start();
+            wait_for("the CI fix after the restart", || {
+                !f.ci_comments().is_empty()
+            })
+            .await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            let prompt = f.reviewer.ci_prompts.lock().unwrap()[0].clone();
+            assert!(prompt.contains("Leave these known flaky tests alone"));
+            assert!(prompt.contains("`agents::reconnects` (#3604)"));
+            assert!(f.ci_comments()[0].contains("its re-run failed too"));
             f.shutdown().await;
         },
     );

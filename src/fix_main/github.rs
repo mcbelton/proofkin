@@ -513,7 +513,7 @@ fn comment_of(v: &Value) -> Option<Comment> {
 /// Whether `said`, GitHub's refusal of a re-run as the GitHub CLI reports it, is because the
 /// run is running already: HTTP 403 with "This workflow is already running". Another 403, or
 /// another status, is a refusal of its own.
-fn already_running(said: &str) -> bool {
+pub(crate) fn already_running(said: &str) -> bool {
     said.contains("(HTTP 403)") && said.to_ascii_lowercase().contains("already running")
 }
 

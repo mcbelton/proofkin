@@ -733,13 +733,23 @@ if (runsMatch) {
     assert.equal(head(), state.checkHead);
     if (runsMatch[3]) {
       assert.equal(method, "POST");
+      // Someone else re-ran it first: GitHub refuses the first `rerunRefusals` tries (#3617).
+      const refused = prior.filter((call) => call.op === "RerunRefused").length;
+      if (refused < (state.rerunRefusals ?? 0)) {
+        record({ op: "RerunRefused", variables: { id: 42 } });
+        fs.writeSync(2, "gh: This workflow is already running (HTTP 403)");
+        process.exit(1);
+      }
       record({ op: "RerunFailedJobs", variables: { id: 42, head: head() } });
       console.log("{}");
     } else {
       // The step's agent also reads it for its workflow's timeout while it goes on (#2968).
+      // `runStatus` is its status and `runAttempt` its attempt, if someone else re-ran it.
       assert.equal(method, "GET");
-      record({ op: "RunAttempt", variables: { id: 42, attempt: reruns + 1 } });
-      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed",
+      const attempt = state.runAttempt ?? reruns + 1;
+      record({ op: "RunAttempt", variables: { id: 42, attempt } });
+      console.log(JSON.stringify({ id: 42, run_attempt: attempt,
+        status: state.runStatus ?? "completed",
         path: ".github/workflows/ci.yml", head_sha: head() }));
     }
     process.exit(0);

@@ -101,6 +101,7 @@ pub mod revert;
 mod takers;
 mod wakes;
 
+pub(crate) use github::already_running;
 use github::{Github, OpenIssue, Rerun, Run};
 use recovered::{MainNow, recovered_answer};
 use takers::Claim;
@@ -530,14 +531,20 @@ pub(crate) fn test_id(id: &str) -> bool {
 
 /// Read the triage from GitHub, even when another agent took the issue. Only a
 /// report of a run here, from a workflow or a writer, can name tests to leave alone.
+/// A pull request that `closes` an issue is there to change its tests.
 pub(crate) async fn flaky_tests(
     creds: &crate::github::GithubCredentials,
     repo: &str,
+    closes: &[String],
 ) -> Result<BTreeMap<u64, Vec<String>>> {
     let gh = Github::new(creds.clone());
     let mut tests = BTreeMap::new();
     for issue in gh.open_with(repo, FLAKY).await? {
-        if run_of_repo_named(&issue.body, repo).is_some()
+        let closed = closes
+            .iter()
+            .any(|reference| hold::names(reference, repo, issue.number));
+        if !closed
+            && run_of_repo_named(&issue.body, repo).is_some()
             && let Some((_, list)) = issue.body.split_once("Failing tests:")
             && (issue.bot || gh.can_push(repo, &issue.author).await?)
         {

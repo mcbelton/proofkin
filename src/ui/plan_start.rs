@@ -137,6 +137,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            t.rerun = None;
             // One that ended, tried again now (#2962), no longer shows its end.
             t.finished_ms = None;
             t.output = None;
@@ -186,6 +187,13 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
                 .and_then(|progress| progress.last_round.clone())
             {
                 t.last_round = Some(round);
+                t.rerun = None;
+            }
+            if let Some(rerun) = progress
+                .as_ref()
+                .and_then(|progress| progress.rerun.clone())
+            {
+                t.rerun = Some(rerun);
             }
             let mut progress = progress.clone();
             // Notes between polls don't repeat what it needs approved: its card keeps it.
@@ -216,6 +224,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            t.rerun = None;
             t.model = model.clone();
             t.note = note.clone();
             t.evidence = evidence
@@ -249,6 +258,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            t.rerun = None;
             t.model = model.clone();
             t.note = note.clone();
             t.evidence = evidence
@@ -263,6 +273,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            t.rerun = None;
         }
         StepState::Cancelled { peer, by, why } => {
             t.status = "cancelled";
@@ -274,6 +285,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            t.rerun = None;
             t.evidence = None;
             t.team = None;
             t.preview = None;
@@ -401,6 +413,7 @@ pub(super) fn step_view(
         progress: None,
         waiting_since_ms: None,
         last_round: None,
+        rerun: None,
         redo: None,
         approval_wait: None,
         team: None,

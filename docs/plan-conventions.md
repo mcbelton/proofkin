@@ -500,7 +500,8 @@ requests without the labels: the step's card says so when the boss sends it to o
 `flaky: pull_reviews::a_test, ui::another_test` names tests of the repository that are known
 to be flaky (#3617), for the repository's pull requests. The agent already knows the tests
 named in the open `flaky` issues of [Fix main first](fix-main-first.md#known-flakes-in-pull-request-steps);
-this line adds more. A test is a **known flake** if either names it.
+this line adds more. A test is a **known flake** if either names it. If the conventions can't
+be read, the issues alone count.
 
 When known flakes explain every failure, the pull request step re-runs the workflow's failed
 jobs once, before any CI-fix round and without spending one. Its card names the tests and

@@ -164,15 +164,6 @@ const openRounds = new Set();
  * status line says what the step waits for now. Its words are partly the model's, so
  * nothing in them is linked but web links, whose host shows (text from outside, #2624). */
 function lastRoundNode(t) {
-  // A known-flake re-run shares the last report slot but spent no round. Keep its
-  // sources visible once the progress line has moved on.
-  if (t.last_round.startsWith("re-ran `")) {
-    const rerun = flakeRerunText(t.last_round);
-    if (rerun !== t.last_round) {
-      return t.progress?.text?.includes(t.last_round) ? null
-        : el("p", { class: "task-progress", text: rerun });
-    }
-  }
   const details = el("details", { class: "task-round", open: openRounds.has(t.id) || undefined },
     el("summary", { text: "Last maintenance round" }),
     el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Last maintenance round of step ${t.step}` },
@@ -1761,9 +1752,10 @@ function appendTaskActivity(node, t, log = true) {
   if (modelSkips.length) {
     node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
   }
-  if (t.status === "running" && t.last_round) {
-    const report = lastRoundNode(t);
-    if (report) node.append(report);
+  if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
+  // The jobs re-run since, and why, once the progress line has moved on from saying so.
+  if (t.status === "running" && t.rerun && !t.progress?.text?.includes(t.rerun)) {
+    node.append(el("p", { class: "task-progress", text: flakeRerunText(t.rerun) }));
   }
   // Checks run on demand: their output as it comes, its latest part, scrolled to the end.
   if (t.status === "running" && t.progress?.output) {

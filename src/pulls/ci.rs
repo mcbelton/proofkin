@@ -33,7 +33,7 @@ mod waiting;
 pub(crate) use artifacts::{named_zip, zip_text};
 pub(crate) use comments::CiComments;
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
-pub(crate) use flakes::KnownFlakes;
+pub(crate) use flakes::{FlakeRerun, FlakeReruns, KnownFlakes, SavedFlakes};
 
 const CHECKS: &str = "(
     $owner: String!, $name: String!, $number: Int!, $after: String
@@ -107,7 +107,7 @@ pub(crate) fn check_run_conclusion(check: &Value) -> Option<String> {
 
 /// One failed check to fix, with a job ID only for a trusted Actions check, and a build ID
 /// only for an Azure Pipelines build validation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FailedCheck {
     pub(crate) name: String,
     /// The failed job's run and job IDs.
@@ -836,12 +836,15 @@ pub(crate) struct CiRerun {
     /// The failed job's run and job IDs: its re-run is another job.
     job: Option<(NonZeroU64, NonZeroU64)>,
     why: String,
+    /// It failed only on known flakes, not for GitHub's reasons.
+    flake: bool,
 }
 
 pub(crate) enum Rerun {
     Started,
     AlreadyTried,
-    Waiting,
+    /// Its run hasn't completed, and has this status (`in_progress`, `waiting`…).
+    Waiting(String),
 }
 
 impl CiRerun {
@@ -1651,7 +1654,19 @@ impl FailedCheck {
     }
 
     pub(crate) fn reran(&self, why: String) -> (String, CiRerun) {
-        (self.name.clone(), CiRerun { job: self.job, why })
+        let rerun = CiRerun {
+            job: self.job,
+            why,
+            flake: false,
+        };
+        (self.name.clone(), rerun)
+    }
+
+    /// The failed job's own log, tried once: a head no CI fix is left for doesn't wait for it.
+    async fn own_log(&self, repo: &Repo, creds: &GithubCredentials) -> Option<CiLog> {
+        let (_, job) = self.job?;
+        let log = own_job_log(creds, &repo.slug, &job.to_string()).await?;
+        Some(CiLog::read(&log, "the failed job's own log", 1))
     }
 
     /// GitHub can only re-run failed jobs once their workflow has finished. Check the
@@ -1667,20 +1682,25 @@ impl FailedCheck {
         let attempt = run["run_attempt"]
             .as_u64()
             .context("GitHub didn't say which attempt the failed job's run is")?;
+        // A run re-run before gets no other re-run, whether or not it completed.
+        if attempt > 1 {
+            return Ok(Rerun::AlreadyTried);
+        }
         let status = run["status"]
             .as_str()
             .context("GitHub didn't say whether the failed job's run completed")?;
         if status != "completed" {
-            return Ok(Rerun::Waiting);
-        }
-        if attempt > 1 {
-            return Ok(Rerun::AlreadyTried);
+            return Ok(Rerun::Waiting(status.to_owned()));
         }
         let rerun_path = format!("{run_path}/rerun-failed-jobs");
-        retry_transient(Repeat::IfUnsent, || api.rest("POST", &rerun_path, None))
-            .await
-            .context("re-running the failed jobs")?;
-        Ok(Rerun::Started)
+        match retry_transient(Repeat::IfUnsent, || api.rest("POST", &rerun_path, None)).await {
+            Ok(_) => Ok(Rerun::Started),
+            // Someone re-ran it since the read above.
+            Err(error) if crate::fix_main::already_running(&format!("{error:#}")) => {
+                Ok(Rerun::Waiting("in_progress".to_owned()))
+            }
+            Err(error) => Err(error.context("re-running the failed jobs")),
+        }
     }
 
     /// Whether GitHub still reports the failed job `rerun` re-ran, not its re-run.
@@ -2056,14 +2076,42 @@ fn has_failed_test(failures: &[(FailedCheck, CiLog)]) -> bool {
     })
 }
 
+/// The target cargo test says it runs next, as evidence ids name it: `Some(None)` for one
+/// they don't name, such as an example.
+fn harness_target(line: &str) -> Option<Option<String>> {
+    if line.starts_with("Doc-tests ") {
+        return Some(None);
+    }
+    let running = line.strip_prefix("Running ")?;
+    let (unit, path) = match running.strip_prefix("unittests ") {
+        Some(path) => (true, path),
+        None => (false, running),
+    };
+    let path = path.split_whitespace().next()?.replace('\\', "/");
+    let file = path.strip_suffix(".rs")?;
+    if unit {
+        let lib = file == "lib" || file.ends_with("/lib");
+        return Some(Some(if lib { "lib" } else { "bin" }.to_owned()));
+    }
+    let test = file
+        .strip_prefix("tests/")
+        .or_else(|| file.rsplit_once("/tests/").map(|(_, test)| test));
+    Some(test.map(|test| test.strip_suffix("/main").unwrap_or(test).to_owned()))
+}
+
 /// Visit every named failure, even after an unknown one, so a mixed log can still
-/// tell the model what to leave alone. True only if names account for the whole log.
-fn named_failures(log: &str, mut visit: impl FnMut(String, bool)) -> bool {
+/// tell the model what to leave alone: its name, whether that includes its target, and the
+/// target cargo said it ran before it. True only if names account for the whole log.
+fn named_failures(log: &str, mut visit: impl FnMut(String, bool, Option<&str>)) -> bool {
     let mut named = false;
     let mut unknown = false;
+    let mut target = None;
     let mut tap = TapFailures::default();
     for line in log.lines() {
         let text = excerpt::own_text(line);
+        if let Some(next) = harness_target(&text) {
+            target = next;
+        }
         let failed = failed_test(&text);
         tap.read(line, &text, failed.is_some());
         let Some((name, qualified)) = failed else {
@@ -2075,9 +2123,23 @@ fn named_failures(log: &str, mut visit: impl FnMut(String, bool)) -> bool {
             continue;
         }
         named = true;
-        visit(name, qualified);
+        visit(name, qualified, target.as_deref());
     }
     named && !unknown && tap.unnamed.is_empty()
+}
+
+/// `log` without the lines that name `tests` as failed.
+fn without_failures<'a>(log: &'a str, tests: &BTreeSet<String>) -> std::borrow::Cow<'a, str> {
+    if tests.is_empty() {
+        return log.into();
+    }
+    log.lines()
+        .filter(|line| {
+            !failed_test(&excerpt::own_text(line)).is_some_and(|(name, _)| tests.contains(&name))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2150,7 +2212,7 @@ impl MainFailures {
             return result;
         }
         for log in logs {
-            result.unknown |= !named_failures(log.unwrap_or_default(), |name, qualified| {
+            result.unknown |= !named_failures(log.unwrap_or_default(), |name, qualified, _| {
                 let mut matched = false;
                 for (source, tests) in open {
                     if tests
@@ -2234,17 +2296,7 @@ impl MainFailures {
     /// Only the pull request's failures select tests to run and to recommend to the model.
     /// The original diagnostic log, including main's failures, stays intact.
     pub(crate) fn for_fix<'a>(&self, log: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.left.is_empty() {
-            return log.into();
-        }
-        log.lines()
-            .filter(|line| {
-                !failed_test(&excerpt::own_text(line))
-                    .is_some_and(|(name, _)| self.left.contains(&name))
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into()
+        without_failures(log, &self.left)
     }
 
     fn guidance(&self) -> String {

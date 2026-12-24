@@ -47,6 +47,8 @@ pub struct ReviewThreads {
     /// The re-runs of cancelled checks' jobs the step saved in its comments, oldest first
     /// (#1717).
     reruns: Vec<super::reruns::Saved>,
+    /// The re-runs of jobs that failed only on known flakes, saved in its comments too (#3617).
+    flakes: Vec<super::ci::SavedFlakes>,
     /// The GitHub account the threads were read with: the step's own.
     viewer: String,
     /// Every unresolved thread, whoever wrote it, as a conversation the base branch's rules
@@ -820,6 +822,9 @@ pub(super) async fn read_threads(
                 if let Some(saved) = super::reruns::Saved::from_comment(&comment.body) {
                     reviews.reruns.push(saved);
                 }
+                if let Some(saved) = super::ci::SavedFlakes::from_comment(&comment.body) {
+                    reviews.flakes.push(saved);
+                }
             }
             cursor = comments.page_info.next(cursor.as_deref())?;
             if cursor.is_none() {
@@ -1086,6 +1091,8 @@ pub(crate) struct MaintenanceRounds {
     ci_asked: HashSet<String>,
     /// Jobs re-run for GitHub's reasons or known flakes, once per head and job name.
     ci_reruns: HashMap<(String, String), super::ci::CiRerun>,
+    /// Each head's known flakes and their free re-run.
+    pub(crate) flakes: HashMap<String, super::ci::FlakeReruns>,
     /// The jobs of cancelled checks that no other run replaced, re-run once by the step and
     /// again by a person's Retry (#1717): restored from the step's comments after a restart.
     pub(crate) cancelled: super::reruns::CancelledReruns,
@@ -1129,6 +1136,17 @@ impl MaintenanceRounds {
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ready.extend(snapshot.ready.iter().cloned());
         self.cancelled.restore(&snapshot.reruns);
+        for saved in &snapshot.flakes {
+            self.flakes
+                .entry(saved.head.clone())
+                .or_default()
+                .restore(saved);
+            for (job, rerun) in saved.jobs() {
+                self.ci_reruns
+                    .entry((saved.head.clone(), job))
+                    .or_insert(rerun);
+            }
+        }
         self.loaded = true;
     }
 

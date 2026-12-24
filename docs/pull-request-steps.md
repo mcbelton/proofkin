@@ -826,17 +826,25 @@ ship after ok pr @alice:shop
 - <a id="known-flakes"></a>**Known flakes** (#3617). Before a CI fix, if known flaky
   tests account for every failure in the GitHub Actions logs, the step waits for the
   workflow to finish and re-runs its failed jobs once, without a model or a round.
-  It doesn't re-run a workflow already tried again. The worker reports, for example,
+  It doesn't re-run a workflow already tried again: its CI fix starts at once. The re-run
+  waits for no free slot, and a head gets it even once its CI fixes are used up. If the
+  workflow waits for a person to approve a deployment, or outlasts its timeout by 10
+  minutes, the card says the step needs a person, and it still re-runs the jobs once the
+  workflow completes. The worker reports, for example,
   ``re-ran `test`: it failed only on a known flake: `ui::opens` (#41)``. The card says
-  ``re-ran `test` once without using a CI fix: it failed only on a known flake: `ui::opens` (#41)``.
+  ``re-ran `test` once without using a CI fix: it failed only on a known flake: `ui::opens` (#41)``,
+  beside the last round's report. A comment on the pull request says so too and saves the
+  flakes, so after a restart a CI fix on that head still leaves them alone.
   Sources are the *Failing tests* lists on [Fix main first's open `flaky` issues](fix-main-first.md#known-flakes-in-pull-request-steps)
   and the repository's [plan conventions](plan-conventions.md#known-flaky-tests),
   for example `flaky: agents::reconnects, ui::opens`. Closing the issue or removing a
-  test from the line removes that source.
-  If another test fails, a check has no named test failure, or the re-run fails,
-  the usual CI fix uses the latest logs. Its prompt names the known flakes seen on
-  this head and tells the model not to change, skip or delete them, add retries or
-  raise their timeouts.
+  test from the line removes that source, and an issue the pull request closes is none.
+  `cargo test` names a test without its target, so the step takes the target from the
+  log's `Running tests/agents.rs` line: `reconnects` in another target is another test.
+  If another test fails, a check has no named test failure, GitHub gives no log of the
+  job, or the re-run fails, the usual CI fix uses the latest logs. Its prompt names the
+  known flakes seen on this head and tells the model not to change, skip or delete them,
+  add retries or raise their timeouts, and its `failing-tests` check leaves them out.
 - **The model a round runs on** (#2269). A CI fix or review round picks its model and
   reasoning effort by what it is about, among the models the folder's agent offers: a fix of
   the claims alone, where only CI's claims gate failed, runs on the smallest capable model at
