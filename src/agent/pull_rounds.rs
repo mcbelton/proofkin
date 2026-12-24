@@ -3911,6 +3911,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             Some(rules) => format!("{guidance} {rules}"),
             None => guidance,
         };
+        // Said before the external content of the round's prompt, which nothing of ours follows.
+        let docs_only = crate::evidence::DOCS_ONLY_GUIDANCE;
+        let guidance = format!("{guidance}\n{docs_only}");
         let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
@@ -3923,6 +3926,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(note) = &merge_note {
                     ask += &format!(" {note}");
                 }
+                ask += &format!("\n\n{docs_only}");
                 let prompt = crate::evidence::merge_prompt(&ask, &named);
                 (
                     prompt,
@@ -3987,7 +3991,6 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 "review changes",
             ),
         };
-        let asked = format!("{asked}\n\n{}", crate::evidence::DOCS_ONLY_GUIDANCE);
         let attempts = 2;
         let mut asked_checks: Vec<String> =
             checks.iter().map(|(name, _)| (*name).clone()).collect();
