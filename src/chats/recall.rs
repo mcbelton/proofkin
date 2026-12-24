@@ -28,11 +28,12 @@
 //!   passes each call back to this agent to answer (see
 //!   [`crate::agent::Agent::send_recalling_question`]).
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use anyhow::Result;
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -91,22 +92,60 @@ pub struct Query {
     cites: Vec<String>,
 }
 
+/// Where the destinations of `text`'s inline Markdown links and images are, from the `](` that
+/// ends the label through the closing `)`, in order. Code spans and blocks have no links.
+fn link_destinations(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    // Each open link: whether it is inline, and where its label's content ends so far.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        if matches!(event, Event::End(TagEnd::Link | TagEnd::Image))
+            && let Some((true, label_end)) = open.pop()
+            && let Some(at) = text[label_end..range.end].find("](")
+        {
+            found.push(label_end + at..range.end);
+        }
+        if let Some((_, label_end)) = open.last_mut() {
+            *label_end = range.end;
+        }
+        if let Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) = event {
+            open.push((link_type == LinkType::Inline, range.start));
+        }
+    }
+    found
+}
+
 /// Keep link labels, not destinations. Also drop bare URLs, including their queries and fragments.
-fn without_urls(text: &str) -> Cow<'_, str> {
+fn without_urls(text: &str) -> String {
+    part_without_urls(text, 0..text.len(), &link_destinations(text))
+}
+
+/// [`without_urls`] of `text[part]`, given the whole text's [`link_destinations`]: one may
+/// span lines.
+fn part_without_urls(text: &str, part: Range<usize>, destinations: &[Range<usize>]) -> String {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            // Markdown destinations can be angle-bracketed and followed by a title.
-            r"(?i)(\])\([ \t]*(?:<[^<>\r\n]*>|(?:[^\s()]|\([^\s()]*\))+)",
-            r#"(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^\r\n)]*\)))?[ \t]*\)"#,
             // Markdown emphasis can put an underscore just before the scheme. Require
-            // a path or query on a bare host so filenames like main.rs stay searchable.
-            r"|(?:(?:\b|_)(?:[a-z][a-z0-9+.-]*://|mailto:|www\.",
-            r"|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?[/?])|//[\w-]+\.)",
-            r#"[^\s<>"]+"#,
+            // a path or query on a bare host so filenames like main.rs stay searchable,
+            // even before a question mark.
+            r#"(?i)(?:(?:\b|_)(?:[a-z][a-z0-9+.-]*://|mailto:|www\.)|//[\w-]+\.)[^\s<>"]+"#,
+            r"|(?:\b|_)(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?",
+            r#"(?:/[^\s<>"]*|\?[^\s<>"]+)"#,
         ))
         .expect("valid URL pattern")
     });
-    URL.replace_all(text, "$1 ")
+    let mut kept = String::with_capacity(part.len());
+    let mut at = part.start;
+    for destination in destinations {
+        let (start, end) = (destination.start.max(at), destination.end.min(part.end));
+        if start < end {
+            kept.push_str(&text[at..start]);
+            kept.push(' ');
+            at = end;
+        }
+    }
+    kept.push_str(&text[at..part.end]);
+    URL.replace_all(&kept, " ").into_owned()
 }
 
 /// Search copies only: recall and the peer lookup give the owner's words first choice of
@@ -114,13 +153,17 @@ fn without_urls(text: &str) -> Cow<'_, str> {
 pub(crate) fn question_parts(question: &str) -> (String, String) {
     let mut typed = String::new();
     let mut quoted = String::new();
+    let destinations = link_destinations(question);
+    let mut at = 0;
     for line in question.split_inclusive('\n') {
+        let range = at..at + line.len();
+        at = range.end;
         let part = if line.trim_start().starts_with('>') {
             &mut quoted
         } else {
             &mut typed
         };
-        part.push_str(&without_urls(line));
+        part.push_str(&part_without_urls(question, range, &destinations));
     }
     (typed, quoted)
 }
@@ -780,6 +823,59 @@ mod tests {
         let search = query(plain, &Seen::default(), None);
         assert_eq!(search.meaning, plain);
         assert_eq!(search.text, "review src main rs check version 1 2 3");
+    }
+
+    #[test]
+    fn only_real_links_lose_their_destinations_even_across_lines_or_at_a_root_slash() {
+        let cases: [(&str, &[&str], &[&str]); 8] = [
+            // Code isn't a link.
+            (
+                "Explain `handlers[index](payload)`",
+                &["explain", "handlers", "index", "payload"],
+                &[],
+            ),
+            (
+                "Explain\n```\nhandlers[index](payload)\n```",
+                &["explain", "handlers", "index", "payload"],
+                &[],
+            ),
+            (
+                "[Run `jobs[next](now)`](../plan)",
+                &["run", "jobs", "next", "now"],
+                &[],
+            ),
+            ("[![Chart](a/b.png) Sales](../q3)", &["chart", "sales"], &[]),
+            // A destination may be on lines of its own; each line's text stays typed or quoted.
+            (
+                "[Minutes](\n../internal/roadmap.pdf\n) budget",
+                &["minutes", "budget"],
+                &[],
+            ),
+            (
+                "> [Minutes](\r\n> ../internal/roadmap.pdf\r\n> ) budget\r\n\r\nSummarize",
+                &["summarize"],
+                &["minutes", "budget"],
+            ),
+            // A bare host's root is a URL; a file name before a question mark isn't.
+            ("Open outlook.office365.com/", &["open"], &[]),
+            (
+                "Open files.example.com:8080/ or main.rs?",
+                &["open", "or", "main", "rs"],
+                &[],
+            ),
+        ];
+        for (question, typed, quoted) in cases {
+            let parts = question_parts(question);
+            assert_eq!(words(&parts.0), typed, "{question}");
+            assert_eq!(words(&parts.1), quoted, "{question}");
+        }
+        let question = "Read [Minutes](\n../internal/roadmap.pdf\n)";
+        let search = query(question, &Seen::default(), None);
+        assert_eq!(search.text, "read minutes");
+        assert_eq!(
+            crate::chat_context::query_words(question),
+            ["read", "minutes"]
+        );
     }
 
     #[test]
