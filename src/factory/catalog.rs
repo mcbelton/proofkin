@@ -1253,12 +1253,13 @@ mod tests {
         e.agent = "fin-analyst".into();
         e.build = build.into();
         e.worker_id = worker.public().to_string();
+        let finished = now();
         for (i, run) in e.runs.iter_mut().enumerate() {
             run.state = RunState::Done;
             run.passed = !fail;
             run.secs = 10.0;
             run.attempts = 1;
-            run.finished = Some("2026-11-26T10:20:00Z".into());
+            run.finished = Some(finished.clone());
             let output = format!("ok here, run {i}");
             let mut evidence = Evidence::new(
                 EvidenceKind::Task,

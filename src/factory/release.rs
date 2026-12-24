@@ -1782,12 +1782,13 @@ pub(crate) mod tests {
             e.build = build.hash.clone();
             e.thresholds = crate::factory::report::Thresholds::of(&bp);
             e.worker_id = self.worker.public().to_string();
+            let finished = now();
             for (i, run) in e.runs.iter_mut().enumerate() {
                 run.state = RunState::Done;
                 run.passed = !fail;
                 run.secs = 10.0;
                 run.attempts = 1;
-                run.finished = Some("2026-11-24T09:20:00Z".into());
+                run.finished = Some(finished.clone());
                 let output = format!("ok, run {i}");
                 let mut evidence = Evidence::new(
                     EvidenceKind::Task,
