@@ -7315,6 +7315,41 @@ fn a_pull_request_of_a_plan_that_tracks_mains_failing_issue_merges_through_the_h
     );
 }
 
+/// Issue #3851: Fix main first follows this run as the plan of main's failing issue (#3), though
+/// neither its `track:` nor its pull request's Closes names it: the boss merges it through the
+/// hold.
+#[test]
+fn a_pull_request_of_the_plan_followed_for_mains_failing_issue_merges_through_the_hold() {
+    with_fake_gh(
+        "a_pull_request_of_the_plan_followed_for_mains_failing_issue_merges_through_the_hold",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            main_failing(&profile, true);
+            let path = fix_main::State::path(&profile);
+            let mut state: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            state["repos"]["acme/app"]["issues"]["3"]["plan"] = json!({
+                "plan": 9, "run": "boss-merge-test", "priority": "normal", "followed": true,
+            });
+            fs::write(&path, state.to_string()).unwrap();
+            let ctx = RunContext {
+                owner_profile: Some(profile.clone()),
+                run_id: Some("boss-merge-test".into()),
+                merge_checks: f.merge_checks,
+                ..RunContext::default()
+            };
+            let ship = "ship after impl pr @worker:app comments=off update=off ci=off";
+            let run = f.run_merge_plan(&["track: off", "impl @worker:app Signed work", ship], ctx);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #1879: Merge anyway releases one pull request from the hold of a failing main: the
 /// boss merges #7, while #9, held too, keeps waiting in its place.
 #[test]

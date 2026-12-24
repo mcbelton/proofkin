@@ -297,6 +297,10 @@ pub struct PlanRef {
     /// and starts no other (#3851).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub followed: bool,
+    /// The boss follows it, but the issue doesn't say so yet: GitHub refused the comment, and
+    /// the next look tries again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
 }
 
 /// What the boss couldn't do for an issue, and when: it tries again [`RETRY_MS`] later.
@@ -377,6 +381,10 @@ pub struct Taken {
     /// request that broke main.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_told: bool,
+    /// The issue and the feed heard that its plan ended without closing it and without naming
+    /// the pull request that broke main, and what its owner can do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stuck_told: bool,
     /// A plan that worked on it passed, its pull requests merged, and main is green again: the
     /// step issues that ended runs on it left open are closed as not planned, and so is it, if
     /// it was still open (see [`resolved`]).
@@ -530,10 +538,50 @@ pub fn plan_issue(plan: &Plan, default_repo: Option<&str>) -> Option<(String, u6
 /// (`track: #N`), then those its steps name (`issue=`), each once; a bare number is of
 /// `default_repo` (the plans' tracker repository, see [`crate::tracker::plans_repository`]).
 pub fn plan_issues(plan: &Plan, default_repo: Option<&str>) -> Vec<(String, u64)> {
-    let steps = plan.steps.iter().filter_map(|step| step.issue.as_ref());
+    let default_repo = default_repo.map(str::to_owned);
+    issues_in(plan, default_repo.clone(), |_| default_repo.clone())
+}
+
+/// The issues a plan that waits or runs works on (see [`plan_issues`]), as its run takes them: a
+/// bare number is of the repository that tracks the run (see
+/// [`crate::tracker::run_repository`]), which the one its steps work in may map to; for a run
+/// nothing tracks, of the one that step works in.
+pub fn live_issues(
+    profile: &Profile,
+    plan: &Plan,
+    peers: &[crate::agent::PeerInfo],
+    squads: &crate::plan::SquadStore,
+) -> Vec<(String, u64)> {
+    let work = |plan: &Plan| crate::tracker::work_repositories(profile, plan, peers, squads).one();
+    let tracker = crate::tracker::run_repository(profile, plan, work(plan).as_ref());
+    match tracker.ok().flatten() {
+        Some(repo) => plan_issues(plan, Some(&repo)),
+        None => issues_in(plan, None, |step| {
+            let alone = Plan {
+                steps: vec![step.clone()],
+                ..plan.clone()
+            };
+            work(&alone).map(|repo| repo.slug)
+        }),
+    }
+}
+
+/// [`plan_issues`], where a bare number is of `run_repo` in `track:`, and in a step of the
+/// repository `step_repo` gives.
+fn issues_in(
+    plan: &Plan,
+    run_repo: Option<String>,
+    step_repo: impl Fn(&crate::plan::Step) -> Option<String>,
+) -> Vec<(String, u64)> {
+    let run = plan.run_issue().map(|issue| (issue, run_repo));
+    let steps = plan.steps.iter().filter_map(|step| {
+        let issue = step.issue.as_ref()?;
+        let bare = issue.repo().is_none().then(|| step_repo(step)).flatten();
+        Some((issue, bare))
+    });
     let mut issues: Vec<(String, u64)> = Vec::new();
-    for issue in plan.run_issue().into_iter().chain(steps) {
-        let Some(repo) = issue.repo().or(default_repo) else {
+    for (issue, bare) in run.into_iter().chain(steps) {
+        let Some(repo) = issue.repo().or(bare.as_deref()) else {
             continue;
         };
         let number = issue.number();
@@ -1117,6 +1165,7 @@ impl Intake<'_> {
             real_ms: None,
             revert: None,
             overdue_told: false,
+            stuck_told: false,
             resolved: false,
             comment: mine.as_ref().map(|mark| mark.comment),
             acted_ms: mine.as_ref().map(|mark| mark.updated_ms),
@@ -1168,20 +1217,26 @@ impl Intake<'_> {
             return Ok(());
         };
         if taken.plan.is_some() {
+            // A comment GitHub refuses fails the look, but holds back nothing else.
+            let told = if taken.open {
+                self.tell_followed(repo, number).await
+            } else {
+                Ok(())
+            };
             // Its plan, or a later one, passed and main is green again: what is left of the
             // runs on it closes, and so does it (see [`resolved`]).
             if taken.verdict == Some(Verdict::Real)
                 && !taken.resolved
                 && self.resolve(repo, number, &taken).await?
             {
-                return Ok(());
+                return told;
             }
             // No fix merged within the limit: the boss proposes a revert, once its owner
             // approves it.
             if taken.open && taken.verdict == Some(Verdict::Real) {
-                return self.revert(repo, number).await;
+                self.revert(repo, number).await?;
             }
-            return Ok(());
+            return told;
         }
         if taken.verdict.is_none() {
             if !taken.open {
@@ -1218,14 +1273,17 @@ impl Intake<'_> {
             Verdict::Real => {
                 // What tries the fix of the plan it joined, once that one ended (#3851).
                 let awaited = self.awaited(repo, number).await?;
-                // Main may have recovered since the triage (#2617): read it again first.
-                if !self.still_failing(repo, number).await? {
-                    return Ok(());
-                }
+                // An older pass closes nothing while a plan works on it.
                 if self.other_plan(repo, number).await? {
                     return Ok(());
                 }
-                if matches!(awaited, Some(Awaited::Record)) {
+                let trying = match &awaited {
+                    Some(Awaited::Record) => return Ok(()),
+                    Some(Awaited::Run(run)) => Some(run.id),
+                    None => None,
+                };
+                // Main may have recovered since the triage (#2617): read it again first.
+                if !self.still_failing(repo, number, trying).await? {
                     return Ok(());
                 }
                 let Some(taken) = self.taken(repo, number) else {
@@ -1620,28 +1678,20 @@ impl Intake<'_> {
     /// Whether a plan that waits or runs on this agent works on issue `number` already, whoever
     /// started it (#3851): the boss starts no other, says so on the issue once, and follows
     /// that plan as the issue's from then on, never changing it. The plans are read again: one
-    /// may have started since the look did.
+    /// may have started since the look did. It is kept before the issue says so: the plan may
+    /// have ended by the time GitHub takes the comment.
     async fn other_plan(&mut self, repo: &str, number: u64) -> Result<bool> {
         let live = self.boss.plans();
         let Some(other) = live.into_iter().find(|plan| plan.works_on(repo, number)) else {
             return Ok(false);
         };
-        let (plan, run) = (other.plan, other.run.clone());
-        self.gh
-            .comment(
-                repo,
-                number,
-                &format!(
-                    "Plan {plan} (run {run}) works on this already: Fix main first starts no \
-                     other plan."
-                ),
-            )
-            .await?;
+        let plan = other.plan;
         let followed = PlanRef {
             plan,
-            run,
+            run: other.run.clone(),
             priority: other.priority,
             followed: true,
+            untold: true,
         };
         self.change(repo, number, |t| {
             t.plan = Some(followed.clone());
@@ -1659,7 +1709,41 @@ impl Intake<'_> {
         if !self.live(&other.run) {
             self.live.push(other);
         }
+        self.tell_followed(repo, number).await?;
         Ok(true)
+    }
+
+    /// Says on issue `number`, unless it says so already, that the boss follows another plan as
+    /// the issue's (see [`Intake::other_plan`]).
+    async fn tell_followed(&mut self, repo: &str, number: u64) -> Result<()> {
+        let Some(plan) = self
+            .taken(repo, number)
+            .and_then(|taken| taken.plan)
+            .filter(|plan| plan.untold)
+        else {
+            return Ok(());
+        };
+        let (works, starts) = if self.live(&plan.run) {
+            ("works", "starts")
+        } else {
+            ("worked", "started")
+        };
+        self.gh
+            .comment(
+                repo,
+                number,
+                &format!(
+                    "Plan {} (run {}) {works} on this already: Fix main first {starts} no other \
+                     plan.",
+                    plan.plan, plan.run
+                ),
+            )
+            .await?;
+        self.change(repo, number, |t| {
+            if let Some(plan) = &mut t.plan {
+                plan.untold = false;
+            }
+        })
     }
 
     /// Why issue `number`, read again, asks for no plan any more (#3851), if so: it was closed,
@@ -1727,8 +1811,9 @@ impl Intake<'_> {
     }
 
     /// Drafts and starts the plan of issue `number`, at its verdict's priority, while this agent
-    /// still holds the issue (see [`Intake::still_holds`]), no other plan works on it (see
-    /// [`Intake::other_plan`]) and it still asks for one (see [`Intake::gone`]), each read again
+    /// still holds the issue (see [`Intake::still_holds`]), it still asks for one (see
+    /// [`Intake::gone`]), no other plan works on it (see [`Intake::other_plan`]) and, for a real
+    /// one, no run tries a merged fix (see [`merged_fix`]) and main still fails, each read again
     /// right before the start; a draft or start that fails is said once, and tried again
     /// [`RETRY_MS`] later, but a failed read of the issue or of who holds it fails the look, and
     /// the next one tries again.
@@ -1783,12 +1868,25 @@ impl Intake<'_> {
         if !self.still_holds(repo, number).await? {
             return Ok(());
         }
-        let gone = self.gone(repo, number).await?;
+        if let Some(why) = self.gone(repo, number).await? {
+            return self.drop_plan(repo, number, "its plan", why).await;
+        }
         if self.other_plan(repo, number).await? {
             return Ok(());
         }
-        if let Some(why) = gone {
-            return self.drop_plan(repo, number, "its plan", why).await;
+        if taken.verdict == Some(Verdict::Real) {
+            let awaited = match self.awaited(repo, number).await? {
+                Some(Awaited::Record) => return Ok(()),
+                Some(Awaited::Run(run)) => Some(run),
+                None => None,
+            };
+            let trying = awaited.as_ref().map(|run| run.id);
+            if !self.still_failing(repo, number, trying).await? {
+                return Ok(());
+            }
+            if let Some(run) = awaited {
+                return self.tell_awaited(repo, number, &run).await;
+            }
         }
         let (plan, run) = match self.boss.start(text).await {
             Ok(started) => started,
@@ -1799,6 +1897,7 @@ impl Intake<'_> {
             run: run.clone(),
             priority,
             followed: false,
+            untold: false,
         };
         let label = Priority::of_labels(&taken.labels).map(|(_, p)| p);
         self.state.labeled.insert(
@@ -1863,13 +1962,23 @@ impl Intake<'_> {
     }
 
     /// The priority labels of the issues of the plans that wait or run: a plan whose issue's
-    /// priority label changed since the last look takes its priority, which the feed says.
+    /// priority label changed since the last look takes its priority, which the feed says. Not
+    /// one the boss follows as an issue's plan, which it never changes (#3851).
     async fn relabel(&mut self, problems: &mut Vec<String>) -> Result<()> {
         let live: Vec<LivePlan> = self.live.clone();
         self.state
             .labeled
             .retain(|run, _| live.iter().any(|plan| &plan.run == run));
-        for plan in &live {
+        let followed: Vec<String> = self
+            .state
+            .repos
+            .values()
+            .flat_map(|issues| issues.issues.values())
+            .filter_map(|taken| taken.plan.as_ref())
+            .filter(|plan| plan.followed)
+            .map(|plan| plan.run.clone())
+            .collect();
+        for plan in live.iter().filter(|plan| !followed.contains(&plan.run)) {
             let Some((repo, number)) = plan.issues.first().cloned() else {
                 continue;
             };

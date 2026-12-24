@@ -75,13 +75,14 @@ impl Boss for Hands {
             })
             .collect();
         let profile = self.s.profile_now();
+        let squads = self.s.squads.lock().unwrap().clone();
+        let peers = self.s.agent.peers();
         running
             .into_iter()
             .map(|(plan, run, priority, written)| {
-                let issues = written.names_issues().then(|| {
-                    let repo = tracker::plans_repository(&profile, &written).ok().flatten();
-                    fix_main::plan_issues(&written, repo.as_deref())
-                });
+                let issues = written
+                    .names_issues()
+                    .then(|| fix_main::live_issues(&profile, &written, &peers, &squads));
                 LivePlan {
                     plan,
                     run,

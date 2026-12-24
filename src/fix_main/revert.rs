@@ -102,6 +102,11 @@ impl Intake<'_> {
                     .map(|f| f.pulls.clone())
                     .unwrap_or_default();
                 let Some((pull, how)) = culprit(&self.boss.results(plan.plan), &merged) else {
+                    let working = self.live(&plan.run)
+                        || self.live.iter().any(|live| live.works_on(repo, number));
+                    if !working {
+                        return self.tell_stuck(repo, number, &plan, &merged, &within).await;
+                    }
                     if !taken.overdue_told {
                         self.change(repo, number, |t| t.overdue_told = true)?;
                         self.boss.tell(
@@ -222,6 +227,56 @@ impl Intake<'_> {
         }
     }
 
+    /// Says once, on open real issue `number` of `repo` and in the feed, that its plan `plan`
+    /// ended while the issue stays open, without saying which of `merged`, the pull requests
+    /// merged since main last passed, broke main: the boss starts nothing more by itself, so its
+    /// owner decides.
+    async fn tell_stuck(
+        &mut self,
+        repo: &str,
+        number: u64,
+        plan: &PlanRef,
+        merged: &[u64],
+        within: &str,
+    ) -> Result<()> {
+        if self.taken(repo, number).is_none_or(|t| t.stuck_told) {
+            return Ok(());
+        }
+        let candidates = if merged.is_empty() {
+            "The boss knows of no pull request merged since main last passed.".to_owned()
+        } else {
+            let pulls: Vec<String> = merged.iter().map(|pull| format!("#{pull}")).collect();
+            format!("Merged since main last passed: {}.", pulls.join(", "))
+        };
+        self.gh
+            .comment(
+                repo,
+                number,
+                &format!(
+                    "This issue is still open after {within}, and plan {} (run {}) ended without \
+                     saying which pull request broke main, so the boss can't propose a revert. \
+                     {candidates} The boss starts no other plan by itself, and this issue holds \
+                     the merges of {repo} while it is open. Its owner can start a plan that names \
+                     this issue (`issue={repo}#{number}`), to fix main or to revert the pull \
+                     request that broke it; close this issue, if main is fine; or release a \
+                     single pull request with **Merge anyway**.",
+                    plan.plan, plan.run
+                ),
+            )
+            .await?;
+        self.change(repo, number, |t| t.stuck_told = true)?;
+        self.boss.tell(
+            "warn",
+            &format!(
+                "Fix main first: {repo}#{number} needs you: it is still open after {within}, and \
+                 plan {} ended without saying which pull request broke main. {candidates} The \
+                 issue says what you can do",
+                plan.plan
+            ),
+        );
+        Ok(())
+    }
+
     /// Drafts and starts the urgent plan that reverts pull request `pull`, which broke main as
     /// open issue `number` of `repo` says, as its owner approved, while this agent still holds
     /// the issue (see [`Intake::still_holds`]) and it still asks for a plan (see
@@ -278,6 +333,7 @@ impl Intake<'_> {
             run,
             priority: Priority::Urgent,
             followed: false,
+            untold: false,
         };
         self.change(repo, number, |t| {
             if let Some(revert) = &mut t.revert {

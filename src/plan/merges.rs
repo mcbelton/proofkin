@@ -2410,22 +2410,25 @@ struct ThroughHold {
     released: Option<u64>,
     /// The issue its plan tracks its run on, as `owner/repo#N` (#3851).
     tracked: Option<String>,
+    /// Its plan's run, which Fix main first may follow as an issue's plan (#3851).
+    run: Option<String>,
 }
 
 impl ThroughHold {
     fn of(profile: &Profile, ctx: &RunContext, plan: &Plan, step: &str) -> Self {
         Self {
             released: ctx.pauses.merged_anyway(step),
-            tracked: crate::fix_main::hold::tracked(profile, plan),
+            tracked: crate::fix_main::hold::tracked(profile, plan, ctx.work.as_ref()),
+            run: ctx.run_id.clone(),
         }
     }
 
     /// The open `P0` issue that holds the merge of the pull request of `slug` that closes
-    /// `closes`: none when it closes the issue, its plan tracks its run on it, or its owner
-    /// released it from that issue's hold.
+    /// `closes`: none when it closes the issue, its plan tracks its run on it, the boss follows
+    /// its plan as the issue's, or its owner released it from that issue's hold.
     fn held_by(&self, profile: &Profile, slug: &str, closes: &[String]) -> Option<u64> {
         let fixes: Vec<String> = closes.iter().chain(&self.tracked).cloned().collect();
-        crate::fix_main::hold::holding(profile, slug, &fixes)
+        crate::fix_main::hold::holding_run(profile, slug, &fixes, self.run.as_deref())
             .filter(|issue| self.released != Some(*issue))
     }
 }

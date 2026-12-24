@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::github::Run;
-use super::{Intake, Source, Taken, short};
+use super::{Intake, Source, short};
 use crate::runs::RunRecord;
 use crate::tracker::{DoneBy, IssueRef, pulls_merged_by};
 
@@ -34,9 +34,13 @@ pub struct MergedFix {
     pub plan: u64,
     /// The commits its pull requests merged as.
     pub commits: Vec<String>,
-    /// The run on it that the boss waits for, once the issue and the feed say so.
+    /// The run on it that the boss waits for, once a look found one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
+    /// It waits for that run, but the issue doesn't say so yet: GitHub refused the comment, and
+    /// the next look tries again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
 }
 
 /// What an issue waits for before it gets a plan of its own.
@@ -47,35 +51,37 @@ pub(super) enum Awaited {
     Run(Run),
 }
 
-/// The pull requests, by number and URL, that run `run` of a plan for issue `on` merged, or
-/// that a later plan that did the issue's work did, as when a run that resumes it goes on under
-/// another id. None while the saved runs in `runs_dir` can't say yet: a run is saved a while
-/// after its plan left the running ones, and `progress_dir` keeps it until then.
+/// The pull requests, by number and URL, that run `run` of a plan for issue `on` merged, with
+/// those of the run that resumed it, which goes on under another id; or, when it merged none,
+/// those of a plan that did the issue's work after it ended. What an earlier try merged is no fix
+/// of this one: main failed with it. None while the saved runs in `runs_dir` can't say yet: a
+/// run is saved a while after its plan left the running ones, `progress_dir` keeps it until
+/// then, and one that resumes it may merge more, whatever it merged before.
 fn merged_by(
     runs_dir: &Path,
     progress_dir: &Path,
     run: &str,
     on: &IssueRef,
 ) -> Option<Vec<(u64, String)>> {
-    let saved = || {
-        let merged = RunRecord::load(runs_dir, run)
-            .map(|record| pulls_merged_by(&record))
-            .unwrap_or_default();
-        if merged.is_empty() {
-            DoneBy::find(runs_dir, std::slice::from_ref(on)).map_or(merged, |by| by.pulls)
-        } else {
-            merged
-        }
-    };
-    let merged = saved();
-    if !merged.is_empty() {
-        return Some(merged);
-    }
+    // A run is saved before its progress goes, so its record is read last.
     if crate::resume::still_going(progress_dir, run).is_some() {
         return None;
     }
-    // It may have been saved between the two reads.
-    Some(saved())
+    let record = RunRecord::load(runs_dir, run).ok();
+    let mut merged = record.as_ref().map(pulls_merged_by).unwrap_or_default();
+    if let Some(by) = DoneBy::find(runs_dir, std::slice::from_ref(on)) {
+        let resumed = by.resumes.as_deref() == Some(run);
+        let ended = record.map(|record| record.finished_unix);
+        let replaced = merged.is_empty() && ended.is_some_and(|ended| by.finished >= Some(ended));
+        if resumed || replaced {
+            for pull in by.pulls {
+                if !merged.contains(&pull) {
+                    merged.push(pull);
+                }
+            }
+        }
+    }
+    Some(merged)
 }
 
 /// Whether `url` is the page of pull request `number` of `repo`.
@@ -139,6 +145,7 @@ impl Intake<'_> {
                     plan: plan.plan,
                     commits,
                     run: None,
+                    untold: false,
                 });
             }
         })?;
@@ -225,24 +232,37 @@ impl Intake<'_> {
     }
 
     /// Says once, on issue `number` of `repo` and in the feed, that it gets no plan while `run`,
-    /// on a commit that has the fix kept with it, hasn't ended, and keeps that it waits for it.
-    /// A run that takes the place of one that was cancelled is kept, not said again.
+    /// on a commit that has the fix kept with it, hasn't ended. That it waits for that run is
+    /// kept first: when GitHub refuses the comment, later looks wait for the same one, and try
+    /// again to say so. A run that takes the place of one that was cancelled is kept, not said
+    /// again.
     pub(super) async fn tell_awaited(&mut self, repo: &str, number: u64, run: &Run) -> Result<()> {
         let Some(fix) = self.taken(repo, number).and_then(|taken| taken.fix) else {
             return Ok(());
         };
-        if fix.run == Some(run.id) {
+        let (plan, first) = (fix.plan, fix.run.is_none());
+        let untold = first || fix.untold;
+        if fix.run != Some(run.id) {
+            self.change(repo, number, |t| {
+                if let Some(fix) = &mut t.fix {
+                    fix.run = Some(run.id);
+                    fix.untold = untold;
+                }
+            })?;
+        }
+        if first {
+            self.boss.tell(
+                "info",
+                &format!(
+                    "Fix main first: {repo}#{number} gets no plan until run {} of the {} \
+                     workflow ends: plan {plan} merged its fix, and that run tries it",
+                    run.id, run.workflow
+                ),
+            );
+        }
+        if !untold {
             return Ok(());
         }
-        let awaits = |t: &mut Taken| {
-            if let Some(fix) = &mut t.fix {
-                fix.run = Some(run.id);
-            }
-        };
-        if fix.run.is_some() {
-            return self.change(repo, number, awaits);
-        }
-        let plan = fix.plan;
         self.gh
             .comment(
                 repo,
@@ -259,16 +279,11 @@ impl Intake<'_> {
                 ),
             )
             .await?;
-        self.change(repo, number, awaits)?;
-        self.boss.tell(
-            "info",
-            &format!(
-                "Fix main first: {repo}#{number} gets no plan until run {} of the {} workflow \
-                 ends: plan {plan} merged its fix, and that run tries it",
-                run.id, run.workflow
-            ),
-        );
-        Ok(())
+        self.change(repo, number, |t| {
+            if let Some(fix) = &mut t.fix {
+                fix.untold = false;
+            }
+        })
     }
 }
 
@@ -338,6 +353,72 @@ mod tests {
             },
         );
         assert_eq!(read(), Some(vec![(43, url.to_owned())]));
+    }
+
+    /// Issue #3851: run 41, for issue #7, ended at 100. What a run on the issue merged before
+    /// that is no fix of what run 41 worked on; what the run that resumed it merged is, and so
+    /// is what a later plan on the issue merged, but only when run 41 merged nothing itself.
+    /// While a run that resumes it goes on, what it merged already isn't all yet.
+    #[test]
+    fn only_a_resume_or_a_later_replacement_adds_to_what_the_ended_plan_merged() {
+        let pull = |n: u64| (n, format!("https://github.com/acme/app/pull/{n}"));
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, going) = (dir.path().join("runs"), dir.path().join("going"));
+        std::fs::create_dir_all(&going).unwrap();
+        let read = || merged_by(&runs, &going, "run-41", &on());
+        let save = |id: &str, finished: u64, merged: Option<u64>, resumes: Option<&str>| {
+            let text = "fix @alice:app Fix it\nship after fix pr @alice:app";
+            let done = |output: String| StepState::Done {
+                peer: "alice".into(),
+                output,
+                evidence: None,
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            };
+            let ship = match merged {
+                Some(n) => done(format!("Pull request #{n} was merged: {}", pull(n).1)),
+                None => StepState::Cancelled {
+                    peer: None,
+                    by: "alice".into(),
+                    why: None,
+                },
+            };
+            let states = [
+                ("fix".to_owned(), done("Fixed.".into())),
+                ("ship".to_owned(), ship),
+            ];
+            let plan = Plan::parse(text).unwrap();
+            let states = states.into_iter().collect();
+            let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            record.id = id.into();
+            record.finished_unix = finished;
+            record.resumes = resumes.map(str::to_owned);
+            record.tracked = Some(crate::tracker::TrackedRun {
+                repo: Some("acme/app".into()),
+                issue: Some(on()),
+                ..Default::default()
+            });
+            record.save(&runs).unwrap();
+        };
+        save("run-30", 50, Some(40), None);
+        save("run-41", 100, None, None);
+        assert_eq!(read(), Some(Vec::new()), "run 30 merged before it");
+        save("run-50", 150, Some(44), None);
+        assert_eq!(read(), Some(vec![pull(44)]), "run 50 replaced it");
+
+        save("run-41", 100, Some(43), None);
+        assert_eq!(read(), Some(vec![pull(43)]));
+        let progress = going.join("42.json");
+        let resuming = r#"{"run_id":"run-42","resumes":{"run":"run-41"}}"#;
+        std::fs::write(&progress, resuming).unwrap();
+        assert_eq!(read(), None, "run 42 resumes it");
+        save("run-42", 200, Some(45), Some("run-41"));
+        std::fs::remove_file(&progress).unwrap();
+        assert_eq!(read(), Some(vec![pull(43), pull(45)]));
     }
 
     /// Only a pull request of the issue's repository can be the fix its workflow tries.

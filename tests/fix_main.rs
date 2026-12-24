@@ -1015,6 +1015,115 @@ fn a_joined_issue_with_no_run_left_that_can_show_the_fix_gets_its_plan_at_once()
     );
 }
 
+/// Issue #3851: windows passed in run 205, on a commit after the failing one but without the
+/// fix, before run 210 started to try that fix. That older pass doesn't close issue #8, which
+/// goes on holding merges, while run 210 hasn't ended.
+#[test]
+fn a_pass_older_than_the_run_that_tries_the_merged_fix_closes_no_joined_issue() {
+    const BETWEEN: &str = "4444444444444444444444444444444444444444";
+    with_fake_gh(
+        "a_pass_older_than_the_run_that_tries_the_merged_fix_closes_no_joined_issue",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = FakeBoss::default();
+            joined_plan_ended(gh, &profile, &fake, false, true, &[]).await;
+            change_state(gh, |state| {
+                let runs = state["runs"].as_array_mut().unwrap();
+                runs.push(windows_run(205, BETWEEN, "completed", Some("success")));
+                runs.push(windows_run(210, FIX, "queued", None));
+                state["compare"][format!("{BAD}...{BETWEEN}")] = json!(["Speed up the parser"]);
+            });
+            waits_for_run_210(gh, &profile, &fake, (41, 1), FIX).await;
+        },
+    );
+}
+
+/// Issue #3851: while the boss drafts issue #8's plan, a run that tries the merged fix is
+/// queued: the drafted plan doesn't start, and the issue waits for that run.
+#[test]
+fn a_run_that_tries_the_merged_fix_queued_during_the_draft_keeps_the_plan_from_starting() {
+    with_fake_gh(
+        "a_run_that_tries_the_merged_fix_queued_during_the_draft_keeps_the_plan_from_starting",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = FakeBoss::default();
+            joined_plan_ended(gh, &profile, &fake, false, true, &[]).await;
+            let path = gh.to_path_buf();
+            *fake.on_draft.lock().unwrap() = Some(Box::new(move || {
+                change_state(&path, |state| {
+                    let runs = state["runs"].as_array_mut().unwrap();
+                    runs.push(windows_run(210, FIX, "queued", None));
+                });
+            }));
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(fake.drafts().len(), 2, "{:?}", fake.drafts());
+            waits_for_run_210(gh, &profile, &fake, (41, 2), FIX).await;
+            assert_eq!(fake.started().len(), 1, "{:?}", fake.started());
+        },
+    );
+}
+
+/// Issue #3851: main passes on a later commit while the boss drafts issue #7's plan: the drafted
+/// plan doesn't start, and the issue closes as recovered.
+#[test]
+fn main_recovering_while_the_plan_is_drafted_closes_the_issue_and_starts_no_plan() {
+    with_fake_gh(
+        "main_recovering_while_the_plan_is_drafted_closes_the_issue_and_starts_no_plan",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let fake = FakeBoss::default();
+            let path = gh.to_path_buf();
+            *fake.on_draft.lock().unwrap() =
+                Some(Box::new(move || change_state(&path, main_passed_again)));
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(fake.drafts().len(), 1);
+            assert!(fake.started().is_empty(), "{:?}", fake.started());
+            assert_eq!(comments(gh, 7).last(), Some(&recovered_comment(2)));
+            assert_eq!(issue_state(gh, 7), "closed");
+        },
+    );
+}
+
+/// Issue #3851: GitHub refuses the comment that says issue #8 waits for run 210. The boss waits
+/// for that run all the same, also once a later push started run 220, and says so on the next
+/// look; run 210 fails, and the issue gets its plan though run 220 goes on.
+#[test]
+fn a_joined_issue_waits_for_the_same_run_when_github_refuses_the_comment_that_says_so() {
+    with_fake_gh(
+        "a_joined_issue_waits_for_the_same_run_when_github_refuses_the_comment_that_says_so",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = FakeBoss::default();
+            let runs = [windows_run(210, FIX, "in_progress", None)];
+            joined_plan_ended(gh, &profile, &fake, false, true, &runs).await;
+            change_state(gh, |state| {
+                let post = "POST repos/acme/app/issues/8/comments";
+                state["fail"] = json!({ post: { "status": 502, "message": "Server Error" } });
+            });
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(looked.problems.len(), 1, "{:?}", looked.problems);
+
+            change_state(gh, |state| {
+                let runs = state["runs"].as_array_mut().unwrap();
+                runs.push(windows_run(220, NEWER, "queued", None));
+            });
+            waits_for_run_210(gh, &profile, &fake, (41, 1), FIX).await;
+            run_ends(gh, 210, "failure");
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(fake.drafts().len(), 2, "{:?}", fake.drafts());
+        },
+    );
+}
+
 /// Plan 9, `text`, which Fix main first didn't start, running on the boss's agent; a bare issue
 /// number in it is of acme/app.
 fn other_plan(text: &str) -> LivePlan {
@@ -1184,6 +1293,222 @@ fn an_issue_another_plan_works_on_is_resolved_once_that_plan_ended_and_main_is_g
             );
             assert_eq!(holding(&profile, "acme/app", &[]), None);
             assert!(fake.drafts().is_empty() && fake.started().is_empty());
+        },
+    );
+}
+
+/// Issue #3851: main passed on a later commit by the time the boss finds that plan 9 works on
+/// issue #7: the issue stays open, and holds merges, until that plan ends.
+#[test]
+fn a_pass_of_main_closes_no_issue_that_a_running_plan_works_on() {
+    with_fake_gh(
+        "a_pass_of_main_closes_no_issue_that_a_running_plan_works_on",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            change_state(gh, |state| {
+                state["compare"][format!("{BAD}...{NEWER}")] = json!(["Fix the parser"]);
+                state["runs_later"] =
+                    json!({ "after": 1, "runs": [ci_run(110, NEWER, "success")] });
+            });
+            let fake = FakeBoss::default();
+            let text = "fix @alice:app issue=#7 Fix it\nship after fix pr @alice:app";
+            fake.live.lock().unwrap().push(other_plan(text));
+            plan_9_is_followed(gh, &profile, &fake).await;
+            assert_eq!(issue_state(gh, 7), "open");
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7));
+        },
+    );
+}
+
+/// Issue #3851: GitHub refuses the comment that says plan 9 works on issue #7, and that plan ends
+/// before the next look: the boss follows it all the same, so it drafts no second plan, and the
+/// next look says so on the issue, once.
+#[test]
+fn another_plan_is_followed_though_github_refuses_the_comment_that_says_so() {
+    with_fake_gh(
+        "another_plan_is_followed_though_github_refuses_the_comment_that_says_so",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let fake = FakeBoss::default();
+            let (live, path) = (fake.live.clone(), gh.to_path_buf());
+            *fake.on_draft.lock().unwrap() = Some(Box::new(move || {
+                let plan = other_plan("fix @alice:app issue=#7 Fix it");
+                live.lock().unwrap().push(plan);
+                change_state(&path, |state| {
+                    let post = "POST repos/acme/app/issues/7/comments";
+                    state["fail"] = json!({ post: { "status": 502, "message": "Server Error" } });
+                });
+            }));
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(looked.problems.len(), 1, "{:?}", looked.problems);
+            fake.live.lock().unwrap().clear();
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            assert_eq!(fake.drafts().len(), 1, "{:?}", fake.drafts());
+            assert!(fake.started().is_empty(), "{:?}", fake.started());
+            let said = comments(gh, 7);
+            let told = "Plan 9 (run run-9) worked on this already: Fix main first started no \
+                        other plan.";
+            assert_eq!(said.iter().filter(|c| *c == told).count(), 1, "{said:?}");
+        },
+    );
+}
+
+/// Issue #3851: nothing tracked the run of plan 9 (`track: off`), which names issue #7 in a
+/// step: once it ended with its pull request merged and main is green, the issue is resolved by
+/// that run's own record.
+#[test]
+fn an_issue_an_untracked_plan_worked_on_is_resolved_once_main_is_green() {
+    with_fake_gh(
+        "an_issue_an_untracked_plan_worked_on_is_resolved_once_main_is_green",
+        async |gh| {
+            const PULL: &str = "https://github.com/acme/app/pull/43";
+            const TEXT: &str =
+                "track: off\nfix @alice:app issue=#7 Fix it\nship after fix pr @alice:app";
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let fake = FakeBoss::default();
+            fake.live.lock().unwrap().push(other_plan(TEXT));
+            plan_9_is_followed(gh, &profile, &fake).await;
+
+            let done = |output: String| StepState::Done {
+                peer: "alice".into(),
+                output,
+                evidence: None,
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            };
+            let states = BTreeMap::from([
+                ("fix".to_owned(), done("Fixed.".into())),
+                (
+                    "ship".to_owned(),
+                    done(format!("Pull request #43 was merged: {PULL}")),
+                ),
+            ]);
+            let plan = Plan::parse(TEXT).unwrap();
+            let mut record = RunRecord::new("boss", "id", TEXT, &plan, &states, 0);
+            record.id = "run-9".into();
+            record.plan = Some(9);
+            record.save(&profile.runs_dir()).unwrap();
+            fake.live.lock().unwrap().clear();
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(issue_state(gh, 7), "open", "main still fails");
+
+            change_state(gh, main_passed_again);
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(issue_state(gh, 7), "closed");
+            let said = comments(gh, 7);
+            assert!(
+                said.last()
+                    .unwrap()
+                    .starts_with("**Resolved**: plan 9 (run `run-9`) passed"),
+                "{said:?}"
+            );
+        },
+    );
+}
+
+/// Issue #3851: plan 9 ended without a fix, and without saying which of the two pull requests
+/// merged since main last passed broke it. Past the revert's limit the boss can't propose a
+/// revert, so it says on the issue and in the feed, once, which ones there are and what its
+/// owner can do; not while plan 9 runs, which may still say it.
+#[test]
+fn a_plan_that_ended_with_no_fix_and_no_culprit_has_the_owner_told_what_to_do_once() {
+    with_fake_gh(
+        "a_plan_that_ended_with_no_fix_and_no_culprit_has_the_owner_told_what_to_do_once",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            profile.set_fix_main_revert_after(1).unwrap();
+            let profile = profile.reload().unwrap();
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let fake = FakeBoss::default();
+            let plan = other_plan("fix @alice:app issue=#7 Fix it");
+            fake.live.lock().unwrap().push(plan);
+            fix_main::look(&profile, &fake).await.unwrap();
+            let mut kept = State::load(&profile).unwrap();
+            let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
+            let taken = issues.get_mut(&7).unwrap();
+            taken.real_ms = taken.real_ms.map(|ms| ms - 2 * 60 * 1000);
+            fs::write(State::path(&profile), serde_json::to_vec(&kept).unwrap()).unwrap();
+
+            let stuck = |c: &&String| c.contains("the boss can't propose a revert");
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(comments(gh, 7).iter().filter(stuck).count(), 0);
+
+            fake.live.lock().unwrap().clear();
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            let said = comments(gh, 7);
+            assert_eq!(said.iter().filter(stuck).count(), 1, "{said:?}");
+            let last = said.last().unwrap();
+            for words in [
+                "Merged since main last passed: #41, #42.",
+                "`issue=acme/app#7`",
+                "**Merge anyway**",
+            ] {
+                assert!(last.contains(words), "{words:?} in {last}");
+            }
+            let feed = fake.feed();
+            let told = feed.iter().filter(|l| l.contains("acme/app#7 needs you"));
+            assert_eq!(told.count(), 1, "{feed:?}");
+            assert!(fake.asked.lock().unwrap().is_empty());
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+        },
+    );
+}
+
+/// Issue #3851: issue #7 closes while the boss drafts its plan, and plan 9 starts on it too: the
+/// draft is dropped, which the issue and the audit log say, and plan 9 isn't followed. Open
+/// again once plan 9 ended, the issue gets its plan.
+#[test]
+fn an_issue_closed_while_its_plan_is_drafted_follows_no_plan_that_started_meanwhile() {
+    with_fake_gh(
+        "an_issue_closed_while_its_plan_is_drafted_follows_no_plan_that_started_meanwhile",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let fake = FakeBoss::default();
+            let (live, path) = (fake.live.clone(), gh.to_path_buf());
+            *fake.on_draft.lock().unwrap() = Some(Box::new(move || {
+                let plan = other_plan("fix @alice:app issue=#7 Fix it");
+                live.lock().unwrap().push(plan);
+                change_state(&path, |state| state["issues"][0]["state"] = json!("closed"));
+            }));
+            for _ in 0..2 {
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            }
+            let kept = State::load(&profile).unwrap();
+            let plan = &kept.repos["acme/app"].issues[&7].plan;
+            assert!(plan.is_none(), "{plan:?}");
+            let last = audited(&profile).pop();
+            assert_eq!(last, Some((FixMainEvent::Dropped, 7)));
+
+            fake.live.lock().unwrap().clear();
+            change_state(gh, |state| state["issues"][0]["state"] = json!("open"));
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(fake.started().len(), 1, "{:?}", fake.started());
         },
     );
 }
@@ -1574,6 +1899,34 @@ fn relabeling_an_issue_p3_lowers_its_plans_priority_and_the_feed_says_so() {
                 ["Plan 9's priority is now low (was high): issue acme/app#21 is labeled P3 now"]
             );
             assert!(fake.drafts().is_empty(), "a P1 or P3 issue isn't taken");
+        },
+    );
+}
+
+/// Issue #3851: plan 9, which the boss follows as issue #7's plan, names issue #5 first.
+/// Relabeled from P1 to P3, #5 leaves plan 9's priority as it is: the boss never changes a plan
+/// it follows.
+#[test]
+fn relabeling_the_first_issue_of_a_followed_plan_leaves_its_priority() {
+    with_fake_gh(
+        "relabeling_the_first_issue_of_a_followed_plan_leaves_its_priority",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let docs = json!({
+                "number": 5, "title": "Fix the docs", "author": "alice", "labels": ["P1"],
+                "body": "They are wrong.",
+            });
+            let issues = json!([docs, ci_issue()]);
+            seed(gh, issues, json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            let fake = FakeBoss::default();
+            let text = "docs @alice:app issue=#5 Fix the docs\nfix @alice:app issue=#7 Fix it";
+            fake.live.lock().unwrap().push(other_plan(text));
+            plan_9_is_followed(gh, &profile, &fake).await;
+
+            change_state(gh, |state| state["issues"][0]["labels"] = json!(["P3"]));
+            plan_9_is_followed(gh, &profile, &fake).await;
         },
     );
 }
