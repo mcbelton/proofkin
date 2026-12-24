@@ -1446,8 +1446,24 @@ async fn run_plan_here(
                 let moved = matches!(state, StepState::Waiting)
                     .then(|| moves.now().get(step).cloned())
                     .flatten();
+                // Keep the actual Closes references alongside the pull, even if the
+                // step ends with it still open and its journal entry goes away.
+                let closes = if let StepState::Running {
+                    progress: Some(p), ..
+                } = state
+                    && p.pull.is_some()
+                    && let Some(sent) = progress.lock().unwrap().sent.get(step)
+                    && let crate::plan::SentWork::Task { task, .. } = &sent.work
+                {
+                    Some(task.issues.clone())
+                } else {
+                    None
+                };
                 shared.update_task(id, |t| {
                     apply_state(&shared, t, state);
+                    if let Some(closes) = closes {
+                        t.card.closes = closes;
+                    }
                     // Its activity log, as kept beside the run's record (#2783).
                     if let Some(view) = activity.view(step) {
                         t.card.activity = Some(view);

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUGGEST-CLOSED-PULLS",
+      "area": "tracker",
+      "claim": "Before it ranks, a Suggest next refresh (#3613) reads where the pull requests that finished steps left open are now, which a poll never does. The issues of one closed since can be suggested again; those of one still open, or that can't be read, stay left out.",
+      "tests": [
+        "lib::ui::github::suggest::a_refresh_frees_the_issues_of_pull_requests_closed_since_their_step_ended"
+      ]
+    }
+  ]
+}

@@ -189,6 +189,26 @@ pub struct ItemCache {
 }
 
 impl ItemCache {
+    /// Check the few suggested issues against the latest board without starting a read.
+    pub(crate) fn retain_ready(&self, key: &CacheKey, picks: &mut Suggested) {
+        let Some(entry) = guard(&self.entries).get(key).cloned() else {
+            return;
+        };
+        let state = guard(&entry.state);
+        picks.retain(|repo, number| {
+            let repo = repo.unwrap_or(&key.repo);
+            let item = state.items.iter().find(|i| {
+                i.kind == "issue"
+                    && i.number == Some(number)
+                    && i.repo
+                        .as_deref()
+                        .unwrap_or(&key.repo)
+                        .eq_ignore_ascii_case(repo)
+            });
+            item.map_or(!state.loaded, |i| i.ready_to_plan(state.board.is_some()))
+        });
+    }
+
     /// One whose refreshes the agent's GitHub event subscriptions wake (see
     /// [`crate::github_events::hub`]).
     pub fn new(timing: CacheTiming) -> Self {
@@ -766,6 +786,7 @@ mod tests {
         updated: String,
         status: Option<&'static str>,
         parent: Option<u64>,
+        pull_state: Option<&'static str>,
     }
 
     /// An open issue, last changed long ago.
@@ -777,6 +798,7 @@ mod tests {
             updated: "2026-01-01T00:00:00Z".into(),
             status,
             parent,
+            pull_state: None,
         }
     }
 
@@ -807,6 +829,8 @@ mod tests {
                 "state": if c.open { "OPEN" } else { "CLOSED" },
                 "repository": { "nameWithOwner": "acme/app" },
                 "parent": c.parent.map(|p| json!({ "number": p })),
+                "closedByPullRequestsReferences": { "nodes": c.pull_state.map(|state|
+                    vec![json!({"number": 30, "state": state})]).unwrap_or_default() },
                 "subIssuesSummary": { "total": subs.len(), "completed": closed } })
         }
 
@@ -939,6 +963,36 @@ mod tests {
             Box::pin(async move { Ok(Some(tracker)) })
         });
         (api, tracker, connect)
+    }
+
+    impl ItemCache {
+        /// Warm the real Suggest next read with a fake GitHub board. Each test uses its
+        /// own project because the cache is shared by all the test servers.
+        pub(crate) async fn suggestion_board(&self, profile: &Profile, project: u64, busy: bool) {
+            let mut cards: Vec<_> = (1..=4).map(|n| card(n, Some("Ready"), None)).collect();
+            cards[0].pull_state = Some(if busy { "OPEN" } else { "CLOSED" });
+            cards[3].pull_state = Some("OPEN");
+            let (_, tracker, connect) = board(cards).await;
+            let mut config = tracker.config;
+            config.project.as_mut().unwrap().number = project;
+            config.save(&Slot::Main.path(profile)).unwrap();
+            let read = ItemsRead {
+                state: Some(ItemState::Open),
+                closed: false,
+                depth: 1,
+                ..Default::default()
+            };
+            let key = CacheKey::new(&profile.name, &config, &read);
+            let entry = Arc::new(Entry::new(
+                key.clone(),
+                self.timing,
+                connect,
+                self.hub.clone(),
+            ));
+            entry.clone().run().await;
+            assert!(guard(&entry.state).loaded);
+            guard(&self.entries).insert(key, entry);
+        }
     }
 
     /// The open items, with their sub-issues, of `profile`'s tracker.

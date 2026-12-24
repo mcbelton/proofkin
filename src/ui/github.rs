@@ -1,6 +1,9 @@
 use super::cached::{self, Cached};
 use super::*;
 
+mod suggest;
+pub(super) use suggest::{Suggestions, last_suggestions, tracker_suggest};
+
 /// How long what `GET /api/github` found with the GitHub CLI and git is answered before a
 /// request refreshes it.
 const GITHUB_MAX_AGE: Duration = Duration::from_secs(30);
@@ -618,6 +621,7 @@ pub(super) async fn link_tracker(
     for (slot, prepared) in [(Slot::Main, &mut main), (Slot::Tasks, &mut tasks)] {
         if let Some(prepared) = prepared {
             prepared.save(&profile, slot).map_err(internal)?;
+            s.suggestions.clear();
             let work = if slot == Slot::Tasks {
                 "Task plans"
             } else {
@@ -644,6 +648,7 @@ pub(super) async fn unlink_tracker(
         .map_err(internal)?
         .is_some();
     if tracker::unlink(&s.info.profile, query.slot).map_err(internal)? {
+        s.suggestions.clear();
         let which = if query.slot == Slot::Tasks {
             "tasks"
         } else {
@@ -1003,24 +1008,12 @@ fn report_repository_runs(shared: &AppState, repo: &tracker::RepositoryRuns) {
     }
 }
 
-/// What POST /api/tracker/suggest reads.
-#[derive(Deserialize)]
-pub(super) struct SuggestBody {
-    /// The tracker repository (`owner/name`) whose board to read; the linked tracker's when
-    /// left out.
-    #[serde(default)]
-    repo: Option<String>,
-}
-
 /// Suggest next (#2812): which of the board's Ready items to plan next and where, as the
 /// profile's model ranks them from the plans running here and the files they change, the runs
 /// that failed lately and the linked repositories' plan conventions (see
 /// [`tracker::suggest_next`]). Its progress goes out as `plan-draft` events. It drafts, starts
 /// and changes nothing, and what it answers is the model's, marked `untrusted`.
-pub(super) async fn tracker_suggest(
-    State(s): State<AppState>,
-    Json(body): Json<SuggestBody>,
-) -> Result<Json<Value>, ApiError> {
+async fn suggest_next(s: &AppState, requested: Option<&str>) -> Result<suggest::Answer, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
     let provider = crate::plan_draft::provider_for(&profile, None).map_err(|e| {
         (
@@ -1038,8 +1031,8 @@ pub(super) async fn tracker_suggest(
         ..Default::default()
     };
     let mut notes = Vec::new();
-    let (items, board, repo) = match body.repo.as_deref().map(str::trim) {
-        Some(repo) if !repo.is_empty() => {
+    let (items, board, config) = match requested {
+        Some(repo) => {
             let tracker = tracker::open_repo(&profile, repo, Slot::Main)
                 .await
                 .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -1048,7 +1041,7 @@ pub(super) async fn tracker_suggest(
                 .await
                 .map_err(|e| bad_request(format!("{e:#}")))?;
             notes.extend(found.notes);
-            (found.items, tracker.board.is_some(), tracker.config.repo)
+            (found.items, tracker.board.is_some(), tracker.config)
         }
         _ => {
             let config = tracker::TrackerConfig::load(&Slot::Main.path(&profile))
@@ -1064,26 +1057,31 @@ pub(super) async fn tracker_suggest(
                 .items(key, connect, false)
                 .await
                 .map_err(|e| bad_request(format!("{e:#}")))?;
+            if let Some(error) = kept.refresh_error {
+                return Err(bad_request(error));
+            }
+            if kept.more && kept.items.is_empty() {
+                return Err(bad_request("The board's first page is still being read"));
+            }
             if kept.more {
                 notes.push("The board's items are still being read: some are left out".into());
             }
             notes.extend(kept.notes);
-            (kept.items, kept.board.is_some(), config.repo)
+            (kept.items, kept.board.is_some(), config)
         }
     };
-    let running = running_plans(&s);
+    let running = running_plans(s);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let ready = tracker::ready_items(&items, board, &repo, &running, now);
+    let mut ready = tracker::ready_items(&items, board, &config.repo, &running, now);
+    let mut answer = suggest::Answer::new(&profile, &config, &read, notes);
+    suggest::reconcile_pulls(s, &profile).await;
+    let busy = answer.busy(s);
+    ready.retain(|item| !busy.contains(item.repo.as_deref(), item.number));
+    answer.ready = ready.len();
     if ready.is_empty() {
-        return Ok(Json(json!({
-            "repo": repo,
-            "suggestions": [],
-            "ready": 0,
-            "notes": notes,
-            "untrusted": true,
-        })));
+        return Ok(answer);
     }
     let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
     let runs_dir = profile.runs_dir();
@@ -1104,7 +1102,7 @@ pub(super) async fn tracker_suggest(
         squads,
         conventions,
     };
-    let (executor, own) = factory::executor_for(&s, provider).await?;
+    let (executor, own) = factory::executor_for(s, provider).await?;
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
     let suggested = tracker::suggest_next(executor.as_ref(), model, &ctx, &progress).await;
     if let Some(own) = own {
@@ -1116,17 +1114,9 @@ pub(super) async fn tracker_suggest(
             Json(json!({ "error": format!("{e:#}") })),
         )
     })?;
-    Ok(Json(json!({
-        "repo": repo,
-        "suggestions": suggested.suggestions,
-        "ready": ctx.ready.len(),
-        "notes": notes,
-        "provider": provider,
-        "model": suggested.model,
-        "effort": suggested.effort,
-        "tries": suggested.tries,
-        "untrusted": true,
-    })))
+    answer.provider = Some(provider);
+    answer.suggested = suggested;
+    Ok(answer)
 }
 
 #[derive(Deserialize)]
