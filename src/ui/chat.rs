@@ -994,7 +994,14 @@ async fn ask_workiq(
     let work = super::new_work(&app.agent, crate::agent::WorkKind::ChatQuestion)?;
     let id = app.next_task_id.fetch_add(1, Ordering::Relaxed);
     let target = body.target;
-    let mut task = standalone_task(id, Provider::Copilot, prompt.clone(), target.clone(), None);
+    let mut task = standalone_task(
+        id,
+        Provider::Copilot,
+        prompt.clone(),
+        target.clone(),
+        None,
+        app.clock.ms(),
+    );
     task.workiq = true;
     task.chat = Some(asked.clone());
     app.add_task(&task);
@@ -1058,7 +1065,7 @@ async fn ask_workiq(
             if t.status != "running" {
                 return;
             }
-            t.finished_ms = Some(now_ms());
+            t.finished_ms = Some(shared.clock.ms());
             t.progress = None;
             match outcome {
                 Ok(answer) => {

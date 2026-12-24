@@ -256,10 +256,10 @@ pub(super) fn start_resumed(
     let plan_run = PlanRunView {
         title: crate::plan::waits::plan_title(&resumed.plan),
         p0_issue: crate::fix_main::hold::issue_of_plan(&s.profile_now(), &resumed.plan),
-        ..PlanRunView::starting(now_ms(), &[])
+        ..PlanRunView::starting(s.clock.ms(), &[])
     };
     for step in &resumed.plan.steps {
-        let mut view = step_view(ids[&step.id], plan_id, step, None);
+        let mut view = step_view_at(ids[&step.id], plan_id, step, None, s.clock.ms());
         view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
         let prepared = ready.steps.iter().find(|r| r.id == step.id);
         let peer = plan_view::named_peer(step, &peers);
@@ -1520,7 +1520,7 @@ async fn run_plan_here(
     shared.starting.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
     // When it ended, as the plan view shows it (#1399).
-    let ended = now_ms();
+    let ended = shared.clock.ms();
     for id in step_ids.values() {
         shared.update_task(*id, |t| {
             t.plan_run.ended_ms = Some(ended);

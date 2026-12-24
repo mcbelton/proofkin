@@ -52,6 +52,7 @@ struct Inner<T> {
 }
 
 struct Slot<T> {
+    clock: super::clock::Clock,
     value: Option<T>,
     at_ms: Option<u128>,
     at: Option<Instant>,
@@ -106,6 +107,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
                 work: Box::new(work),
                 failure,
                 slot: Mutex::new(Slot {
+                    clock: Default::default(),
                     value: None,
                     at_ms: None,
                     at: None,
@@ -116,6 +118,12 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
                 ended: tokio::sync::watch::Sender::new(0),
             }),
         }
+    }
+
+    /// Stamp answers with the UI's clock. Cache expiry still uses `Instant`.
+    pub fn with_clock(self, clock: super::clock::Clock) -> Self {
+        self.inner.slot.lock().unwrap().clock = clock;
+        self
     }
 
     /// Calls `notify` after each refresh or [`Cached::set`] that changed the state, such as to
@@ -209,7 +217,7 @@ impl<T: Clone + PartialEq + Send + 'static> Cached<T> {
         let changed = slot.value.as_ref() != Some(&value);
         slot.value = Some(value);
         slot.at = Some(Instant::now());
-        slot.at_ms = Some(super::now_ms());
+        slot.at_ms = Some(slot.clock.ms());
         drop(slot);
         if changed {
             self.inner.notify();
@@ -312,7 +320,7 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
                 changed = slot.value.as_ref() != Some(&value);
                 slot.value = Some(value);
                 slot.at = Some(Instant::now());
-                slot.at_ms = Some(super::now_ms());
+                slot.at_ms = Some(slot.clock.ms());
             }
         }
         let again = std::mem::take(&mut slot.again);

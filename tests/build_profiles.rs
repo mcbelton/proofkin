@@ -2008,10 +2008,10 @@ const REPORT_START: [&str; 12] = [
 ];
 
 /// Issue #3120: on main (a push, the nightly run or a run by hand), each report-failure job of
-/// ci.yml, windows.yml and ux.yml runs when a job it needs failed or ended cancelled, whether
-/// or not the run counts as cancelled, and never for a pull request, a batch branch or another
-/// branch. Its CANCELLED_ONLY is true when no job it needs failed and one was cancelled. In
-/// all three workflows, whose aggregates fail when a part or shard was cancelled
+/// ci.yml, windows.yml, ux.yml and whole-page.yml runs when a job it needs failed or ended
+/// cancelled, whether or not the run counts as cancelled, and never for a pull request, a batch
+/// branch or another branch. Its CANCELLED_ONLY is true when no job it needs failed and one was
+/// cancelled. In the first three workflows, whose aggregates fail when a part or shard was cancelled
 /// or skipped, it reads the jobs under them: none failed, and one was cancelled or skipped. It
 /// checks out scripts/ci_cancelled.py alone, without credentials, runs every step whatever the
 /// run ended with, and its script stops before any issue when only a person cancelled; else
@@ -2030,7 +2030,7 @@ fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_canc
     let results = ["success", "failure", "cancelled", "skipped"];
     // Each workflow's jobs report-failure needs, and the ones a failure of which is its own,
     // when the others (test, test-windows, ux) fail for them.
-    let files: [(&str, &[&str], &[&str]); 3] = [
+    let files: [(&str, &[&str], &[&str]); 4] = [
         (
             "ci.yml",
             &["fmt-clippy", "test-build", "test-part", "test", "image"],
@@ -2042,6 +2042,7 @@ fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_canc
             &["fmt-clippy", "test-windows-part"],
         ),
         ("ux.yml", &["ux-shard", "ux"], &["ux-shard"]),
+        ("whole-page.yml", &["whole-page"], &["whole-page"]),
     ];
     for (file, needs, under) in files {
         let workflow = workflow(file);
@@ -2532,6 +2533,10 @@ fn every_issue_about_main_failing_is_opened_labeled_p0() {
         ("ci.yml", "CI is failing on main"),
         ("windows.yml", "Windows CI is failing on main"),
         ("ux.yml", "UX check is failing on main"),
+        (
+            "whole-page.yml",
+            "Whole-page clock check is failing on main",
+        ),
     ] {
         let text = workflow(file);
         let report = job(&text, "report-failure");
@@ -2553,6 +2558,59 @@ fn every_issue_about_main_failing_is_opened_labeled_p0() {
         assert_eq!(report.matches("--label").count(), 1, "{file}: {report}");
         assert!(!report.contains("--add-label"), "{file}: {report}");
     }
+}
+
+/// Issue #3612: the whole-page tests' runs at 00:30 and 12:00 UTC are a workflow of their own,
+/// on pushes to main, nightly and by hand, so they never lengthen a pull request's or a batch
+/// branch's CI. As the run's own check for a renamed test then speaks up only on main, this one
+/// checks here that each test it names exists. The next pass on main closes the issue a failure
+/// opened.
+#[test]
+fn the_whole_page_clock_check_runs_on_main_and_nightly_and_never_on_a_pull_request() {
+    let whole = workflow("whole-page.yml");
+    let header = workflow_header(&whole);
+    let on = &header[header.find("\non:\n").expect("triggers") + 1..];
+    assert_eq!(
+        on.trim_end(),
+        "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '0 5 * * *'\n  \
+         workflow_dispatch:"
+    );
+
+    let check = job(&whole, "whole-page");
+    assert!(!check.contains("\n    if:"), "{check}");
+    assert!(check.contains("for clock in 00:30 12:00; do"), "{check}");
+    for file in ["ci.yml", "windows.yml", "ux.yml"] {
+        assert!(
+            !workflow(file).to_lowercase().contains("faketime"),
+            "{file}"
+        );
+    }
+
+    let (_, names) = check
+        .split_once("\n          tests=(\n")
+        .unwrap_or_else(|| panic!("the tests' names in {check}"));
+    let names: Vec<&str> = names
+        .lines()
+        .map(str::trim)
+        .take_while(|line| *line != ")")
+        .collect();
+    assert!(!names.is_empty(), "{check}");
+    let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
+    for name in names {
+        assert!(
+            ui.contains(&format!("\nasync fn {name}() {{\n"))
+                || ui.contains(&format!("\nfn {name}() {{\n")),
+            "tests/ui.rs has no test {name}"
+        );
+    }
+
+    assert_a_pass_on_main_closes_the_failure_issue(
+        &whole,
+        "whole-page",
+        "success()",
+        "whole-page-failure-issue",
+        "Whole-page clock check is failing on main",
+    );
 }
 
 #[test]

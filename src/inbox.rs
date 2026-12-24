@@ -363,7 +363,7 @@ pub fn owners_only(profile: &Profile) -> Result<()> {
 /// handlers' runs with it (see [`actions::prune`]). Returns how many items it removed.
 pub fn prune_now(profile: &Profile) -> Result<usize> {
     let standin = crate::standin::StandIn::load(&profile.standin_path())?;
-    let now = crate::runs::unix_now();
+    let now = crate::standin::log::retention_now();
     let removed = requests::prune(profile, now, standin.retention_secs())?;
     actions::prune(profile, now, standin.retention_secs())?;
     Ok(removed)

@@ -5166,6 +5166,14 @@ async fn solo_ui(home: &std::path::Path) -> (Agent, u16, String) {
 /// Starts the web UI of profile `name` in `home`, running its tasks with [`Echo`]:
 /// its agent, port and access token.
 async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
+    ui_of_at(home, name, None).await
+}
+
+async fn ui_of_at(
+    home: &std::path::Path,
+    name: &str,
+    fixture_ms: Option<u64>,
+) -> (Agent, u16, String) {
     let mut config = AgentConfig::new(name, SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -5180,14 +5188,14 @@ async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
         accounts: Vec::new(),
         workers: None,
     };
-    let server = ui::start(
-        agent.clone(),
-        events,
-        info,
-        Some(Arc::new(Echo)),
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .await
+    let executor: Option<Arc<dyn Executor>> = Some(Arc::new(Echo));
+    let server = match fixture_ms {
+        Some(ms) => ui::start_for_fixture(agent.clone(), events, info, executor, ms).await,
+        None => {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            ui::start(agent.clone(), events, info, executor, bind).await
+        }
+    }
     .unwrap();
     let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
     let (port, token) = rest.split_once("/#t=").unwrap();
@@ -43448,13 +43456,41 @@ fn the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+// Noon UTC, 31 January 2025, as in tests/task_groups.test.cjs (#3612).
+const PAGE_NOW: u64 = 1_738_324_800_000;
+
+#[tokio::test]
+async fn the_whole_page_agents_task_times_follow_the_fixture_clock() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of_at(home.path(), "boss", Some(PAGE_NOW)).await;
+    let host = format!("127.0.0.1:{port}");
+    let task = r#"{"provider":"copilot","prompt":"hello","target":"local"}"#;
+    let created = request(port, "POST", "/api/tasks", &host, Some(&token), Some(task)).await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    wait_kept(&home.path().join("boss").join("tasks.json"), "1:done").await;
+    let state = request(port, "GET", "/api/state", &host, Some(&token), None).await;
+    let task = &state.json()["tasks"][0];
+    let start = task["started_ms"].as_u64().unwrap();
+    let end = task["finished_ms"].as_u64().unwrap();
+    assert_eq!(created.json()["started_ms"], start);
+    assert_eq!((start, end), (PAGE_NOW, PAGE_NOW));
+    agent.shutdown().await;
+}
+
+/// Override even an inherited setting, without changing the clock of other tests.
+fn budget_node() -> tokio::process::Command {
+    let mut node = tokio::process::Command::new("node");
+    node.env("PROOFKIN_TEST_NOW", PAGE_NOW.to_string());
+    node
+}
+
 /// Writes the web UI performance check's fixture (e2e/perf/fixture.mjs) at `scale` times a busy
 /// boss's volume today, including finished tasks, into profile `boss` of a new home, and starts
 /// its web UI: the home, its agent, port and access token.
 async fn budget_boss(scale: u32) -> (tempfile::TempDir, Agent, u16, String) {
     let home = tempfile::tempdir().unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let out = tokio::process::Command::new("node")
+    let out = budget_node()
         .arg(root.join("e2e/perf/fixture.mjs"))
         .arg("--write")
         .arg(home.path().join("boss"))
@@ -43465,7 +43501,7 @@ async fn budget_boss(scale: u32) -> (tempfile::TempDir, Agent, u16, String) {
         .expect("node must be installed to write the performance fixture");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "the fixture: {stderr}");
-    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let (agent, port, token) = ui_of_at(home.path(), "boss", Some(PAGE_NOW)).await;
     (home, agent, port, token)
 }
 
@@ -43492,7 +43528,7 @@ async fn first_view_and_settings_keep_their_budgets(scale: u32) {
     let _timed = TIMED.lock().await;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let (_home, agent, port, token) = budget_boss(scale).await;
-    let out = tokio::process::Command::new("node")
+    let out = budget_node()
         .arg(root.join("tests/load-budget.test.cjs"))
         .arg(scale.to_string())
         .arg(format!("http://127.0.0.1:{port}"))
@@ -43512,8 +43548,9 @@ async fn first_view_and_settings_keep_their_budgets(scale: u32) {
         .filter(|r| r["method"] == "GET")
         .map(|r| r["path"].as_str().unwrap())
         .collect();
-    assert!(
-        gets.len() > 10,
+    assert_eq!(
+        gets.len(),
+        11,
         "the first view reads what it shows: {gets:?}"
     );
 
@@ -43599,7 +43636,7 @@ async fn task_rows_and_element_budget(scale: u32) {
     let _timed = TIMED.lock().await;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let (_home, agent, port, token) = budget_boss(scale).await;
-    let out = tokio::process::Command::new("node")
+    let out = budget_node()
         .arg(root.join("tests/task-rows.test.cjs"))
         .arg(scale.to_string())
         .arg(format!("http://127.0.0.1:{port}"))
@@ -43625,7 +43662,7 @@ async fn task_rows_and_element_budget(scale: u32) {
 async fn one_changed_inbox_request_redraws_only_its_row_at_ten_times_todays_volume() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let (_home, agent, port, token) = budget_boss(10).await;
-    let out = tokio::process::Command::new("node")
+    let out = budget_node()
         .arg(root.join("tests/inbox-rows.test.cjs"))
         .arg(format!("http://127.0.0.1:{port}"))
         .arg(&token)

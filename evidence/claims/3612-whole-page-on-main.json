@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CI-WHOLE-PAGE-CLOCK-3612",
+      "area": "evidence",
+      "claim": "The web UI's whole-page tests run with the machine's clock at 00:30 and 12:00 UTC in a workflow of their own, whole-page.yml: on pushes to main, nightly at 05:00 UTC and by hand, never on a pull request or a batch branch, whose CI has no shifted clock. Each test the workflow names exists in tests/ui.rs. A failure on main opens the issue \"Whole-page clock check is failing on main\", labeled P0, or comments on it if it is open, as ci.yml, windows.yml and ux.yml do for theirs. A job GitHub cancelled at its time limit counts, and a person's cancellation doesn't. The next pass on main's current head closes it (issue #3612).",
+      "tests": [
+        "build_profiles::the_whole_page_clock_check_runs_on_main_and_nightly_and_never_on_a_pull_request",
+        "build_profiles::every_issue_about_main_failing_is_opened_labeled_p0",
+        "build_profiles::report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_cancelled"
+      ]
+    }
+  ]
+}

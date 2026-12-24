@@ -122,6 +122,7 @@ async function checkFirstView(page, agent) {
 test("the first view at today's volume holds at most 5,000 elements", async ({ page }) => {
   const agent = await startPerfAgent({ scale: 1 });
   try {
+    await page.clock.setFixedTime(agent.nowMs);
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.addInitScript(shown);
     await page.goto(agent.link);
@@ -136,6 +137,7 @@ test("the first view at today's volume holds at most 5,000 elements", async ({ p
 test("the web UI's cost on ten times a busy boss's data, held against its budgets", async ({ page }, testInfo) => {
   const agent = await startPerfAgent();
   try {
+    await page.clock.setFixedTime(agent.nowMs);
     await page.addInitScript(shown);
     const cdp = await page.context().newCDPSession(page);
     const net = new NetworkLog(agent.origin);

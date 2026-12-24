@@ -2338,8 +2338,10 @@ check's content. Its fixture and live stream are in [e2e/perf/](../e2e/perf) (#3
 fixture ([e2e/perf/fixture.mjs](../e2e/perf/fixture.mjs)) starts the UX check's test agent
 (`startAgent`'s `prepare` writes its files before the agent starts, and the agent gets its
 usual content too, including the running plan whose view opens). It adds about ten times a
-busy live boss's data, made from a fixed seed, so every run has the same data and only its
-times follow the clock:
+busy live boss's data, made from a fixed seed. The fixture and the test page start at noon
+UTC on 31 January 2025 (`PROOFKIN_TEST_NOW` overrides this in Unix milliseconds). The test
+agent uses the fixture time for retention, so the messages don't expire between runs.
+Elapsed times still measure real work:
 
 | What | How many | Notes |
 | --- | --- | --- |
@@ -3041,9 +3043,18 @@ Two tests in `tests/ui.rs` hold the first view to this budget,
 `the_first_view_keeps_its_load_budget_at_todays_volume` and
 `the_first_view_keeps_its_load_budget_at_ten_times_todays_volume`. Each writes the performance
 fixture ([e2e/perf/fixture.mjs](../e2e/perf/fixture.mjs) `--scale 1` or `--scale 10`) into a
-new boss and starts its web UI. `tests/load-budget.test.cjs` loads the whole page against it
+new boss and starts its web UI. The whole-page tests pass `PROOFKIN_TEST_NOW=1738324800000`
+(noon UTC, 31 January 2025) to the fixture, the page and the agent
+([#3612](https://github.com/mcbelton/proofkin/issues/3612)). The Rust harness sets the clock
+on its own test UI only. The standalone agent ignores the setting unless built with
+`test-peers` and running with stand-in peers on the local network, with both listeners on
+loopback. The page advances its own timers explicitly. The load budgets still measure real
+elapsed time. `tests/load-budget.test.cjs` loads the whole page against the test agent
 with the stream opened as the agent opens it. It counts uncompressed response bodies and
-checks for duplicate GETs by path, even with different queries.
+checks for duplicate GETs by path, even with different queries. The whole-page tests also
+check the exact 11 first reads, task groups and cards, and document element count at each
+volume, so crossing midnight on the test machine can't silently change what they measure
+([#3612](https://github.com/mcbelton/proofkin/issues/3612)).
 
 At both volumes, `tests/task-rows.test.cjs` also checks the **5,000-element** limit after
 startup ([#3184](https://github.com/mcbelton/proofkin/issues/3184),

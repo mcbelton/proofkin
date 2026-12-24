@@ -78,6 +78,7 @@ const regressionNow = (page) => page.evaluate(() => ({ ...window.__perfRegressio
 async function openWith(page, regression, arg) {
   const agent = await startPerfAgent();
   try {
+    await page.clock.setFixedTime(agent.nowMs);
     await page.addInitScript(shown);
     await page.addInitScript(regression, arg);
     const cdp = await page.context().newCDPSession(page);

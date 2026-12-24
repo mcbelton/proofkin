@@ -298,6 +298,15 @@ pub fn standing(item: &Item, domain: Option<&str>) -> &'static str {
 /// owner's organization's `domain`), its text, why it is the owner's (`ask`, see [`ask`]), and
 /// its snooze while it holds (`snoozed`, see [`super::Snooze`]). With `full`, its items too.
 pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Value {
+    request_json_at(request, full, domain, crate::runs::unix_now())
+}
+
+pub(crate) fn request_json_at(
+    request: &Request,
+    full: bool,
+    domain: Option<&str>,
+    now: u64,
+) -> Value {
     let places: Vec<Value> = request
         .places()
         .iter()
@@ -351,7 +360,7 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             "at": rfc3339(done.at),
         })),
         "context": request.context,
-        "snoozed": request.snoozed_at(crate::runs::unix_now()).map(|snooze| json!({
+        "snoozed": request.snoozed_at(now).map(|snooze| json!({
             "until_ms": snooze.until.map(ms),
             "at_ms": ms(snooze.at),
         })),

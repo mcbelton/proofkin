@@ -55,12 +55,16 @@ pub(super) fn refused(field: &str, error: impl std::fmt::Display) -> ApiError {
 pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    Ok(Json(state_of(&profile, &standin)))
+    Ok(Json(state_of(
+        &profile,
+        &standin,
+        s.clock.utc().timestamp(),
+    )))
 }
 
 /// The state [`state`] answers, of `standin`, `profile`'s stand-in.
-fn state_of(profile: &Profile, standin: &StandIn) -> Value {
-    let absence = Absence::now(standin.away, profile);
+fn state_of(profile: &Profile, standin: &StandIn, now: i64) -> Value {
+    let absence = Absence::for_profile(standin.away, profile, now);
     let inactive: Vec<Value> = standin
         .inactive_when(&absence)
         .into_iter()
@@ -152,7 +156,7 @@ fn state_of(profile: &Profile, standin: &StandIn) -> Value {
         "active": inactive.is_empty(),
         "inactive": inactive,
         "away": away_of(profile, standin.away, &absence),
-        "polls": polls_of(profile, standin, &absence),
+        "polls": polls_of(profile, standin, &absence, now),
         "label": {
             "text": label.text,
             "set": standin.label,
@@ -305,8 +309,7 @@ fn away_message_of(profile: &Profile, standin: &StandIn, absence: &Absence) -> V
 /// `show` names them), when the poll overdue now was due while it should poll, when it wasn't
 /// running while polls were due (newest first), why the times can't be read, if they can't,
 /// and the warning `show` gives when it should poll but doesn't run as a sign-in service.
-fn polls_of(profile: &Profile, standin: &StandIn, absence: &Absence) -> Value {
-    let now = chrono::Local::now().timestamp();
+fn polls_of(profile: &Profile, standin: &StandIn, absence: &Absence, now: i64) -> Value {
     let polling = standin.should_poll(profile, absence, now);
     let (polls, problem) = match Polls::load(&polls::path(profile)) {
         Ok(polls) => (polls, None),
@@ -441,6 +444,7 @@ fn offer(profile: &Profile) -> Value {
 /// in its second argument; a failure with no field named is the server's.
 fn save(
     profile: &Profile,
+    now: i64,
     change: impl FnOnce(&mut StandIn, &mut String) -> anyhow::Result<()>,
 ) -> Result<Json<Value>, ApiError> {
     let mut field = String::new();
@@ -450,7 +454,7 @@ fn save(
         Ok(())
     });
     match saved {
-        Ok(standin) => Ok(Json(state_of(profile, &standin))),
+        Ok(standin) => Ok(Json(state_of(profile, &standin, now))),
         Err(e) if field.is_empty() => Err(internal(format!("{e:#}"))),
         Err(e) => Err(refused(&field, format!("{e:#}"))),
     }
@@ -811,13 +815,17 @@ pub(super) async fn change(
     // Only the owner's name changes nothing of the stand-in: its file stays as it is.
     let saved = match (&name, settings.is_empty()) {
         (Some(_), true) => None,
-        _ => Some(save(&profile, |standin, field| {
-            for (name, change) in settings {
-                *field = name;
-                change.apply(&profile, standin)?;
-            }
-            Ok(())
-        })?),
+        _ => Some(save(
+            &profile,
+            s.clock.utc().timestamp(),
+            |standin, field| {
+                for (name, change) in settings {
+                    *field = name;
+                    change.apply(&profile, standin)?;
+                }
+                Ok(())
+            },
+        )?),
     };
     let Some(name) = name else {
         return saved.ok_or_else(|| internal("nothing was saved"));
@@ -828,7 +836,11 @@ pub(super) async fn change(
     s.owner_name_changed();
     let profile = s.profile_now();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    Ok(Json(state_of(&profile, &standin)))
+    Ok(Json(state_of(
+        &profile,
+        &standin,
+        s.clock.utc().timestamp(),
+    )))
 }
 
 /// Adds the topic `name`, or replaces the topic of that name, as `proofkin standin topic add`
@@ -915,7 +927,7 @@ pub(super) async fn put_topic(
     topic
         .check_fields_via(&profile, Via::Web)
         .map_err(|(field, e)| refused(field, format!("{e:#}")))?;
-    save(&profile, |standin, field| {
+    save(&profile, s.clock.utc().timestamp(), |standin, field| {
         // The checks passed: what can still fail is whether the askers may get the topic's
         // knowledge (see [`StandIn::add_topic`]).
         *field = "knowledge".to_owned();
@@ -973,7 +985,7 @@ pub(super) async fn delete_topic(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    save(&profile, |standin, field| {
+    save(&profile, s.clock.utc().timestamp(), |standin, field| {
         *field = "name".to_owned();
         standin.remove_topic(&name)?;
         Ok(())
@@ -993,7 +1005,7 @@ pub(super) async fn add_never(
         None => String::new(),
     };
     let profile = s.profile_now();
-    save(&profile, |standin, field| {
+    save(&profile, s.clock.utc().timestamp(), |standin, field| {
         *field = "subject".to_owned();
         standin.add_never(&subject)?;
         Ok(())
@@ -1007,7 +1019,7 @@ pub(super) async fn remove_never(
     Path(subject): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    save(&profile, |standin, field| {
+    save(&profile, s.clock.utc().timestamp(), |standin, field| {
         *field = "subject".to_owned();
         standin.remove_never(&subject)?;
         Ok(())
@@ -1343,7 +1355,7 @@ pub(super) async fn queue_entry(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    let now = crate::runs::unix_now();
+    let now = s.clock.secs();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let entries = log::entries(&profile, now, standin.retention_secs(), None)
         .map_err(|e| internal(format!("{e:#}")))?;
@@ -1889,7 +1901,7 @@ pub(super) async fn log_list(
         Asked::Within(secs) => secs,
     };
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    let now = crate::runs::unix_now();
+    let now = s.clock.secs();
     let mut entries = log::entries(&profile, now, standin.retention_secs(), Some(since))
         .map_err(|e| internal(format!("{e:#}")))?;
     entries.reverse();
@@ -1914,7 +1926,7 @@ pub(super) async fn log_entry(
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    let now = crate::runs::unix_now();
+    let now = s.clock.secs();
     let entries = log::entries(&profile, now, standin.retention_secs(), None)
         .map_err(|e| internal(format!("{e:#}")))?;
     match entries.iter().find(|entry| entry.id == id) {
@@ -1945,7 +1957,7 @@ pub(super) async fn digest_view(
             standin_versions::digest(&s, &profile, version, summary, &headers)
         }
         Asked::Within(secs) => {
-            let mut digest = digest_of(&profile, Some(secs), summary)?;
+            let mut digest = digest_of(&profile, Some(secs), summary, s.clock.utc().timestamp())?;
             if summary {
                 summarize_digest(&mut digest);
             }
@@ -1961,9 +1973,9 @@ pub(super) fn digest_of(
     profile: &Profile,
     since: Option<u64>,
     summary: bool,
+    now: i64,
 ) -> Result<Value, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    let now = chrono::Local::now().timestamp();
     let view = digest::View::of(profile, now, since, &chrono::Local)
         .map_err(|e| internal(format!("{e:#}")))?;
     let mut answer = view.to_json();
