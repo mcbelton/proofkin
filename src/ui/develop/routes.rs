@@ -178,7 +178,16 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
     if approving.is_some() {
         view["waiting"]["approving"] = json!(true);
     }
-    view["follow"] = follow::view(session);
+    // Shelf actions such as restoring a session can return it before its first GET.
+    let recovered;
+    let made = if let Some(made) = &session.made {
+        made
+    } else {
+        recovered = session.made_from_history();
+        view["made"] = json!(recovered);
+        &recovered
+    };
+    view["follow"] = follow::view(session, made);
     view["watch"] = watch::view(s, session);
     let costs = cost::costs(session, &cost::offered(s, session));
     if let Some(messages) = view["messages"].as_array_mut() {

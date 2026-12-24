@@ -1033,6 +1033,7 @@ mod tests {
                 Message::decided("a1", "I rejected your request to file it.", None, 5_000),
                 Message::owner("Don’t merge on “Fridays”.", 6_000),
             ],
+            made: Some(Vec::new()),
             follow: develop::FollowThrough::default(),
             named_by: develop::NamedBy::Owner,
             pinned: false,
