@@ -110,6 +110,7 @@ const sandbox = {
   document, Node, HTMLElement: Element, console, btoa, crypto: require("node:crypto").webcrypto,
   signIn: Promise.resolve(), authLost: false, token: "token", composerBusy: false, tracker: null,
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
+  localStorage: { getItem: () => null, setItem() {} },
   fetch: async (p, options = {}) => {
     const request = { method: options.method ?? "GET", path: p, body: options.body ? JSON.parse(options.body) : undefined };
     requests.push(request);
@@ -145,7 +146,7 @@ const sandbox = {
 };
 loadApp(sandbox, statement("const chat ="), statement("const PRIVATE_CHAT ="), statement("const chatOptionSignatures ="),
   statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="),
-  statement("const undoOffers ="), statement("const andList ="));
+  statement("const undoOffers ="), statement("const andList ="), statement("const CHAT_MEMORY_KEY ="));
 for (const file of ["chat-audience.js", "m365.js", "models.js", "markdown.js", "md-preview.js"]) {
   vm.runInContext(read(file), sandbox, { filename: file });
 }
@@ -1477,9 +1478,10 @@ async function pagingCases() {
 }
 
 async function receiptCases() {
-  // Under each answer, its Context chip: what went with its question, by the messages' ids, with
-  // why, the tokens of each part and the budget; none under one asked before receipts were kept.
+  // Under each answer, its Context chip: what went with its question, by name, with why, the
+  // tokens of each part and the budget; none under one asked before receipts were kept.
   const ids = Array.from({ length: 8 }, (_, n) => mid(700 + n));
+  const named = (seq, question) => ({ id: ids[seq], seq, question });
   const receipt = (answer, question, task, more) => ({
     answer, question, task, at_ms: 5000, tokens: { context: 0, question: 6, attachments: 0 },
     budget: { tokens: 8000, from: "fallback" }, rung: "whole", used: [], withheld: [], ...more,
@@ -1489,13 +1491,20 @@ async function receiptCases() {
     { id: ids[1], seq: 1, role: "answer", text: "An old answer.", at_ms: 5001, task: 60, by: "local" },
     { id: ids[2], seq: 2, role: "owner", text: "Why does the build fail?", at_ms: 5002, task: 61 },
     { id: ids[3], seq: 3, role: "answer", text: "A missing feature flag.", at_ms: 5003, task: 61, by: "local",
-      receipt: receipt(ids[3], ids[2], 61, { withheld: [{ part: "turn", ids: ids.slice(0, 2), why: "labels", labels: ["Confidential"] }] }) },
+      receipt: receipt(ids[3], ids[2], 61, {
+        withheld: [{ part: "turn", ids: ids.slice(0, 2), why: "labels", labels: ["Confidential"] }],
+        shown: { used: [], withheld: [{ part: "turn", turn: named(0, "Before receipts"), why: "labels", labels: ["Confidential"] }] },
+      }) },
     { id: ids[4], seq: 4, role: "owner", text: "And on Windows?", at_ms: 5004, task: 62 },
     { id: ids[5], seq: 5, role: "answer", text: "The path separator.", at_ms: 5005, task: 62, by: "local",
       receipt: receipt(ids[5], ids[4], 62, {
         budget: { tokens: 20000, window: 128000, from: "cap" }, tokens: { context: 1234, question: 4, attachments: 120 },
         rung: "left_out", used: [{ part: "turn", ids: ids.slice(2, 4), tokens: 1234 }],
         withheld: [{ part: "turn", ids: ids.slice(0, 2), why: "room" }],
+        shown: {
+          used: [{ part: "turn", turn: named(2, "Why does the build fail?"), tokens: 1234 }],
+          withheld: [{ part: "turn", turn: named(0, "Before receipts"), why: "room" }],
+        },
       }) },
     { id: ids[6], seq: 6, role: "owner", text: "And on macOS?", at_ms: 5006, task: 63 },
     { id: ids[7], seq: 7, role: "answer", text: "This question couldn't be answered.", at_ms: 5007, task: 63, by: "local", ended: "failed",
@@ -1503,6 +1512,10 @@ async function receiptCases() {
         budget: { tokens: 20000, window: 32000, from: "window" }, rung: "cut",
         used: [{ part: "turn", ids: ids.slice(4, 6), tokens: 900, cut: true }],
         withheld: [{ part: "turn", ids: ids.slice(2, 4), why: "follow_ups_off" }],
+        shown: {
+          used: [{ part: "turn", turn: named(4, "And on Windows?"), tokens: 900, cut: true }],
+          withheld: [{ part: "turn", turn: named(2, "Why does the build fail?"), why: "follow_ups_off" }],
+        },
       }) },
   ]));
   await sandbox.chatOpenAsk("c11");
@@ -1520,7 +1533,7 @@ async function receiptCases() {
   assert.equal(chip(ids[5]).getAttribute("aria-controls"), `ask-receipt-${ids[5]}`);
   assert.ok(panel(ids[5]).hidden);
 
-  // Opened, it lists the receipt; the questions it names are the ones read here.
+  // Opened, it lists the receipt, each turn by its question.
   await fire(chip(ids[5]), "click");
   assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "true");
   assert.ok(!panel(ids[5]).hidden);
@@ -1531,40 +1544,190 @@ async function receiptCases() {
     "Tokens: context 1,234, question 4, attachments 120.",
     "Older turns were left out for room; the latest that fit went whole.",
     "Used", "Withheld",
-    "Message ids only: a receipt keeps no message's text.",
+    "The receipt keeps no words: these are the conversation's and its memory's, as this page last read them.",
   ]);
-  const items = (answer) => panel(answer).querySelectorAll("li").map((li) => [
-    li.children[0].textContent, li.querySelectorAll("code").map((c) => c.textContent),
-  ]);
+  const items = (answer) => panel(answer).querySelectorAll("li").map((li) => li.textContent);
   assert.deepEqual(items(ids[5]), [
-    ["Turn · 1,234 tokens: “Why does the build fail?”", ids.slice(2, 4)],
-    ["Turn · no room was left for it: “Before receipts”", ids.slice(0, 2)],
+    "Turn · 1,234 tokens: “Why does the build fail?”",
+    "Turn · no room was left for it in the budget: “Before receipts”",
   ]);
   await fire(chip(ids[3]), "click");
   assert.deepEqual(lines(ids[3]).slice(1, 4), [
     "Budget: 8,000 tokens: the model window isn't known.", "Tokens: context 0, question 6.", "No earlier turn went with the question.",
   ]);
-  assert.deepEqual(items(ids[3]), [["Turn · its sensitivity labels aren't allowed: Confidential: “Before receipts”", ids.slice(0, 2)]]);
+  assert.deepEqual(items(ids[3]), ["Turn · its sensitivity labels aren't allowed: Confidential: “Before receipts”"]);
   await fire(chip(ids[7]), "click");
   assert.deepEqual(lines(ids[7]).slice(1, 4), [
     "Budget: 20,000 tokens: the model window of 32,000 tokens, less room for the answer and instructions.",
     "Tokens: context 0, question 6.", "Not even the latest turn fit whole: its answer was cut to fit.",
   ]);
   assert.deepEqual(items(ids[7]), [
-    ["Turn · 900 tokens · cut to fit: “And on Windows?”", ids.slice(4, 6)],
-    ["Turn · you turned off carrying this peer's turns to its follow-ups: “Why does the build fail?”", ids.slice(2, 4)],
+    "Turn · 900 tokens · cut to fit: “And on Windows?”",
+    "Turn · you turned off carrying this peer's turns to its follow-ups: “Why does the build fail?”",
   ]);
 
   // Open stays open as the conversation is drawn again; Escape closes it, the focus on its chip.
   sandbox.renderAskConversation();
   assert.ok(!panel(ids[5]).hidden);
   assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "true");
-  await fire(panel(ids[5]).querySelector("code"), "keydown", { key: "Escape" });
+  await fire(panel(ids[5]).querySelector("li button"), "keydown", { key: "Escape" });
   assert.ok(panel(ids[5]).hidden);
   assert.equal(chip(ids[5]).getAttribute("aria-expanded"), "false");
   assert.equal(document.activeElement, chip(ids[5]));
   await fire(chip(ids[3]), "click");
   await fire(chip(ids[7]), "click");
+}
+
+async function namedReceiptCases() {
+  // #3687: a receipt lists each thing once, a memory item by its words and a turn by its question,
+  // as links to the turn; what is gone, summed or withheld says so in words, and no id shows.
+  const id = (seq) => mid(2000 + seq);
+  const turn = (seq, more) => ({ id: id(seq), seq, question: `What about part ${seq}?`, ...more });
+  const item = (n, kind, text, cites, status = "active") => ({ id: `i${n}`, kind, text, status, cites });
+  const messages = Array.from({ length: 60 }, (_, seq) => ({
+    id: id(seq), seq, role: seq % 2 ? "answer" : "owner", text: seq % 2 ? `Answer ${seq}.` : `What about part ${seq}?`,
+    at_ms: 6000 + seq, task: 2000 + Math.floor(seq / 2), ...(seq % 2 ? { by: "local" } : {}),
+  }));
+  const answer = id(59);
+  messages[59].receipt = {
+    answer, question: id(58), task: 2029, at_ms: 6059, tokens: { context: 1292, question: 6, attachments: 0 },
+    budget: { tokens: 8000, from: "fallback" }, rung: "cut",
+    // As kept: the summed turns are withheld here, and one is used by a passage too, as is one left
+    // out for room.
+    used: [
+      { part: "pinned", ids: ["i1"], tokens: 12 }, { part: "summary", ids: ["i2", "i3", "i4", "i5"], tokens: 300 },
+      { part: "excerpt", ids: [id(9)], tokens: 40 }, { part: "excerpt", ids: [id(13)], tokens: 80 },
+      { part: "turn", ids: [id(56), id(57)], tokens: 900, cut: true },
+    ],
+    withheld: [
+      { part: "turn", ids: [id(14), id(15)], why: "labels", labels: ["Confidential", "Secret"] },
+      { part: "turn", ids: [id(16), id(17)], why: "m365" }, { part: "turn", ids: [id(92), id(93)], why: "responder" },
+      { part: "pinned", ids: ["i6"], why: "room" },
+      ...[6, 8, 90].map((seq) => ({ part: "turn", ids: [id(seq), id(seq + 1)], why: "summarized" })),
+      ...[12, 18].map((seq) => ({ part: "turn", ids: [id(seq), id(seq + 1)], why: "room" })),
+    ],
+    shown: {
+      used: [
+        { part: "pinned", items: [item(1, "fact", "Alice owns the launch budget.", [{ id: id(4), seq: 4, role: "owner" }])], tokens: 12 },
+        { part: "summary", tokens: 300, items: [
+          item(2, "decision", "Ship in May.", [{ id: id(21), seq: 21, role: "answer" }]),
+          { id: "i3", gone: true },
+          item(4, "instruction", "Answer in French.", [{ id: id(94) }, { id: id(22), seq: 22, role: "owner" }], "forgotten"),
+          item(5, "goal", "Cut the build time.", [{ id: id(94) }]),
+        ] },
+        { part: "turn", turn: turn(6), summed: true },
+        { part: "turn", turn: { id: id(90), deleted: true }, summed: true },
+        { part: "excerpt", turn: turn(8), tokens: 40, summed: true },
+        { part: "excerpt", turn: turn(12), tokens: 80, why: "room" },
+        { part: "turn", turn: turn(56), tokens: 900, cut: true },
+      ],
+      withheld: [
+        { part: "turn", turn: turn(14), why: "labels", labels: ["Confidential", "Secret"] },
+        { part: "turn", turn: turn(16, { answer_deleted: true }), why: "m365" },
+        { part: "turn", turn: { id: id(92), deleted: true }, why: "responder" },
+        { part: "pinned", items: [item(6, "step", "Tell the press.", [{ id: id(24), seq: 24, role: "owner" }])], why: "room" },
+        { part: "turn", turn: turn(18), why: "room" },
+      ],
+    },
+  };
+  const path = "/api/chat/conversations/c12";
+  const page = (end) => ({ body: {
+    ...conversation("c12", "The launch", ask("local", "this agent"), messages.slice(Math.max(0, end - 50), end)),
+    more: end > 50, message_count: 60,
+  } });
+  routes = { [`GET ${path}`]: () => page(60), [`GET ${path}?before=10`]: () => page(10) };
+  await sandbox.chatOpenAsk("c12");
+  await tick();
+  assert.ok(!P.chat.memory.open, "What it remembers is closed");
+
+  const chip = () => $(`#ask-context-${answer}`);
+  const panel = () => $(`#ask-receipt-${answer}`);
+  assert.equal(chip().textContent, "Context: 7 used, 5 withheld", "it counts what the receipt lists");
+  await fire(chip(), "click");
+  const [used, withheld] = panel().children.filter((n) => n.localName === "ul");
+  const [pinned, sum, ...turns] = used.children;
+  assert.equal(pinned.textContent, "Pinned item · 12 tokens: Fact: Alice owns the launch budget.");
+  assert.match(sum.textContent, /^Memory's sum · 300 tokens: Decision: /);
+  assert.deepEqual(sum.querySelectorAll("li").map((li) => li.textContent), [
+    "Decision: Ship in May.", "an item the memory no longer holds",
+    "Instruction: Answer in French. (you forgot it since)", "Goal: Cut the build time.",
+  ]);
+  assert.deepEqual(turns.map((li) => li.textContent), [
+    "Turn · as part of the memory's sum: “What about part 6?”",
+    "Turn · as part of the memory's sum: a deleted message",
+    "Excerpt · 40 tokens · as part of the memory's sum: “What about part 8?”",
+    "Excerpt · 80 tokens · the rest stayed out: no room was left for it in the budget: “What about part 12?”",
+    "Turn · 900 tokens · cut to fit: “What about part 56?”",
+  ]);
+  assert.deepEqual(withheld.children.map((li) => li.textContent), [
+    "Turn · its sensitivity labels aren't allowed: Confidential, Secret: “What about part 14?”",
+    "Turn · another responder answered it with Microsoft 365 content · its answer was deleted: “What about part 16?”",
+    "Turn · another responder answered it: a deleted message",
+    "Pinned item · no room was left for it in the budget: Step: Tell the press.",
+    "Turn · no room was left for it in the budget: “What about part 18?”",
+  ]);
+  // What the conversation still holds is a link; a deleted message, or an item without one, isn't.
+  const links = () => panel().querySelectorAll("button");
+  assert.deepEqual(links().map((b) => b.textContent), [
+    "Fact: Alice owns the launch budget.", "Decision: Ship in May.", "Instruction: Answer in French.",
+    ...[6, 8, 12, 56, 14, 16].map((seq) => `“What about part ${seq}?”`), "Step: Tell the press.", "“What about part 18?”",
+  ]);
+  for (const node of [chip(), panel(), ...panel().querySelectorAll("*")]) {
+    for (const said of [node.textContent, node.getAttribute("title"), node.getAttribute("aria-label")]) {
+      assert.doesNotMatch(said ?? "", /\bi\d+\b|[0-7][0-9A-HJKMNP-TV-Z]{25}/, "no raw id");
+    }
+  }
+
+  // Drawn again, the focus stays on its link. A link reads the older messages its turn is among,
+  // then frames and focuses the turn, though What it remembers is closed.
+  const link = (words) => links().find((b) => b.textContent === words);
+  const framed = () => $("#ask-feed").querySelectorAll("[data-cited]").map((n) => n.id);
+  link("Fact: Alice owns the launch budget.").focus();
+  sandbox.renderAskConversation();
+  assert.equal(document.activeElement, link("Fact: Alice owns the launch budget."));
+  const since = requests.length;
+  await fire(document.activeElement, "click");
+  await tick();
+  assert.deepEqual(requests.slice(since).map((r) => r.path), [`${path}?before=10`]);
+  assert.equal(document.activeElement.id, "ask-turn-2002");
+  assert.equal(document.activeElement.getAttribute("tabindex"), "-1", "it can take the focus");
+  assert.deepEqual(framed(), ["ask-turn-2002"]);
+  // An item's first message is deleted: its link shows the next one the conversation holds.
+  await fire(link("Instruction: Answer in French."), "click");
+  await tick();
+  assert.deepEqual(framed(), ["ask-turn-2011"]);
+  await fire(link("“What about part 14?”"), "click");
+  await tick();
+  assert.equal(document.activeElement.id, "ask-turn-2007");
+  assert.deepEqual(framed(), ["ask-turn-2007"]);
+
+  // Closed with Escape, the focus is back on the chip and the turn loses its frame.
+  link("“What about part 14?”").focus();
+  await fire(document.activeElement, "keydown", { key: "Escape" });
+  assert.ok(panel().hidden);
+  assert.equal(document.activeElement, chip());
+  assert.deepEqual(framed(), []);
+
+  // What it remembers, opened over an open receipt, keeps the turn framed, and so does the panel
+  // alone; once both are closed, a receipt opened later doesn't frame it again.
+  routes[`GET ${path}/memory`] = () => ({ body: { state: "kept", items: [], forgotten: [], corrections: [] } });
+  await fire(chip(), "click");
+  await fire(link("“What about part 14?”"), "click");
+  await tick();
+  sandbox.chatMemoryToggle();
+  await tick();
+  assert.deepEqual(framed(), ["ask-turn-2007"]);
+  await fire(chip(), "click");
+  sandbox.renderAskConversation();
+  assert.deepEqual(framed(), ["ask-turn-2007"]);
+  sandbox.chatMemoryToggle();
+  assert.deepEqual(framed(), []);
+  await fire(chip(), "click");
+  sandbox.renderAskConversation();
+  assert.deepEqual(framed(), []);
+  await fire(chip(), "click");
+  routes = {};
+  sandbox.resetAskConversation();
 }
 
 async function questionIdCases() {
@@ -1724,10 +1887,11 @@ async function contextLimitCases() {
   await retentionCases();
   await followUpCases();
   await pagingCases();
+  await namedReceiptCases();
   await receiptCases();
   await questionIdCases();
   await contextLimitCases();
-  console.log("ok: the chat's kept conversations are listed beside it latest activity first, open at their latest page (older ones as they are scrolled up, and the conversation they continue) and go on, start anew, rename, pin, archive and restore, delete with an undo, search, say what a follow-up to a peer's agent carries, quote an answer in the question, show each answer's receipt under a Context chip, send each question once with its id, and keep their retention and context limit");
+  console.log("ok: the chat's kept conversations are listed beside it latest activity first, open at their latest page (older ones as they are scrolled up, and the conversation they continue) and go on, start anew, rename, pin, archive and restore, delete with an undo, search, say what a follow-up to a peer's agent carries, quote an answer in the question, show each answer's receipt under a Context chip by names that link to its turns, send each question once with its id, and keep their retention and context limit");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

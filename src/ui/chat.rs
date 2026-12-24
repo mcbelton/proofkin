@@ -2112,7 +2112,8 @@ mod tests {
     /// #2064, part 3: each ask appends one receipt to its conversation's `receipts.jsonl`,
     /// naming its answer and question by their ids, with what the context engine used and
     /// withheld, and why, the tokens of each part and the budget, and none of the messages'
-    /// text. The page gets each answer's receipt with its history page, and by the answer's id.
+    /// text. The page gets each answer's receipt with its history page, and by the answer's id,
+    /// both with its turns named by their questions (#3687).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_ask_keeps_one_receipt_of_what_its_context_used_and_withheld_without_text() {
         use crate::chats::context::{BudgetFrom, Part, Rung, Why};
@@ -2206,6 +2207,13 @@ mod tests {
             assert!(!file.contains(text), "{text:?} is in a receipt: {file}");
         }
 
+        // Each is served as it was kept, with what it holds named beside it (#3687).
+        let check = |mut served: Value, at: usize| {
+            let shown = served.as_object_mut().unwrap().remove("shown").unwrap();
+            assert_eq!(served, json!(receipts[at]));
+            shown
+        };
+
         // With the history page: each answer with its receipt; questions without one.
         let page = super::super::chats::get(
             State(app.clone()),
@@ -2216,10 +2224,18 @@ mod tests {
         .unwrap();
         let page = body_of(page).await;
         let messages = page["messages"].as_array().unwrap();
-        for (at, receipt) in receipts.iter().enumerate() {
-            assert_eq!(messages[2 * at + 1]["receipt"], json!(receipt));
+        for at in 0..receipts.len() {
+            check(messages[2 * at + 1]["receipt"].clone(), at);
             assert!(messages[2 * at].get("receipt").is_none());
         }
+        let shown = check(messages[5]["receipt"].clone(), 2);
+        assert_eq!(shown["used"][0]["turn"]["question"], "Who leads Osprey?");
+        assert_eq!(shown["used"][0]["turn"]["seq"], 2);
+        let left = &shown["withheld"][0];
+        assert_eq!(left["why"], "room");
+        let question = left["turn"]["question"].as_str().unwrap();
+        assert!(question.starts_with("Describe the Osprey plan in detail"));
+        assert!(question.chars().count() <= 60, "{question}");
 
         // By the answer's id.
         let by_id = |answer: String| {
@@ -2229,7 +2245,7 @@ mod tests {
             )
         };
         let served = by_id(receipts[2].answer.clone()).await.unwrap();
-        assert_eq!(body_of(served).await, json!(receipts[2]));
+        assert_eq!(check(body_of(served).await, 2), shown);
         let (status, _) = by_id(receipts[2].question.clone()).await.unwrap_err();
         assert_eq!(
             status,

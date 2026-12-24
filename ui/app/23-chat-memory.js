@@ -88,7 +88,12 @@ async function loadChatMemory() {
     memory.loading.again = true;
     return;
   }
-  if (memory.for !== id) chatMemoryReset(id);
+  if (memory.for !== id) {
+    const cited = chatMemoryTurnOf(memory.cited) ? memory.cited : null;
+    chatMemoryReset(id);
+    // A receipt's link may have shown a turn before the panel was first read.
+    memory.cited = cited;
+  }
   const load = { id, again: false };
   memory.loading = load;
   memory.stale = false;
@@ -126,6 +131,7 @@ function chatMemoryToggle() {
   memory.open = !memory.open;
   localStorage.setItem(CHAT_MEMORY_KEY, memory.open ? "open" : "closed");
   if (memory.open) loadChatMemory();
+  else chatMemoryUnframe();
   chatMemoryShow();
 }
 
@@ -206,10 +212,19 @@ function chatMemoryLabelWords(labels) {
   return `Microsoft 365 content labeled ${andList.format(known)}${unknown}`;
 }
 
-/** Whether `turn` is the one an item's link showed last, while the panel shows. */
+/** Whether `turn` is the one a link of the panel or of an answer's receipt showed last, while
+ * either shows. */
 function chatMemoryCites(turn) {
-  const cited = chatMemoryView() ? chat.memory.cited : null;
-  return Boolean(cited) && (turn.question === cited || turn.answer === cited);
+  const cited = chat.memory?.cited;
+  return Boolean(cited) && (turn.question === cited || turn.answer === cited)
+    && (Boolean(chatMemoryView()) || chatReceiptShown());
+}
+
+/** The panel or a receipt closed: once neither shows, the turn a link showed loses its frame. */
+function chatMemoryUnframe() {
+  if (!chat.memory?.cited || chatMemoryView() || chatReceiptShown()) return;
+  chat.memory.cited = null;
+  $("#ask-feed").querySelector("[data-cited]")?.removeAttribute("data-cited");
 }
 
 /** Under an answer of the open conversation, while the panel shows what it remembers: Mark as
@@ -268,8 +283,9 @@ async function chatMemoryMarkCorrection(answer, marked, focus) {
   else chatMemoryFocus(focus, $("#chat-memory-h"));
 }
 
-/** Shows the turn of message `cite` (as an item cites it) in the conversation, reading its older
- * pages until the page has it, and focuses it; it stays marked while the panel shows. */
+/** Shows the turn of message `cite` (as an item cites it, or a receipt names it) in the
+ * conversation, reading its older pages until the page has it, and focuses it; it stays marked
+ * while the panel or a receipt shows. */
 async function chatMemoryShowTurn(cite) {
   const memory = chat.memory;
   const thread = chat.thread;
