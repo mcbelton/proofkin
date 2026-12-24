@@ -888,7 +888,7 @@ async fn main() -> Result<ExitCode> {
             if off {
                 println!(
                     "{}'s plans keep work off this machine: squad, #any and fallback steps \
-                     never go to an agent here",
+                     never go to an agent here, except pull request steps whose branch is here",
                     profile.name
                 );
             } else {

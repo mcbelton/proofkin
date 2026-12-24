@@ -58,6 +58,23 @@ impl Boss for Hands {
         Ok((started.plan, started.run))
     }
 
+    fn members(&self) -> Option<fix_main::Members> {
+        let agent = &self.s.agent;
+        // Not a peer gone on purpose that is still closing its connection, as placement has it.
+        let peers = agent
+            .peers()
+            .into_iter()
+            .filter(|peer| agent.departure(&peer.name).is_none())
+            .collect();
+        Some(fix_main::Members {
+            work_off: agent.work_off(),
+            machine: agent.machine_id(),
+            peers,
+            squads: self.s.squads.lock().unwrap().clone(),
+            trust: agent.trusted(),
+        })
+    }
+
     fn plans(&self) -> Vec<LivePlan> {
         let running: Vec<(u64, String, Priority, Arc<Plan>)> = self
             .s

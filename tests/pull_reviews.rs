@@ -2012,7 +2012,19 @@ impl Fixture {
             run_id: Some("boss-merge-test".into()),
             ..ctx
         };
-        let pull = json!({
+        ctx.resume.pulls.insert(
+            "ship".into(),
+            serde_json::from_value(self.open_pull(true)).unwrap(),
+        );
+        let mut lines = vec!["track: off", "impl @worker:app Signed work"];
+        lines.extend_from_slice(steps);
+        self.run_merge_plan(&lines, ctx)
+    }
+
+    /// Pull request #7, which the worker opened, as a resumed run goes on with it: watched by
+    /// the boss (`on_boss`), or followed by a peer.
+    fn open_pull(&self, on_boss: bool) -> Value {
+        json!({
             "request": {
                 "pull": {"number": 7, "url": "https://github.com/acme/app/pull/7"},
                 "signed": self.signed_work,
@@ -2020,14 +2032,8 @@ impl Fixture {
                 "why": "worker was gone",
             },
             "repo": {"host": "github.com", "slug": "acme/app"},
-            "on_boss": true,
-        });
-        ctx.resume
-            .pulls
-            .insert("ship".into(), serde_json::from_value(pull).unwrap());
-        let mut lines = vec!["track: off", "impl @worker:app Signed work"];
-        lines.extend_from_slice(steps);
-        self.run_merge_plan(&lines, ctx)
+            "on_boss": on_boss,
+        })
     }
 
     /// Step `impl` done by the worker: the signed work its plan's pull request step opens.
@@ -9625,6 +9631,134 @@ fn a_pull_request_step_fixes_a_failed_required_check_on_its_head() {
             assert_eq!(f.calls("FailedJobLog"), [json!({"head": f.signed})]);
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
             f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+impl Fixture {
+    /// A fixture whose worker is on the boss's machine, with work kept off that machine. Both
+    /// tell the machine by the home folder `home`.
+    async fn with_work_off(gh: &Path, mode: Mode, home: &Path) -> Self {
+        let home = home.to_path_buf();
+        let mut f = Fixture::build(gh, mode, Vec::new(), None, None, None, {
+            let home = home.clone();
+            move |worker, _| worker.machine_home = Some(home)
+        })
+        .await;
+        let id = f.boss.id();
+        f.boss.shutdown().await;
+        wait_for("the worker sees the old boss gone", || {
+            f.worker.peers().iter().all(|peer| peer.id != id)
+        })
+        .await;
+        let mut config = boss_config(f.boss_key.clone(), f.worker.id(), None);
+        config.machine_home = Some(home);
+        f.rebind_boss_config(config).await;
+        wait_for("the worker to be on the boss's machine", || {
+            let own = f.boss.machine_id();
+            own.is_some()
+                && f.boss
+                    .peers()
+                    .iter()
+                    .any(|peer| peer.machine.as_ref().map(|m| m.id.clone()) == own)
+        })
+        .await;
+        f.boss.set_work_off(true);
+        f
+    }
+}
+
+/// Issue #3938: with work kept off the boss's machine, the CI fix round of a pull request step
+/// on a squad runs on the worker there that holds the step's branch, its card still saying why.
+#[test]
+fn with_work_off_a_ci_fix_round_runs_on_the_boss_machine_where_its_branch_is() {
+    with_fake_gh(
+        "with_work_off_a_ci_fix_round_runs_on_the_boss_machine_where_its_branch_is",
+        async |gh| {
+            let own = tempfile::tempdir().unwrap();
+            let mut f = Fixture::with_work_off(gh, Mode::Replies, own.path()).await;
+
+            f.fail_ci_here();
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "retro: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr #any:app update=off",
+                ],
+                RunContext::default(),
+            );
+            wait_for("the CI fix comment", || {
+                f.ci_comments().len() == 1 || run.task.is_finished()
+            })
+            .await;
+            assert_eq!(f.ci_comments().len(), 1);
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["show", "-s", "--format=%P", &f.head()]
+                ),
+                f.signed
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let updates = run.updates.clone();
+            f.state["state"] = json!("MERGED");
+            f.save();
+            let StepState::Done { peer, .. } = run.finish().await else {
+                panic!("ship didn't finish");
+            };
+            assert_eq!(peer, "worker");
+            let cards = updates.lock().unwrap().clone();
+            let why = "runs here though work is kept off this machine: its branch is here";
+            let round: Vec<_> = (cards.iter())
+                .filter(|card| card.text.contains("CI fixes 1 of"))
+                .collect();
+            assert!(!round.is_empty(), "{cards:?}");
+            assert!(
+                round.iter().all(|card| card.text.contains(why)),
+                "{round:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3938: a squad's pull request step placed with its pull request open already goes again
+/// to the worker of the boss's machine that opened it, while work is kept off that machine and no
+/// other member can take it over. Its card says why it runs there, and that it follows it again.
+#[test]
+fn with_work_off_an_open_pull_request_is_followed_again_on_the_boss_machine() {
+    with_fake_gh(
+        "with_work_off_an_open_pull_request_is_followed_again_on_the_boss_machine",
+        async |gh| {
+            let own = tempfile::tempdir().unwrap();
+            let mut f = Fixture::with_work_off(gh, Mode::Off, own.path()).await;
+            let mut ctx = RunContext::default();
+            ctx.resume.pulls.insert(
+                "ship".into(),
+                serde_json::from_value(f.open_pull(false)).unwrap(),
+            );
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "retro: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr #any:app update=off comments=off",
+                ],
+                ctx,
+            );
+            run.says(
+                "runs here though work is kept off this machine: its branch is here; asked to \
+                 follow the open pull request again: worker was gone",
+            )
+            .await;
+            f.state["state"] = json!("MERGED");
+            f.save();
+            let StepState::Done { peer, .. } = run.finish().await else {
+                panic!("ship didn't finish");
+            };
+            assert_eq!(peer, "worker");
             f.shutdown().await;
         },
     );

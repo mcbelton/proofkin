@@ -218,6 +218,23 @@ the plan's card links the issue and its pull request's `Closes` names it. The fe
 audit log say what the triage found and which plan started, and a comment on the issue does
 too.
 
+## Where the plan's steps run
+
+While work is [kept off the boss's machine](plans.md#work-off), the boss doesn't start the plan
+(a revert's too) with steps that name that machine's agents. Each step a model runs that the
+draft put on one goes to a squad instead: its own `or #squad`, else the squad the plan's other
+steps in that folder use, else the one the folder's plan conventions name, else `#any`. It is
+then placed as any squad step is, never on that machine, and waits while the members elsewhere
+are busy. The pull request step goes with the step whose branch it opens.
+
+A step runs on that machine only when no other member of its squad can run it: none is
+connected, or each is paused, on standby, or lacks the folder, a check, the access or the model
+the step needs. The plan then names the agent there that runs it, and its description, on the
+plan's card, says why: *Work is kept off this machine, but find, fix and review run on it (w1),
+because no other member can run them: w2 doesn't share folder app.* A step marked `pin=own`
+stays on its peer, and the description says that too. While work is on, the plan starts with its
+steps where the draft put them.
+
 ## One plan per break
 
 An issue is taken once and gets one plan. A new failure of the same workflow is a comment on its

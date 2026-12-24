@@ -24,7 +24,7 @@
     {
       "id": "PLAN-STEP-MOVES-1050-3",
       "area": "plans",
-      "claim": "With work kept off the boss's machine (proofkin machine work off, or Keep work off this machine in the web UI's settings), no squad, #any or fallback step goes to an agent with the boss's machine ID, even when no member elsewhere can run it: the step waits and says why, and goes there once work may run on it again. A step named for that agent still goes to it (issue #1050).",
+      "claim": "With work kept off the boss's machine (proofkin machine work off, or Keep work off this machine in the web UI's settings), no squad, #any or fallback step goes to an agent with the boss's machine ID, even when no member elsewhere can run it: the step waits and says why, and goes there once work may run on it again. A step named for that agent still goes to it, as does a pull request step whose branch it holds (issue #1050, #3938).",
       "tests": [
         "lib::plan::placement::with_work_off_no_squad_step_goes_to_an_agent_on_the_boss_machine",
         "agents::with_work_off_no_step_goes_to_an_agent_on_the_boss_machine"
