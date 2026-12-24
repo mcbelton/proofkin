@@ -65,12 +65,22 @@ fn item_key(repo: Option<&str>, number: u64) -> String {
     format!("{}#{number}", repo.unwrap_or_default())
 }
 
+impl Item {
+    pub(super) fn ready_to_plan(&self, board: bool) -> bool {
+        self.kind == "issue"
+            && self.open
+            && !self.has_open_pull
+            && (!board || self.status.as_deref().is_some_and(is_ready))
+            && !matches!(self.sub_issues, Some((done, total)) if total > 0 && done >= total)
+    }
+}
+
 /// The open issues among the board's `items` (the tracker `tracker_repo`'s) that are Ready to
 /// plan: on a board (`board`), those whose status is Ready, else every open issue. Left out
 /// are those whose sub-issues are all closed (they are done, for the owner to close) and those
-/// a plan running here works on. They come in Board items' order ([`rank`], then the oldest:
-/// the first opened, then the lowest number), so those past [`MAX_READY`] are the least
-/// urgent.
+/// a running plan or open pull request works on. They come in Board items' order ([`rank`],
+/// then the first opened, then the lowest number), so those past [`MAX_READY`] are the
+/// least urgent.
 pub fn ready_items(
     items: &[Item],
     board: bool,
@@ -89,11 +99,7 @@ pub fn ready_items(
         .collect();
     let mut ready: Vec<(Option<i64>, ReadyItem)> = items
         .iter()
-        .filter(|item| item.kind == "issue" && item.open)
-        .filter(|item| !board || item.status.as_deref().is_some_and(is_ready))
-        .filter(
-            |item| !matches!(item.sub_issues, Some((done, total)) if total > 0 && done >= total),
-        )
+        .filter(|item| item.ready_to_plan(board))
         .filter_map(|item| {
             let number = item.number?;
             let repo = item.repo.as_deref().unwrap_or(tracker_repo);
@@ -526,12 +532,23 @@ fn plain(text: &str) -> String {
 }
 
 /// What [`suggest_next`] answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Suggested {
     pub suggestions: Vec<Suggestion>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub tries: u32,
+}
+
+impl Suggested {
+    pub(crate) fn retain(&mut self, keep: impl Fn(Option<&str>, u64) -> bool) {
+        self.suggestions.retain_mut(|pick| {
+            pick.target
+                .together
+                .retain(|other| keep(other.repo.as_deref(), other.item));
+            keep(pick.repo.as_deref(), pick.item)
+        });
+    }
 }
 
 /// Asks `executor`'s `model` which of `ctx`'s Ready items to plan next (see [`prompt`]),
@@ -601,6 +618,7 @@ mod tests {
             parent: None,
             sub_issues: None,
             pull_requests: Vec::new(),
+            has_open_pull: false,
             labels: Vec::new(),
             children: Vec::new(),
             more_children: 0,

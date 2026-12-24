@@ -9,6 +9,14 @@
         "ui::board_items_suggest_next_keeps_the_models_markup_inert",
         "ui::board_items_suggestions_draft_with_a_model_opens_filled_in_and_submits_nothing"
       ]
+    },
+    {
+      "id": "TRK-BOARD-SUGGEST-REFRESH-3613",
+      "area": "tracking",
+      "claim": "Suggest next shows the last suggestions and their age while updating, or just updating when there are none yet. It polls GET without another POST and announces the result politely. A suggestion that moves keeps its Draft button's focus and selected title text, the lists keep their scroll positions, and the filter keeps its selection. An error leaves the last suggestions visible. Closing Board items stops polling and a late reply cannot restart it.",
+      "tests": [
+        "ui::board_items_suggest_next_refreshes_the_last_suggestions_in_place"
+      ]
     }
   ]
 }

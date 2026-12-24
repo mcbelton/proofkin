@@ -1,12 +1,12 @@
 // Cases for Board items' Suggest next (#2812; suggestTrackerNext in ui/app/60-workiq.js), run by
 // tests/ui.rs: the dialog as the page draws it (app.js's own functions, with ui/plan-tree.js,
 // ui/menu.js and ui/markdown.js, on the small fake page of tests/fake-page.cjs), on a fake board
-// and a fake POST /api/tracker/suggest. Suggest next asks once while it waits, busy and saying
-// so; the model's suggestions show ranked, each marked as the model's, with why now and its
+// and a fake /api/tracker/suggest. Suggest next asks once, shows the last answer and polls for
+// the refresh; the model's suggestions show ranked, each marked as the model's, with why now and its
 // target as bullets; all the model wrote stays text (no element, link or image from it, hidden
 // characters shown); an error and an empty answer each say so; and a suggestion's Draft with a
 // model… opens Describe filled in with its item and target, submitting nothing.
-// Sections: shown, inert, draft (none: all of them).
+// Sections: shown, refresh, inert, draft (none: all of them).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -22,6 +22,7 @@ Element.prototype.hidePopover = function hidePopover() {};
 let answer = () => assert.fail("no request was expected");
 // Every request: its method, path and body.
 const asked = [];
+const timers = new Map();
 let drafting = 0;
 const sandbox = {
   document, Node, HTMLElement: Element,
@@ -29,9 +30,11 @@ const sandbox = {
     return newEvent(type);
   },
   localStorage: { getItem: () => null, setItem: () => {} },
-  // Nothing here waits on a timer: those the page sets (a request's limit) never fire.
-  setTimeout: () => 0,
-  clearTimeout: () => {},
+  setTimeout: (fn, ms) => {
+    timers.set(fn, ms);
+    return fn;
+  },
+  clearTimeout: (fn) => timers.delete(fn),
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
@@ -131,6 +134,20 @@ async function suggest(reply) {
   await fire(button, "click");
 }
 
+async function poll(reply) {
+  assert.equal(timers.size, 1);
+  const [[tick, ms]] = timers;
+  assert.ok(ms >= 1000 && ms <= 10000, `poll interval ${ms} ms`);
+  timers.delete(tick);
+  const before = asked.length;
+  answer = (request) => {
+    assert.deepEqual(request, { method: "GET", path: "/api/tracker/suggest", body: null });
+    return reply;
+  };
+  await tick();
+  assert.equal(asked.length, before + 1);
+}
+
 const shown = () => list.querySelectorAll("li.tracker-suggestion");
 const points = (li) => li.querySelector("ul.tracker-suggestion-points").children.map((p) => p.textContent);
 const draftOf = (li) => li.querySelector("button");
@@ -159,7 +176,7 @@ async function shownCases() {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(button.getAttribute("aria-disabled"), "true");
   assert.equal(button.textContent, "Suggesting…");
-  assert.equal(status.textContent, "Asking your profile's model what to plan next…");
+  assert.equal(status.textContent, "updating…");
   assert.equal(list.getAttribute("aria-busy"), "true");
   await fire(button, "click");
   assert.equal(asked.length, 1, "a second press while busy asks nothing");
@@ -225,6 +242,124 @@ async function shownCases() {
   release({ body: suggestions() });
   await late;
   assert.equal(shown().length, 0);
+}
+
+async function refreshCases() {
+  await open();
+  const at = Date.now() - 5 * 60_000;
+  const stale = { ...suggestions(), state_at_ms: at, state_refreshing: true };
+  await suggest({ body: stale });
+  assert.equal(shown().length, 3, "the POST shows the last suggestions before the first poll");
+  assert.equal(status.textContent, `Updated ${sandbox.fromNow(at / 1000)} · updating…`);
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  await fire(button, "click");
+  assert.equal(asked.length, 1, "no second POST while polling");
+
+  const [first, second] = shown();
+  const title = second.querySelector(".tracker-suggestion-title").lastChild;
+  const selection = {
+    anchorNode: title, anchorOffset: 4, focusNode: title, focusOffset: 1,
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      Object.assign(this, { anchorNode, anchorOffset, focusNode, focusOffset });
+    },
+  };
+  document.getSelection = () => selection;
+  draftOf(second).focus();
+  list.scrollTop = 45;
+  const boardList = $("#tracker-items");
+  boardList.scrollTop = 120;
+  const boardRow = boardList.firstElementChild;
+  await poll({ body: stale });
+  assert.equal(shown()[0], first, "unchanged poll keeps the rows");
+  assert.equal(document.activeElement, draftOf(second));
+
+  // The same item moves up, with a new target. A different repository also has that number.
+  const next = stale.suggestions[1];
+  const updated = { ...next, target: { where: "#docs" } };
+  await poll({ body: {
+    suggestions: [updated, { ...next, repo: "acme/other" }], state_at_ms: Date.now(), state_refreshing: false,
+  } });
+  assert.equal(timers.size, 0);
+  assert.equal(button.getAttribute("aria-disabled"), null);
+  assert.equal(list.getAttribute("aria-busy"), null);
+  assert.match(status.textContent, /The model suggests 2 items/);
+  assert.doesNotMatch(status.textContent, /updating/);
+  assert.equal(shown().length, 2);
+  assert.equal(points(shown()[0])[1], "Target: where: #docs");
+  assert.equal(document.activeElement, draftOf(shown()[0]));
+  const moved = shown()[0].querySelector(".tracker-suggestion-title").lastChild;
+  assert.equal(selection.anchorNode, moved);
+  assert.equal(selection.focusNode, moved);
+  assert.deepEqual([selection.anchorOffset, selection.focusOffset], [4, 1]);
+  delete document.getSelection;
+  assert.equal(list.scrollTop, 45);
+  assert.equal(boardList.scrollTop, 120);
+  assert.equal(boardList.firstElementChild, boardRow);
+  await fire(document.activeElement, "click");
+  assert.equal(draftGoal.value, "Plan #2790, on #docs.");
+
+  await open();
+  await suggest({ body: { suggestions: [], state_at_ms: null, state_refreshing: true } });
+  assert.equal(status.textContent, "updating…");
+  assert.ok(list.hidden);
+  const filter = $("#tracker-items-filter");
+  filter.value = "sign-in";
+  filter.focus();
+  filter.selectionStart = 1;
+  filter.selectionEnd = 4;
+  await poll({ body: { ...stale, state_refreshing: false } });
+  assert.ok(!list.hidden);
+  assert.equal(document.activeElement, filter);
+  assert.deepEqual([filter.value, filter.selectionStart, filter.selectionEnd], ["sign-in", 1, 4]);
+
+  await suggest({ body: stale });
+  const kept = shown()[0];
+  await poll({ body: { ...stale, state_refreshing: false, error: "Model unavailable" } });
+  assert.equal(error.textContent, "Model unavailable");
+  assert.equal(status.textContent, `Updated ${sandbox.fromNow(at / 1000)}`);
+  assert.equal(shown()[0], kept);
+  assert.equal(timers.size, 0);
+  await suggest({ body: stale });
+  assert.equal(error.textContent, "");
+  await poll({ status: 502, body: { error: "Read failed" } });
+  assert.equal(error.textContent, "Read failed");
+  assert.equal(shown()[0], kept);
+  assert.equal(timers.size, 0);
+
+  // The previous ranking survived the failure, but all its issues are now taken.
+  await suggest({ body: stale });
+  await poll({ body: { ...stale, suggestions: [], state_refreshing: false, error: "Model unavailable" } });
+  assert.equal(error.textContent, "Model unavailable");
+  assert.ok(list.hidden);
+  assert.equal(shown().length, 0);
+
+  await suggest({ body: stale });
+  draftOf(shown()[0]).focus();
+  await poll({ body: { suggestions: [], state_at_ms: Date.now(), state_refreshing: false } });
+  assert.equal(document.activeElement, button, "the focused suggestion is gone");
+  assert.ok(list.hidden);
+  assert.equal(status.textContent, "The model suggested nothing to plan next.");
+
+  await suggest({ body: stale });
+  assert.equal(timers.size, 1);
+  dialog.close();
+  assert.equal(timers.size, 0, "closing stops polling");
+  assert.equal(button.getAttribute("aria-disabled"), null);
+
+  await open();
+  await suggest({ body: stale });
+  let release;
+  answer = () => new Promise((resolve) => { release = resolve; });
+  const [tick] = timers.keys();
+  timers.delete(tick);
+  const late = tick();
+  await new Promise((resolve) => setImmediate(resolve));
+  dialog.close();
+  await open();
+  release({ body: stale });
+  await late;
+  assert.ok(list.hidden);
+  assert.equal(timers.size, 0, "an old reply can't restart the poll");
 }
 
 async function inertCases() {
@@ -334,7 +469,7 @@ async function draftCases() {
   assert.deepEqual(asked, []);
 }
 
-const sections = { shown: shownCases, inert: inertCases, draft: draftCases };
+const sections = { shown: shownCases, refresh: refreshCases, inert: inertCases, draft: draftCases };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
   for (const name of chosen) {

@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -48,6 +48,10 @@ use crate::{Agent, Profile, TrustedPeer};
 
 /// The variable that names the file of stand-in peers.
 pub const ENV: &str = "PROOFKIN_TEST_PEERS";
+
+/// Only the standalone performance agent sets this, after checking its throwaway
+/// profile and loopback listeners. In-process tests use a clock per UI instead.
+pub static FIXTURE_MS: OnceLock<u64> = OnceLock::new();
 
 /// How often a stand-in sends its `messages` again, and dials the agent again if it isn't
 /// connected.

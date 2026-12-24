@@ -67,7 +67,8 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
         }),
         _ => Value::Null,
     };
-    let usage = match Audit::for_profile(&holder).report() {
+    let audit = Audit::for_profile(&holder).with_clock(std::sync::Arc::new(s.clock));
+    let usage = match audit.report() {
         Ok(report) => json!({
             "day": report.day.to_string(),
             "today": report.today,

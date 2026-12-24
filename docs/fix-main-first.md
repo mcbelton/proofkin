@@ -1,7 +1,8 @@
 # Fix main first
 
 When main fails, the repository's workflows open an issue labeled `P0` (#1877): "CI is failing
-on main", "Windows CI is failing on main", "UX check is failing on main". They comment on it
+on main", "Windows CI is failing on main", "UX check is failing on main", "Whole-page clock
+check is failing on main". They comment on it
 when main fails again, and close it once main passes. A job GitHub cancelled on main because it
 ran past its time limit counts as a failure there: its line in the issue says it was
 `cancelled after running past its time limit` in the run's attempt it names, followed by

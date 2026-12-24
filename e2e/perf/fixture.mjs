@@ -5,8 +5,8 @@
 // Inbox requests besides the seeded ones, and a Lead session of 2,000 messages.
 // startPerfAgent() starts the UX check's test agent on them, with its usual content (seed.mjs:
 // the running plan whose view opens, its stand-in peers and the rest), then adds 1,500 feed
-// lines through the test hooks (src/ui/perf_hooks.rs). The data comes from a fixed seed, so
-// each run has the same; only its times follow the clock.
+// lines through the test hooks (src/ui/perf_hooks.rs). The data comes from a fixed seed
+// and the whole-page tests use a fixed clock.
 //
 //   node e2e/perf/fixture.mjs --write DIR   write the files into profile folder DIR, and print
 //                                           how many of each it wrote, as JSON; with
@@ -20,6 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startAgent } from "../agent/start.mjs";
+import { testNow } from "./clock.cjs";
 
 /** How many of each the fixture has. The agent keeps the newest 500 of the feed's lines
  * (FEED_LIMIT in src/ui.rs), as a busy boss does. */
@@ -326,7 +327,7 @@ export function scaledCounts(scale = 10) {
 /** Writes the fixture's files into profile folder `profileDir`, their times counted back from
  * `nowMs`. The Inbox's requests go after any it has already. `scale` picks the volume
  * (scaledCounts: 10, the default, is COUNTS). Returns how many of each it wrote. */
-export function prepare(profileDir, nowMs = Date.now(), { scale = 10 } = {}) {
+export function prepare(profileDir, nowMs = testNow(), { scale = 10 } = {}) {
   const counts = scaledCounts(scale);
   const r = random(3185);
   const now = Math.floor(nowMs / 1000);
@@ -390,7 +391,10 @@ export async function call(agent, method, route, body) {
  */
 export async function startPerfAgent({ quiet = true, scale = 10 } = {}) {
   let fixture = null;
-  const agent = await startAgent({ quiet, prepare: (profileDir) => { fixture = prepare(profileDir, Date.now(), { scale }); } });
+  const nowMs = testNow();
+  const agent = await startAgent({
+    quiet, nowMs, prepare: (profileDir) => { fixture = prepare(profileDir, nowMs, { scale }); },
+  });
   try {
     const { added } = await call(agent, "POST", "/api/test/feed", { items: feedLines(fixture.feed) });
     if (added !== fixture.feed) throw new Error(`the feed took ${added} lines, not ${fixture.feed}`);
@@ -406,7 +410,7 @@ export async function startPerfAgent({ quiet = true, scale = 10 } = {}) {
     await agent.stop();
     throw err;
   }
-  return Object.assign(agent, { fixture, lead: LEAD_SESSION });
+  return Object.assign(agent, { fixture, nowMs, lead: LEAD_SESSION });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -416,7 +420,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (!dir) throw new Error("--write needs the profile folder to write into");
     const scaleAt = process.argv.indexOf("--scale");
     const scale = scaleAt > 0 ? Number(process.argv[scaleAt + 1]) : 10;
-    console.log(JSON.stringify(prepare(path.resolve(dir), Date.now(), { scale })));
+    console.log(JSON.stringify(prepare(path.resolve(dir), testNow(), { scale })));
   } else {
     const agent = await startPerfAgent({ quiet: false });
     try {

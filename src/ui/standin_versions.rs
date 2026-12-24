@@ -82,11 +82,11 @@ pub(super) struct Versions {
 impl Versions {
     /// The three collections, each keeping in folder `dir` the version its next start begins
     /// at (see [`Collection::kept_in`]).
-    pub fn kept_in(dir: &Path) -> Self {
+    pub fn kept_in(dir: &Path, now: u64) -> Self {
         Self {
-            log: Tracked::new(Collection::kept_in(LOG, dir)),
-            queue: Tracked::new(Collection::kept_in(QUEUE, dir)),
-            digest: Tracked::new(Collection::kept_in(DIGEST, dir)),
+            log: Tracked::new(Collection::kept_in(LOG, dir, now)),
+            queue: Tracked::new(Collection::kept_in(QUEUE, dir, now)),
+            digest: Tracked::new(Collection::kept_in(DIGEST, dir, now)),
         }
     }
 }
@@ -269,7 +269,7 @@ pub(super) fn log(
     since: Option<u64>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || log_now(profile);
+    let read = || log_now(profile, s.clock.secs());
     answer(
         s,
         &s.standin_versions.log,
@@ -298,7 +298,7 @@ pub(super) fn log_page(
     (page, filters): (&Page, &Filters),
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || log_now(profile);
+    let read = || log_now(profile, s.clock.secs());
     answer(
         s,
         &s.standin_versions.log,
@@ -325,7 +325,7 @@ pub(super) fn queue_page(
     (page, filters): (&Page, &Filters),
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || queue_now(profile);
+    let read = || queue_now(profile, s.clock.secs());
     let reactions = filters.list == List::Reactions;
     answer(
         s,
@@ -375,7 +375,7 @@ pub(super) fn queue(
     since: Option<u64>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || queue_now(profile);
+    let read = || queue_now(profile, s.clock.secs());
     answer(
         s,
         &s.standin_versions.queue,
@@ -429,7 +429,7 @@ pub(super) fn digest(
             }
         },
         headers,
-        || digest_now(profile, summary),
+        || digest_now(profile, summary, s.clock.secs()),
         |reading, now| {
             let mut body = reading.body(now.items);
             if since.is_none()
@@ -446,9 +446,8 @@ pub(super) fn digest(
 
 /// The log's entries now, newest first, with its retention period and how long a taken
 /// message waits.
-fn log_now(profile: &Profile) -> Result<Snapshot, ApiError> {
+fn log_now(profile: &Profile, now: u64) -> Result<Snapshot, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    let now = crate::runs::unix_now();
     let mut entries = log::entries(profile, now, standin.retention_secs(), None)
         .map_err(|e| internal(format!("{e:#}")))?;
     entries.reverse();
@@ -467,8 +466,7 @@ fn log_now(profile: &Profile) -> Result<Snapshot, ApiError> {
 }
 
 /// The messages waiting for the owner now, then the suggested reactions that wait.
-fn queue_now(profile: &Profile) -> Result<Snapshot, ApiError> {
-    let now = crate::runs::unix_now();
+fn queue_now(profile: &Profile, now: u64) -> Result<Snapshot, ApiError> {
     let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
     let mut items: Vec<(String, Value)> = queue_of(profile, now)?
         .into_iter()
@@ -484,8 +482,8 @@ fn queue_now(profile: &Profile) -> Result<Snapshot, ApiError> {
 
 /// The digest now. Both shapes track the details: a changed answer can leave every count
 /// unchanged. The end moving on while the owner is away is no change, nor is `shown`.
-fn digest_now(profile: &Profile, summary: bool) -> Result<Snapshot, ApiError> {
-    let mut digest = digest_of(profile, None, summary)?;
+fn digest_now(profile: &Profile, summary: bool, now: u64) -> Result<Snapshot, ApiError> {
+    let mut digest = digest_of(profile, None, summary, now as i64)?;
     let shown = digest.as_object_mut().and_then(|d| d.remove("shown"));
     let to = (digest["period"] == "away").then(|| digest["digest"]["to"].take());
     let version_key = key(&digest);
@@ -506,7 +504,7 @@ fn digest_now(profile: &Profile, summary: bool) -> Result<Snapshot, ApiError> {
 }
 
 /// Reads a collection as it is now.
-type Read = fn(&Profile) -> Result<Snapshot, ApiError>;
+type Read = fn(&Profile, u64) -> Result<Snapshot, ApiError>;
 
 /// Reads the three collections again, sending the events of what changed. Says what failed.
 fn refresh(s: &Shared) -> Result<(), String> {
@@ -515,11 +513,13 @@ fn refresh(s: &Shared) -> Result<(), String> {
     let reads: [(&Tracked, Read); 3] = [
         (&versions.log, log_now),
         (&versions.queue, queue_now),
-        (&versions.digest, |profile| digest_now(profile, true)),
+        (&versions.digest, |profile, now| {
+            digest_now(profile, true, now)
+        }),
     ];
     let mut failed = Vec::new();
     for (tracked, read) in reads {
-        match tracked.read(None, || read(&profile)) {
+        match tracked.read(None, || read(&profile, s.clock.secs())) {
             Ok((_, _, Some(event))) => s.send(event),
             Ok(_) => {}
             Err((_, error)) => failed.push(format!(

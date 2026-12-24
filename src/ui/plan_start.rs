@@ -126,6 +126,7 @@ pub(super) fn step_target(t: &TaskView, peer: &str) -> String {
 /// Shows plan step `state` on its task `t` (a step of a plan run here, or of a team
 /// run this agent leads): its peer, what it is doing, and its result and evidence.
 pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) {
+    let now = shared.clock.ms();
     if state.finished() {
         t.clear_review();
     }
@@ -153,7 +154,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
         StepState::Running { peer, progress } => {
             // Progress updates (and a move to another squad member) keep its start.
             if t.status != "running" {
-                t.started_ms = now_ms();
+                t.started_ms = now;
             }
             if t.approval {
                 t.status = "waiting";
@@ -177,8 +178,8 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             let left_before = t.progress.as_ref().is_some_and(|p| p.merge_left);
             let same = before == waiting && left_now == left_before;
             t.waiting_since_ms = match waiting {
-                Some(_) if same => t.waiting_since_ms.or_else(|| Some(now_ms())),
-                Some(_) => Some(now_ms()),
+                Some(_) if same => t.waiting_since_ms.or(Some(now)),
+                Some(_) => Some(now),
                 None => None,
             };
             if let Some(round) = progress
@@ -212,7 +213,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.status = "done";
             t.target = step_target(t, peer);
             t.output = Some(output.clone());
-            t.finished_ms = Some(now_ms());
+            t.finished_ms = Some(now);
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
@@ -245,7 +246,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
                 t.target = step_target(t, peer);
             }
             t.output = Some(error.clone());
-            t.finished_ms = Some(now_ms());
+            t.finished_ms = Some(now);
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
@@ -259,7 +260,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
         StepState::Skipped { reason } => {
             t.status = "skipped";
             t.output = Some(format!("Skipped: {reason}"));
-            t.finished_ms = Some(now_ms());
+            t.finished_ms = Some(now);
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
@@ -270,7 +271,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
                 t.target = step_target(t, peer);
             }
             t.output = Some(cancelled_by(shared, by, why.as_deref()));
-            t.finished_ms = Some(now_ms());
+            t.finished_ms = Some(now);
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
@@ -283,7 +284,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
         }
     }
     // What the plan view shows of it beyond its card (#1399).
-    plan_view::show_state(t, state, now_ms(), |name| {
+    plan_view::show_state(t, state, now, |name| {
         shared.agent.peers().into_iter().find(|p| p.name == name)
     });
 }
@@ -360,12 +361,23 @@ pub(super) fn owner_approval(step: &crate::plan::Step) -> bool {
     step.approve && matches!(&step.target, crate::plan::Target::Peer(name) if name == "me")
 }
 
-/// The task of plan step `step` (task `id` of plan `plan_id`) before it starts.
+#[cfg(test)]
 pub(super) fn step_view(
     id: u64,
     plan_id: u64,
     step: &crate::plan::Step,
     via: Option<&'static str>,
+) -> TaskView {
+    step_view_at(id, plan_id, step, via, now_ms())
+}
+
+/// The task of plan step `step` (task `id` of plan `plan_id`) before it starts.
+pub(super) fn step_view_at(
+    id: u64,
+    plan_id: u64,
+    step: &crate::plan::Step,
+    via: Option<&'static str>,
+    started_ms: u128,
 ) -> TaskView {
     let target = first_target(step);
     TaskView {
@@ -380,7 +392,7 @@ pub(super) fn step_view(
         folder: None,
         status: "waiting",
         output: None,
-        started_ms: now_ms(),
+        started_ms,
         finished_ms: None,
         plan: Some(plan_id),
         step: Some(step.id.clone()),
@@ -600,11 +612,11 @@ fn start_plan_now_with(
     let peers = s.agent.peers();
     let plan_run = PlanRunView {
         p0_issue: crate::fix_main::hold::issue_of_plan(&profile, &plan),
-        ..PlanRunView::of(&plan, now_ms())
+        ..PlanRunView::of(&plan, s.clock.ms())
     };
     for step in &plan.steps {
         let id = ids[&step.id];
-        let mut view = step_view(id, plan_id, step, via);
+        let mut view = step_view_at(id, plan_id, step, via, s.clock.ms());
         view.shape = StepShape::in_plan(step, &plan, &repos);
         let prepared = ready.steps.iter().find(|r| r.id == step.id);
         let peer = plan_view::named_peer(step, &peers);

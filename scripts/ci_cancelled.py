@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The jobs of this workflow run that GitHub cancelled because they ran past their time limit,
-for the report-failure jobs of ci.yml, windows.yml and ux.yml (#3120).
+for the report-failure jobs of ci.yml, windows.yml, ux.yml and whole-page.yml (#3120).
 
 On main a cancelled job is either GitHub's time limit, often a runner that stopped answering,
 or a person. GitHub's annotation on the job's check run tells them apart: a job cancelled at

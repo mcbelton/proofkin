@@ -48,12 +48,6 @@ fn parse<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {
     serde_json::from_value(body).map_err(bad_request)
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 #[derive(Deserialize)]
 struct Line {
     level: String,
@@ -171,7 +165,7 @@ async fn inbox(
         ask: item.ask,
         ..Arrived::default()
     };
-    let now = now_secs();
+    let now = s.clock.secs();
     let added = Requests::update(&s.profile_now(), |requests| {
         Ok(requests.add(Item::keep(source, arrived, now)))
     })
@@ -239,7 +233,7 @@ mod tests {
             "{body}"
         );
 
-        let now = now_secs();
+        let now = boss.server.shared.clock.secs();
         let entry = json!({ "entry": {
             "at": now - 60, "asker": { "id": "ana@example.com", "name": "Ana Example" },
             "where": "19:design@thread.v2", "chat_name": "Design review",
@@ -309,10 +303,12 @@ mod tests {
     /// the boss's own types, none skipped.
     #[test]
     fn the_perf_fixture_writes_a_profile_the_boss_reads_whole() {
+        let now = 1_738_324_800_u64;
         let dir = tempfile::tempdir().unwrap();
         let profile = crate::profile::Profile::open_in(dir.path(), "boss").unwrap();
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("e2e/perf/fixture.mjs");
         let out = std::process::Command::new("node")
+            .env_remove("PROOFKIN_TEST_NOW")
             .arg(&script)
             .arg("--write")
             .arg(&profile.dir)
@@ -332,7 +328,10 @@ mod tests {
             })
         );
 
-        let (tasks, stopped, next_id) = super::super::kept_tasks::load_tasks(&profile.tasks_path());
+        let clock =
+            super::super::clock::Clock::new(Some(now * 1000), true, "127.0.0.1:0".parse().unwrap());
+        let (tasks, stopped, next_id) =
+            super::super::kept_tasks::load_tasks(&profile.tasks_path(), clock);
         assert_eq!(tasks.len(), 500);
         assert_eq!(stopped.steps + stopped.questions + stopped.others, 0);
         assert!(tasks.iter().all(|t| next_id > t.id));
@@ -345,7 +344,6 @@ mod tests {
         assert!(runs.iter().any(|r| r.steps_done == r.steps));
         assert!(runs.iter().any(|r| r.steps_done < r.steps));
 
-        let now = now_secs();
         let retention = crate::standin::DEFAULT_RETENTION_DAYS as u64 * 86_400;
         let log = crate::standin::log::entries(&profile, now, retention, None).unwrap();
         assert_eq!(log.len(), 500);
@@ -360,6 +358,7 @@ mod tests {
 
         let sessions = crate::develop::Sessions::of(&profile).list().unwrap();
         assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].created_ms, now * 1000 - 2000 * 90_000);
         assert_eq!(sessions[0].messages.len(), 2000);
         assert!(sessions[0].messages.iter().any(|m| !m.tools.is_empty()));
 

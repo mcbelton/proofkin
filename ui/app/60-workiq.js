@@ -915,10 +915,9 @@ function wireTrackerItems() {
   $("#tracker-suggest").addEventListener("click", suggestTrackerNext);
   $("#tracker-items-dialog").addEventListener("close", () => {
     trackerLoad += 1;
-    trackerSuggestState().ask += 1;
+    stopTrackerSuggest();
     clearTimeout(trackerPoll);
     $("#tracker-items").removeAttribute("aria-busy");
-    $("#tracker-suggestions").removeAttribute("aria-busy");
   });
 }
 
@@ -1535,58 +1534,135 @@ function draftTreeFor(issue) {
 }
 
 // ---------- Board items › Suggest next (#2812) ----------
-/** Suggest next's state: `ask`, the ask whose answer it shows (opening or closing the dialog
- * leaves an earlier one's unshown). On the function, not a top-level `let`, so the node tests
- * that open Board items without it don't need it. */
+/** The current request and poll timer, and the time of the answer still on screen. */
 function trackerSuggestState() {
-  trackerSuggestState.s ??= { ask: 0 };
+  trackerSuggestState.s ??= { ask: null, at: null };
   return trackerSuggestState.s;
 }
 
-/** Forgets the suggestions shown, and any ask still running, as Board items opens or closes. */
+function stopTrackerSuggest() {
+  const suggest = trackerSuggestState();
+  const ask = suggest.ask;
+  if (!ask) return;
+  suggest.ask = null;
+  clearTimeout(ask.poll);
+  ask.controller.abort();
+  ask.restore();
+  $("#tracker-suggestions").removeAttribute("aria-busy");
+}
+
 function clearTrackerSuggestions() {
-  trackerSuggestState().ask += 1;
+  stopTrackerSuggest();
+  trackerSuggestState().at = null;
   $("#tracker-suggest-status").textContent = "";
+  $("#tracker-suggest-status").title = "";
   $("#tracker-suggest-error").textContent = "";
   const list = $("#tracker-suggestions");
   list.replaceChildren();
   list.hidden = true;
 }
 
-/** Suggest next: asks the profile's model which Ready items to plan next, and where
- * (POST /api/tracker/suggest), the button busy meanwhile, and shows its answer. The status
- * says it is asking and then how many it suggested, an error shows in the agent's words, and
- * nothing is drafted or submitted. */
-async function suggestTrackerNext() {
+/** Only the button starts a refresh. Polls read the last answer without asking the model again. */
+function suggestTrackerNext() {
   const button = $("#tracker-suggest");
   if (buttonBusy(button)) return;
   const suggest = trackerSuggestState();
-  const ask = ++suggest.ask;
-  const status = $("#tracker-suggest-status");
-  const error = $("#tracker-suggest-error");
-  const list = $("#tracker-suggestions");
-  error.textContent = "";
-  status.textContent = "Asking your profile's model what to plan next…";
-  list.setAttribute("aria-busy", "true");
+  suggest.ask = { controller: new AbortController(), restore: markBusy(button, "Suggesting…") };
+  $("#tracker-suggest-error").textContent = "";
+  trackerSuggestStatus(true);
+  $("#tracker-suggestions").setAttribute("aria-busy", "true");
+  return readTrackerSuggestions(suggest.ask, { method: "POST", body: JSON.stringify({}) });
+}
+
+async function readTrackerSuggestions(ask, options = {}) {
+  const suggest = trackerSuggestState();
+  const dialog = $("#tracker-items-dialog");
+  if (ask !== suggest.ask || !dialog.open) return;
   let res;
   try {
-    res = await busyButton(button, "Suggesting…",
-      () => api("/api/tracker/suggest", { method: "POST", body: JSON.stringify({}) }));
+    res = await api("/api/tracker/suggest", { ...options, signal: ask.controller.signal });
+    if (!Array.isArray(res?.suggestions)) throw new Error("The agent didn't return a list of suggestions.");
   } catch (err) {
-    if (ask !== suggest.ask) return;
-    list.removeAttribute("aria-busy");
-    status.textContent = "";
-    showRequestError(error, err);
+    if (ask !== suggest.ask || !dialog.open) return;
+    stopTrackerSuggest();
+    trackerSuggestStatus(false, true);
+    showRequestError($("#tracker-suggest-error"), err);
     return;
   }
-  if (ask !== suggest.ask) return;
-  list.removeAttribute("aria-busy");
-  const shown = (Array.isArray(res?.suggestions) ? res.suggestions : []).filter(trackerSuggestRef);
-  list.replaceChildren(...shown.map((s, n) => trackerSuggestionNode(s, n)));
-  list.hidden = !shown.length;
-  status.textContent = shown.length
-    ? `The model suggests ${nOf(shown.length, "item")} to plan next, the first one first.`
+  if (ask !== suggest.ask || !dialog.open) return;
+  // Even on a failed refresh the server filters the last good list for newly taken work.
+  suggest.at = res.state_at_ms;
+  showTrackerSuggestions(res.suggestions.filter(trackerSuggestRef));
+  trackerSuggestStatus(res.state_refreshing, res.error);
+  if (res.state_refreshing) {
+    ask.poll = setTimeout(() => readTrackerSuggestions(ask), TRACKER_POLL_MS);
+  } else {
+    stopTrackerSuggest();
+    if (res.error) $("#tracker-suggest-error").textContent = res.error;
+  }
+}
+
+function trackerSuggestStatus(refreshing, failed) {
+  const status = $("#tracker-suggest-status");
+  const count = $("#tracker-suggestions").children.length;
+  const at = trackerSuggestState().at;
+  // Don't announce a new number of seconds on every poll.
+  const age = count && at != null ? `Updated ${Date.now() - at < 60000 ? "just now" : fromNow(at / 1000)}` : "";
+  const result = count
+    ? `The model suggests ${nOf(count, "item")} to plan next, the first one first.`
     : "The model suggested nothing to plan next.";
+  const text = refreshing ? [age, "updating…"].filter(Boolean).join(" · ")
+    : failed ? age : [result, age].filter(Boolean).join(" ");
+  if (status.textContent !== text) status.textContent = text;
+  status.title = age ? stamp(at) : "";
+}
+
+/** Keep the board and its filter untouched, and follow a Draft button by repository and issue
+ * even when its rank or target changes. */
+function showTrackerSuggestions(shown) {
+  const list = $("#tracker-suggestions");
+  const focused = list.contains(document.activeElement);
+  const restore = trackerSuggestionSelection(list);
+  reconcileList(list, shown.map((s, n) => ({ s, n })), {
+    key: ({ s }) => trackerSuggestRef(s),
+    ...keyedRows(({ s, n }) => trackerSuggestionNode(s, n), JSON.stringify),
+  });
+  list.hidden = !shown.length;
+  if (focused && !list.contains(document.activeElement)) $("#tracker-suggest").focus({ preventScroll: true });
+  restore?.();
+}
+
+/** Moving or replacing a row can collapse a text selection. Restore its endpoints only where
+ * the same text is still present in the same suggestion. */
+function trackerSuggestionSelection(list) {
+  const selection = document.getSelection?.();
+  if (!selection || selection.isCollapsed) return;
+  if (!list.contains(selection.anchorNode) || !list.contains(selection.focusNode)) return;
+  const endpoint = (node) => {
+    const path = [];
+    let row = node;
+    while (row !== list && row.parentNode !== list) {
+      path.unshift([...row.parentNode.childNodes].indexOf(row));
+      row = row.parentNode;
+    }
+    const key = row.getAttribute("data-key");
+    return () => {
+      const current = [...list.children].find((child) => child.getAttribute("data-key") === key);
+      const found = path.reduce((part, index) => part?.childNodes?.[index], current);
+      return found?.nodeType === node.nodeType && found.textContent === node.textContent
+        && found.childNodes?.length === node.childNodes?.length ? found : null;
+    };
+  };
+  const anchor = endpoint(selection.anchorNode);
+  const focus = endpoint(selection.focusNode);
+  const { anchorOffset, focusOffset } = selection;
+  return () => {
+    const a = anchor();
+    const f = focus();
+    if (a && f && (selection.anchorNode !== a || selection.focusNode !== f)) {
+      selection.setBaseAndExtent(a, anchorOffset, f, focusOffset);
+    }
+  };
 }
 
 /** The model's `text` as inert text (never HTML, Markdown or a link), with each hidden
@@ -1647,7 +1723,8 @@ function trackerSuggestionNode(s, n) {
         el("span", { class: "tracker-suggestion-ref", text: name }),
         typeof s.title === "string" && s.title.trim() ? [" ", ...trackerSuggestText(s.title.trim())] : null),
       el("button", {
-        type: "button", class: "btn small", "data-icon": "sparkle", "aria-label": `Draft with a model: the suggested plan for ${name}`,
+        type: "button", class: "btn small", "data-icon": "sparkle", "data-focus": "draft",
+        "aria-label": `Draft with a model: the suggested plan for ${name}`,
         title: "Opens Draft with a model… on this item and its target, for you to check and send: nothing is drafted yet",
         onclick: () => draftFromSuggestion(s),
       }, "Draft with a model…")),

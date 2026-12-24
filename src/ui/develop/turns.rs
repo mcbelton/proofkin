@@ -84,7 +84,7 @@ pub(super) fn begin_with(
             id.to_owned(),
             Turn {
                 id: turn.clone(),
-                started_ms: now_ms(),
+                started_ms: s.clock.ms(),
                 abort: None,
                 status: "Starting".to_owned(),
                 activity: None,
@@ -99,14 +99,18 @@ pub(super) fn begin_with(
     };
     let settings = store
         .settings()
-        .and_then(|settings| store.take_turn(&settings, now()).map(|_| settings))
+        .and_then(|settings| {
+            store
+                .take_turn(&settings, s.clock.millis())
+                .map(|_| settings)
+        })
         .map_err(|e| refused(format!("{e:#}")))?;
     let mut attached_images = Vec::new();
     let session = match text {
         Some(text) => {
             let kept = store.images(id).map_err(|e| refused(format!("{e:#}")))?;
             match store.update(id, |session| {
-                session.ask_with(text, images, &attached, &kept, now())
+                session.ask_with(text, images, &attached, &kept, s.clock.millis())
             }) {
                 Ok(Some((session, told))) => {
                     attached_images = crate::images::as_told(images, &told);
@@ -567,13 +571,14 @@ fn finish(
             _ => return,
         }
     }
+    let at = s.clock.millis();
     let message = match (end, pending) {
         (TurnEnd::Ran(ran), Some(approval)) => {
-            Message::asking(approval, calls, now()).with_usage(ran.usage)
+            Message::asking(approval, calls, at).with_usage(ran.usage)
         }
-        (_, Some(approval)) => Message::asking(approval, calls, now()),
+        (_, Some(approval)) => Message::asking(approval, calls, at),
         (TurnEnd::Ran(ran), None) => {
-            Message::answer(&ran.output, ran.shown_model(), calls, now()).with_usage(ran.usage)
+            Message::answer(&ran.output, ran.shown_model(), calls, at).with_usage(ran.usage)
         }
         (TurnEnd::TimedOut(minutes), None) => Message::ended(
             Ended::TimedOut,
@@ -583,17 +588,17 @@ fn finish(
                 if minutes == 1 { "" } else { "s" }
             ),
             calls,
-            now(),
+            at,
         ),
         (TurnEnd::Failed(e), None) => {
             let why = crate::redact::redact(&format!("The lead couldn't answer: {e:#}")).0;
-            Message::ended(Ended::Failed, &why, calls, now())
+            Message::ended(Ended::Failed, &why, calls, at)
         }
         (TurnEnd::Asked, None) => Message::ended(
             Ended::Failed,
             "The lead's turn ended without an answer.",
             calls,
-            now(),
+            at,
         ),
     };
     let saved = Sessions::of(&s.info.profile).update(session, |session| {

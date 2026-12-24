@@ -17,10 +17,12 @@
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-// As in load-budget.test.cjs, keep the newest tasks out of the collapsed earlier group.
-const hoursAhead = 12 - new Date().getUTCHours();
-process.env.TZ = `Etc/GMT${hoursAhead > 0 ? "-" : "+"}${Math.abs(hoursAhead)}`;
-const { $, EventSource, answer, context, document, idle, load, pageErrors, serveFrom, toasts, useVirtualClock } =
+const { clock, checkFirstView, runWithAgent } = require("./perf-page.cjs");
+if (process.argv.length === 2) return runWithAgent(
+  "the_first_view_keeps_its_element_budget_at_todays_volume",
+  "a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume",
+);
+const { $, EventSource, answer, context, document, idle, load, pageErrors, serveFrom, toasts } =
   require("./whole-page.cjs");
 
 const MAX_ELEMENTS = 5000;
@@ -30,7 +32,6 @@ const PROGRESS_EVENTS = 15;
 const [scale, base, token] = process.argv.slice(2);
 assert.ok(["1", "10"].includes(scale) && base && token, "usage: node tests/task-rows.test.cjs SCALE BASE TOKEN");
 serveFrom(base, token);
-const clock = useVirtualClock(Date.now());
 async function settled() {
   await idle();
   await clock.advance(350);
@@ -157,6 +158,7 @@ function running(t, text) {
   assert.deepEqual(toasts().filter((t) => t.includes("error")), [], "the page shows no error");
   assert.ok($("#feed .sys") && $("#peer-list .peer") && cards().size, "the first view drew the fixture");
   const elements = elementBudget();
+  checkFirstView(scale, { live: true });
   if (scale === "1") {
     // Even hidden elements count. Prove the exact cutoff with the same document and check.
     const extra = Array.from({ length: 5001 - elements }, () => {
@@ -177,7 +179,7 @@ function running(t, text) {
 
   // A page of cards a group, the rest behind Show more: the page stays small.
   const drawn = cards();
-  assert.ok(drawn.size > 0 && drawn.size < 100, `a page of cards a group, not ${drawn.size}`);
+  assert.equal(drawn.size, 8, "four cards in each open group");
   const listed = $("#task-list").querySelectorAll("*").length;
   const afterScroll = document.getElementsByTagName("*").length;
   assert.ok(afterScroll <= MAX_ELEMENTS,
