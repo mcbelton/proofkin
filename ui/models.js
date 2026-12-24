@@ -165,11 +165,16 @@ function modelPickerOptions(agents, provider, previous, local = false, listing =
   return { models, model, efforts, effort, fixed: pick.fixed };
 }
 
-/** Chat keeps an explicit choice visible when the responder stops offering it. */
-function chatModelOptions(responder, provider, previous) {
+function chatModelMenu(responder, provider) {
   const menu = modelMenu([responder], provider);
   const offers = responder.offers?.[provider];
   if (offers?.length) menu.models = menu.models.filter((m) => offers.some((o) => sameModel(m.id, o.id)));
+  return menu;
+}
+
+/** Chat keeps an explicit choice visible when the responder stops offering it. */
+function chatModelOptions(responder, provider, previous) {
+  const menu = chatModelMenu(responder, provider);
   const listed = previous.model && menu.models.find((m) => sameModel(m.id, previous.model));
   const model = listed?.id ?? previous.model;
   const missingModel = Boolean(model && !listed);

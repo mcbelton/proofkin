@@ -106,7 +106,9 @@ function renderSchedules(schedules) {
         el("span", { class: "muted small", text: "Last run" }),
         el("span", { class: `tag ${cls}`, text: label }),
         s.last_run_unix ? el("span", { class: "muted small" }, timeEl(s.last_run_unix, fromNow(s.last_run_unix))) : null,
-        s.last_run_id ? el("button", { type: "button", class: "btn link small", onclick: () => openRun(s.last_run_id) }, "Open run") : null);
+        s.last_run_id ? el("button", {
+          type: "button", class: "btn link small", onclick: () => openRun(s.last_run_id, { title: s.name, verdict: label }),
+        }, "Open run") : null);
       const detail = (s.last_result ?? "").replace(/^(not run yet \(trying again\)|missed|cancelled):\s*/, "");
       why = s.retry_unix
         ? el("div", { class: "task-meta warn-text" }, "Trying again ", timeEl(s.retry_unix, fromNow(s.retry_unix)), `: ${detail}`)
@@ -313,12 +315,44 @@ async function submitSchedule(e) {
   }
 }
 
-async function openRun(id) {
+/** A second opener, even after Close or a visit to another run, shares the pending read. */
+function openRun(id, summary = {}) {
+  const dialog = $("#run-dialog");
+  const pending = dialog.pendingRuns ??= new Map();
+  let load = pending.get(id);
+  if (!load) {
+    load = { id };
+    pending.set(id, load);
+  }
+  if (!dialog.open || dialog.runLoad !== load) {
+    runDialogFor(`Evidence run ${id}`);
+    dialog.runLoad = load;
+    // A card may know more than the link that first started this read.
+    const row = state.runs?.find((r) => r.id === id && r.steps_done != null);
+    load.summary = { ...load.summary, ...summary };
+    if (row) load.summary = { ...runCardSummary(row), title: row.title || load.summary.title };
+    const { title, verdict, counts } = load.summary;
+    const known = [title, verdict, counts].filter(Boolean).join(" · ");
+    // Keep the live status outside the busy report so it can be announced immediately.
+    $("#run-verdict").replaceChildren(known ? `${known} · ` : "",
+      el("span", { id: "run-loading", role: "status", text: "Loading the run…" }));
+    $("#run-report").setAttribute("aria-busy", "true");
+    dialog.setAttribute("aria-describedby", "run-loading");
+  }
+  if (!dialog.open) dialog.showModal();
+  $("#run-close").focus();
+  load.promise ??= fillRunDialog(dialog, load);
+  return load.promise;
+}
+
+async function fillRunDialog(dialog, load) {
+  const { id } = load;
+  const current = () => dialog.open && dialog.runLoad === load;
+  const report = $("#run-report");
+  let run;
   try {
-    const run = await api(`/api/runs/${encodeURIComponent(id)}`);
-    prepareDialog("#run-dialog");
-    hideTopicDelete();
-    $("#run-h").textContent = `Evidence run ${id}`;
+    run = await api(`/api/runs/${encodeURIComponent(id)}`);
+    if (!current()) return;
     $("#run-download").hidden = false;
     $("#run-download").onclick = (e) => downloadRun(id, e.currentTarget);
     $("#run-verdict").textContent = run.verdict;
@@ -340,16 +374,26 @@ async function openRun(id) {
     renderRunPulls(id, run.pull_requests ?? []);
     renderRunWorkiq(run.workiq ?? []);
     renderRunGraph(id, run.graph ?? []);
-    await renderRunE2e(id, run.e2e ?? 0);
-    await renderRunPerf(id, run.perf ?? 0);
     // The report holds the steps' results, which peers wrote: text from outside (#2624).
-    $("#run-report").replaceChildren(renderMarkdown(run.report, { untrusted: true }));
-    // Already open when another run is opened from it (the run it resumes, or resumes it).
-    if (!$("#run-dialog").open) $("#run-dialog").showModal();
-    $("#run-close").focus();
+    report.replaceChildren(renderMarkdown(run.report, { untrusted: true }));
   } catch (err) {
-    toast(err.message, "error");
+    if (!current()) return;
+    report.replaceChildren(
+      el("p", { class: "form-error", role: "alert", text: `Could not load the run: ${err.message}` }),
+      el("button", {
+        type: "button", class: "btn small", "data-icon": "refresh", onclick: () => openRun(id, load.summary),
+      }, "Try again"));
+    return;
+  } finally {
+    dialog.pendingRuns.delete(id);
+    if (dialog.runLoad === load) {
+      if ($("#run-loading")) $("#run-verdict").textContent = "";
+      report.removeAttribute("aria-busy");
+      dialog.removeAttribute("aria-describedby");
+    }
   }
+  // These separate reads must not hold up the report or write into a later view.
+  await Promise.all([renderRunE2e(id, run.e2e ?? 0, current), renderRunPerf(id, run.perf ?? 0, current)]);
 }
 
 /// Where an evidence run was tracked (`tracked`, its issues as the agent kept them), for its
@@ -388,7 +432,7 @@ const E2E_STATUS = { failed: "✗ Failed", flaky: "! Flaky", passed: "✓ Passed
 /** The end-to-end tests run `id`'s e2e checks kept (`count` reports): each check's tally, then
  * its tests, failures first, with their error, screenshots inline and a failure's trace and
  * video to download, then the accessibility violations axe found. */
-async function renderRunE2e(id, count) {
+async function renderRunE2e(id, count, current) {
   const section = $("#run-e2e");
   const view = $("#run-e2e-view");
   section.hidden = !count;
@@ -398,9 +442,11 @@ async function renderRunE2e(id, count) {
   try {
     reports = (await api(`/api/runs/${encodeURIComponent(id)}/e2e`)).reports ?? [];
   } catch (err) {
+    if (!current()) return;
     view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the end-to-end tests: ${err.message}` }));
     return;
   }
+  if (!current()) return;
   for (const report of reports) {
     const failing = report.tests.filter((t) => t.status === "failed" || t.status === "flaky").length;
     view.append(el("p", { class: `e2e-tally${failing ? " bad" : ""}` },
@@ -639,7 +685,7 @@ function perfAnalysisNode(runId, report) {
 /** What run `id`'s perf checks measured (`count` reports): each check's result, charts of
  * its latency, throughput and error rate against the baseline and the SLOs, the table of
  * them, what missed, and the model's analysis with fixes to file as issues. */
-async function renderRunPerf(id, count) {
+async function renderRunPerf(id, count, current) {
   const section = $("#run-perf");
   const view = $("#run-perf-view");
   section.hidden = !count;
@@ -649,9 +695,11 @@ async function renderRunPerf(id, count) {
   try {
     reports = (await api(`/api/runs/${encodeURIComponent(id)}/perf`)).reports ?? [];
   } catch (err) {
+    if (!current()) return;
     view.append(el("p", { class: "form-error", role: "alert", text: `Could not load the performance tests: ${err.message}` }));
     return;
   }
+  if (!current()) return;
   for (const report of reports) {
     const where = report.branch ? ` · branch ${report.branch} at ${String(report.commit ?? "").slice(0, 12)}` : "";
     view.append(el("p", { class: `perf-tally${report.passed ? "" : " bad"}` },

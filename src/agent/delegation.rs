@@ -709,6 +709,11 @@ impl Agent {
         if task.question_only && !live_context(handle) {
             bail!("This responder cannot answer chat questions safely. Context is unavailable.");
         }
+        if task.question_only && !task.m365.is_empty() {
+            self.inner
+                .check_chat_quote(&trust, peer, Some(handle), &task.m365)
+                .map_err(anyhow::Error::msg)?;
+        }
         if task.exact_effort && !handle.exact_effort {
             bail!(
                 "{} can't take an exact reasoning effort. Use its default or update it.",

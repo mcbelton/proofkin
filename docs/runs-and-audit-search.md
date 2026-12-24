@@ -65,6 +65,11 @@ size changed) is read again in the background, at most every 10 seconds while th
 asked for, so it shows within about 10 seconds. A `limit` copies only that many runs from the
 index.
 
+Opening one run (`GET /api/runs/{id}`) reads only that run's record, off the server's
+async workers. Its `summary.resumed_by` comes from the same index as the list. The report
+and resume preview share a fresh check of the run's signatures; starting a resume checks
+them again.
+
 The run links, pending automatic resumes and superseded runs that `GET /api/runs` and
 `GET /api/state` answer (`run_links`, `auto_resumes`, `run_superseded`) come from the same
 index (#3364): beside each run's summary it keeps the run it resumes, its automatic try, the
