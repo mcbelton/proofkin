@@ -2101,6 +2101,8 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .run-verdict { margin: 0; font-weight: 700; }
 .run-verdict[data-pass="true"] { color: var(--success); }
 .run-verdict[data-pass="false"] { color: var(--danger); }
+#run-released-waits { margin: 0; padding-left: 20px; max-height: 25vh; overflow: auto; overflow-wrap: anywhere; }
+#run-released-waits:empty { display: none; }
 #run-delete-error:empty { display: none; }
 /* Run performance (#2267): where the plan runs' time and premium requests went, from their
    ledgers, each run with its bottleneck flags, and per day and per member, on tabs. Its filters'

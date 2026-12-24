@@ -8626,6 +8626,226 @@ async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
     boss.agent.shutdown().await;
 }
 
+/// #3610: a cleared overlap isn't released a second time by Start without waiting.
+/// Start now, on the same route, releases two waits and says so separately.
+#[tokio::test]
+async fn manual_plan_wait_changes_name_the_actor_source_and_waits_in_audit_feed_and_run() {
+    use proofkin::runs::{RunRecord, utc};
+
+    let rig = PauseRig::new(&["hang"]).await;
+    let boss = rig.boss().await;
+    let session = new_ui_session(boss.port, &boss.token).await;
+    let gate = boss.plan("hang @worker hang").await;
+    rig.until_started("hang", 1).await;
+    let edit = boss
+        .plan(&format!("wait: plan {gate}\nedit @worker edit src/x.rs"))
+        .await;
+    let fix = boss
+        .plan(&format!("wait: plan {gate}\nfix @worker fix src/x.rs"))
+        .await;
+    boss.until("Run after it is offered for the overlap", |steps| {
+        paused_of(steps, "fix").is_some_and(|p| p["overlaps"][0]["plan"] == edit)
+    })
+    .await;
+    let now = boss
+        .plan(&format!("wait: plan {gate}\nother @worker other"))
+        .await;
+    let path = format!("/api/plans/{fix}/waits");
+    let other = format!("/api/plans/{now}/waits");
+    let body = json!({ "wait": format!("plan {edit}") }).to_string();
+    let web = ("X-Proofkin-From", "web_ui");
+    for (method, url, token, headers, status) in [
+        (
+            "POST",
+            &path,
+            &boss.token,
+            vec![("X-Proofkin-From", "cli")],
+            200,
+        ),
+        ("POST", &path, &session, vec![web], 409),
+        (
+            "POST",
+            &format!("{path}/not-overlap"),
+            &boss.token,
+            vec![("X-Proofkin-From", "unknown")],
+            200,
+        ),
+        ("DELETE", &path, &session, vec![web], 200),
+        ("POST", &other, &boss.token, vec![], 200),
+        (
+            "DELETE",
+            &other,
+            &session,
+            vec![web, ("X-Proofkin-Action", "start_now")],
+            200,
+        ),
+    ] {
+        let res = request_with(
+            boss.port,
+            method,
+            url,
+            &boss.host,
+            Some(token),
+            (method == "POST").then_some(body.as_str()),
+            &headers,
+        )
+        .await;
+        assert_eq!(res.status, status, "{method} {url}: {}", res.body);
+    }
+
+    let audit = boss.call("GET", "/api/audit?kind=plan_wait").await.json();
+    let entries = audit["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 5, "{audit}");
+    let feed = boss.call("GET", "/api/state").await.json()["feed"].clone();
+    let gate_wait = format!("plan {gate}");
+    let edit_wait = format!("plan {edit}");
+    let expected = [
+        (
+            fix,
+            "run_after",
+            "a token",
+            "command_line",
+            json!([edit_wait]),
+            format!("Plan {fix} waits for plan {edit} (by a token, CLI)"),
+        ),
+        (
+            fix,
+            "not_overlap",
+            "a token",
+            "api",
+            json!([edit_wait]),
+            format!(
+                "Plan {fix} no longer waits for plan {edit} (by a token, API): not a real overlap"
+            ),
+        ),
+        (
+            fix,
+            "start_without_waiting",
+            "you",
+            "web_ui",
+            json!([gate_wait]),
+            format!(
+                "Plan {fix} starts without waiting (by you, web UI): it waited for plan {gate}"
+            ),
+        ),
+        (
+            now,
+            "run_after",
+            "a token",
+            "api",
+            json!([edit_wait]),
+            format!("Plan {now} waits for plan {edit} (by a token, API)"),
+        ),
+        (
+            now,
+            "start_now",
+            "you",
+            "web_ui",
+            json!([gate_wait, edit_wait]),
+            format!(
+                "Plan {now} starts now (by you, web UI): it waited for plan {gate} and plan {edit}"
+            ),
+        ),
+    ];
+    // PauseRig uses the temp directory itself as the profiles folder.
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let cli_profile = rig.home.path().join("profiles").join("boss");
+    std::fs::create_dir_all(&cli_profile).unwrap();
+    std::fs::copy(profile.audit_path(), cli_profile.join("audit.jsonl")).unwrap();
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .args(args)
+            .args(["--profile", "boss"])
+            .env("PROOFKIN_HOME", rig.home.path())
+            .env("PROOFKIN_SECRET_STORE", "file")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let listed = cli(&["audit", "--kind", "plan_wait"]);
+    let found = cli(&["audit", "--kind", "plan_wait", "--search", &fix.to_string()]);
+    assert!(found.contains(&expected[2].5), "{found}");
+    for (entry, (plan, action, by, from, waits, line)) in entries.iter().rev().zip(expected) {
+        assert_eq!(entry["plan"], plan);
+        assert_eq!(entry["plan_wait"], action);
+        assert_eq!(entry["by"], by);
+        assert_eq!(entry["from"], from);
+        assert_eq!(entry["waits"], waits);
+        assert_eq!(entry["plan_wait_text"], line);
+        assert!(listed.contains(&line), "{listed}");
+        assert!(
+            feed.as_array().unwrap().iter().any(|f| f["text"] == line),
+            "{feed}"
+        );
+    }
+
+    // Both runs end before either dependency does. The CLI rebuilds the report from run.json.
+    let ended = boss
+        .until("both released plans finished and were saved", |steps| {
+            ["fix", "other"].iter().all(|step| {
+                let s = step_of(steps, step);
+                s["status"] == "done" && s["run"].is_string()
+            })
+        })
+        .await;
+    for (plan, step) in [(fix, "fix"), (now, "other")] {
+        let id = step_of(&ended, step)["run"].as_str().unwrap();
+        let dir = profile.runs_dir();
+        let run = RunRecord::load(&dir, id).unwrap();
+        assert_eq!(run.plan, Some(plan));
+        let saved = std::fs::read_to_string(dir.join(id).join("report.md")).unwrap();
+        let details = boss.call("GET", &format!("/api/runs/{id}")).await.json();
+        let cli_run = cli_profile.join("runs").join(id);
+        std::fs::create_dir_all(&cli_run).unwrap();
+        std::fs::copy(dir.join(id).join("run.json"), cli_run.join("run.json")).unwrap();
+        let shown = cli(&["runs", "show", id]);
+        let mut releases = Vec::new();
+        for entry in entries
+            .iter()
+            .rev()
+            .filter(|e| e["plan"] == plan && e["plan_wait"] != "run_after")
+        {
+            assert_eq!(entry["run"], id);
+            let ms = entry["ts_ms"].as_u64().unwrap();
+            for wait in entry["waits"].as_array().unwrap() {
+                releases.push(json!({
+                    "wait": wait, "action": entry["plan_wait"], "by": entry["by"],
+                    "from": entry["from"], "ts_ms": ms
+                }));
+                let text = if plan == now {
+                    let wait = wait.as_str().unwrap();
+                    format!("Plan {now} starts now (by you, web UI): it waited for {wait}")
+                } else {
+                    entry["plan_wait_text"].as_str().unwrap().to_owned()
+                };
+                let line = format!("- {}.{:03} UTC: {text}", utc(ms / 1000), ms % 1000);
+                for report in [&saved, &shown, details["report"].as_str().unwrap()] {
+                    assert!(
+                        report.lines().any(|l| l == line),
+                        "{line} missing from {report}"
+                    );
+                }
+            }
+        }
+        assert_eq!(json!(run.released_waits), json!(releases));
+        assert_eq!(details["released_waits"], json!(releases));
+    }
+    rig.open("hang", 1);
+    let done = boss
+        .until("all plans finished", |steps| {
+            steps.len() == 4
+                && steps
+                    .iter()
+                    .all(|s| s["status"] == "done" && s["run"].is_string())
+        })
+        .await;
+    let met = step_of(&done, "edit")["run"].as_str().unwrap();
+    let details = boss.call("GET", &format!("/api/runs/{met}")).await.json();
+    assert_eq!(details["released_waits"], json!([]), "its wait was met");
+    boss.agent.shutdown().await;
+}
+
 /// A plan that waits for a plan that was cancelled waits for its owner (#1094): its card
 /// says why and nothing starts, until **Start without waiting** starts it.
 #[tokio::test]
@@ -8690,17 +8910,9 @@ async fn a_cancelled_dependency_leaves_the_plan_waiting_for_its_owner_until_it_s
     boss.agent.shutdown().await;
 }
 
-/// With `wait: overlapping` in the plan conventions of folder data (acme/data), a plan waits at
-/// its start for the overlapping plans that started before it, and one that hasn't started
-/// holds none (#1593). Plan A waits for plan C, so it hasn't started. Plan B changes src/x.rs,
-/// as plan A does: the plan check notes the overlap with plan A without a fix, and plan B
-/// starts at once. Once plan C is done, plan A reaches its start and waits for plan B: its card
-/// says so and its step doesn't start until plan B is done.
-#[tokio::test]
-async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_before_it() {
+fn wait_on_overlaps(rig: &PauseRig) {
     use proofkin::github::{Repo, RepoStore};
 
-    let rig = PauseRig::new(&["hold", "edit src/x.rs"]).await;
     let clone = rig.home.path().join("clone");
     std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
     std::fs::write(
@@ -8720,6 +8932,83 @@ async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_b
     }
     .save(&profile.repos_path())
     .unwrap();
+}
+
+/// A manual start passes the overlap check even if a separate pause prevents the first send.
+#[tokio::test]
+async fn an_unmarked_release_of_an_overlap_survives_a_restart_before_the_first_step() {
+    let rig = PauseRig::new(&["edit src/x.rs"]).await;
+    wait_on_overlaps(&rig);
+    let boss = rig.boss().await;
+    let edit = boss.plan("edit @worker:data edit src/x.rs").await;
+    rig.until_started("edit src/x.rs", 1).await;
+    let fix = boss.plan("fix @worker:data fix src/x.rs").await;
+    let wait = format!("plan {edit}");
+    boss.until("the overlap holds the plan", |steps| {
+        paused_of(steps, "fix").is_some_and(|p| p["waits"][0]["wait"] == wait)
+    })
+    .await;
+    let plan = format!("/api/plans/{fix}");
+    let paused = boss.call("POST", &format!("{plan}/pause")).await;
+    assert_eq!(paused.status, 200, "{}", paused.body);
+    let released = boss.call("DELETE", &format!("{plan}/waits")).await;
+    assert_eq!(released.status, 200, "{}", released.body);
+    let audit = boss
+        .call("GET", "/api/audit?kind=plan_wait&by=token&from=api")
+        .await
+        .json();
+    let record = &audit["entries"][0];
+    assert_eq!(record["plan_wait"], "start_without_waiting", "{audit}");
+    assert_eq!(record["waits"], json!([wait]));
+    let steps = boss
+        .until("the added wait stays on the card as dropped", |steps| {
+            let line = &step_of(steps, "fix")["plan_run"]["waits"][0];
+            line["wait"] == wait && line["state"] == "dropped"
+        })
+        .await;
+    let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
+    let editing = &step_of(&steps, "edit")["id"];
+    let fixing = &step_of(&steps, "fix")["id"];
+    wait_kept(
+        &profile.tasks_path(),
+        &format!("{editing}:running {fixing}:waiting"),
+    )
+    .await;
+    boss.agent.shutdown().await;
+
+    let boss = rig.boss().await;
+    let resumed = boss.call("POST", &format!("{plan}/resume")).await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let steps = boss
+        .until("the released plan finishes first", |steps| {
+            let step = step_of(steps, "fix");
+            step["status"] == "done" && step["run"].is_string()
+        })
+        .await;
+    let run = step_of(&steps, "fix")["run"].as_str().unwrap();
+    assert_eq!(record["run"], run);
+    let details = boss.call("GET", &format!("/api/runs/{run}")).await.json();
+    assert_eq!(
+        details["released_waits"],
+        json!([{
+            "wait": wait, "by": "a token", "from": "api",
+            "action": "start_without_waiting", "ts_ms": record["ts_ms"]
+        }])
+    );
+    rig.open("edit src/x.rs", 1);
+    boss.agent.shutdown().await;
+}
+
+/// With `wait: overlapping` in the plan conventions of folder data (acme/data), a plan waits at
+/// its start for the overlapping plans that started before it, and one that hasn't started
+/// holds none (#1593). Plan A waits for plan C, so it hasn't started. Plan B changes src/x.rs,
+/// as plan A does: the plan check notes the overlap with plan A without a fix, and plan B
+/// starts at once. Once plan C is done, plan A reaches its start and waits for plan B: its card
+/// says so and its step doesn't start until plan B is done.
+#[tokio::test]
+async fn a_plan_reaching_its_start_waits_for_the_overlapping_plan_that_started_before_it() {
+    let rig = PauseRig::new(&["hold", "edit src/x.rs"]).await;
+    wait_on_overlaps(&rig);
     let boss = rig.boss().await;
     let c = boss.plan("hold @worker hold").await;
     rig.until_started("hold", 1).await;
@@ -9040,6 +9329,22 @@ async fn not_a_real_overlap_clears_only_that_wait_and_the_others_still_hold_the_
             && paused_of(steps, "tidy").is_some_and(|p| p["waits"].is_null())
     })
     .await;
+    // Clearing the last overlap must not leave a second, unexplained start in the feed.
+    let feed = boss.call("GET", "/api/state").await.json()["feed"].clone();
+    let prefix = format!("Plan {d} ");
+    let lines: Vec<_> = feed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str()?.strip_prefix(&prefix))
+        .filter(|line| line.starts_with("no longer waits") || line.starts_with("starts"))
+        .collect();
+    assert_eq!(
+        lines,
+        [format!(
+            "no longer waits for plan {b2} (by a token, API): not a real overlap"
+        )]
+    );
 
     // Once plan B1 is done, plan A doesn't wait for plan B2 again.
     rig.open("edit src/x.rs", 1);

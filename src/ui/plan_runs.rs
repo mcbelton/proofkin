@@ -369,11 +369,28 @@ pub(super) fn spawn_plan(
     let wait_repo = crate::tracker::plans_repository(&shared.profile_now(), &plan)
         .ok()
         .flatten();
-    // A plan none of whose steps was sent hasn't started: it holds no other until it passes
-    // the check at its start (#1593). A run that resumes another started with it.
-    if progress.resumes.is_none() && progress.finished.is_empty() && progress.sent.is_empty() {
+    // Start now and Start without waiting pass the start check even if another pause keeps
+    // the first step from being sent before a restart. Clearing one overlap doesn't.
+    let started_by_hand = progress.paused.released_waits.iter().any(|release| {
+        use crate::audit::PlanWaitAction;
+        matches!(
+            release.action,
+            PlanWaitAction::StartNow | PlanWaitAction::StartWithoutWaiting
+        )
+    });
+    if progress.resumes.is_none()
+        && progress.finished.is_empty()
+        && progress.sent.is_empty()
+        && !started_by_hand
+    {
         shared.starting.lock().unwrap().insert(progress.plan);
     }
+    let waiting = progress
+        .paused
+        .waits
+        .iter()
+        .map(|on| &on.wait)
+        .filter(|wait| !progress.paused.cleared(wait));
     shared.plans.lock().unwrap().insert(
         progress.plan,
         PlanControl {
@@ -395,7 +412,7 @@ pub(super) fn spawn_plan(
                     .collect(),
             )),
             written: Arc::new(plan.clone()),
-            waits_for: plan_waits_for(&plan.waits),
+            waits_for: plan_waits_for(waiting),
             wait_repo,
             order: order.clone(),
         },
@@ -433,9 +450,9 @@ pub(super) fn spawn_plan(
 }
 
 /// The plans `waits` waits for (its `wait: plan N` lines).
-fn plan_waits_for(waits: &[crate::plan::Wait]) -> Vec<u64> {
+fn plan_waits_for<'a>(waits: impl IntoIterator<Item = &'a crate::plan::Wait>) -> Vec<u64> {
     waits
-        .iter()
+        .into_iter()
         .filter_map(|w| match w {
             crate::plan::Wait::Plan(n) => Some(*n),
             crate::plan::Wait::Issue(_) => None,
@@ -635,7 +652,8 @@ async fn watch_waits(
         // restart (#1800).
         let section = Box::pin(shared.agent.run_section()).await;
         let (met, blocked) = pauses.saw(seen);
-        let dropped = pauses.drop_cleared();
+        // Not a real overlap already announced the release with its actor and source.
+        pauses.drop_cleared();
         drop(section);
         for text in blocked {
             shared.system("warn", format!("Plan {plan_id} isn't started: {text}"));
@@ -645,11 +663,6 @@ async fn watch_waits(
             shared.system(
                 "info",
                 format!("Plan {plan_id} starts: {} is done", met.join(" and ")),
-            );
-        } else if !dropped.is_empty() && pauses.waits().is_empty() {
-            shared.system(
-                "info",
-                format!("Plan {plan_id} starts: it waits for nothing else"),
             );
         }
         let going = pauses.waits();
@@ -1565,7 +1578,9 @@ async fn run_plan_here(
     run.workiq = ctx.work_log.records();
     run.by_watch = by_watch;
     // The run that resumes it holds what it held (#2454); kept even when that is nothing.
-    run.holds = Some(crate::plan::RunHolds::of(&pauses.now()));
+    let paused = pauses.now();
+    run.holds = Some(crate::plan::RunHolds::of(&paused));
+    run.released_waits = paused.released_waits;
     run.via = via;
     match (&resuming, &earlier) {
         (_, Some(earlier)) => crate::resume::mark(&mut run, earlier),

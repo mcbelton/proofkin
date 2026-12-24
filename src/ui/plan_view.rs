@@ -751,7 +751,8 @@ pub(super) fn wait_lines(
         .iter()
         .map(|on| &on.wait)
         .chain(&paused.met)
-        .chain(paused.not_overlaps.iter().map(|on| &on.wait));
+        .chain(paused.not_overlaps.iter().map(|on| &on.wait))
+        .chain(paused.released_waits.iter().map(|release| &release.wait));
     for wait in asked.iter().chain(added) {
         if !all.contains(&wait) {
             all.push(wait);
@@ -759,7 +760,10 @@ pub(super) fn wait_lines(
     }
     all.into_iter()
         .map(|wait| {
-            let on = paused.waits.iter().find(|on| on.wait == *wait);
+            let on = paused
+                .waits
+                .iter()
+                .find(|on| on.wait == *wait && !paused.cleared(wait));
             let (state, text) = match on {
                 Some(on) if on.blocked => (WaitState::Blocked, on.text.clone()),
                 Some(on) => (WaitState::Waiting, on.text.clone()),

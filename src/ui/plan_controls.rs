@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::{PlanActionFrom, PlanWaitAction, PlanWaitRecord};
 
 /// Shows what is paused of a plan on its steps' cards (see [`StepPauses`]).
 pub(super) fn show_pauses(
@@ -1554,14 +1555,77 @@ pub(super) struct AddWait {
     wait: String,
 }
 
+/// The client can name its surface, never the person who used it. Lead tools have
+/// separate authentication and don't use the UI's bearer.
+pub(super) struct WaitCaller {
+    by: String,
+    from: PlanActionFrom,
+    start_now: bool,
+}
+
+impl axum::extract::FromRequestParts<AppState> for WaitCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        s: &AppState,
+    ) -> Result<Self, ApiError> {
+        let caller = parts.extensions.get::<sessions::Caller>().cloned();
+        let by = if caller.as_ref().is_some_and(|c| c.local) {
+            "you".to_owned()
+        } else if let Some(login) = sessions::github_login_of(s, caller).await? {
+            let own = s.info.profile.reload().map_err(internal)?.github_com_user();
+            if own.is_some_and(|own| login.eq_ignore_ascii_case(&own)) {
+                "you".to_owned()
+            } else {
+                format!("peer {login}")
+            }
+        } else {
+            "a token".to_owned()
+        };
+        let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        let from = match header("x-proofkin-from") {
+            Some("web_ui") => PlanActionFrom::WebUi,
+            Some("cli") => PlanActionFrom::CommandLine,
+            _ => PlanActionFrom::Api,
+        };
+        Ok(Self {
+            by,
+            from,
+            start_now: header("x-proofkin-action") == Some("start_now"),
+        })
+    }
+}
+
+impl WaitCaller {
+    fn record(self, plan: u64, control: &PlanControl, action: PlanWaitAction) -> PlanWaitRecord {
+        PlanWaitRecord {
+            ts_ms: now_ms() as u64,
+            plan_wait: action,
+            plan,
+            run: control.run.clone(),
+            by: self.by,
+            from: self.from,
+            waits: Vec::new(),
+        }
+    }
+}
+
+fn report_wait(s: &Shared, record: &PlanWaitRecord) {
+    AuditLog::new(s.info.profile.audit_path()).record_plan_wait(record);
+    s.send(json!({ "type": "audit" }));
+    s.system("info", record.describe());
+}
+
 /// **Run after it** on a running plan's card (#1094): holds it until what `wait` names is
 /// done.
 pub(super) async fn add_wait_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: WaitCaller,
     Json(ask): Json<AddWait>,
 ) -> Result<Json<Value>, ApiError> {
-    let message = add_wait(&s, id, &ask.wait)?;
+    let message = add_wait(&s, id, &ask.wait, caller)?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -1569,28 +1633,32 @@ pub(super) async fn add_wait_route(
 pub(super) async fn stop_waiting_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: WaitCaller,
 ) -> Result<Json<Value>, ApiError> {
-    let control = running_plan_control(&s, id)?;
+    let action = if caller.start_now {
+        PlanWaitAction::StartNow
+    } else {
+        PlanWaitAction::StartWithoutWaiting
+    };
     // It has started, under the lock of the checks at plans' starts: one running now doesn't
     // hold it again (#1593).
-    let stopped = {
+    let record = {
         let mut starting = s.starting.lock().unwrap();
-        let stopped = control.pauses.stop_waiting();
-        if stopped {
-            starting.remove(&id);
+        let control = running_plan_control(&s, id)?;
+        let mut record = caller.record(id, &control, action);
+        if !control.pauses.release_waits(None, Some(&mut record)) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("plan {id} doesn't wait") })),
+            ));
         }
-        stopped
+        starting.remove(&id);
+        if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
+            control.waits_for.clear();
+        }
+        record
     };
-    if !stopped {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({ "error": format!("plan {id} doesn't wait") })),
-        ));
-    }
-    if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
-        control.waits_for.clear();
-    }
-    s.system("info", format!("Plan {id} starts without waiting"));
+    report_wait(&s, &record);
     Ok(Json(
         json!({ "message": format!("Plan {id} starts without waiting.") }),
     ))
@@ -1606,18 +1674,17 @@ pub(super) async fn stop_waiting_route(
 pub(super) async fn not_overlap_route(
     State(s): State<AppState>,
     Path(id): Path<u64>,
+    caller: WaitCaller,
     body: Result<Json<AddWait>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let wait = crate::plan::Wait::parse(&ask.wait).map_err(|e| bad_request(format!("{e:#}")))?;
-    let control = running_plan_control(&s, id)?;
     // Under the lock of the checks at plans' starts: one of this plan running now has made it
     // wait already, or sees it cleared.
-    let cleared = {
-        let _starting = s.starting.lock().unwrap();
-        control.pauses.not_overlapping(&wait)
-    };
-    if !cleared {
+    let starting = s.starting.lock().unwrap();
+    let control = running_plan_control(&s, id)?;
+    let mut record = caller.record(id, &control, PlanWaitAction::NotOverlap);
+    if !control.pauses.release_waits(Some(&wait), Some(&mut record)) {
         // A wait it still has names no files: one of its own `wait:` lines, not an overlap.
         let paused = control.pauses.now();
         let error = if paused.waits.iter().any(|on| on.wait == wait) && !paused.cleared(&wait) {
@@ -1632,10 +1699,8 @@ pub(super) async fn not_overlap_route(
     {
         control.waits_for.retain(|waited| *waited != n);
     }
-    s.system(
-        "info",
-        format!("Plan {id} no longer waits for {wait}: not a real overlap"),
-    );
+    drop(starting);
+    report_wait(&s, &record);
     let paused = control.pauses.now();
     let left: Vec<String> = paused
         .waits
@@ -1671,9 +1736,15 @@ fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiErro
 
 /// Holds running plan `plan` until `text` (a `wait:` line's value) is done, as the plan
 /// check would check that line; a wait that would never end is refused.
-fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> {
+fn add_wait(
+    shared: &Shared,
+    plan: u64,
+    text: &str,
+    caller: WaitCaller,
+) -> Result<String, ApiError> {
     use crate::plan::{Wait, WaitOn, waits};
     let wait = Wait::parse(text).map_err(|e| bad_request(format!("{e:#}")))?;
+    let starting = shared.starting.lock().unwrap();
     let control = running_plan_control(shared, plan)?;
     if let Wait::Plan(n) = wait {
         if n == plan {
@@ -1719,6 +1790,10 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     {
         control.waits_for.push(n);
     }
+    let mut record = caller.record(plan, &control, PlanWaitAction::RunAfter);
+    record.waits.push(wait.clone());
+    drop(starting);
+    report_wait(shared, &record);
     Ok(format!(
         "Plan {plan} waits for {wait}: no step starts until it is done; steps already running \
          finish."

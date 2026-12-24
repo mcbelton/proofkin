@@ -249,6 +249,9 @@ pub struct Paused {
     /// plan view says why it no longer waits for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_overlaps: Vec<WaitOn>,
+    /// Manual releases, even if the same wait is added again later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_waits: Vec<crate::runs::ReleasedWait>,
     /// The running plans and open pull requests that touch the files its steps name (#1094):
     /// a warning on its card, which holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -328,6 +331,7 @@ impl Paused {
             && self.owner_merges.is_empty()
             && self.met.is_empty()
             && self.not_overlaps.is_empty()
+            && self.released_waits.is_empty()
     }
 
     /// Whether its owner cleared a wait for what `on` waits for as not a real overlap
@@ -656,7 +660,7 @@ impl RunPauses {
 
     /// Lets the plan start without waiting any more; false if it didn't wait.
     pub fn stop_waiting(&self) -> bool {
-        self.change(|p| !std::mem::take(&mut p.waits).is_empty())
+        self.release_waits(None, None)
     }
 
     /// Its owner's **Not a real overlap** on its wait for `wait` (#2346): keeps that wait in
@@ -666,15 +670,52 @@ impl RunPauses {
     /// it, its owner cleared it already, or it isn't a wait for an overlap: it names no files
     /// that make the plan wait, as a `wait:` line of the plan's own.
     pub fn not_overlapping(&self, wait: &Wait) -> bool {
+        self.release_waits(Some(wait), None)
+    }
+
+    /// Capture the waits and checkpoint their release in the same change that wakes the
+    /// runner. The watcher may have met a wait or still be dropping a cleared overlap.
+    pub(crate) fn release_waits(
+        &self,
+        only: Option<&Wait>,
+        record: Option<&mut crate::audit::PlanWaitRecord>,
+    ) -> bool {
         self.change(|p| {
-            if p.cleared(wait) {
-                return false;
-            }
-            let found = p.waits.iter().find(|on| on.wait == *wait);
-            let Some(on) = found.filter(|on| !on.files.is_empty()).cloned() else {
-                return false;
+            let waits = if let Some(wait) = only {
+                if p.cleared(wait) {
+                    return false;
+                }
+                let found = p.waits.iter().find(|on| on.wait == *wait);
+                let Some(on) = found.filter(|on| !on.files.is_empty()).cloned() else {
+                    return false;
+                };
+                p.not_overlaps.push(on);
+                vec![wait.clone()]
+            } else {
+                let waits: Vec<_> = p
+                    .waits
+                    .iter()
+                    .filter(|on| !p.cleared(&on.wait))
+                    .map(|on| on.wait.clone())
+                    .collect();
+                if waits.is_empty() {
+                    return false;
+                }
+                p.waits.clear();
+                waits
             };
-            p.not_overlaps.push(on);
+            if let Some(record) = record {
+                record.waits = waits;
+                for wait in &record.waits {
+                    p.released_waits.push(crate::runs::ReleasedWait {
+                        wait: wait.clone(),
+                        action: record.plan_wait,
+                        by: record.by.clone(),
+                        from: record.from,
+                        ts_ms: record.ts_ms,
+                    });
+                }
+            }
             true
         })
     }
@@ -709,6 +750,10 @@ impl RunPauses {
         self.change(|p| {
             let mut changed = false;
             for (wait, status) in seen {
+                // The owner may have cleared this overlap while the watcher was looking.
+                if p.cleared(&wait) {
+                    continue;
+                }
                 let Some(at) = p.waits.iter().position(|w| w.wait == wait) else {
                     continue;
                 };
@@ -1536,6 +1581,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn releasing_a_wait_again_after_restart_keeps_both_decisions() {
+        use crate::audit::{PlanActionFrom, PlanWaitAction, PlanWaitRecord};
+
+        let pauses = RunPauses::default();
+        let issue = Wait::parse("#123").unwrap();
+        let pull = Wait::parse("acme/app#456").unwrap();
+        assert!(pauses.wait_for(WaitOn::new(issue.clone())));
+        assert!(pauses.wait_for(WaitOn::new(pull.clone())));
+        let mut record = PlanWaitRecord {
+            ts_ms: 1234,
+            plan_wait: PlanWaitAction::StartNow,
+            plan: 7,
+            run: "run-1".into(),
+            by: "peer alice".into(),
+            from: PlanActionFrom::WebUi,
+            waits: Vec::new(),
+        };
+        assert!(pauses.release_waits(None, Some(&mut record)));
+        let kept = pauses.now();
+        assert!(!kept.is_unset(), "only the releases remain to checkpoint");
+        let checkpoint = serde_json::to_vec(&kept).unwrap();
+        let restarted = RunPauses::new(serde_json::from_slice(&checkpoint).unwrap());
+        assert!(restarted.wait_for(WaitOn::new(pull.clone())));
+        record.ts_ms = 5678;
+        record.by = "you".into();
+        record.from = PlanActionFrom::CommandLine;
+        record.plan_wait = PlanWaitAction::StartWithoutWaiting;
+        assert!(restarted.release_waits(None, Some(&mut record)));
+        let releases = restarted.now().released_waits;
+        assert_eq!(releases.len(), 3);
+        assert_eq!(releases[0].wait, issue);
+        assert_eq!(releases[1].wait, pull);
+        assert_eq!(releases[1].by, "peer alice");
+        assert_eq!(releases[1].ts_ms, 1234);
+        assert_eq!(releases[2].wait, pull);
+        assert_eq!(releases[2].by, "you");
+        assert_eq!(releases[2].ts_ms, 5678);
+    }
+
     /// Issue #2346: Not a real overlap on a plan's wait for plan 7, which named src/x.rs, keeps
     /// that wait holding the plan until the plan's watch drops it, alone: the waits for #12 and
     /// #15 still hold it. Clearing it again is refused, and so is clearing the plan's own wait
@@ -1573,6 +1658,9 @@ mod tests {
         );
         assert!(pauses.not_overlapping(&seven));
         assert!(!pauses.not_overlapping(&seven), "it was cleared already");
+        let (met, blocked) = pauses.saw(vec![(seven.clone(), waits::Status::Met)]);
+        assert!(met.is_empty() && blocked.is_empty());
+        assert!(pauses.now().met.is_empty(), "the manual release won");
         assert_eq!(pauses.waits().len(), 3, "it holds the plan until dropped");
         assert_eq!(pauses.drop_cleared(), std::slice::from_ref(&seven));
         assert_eq!(

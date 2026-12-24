@@ -445,6 +445,7 @@ function runDialogFor(title) {
   $("#run-h").textContent = title;
   $("#run-verdict").textContent = "";
   $("#run-verdict").removeAttribute("data-pass");
+  $("#run-released-waits").replaceChildren();
   $("#run-tracked").hidden = true;
   $("#run-tracked").replaceChildren();
   $("#run-pulls").hidden = true;
