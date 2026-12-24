@@ -173,7 +173,7 @@ pub use items::{
 pub(crate) use linking::check_issue_destination;
 pub use linking::{
     Destination, check, check_plan, link, open, open_for, open_for_run, open_repo,
-    plans_repository, prepare_link, unlink, work_repo_warning,
+    plans_repository, prepare_link, run_repository, unlink, work_repo_warning,
 };
 pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
@@ -183,6 +183,7 @@ use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;
 use pace::{HeldBack, Wait};
+pub(crate) use run::pulls_merged_by;
 use settings::OpenRuns;
 pub(crate) use settings::github_host;
 pub use settings::{ProjectRef, Slot, TrackerConfig, closing_lines, parse_project, valid_ref};

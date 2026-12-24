@@ -20,7 +20,8 @@
 // posted. With `state.fail["METHOD endpoint"]` (`{ status, message, done }`), the next such call
 // fails with HTTP `status` saying `message`; with `done`, GitHub carried it out first, as when a
 // gateway loses its answer. `state.jobs[run]` are a run's jobs, and `state.logs[job]` the log
-// `gh run view --job` gives of a job's failed steps (none: it fails).
+// `gh run view --job` gives of a job's failed steps (none: it fails). `state.pulls[number]` is
+// the commit pull request `number` merged as (none: it is open).
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -87,6 +88,11 @@ if (args[1] === "graphql") {
       const issue = state.issues.find((i) => i.number === Number(match[2]));
       data.repository[`n${match[1]}`] = issue ? withSubs(issue) : null;
     }
+  } else if (name === "MergedPullRequest") {
+    const commit = (state.pulls ?? {})[variables.number];
+    data = { repository: { pullRequest: commit
+      ? { state: "MERGED", closedAt: null, mergeCommit: { oid: commit } }
+      : { state: "OPEN", closedAt: null, mergeCommit: null } } };
   } else if (query.trim().startsWith("mutation")) {
     data = {};
     for (const [, alias, field] of query.matchAll(/(m[0-9]+): (\w+)\(input: \$m[0-9]+\)/g)) {
@@ -300,7 +306,7 @@ if (rest[0] === "actions" && rest[1] === "workflows" && rest[3] === "runs" && me
   const runs = state.runs
     .filter((run) => run.workflow_id === Number(rest[2]))
     .filter((run) => run.head_branch === params.get("branch"))
-    .filter((run) => run.status === params.get("status"))
+    .filter((run) => !params.has("status") || run.status === params.get("status"))
     .sort((a, b) => b.id - a.id)
     .map(runJson);
   reply({ total_count: runs.length, workflow_runs: runs });

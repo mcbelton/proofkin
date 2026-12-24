@@ -455,9 +455,9 @@ function pendingWorkiqTurn() {
 /** One turn: the question, then while its responder answers what it is doing and Stop, then
  * the answer with the next steps in Microsoft 365 it points to (ui/app/22-chat-actions.js), or
  * why there is none (with Try again for Microsoft 365). `announce` reads out an ending that just
- * happened. Items of what the conversation remembers link to it by its question's and answer's
- * ids (the one a link showed is framed and takes the focus), and its answer offers Mark as
- * correction while that shows (ui/app/23-chat-memory.js). */
+ * happened. Items of what the conversation remembers and answers' receipts link to it by its
+ * question's and answer's ids (the one a link showed is framed and takes the focus), and its answer
+ * offers Mark as correction while What it remembers shows (ui/app/23-chat-memory.js). */
 function askTurnNode(turn, announce = false) {
   const { task, name } = turn;
   const cited = chatMemoryCites(turn);

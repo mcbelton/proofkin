@@ -12,6 +12,7 @@
 use anyhow::{Result, bail};
 
 use super::{FixMainEvent, Intake, Source, Taken, short};
+use crate::runs::RunRecord;
 use crate::tracker::{self, DoneBy, IssueRef, Slot};
 
 /// "plan 4 (run `r2`)", or "run `r2`" for a run without a plan ID.
@@ -41,15 +42,13 @@ impl Intake<'_> {
     /// closed if it is open, and the feed and the audit log say so. Not while a plan works on
     /// it (its own, or any other whose issue it is), nor while main still fails. A closed issue
     /// no plan on it passed for has nothing left to close: it counts as resolved, though nothing
-    /// is said. Fails, leaving the issue open, when a tracker can't be read or a step issue
-    /// can't be closed: the next look tries again.
+    /// is said. A plan the boss follows counts by its own record too, when nothing tracked its
+    /// run on the issue (`track: off`, or a tracker that couldn't be reached). Fails, leaving
+    /// the issue open, when a tracker can't be read or a step issue can't be closed: the next
+    /// look tries again.
     pub(super) async fn resolve(&mut self, repo: &str, number: u64, taken: &Taken) -> Result<bool> {
         // A plan of it, or another on it, that still runs may still do its work.
-        let working = self.live.iter().any(|plan| {
-            plan.issue
-                .as_ref()
-                .is_some_and(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo))
-        });
+        let working = self.live.iter().any(|plan| plan.works_on(repo, number));
         if working || taken.plan.as_ref().is_some_and(|plan| self.live(&plan.run)) {
             return Ok(false);
         }
@@ -59,8 +58,12 @@ impl Intake<'_> {
         }];
         let runs_dir = self.profile.runs_dir();
         let (dir, at) = (runs_dir.clone(), on.clone());
-        let Some(mut by) = tokio::task::spawn_blocking(move || DoneBy::find(&dir, &at)).await?
-        else {
+        let followed = taken.plan.clone().filter(|plan| plan.followed);
+        let find = move || {
+            DoneBy::find(&dir, &at)
+                .or_else(|| DoneBy::of(&RunRecord::load(&dir, &followed?.run).ok()?))
+        };
+        let Some(mut by) = tokio::task::spawn_blocking(find).await? else {
             if !taken.open {
                 self.change(repo, number, |t| t.resolved = true)?;
             }

@@ -1858,6 +1858,9 @@ pub struct RunContext {
     /// The plan's ID (see [`crate::runs::RunRecord::plan`]), sent with each step as well:
     /// a pull request step's description names it.
     pub plan: Option<u64>,
+    /// The repository its steps work in, when it is one: its tracker may be the one that
+    /// repository maps to (see [`crate::tracker::run_repository`]).
+    pub work: Option<crate::repo_account::RepoRef>,
     /// The agents the work came down from, top first: no step runs on one of them, and
     /// team steps pass the chain on (with this agent added), so work never loops.
     pub chain: Vec<EndpointId>,
