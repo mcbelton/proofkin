@@ -14,11 +14,12 @@
     {
       "id": "CI-LOG-COLORS-3850",
       "area": "pull-requests",
-      "claim": "CI log excerpts and failed-test matching see plain lines whether gh returns raw colors or caret notation. Incomplete sequences and ordinary text are preserved.",
+      "claim": "CI log excerpts and failed-test matching see plain lines whether gh returns raw colors or caret notation. Raw colon-delimited colors, character set codes such as those of tput sgr0, and links are removed too. Incomplete sequences and ordinary text are preserved.",
       "tests": [
         "lib::pulls::ci::excerpt::log_lines_lose_both_raw_and_caret_escape_sequences",
         "lib::pulls::ci::excerpt::incomplete_or_invalid_sequences_stay_in_the_log_line",
-        "lib::pulls::ci::excerpt::caret_colors_do_not_change_the_test_named_by_a_failure"
+        "lib::pulls::ci::excerpt::caret_colors_do_not_change_the_test_named_by_a_failure",
+        "lib::pulls::ci::excerpt::raw_escapes_do_not_change_the_test_named_by_a_failure"
       ]
     }
   ]

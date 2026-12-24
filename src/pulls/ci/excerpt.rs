@@ -395,11 +395,23 @@ pub(super) fn redacted_log(log: &str) -> String {
     crate::redact::redact(&without_colors(log)).0
 }
 
-/// Remove complete terminal sequences, raw or in `gh`'s caret notation. Without parameters,
-/// recognize only reset, cursor movement and erase codes, not arbitrary text like `^[[a-z]`.
+/// Remove complete terminal sequences, raw or in `gh`'s caret notation. Raw ones can be of any
+/// common kind. Caret notation can also be ordinary text, like `^[[a-z]`, so without parameters
+/// recognize only its reset, cursor movement and erase codes.
 fn without_colors(text: &str) -> Cow<'_, str> {
     static COLORS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:\x1b\[|\^\[\[)(?:\??[0-9;]+[A-Za-z]|[A-DHJKm])").expect("valid regex")
+        Regex::new(concat!(
+            // CSI: colors, cursor movement and erasing.
+            r"\x1b\[[0-?]*[ -/]*[@-~]",
+            // OSC, such as a link or a window title, ended by BEL or `ESC \`.
+            r"|\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)",
+            // A character set, such as the `ESC ( B` of `tput sgr0`.
+            r"|\x1b[()*+][0-~]",
+            // Keypad modes, saving or restoring the cursor, line moves and a full reset.
+            r"|\x1b[=>78DEHMc]",
+            r"|\^\[\[(?:\??[0-9;]+[A-Za-z]|[A-DHJKm])",
+        ))
+        .expect("valid regex")
     });
     COLORS.replace_all(text, "")
 }
@@ -435,6 +447,9 @@ mod tests {
             "\x1b[36;1mset -o pipefail\x1b[0m",
             "^[[36;1mset -o pipefail^[[0m",
             "^[[?25l\x1b[36;1mset -o pipefail^[[m\x1b[?25h",
+            "\x1b[38:5:196mset -o\x1b[4:3m pipefail\x1b[0 q",
+            "\x1b7\x1b=\x1b)0set -o pipefail\x1b(B\x1b[m\x1b>\x1b8",
+            "\x1b]0;a title\x07set -o \x1b]8;;https://example.com/a\x1b\\pipefail\x1b]8;;\x1b\\",
         ] {
             assert_eq!(without_colors(line), "set -o pipefail");
         }
@@ -451,6 +466,7 @@ mod tests {
             "pattern ^[[a-z] and x^2",
             "\x1b plain text",
             "\x1b[36;1\nnext line",
+            "\x1b]8;;https://example.com/a\nnext line\x07",
         ] {
             assert_eq!(without_colors(line), line);
         }
@@ -468,6 +484,21 @@ mod tests {
 
         let failures = failures(&["^[[36m---- tests::adds stdout ----^[[0m", "Error: mismatch"]);
         assert_eq!(failures[0].names, ["tests::adds"]);
+    }
+
+    #[test]
+    fn raw_escapes_do_not_change_the_test_named_by_a_failure() {
+        for colored in [
+            "test serves_pages ... \x1b[38:5:196mFAILED\x1b[0m",
+            "test serves_pages ... \x1b[31mFAILED\x1b(B\x1b[m",
+            "test \x1b]8;;https://example.com/a\x1b\\serves_pages\x1b]8;;\x1b\\ ... FAILED",
+        ] {
+            assert_eq!(excerpt(colored).text, "test serves_pages ... FAILED\n");
+            assert_eq!(
+                super::super::failed_test(&own_text(colored)),
+                Some(("serves_pages".to_owned(), false))
+            );
+        }
     }
 
     /// `lines` as `gh run view --log-failed` gives a GitHub Actions job's log: each after the
