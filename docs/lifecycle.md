@@ -1347,8 +1347,12 @@ When a run is tracked:
   passed ends and its pull request steps' pull requests merged, it closes as completed its
   own step issues they left open, each with a comment naming the pull request, so its issue
   doesn't wait for them (#1695): one a pull request missed, or one its saved state lost,
-  which it finds by its step's marker among the run issue's sub-issues. A failed step's
-  issue, and one whose work waits for a pull request the run didn't open, stay as they are. It
+  which it finds by its step's marker among the run issue's sub-issues. This includes work
+  joined through `apply=` on different members and done steps with no pull request of their
+  own. Failed steps, reopened issues and issues another run still works on stay open. The
+  [feed and evidence report](troubleshooting.md#a-tracked-runs-step-issues) explain skipped
+  or failed closes (#3611). Each tracker check retries outstanding closes from these
+  runs, checking step issues first, even when their run issue is already closed. It
   also closes as not planned the step issues still open that earlier ended runs made when
   they didn't pass, such as failed tries at a fix, each with a comment naming the plan that
   did the work, so their run issues can close too (#2813; a running plan's, a run's it

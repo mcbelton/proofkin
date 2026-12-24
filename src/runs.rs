@@ -1173,6 +1173,18 @@ impl RunRecord {
         if let Some(automatic) = &self.automatic_resume {
             md += &format!("{}\n\n", automatic.message);
         }
+        if let Some(tracked) = &self.tracked
+            && !tracked.close_problems.is_empty()
+        {
+            md += "## Tracker issue closes\n\n";
+            for problem in &tracked.close_problems {
+                md += &format!("- {problem}\n");
+            }
+            for issue in tracked.completed.iter().flatten() {
+                md += &format!("- Confirmed completed: {}\n", issue.url);
+            }
+            md += "\n";
+        }
         md += "## Claims\n\n";
         let results = self.claim_results();
         if self.checked_pull_request().is_some() {
@@ -1515,6 +1527,32 @@ impl RunRecord {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("there is no run {id} ({})", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Merge a later update (tracker settlement or lessons) into the latest record.
+    /// Never rewrite the run's patches or other evidence to update its report.
+    pub(crate) fn update_saved(
+        runs_dir: &Path,
+        id: &str,
+        update: impl FnOnce(&mut Self) -> Result<bool>,
+    ) -> Result<()> {
+        crate::profile::validate_name(id)?;
+        let dir = runs_dir.join(id);
+        let path = dir.join("run.json");
+        let _lock = crate::store::FileLock::acquire(&path)?;
+        let mut record = Self::load(runs_dir, id)?;
+        if record.id != id {
+            bail!("the saved run's id changed");
+        }
+        if update(&mut record)? {
+            crate::store::write_atomic(
+                &dir.join("report.md"),
+                record.render_markdown().as_bytes(),
+            )?;
+            crate::store::write_atomic(&path, &serde_json::to_vec_pretty(&record)?)?;
+            index::saved(runs_dir, &record);
+        }
+        Ok(())
     }
 
     /// Saved runs, newest first.

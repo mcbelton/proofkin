@@ -179,6 +179,10 @@ impl Tracker {
                 .to_owned()
         };
         let number = v.get("number")?.as_u64()?;
+        let state = v.get("state")?.as_str()?;
+        if !matches!(state, "OPEN" | "CLOSED") {
+            return None;
+        }
         let item = self.board.as_ref().and_then(|board| {
             v.pointer("/projectItems/nodes")
                 .and_then(Value::as_array)?
@@ -196,8 +200,9 @@ impl Tracker {
             number,
             title: text(v, "title"),
             url: text(v, "url"),
-            open: text(v, "state") == "OPEN",
-            completed: text(v, "state") == "CLOSED" && text(v, "stateReason") == "COMPLETED",
+            open: state == "OPEN",
+            completed: state == "CLOSED" && text(v, "stateReason") == "COMPLETED",
+            reopened: text(v, "stateReason") == "REOPENED",
             body: text(v, "body"),
             parent: v.pointer("/parent/number").and_then(Value::as_u64),
             parent_repo: v

@@ -125,6 +125,8 @@ pub(super) struct Fake {
     pub(super) refuse_marks: bool,
     /// Issues GitHub refuses comments on, by number.
     pub(super) refuse_comments: Vec<u64>,
+    /// Each listed close fails once, before it changes the issue.
+    pub(super) fail_closes: Mutex<Vec<u64>>,
     /// Issues whose board status GitHub refuses to set, by number.
     pub(super) refuse_statuses: Mutex<Vec<u64>>,
     /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
@@ -267,7 +269,7 @@ impl Fake {
         let node = |i: &FakeIssue| {
             let mut node = json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title, "url": format!("https://github.com/acme/app/issues/{}", i.number),
                     "state": if i.open { "OPEN" } else { "CLOSED" }, "body": i.body,
-                    "stateReason": if i.open { None } else { Some(i.reason.as_deref().unwrap_or("COMPLETED")) } });
+                    "stateReason": if i.open { i.reason.as_deref() } else { Some(i.reason.as_deref().unwrap_or("COMPLETED")) } });
             if let Some((repo, number, stored)) =
                 self.foreign.filter(|(_, _, stored)| *stored == i.number)
             {
@@ -533,6 +535,11 @@ impl Fake {
             }
             "closeIssue" => {
                 let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
+                let mut failures = self.fail_closes.lock().unwrap();
+                if let Some(at) = failures.iter().position(|n| *n == issue.number) {
+                    failures.remove(at);
+                    return json!({ "__error": "gh: HTTP 502" });
+                }
                 issue.open = false;
                 issue.reason = input["stateReason"].as_str().map(str::to_owned);
                 json!({ "clientMutationId": null })
@@ -540,7 +547,7 @@ impl Fake {
             "reopenIssue" => {
                 let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
                 issue.open = true;
-                issue.reason = None;
+                issue.reason = Some("REOPENED".into());
                 json!({ "clientMutationId": null })
             }
             "updateIssue" => {

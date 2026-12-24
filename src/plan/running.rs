@@ -35,7 +35,7 @@ use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask, pr_branch,
-    pr_branch_sources, pr_sources, reviewers_for, signoff_steps, sources_rely_on_ci,
+    pr_branch_sources, pr_commit, pr_sources, reviewers_for, signoff_steps, sources_rely_on_ci,
 };
 use super::releases;
 use super::remakes;
@@ -233,7 +233,7 @@ impl ReadyRun {
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = t.finish(&run).await;
-            for problem in tracked.problems.iter().skip(known) {
+            for problem in tracked.warnings(known) {
                 eprintln!("tracker: {problem}");
             }
             run.tracked = Some(tracked);
@@ -2719,7 +2719,7 @@ pub(crate) async fn run_plan_reporting(
                             .and_then(|s| s.repo.as_deref());
                         pr_task_issues(plan, original, &states, &peer.name, repo, &ctx.issues)
                     } else {
-                        ctx.issues.get(&step.id)
+                        commit_issues(plan, original, &ctx.issues)
                     };
                     // The agent it acts as: a factory agent by its release (prepare() names it).
                     task.agent = step.agent.clone().filter(|_| !step.is_workiq());
@@ -4683,6 +4683,58 @@ pub(crate) async fn run_plan_reporting(
     *states
 }
 
+/// The work in these branches, including every input to a fan-in on any member.
+fn branch_work<'a>(plan: &'a Plan, mut todo: Vec<&'a Step>) -> BTreeSet<&'a str> {
+    let mut held = BTreeSet::new();
+    while let Some(step) = todo.pop() {
+        if held.insert(step.id.as_str()) {
+            todo.extend(
+                step.apply
+                    .iter()
+                    .filter_map(|id| plan.steps.iter().find(|s| &s.id == id)),
+            );
+        }
+    }
+    held
+}
+
+/// Following `apply=` can reach work that `pr_sources` left out because it already shipped.
+fn earlier_pr_work<'a>(plan: &'a Plan, step: &Step) -> BTreeSet<&'a str> {
+    let before = ancestors(plan, &step.id);
+    let sources = plan
+        .steps
+        .iter()
+        .filter(|s| s.pr && before.contains(&s.id))
+        .flat_map(|pr| pr_sources(plan, pr))
+        .collect();
+    branch_work(plan, sources)
+}
+
+/// A task's references can already include the issues of steps it applies.
+fn unshipped_refs(
+    issues: &crate::tracker::IssueRefs,
+    shipped: &BTreeSet<&str>,
+    mut refs: Vec<String>,
+) -> Vec<String> {
+    let mut seen: BTreeSet<_> = shipped
+        .iter()
+        .flat_map(|id| issues.get(id))
+        .map(|r| r.to_ascii_lowercase())
+        .collect();
+    refs.retain(|r| seen.insert(r.to_ascii_lowercase()));
+    refs
+}
+
+/// The worker also closes the issues in the branch's `Refs:` trailers, so keep already
+/// shipped work out of those too.
+fn commit_issues(plan: &Plan, step: &Step, issues: &crate::tracker::IssueRefs) -> Vec<String> {
+    let refs = issues.get(&step.id);
+    if step.apply.is_empty() || refs.is_empty() {
+        return refs;
+    }
+    unshipped_refs(issues, &earlier_pr_work(plan, step), refs)
+}
+
 /// The issues the task of pull request step `step` carries (see [`RunContext::issues`]), as
 /// they are when it is sent: its own, then those of the work it opens, each step in its folder
 /// whose commit `peer` made (see [`pr_ask`]). That work's commits reference the step issues
@@ -4690,8 +4742,9 @@ pub(crate) async fn run_plan_reporting(
 /// Then the issue each step whose work it holds names with `issue=` (#2561): those steps,
 /// and each step their `apply=` reaches, as a fan-in's that other members did, when the run's
 /// tracking gave that step none (an untracked run). `#N` is an issue of the plan's tracker,
-/// else of the folder's repository on `peer` (`repo`).
-fn pr_task_issues(
+/// else of the folder's repository on `peer` (`repo`). Each step is looked up at send time,
+/// so issues made later are included too (#3611).
+pub(crate) fn pr_task_issues(
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
@@ -4699,39 +4752,13 @@ fn pr_task_issues(
     repo: Option<&str>,
     issues: &crate::tracker::IssueRefs,
 ) -> Vec<String> {
-    let mut carried = issues.get(&step.id);
-    let mut held: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for source in pr_sources(plan, step) {
-        let Some(StepState::Done {
-            peer: by,
-            evidence: Some(evidence),
-            ..
-        }) = states.get(&source.id)
-        else {
-            continue;
-        };
-        let committed = evidence
-            .git
-            .as_ref()
-            .is_some_and(|git| git.commit.is_some());
-        if by != peer || !committed {
-            continue;
-        }
-        for issue in issues.get(&source.id) {
-            if !carried.contains(&issue) {
-                carried.push(issue);
-            }
-        }
-        let mut todo = vec![source.id.as_str()];
-        while let Some(id) = todo.pop() {
-            if !held.insert(id) {
-                continue;
-            }
-            if let Some(s) = plan.steps.iter().find(|s| s.id == id) {
-                todo.extend(s.apply.iter().map(String::as_str));
-            }
-        }
-    }
+    let sources: Vec<_> = pr_sources(plan, step)
+        .into_iter()
+        .filter(|s| pr_commit(states.get(&s.id), peer).is_some())
+        .collect();
+    let direct: BTreeSet<_> = sources.iter().map(|s| s.id.as_str()).collect();
+    let held = branch_work(plan, sources);
+    let shipped = earlier_pr_work(plan, step);
     // The repository a bare `#N` is in, as `owner/repo`.
     let local = plan
         .tracking_repo()
@@ -4744,25 +4771,35 @@ fn pr_task_issues(
             })
         })
         .filter(|repo| repo.contains('/'));
-    // In the plan's order: those a fan-in joins may be in other members' folders.
-    for source in plan.steps.iter().filter(|s| held.contains(s.id.as_str())) {
-        if !issues.get(&source.id).is_empty() {
-            continue;
-        }
-        let named = match &source.issue {
-            Some(super::NamedIssue::Qualified { repo, number }) => format!("{repo}#{number}"),
-            Some(super::NamedIssue::Local(number)) => match local {
-                Some(repo) => format!("{repo}#{number}"),
-                None => continue,
-            },
-            None => continue,
-        };
-        let same = |r: &String| r.eq_ignore_ascii_case(&named);
-        if crate::tracker::valid_ref(&named) && !carried.iter().any(same) {
-            carried.push(named);
+    // Keep the branch references first, then fill in missing issues in plan order.
+    let mut carried = Vec::new();
+    let mut remaining = Vec::new();
+    let work = plan
+        .steps
+        .iter()
+        .filter(|s| held.contains(s.id.as_str()) && !shipped.contains(s.id.as_str()));
+    for source in std::iter::once(step).chain(work) {
+        let refs = issues.get(&source.id);
+        if refs.is_empty() {
+            if let Some(named) = &source.issue
+                && let Some(repo) = named.repo().or(local)
+                && !plan
+                    .run_issue()
+                    .is_some_and(|run| run.identity(local) == named.identity(local))
+            {
+                let issue = format!("{repo}#{}", named.number());
+                if crate::tracker::valid_ref(&issue) {
+                    remaining.push(issue);
+                }
+            }
+        } else if source.pr || direct.contains(source.id.as_str()) {
+            carried.extend(refs);
+        } else {
+            remaining.extend(refs);
         }
     }
-    carried
+    carried.extend(remaining);
+    unshipped_refs(issues, &shipped, carried)
 }
 
 #[cfg(test)]
@@ -5314,6 +5351,94 @@ mod tests {
                 "acme/lib#3"
             ]
         );
+    }
+
+    #[test]
+    fn a_pull_request_after_reviews_closes_every_step_issue_back_through_a_fan_in() {
+        let plan = Plan::parse(
+            "track: #3380\n\
+             pin @alice:app Pin the version\n\
+             loader @bob:app issue=#3358 Fix the loader\n\
+             join after loader,pin @alice:app apply=loader,pin Join both changes\n\
+             sweep after join @bob:app apply=join Check the callers\n\
+             review after sweep @carol:app apply=sweep Review the changes\n\
+             ship after review pr @carol:app",
+        )
+        .unwrap();
+        let states = BTreeMap::from([
+            ("pin".into(), committed("alice")),
+            ("loader".into(), committed("bob")),
+            ("join".into(), committed("alice")),
+            ("sweep".into(), committed("bob")),
+            ("review".into(), committed("carol")),
+            ("ship".into(), StepState::Waiting),
+        ]);
+        // The review references only its own issue and the loader's. Look up the other
+        // issues by step, even though other members committed the work (#3611).
+        let issues = step_refs(&[
+            ("pin", &["acme/app#3381"]),
+            ("loader", &["acme/app#3358"]),
+            ("join", &["acme/app#3382"]),
+            ("sweep", &["acme/app#3383"]),
+            ("review", &["acme/app#3384", "acme/app#3358"]),
+            ("ship", &["acme/app#3385"]),
+        ]);
+        let carried = pr_task_issues(
+            &plan,
+            &plan.steps[5],
+            &states,
+            "carol",
+            Some("acme/app"),
+            &issues,
+        );
+        let body = crate::pulls::description(&carried, "acme/app", &Default::default(), &[]);
+        let mut closes: Vec<_> = body.lines().filter(|l| l.starts_with("Closes ")).collect();
+        closes.sort_unstable();
+        assert_eq!(
+            closes,
+            [
+                "Closes #3358",
+                "Closes #3381",
+                "Closes #3382",
+                "Closes #3383",
+                "Closes #3384",
+                "Closes #3385",
+            ]
+        );
+    }
+
+    #[test]
+    fn applying_work_an_earlier_pull_request_shipped_does_not_close_its_issues_again() {
+        let plan = Plan::parse(
+            "first @alice:app issue=#1 Add the feature\n\
+             check after first @bob:app apply=first Check it\n\
+             land after check pr @bob:app\n\
+             next after land,check @bob:app apply=check issue=#4 Extend it\n\
+             ship after next pr @bob:app",
+        )
+        .unwrap();
+        let states = BTreeMap::from([
+            ("first".into(), committed("alice")),
+            ("check".into(), committed("bob")),
+            ("land".into(), committed("bob")),
+            ("next".into(), committed("bob")),
+            ("ship".into(), StepState::Waiting),
+        ]);
+        let issues = step_refs(&[
+            ("first", &["acme/app#1"]),
+            ("check", &["acme/app#2", "acme/app#1"]),
+            ("land", &["acme/app#3"]),
+            ("next", &["acme/app#4", "acme/app#2", "acme/app#1"]),
+            ("ship", &["acme/app#5"]),
+        ]);
+        let ship = &plan.steps[4];
+        let carried = |refs| pr_task_issues(&plan, ship, &states, "bob", Some("acme/app"), refs);
+        assert_eq!(
+            commit_issues(&plan, &plan.steps[3], &issues),
+            ["acme/app#4"]
+        );
+        assert_eq!(carried(&issues), ["acme/app#5", "acme/app#4"]);
+        assert_eq!(carried(&Default::default()), ["acme/app#4"]);
     }
 
     /// Issue #2561: a plan that does one issue (`issue=#N` on its one step) still has its pull

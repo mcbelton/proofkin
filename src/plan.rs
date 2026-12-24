@@ -146,7 +146,7 @@ pub use priority::{
 };
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
-pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
+pub(crate) use pull_requests::{applies, pr_ask, pr_branch_sources, pr_sources};
 pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
@@ -157,6 +157,8 @@ pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
 pub use routing::{made_by, movable, squad_choice, squad_choice_with, squad_member};
+#[cfg(test)]
+pub(crate) use running::pr_task_issues;
 pub(crate) use running::run_plan_reporting;
 pub(crate) use running::unstarted_text;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};

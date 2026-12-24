@@ -1309,7 +1309,21 @@ pub async fn finish(
     let result = async {
         finish_inner(executor, profile, plan, trace, run, &notice).await?;
         if learned && run.lessons.is_some() {
-            run.save(&profile.runs_dir())?;
+            let dir = profile.runs_dir();
+            if run
+                .tracked
+                .as_ref()
+                .is_some_and(|t| !t.pending_closes.is_empty())
+                && dir.join(&run.id).join("run.json").is_file()
+            {
+                RunRecord::update_saved(&dir, &run.id, |saved| {
+                    saved.lessons.clone_from(&run.lessons);
+                    run.tracked.clone_from(&saved.tracked);
+                    Ok(true)
+                })?;
+            } else {
+                run.save(&dir)?;
+            }
         }
         anyhow::Ok(())
     }
