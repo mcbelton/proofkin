@@ -262,7 +262,7 @@ const SETTINGS = [
   {
     id: "standin", section: "standin", name: "Stand-in",
     what: "Answers questions from Teams and peers while you are away, from the topics you choose, and keeps what it can't answer for you.",
-    words: "away teams answer topics queue digest log label",
+    words: "away teams answer topics queue digest log label drafts memory knowledge skills mcp tools",
     value: ({ standin }) => standin && settingsOnOff(standin.enabled),
   },
   {
@@ -406,12 +406,14 @@ function githubEventsValue(r) {
 }
 
 /// What the address asks for: the Settings page (open) and its section, or the main page.
-/// `#settings` opens the first section; an unknown section opens the first one too.
+/// `#settings` opens the first section; an unknown section opens the first one too. The
+/// stand-in's section takes the message it shows after it (#3801, standinFollow).
 function settingsRoute(hash) {
-  const m = /^#?settings(?:\/([\w-]*))?$/.exec(hash ?? "");
+  const m = /^#?settings(?:\/([\w-]*)|\/(standin)\/message\/[^/]+)?$/.exec(hash ?? "");
   if (!m) return { open: false, section: null };
-  const known = SETTINGS_SECTIONS.some((s) => s.id === m[1]);
-  return { open: true, section: known ? m[1] : SETTINGS_SECTIONS[0].id };
+  const id = m[2] ?? m[1];
+  const known = SETTINGS_SECTIONS.some((s) => s.id === id);
+  return { open: true, section: known ? id : SETTINGS_SECTIONS[0].id };
 }
 
 /// The ids of the settings `query` finds: each of its words appears in the setting's name,
@@ -721,11 +723,22 @@ function settingsBuild() {
   settingsDecorate();
 }
 
-/// Follow the address, including a direct link to a section on first load.
+/// Follow the address, including a direct link to a section on first load. Within the
+/// stand-in's section, only the message it names changes (#3801): focus stays, unless the
+/// section's own link was pressed.
 function initSettings(win) {
   settingsPage.win = win;
-  win.addEventListener("hashchange", () => settingsApply(win.location.hash));
+  const follow = () => (typeof standinFollow === "function" ? standinFollow(win.location.hash) : undefined);
+  win.addEventListener("hashchange", () => {
+    const { hash } = win.location;
+    const { open, section } = settingsPage.route;
+    const within = open && section === "standin" && settingsRoute(hash).section === "standin"
+      && !document.getElementById("settings-nav")?.contains(document.activeElement);
+    settingsApply(hash, !within);
+    return follow();
+  });
   settingsApply(win.location.hash, false);
+  follow();
 }
 
 if (typeof window !== "undefined" && document.getElementById("settings")) initSettings(window);

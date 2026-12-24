@@ -593,14 +593,18 @@ pub(super) fn save(profile: &Profile, knowledge: &str, faq: &str) -> Result<()> 
         let Some(text) = text else {
             anyhow::bail!("the knowledge base has no topic '{knowledge}' anymore");
         };
-        let text = text.trim_end();
-        let text = if text.is_empty() {
-            faq.to_owned()
-        } else {
-            format!("{text}\n\n{faq}")
-        };
-        Ok((Some(text), ()))
+        Ok((Some(with_entry(text, faq)), ()))
     })
+}
+
+/// `text`, a knowledge base topic's, with the FAQ entry `faq` after what it has.
+pub(super) fn with_entry(text: &str, faq: &str) -> String {
+    let text = text.trim_end();
+    if text.is_empty() {
+        faq.to_owned()
+    } else {
+        format!("{text}\n\n{faq}")
+    }
 }
 
 /// Why the answer wasn't sent, in words: never what Work IQ said.
@@ -735,7 +739,7 @@ pub(super) mod tests {
 
     /// Logs [`QUESTION`], asked by Megan Bowen an hour before [`NOW`] in `chat` as its message
     /// `message`, and taken as a message: its entry.
-    fn taken(profile: &Profile, chat: &str, message: &str) -> Entry {
+    pub(in crate::standin) fn taken(profile: &Profile, chat: &str, message: &str) -> Entry {
         logged(profile, chat, message, Decision::TakeMessage)
     }
 

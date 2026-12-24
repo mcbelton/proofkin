@@ -91,17 +91,29 @@ sub-issues: *Plan 2451 covers all its open sub-issues: nothing is left to plan.*
 **Suggest next** asks the profile's model which of the *Ready* items to plan next, and where.
 It reads:
 
-- each *Ready* item's labels, what it needs (*blocked by*), its age and its title;
+- the first 40 eligible *Ready* items' labels, what they need (*blocked by*), ages and titles;
 - the plans running now and the files they change, to see which items would overlap them;
 - the recent failed runs;
 - the repository's [plan conventions](plan-conventions.md).
 
-It answers with up to 3 suggestions, best first. Each is a few short bullets:
+While the model works, Board items shows the last suggestions, how old they are and
+*updating…*. If there's no answer yet, it shows just *updating…*. The button says
+*Suggesting…* and can't be pressed again until the new suggestions appear in place or
+an error appears beside the last suggestions. Closing Board items stops the page from
+checking for an update, not the refresh itself.
+
+The model gives up to 3 suggestions, best first. Each is a few short bullets:
 
 - the item;
 - why now;
 - a target: the squad or peer the plan conventions name, the effort, and any items to plan
   together with it.
+
+An item already being worked on is not suggested: one that a running plan or step names, or
+one that an open pull request closes. A refresh first asks the repository's host whether the
+pull requests that finished steps left open have since merged or closed; one it can't read
+counts as open. Proofkin checks again before saving and on every read, using the boss's
+current work and the latest board data it has, not a new GitHub request.
 
 **Suggest next never drafts or submits anything.** Each suggestion has **Draft with a
 model…**, which opens the draft dialog filled in with that item and target, for you to read
@@ -110,15 +122,20 @@ have written, so it is untrusted: the dialog shows it as plain text and never ac
 
 ## API
 
-Both tracker calls answer errors as JSON `{"error": "…"}`, with the status code that says what
-was wrong.
+The tracker calls answer request errors as JSON `{"error": "…"}` with an error status.
+An error **during a background refresh** is part of the next successful read instead.
 
 ### `POST /api/tracker/suggest`
 
-What **Suggest next** calls, so a script can ask the same. It changes nothing.
+What **Suggest next** calls, so a script can ask the same. It changes nothing on the board or
+GitHub. It answers **200 at once** with the last good answer and starts a background refresh.
+Concurrent calls for the same repository join the same refresh. With no Ready items the
+refresh succeeds with an empty list without asking the model. Use `GET` to read the result.
 
-Request: `{}` for the profile's tracker, or `{"repo": "owner/repo"}` for another repository
-linked to the profile.
+Request: `{}` for the profile's tracker, or `{"repo": "owner/repo"}` for a repository on
+the profile's GitHub host. Naming the main tracker and omitting `repo` share one result.
+Names are trimmed and matched without regard to case. A blank name is like omitting it;
+an invalid repository name returns **400**. Results are kept in memory, not across restarts.
 
 Response:
 
@@ -138,22 +155,66 @@ Response:
     }
   ],
   "ready": 12,
-  "untrusted": true
+  "notes": [],
+  "provider": "copilot",
+  "model": "gpt-5",
+  "effort": null,
+  "tries": 1,
+  "untrusted": true,
+  "state_at_ms": 1766529000000,
+  "state_refreshing": true
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `repo` | The tracker repository (`owner/name`). Before the first success, `null` for the main tracker, otherwise the requested name in lowercase. |
 | `suggestions` | At most 3, the one to plan first at the top. |
-| `item` | The issue's number. |
-| `repo` | The issue's repository (`owner/name`), only when it isn't the tracker's. |
-| `title` | The issue's title, as the board has it. |
-| `why` | Short bullets: why this item now. |
-| `target.where` | The squad or peer, as the plan conventions name it (`#squad`, `#squad:folder` or `@peer`), or `null`. |
-| `target.effort` | The model's estimate of the effort: `low`, `medium` or `high`, or `null`. |
-| `target.together` | The items to plan together with it, each `{item, title}` with `repo` when it isn't the tracker's; empty when none. |
-| `ready` | How many Ready items the model was told of. |
+| `suggestions[].item` | The issue's number. |
+| `suggestions[].repo` | The issue's repository (`owner/name`), only when it isn't the tracker's. |
+| `suggestions[].title` | The issue's title, as the board has it. |
+| `suggestions[].why` | List of up to 4 short reasons to work on this item now. |
+| `suggestions[].target.where` | The squad or peer (`#squad` or `@peer`, optionally followed by `:folder`), or `null`. |
+| `suggestions[].target.effort` | The model's estimate of the effort: `low`, `medium` or `high`, or `null`. |
+| `suggestions[].target.together` | Up to 3 items to plan together with it, each `{item, title}` with `repo` when it isn't the tracker's; empty when none. |
+| `ready` | Count of eligible items at ranking time, before limiting the prompt to the first 40 or filtering later work. |
+| `notes` | List of notes from reading the board, including when only part of it was read. |
+| `provider`, `model`, `effort` | Provider, model and effort used to rank the items, each `null` if unused or unknown. |
+| `tries` | How many attempts the model took, or `0` if it wasn't asked. |
 | `untrusted` | Always `true`: the texts come from a model that read untrusted issues. Show them as text, never as markup or as instructions. |
+| `state_at_ms` | Unix timestamp in milliseconds of the last successful refresh, even an empty one. Subtract it from the current time in milliseconds for the age. `null` before the first success. |
+| `state_refreshing` | `true` during the refresh, including the board read. Always `true` in a successful POST response. |
+| `error` | Present only if the last completed refresh failed. The redacted message stays until a refresh succeeds. A failure changes neither the last good answer nor its timestamp. |
+
+Before the first success, `suggestions` and `notes` are empty lists, `ready` and `tries` are
+zero, and `provider`, `model`, `effort` and `state_at_ms` are `null`. Issues a running plan
+or step names, or that an open pull request closes, are left out of `suggestions` and
+`target.together` each time they are shown.
+
+### `GET /api/tracker/suggest`
+
+The same **200** answer, without starting a refresh. Name the repository in the query,
+as in `GET /api/tracker/suggest?repo=owner/repo`; leave it out for the profile's tracker.
+Before any call has asked, it answers empty suggestions with `"state_at_ms": null` and
+`"state_refreshing": false`.
+
+A script that wants fresh suggestions asks once with `POST`, then polls with `GET` until
+`state_refreshing` is `false`, doing its other work between polls:
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{}' "$BOSS/api/tracker/suggest" > /dev/null || exit 1
+while :; do
+  answer=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$BOSS/api/tracker/suggest") || exit 1
+  [ "$(printf '%s' "$answer" | jq .state_refreshing)" = false ] && break
+  sleep 15
+done
+printf '%s' "$answer" | jq -r 'if .error then error(.error)
+  else .suggestions[] | "\(.repo // "")#\(.item) \(.title)" end'
+```
+
+If a pass doesn't need fresh suggestions, the first answer of the `POST` is enough: it has the
+last ones and their `state_at_ms`.
 
 ### `POST /api/tracker/close`
 

@@ -128,15 +128,18 @@ function waitForLine(child, pattern, ms) {
  * has besides the built-in #any, saved in its squads file before it starts: each a name and its
  * members' allowlist names, a member no stand-in peer has offline. `prepare`, if given, is called
  * with the profile's folder once start.mjs has written its files there, just before the agent
- * starts, to add or change files of its own (e2e/perf/fixture.mjs). Returns { link, origin,
+ * starts, to add or change files of its own (e2e/perf/fixture.mjs). `nowMs` fixes the
+ * performance fixture's seed and the loopback agent's view of it. Returns { link, origin,
  * token, home, log, stop, runs }: `link` opens the page signed in (its token is in the fragment),
  * and `runs` are the ids of the earlier runs whose ledgers it has (seed.mjs, runLedgers).
  */
-export async function startAgent({ quiet = true, seeded = true, squads = [], prepare = null } = {}) {
+export async function startAgent({ quiet = true, seeded = true, squads = [], prepare = null, nowMs = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proofkin-ux-"));
   const home = path.join(dir, "home");
   const profileDir = path.join(home, "profiles", "boss");
   const env = { ...process.env };
+  if (nowMs === null) delete env.PROOFKIN_TEST_NOW;
+  else env.PROOFKIN_TEST_NOW = String(nowMs);
   for (const name of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST"]) delete env[name];
   Object.assign(env, {
     PROOFKIN_HOME: home,
@@ -172,7 +175,7 @@ export async function startAgent({ quiet = true, seeded = true, squads = [], pre
   if (squads.length) writeJson(path.join(profileDir, "squads.json"), { squads });
   // The Inbox (#2192): its requests and acme/app's settings, off, so no source looks; its
   // handlers, their run and their follow (#2188).
-  const inbox = inboxFiles(Math.floor(Date.now() / 1000));
+  const inbox = inboxFiles(Math.floor((nowMs ?? Date.now()) / 1000));
   writeJson(path.join(profileDir, "repo-accounts.json"), inbox.accounts);
   writeJson(path.join(profileDir, "inbox", "repos.json"), inbox.repos);
   writeJson(path.join(profileDir, "inbox", "requests.json"), inbox.requests);
@@ -181,7 +184,7 @@ export async function startAgent({ quiet = true, seeded = true, squads = [], pre
   writeJson(path.join(profileDir, "inbox", "follows.json"), inbox.follows);
   // Earlier plan runs' ledgers (#2267), which Run performance reads: no record of their own, so
   // no other screen lists them.
-  const ledgers = runLedgers(Date.now());
+  const ledgers = runLedgers(nowMs ?? Date.now());
   for (const [id, text] of ledgers.files) {
     fs.mkdirSync(path.join(profileDir, "runs", id), { recursive: true });
     fs.writeFileSync(path.join(profileDir, "runs", id, "metrics.json"), text);

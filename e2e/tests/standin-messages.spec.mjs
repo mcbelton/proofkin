@@ -11,14 +11,16 @@
 // before it is sent, sent once for its own message, then the next that waits; a held draft's edit
 // saved, then sent as edited; each message's reply kept across Previous, Next and a refresh while
 // a slow draft lands only in its own reply; Hide, Escape and Resume; Discard asking first; and a
-// reply whose destination a refresh moved asking before it is sent. Every request Messages sends
-// is answered by the check's own routes; the rest goes to the test agent.
+// reply whose destination a refresh moved asking before it is sent. A draft's questions for the
+// owner (#3801) show in the list and the pane, and a typed answer and the open message are there
+// after a reload. A reply opens with its questions, Draft and Context… in view (#3803). Every
+// request Messages sends is answered by the check's own routes; the rest goes to the test agent.
 import { test, expect } from "../ux/fixtures.mjs";
 import { PHONE_WIDTH } from "../ux/rules.mjs";
 import { describeFailures } from "../ux/run.mjs";
 import { holdToTheCheck, tabTo } from "../ux/standin-setup.mjs";
 import {
-  DRAFT, INVOICES, LONG, LONG_TOKEN, MESSAGES, MESSAGE_COUNT, PRACTICE, TOKEN, UNNAMED, WAITING, addNewest, forget, holdRequest,
+  DRAFT, INVOICES, LONG, LONG_TOKEN, MESSAGES, MESSAGE_COUNT, PRACTICE, TOKEN, UNNAMED, WAITING, addNewest, askFirst, forget, holdRequest,
   idOf, messagesLayout, messagesState, routeMessages,
 } from "../ux/standin-messages.mjs";
 
@@ -104,6 +106,15 @@ async function expectReading(page) {
     await expect(page.locator("#standin-reader-back")).toBeHidden();
   }
   await expect(page.locator("#standin-reader")).toBeVisible();
+}
+
+/** `locator` shows whole in the window, with nothing over it, as one of the pane's bars would be. */
+async function expectUncovered(locator) {
+  await expect(locator).toBeInViewport({ ratio: 1 });
+  await expect.poll(() => locator.evaluate((el) => {
+    const { left, top, width, height } = el.getBoundingClientRect();
+    return [3, height / 2, height - 3].every((y) => el.contains(document.elementFromPoint(left + width / 2, top + y)));
+  }), `${locator} shows with nothing over it`).toBe(true);
 }
 
 /** The page and Messages don't run sideways. */
@@ -620,6 +631,91 @@ test.describe("Stand-in Messages", () => {
         expect(state.writes[0].body.text).toBe("Yes.");
         await expect(shown(page, b)).toBeVisible();
         await expect(shown(page, b).locator(".standin-answer")).toBeFocused();
+      });
+
+      test("opens a reply with the questions, Draft and Context… in view, and Draft waits for an answer", async ({ page, agent }) => {
+        const state = await openMessages(page, agent);
+        const [plain, id] = WAITING;
+        const part = (of, name) => page.locator(`#standin-compose-${of}-${name}`);
+        await pick(page, plain);
+        await shown(page, plain).locator(".standin-answer").click();
+        await expect(part(plain, "text")).toBeFocused();
+        for (const name of ["draft", "context-toggle"]) await expectUncovered(part(plain, name));
+
+        // The questions kept with the message show as its reply opens after a reload.
+        askFirst(state, id, [
+          { question: "Which build do they mean?", from: "Megan Bowen in Release crew" },
+          { question: "Is Friday still the date?", from: "your earlier answer" },
+        ], "They ask for a date only you know");
+        await pick(page, id);
+        await shown(page, id).locator(".standin-answer").click();
+        await part(id, "draft").click();
+        await expect(part(id, "question-0")).toBeFocused();
+        await page.reload();
+        await shown(page, id).locator(".standin-questions-answer").click();
+        await expect(part(id, "question-0")).toBeFocused();
+        for (const name of ["question-0", "question-1", "draft", "skip", "context-toggle"]) await expectUncovered(part(id, name));
+        await expect(part(id, "draft")).toBeDisabled();
+        await expect(part(id, "draft-why")).toBeVisible();
+        await page.keyboard.type("Build 42");
+        await expect(part(id, "draft")).toBeEnabled();
+        await expect(part(id, "draft")).toHaveText("Draft with your answers");
+        await expectNoSideways(page);
+      });
+
+      test("shows a draft's questions in the list and the pane, keeps a typed answer and the open message across a reload", async ({ page, agent }, testInfo) => {
+        await heldToTheCheck(testInfo, async (found) => {
+          const check = (screen) => holdToTheCheck(page, testInfo, found, `Messages: ${screen}`, { root: ROOT, measure: messagesLayout });
+          const state = await openMessages(page, agent);
+          const id = WAITING[1];
+          askFirst(state, id, [
+            { question: "Which build do they mean?", from: "Megan Bowen in Release crew" },
+            { question: "Is Friday still the date?", from: "your earlier answer" },
+          ], "They ask for a date only you know");
+          const field = (question) => page.locator(`#standin-compose-${id} textarea[data-question="${question}"]`);
+          await pick(page, id);
+          await shown(page, id).locator(".standin-answer").click();
+          await page.locator(`#standin-compose-${id}-draft`).click();
+          await expect(field("Which build do they mean?")).toBeFocused();
+
+          // The row's badge, the count and the filter find it.
+          const back = page.locator("#standin-reader-back");
+          if (await back.isVisible()) await back.click();
+          await expect(rowOf(page, id).locator(".standin-row-questions")).toHaveText("Questions for you (2)");
+          await expect(status(page)).toHaveText(`${WAITING.length} messages wait for you. 1 has questions for you.`);
+          await page.locator("#standin-questions-only").check();
+          await expect.poll(() => listed(page)).toEqual([id]);
+          await check("only those with questions for you");
+          await page.locator("#standin-messages-reset").click();
+          await expect(page.locator("#standin-questions-only")).not.toBeChecked();
+
+          // A reload opens the message from the address; the pane lists its questions.
+          await pick(page, id);
+          expect(new URL(page.url()).hash).toBe(`#settings/standin/message/${id}`);
+          await page.reload();
+          await expect(shown(page, id)).toBeVisible();
+          const asked = shown(page, id).locator(".standin-open-questions");
+          await expect(asked.locator("h5")).toHaveText("Questions for you (2)");
+          await expect(asked.locator("li").first()).toContainText("From: Megan Bowen in Release crew");
+          await expect(asked.locator("li").first()).toContainText("Why: They ask for a date only you know.");
+          await check("a message's questions for you");
+
+          // Answer the questions: the first has focus, the reason shows, and what is typed is
+          // saved without Draft.
+          await asked.locator(".standin-questions-answer").click();
+          await expect(field("Which build do they mean?")).toBeFocused();
+          await expect(page.locator(`#standin-compose-${id}-kind`)).toContainText("They ask for a date only you know.");
+          await page.keyboard.type("Build 42");
+          await expect(page.locator(`#standin-compose-${id}-questions-saved`)).toHaveText("Your answers are saved.");
+          expect(writes(state)).toEqual([`POST /api/standin/queue/${id}/draft`, `POST /api/standin/queue/${id}/answers`]);
+          await check("your answers to its questions saved");
+
+          await page.reload();
+          await shown(page, id).locator(".standin-questions-answer").click();
+          await expect(field("Is Friday still the date?")).toBeFocused();
+          await expect(field("Which build do they mean?")).toHaveValue("Build 42");
+          await expect(page.locator(`#standin-compose-${id}-kind`)).toContainText("They ask for a date only you know.");
+        });
       });
     });
   }

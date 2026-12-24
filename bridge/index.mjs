@@ -857,8 +857,9 @@ const MAX_TIMED = 2000;
 const COMMAND_HEAD = 200;
 
 /** What a model run spent its time on (#2470): each tool call's kind and duration, a shell
- * command's first words for the agent to class, and the model's turns between tool calls with
- * the provider's retries. Never a command's output or a file's content. */
+ * command's first words for the agent to class, an MCP call's server and tool and whether it
+ * failed (#3799), and the model's turns between tool calls with the provider's retries. Never a
+ * command's output, a file's content or an MCP call's arguments. */
 export class Timing {
   constructor(now = () => performance.now()) {
     this.now = now;
@@ -871,21 +872,24 @@ export class Timing {
     this.rateLimitWaitMs = 0;
   }
 
-  /** Tool call `id` of `kind` started; `command` is a shell command's text. */
-  started(id, kind, command) {
+  /** Tool call `id` of `kind` started; `command` is a shell command's text, `mcp` an MCP call's
+   * `{server, tool}`. */
+  started(id, kind, command, mcp) {
     if (this.open.size === 0) this.closeTurn();
-    this.open.set(id, { kind, command, at: this.now() });
+    this.open.set(id, { kind, command, mcp, at: this.now() });
   }
 
-  /** Tool call `id` ended. One of `kind` the run never said started counts as instant. */
-  ended(id, kind, command) {
+  /** Tool call `id` ended, `failed` if so. One of `kind` the run never said started counts as
+   * instant. */
+  ended(id, kind, command, failed = false) {
     const call = this.open.get(id);
     if (!call) {
       if (kind) this.call(kind, command, this.now(), 0);
       return;
     }
     this.open.delete(id);
-    this.call(call.kind, call.command, call.at, this.now() - call.at);
+    const named = call.mcp && { server: call.mcp.server, tool: call.mcp.tool, ...(failed ? { failed } : {}) };
+    this.call(call.kind, call.command, call.at, this.now() - call.at, named);
     if (this.open.size === 0) this.turnStart = this.now();
   }
 
@@ -900,11 +904,12 @@ export class Timing {
     return Math.max(0, Math.round(at - this.start));
   }
 
-  call(kind, command, at, ms) {
+  call(kind, command, at, ms, named) {
     if (this.calls.length >= MAX_TIMED) return;
     const shell = kind === "shell" && typeof command === "string";
     this.calls.push({
       kind,
+      ...named,
       ...(shell ? { command: command.slice(0, COMMAND_HEAD) } : {}),
       at: this.since(at),
       ms: Math.max(0, Math.round(ms)),
@@ -941,11 +946,12 @@ function timeClaude(timing, message) {
     for (const block of content) {
       if (block?.type !== "tool_use") continue;
       const kind = claudeToolKind(block.name);
-      timing.started(block.id, kind, block.name === "Bash" ? block.input?.command : undefined);
+      const command = block.name === "Bash" ? block.input?.command : undefined;
+      timing.started(block.id, kind, command, mcpParts(block.name));
     }
   } else if (message.type === "user") {
     for (const block of content) {
-      if (block?.type === "tool_result") timing.ended(block.tool_use_id);
+      if (block?.type === "tool_result") timing.ended(block.tool_use_id, undefined, undefined, block.is_error === true);
     }
   } else if (message.type === "system" && message.subtype === "api_retry") {
     timing.retried(message.error_status === 429, Number(message.retry_delay_ms));

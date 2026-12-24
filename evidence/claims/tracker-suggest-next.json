@@ -1,6 +1,16 @@
 {
   "claims": [
     {
+      "id": "TRACKER-SUGGEST-REFRESH",
+      "area": "tracker",
+      "claim": "Suggest next (#3613) returns the warm ranking on the POST handler's first poll without waiting for a ten-second model. Concurrent requests for the same tracker, named or implicit, share one refresh; GET polls without starting work. A failed refresh keeps the last good suggestions and timestamp with an error that clears on success. Suggestions and their together lists exclude issues taken by running plans, active steps and open pull requests, including those reported only by the board. Work a restart interrupted doesn't count as active.",
+      "tests": [
+        "lib::ui::github::suggest::concurrent_posts_join_one_ten_second_model_and_polls_never_start_one",
+        "lib::ui::github::suggest::post_serves_the_last_ranking_before_refresh_and_keeps_it_on_failure",
+        "lib::ui::github::suggest::ranking_omits_work_taken_during_the_ask_and_after_it_was_saved"
+      ]
+    },
+    {
       "id": "TRACKER-SUGGEST-NEXT",
       "area": "tracker",
       "claim": "POST /api/tracker/suggest asks the profile's model which of the tracker board's Ready items to plan next and where (#2812). The Ready items are the open issues with a Ready board status, leaving out those whose sub-issues are all closed and those a running plan works on, in Board items' order: by priority, then severity (Sev1 before an item with none, whatever its number), then kind, then number. The model gets them with their labels, needs and age, along with the running plans and the files they change, recent failed runs and the linked repositories' plan conventions, all as external content under the rule for it, so a title can't close its envelope. With a fake model, the answer is ranked suggestions with reasons and targets (where, effort, items to plan together), titled from the board, in the JSON shape the web UI reads: item, repo only outside the tracker's repository, title, why, and target with where, effort and together as {item, repo, title}. Items that aren't Ready, repeated items and suggestions past the third are dropped; places and efforts the model may not name are left out; reasons are one line of plain text without tags, markup, links or @mentions, at most 4 of them. An answer that isn't JSON is refused, to be asked for again, and an empty list is a valid answer.",

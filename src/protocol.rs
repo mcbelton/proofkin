@@ -1926,6 +1926,11 @@ pub struct Progress {
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<String>,
+    /// For a pull request step: the failed CI jobs GitHub just ran again instead of a round,
+    /// and why (#3617). It is no maintenance round's report. Boxed, as `usual`, to keep
+    /// [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<Box<str>>,
     /// For a pull request step: what its pull request still needs approved, and by whom
     /// (#1126), as of its last poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]

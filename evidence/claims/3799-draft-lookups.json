@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-LOOKUPS-3799",
+      "area": "stand-in",
+      "claim": "Before a draft of the owner's answer asks the owner anything, it looks the message up (#3799): in the knowledge of every topic the stand-in answers from where the question was asked, not only the one it was routed to; in the knowledge base (at most 5 topics, and one that belongs to a stand-in topic only through that topic); and in what the owner's Ask conversations remember (at most 8 items), never what a private chat does or what the owner forgot. What shares a telling word with the question goes to the model, which is told what was looked up, to settle what it can from it, to ask only what is left, and to say in each question what was checked; a question that doesn't say it gets what was looked up and the tools called, and one the owner answered isn't asked again though a later draft checked something else for it. The skills of the question's topic reach the draft's prompt in the same section as the automatic answer's, with the skills on for drafts. Each topic, memory item and skill used is named in the line of what the draft used, and the draft's sources name those it cites and each skill it was given. A knowledge base topic, another topic's knowledge or a memory item whose sensitivity labels the stand-in's askers may not get never reaches the model, and what the draft was drafted without names it with its labels. Where people outside the stand-in's audience asked or can read the answer (rule 6), no memory item, knowledge or skill reaches the model, and each question for the owner says that wasn't checked and why.",
+      "tests": [
+        "lib::standin::drafting::a_knowledge_base_topic_that_names_the_owner_settles_the_draft",
+        "lib::standin::drafting::a_knowledge_base_topic_beyond_the_askers_labels_is_left_out_and_asked",
+        "lib::standin::drafting::the_topics_skills_reach_the_draft_as_they_reach_the_answer",
+        "lib::standin::drafting::with_people_outside_the_audience_no_lookup_reaches_the_model_and_questions_say_so",
+        "lib::standin::drafting::an_item_of_the_owners_memory_settles_the_draft_unless_its_labels_keep_it_out",
+        "lib::standin::drafting::a_draft_uses_the_other_topics_allowed_there_that_bear_on_the_question",
+        "lib::standin::drafting::what_the_owner_forgot_and_private_chats_remember_is_never_read",
+        "lib::standin::drafting::each_question_says_what_was_checked_and_an_answered_one_is_not_asked_again"
+      ]
+    }
+  ]
+}

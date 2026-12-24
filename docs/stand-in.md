@@ -490,7 +490,7 @@ the web UI's **Stand-in** card), or answer it
 <id> --text "<answer>"` and `--send`, `--save-to <topic>` or both, or **Answer…** in the card's
 [Messages workspace](#the-messages-workspace):
 
-- **Send to asker** posts the owner's answer as the owner where the question was asked,
+- **Send to asker** (the reply's one **Send**) posts the owner's answer as the owner where the question was asked,
   through the same Work IQ actions as the stand-in's replies
   ([#838](https://github.com/mcbelton/proofkin/issues/838),
   [#839](https://github.com/mcbelton/proofkin/issues/839)): for a Teams chat's question,
@@ -559,7 +559,9 @@ buttons it says who the answer goes to and where ("Goes to *Asker* in the group 
 release"."), or why it can't be sent, before anything is sent. Its button says what it does as
 the boxes are ticked, **Send to asker**, **Save to topic** or **Send and save**, and that it is
 busy while it works. Each message keeps its own
-reply, only in the page's memory: it is gone when the page reloads and is never saved. While
+reply, only in the page's memory: it is gone when the page reloads and is never saved, but for
+your answers to the stand-in's questions (see
+[Questions for the owner first](#questions-for-the-owner-first)). While
 it exists, the message's row says **Unsent reply**. Picking another message, a refresh or the
 list's paging keeps it; Escape or **Hide** folds it into a line with its start, and **Resume**
 opens it again as it was left, focus in **Your answer**. **Cancel** (or **Discard** on the
@@ -687,7 +689,38 @@ the owner's to edit and send. It drafts from:
   nothing. The searches it ran come back as `searched` (like `the topic payments-release's
   search "payments release" in email`), and the reply and `queue draft` say Microsoft 365
   was searched;
-- the question's topic's MCP tools (`topics[].mcp`), which the model may call while it drafts.
+- the question's topic's MCP tools (`topics[].mcp`), which the model may call while it drafts,
+  and its skills (`topics[].skills`), as the stand-in's own answer gets them;
+- the MCP tools on for drafts (`draft_sources.mcp`), which the model may call too, to settle
+  what the material doesn't before it asks the owner. Each time, Proofkin asks the servers of
+  these and of the topic's tools first, and offers only the tools they say only read;
+  `left_out` names each other one, and why. A tool turned off for one draft isn't offered to
+  it, also when it is the topic's. A stand-in whose model runs on Codex, which can't use MCP
+  servers here, drafts without any tool and says so. The model is never offered a tool that
+  isn't on for drafts or the topic's. The calls are
+  part of the draft's one model call, within its time limit, and count in the question's model
+  use as that one call. Each tool called is named with its server among the sources and in
+  `used`, and one whose call failed in `left_out`;
+- what it looks up for the message before it asks the owner anything
+  ([#3799](https://github.com/mcbelton/proofkin/issues/3799)), in this order:
+  - the knowledge of the other topics the stand-in answers from where the question was asked;
+  - the knowledge base (`draft_sources.knowledge`): at most 5 of its topics. One that belongs
+    to a stand-in topic is read only through that topic, so what the place didn't pick stays
+    out;
+  - the owner's memory (`draft_sources.memory`): first the answers they
+    [remembered for later](#remember-for-later) as memory items (at most 8, with the date),
+    then at most 8 of the items their Ask
+    conversations remember (see [chat memory](chat-memory.md)), at hand and archived, in the
+    200 latest active. What a private chat with other people remembers is never read, nor what
+    the owner forgot;
+  - the skills on for drafts (`draft_sources.skills`).
+
+  Of the topics, the knowledge base and the memory, only what bears on the message goes to the
+  model: what shares a word with the question, of four letters or more and not a common one
+  like "please", with what shares the most first. Knowledge is recalled within 24,000
+  characters in all. A piece with sensitivity labels the stand-in's askers may not get, or
+  whose labels aren't known, stays out, and `left_out` and `used` name it with its labels, for
+  the owner only: the model isn't told of it.
 
 `GET /api/standin/queue/{id}/context` lists, for the reading pane, what a draft would read:
 each source with its `key`, `kind`, `label` with its count, whether it is `on`, on by default
@@ -698,7 +731,17 @@ messages before the question, 3 after it", "Topic payments-release: 2 sources", 
 thread's read went (`reading`: how many messages it keeps `before` and `after` the question,
 and, when it stopped early, where it `stopped` and `why`, in words, as the label ends), what it
 goes without (`without`), how many messages came `since` the question, and the line of what
-it uses (`used`). It reads the thread once (a chat's earlier pages are one more read each, see
+it uses (`used`). `allowed` lists, in the form of `sources`, what else the owner's settings
+let the draft use (`draft_sources`, see [Configuration](#configuration)): the owner's
+memory (`memory`), the knowledge base (`knowledge`), and each MCP tool (`tool:SERVER/TOOL`)
+and skill (`skill:NAME`) that is on, with `why` when this draft can't use it, as when its
+server is paused or people outside the audience can read the answer. They are apart because
+what a draft takes from them is known only once it looks: its `used` names each piece.
+`context`'s `off` turns one off by its key for one draft
+([#3799](https://github.com/mcbelton/proofkin/issues/3799)). Listing them starts no MCP server,
+so a tool that turns out to do more than read is withheld only once a draft runs. It reads the
+thread once
+(a chat's earlier pages are one more read each, see
 [The thread as context](#the-thread-as-context)), on the stand-in's Work IQ budget, and
 asks no model. The thread and the topic's
 sources are on by default; the MCP tools of the place's other topics are listed off, and can
@@ -710,8 +753,14 @@ Each draft comes back with `used`, the line of what it read and what it went wit
 why, and how much the thread changed since the question, like `Used: This thread: 2 messages
 before the question, 1 after it; Topic payments-release: 1 source. 1 new message since the
 question.`,
+`Used: Knowledge base topic billing-areas; Memory "Dana owns the billing exports"; Skill
+release-notes; Tool get_ticket of tickets.`,
 or `Used the message alone. Drafted without the thread couldn't be read: Microsoft Graph
-answered 403.` A thread that can't be read, or that the owner turned off, leaves the draft
+answered 403.` The line names each lookup the draft made: the memory items and knowledge
+base entries it read, the tools it called (server and tool) and the skills it had, and the
+draft's sources list them too, so the owner sees where each fact came from. What it went
+without is said once, in this line, and not again under the draft
+([#3803](https://github.com/mcbelton/proofkin/issues/3803)). A thread that can't be read, or that the owner turned off, leaves the draft
 with the message alone; `queue draft` prints the same line.
 
 In the reply pane, **Context…** beside Draft shows what a draft reads, read from the agent the
@@ -720,7 +769,10 @@ source as a box with its count, ticked when the draft reads it, those the owner 
 "(you may add)" and off, and under them why a source goes without. For a Teams chat it says how
 many messages it found before the question and how many after it and, when it stopped
 early, why, so a chat with none before the question says so. The thread's messages
-follow, each a box to leave it out of the draft, while the thread is ticked. Draft and
+follow, each a box to leave it out of the draft, while the thread is ticked. **What it may
+look up** then lists what the dialog's **Drafts** tab lets drafts use (`allowed`, see
+[What drafts may use](#what-drafts-may-use)), each a box to turn it off for this draft, and
+under them why the draft goes without one, such as a tool whose server is paused. Draft and
 Redraft send the choice only when it differs from what a draft reads unless told otherwise;
 a choice the agent refuses shows under the boxes in its words, keeping what was ticked. The
 draft's sources start with the line of what it used, and Undo brings back the line from
@@ -729,10 +781,13 @@ before, with the text.
 It uses only what the stand-in may use where the question was asked: the place's topics,
 those whose sensitivity labels its askers may get, and nothing but the thread and the answers
 sent there when people outside the stand-in's audience asked it or
-can read the answer (rule 6). The model answers JSON, the kind of response (see
+can read the answer (rule 6): then no memory, knowledge base, tool or skill result reaches
+the model either. The model answers JSON, the kind of response (see
 [The kind of response](#the-kind-of-response)), the draft and the numbers of the material
-it used, which come back as its sources (`topic`, `faq`, `answer`, `microsoft-365` or `owner`, each
-with a title); what it went without, and why, comes back as `left_out`. The prompt names each
+it used, which come back as its sources (`topic`, `faq`, `answer`, `microsoft-365`, `owner`,
+`knowledge` or `memory`, each with a title), followed by each MCP tool it called (`tool`, like
+"get_ticket of tickets") and each skill it was given (`skill`);
+what it went without, and why, comes back as `left_out`. The prompt names each
 piece of material without its title, since a title can be a question or an FAQ heading other
 people wrote: their words reach the model only inside its data envelope. A `note` ("shorter",
 "in Spanish", one line, at most 500 characters) says how the owner wants it; with `text`, the
@@ -759,7 +814,8 @@ unknown kind is `answer` when the model wrote text, else `owner`; a reaction out
 above is `owner`, and `why` says so. `queue draft` prints `Suggested: <kind>, because <why>`
 first, and for a kind without text says to mark the question done once dealt with.
 
-`"kind": "answer"` in the Draft body (**Draft a reply anyway**) asks for a written reply
+`"kind": "answer"` in the Draft body (**Draft a reply anyway** and **Draft without the
+questions**) asks for a written reply
 whatever the message needs: the model is told the owner chose to reply in writing, and the
 draft is an `answer` with its text. A Redraft is always written. Where the model still
 suggests a kind that sends no text, the draft keeps that kind with no `answer`, whatever text
@@ -772,7 +828,16 @@ decided or know (someone in the thread guesses "Alice already moved it?"), a dra
 owner first instead of guessing ([#3045](https://github.com/mcbelton/proofkin/issues/3045)):
 up to 3 short questions, each with the message it comes from as the thread shows it
 (`[before] Megan Bowen`) or `the question`. Such a draft has the kind `owner` and no text,
-whatever text the model wrote; `why` says what it waits for. The draft gives them as
+whatever text the model wrote; `why` says what it waits for. The model is told what was looked
+up for the message, to settle what it can from that, to call the tools that may settle the
+rest, not to ask again what an earlier or remembered answer settles, to ask only what is left,
+and to end each
+question with what was checked ("Checked: your memory and your knowledge base: no owner named
+for this."). Where the model leaves that out, Proofkin adds what was looked up and the tools
+called. Where people outside the stand-in's audience asked or can read the answer
+(rule 6), nothing is looked up, no tool is offered, and each question says so: "Not checked:
+your memory, knowledge, skills and tools, as people outside the stand-in's audience asked or
+can read the answer." The draft gives them as
 `questions`, each `{"question", "from"}`, and `queue draft` prints them under "Questions for
 you first".
 
@@ -787,11 +852,22 @@ unanswered, never to be guessed.
 
 The questions and answers are kept with the question in the stand-in's log (`asked_owner`,
 redacted like the rest of the entry) across reloads, so a later Draft uses them without
-sending them again. A queue entry and the draft give the answered ones as `kept_answers` and
-the open ones as `questions`. They are dropped once the question is answered or marked done;
-a send that failed keeps them. A new draft's questions replace the open ones, and at most 9
+sending them again ([#3801](https://github.com/mcbelton/proofkin/issues/3801)). Each question keeps
+the `kind` and the `why` of the draft that asked it, so the page shows them again after a
+reload. A queue entry and the draft give the answered ones as `kept_answers` and the open ones
+as `questions`, each with its `kind` and `why`, if kept. Once the question is answered or marked
+done, the open ones are dropped and the answered ones stay as long as the log keeps the
+question, so the owner can still remember them (see [Remember for later](#remember-for-later));
+a send that failed keeps both. A new draft's questions replace the open ones, and at most 9
 are kept. Draft a reply anyway asks no questions and drafts with the answers kept so far; a
 Redraft asks none either. A draft whose model call fails keeps nothing new.
+
+`POST /api/standin/queue/{id}/answers` with `{"answers": [{"question", "answer"}]}` keeps
+answers as the owner typed them so far, without asking the model: the web UI sends it while the
+owner types. The limits are Draft's, an empty answer opens its question again, and questions it
+doesn't name stay as they are. It answers `{"saved"}`, the entry as `GET
+/api/standin/queue/{id}` gives it; a message that doesn't wait is refused naming `id`. Answers
+saved while a draft runs stay as the owner left them when the draft comes back.
 
 `POST /api/standin/queue/{id}/react` with `{"emoji", "why"}`, both optional, reacts to the
 question instead of replying: `emoji` (the character or its name, such as `thumbs-up`) is
@@ -817,22 +893,75 @@ gives the stand-in's held draft that still waits as `held_draft`, so the reply o
 and why the question gets no draft as `no_draft` (null when it can have one), so the reply
 says so in place of **Draft** and **Redraft**.
 
-In the reply, in the reading pane, the **Context** choice comes before **Draft** (see
-[The Context choice](#the-context-choice)). **Draft** sends the note in **How should it
-change?**, if any, and puts the draft in **Your answer**, with its sources and what it used
-and went without under it. **Redraft** sends the note and **Your answer** as it is, edits
-included, and keeps the sources of the draft it rewrites; both read what the choice leaves on.
+In the reply, in the reading pane, **Draft** and the **Context** choice (see
+[The Context choice](#the-context-choice)) come before **Your answer**, after the model's
+questions, if any ([#3803](https://github.com/mcbelton/proofkin/issues/3803)). **Draft** sends
+the note in **How should it change?**, if any, and the answers typed in the questions' boxes,
+and puts the draft in **Your answer**, with its sources and what it used under it. When there
+are answers to send it reads **Draft with your answers**, and it is disabled, with a hint
+saying why, until a box has text or an answer kept before was changed or cleared.
+**Draft without the questions**, beside it while the questions show, drafts a written answer
+and asks none. With no questions, after a draft that suggested a kind without text, **Draft**
+reads **Draft a reply anyway** and does the same. **Redraft**, there once **Your answer** has text, sends the note and
+**Your answer** as it is, edits included, and keeps the sources of the draft it rewrites; both
+drafts read what the choice leaves on.
 Either one is busy while the model works ("Drafting…"), with **Your
-answer** read-only and the other buttons waiting; Enter in the note redrafts. Discarding the
+answer** read-only and the other buttons waiting; Enter in the note redrafts, or drafts while
+**Your answer** is empty. Discarding the
 reply gives them back at once, and a draft that comes back after the owner has moved to
 another message, or after it was discarded, or fails, belongs to its own message: it never
 fills or blocks another message's reply. **Undo** brings
-back **Your answer** as it was before the last draft. A draft that fails says why under the
-note, in the server's words, and keeps what was typed. Under the draft, a line says what it
-used and what it went without, and how much the conversation changed since the message; and
+back **Your answer** as it was before the last draft. A draft that fails says why under
+**Draft**, in the server's words, and keeps what was typed. Under the draft, a line says what it
+used and what it went without, and how much the conversation changed since the message;
+**Drafted without** lists only what that line doesn't say; and
 "Searched Microsoft 365: …" names the search it ran, if any. The hints under **Send to asker** and
 **Save to topic** say when the answer goes with the AI label and the reviewed line: once it
 started from a draft, until **Your answer** is emptied.
+
+#### Remember for later
+
+An answer the owner gave to one of the stand-in's
+[questions](#questions-for-the-owner-first) often helps again. They can choose to
+remember it, while the message waits and also once it is answered or done
+([#3799](https://github.com/mcbelton/proofkin/issues/3799)). Nothing is saved unless they do,
+one answer at a time.
+
+In the reply, **Remember for later** shows beside each question once it has an answer, and in
+the reading pane, under **Your answers to its questions**, once the message no longer waits. It
+opens a panel to pick what to **Save this answer as**, a memory item or an FAQ entry of a topic
+(the message's own topic first), and its sensitivity labels, none ticked at first. **Save** has
+the agent keep the answer as typed, then remembers it; **Cancel** and Escape save nothing. A
+refusal shows by its field and keeps what was picked. The page then says where the answer went,
+and offers **Remember for later** again once the answer changes.
+
+`POST /api/standin/queue/{id}/remember` with `{"question", "labels", "to", "topic"}` saves the
+question and its answer, as the log keeps them, as the owner's fact (the question without what
+the draft said it had checked):
+
+- `to` is `memory` for a **memory item**, kept in `standin-memory.json` in the owner's profile
+  (at most 500), or `topic` for an **FAQ entry** of the stand-in topic `topic`, added to the
+  first knowledge base topic it answers from, as saving an answer to a topic does. A later
+  draft on a like question gets both, cites the one it uses and is told not to ask it again
+  unless the conversation shows it changed. No automatic answer reads memory items; the
+  stand-in answers from an FAQ entry as from the rest of its topic.
+- `labels` is the list of sensitivity labels the owner picks (at most 20), always given:
+  `[]` for none. A memory item keeps them, and a draft goes without it, saying so in
+  `left_out`, when the stand-in's askers may not get one. An FAQ entry marks the knowledge base
+  topic with them, besides those it has (`unlabeled` for Microsoft 365 content without one);
+  with none, its mark stays as it is. In a topic, labels the stand-in's askers may not get are
+  refused, since the stand-in couldn't answer from the topic anymore, and so are labels the
+  topic's sharing would go beyond.
+
+It gives the message's entry (`remembered`) and the queue now. The entry's `kept_answers` then
+say where each answer went, as `remembered` (`at_ms`, `labels`, and `item`, the memory item's
+ID, or `saved`, the topic), and the same answer isn't saved twice. When the owner changes the
+answer, they can remember the new one: it takes the memory item's place, while an FAQ entry
+already in a topic stays there until they edit the topic. What can't be done is refused naming
+its field (`id`, `question`, `labels`, `to` or `topic`), and saves nothing.
+
+`GET /api/standin/memory` lists the memory items (`items`, oldest first), and `DELETE
+/api/standin/memory/{id}` forgets one. The web UI doesn't list or forget them yet.
 
 #### The kind of response, and the model's questions
 
@@ -848,9 +977,9 @@ colleague as the owner's words.
 
 | Kind | Means | Text in **Your answer** | Action in the dialog |
 | --- | --- | --- | --- |
-| `answer` | A reply in writing that answers the message | The reply | **Send** |
-| `confirm` | A written confirmation the asker needs on record ("Can you confirm in writing that X is approved?") | The confirmation | **Send** |
-| `ack` | A short acknowledgement | The acknowledgement | **Send** |
+| `answer` | A reply in writing that answers the message | The reply | None of its own: **Send to asker** sends it |
+| `confirm` | A written confirmation the asker needs on record ("Can you confirm in writing that X is approved?") | The confirmation | As for `answer` |
+| `ack` | A short acknowledgement | The acknowledgement | As for `answer` |
 | `react` | An emoji reaction instead of a reply ("Thanks, that worked" gets 👍) | None; the emoji is shown | **React** with that emoji |
 | `fyi` | Nothing is needed; it is for the owner's information (a colleague who only says they'll look into something gets `fyi` or `ack`) | None | **Mark done** |
 | `owner` | Only the owner can decide; the reason says why | None | None of its own: the owner decides |
@@ -859,39 +988,65 @@ colleague as the owner's words.
   holds advice about whether to reply, react or stay silent: that goes in the reason. When a
   model answer puts text in `answer` for a kind that sends none, such as advice with the kind
   `fyi`, the dialog shows the kind, with its reason, and **Your answer** stays empty.
-- **The dialog shows the kind and its reason above Your answer**, with its action: **Send**
-  sends **Your answer** to the asker, as **Send to asker** does, and **Mark done** marks the
-  message done, as **Done** does. **Draft a
-  reply anyway** is there with every kind, and drafts an `answer`, as **Draft** did before (when
-  the model still suggests a kind without text, **Your answer** stays as it was, and the reply
-  says the model wrote no reply); the owner's own words and **Redraft** work as above, and
-  **Undo** brings back the suggestion with its text. **Send**, **Mark done** and **React** send
-  or mark nothing until the owner presses them, and a draft sends nothing by itself.
+- **The dialog shows the kind and its reason above Your answer**, with its action when it sends
+  no text: **Mark done** marks the message done, as **Done** does, and **React** adds the
+  emoji. **Send to asker** sends **Your answer**, whatever the kind. After a kind without text,
+  **Draft** reads **Draft a reply anyway** and drafts an `answer` (when the model still
+  suggests a kind without text, **Your answer** stays as it was, and the reply says the model
+  wrote no reply); the owner's own words and **Redraft** work as above, and **Undo** brings
+  back the suggestion with its text. **Send to asker**, **Mark done** and **React** send or
+  mark nothing until the owner presses them, and a draft sends nothing by itself.
 - **React** adds the emoji to the message through the stand-in's reaction code (see
   [Reactions](#reactions)): Graph's `setReaction` through Work IQ's `do_action`, once and never
   retried, as the owner's own command, on the profile's Work IQ budget, and marks the message
   done. Where the tenant's Work IQ refuses reactions (HTTP 403, `reactions_refused`), nothing
   is posted: the emoji stays a suggestion, the message still waits, and the dialog says why,
   as the log does for the automatic reactions.
-- **The owner's choice is logged with the message**, as other decisions are: **Send** logs the
+- **The owner's choice is logged with the message**, as other decisions are: **Send to asker** logs the
   answer sent (and that it started from a draft), **React** the reaction, added or only
   suggested, with why, and **Mark done** when it was done, so the digest counts them (its
   reactions list counts each reaction). The kind a draft suggested isn't kept, as the draft
-  itself isn't.
+  itself isn't, except when it asks questions: the kind and its reason are kept with each
+  question, as long as it is.
 - **An answer that started from the draft keeps the label.** It is sent and saved with
   `drafted` (`queue answer --drafted`): it goes with the stand-in's AI label and "*Name*
   reviewed this answer before it was sent." (or saved), as a held draft's send does, and the
   log says it came from the draft. An answer the owner wrote without one posts and saves as
   above, with no label.
 
-**The model's questions.** When the conversation leaves something only the owner can say,
-whether they made a change someone is guessing about, which date they meant or whether they
-agree, **Draft** gives no answer text, and the kind `owner` until they answer, but up to 3
-short questions for the owner, each naming the message it comes from (as the plan drafter's
-"The model's questions" do):
+**The model's questions.** Before a draft asks the owner anything, it tries to settle it from
+what the stand-in may use where the message was asked
+([#3799](https://github.com/mcbelton/proofkin/issues/3799)). It looks up:
 
-- The dialog shows them above **Your answer**, each with where it comes from and a text box,
-  with focus on the first. **Draft again** sends the
+- the knowledge of every topic allowed there, not only the routed one, recalled for the
+  message;
+- the topic's skills, as the automatic answer has them;
+- the owner's memory (what their Ask conversations remember, and the answers they remembered
+  for later) and the knowledge base, under the same label rules as the topics'
+  knowledge (`may_have`): an item whose labels the place's askers may not get is left out, and
+  the Used line says so;
+- the MCP tools the owner allows for drafts, those their servers say only read, within the
+  draft's one model call; a tool not allowed is never offered to the model;
+- the skills the owner allows for drafts.
+
+When people outside the stand-in's audience asked the question or can read the answer
+(rule 6), no result of these lookups reaches the model, and a question asked for that reason
+says so. What the owner lets drafts use is chosen in [What drafts may
+use](#what-drafts-may-use).
+
+What the lookups can't settle is asked, and only that. When the conversation still leaves
+something only the owner can say, whether they made a change someone is guessing about, which
+date they meant or whether they agree, **Draft** gives no answer text, and the kind `owner`
+until they answer, but up to 3 short questions for the owner, each naming the message it comes
+from (as the plan drafter's "The model's questions" do) and what was checked, like "Checked:
+your notes and team-wiki: no owner named for this". The **Used** line names each lookup: the
+memory items, the tools called (server and tool) and the skills, and the sources list them, so
+the owner sees where each fact came from.
+
+- The dialog shows them above **Your answer**, each with where it comes from, the reason the
+  draft gave and a text box, with focus on the first open one, whether the draft just landed or
+  the reply opens again ([#3801](https://github.com/mcbelton/proofkin/issues/3801)). **Draft
+  with your answers** sends the
   owner's answers with the note, and the next draft takes them as the owner's own facts. Unlike
   the thread, they may be used as facts (see
   [Trust](trust.md#untrusted-text)): a draft that rests on one cites the owner's answer as its
@@ -900,16 +1055,39 @@ short questions for the owner, each naming the message it comes from (as the pla
 - **An empty answer leaves its question open**, as
   [Questions for the owner first](#questions-for-the-owner-first) says, and the next draft may
   ask it again. Clearing an answer kept before opens its question again.
-- **Skip and draft** drafts a written answer without the answers typed in the boxes, as
-  **Draft a reply anyway** does, and asks nothing; answers already kept with the message still
+- **Draft without the questions**, there while they show, drafts a written answer without the
+  answers typed in the boxes and asks nothing; answers already kept with the message still
   reach it.
-- Keeping a question and its answer for the message's topic, so a like question later needs no
-  asking (the issue's optional **Save as an earlier answer**), isn't offered yet.
-- **The answers stay with the entry across a reload** and reach the next draft until the
-  message is answered or done, as
-  [Questions for the owner first](#questions-for-the-owner-first) says. Unlike an **Unsent
-  reply**, which is only in the page's memory, the agent keeps them with the queue entry (see
-  [Data handling and retention](#data-handling-and-retention)).
+- **Remember for later**, beside each question with an answer, keeps that answer as a memory
+  item or a topic's FAQ entry, with the labels you pick, only when you choose it
+  ([#3799](https://github.com/mcbelton/proofkin/issues/3799)); see
+  [Remember for later](#remember-for-later).
+- **The answers are saved as you type**, a moment after you stop, without **Draft** and
+  without asking the model ([#3801](https://github.com/mcbelton/proofkin/issues/3801)): "Your
+  answers are saved." shows under them. If a save fails, the page says why and offers **Save
+  answers**, and while anything typed isn't saved the browser asks before the page reloads or
+  closes. **Send to asker**, saving to a topic, **React** and **Mark done** save them first; if
+  that fails, nothing is sent or marked done, and the reply stays open and says why.
+- **They stay with the entry across a reload** and reach the next draft until the
+  message is answered or done. They stay with it after that, for the owner to remember, as
+  [Questions for the owner first](#questions-for-the-owner-first) says. Unlike the rest of an
+  **Unsent reply**, which is only in the page's memory, the agent keeps them with the queue
+  entry (see [Data handling and retention](#data-handling-and-retention)).
+
+#### What drafts may use
+
+The **Drafts** tab of the [Stand-in dialog](#the-stand-in-dialog) lists what a draft may look
+up, besides the thread and the topics: the owner's **memory**, the **knowledge base**, each
+**MCP tool** and each **skill**, each turned on or off by itself. Memory and the knowledge base
+are on until the owner turns them off. Tools and skills are off until the owner picks them: a
+tool that is on is offered only when its server says, as the draft starts, that it only reads,
+and a skill that is on reaches every draft, besides the skills of the message's own topic.
+What a tool returns, and a skill, have no sensitivity labels a draft could check, so turn on
+only those whose content askers may get. A draft's **Context…** lists those that are on, each with a box to turn it off for that draft,
+and why the draft goes without one that can't be used now, as when people outside the audience
+asked or can read the answer (rule 6). Which pieces a draft took, and which stayed out for
+their labels, is on its Used line. Choosing here sends nothing and changes no answer the
+stand-in gives by itself: the stand-in's automatic answers and their rules are unchanged.
 
 ### The Messages workspace
 
@@ -931,7 +1109,9 @@ decides, posts, keeps or who may see it. The command line is unchanged.
   one row, with what waiting adds (its buttons, where an answer goes, its draft): it isn't
   listed a second time.
 - **Filters.** The **Decisions to show** filter keeps its options: every decision, or only those
-  the stand-in answered, took a message for, or skipped.
+  the stand-in answered, took a message for, or skipped. **Waiting for you** can show only the
+  messages with open questions from a draft, and its status line counts them
+  ([#3801](https://github.com/mcbelton/proofkin/issues/3801)).
 - **Search.** **Search messages** finds a message by who asked (name or ID), its place (the
   chat or channel's name or ID) or the words of its question, in what the page has: the queue
   and log entries it was given, not other messages in Teams. A status line says how many match
@@ -943,7 +1123,8 @@ decides, posts, keeps or who may see it. The command line is unchanged.
 - **Rows.** Each row is compact: who asked (by name; by ID only when they have no name), where
   (the chat or channel by its name, as [Answering from the queue](#answering-from-the-queue)
   says, never its raw Teams ID), when, a badge for its status (**Waits for you**, **Draft to
-  send**, **To grade**, **Reply not posted**, or what the stand-in decided), **Unsent reply**
+  send**, **To grade**, **Reply not posted**, or what the stand-in decided), **Questions for
+  you (n)** when a draft left n open questions for the owner, **Unsent reply**
   while a reply to it is being written, and the start of the question (at most 200 characters,
   its line breaks dropped), wrapping in the row. A raw ID is never shown beside a name: the
   reading pane gives the asker's ID under **Diagnostics**.
@@ -970,6 +1151,11 @@ decides, posts, keeps or who may see it. The command line is unchanged.
   moves or removes rows doesn't switch it to another one; if the message leaves the log, no
   message is picked. If a search hides it, the pane says "A message the list doesn't show"
   until another is picked. A refresh never changes what a reply is for or where it goes.
+- **Address.** The message shown is in the page's address,
+  `#settings/standin/message/<entry ID>`, so a reload, the browser's Back or a link opens it
+  again ([#3801](https://github.com/mcbelton/proofkin/issues/3801)). A message the list doesn't
+  show is read on its own; for one that is gone, the pane says "This message isn't in the
+  stand-in's log or queue any more."
 - **Selecting does nothing else.** Opening a message, moving between messages and opening the
   response send nothing, mark nothing done and change nothing in the log or the queue.
 
@@ -990,6 +1176,11 @@ decides, posts, keeps or who may see it. The command line is unchanged.
   holds, and the reply the asker got; then, folded, **Why** (its reasons), **Sources (n)** and
   the confidence score with its signals and thresholds; and **Right** and **Wrong** for an
   answer it gave.
+- **Questions for you.** While the message waits, the stand-in's questions still open are listed
+  under the response, without opening a reply
+  ([#3801](https://github.com/mcbelton/proofkin/issues/3801)): each with where it comes from and
+  why the draft asked. **Answer the questions** opens the reply with focus on the first one still
+  open; while the reply shows, it has the questions and this list goes.
 - **Status and diagnostics.** A **Status** line apart from the reply says what waits for you
   ("Waits for you to grade it") or what became of the message ("Marked done …", "Left the queue
   after 7 days"). Your earlier answers and the reaction follow, and **Diagnostics**, folded,
@@ -1015,10 +1206,15 @@ decides, posts, keeps or who may see it. The command line is unchanged.
 **Answer** and **Edit** dialogs are gone. The reply works as
 [Answering from the queue](#answering-from-the-queue) and
 [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)
-say, with nothing new decided: who may be answered, **Draft**, **Redraft** and **Undo**, the
-checks on the text, **Send to asker** and **Save to topic** with the choice of topic, and a held
-draft's **Send** and **Save draft**.
+say, with nothing new decided: who may be answered, **Draft**, **Draft without the questions**,
+**Redraft** and **Undo**, the
+checks on the text, **Send** and **Save to topic** with the choice of topic, and a held
+draft's **Send** and **Save draft**. A reply opened with open questions puts focus on the
+first open one, as a draft that lands with questions does.
 
+- **Drafting first.** The reply opens at its start, with the model's questions, if any,
+  **Draft** and **Context…** in view and **Your answer** under them
+  ([#3803](https://github.com/mcbelton/proofkin/issues/3803)).
 - **The destination first.** Before anything is sent, the line by the reply's buttons says
   where it would go: the chat, or the watched channel's thread, by its name, and the topic it
   is saved to; the hints say whether it goes with the AI label. As before, a send doesn't ask
@@ -1028,8 +1224,9 @@ draft's **Send** and **Save draft**.
 - **Drafts stay with their message.** What you typed, a draft the model wrote and its note stay
   with the message they are for while you move to other messages, to the list, to other parts
   of Stand-in, and while the page refreshes in the background. A reply for one message never
-  shows in, or goes to, another. They are kept in the page's memory only: nothing new is saved
-  in the profile, so reloading or closing the page drops them.
+  shows in, or goes to, another. They are kept in the page's memory only, so reloading or
+  closing the page drops them. Only your answers to the stand-in's questions are saved, with the
+  message, as you type them.
 - **Hide and resume.** **Hide**, or Escape, folds the reply to a line with its start, without
   losing it, and the message's row says **Unsent reply**. **Resume** opens it as you left it.
 - **Discard.** **Cancel**, or **Discard** on the folded line, drops a reply at once when
@@ -1336,6 +1533,7 @@ after the commands that set them (see [Commands](#commands)).
 | `teams_replies` | Whether it posts in Teams. Off is a dry run: it reads and decides, but posts nothing. | Off |
 | `teams_replies_refused` | Kept by Proofkin, not set: when the tenant's Work IQ refused a reply (HTTP 403), which turned `teams_replies` off. Cleared when the owner turns replies on or off. | None |
 | `go_live` | The bar a place's practice must meet before it goes live: `least_graded`, the least number of its answers the owner graded (1 to 1,000), and `share_passed`, the least share of them graded good or with small edits, in percent (1 to 100), which a live place's eval cases must also reach when they run again after a topic changes (`proofkin standin go-live`; see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)). Each left out of the file for its default ([#1845](https://github.com/mcbelton/proofkin/issues/1845)). | 10 graded, 80% passed |
+| `draft_sources` | What the drafts of the owner's answers may use besides the thread and the question's topic: `memory` and `knowledge` (the knowledge base), each `true` or `false`, `mcp`, the tools that are on by server (`{"server": [tools]}`, never Work IQ's), and `skills`, the skills that are on. A tool or skill that is turned on but whose server or skill is gone stays listed, and drafts don't get it. Set through the [web API](#the-web-api), and left out of the file until set. Drafts [look things up](#drafting-the-answer-with-the-stand-ins-model) in the memory and the knowledge base, follow the skills, and may call these tools, those that only read ([#3799](https://github.com/mcbelton/proofkin/issues/3799)). | Memory and the knowledge base on, tools and skills off |
 | `sent_back` | Kept by Proofkin, not set: the live places a run of their eval cases sent back to practice, each with the run, when, the changed topics, how many cases passed of how many, the share it fell under and the cases that failed. A place's goes when it goes live again. | None |
 | `reactions_refused` | When the tenant's Work IQ refused a reaction (HTTP 403): while it is set, a place set to react automatically only suggests (see [Reactions](#reactions)). Setting a place to react again clears it ([#2038](https://github.com/mcbelton/proofkin/issues/2038)). | None |
 | `digest_daily` | Whether the digest is also sent each morning, at the start of the owner's working hours, while the owner is away (left out of the file when off). | Off |
@@ -1888,8 +2086,8 @@ the topics; **Turn on** and **Turn off** switch it. **Set up…** opens a dialog
 everything the commands above change. A change the stand-in refuses shows its message next to
 the field that is wrong, keeping what was typed, and saves nothing.
 
-The card's dialog has five tabs: **General**, **Topics**, **Where it listens**, **Who and
-limits** and **Try it**. Each tab is in sections
+The card's dialog has six tabs: **General**, **Topics**, **Where it listens**, **Who and
+limits**, **Drafts** and **Try it**. Each tab is in sections
 ([#1849](https://github.com/mcbelton/proofkin/issues/1849); the pattern is in
 [the UX guidelines](ux-guidelines.md#sections)), each a heading, a line saying what it holds,
 and its fields, two to a row where the dialog is wide:
@@ -1922,11 +2120,17 @@ and its fields, two to a row where the dialog is wide:
     contact and their Teams user ID; emptying both removes the contact); **Limits**; **Going live** (Least graded answers, Share
   passed, in percent; see
   [Practicing in a place before going live](#practicing-in-a-place-before-going-live)).
+- **Drafts**: what [the drafts of your answers](#what-drafts-may-use) may look up besides the
+  thread and the topics, each with a switch
+  ([#3799](https://github.com/mcbelton/proofkin/issues/3799)): **Memory and knowledge** (your
+  memory and your knowledge base, on unless you turn them off); **MCP tools** (each tool by its
+  server, Work IQ left out, where a server that doesn't list its tools takes their names,
+  comma-separated) and **Skills** (with a search), off until you turn one on.
 - **Try it**: the question and its result side by side where the dialog is wide; then **Eval
   runs** (see [The Try it tab](#the-try-it-tab)).
 
-Each tab still saves on its own, what it saved before. The footer of General, Where it listens
-and Who and limits, with **Cancel** and **Save changes**, stays in view as the tab scrolls, and
+Each tab still saves on its own, what it saved before. The footer of General, Where it listens,
+Who and limits and Drafts, with **Cancel** and **Save changes**, stays in view as the tab scrolls, and
 says *Unsaved changes on this tab* while the tab has changes it hasn't saved; the topic form's
 footer says *Unsaved changes to this topic*. With unsaved edits on any tab, **Close** or
 Escape asks **Discard your changes?** **Keep editing** has focus and takes you back to
@@ -2699,16 +2903,23 @@ commands refuse is refused with their message and the field that is wrong (`{"er
   the away state (the setting, where it comes from, whether the owner counts as away, until
   when, and why reading the automatic replies fails), the knowledge base topics, skills and MCP
   servers a topic can pick from (Work IQ left out), `name`, `away_message` (with the default
-  line it replaces and the replies it makes) and `confidence` (`label`, `post_at`, `draft_at`,
-  `fresh_days`, `max_fresh_days` and `shown`).
+  line it replaces and the replies it makes), `confidence` (`label`, `post_at`, `draft_at`,
+  `fresh_days`, `max_fresh_days` and `shown`) and `draft_sources`, what drafts may use:
+  `memory` and `knowledge` (true or false), each MCP server (`mcp`: its `server`,
+  `description`, whether it is `paused`, and its `tools`, each with its `name`, whether it is
+  `on` and `why` drafts can't use it), the `skills` that are on likewise (every skill is among
+  those a topic can pick from), and the `problem` when the MCP settings can't be read. A server that lets tasks call all of its tools
+  (`all_tools`) lists only those that are on.
 - `PUT /api/standin` changes the settings it names and keeps the others: `enabled`, `away`,
   `label`, `name`, `away_message` (empty or `null` for the default), `audience` as
   `{"everyone": true}`, `{"allow": people}` or `{"deny": people}`, `escalation` as `{"name",
   "teams_user"}` or `null`, `limits` as `{"per_asker_per_day", "chat_cooldown"}`, `labels`,
   `model`, `agent` (a factory agent's name, or `default`), `retention`, `confidence_label`
-  (`true` or `false`), `digest_daily` (`true` or `false`) and `go_live` (`{"least_graded",
-  "share_passed"}`). `GET` and `PUT /api/profile/name` read and set the owner's name alone
-  (see [Your name](#your-name)).
+  (`true` or `false`), `digest_daily` (`true` or `false`), `go_live` (`{"least_graded",
+  "share_passed"}`) and `draft_sources`, with one or more of `memory`, `knowledge`, `mcp`
+  (`{"server": [tools]}`) and `skills`: those it leaves out stay, and `mcp` and `skills` each
+  give all that are on, every other one off. `GET` and `PUT /api/profile/name` read and set
+  the owner's name alone (see [Your name](#your-name)).
 - `PUT` and `DELETE /api/standin/topics/{name}` add or replace a topic (`{"about",
   "knowledge", "skills", "mcp", "mode", "expert", "post_at", "draft_at", "fresh_days"}`, with
   `mcp` as `{"server": [tools]}`, and the thresholds and the freshness as numbers, or `null`
@@ -2728,8 +2939,10 @@ commands refuse is refused with their message and the field that is wrong (`{"er
   answer` does and gives it (`answered`) and the queue now, refusing what can't be done as asked
   with the field it is about (`id`, `text`, `send`, `topic` or `drafted`) and changing nothing;
   a send that fails is logged and answered 502 with field `send`. The queue's other routes
-  (`draft`, `react`, `send`, `edit`, `discard` and `grade`) are described where they apply (see
+  (`draft`, `react`, `remember`, `send`, `edit`, `discard` and `grade`) are described where they
+  apply (see
   [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model),
+  [Remember for later](#remember-for-later),
   [A draft for the owner](#a-draft-for-the-owner) and
   [Practicing in a place before going live](#practicing-in-a-place-before-going-live)).
 - `GET /api/standin/log` gives the log newest first (`{"log": [...], "since", "retention",
@@ -2774,15 +2987,19 @@ the agent didn't give, or with `since`, gets 400
 with field `cursor`), `q` (a search: an entry has every word, case aside, in who asked, their
 ID, where, or its question), `decision` (the decisions to keep, comma-separated: `skip`,
 `take-message`, `answer-candidate`, `answer`, `clarify`) and, for the queue, `list`
-(`waiting`, when not given, or `reactions`, the suggested reactions that wait) answers a page:
+(`waiting`, when not given, or `reactions`, the suggested reactions that wait) and `questions`
+(`open`: only the messages waiting with questions for the owner still open) answers a page:
 `items` in the list's order, `total` (how many the filters and the search keep), `next` (null
 on the last page) and `limit`, with the log's `retention` and `queue_days`, or the queue's
-`list`. An unknown `decision` or `list` gets 400 with that field, and a page of the log asked
+`list` and, for the messages that wait, `with_questions` (how many of them all, whatever the
+filters, have open questions). An unknown `decision`, `list` or `questions` gets 400 with that
+field, and a page of the log asked
 `?since=` a time gets 400 with field `since`. Each item is its row's summary: `id`, `at_ms`,
 `asker`, `where`, `chat_name`, `decision`, `topic`, `waits`, `done_ms`, `mark`, the start of
 the question on one line (`preview`, 200 characters at most), whether it is a practice answer
 (`practice`) not graded yet (`to_grade`), whether the stand-in's draft waits for the owner
-(`held`), its posting's `result` (`posting`), its suggested reaction's `emoji_shown` and
+(`held`), how many questions for the owner are open while it waits (`open_questions`), its
+posting's `result` (`posting`), its suggested reaction's `emoji_shown` and
 `waits` (`reaction`), its revision (`rev`, which changes with anything in the question's own
 read, such as the answers a draft's questions kept, so the page reads that again), and in the
 queue `no_draft`. The question, its formatting, the reasons,
@@ -3200,16 +3417,20 @@ would read. Each source has a checkbox and a count:
 - "The mail's conversation: 5 mails";
 - "Topic payments-release: 2 sources";
 - "Microsoft 365 search …";
-- "MCP team-wiki (search_pages)".
+- "MCP team-wiki (search_pages)";
+- for a stand-in draft, what the **Drafts** tab lets it look up: the owner's memory, the
+  knowledge base, each MCP tool and each skill that is on, without a count, as what a draft
+  takes from them is known only once it looks (see [What drafts may use](#what-drafts-may-use)).
 
 The thread and the conversation are on by default. The owner can turn a source off, leave out
 single messages, or add one of the allowed MCP sources for this draft only. **Draft** and
 **Redraft** both use the choice. It is for this draft: the page keeps it with the unsent
-reply, and nothing of it is saved.
+reply, and nothing of it is saved. A source the draft can't use, as when people outside the
+audience asked or can read the answer (rule 6), is listed with why.
 
-Under the draft, a line says what it used: what the draft read and what it went without, and
-why ("the thread couldn't be read: …", "this thread: you turned it off"). It also says how much
-the conversation changed since the message ("2 new messages since the question"), so the owner
+Under the draft, a line says what it used: what the draft read, each knowledge base topic,
+memory item, tool and skill among it, and what it went without, and why ("the thread
+couldn't be read: …", "this thread: you turned it off"). It also says how much the conversation changed since the message ("2 new messages since the question"), so the owner
 sees whether the question is still what it was.
 
 #### A clarifying question
@@ -4212,7 +4433,8 @@ Kept, on the owner's machine only:
 | What was last read of the Outlook automatic replies (`standin-away.json`): their status, the schedule's start and end, when they were read, and since when and why reads fail | Whether the owner is away, and until when | Owner-only file in the owner's profile | Until the next read replaces it | The owner |
 | The Teams status message the stand-in set (`standin-status.json`): its own text, when it set it and its expiry; never the owner's presence or own message | Clearing it on return only if it is still the stand-in's own | Owner-only file in the owner's profile | Until it is cleared, or found changed or gone | The owner |
 | Per question: the asker's name and ID, where it was asked (with the name the stand-in gives that chat or channel: the owner's own name for it, else a group chat's Teams topic, else the asker and how many others are in it, never other members' names), the question, the decision, the reply, its sources, the model, its calls by step and what they used, and the time; for an answer, its confidence score with how each signal counted and the thresholds that applied, a draft held for the owner with what they did with it, and the owner's right or wrong mark | Accountability for every decision, the digest, and the history signal of the topic's next scores | The log: owner-only files in the owner's profile | 30 days by default (`proofkin standin retention`) | The owner |
-| Questions waiting for the owner, some with the stand-in's draft answer, its text and its sanitized Teams HTML, and the questions drafts asked the owner about them, with the owner's answers to the model's questions about the message (secrets redacted, at most 9; never the thread) ([#3045](https://github.com/mcbelton/proofkin/issues/3045)) | The owner answers them when back, or sends, edits or discards the draft; Send posts the draft's HTML as it is when it wasn't changed; the answers reach the next draft as the owner's own facts, and stay across a reload | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days; the questions and answers until the question is answered or done | The owner |
+| Questions waiting for the owner, some with the stand-in's draft answer, its text and its sanitized Teams HTML, and the questions drafts asked the owner about them, with the kind the draft suggested and its reason, and the owner's answers to the model's questions about the message, as typed (secrets redacted, at most 9; never the thread) ([#3045](https://github.com/mcbelton/proofkin/issues/3045), [#3801](https://github.com/mcbelton/proofkin/issues/3801)) | The owner answers them when back, or sends, edits or discards the draft; Send posts the draft's HTML as it is when it wasn't changed; the answers reach the next draft as the owner's own facts, and stay across a reload | The queue: owner-only files in the owner's profile | Until the owner marks them done, even past the log's retention period, for at most 90 days. Once the question is answered or done, the questions still open are dropped, and the answered ones stay as long as the log keeps it, so the owner can still remember them | The owner |
+| A question and its answer the owner chose **Remember for later** for, with the labels the owner picked, as a memory item or an FAQ entry of a topic ([#3799](https://github.com/mcbelton/proofkin/issues/3799)). Nothing is remembered unless the owner chooses it | A later draft on a like question uses and cites it instead of asking, under the label rules (`may_have`) and never when people outside the audience asked or can read the answer (rule 6) | A memory item: `standin-memory.json`, an owner-only file in the owner's profile, at most 500. An FAQ entry: the topic's knowledge | With no end: a memory item until the owner forgets it (`DELETE /api/standin/memory/{id}`), an FAQ entry until they edit the topic | The owner; an FAQ entry also reaches those the topic does |
 | The eval cases (`standin/cases.jsonl`): for each answer the owner graded where the stand-in practices, the question as the log keeps it and its ID, when it was graded, the place, the topic, the decision expected, the gist of the answer as edited (one line, at most 120 characters, secrets redacted) or, for a wrong one, "Wrong" and the gist of the owner's note, if any, and the grade | A place's score for going live, and the runs that check, after a topic changes, that it still decides as graded | Owner-only file in the owner's profile | Until the owner removes it, even past the log's retention period, with no end (see [Practicing in a place before going live](#practicing-in-a-place-before-going-live)) | The owner |
 | The eval runs (`standin/eval-runs.jsonl`): for each run of a place's eval cases after a topic changed, when it ran, the changed topics, the place, its name and its status then, each case's ID, question, decision expected and made, the topic it was routed to and why it was decided so, how many passed against the share, how many cases the place had, and whether it sent the place back to Practice; for a place it sent back, why, in `standin.json` (`sent_back`): the run, its share passed and each failed case with its question | Showing the runs in Try it and `proofkin standin place evals`, and why a place went back to Practice | Owner-only file in the owner's profile; why a place went back, in `standin.json` | The last 500 runs: each new one past them drops the oldest. Why a place went back, until it goes live again | The owner |
 | A checkpoint per chat and channel: IDs and times only, and each watched channel's delta link; when polling started, when the away period started and when the owner came back | Finding new questions, and never reading in an away-only chat what was sent while the owner was back | The owner's profile | While the stand-in is on; deleted when it is turned off, or when the owner is back and it answers nowhere always | The owner |
@@ -4465,6 +4687,9 @@ No test needs a real model, Teams or Microsoft 365:
   chats too) and messages with mentions, messages the owner has read, messages from bots, from
   the owner, from other stand-ins and from senders in another tenant, channel deltas and thread
   replies, errors and HTTP 429, and posts that fail or that the tenant refuses (HTTP 403).
+- **A fixed date for the [whole-page tests](web-ui.md).** `PROOFKIN_TEST_NOW=1738324800000`
+  gives the fixture, page and loopback test agent the same noon UTC on 31 January 2025, so
+  retention keeps the same stand-in messages whenever the tests run.
 
 What the unit tests prove:
 

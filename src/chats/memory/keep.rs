@@ -305,6 +305,18 @@ pub(super) fn held<'a>(conversation: &'a Conversation, id: &str) -> Option<&'a M
         .find(|m| !id.is_empty() && m.id == id && !m.is_deleted())
 }
 
+/// The Microsoft 365 sensitivity labels of the messages of `conversation` that `item` cites,
+/// each once, sorted (none: it holds no such content); `None` when it cites none, or one that is
+/// no longer there, so its labels aren't known.
+pub(crate) fn labels_of_item(conversation: &Conversation, item: &Item) -> Option<Vec<String>> {
+    let cited: Option<Vec<&Message>> = item
+        .sources
+        .iter()
+        .map(|id| held(conversation, id))
+        .collect();
+    cited.filter(|cited| !cited.is_empty()).map(labels_in)
+}
+
 /// The Microsoft 365 sensitivity labels of what `messages` hold (see [`labels_of`]), each once,
 /// sorted.
 pub(super) fn labels_in<'m>(messages: impl IntoIterator<Item = &'m Message>) -> Vec<String> {

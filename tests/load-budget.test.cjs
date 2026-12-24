@@ -13,12 +13,12 @@
 "use strict";
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-// The page's time zone is one where it is midday now: Tasks folds away what ended before local
-// midnight, and the fixture's tasks ended over the last hours, so just after midnight no done
-// task's card would be drawn. (Etc/GMT-5 is five hours ahead of UTC.)
-const hoursAhead = 12 - new Date().getUTCHours();
-process.env.TZ = `Etc/GMT${hoursAhead > 0 ? "-" : "+"}${Math.abs(hoursAhead)}`;
-const { $, EventSource, context, idle, load, navigate, pageErrors, requests, serveFrom, toasts, useVirtualClock } =
+const { clock, checkFirstView, expectReads, runWithAgent } = require("./perf-page.cjs");
+if (process.argv.length === 2) return runWithAgent(
+  "the_first_view_keeps_its_load_budget_at_todays_volume",
+  "the_first_view_keeps_its_load_budget_at_ten_times_todays_volume",
+);
+const { $, EventSource, context, idle, load, navigate, pageErrors, requests, serveFrom, toasts } =
   require("./whole-page.cjs");
 
 const MAX_REQUESTS = 15;
@@ -29,7 +29,6 @@ assert.ok(["1", "10"].includes(scale) && base && token, "usage: node tests/load-
 serveFrom(base, token);
 // Let short deferred reads run, but don't charge a slow machine's five-second Get started
 // retry to whichever card happens to be opening. The Rust replay still uses wall time.
-const clock = useVirtualClock(Date.now());
 async function settled() {
   await idle();
   await clock.advance(350);
@@ -129,6 +128,7 @@ async function firstCardReads(first) {
   navigate("#inbox");
   await settled();
   budget("Inbox", requests.slice(from), 4, 40_000, ["/api/inbox?limit=50"]);
+  expectReads(requests.slice(from), ["/api/inbox?limit=50", "/api/inbox/runs", "/api/inbox/follows", "/api/inbox/actions"]);
   assert.equal(vm.runInContext("inboxState.info.requests.length", context), 50);
   assert.ok($("#inbox-list .inbox-request"));
   navigate("");
@@ -140,24 +140,13 @@ async function firstCardReads(first) {
   await scrollToCard($("#tasks-h").closest("section"));
   budget("Tasks", [...first.filter((r) => endpoint(r) === "/api/state"), ...requests.slice(from)],
     1, 265_000, ["/api/state"]);
-  assert.ok($("#task-list [data-key]"), "scrolling to Tasks draws its cards");
-  // Just after midnight all done tasks may be in the group that starts collapsed (#3184).
-  from = requests.length;
-  const earlier = $('#task-list [data-group-toggle="ended-earlier"]');
-  if (!$("#task-list .task.done .task-details") && earlier?.getAttribute("aria-expanded") === "false") {
-    earlier.click();
-  }
-  // A standalone task may also be past the first page of its group.
-  const done = vm.runInContext("state.tasks", context).findLast((t) => t.plan == null && t.status === "done");
-  const card = context.taskGroupsReveal(`task:${done.id}`);
-  await idle();
-  assert.deepEqual(requests.slice(from).map(endpoint), [], "revealing a done task reads nothing more");
-  assert.ok(card?.matches(".task.done") && card.querySelector(".task-details"), "a done task's card shows its details");
+  assert.equal($('#task-list [data-group-toggle="ended"]').getAttribute("aria-expanded"), "true");
+  assert.ok($("#task-group-ended .task.done .task-details"), "Ended shows a done task on its first page");
 
   from = requests.length;
   await scrollToCard($("#runs-h").closest("section"));
   // The audit log below the runs also loads at this intersection.
-  budget("Runs", requests.slice(from), 2, 30_000, ["/api/runs?limit=20"]);
+  budget("Runs", requests.slice(from), 2, 30_000, ["/api/runs?limit=20", "/api/audit?limit=50"]);
   assert.equal($("#runs-list").dataset.total, String(200 * scale));
   assert.equal($("#runs-list").children.length, 20);
 
@@ -223,24 +212,24 @@ async function detailsOnOpen() {
   assert.equal($(selector).getAttribute("aria-expanded"), "true");
   assert.ok(shown().length > preview.length, "the Lead answer expands beyond its preview");
 
-  // A finished plan's steps or the group for older tasks may be folded.
-  const task = $("#task-list .task.done");
-  context.taskGroupsReveal(`task:${task.dataset.task}`);
+  const task = $("#task-group-ended .task.done");
+  assert.equal(task.dataset.task, scale === "1" ? "354" : "2708");
   await openDetail(task.querySelector(".task-details summary"), `/api/tasks/${task.dataset.task}`);
   assert.ok(task.querySelector(".task-details .result")?.textContent, "the task shows its output");
 }
 
 (async () => {
-  const started = Date.now();
+  const started = performance.now();
   await load();
   const seq = await vm.runInContext("stateRead", context);
   assert.ok(Number.isFinite(seq), `the page read the state's seq: ${seq}`);
   EventSource.last.open();
   EventSource.last.send({ type: "opened", seq }, "opened");
   await settled();
-  const ms = Date.now() - started;
+  const ms = Math.round(performance.now() - started);
   const sent = requests.map(({ method, path, status, bytes }) => ({ method, path, status, bytes }));
   budget("First view", sent, MAX_REQUESTS, MAX_BYTES);
+  checkFirstView(scale);
   assert.equal($("#settings .settings-section"), null, "no Settings sections on the first view");
   const tasks = vm.runInContext("state.tasks", context);
   assert.equal(tasks.length, scale === "1" ? 56 : 500);

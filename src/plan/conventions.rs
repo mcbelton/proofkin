@@ -12,6 +12,7 @@
 //! shared: README.md, docs/**
 //! steps: 3-5
 //! pr_labels: windows
+//! flaky: agents::a_peer_reconnects, ui::docs_links
 //! models: docs claude-sonnet-5.5 high, design max
 //! ---
 //! - Each step runs only the tests it adds or changes.
@@ -30,7 +31,8 @@
 //! CODEOWNERS patterns (README.md and CHANGELOG.md without it), `steps:` how many steps a
 //! change gets (`N`: at most N, `M-N`: M to N), `pr_labels:` the labels each pull request
 //! step there adds to the pull request it opens, with its own (`labels=`), so that a workflow
-//! that runs on a label runs before the merge, and `models:` the model and reasoning effort
+//! that runs on a label runs before the merge, `flaky:` extra known flaky test ids for pull
+//! request CI, and `models:` the model and reasoning effort
 //! the owner gives kinds of work there (#2269, see [`crate::models::policy::Work`]), which
 //! hold over the model policy's picks: a plan's `model:` and `effort:`, and a step's own
 //! `model=` and `effort=`, hold over them in turn. The text after the front matter is the
@@ -228,6 +230,8 @@ pub struct Conventions {
     /// The labels each pull request step of its folders adds to the pull request it opens
     /// (`pr_labels:`), after the step's own (see [`Linked::pr_labels`]).
     pub pr_labels: Vec<String>,
+    /// Tests known to be flaky in addition to those in Fix main first's open issues.
+    pub flaky: Vec<String>,
     /// The model and reasoning effort it gives kinds of work (`models:`), over the model
     /// policy's picks (see [`crate::models::policy`]).
     pub models: BTreeMap<Work, WorkModel>,
@@ -309,10 +313,16 @@ impl Conventions {
                     check_labels("pr_labels:", &values)?;
                     conventions.pr_labels = values;
                 }
+                "flaky" => {
+                    if let Some(id) = values.iter().find(|id| !crate::fix_main::test_id(id)) {
+                        bail!("flaky: {id:?} isn't a test id");
+                    }
+                    conventions.flaky = values;
+                }
                 "models" => conventions.models = parse_models(&values)?,
                 other => bail!(
                     "{other}: isn't a plan convention (squad, checks, verify, force, wait, shared, \
-                     steps, pr_labels, models)"
+                     steps, pr_labels, flaky, models)"
                 ),
             }
         }
@@ -2551,7 +2561,7 @@ mod tests {
     fn plan_conventions_read_their_front_matter_and_refuse_what_they_cant_use() {
         let read = Conventions::parse(
             "---\nsquad: '#devboxes'\nchecks: CI\nverify: fmt, clippy\nwait: overlapping\n\
-             steps: 2-5\npr_labels: windows, ci: slow\n---\n\
+             steps: 2-5\npr_labels: windows, ci: slow\nflaky: agents::one, ui::two\n---\n\
              - Each step runs only the tests it adds or changes.\n",
         )
         .unwrap();
@@ -2566,6 +2576,7 @@ mod tests {
                 shared: None,
                 steps: Some(StepsPerChange { min: 2, max: 5 }),
                 pr_labels: vec!["windows".into(), "ci: slow".into()],
+                flaky: vec!["agents::one".into(), "ui::two".into()],
                 models: BTreeMap::new(),
                 text: "- Each step runs only the tests it adds or changes.".into(),
             }
@@ -2593,6 +2604,7 @@ mod tests {
             ),
             ("---\nsteps: 5-2\n---\n", "steps: takes N or M-N"),
             ("---\npr_labels:\n---\n", "pr_labels: needs label names"),
+            ("---\nflaky: `all`\n---\n", "isn't a test id"),
             (
                 "---\npr_labels: a, b, c, d, e, f, g, h, i, j, k\n---\n",
                 "pr_labels: names at most 10 labels",

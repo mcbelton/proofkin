@@ -204,7 +204,7 @@ pub(super) async fn list_runs(
         query.plan.as_deref(),
         query.since.as_deref(),
         query.until.as_deref(),
-        chrono::Utc::now(),
+        s.clock.utc(),
     )
     .map_err(bad_request)?;
     let paged = [
@@ -622,7 +622,7 @@ pub(super) async fn open_run_pull_request(
         folder: task.share.clone(),
         status: "running",
         output: None,
-        started_ms: now_ms(),
+        started_ms: s.clock.ms(),
         finished_ms: None,
         plan: None,
         step: None,
@@ -643,6 +643,7 @@ pub(super) async fn open_run_pull_request(
         progress: None,
         waiting_since_ms: None,
         last_round: None,
+        rerun: None,
         redo: None,
         approval_wait: None,
         team: None,
@@ -809,7 +810,7 @@ pub(super) async fn audit(
         q.from.as_deref(),
         q.since.as_deref(),
         q.until.as_deref(),
-        chrono::Utc::now(),
+        s.clock.utc(),
     )
     .map_err(bad_request)?;
     let limit = crate::list_query::limit(q.limit.as_deref(), 50, 1000).map_err(bad_request)?;

@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-QUESTIONS-LISTED-3801",
+      "area": "stand-in",
+      "claim": "In the Stand-in's Messages (issue #3801, ui/standin.js, tests/standin_reply.test.cjs, every request stubbed), the row of a waiting message with questions for the owner still open shows Questions for you (n), Only messages with questions for you lists only those in Waiting for you, and its status line says how many of all the messages that wait have some. The reading pane lists the open questions without a reply being opened, each with where it comes from and the draft's reason, and Answer the questions opens the reply with focus on the first one still open. The agent's queue pages (src/ui/standin_pages.rs, src/ui/standin_versions.rs) give each row's count as open_questions and how many waiting messages have some, whatever the page's filters, as with_questions; questions=open keeps only those messages, and any other value is refused with 400 naming questions.",
+      "tests": [
+        "ui::the_standin_messages_count_and_filter_the_questions_for_the_owner",
+        "ui::the_standin_reading_pane_lists_the_questions_and_opens_the_reply_at_the_first",
+        "lib::ui::standin_versions::the_queue_counts_open_questions_and_keeps_only_the_messages_that_have_them"
+      ]
+    },
+    {
+      "id": "STANDIN-ANSWERS-SAVED-3801",
+      "area": "stand-in",
+      "claim": "The owner's answers to the stand-in's questions are saved with the message as they are typed (issue #3801), once typing stops, without Draft and without a model call: POST /api/standin/queue/{id}/answers (src/ui/standin.rs, src/standin/drafting.rs) keeps them, the next draft uses them, an emptied answer opens its question again, and a message that is done or an answer that is too long is refused with nothing saved. Answers saved while a draft runs stay as the owner left them. The kind and the reason of the draft that asked are kept with the questions, with secrets left out, and show again when the reply opens after a reload. When a save fails the page (ui/standin.js) says why, offers Save answers, and has the browser ask before the page goes, only while something typed isn't saved.",
+      "tests": [
+        "lib::standin::drafting::the_kind_and_the_reason_are_kept_with_the_questions_without_secrets",
+        "lib::standin::drafting::saved_answers_are_used_by_the_next_draft_and_an_emptied_one_opens_its_question",
+        "lib::standin::drafting::answers_saved_while_a_draft_runs_stay_as_the_owner_left_them",
+        "ui::the_standin_api_saves_typed_answers_without_a_model_call_for_the_next_draft",
+        "ui::a_typed_standin_answer_is_saved_without_a_draft_and_survives_a_reload",
+        "ui::standin_answers_that_cannot_be_saved_warn_before_the_page_goes"
+      ]
+    },
+    {
+      "id": "STANDIN-MESSAGE-ADDRESS-3801",
+      "area": "stand-in",
+      "claim": "The message shown in the Stand-in's Messages is in the page's address, #settings/standin/message/<id> (issue #3801, ui/standin.js, ui/settings.js): opening that address, as a reload, Back or a link does, opens the Stand-in's section and shows the message, read on its own when no row lists it, and the pane says so when the message is gone.",
+      "tests": [
+        "ui::the_open_standin_message_is_in_the_address",
+        "ui::settings_deep_links_open_their_section_and_search_finds_a_setting"
+      ]
+    }
+  ]
+}

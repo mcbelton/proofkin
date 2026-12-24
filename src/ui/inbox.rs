@@ -82,11 +82,11 @@ fn no_request(id: &str) -> ApiError {
 
 /// One entry per visible request needing an answer, sign-off or practice grade,
 /// even when several proposals wait on the same request (ui/app/27-needs-you.js).
-pub(super) fn needs_you(profile: &Profile) -> anyhow::Result<usize> {
+pub(super) fn needs_you(profile: &Profile, now: u64) -> anyhow::Result<usize> {
     if profile.config.owner.is_some() {
         return Ok(0);
     }
-    count_waiting(profile, &Requests::load(profile)?, crate::runs::unix_now())
+    count_waiting(profile, &Requests::load(profile)?, now)
 }
 
 /// The Inbox's counts without its list (#3523): whether it is reading, how many requests need the owner
@@ -97,9 +97,9 @@ pub(super) fn needs_you(profile: &Profile) -> anyhow::Result<usize> {
 pub(super) async fn counts(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
-    let now = crate::runs::unix_now();
+    let now = s.clock.secs();
     let needs_you = count_waiting(&profile, &requests, now).map_err(failed)?;
-    let mut answer = reading_status(&profile);
+    let mut answer = reading_status(&profile, now);
     answer["needs_you"] = json!(needs_you);
     answer["counts"] = json!(view::counts(&requests.requests, now));
     answer["views"] = json!(view::views(&requests.requests, now));
@@ -132,10 +132,10 @@ fn inbox_on(profile: &Profile) -> anyhow::Result<bool> {
 
 /// The Tasks line needs the last look only while the Inbox is off (#3565). A settings
 /// error must not hide the count of requests already waiting.
-pub(super) fn reading_status(profile: &Profile) -> Value {
+pub(super) fn reading_status(profile: &Profile, now: u64) -> Value {
     match inbox_on(profile) {
         Ok(true) => json!({ "on": true }),
-        Ok(false) => off_status(&sources_json(profile).0),
+        Ok(false) => off_status(&sources_json(profile, now).0),
         Err(e) => json!({ "status_error": crate::redact::redact(&format!("{e:#}")).0 }),
     }
 }
@@ -180,7 +180,9 @@ pub(super) async fn list_requests(
     };
     let turn = s.inbox_changes.turn();
     let profile = owners(&s)?;
-    let mut answer = s.inbox_changes.sync(turn, listing(&profile)?, since);
+    let mut answer = s
+        .inbox_changes
+        .sync(turn, listing(&profile, s.clock.secs())?, since);
     if let Some(event) = answer.event.clone() {
         s.send(event);
     }
@@ -201,7 +203,7 @@ pub(super) async fn list_requests(
 /// [`super::inbox_changes`]). Answers why it couldn't read it.
 pub(super) fn sync(s: &AppState) -> Result<(), String> {
     let turn = s.inbox_changes.turn();
-    let read = owners(s).and_then(|profile| listing(&profile));
+    let read = owners(s).and_then(|profile| listing(&profile, s.clock.secs()));
     let listing = read.map_err(|(_, Json(e))| e["error"].as_str().unwrap_or("").to_owned())?;
     if let Some(event) = s.inbox_changes.sync(turn, listing, None).event {
         s.send(event);
@@ -218,14 +220,13 @@ fn changed(s: &AppState) {
 
 /// The Inbox as [`list_requests`] answers it: each request, in the Inbox's order, and the
 /// answer's other fields.
-fn listing(profile: &Profile) -> Result<Listing, ApiError> {
+fn listing(profile: &Profile, now: u64) -> Result<Listing, ApiError> {
     let requests = Requests::load(profile).map_err(failed)?;
     let domain = inbox::sources::mail::domain(profile);
-    let now = crate::runs::unix_now();
     let items: Vec<(String, Value)> = view::sorted(&requests.requests)
         .into_iter()
         .map(|request| {
-            let json = view::request_json(request, false, domain.as_deref());
+            let json = view::request_json_at(request, false, domain.as_deref(), now);
             (request.id.clone(), json)
         })
         .collect();
@@ -236,7 +237,7 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
         .min();
     let counts = view::counts(&requests.requests, now);
     let views = view::views(&requests.requests, now);
-    let (sources, sources_error) = sources_json(profile);
+    let (sources, sources_error) = sources_json(profile, now);
     let on = inbox_on(profile).map_err(failed)?;
     // A collapsed Tasks pane follows the count on collection events without reading a page,
     // and the Inbox's view tabs their counts.
@@ -300,7 +301,7 @@ fn listing(profile: &Profile) -> Result<Listing, ApiError> {
 /// partial}`, why that look failed, or read only part of it (`partial`), until a look reads all
 /// of it (see [`inbox::sources::Failing`]). When their settings or checkpoints can't be read,
 /// none, with why (secrets redacted): never an Inbox that seems to read them all.
-fn sources_json(profile: &Profile) -> (Vec<Value>, Option<String>) {
+fn sources_json(profile: &Profile, now: u64) -> (Vec<Value>, Option<String>) {
     use inbox::sources::{SOURCES, Settings, State as Looked};
     let read = Settings::load(profile).and_then(|settings| Ok((settings, Looked::load(profile)?)));
     let (settings, looked) = match read {
@@ -309,7 +310,6 @@ fn sources_json(profile: &Profile) -> (Vec<Value>, Option<String>) {
             return (Vec::new(), Some(crate::redact::redact(&format!("{e:#}")).0));
         }
     };
-    let now = crate::runs::unix_now();
     let listed = SOURCES
         .into_iter()
         .map(|source| {
@@ -352,7 +352,7 @@ pub(super) async fn get_request(
             let runs = Runs::load(&profile).map_err(failed)?;
             let follows = Follows::load(&profile).map_err(failed)?;
             let domain = inbox::sources::mail::domain(&profile);
-            let mut value = view::request_json(request, true, domain.as_deref());
+            let mut value = view::request_json_at(request, true, domain.as_deref(), s.clock.secs());
             let drafts = Drafts::of(&profile)?;
             value["runs"] = runs
                 .of_request(&id)
@@ -392,7 +392,7 @@ fn change_request(
     };
     let domain = inbox::sources::mail::domain(&profile);
     Ok(Json(json!({
-        "request": view::request_json(request, true, domain.as_deref()),
+        "request": view::request_json_at(request, true, domain.as_deref(), s.clock.secs()),
         "tallies": triage::tallies(&requests),
     })))
 }
@@ -2071,24 +2071,33 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(needs_you(&profile).unwrap(), 2, "one sign-off, one draft");
-        let changes = super::super::inbox_changes::InboxChanges::new(None);
-        changes.sync(changes.turn(), listing(&profile).unwrap(), None);
+        let now = crate::runs::unix_now();
+        assert_eq!(
+            needs_you(&profile, now).unwrap(),
+            2,
+            "one sign-off, one draft"
+        );
+        let changes = super::super::inbox_changes::InboxChanges::new(None, now * 1000);
+        changes.sync(changes.turn(), listing(&profile, now).unwrap(), None);
         Requests::update(&profile, |requests| {
             let request = requests.requests.iter_mut().find(|r| r.id == asking);
             request.unwrap().state = inbox::State::Waiting;
             Ok(())
         })
         .unwrap();
-        assert_eq!(needs_you(&profile).unwrap(), 2, "each request counts once");
-        let changed = changes.sync(changes.turn(), listing(&profile).unwrap(), None);
+        assert_eq!(
+            needs_you(&profile, now).unwrap(),
+            2,
+            "each request counts once"
+        );
+        let changed = changes.sync(changes.turn(), listing(&profile, now).unwrap(), None);
         assert_eq!(changed.event.unwrap()["inbox_counts"]["needs_you"], 2);
         Runs::update(&profile, |saved| {
             saved.runs.clear();
             Ok(())
         })
         .unwrap();
-        let changed = changes.sync(changes.turn(), listing(&profile).unwrap(), None);
+        let changed = changes.sync(changes.turn(), listing(&profile, now).unwrap(), None);
         assert_eq!(changed.event.unwrap()["inbox_counts"]["needs_you"], 1);
     }
 

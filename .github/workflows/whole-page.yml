@@ -1,0 +1,236 @@
+name: whole-page
+
+# The web UI's whole-page tests with the machine's clock at 00:30 and at 12:00 UTC (#3612), so a
+# test that reads the machine's time of day instead of the fixture's fixed clock fails here, not
+# now and then near midnight. Pull requests and batch branches run the same tests once, in
+# ci.yml, at whatever time it is: this second look would lengthen their CI. It runs on every
+# push to main, nightly and by hand. A failure on main opens or updates the issue "Whole-page
+# clock check is failing on main", labeled P0; the next pass on main closes it, as windows.yml
+# and ux.yml do.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+jobs:
+  whole-page:
+    runs-on: ubuntu-latest
+    # A release build from scratch, until main saves its cache, as in ci.yml's latency job.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Linux build dependencies
+        run: |
+          # Proofkin's builds need only Ubuntu's own packages. Drop only the runner's entries for
+          # packages.microsoft.com, which sometimes answer 403: the `deb` lines that name it in
+          # .list files, and the stanzas whose URIs name it in deb822 .sources files, never a
+          # whole file, which can also hold Ubuntu's archive (#2007). Then try three times, as a
+          # mirror caught mid-sync can lack a package for a moment. If no source for Ubuntu's
+          # archive is left, or every try fails, print the runner's sources.
+          shopt -s nullglob
+          for source in /etc/apt/sources.list.d/*.list; do
+            sudo sed -i '/^[[:space:]]*deb.*packages\.microsoft\.com/d' "$source"
+          done
+          for source in /etc/apt/sources.list.d/*.sources; do
+            sudo awk -v RS= -v ORS='\n\n' '{
+              n = split($0, lines, "\n"); drop = 0
+              for (i = 1; i <= n; i++)
+                if (lines[i] ~ /^URIs:/ && index(lines[i], "packages.microsoft.com")) drop = 1
+              if (!drop) print
+            }' "$source" \
+              | sudo tee "$source.kept" > /dev/null
+            sudo mv "$source.kept" "$source"
+          done
+          show_sources() {
+            echo "::group::apt sources"
+            ls -la /etc/apt/sources.list.d
+            sudo cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2> /dev/null || true
+            echo "::endgroup::"
+          }
+          if ! grep -rqsE '^[^#]*(ubuntu\.com|apt-mirrors)' /etc/apt/sources.list /etc/apt/sources.list.d; then
+            echo "::error::no apt source for Ubuntu's archive is left"
+            show_sources
+            exit 1
+          fi
+          for try in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev libfaketime; then
+              exit 0
+            fi
+            if [ "$try" -lt 3 ]; then sleep $((try * 20)); fi
+          done
+          show_sources
+          exit 1
+      # The tests write their fixture and load the page in node.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build the web UI's tests (release build)
+        shell: bash scripts/ci_capped.sh {0}
+        run: cargo test --release --locked --test ui --no-run
+      # Only the test binary and its children (including the Node fixture and page) see the
+      # offset, never Cargo, file timestamps or elapsed timers.
+      - name: Whole-page tests at 00:30 and 12:00 UTC
+        timeout-minutes: 10
+        shell: bash scripts/ci_capped.sh {0}
+        env:
+          TZ: UTC
+          PROOFKIN_RESOURCE_FLOORS: "off"
+        run: |
+          set -o pipefail
+          ui=$(cargo test --release --locked --test ui --no-run --message-format=json |
+            jq -r 'select(.target.name == "ui" and .profile.test) | .executable')
+          test -x "$ui"
+          lib=$(dpkg -L libfaketime | grep '/libfaketime\.so\.1$')
+          tests=(
+            the_whole_page_agents_task_times_follow_the_fixture_clock
+            the_first_view_keeps_its_load_budget_at_todays_volume
+            the_first_view_keeps_its_load_budget_at_ten_times_todays_volume
+            the_first_view_keeps_its_element_budget_at_todays_volume
+            a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume
+            one_changed_inbox_request_redraws_only_its_row_at_ten_times_todays_volume
+            the_page_builds_each_dialog_once_on_first_use
+            the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order
+            an_idle_page_reads_no_collection_and_a_change_or_reconnect_reads_only_what_changed
+            the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages
+          )
+          # libtest accepts a filter that matches nothing. Don't silently lose a renamed test.
+          test "$("$ui" --list --exact "${tests[@]}" | grep -c ': test$')" -eq "${#tests[@]}"
+          failed=0
+          for clock in 00:30 12:00; do
+            echo "::group::Whole-page tests at $clock UTC"
+            target=$(date -u -d "$clock" +%s)
+            printf -v offset '%+ds' "$((target - $(date -u +%s)))"
+            shifted=(env LD_PRELOAD="$lib" FAKETIME="$offset" FAKETIME_DONT_FAKE_MONOTONIC=1 NO_FAKE_STAT=1)
+            actual=$("${shifted[@]}" node -p 'new Date().toISOString().slice(11, 16)')
+            if [ "$actual" != "$clock" ]; then
+              echo "::error::Node saw $actual UTC instead of $clock UTC"
+              failed=1
+            else
+              "${shifted[@]}" "$ui" --exact "${tests[@]}" --test-threads=1 --nocapture || failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+  # A failure on main (a push, the nightly run or a run by hand on main): opens the issue, or
+  # comments on it if it is open. A job GitHub cancelled at its time limit is reported too, and
+  # a person's cancellation is not, as in ci.yml (#3120).
+  report-failure:
+    needs: [whole-page]
+    if: >-
+      always() && (failure() || contains(needs.*.result, 'cancelled'))
+      && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py.
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+    concurrency: whole-page-failure-issue
+    steps:
+      - uses: actions/checkout@v7
+        if: always()
+        with:
+          sparse-checkout: scripts/ci_cancelled.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Open or update the whole-page clock check issue
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANCELLED_ONLY: >-
+            ${{ needs.whole-page.result != 'failure'
+            && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) }}
+        run: |
+          if ! cancelled=$(python3 scripts/ci_cancelled.py); then
+            if [[ "$CANCELLED_ONLY" == true ]]; then
+              echo "::error::Could not tell whether GitHub or a person cancelled a job of this run."
+              exit 1
+            fi
+            echo "::warning::Could not read this run's cancelled jobs: the issue names none."
+            cancelled=''
+          fi
+          if [[ "$CANCELLED_ONLY" == true && -z "$cancelled" ]]; then
+            echo "No job failed or ran past its time limit: a person cancelled it. Nothing to report."
+            exit 0
+          fi
+          title='Whole-page clock check is failing on main'
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          if [[ "$CANCELLED_ONLY" == true ]]; then
+            body="The whole-page clock check did not finish: [whole-page run]($run_url)"
+          else
+            body="The whole-page clock check failed: [whole-page run]($run_url)"
+          fi
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          body+=" It runs the web UI's whole-page tests at 00:30 and 12:00 UTC; its log has each time's tests."
+          if [[ -n "$cancelled" ]]; then
+            body+=$'\n\n'"$cancelled"
+          fi
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh label create P0 --repo "$GITHUB_REPOSITORY" --color B60205 --description 'Priority 0: fix it first: main failing, a release or the boss blocked' 2>/dev/null || true
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label P0 --body "$body"
+          fi
+
+  # Closes report-failure's issue once the tests pass on main again. Only a pass on main's
+  # current head closes it: runs on consecutive commits finish out of order (#2779).
+  close-failure-issue:
+    needs: whole-page
+    if: >-
+      success() && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    # report-failure's group: the two never change the issue at once.
+    concurrency: whole-page-failure-issue
+    steps:
+      - name: Close the whole-page clock check issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='Whole-page clock check is failing on main'
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'first(.[] | select(.title == $title)) | .number')
+          if [[ -z "$issue" ]]; then
+            echo "No open issue titled '$title': nothing to close."
+            exit 0
+          fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) || head=''
+          if [[ -z "$head" ]]; then
+            echo "::warning::Could not read main's head commit: issue #$issue stays open."
+            exit 0
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            head_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$head"
+            body="The whole-page clock check passed on an older commit of main: [whole-page run]($run_url)"
+            body+=" on commit [${GITHUB_SHA:0:7}]($commit_url). Main is now at"
+            body+=" [${head:0:7}]($head_url), so this issue stays open until a run on it passes."
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+            exit 0
+          fi
+          body="The whole-page clock check passes on main again: [whole-page run]($run_url)"
+          body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed

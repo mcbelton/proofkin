@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFTS-TAB-3799",
+      "area": "stand-in",
+      "claim": "The Stand-in dialog's Drafts tab (issue #3799, ui/standin.js) lists what drafts may use, each with a switch: the owner's memory and the knowledge base, on at first, and each MCP tool by its server and each skill, off until turned on. A server that doesn't list its tools takes the names of those to turn on, and each then has its switch. Nothing is sent before Save changes, which sends only what changed and keeps the other tools and skills as they are. A search of the skills never hides one that is on. A refusal shows by its group, in the server's words, and keeps what was typed. A draft's Context… lists the sources that are on, each with a box that turns it off for that draft only, and why the draft goes without it, if so.",
+      "tests": [
+        "ui::the_standin_drafts_tab_turns_each_source_on_or_off_and_saves_it",
+        "ui::a_standin_drafts_context_lists_what_settings_allow"
+      ]
+    },
+    {
+      "id": "STANDIN-REMEMBER-BUTTON-3799",
+      "area": "stand-in",
+      "claim": "Beside each question of the stand-in's that has an answer, the reply offers Remember for later (issue #3799, ui/standin.js, tests/standin_reply.test.cjs, each case at a desktop width and at 390 px, every request stubbed). The owner picks a memory item or an FAQ entry of a topic, the message's own topic first, and labels, none ticked at first. Only Save saves it: Cancel and Escape save nothing. An answer just typed is kept with the message first; when that fails, nothing is remembered and the panel says why. A refusal shows by its field and keeps the picks. Once saved, the page says where the answer went, until the answer changes. A message already done offers it in the reading pane, where a refresh keeps an open panel.",
+      "tests": [
+        "ui::an_answered_standin_question_is_remembered_with_its_labels_only_on_save",
+        "ui::an_answered_standin_question_goes_to_a_topics_faq_and_a_refusal_keeps_the_picks",
+        "ui::an_unsaved_standin_answer_is_not_remembered",
+        "ui::a_done_standin_message_still_offers_remember_for_later"
+      ]
+    }
+  ]
+}

@@ -3,12 +3,17 @@
     {
       "id": "PR-CI-RETRY-ROUNDS-USED-UP-1680",
       "area": "plans",
-      "claim": "Once a pull request step's rounds are used up, failed checks on its head wait for a person, whatever made the head, a review round included. The card says so, with how its rounds were used, which check failed on which head, and that Try another round starts one more CI fix; it doesn't only say it waits for failed checks to be fixed. Retry (POST /api/pr/retry) then starts one CI fix on that head. Once that fix failed, the card says a person must push a fix after the CI fix Try another round started, and no longer offers Try another round, and another Retry on the same head starts no other CI fix. A Retry-started CI fix whose every try stopped for the machine or GitHub's connection doesn't use the head's Retry. Steps with rounds left wait for a person to fix CI as before, and each Retry starts another CI fix.",
+      "claim": "A pull request has three automatic review rounds and two independent CI fixes. Each head pushed by a review round gets its own automatic CI fix outside those budgets, even after restart. The card reports both budgets and extras and offers Try another round for reviews or CI only once both budgets are spent and automatic work has stopped (#3614). For failed checks it names the check and head. Retry (POST /api/pr/retry) then starts one CI fix on that head. If that fails, the card asks a person to push a fix and another Retry starts no other CI fix. A Retry-started CI fix whose every try stopped for the machine or GitHub's connection doesn't use the head's Retry.",
       "tests": [
+        "lib::pulls::reviews::a_review_heads_ci_fix_is_extra_and_is_remembered_once_after_restart",
+        "pull_reviews::the_third_review_push_gets_its_own_ci_fix_even_after_both_ci_fixes_and_a_restart",
+        "pull_reviews::try_another_round_is_offered_only_after_both_budgets_are_used",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when",
+        "ui::step_cards_offer_the_right_retry_or_link_to_the_resumed_run",
         "lib::pulls::reviews::once_the_rounds_are_used_up_retry_starts_one_ci_fix_on_any_head",
         "lib::pulls::reviews::a_ci_fix_retry_started_whose_tries_all_stopped_leaves_the_head_its_retry",
         "pull_reviews::without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why",
-        "pull_reviews::retry_on_a_head_a_review_round_made_starts_a_ci_fix_once_the_rounds_are_used_up",
+        "pull_reviews::retry_on_a_failed_head_starts_a_ci_fix_once_both_budgets_are_used_up",
         "pull_reviews::a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other"
       ]
     }

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use super::channels::Thread;
 use super::confidence::{Applied, Confidence};
+use super::drafting::{Kind, same_question};
 use super::drafts::Draft;
 use super::listening::{Listed, OffSubject};
 use super::practice::{Graded, Practice};
@@ -251,10 +252,11 @@ pub struct Entry {
     /// any other entry, and in entries logged before the log kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<Held>,
-    /// For a question waiting in the queue, the questions the stand-in's draft asked the owner
-    /// about it, oldest first, each with the owner's answer once given (see
-    /// [`super::drafting`]); kept across drafts until the question is answered or done, then
-    /// dropped (see [`keep_asked`]).
+    /// The questions the stand-in's drafts asked the owner about it while it waited in the
+    /// queue, oldest first, each with the owner's answer once given (see
+    /// [`super::drafting`]); kept across drafts. Once the question is answered or done, those
+    /// still open are dropped, and those answered stay as long as the entry, so the owner can
+    /// still choose to remember them (see [`super::remembering`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked_owner: Vec<AskedOwner>,
 }
@@ -272,6 +274,33 @@ pub struct AskedOwner {
     /// The owner's answer, their own words; none while the question is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// The kind of response the draft that asked it suggested; none for a question the owner
+    /// gave, and in entries logged before the log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// Why that kind, on one line, as the draft gave it; none as for `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Where the owner chose to remember this answer (see [`super::remembering`]); none until
+    /// they do, and again once they change the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<Remembered>,
+}
+
+/// When and where the owner chose to remember their answer to a question a draft asked them:
+/// as a memory item, or as an FAQ entry of a topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remembered {
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// The sensitivity labels the owner picked; empty when they picked none.
+    pub labels: Vec<String>,
+    /// The memory item's ID (see [`super::remembering::Item`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// The topic whose knowledge got the FAQ entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Saved>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -567,7 +596,7 @@ impl Entry {
 }
 
 /// `text` with its secrets redacted (see [`crate::redact::redact`]).
-fn redacted(text: &str) -> String {
+pub(super) fn redacted(text: &str) -> String {
     redact(text).0
 }
 
@@ -933,22 +962,40 @@ pub(super) fn add_model_use(profile: &Profile, id: &str, used: &ModelUse) -> Res
     })
 }
 
-/// Keeps `asked`, the questions a draft asked the owner about the question `id` in
+/// Keeps what `keep` makes of the questions drafts asked the owner about the question `id` in
 /// `profile`'s queue and the owner's answers (see [`Entry::asked_owner`]), with secrets
-/// redacted, in place of those it had; nothing for a question already done, whose questions
-/// are dropped. Returns the entry as changed.
-pub(super) fn keep_asked(profile: &Profile, id: &str, asked: &[AskedOwner]) -> Result<Entry> {
+/// redacted: `keep` gets the entry as it is now, read holding the log's lock, so an answer
+/// another request saved meanwhile isn't lost. An answer the entry had already, unchanged,
+/// keeps where the owner remembered it, even if they chose that while the draft was made. A
+/// question already done keeps only the answered ones (see [`change`]). Returns the entry as
+/// changed.
+pub(super) fn keep_asked(
+    profile: &Profile,
+    id: &str,
+    keep: impl FnOnce(&Entry) -> Vec<AskedOwner>,
+) -> Result<Entry> {
     change(profile, id, |entry| {
-        if entry.done.is_none() {
-            entry.asked_owner = asked
-                .iter()
-                .map(|asked| AskedOwner {
-                    question: redacted(&asked.question),
+        let kept = keep(entry);
+        let had = std::mem::take(&mut entry.asked_owner);
+        entry.asked_owner = kept
+            .into_iter()
+            .map(|asked| {
+                let question = redacted(&asked.question);
+                let answer = asked.answer.as_deref().map(redacted);
+                let remembered = had
+                    .iter()
+                    .find(|had| same_question(&had.question, &question) && had.answer == answer)
+                    .and_then(|had| had.remembered.clone());
+                AskedOwner {
+                    question,
                     from: redacted(&asked.from),
-                    answer: asked.answer.as_deref().map(redacted),
-                })
-                .collect();
-        }
+                    answer,
+                    kind: asked.kind,
+                    why: asked.why.as_deref().map(redacted),
+                    remembered,
+                }
+            })
+            .collect();
         Ok(())
     })
 }
@@ -1033,8 +1080,9 @@ pub(super) fn all(profile: &Profile) -> Result<Vec<Entry>> {
 
 /// Changes the entry `id` (trimmed) in `profile`'s stand-in log with `edit`, holding the log's
 /// lock; an entry it leaves done (answered or marked done) drops the questions its drafts
-/// asked the owner. Returns it as changed; when `edit` fails, nothing is saved.
-fn change(
+/// asked the owner that they didn't answer. Returns it as changed; when `edit` fails, nothing
+/// is saved.
+pub(super) fn change(
     profile: &Profile,
     id: &str,
     edit: impl FnOnce(&mut Entry) -> Result<()>,
@@ -1053,7 +1101,7 @@ fn change(
         .ok_or_else(missing)?;
     edit(entry)?;
     if entry.done.is_some() {
-        entry.asked_owner.clear();
+        entry.asked_owner.retain(|asked| asked.answer.is_some());
     }
     let entry = entry.clone();
     write(&path, &entries)?;
@@ -1265,7 +1313,16 @@ pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> Result<usize> 
 /// [`prune`] now, with the retention period `profile`'s stand-in configuration sets.
 pub fn prune_now(profile: &Profile) -> Result<usize> {
     let standin = StandIn::load(&profile.standin_path())?;
-    prune(profile, crate::runs::unix_now(), standin.retention_secs())
+    prune(profile, retention_now(), standin.retention_secs())
+}
+
+/// Both the stand-in log and Inbox are pruned before the fixture's UI opens.
+pub(crate) fn retention_now() -> u64 {
+    #[cfg(feature = "test-peers")]
+    if let Some(ms) = crate::test_peers::FIXTURE_MS.get() {
+        return ms / 1000;
+    }
+    crate::runs::unix_now()
 }
 
 /// Prunes `profile`'s stand-in log now and then once a day, for as long as the agent runs

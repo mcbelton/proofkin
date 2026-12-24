@@ -3,7 +3,8 @@
 //! turn, the machine's load while the attempt ran, and its checks' build and run times.
 //!
 //! Only kinds, durations, counts and load numbers are kept: never a command's arguments or
-//! output, a file's path or anything a tool returned.
+//! output, a file's path or anything a tool returned. A caller that must name the MCP tools its
+//! run called asks for them apart (see [`super::mcp_calls`]); an attempt's timing never has them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::mcp_calls::McpCalls;
 use crate::evidence::CheckResult;
 
 /// The most tool calls and model turns an attempt lists one by one; its totals count them all.
@@ -471,6 +473,8 @@ struct Recording {
     slept: Vec<(Instant, Instant)>,
     /// Where its turn's MCP tool calls are counted as they run, for the asker (#2757).
     tools: Option<crate::tool_progress::ToolTally>,
+    /// Where its run's MCP tool calls are named, when its caller asked (#3799).
+    named: Option<McpCalls>,
 }
 
 impl Recording {
@@ -654,10 +658,18 @@ impl TimingRecorder {
         self.with(|r| r.tools = Some(tally));
     }
 
+    /// Names the MCP tools its run calls in `calls` too, whatever its provider.
+    pub fn name_calls(&self, calls: McpCalls) {
+        self.with(|r| r.named = Some(calls));
+    }
+
     /// Notes a Copilot session event of type `kind` with `data`, seen at `now`.
     pub fn note_copilot_event(&self, kind: &str, data: &Value, now: Instant) {
         if let Some(tally) = self.with(|r| r.tools.clone()) {
             tally.note_copilot_event(kind, data);
+        }
+        if let Some(calls) = self.with(|r| r.named.clone()) {
+            calls.note_copilot_event(kind, data);
         }
         match kind {
             "tool.execution_start" => {
@@ -724,10 +736,12 @@ impl TimingRecorder {
     }
 
     /// Records what the Node bridge says its run, started at `started`, spent (`{"calls":
-    /// [{kind, command, at, ms}], "turns": [{at, ms, first_token_ms, retries,
-    /// rate_limit_wait_ms}]}`, `at` in ms since the run started), read leniently: an entry it
-    /// can't read is left out. A shell call's `command` (its first words) is classed here and
-    /// not kept. Where an entry says when it started, the time the machine slept is left out.
+    /// [{kind, command, server, tool, failed, at, ms}], "turns": [{at, ms, first_token_ms,
+    /// retries, rate_limit_wait_ms}]}`, `at` in ms since the run started), read leniently: an
+    /// entry it can't read is left out. A shell call's `command` (its first words) is classed
+    /// here and not kept, and an MCP call's `server` and `tool` go only to
+    /// [`TimingRecorder::name_calls`]. Where an entry says when it started, the time the machine
+    /// slept is left out.
     pub fn bridge_report(&self, report: &Value, started: Instant) {
         let list = |key: &str| report[key].as_array().cloned().unwrap_or_default();
         let awake = |entry: &Value, ms: u64| match entry["at"].as_u64() {
@@ -737,7 +751,11 @@ impl TimingRecorder {
             }
             None => ms,
         };
+        let named = self.with(|r| r.named.clone());
         for entry in list("calls") {
+            if let Some(calls) = &named {
+                calls.note_bridge_call(&entry);
+            }
             let command = entry["command"].as_str().map(shell_class);
             if let Ok(call) = serde_json::from_value::<ToolCall>(entry.clone()) {
                 let class = match call.kind {

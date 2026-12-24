@@ -1,6 +1,15 @@
 {
   "claims": [
     {
+      "id": "UI-WHOLE-PAGE-CLOCK",
+      "area": "web ui",
+      "claim": "The whole-page tests give the agent, fixture and page the same fixed time (#3612). The test UI clock fixes task start and finish times in /api/state to that Unix millisecond value. It requires a test fixture and both listeners on loopback.",
+      "tests": [
+        "lib::ui::clock::the_test_clock_requires_both_listeners_on_loopback_and_a_valid_time",
+        "ui::the_whole_page_agents_task_times_follow_the_fixture_clock"
+      ]
+    },
+    {
       "id": "UI-LOAD-BUDGET",
       "area": "web ui",
       "claim": "The web UI's first view keeps its load budget on a busy boss at today's volume and at ten times it, with 56 and 500 finished tasks with outputs respectively (#3505). The whole page, loaded against a real agent, sends at most 15 requests whose answers weigh at most 300,000 uncompressed bytes, each answered, no endpoint read twice even with different queries, and no error shown. A boss just started answers the GETs that view sent, one after another, within 1.5 s in all, in a release build of those tests alone, as CI's latency job runs them (with PROOFKIN_STRICT_LOAD_BUDGET), and within 10 s in the suite's run, which prints the time it measured. The Inbox's page reads its first 50 requests as row summaries only as it opens (#3523), a request whole only as its row opens, and the GitHub card's Inbox settings only once Settings shows it; Get started, on an agent still working its steps out, reads them again when the agent's start event says they are ready, not every 300 ms.",

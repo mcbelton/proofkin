@@ -1,7 +1,8 @@
 // A step's chip says its status from the one set, and beside it what it waits for (#764,
 // #2620); the pull request card also
 // says when the wait started and shows its last round's report (#713), and lists the review
-// threads its rounds leave for a person (#1213).
+// threads its rounds leave for a person (#1213), both round budgets (#3614) and known
+// flakes that got a free re-run (#3617).
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -76,15 +77,18 @@ function waitingStep(t, key, text, title) {
 }
 
 // A CI fix's model at work: Running, its round and failed check named, and what the model does.
+const budgets = "review rounds 3 of 3, CI fixes 2 of 2";
+const extra = `${budgets}, and 1 for a review round's head`;
 const fixing = card(step({
   phase: "running", activity,
-  text: "CI fix 2 of 2 · attempt 1 of 2: the model is fixing failed check `test`",
+  text: `CI fix (${extra}) · attempt 1 of 2: the model is fixing failed check \`test\``,
 }));
 assert.equal(badge(fixing).className, "status running");
 assert.match(badge(fixing).textContent, /Running$/);
 assert.equal(badge(fixing).attrs.title, undefined);
 assert.equal(byClass(fixing, "task-progress").textContent,
-  "CI fix 2 of 2 · attempt 1 of 2 · fixing `test`");
+  `CI fix (${extra}) · attempt 1 of 2 · fixing \`test\``);
+assert.equal(byClass(fixing, "round-budgets").textContent, extra);
 assert.equal(byClass(fixing, "task-activity").textContent, "1 file changed (2 edits) · active 4\u00a0s ago");
 
 // After its push, the step waits for GitHub's checks on that commit: Waiting, since when, and
@@ -107,6 +111,27 @@ assert.equal(round.tag, "details");
 assert.equal(round.attrs.open, undefined, "the report starts folded");
 assert.equal(round.children[0].textContent, "Last maintenance round");
 assert.equal(find(round, (n) => n.tag === "markdown").textContent, report);
+
+// A re-run is not a maintenance round, so it leaves the last one's report. Its sources show
+// once while the progress line says them, and remain visible when the step moves on.
+const partial = "review rounds 3 of 3, CI fixes 0 of 2";
+const rerun = "re-ran `test`: it failed only on a known flake: `ui::opens` (#42); "
+  + "re-ran `windows`: it failed only on known flakes: `agents::reconnects` (.proofkin/plan-conventions.md), `ui::opens` (#42)";
+const rerunning = card(step({
+  phase: "pull_request", waiting: "github", text: `pull request #711: ${rerun}; ${partial} (${url})`,
+}, { rerun, last_round: report }));
+assert.equal(byClass(rerunning, "round-budgets").textContent, partial);
+assert.equal(find(rerunning, (n) => n.tag === "a").textContent, url);
+const afterRerun = card(step({
+  phase: "pull_request", waiting: "merge", text: `pull request #711: ready to merge; ${partial} (${url})`,
+}, { rerun, last_round: report }));
+for (const task of [rerunning, afterRerun]) {
+  assert.equal(find(byClass(task, "task-round"), (n) => n.tag === "markdown").textContent, report);
+  assert.equal(task.textContent.split("re-ran `test`").length, 2);
+  assert.ok(task.textContent.includes("re-ran `test` once without using a CI fix: it failed only on a known flake: `ui::opens` (#42)"));
+  assert.ok(task.textContent.includes("re-ran `windows` once without using a CI fix: it failed only on known flakes: "
+    + "`agents::reconnects` (.proofkin/plan-conventions.md), `ui::opens` (#42)"));
+}
 
 // Ready: whoever merges it, the step waits for the merge.
 const ready = waitingStep(

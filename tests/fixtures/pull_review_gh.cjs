@@ -443,11 +443,12 @@ if (args.at(-1) === "repos/acme/app/pulls/7/copilot-code-review") {
   fs.writeSync(1, `HTTP/2.0 ${code}${String.fromCharCode(10)}`);
   process.exit(code >= 400 ? 1 : 0);
 }
-if (args.includes("repos/acme/app/issues?labels=P0&state=open&per_page=100")) {
+const flakyIssues = args.includes("repos/acme/app/issues?labels=flaky&state=open&per_page=100");
+if (flakyIssues || args.includes("repos/acme/app/issues?labels=P0&state=open&per_page=100")) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   assert.equal(process.env.GH_TOKEN, "fake-token");
-  record({ op: "OpenP0", variables: {} });
-  console.log(JSON.stringify(state.p0 ?? []));
+  record({ op: flakyIssues ? "OpenFlaky" : "OpenP0", variables: {} });
+  console.log(JSON.stringify((flakyIssues ? state.flaky : state.p0) ?? []));
   process.exit(0);
 }
 // The labels a pull request step adds to the pull request it opened (#1646), with the account
@@ -732,13 +733,23 @@ if (runsMatch) {
     assert.equal(head(), state.checkHead);
     if (runsMatch[3]) {
       assert.equal(method, "POST");
+      // Someone else re-ran it first: GitHub refuses the first `rerunRefusals` tries (#3617).
+      const refused = prior.filter((call) => call.op === "RerunRefused").length;
+      if (refused < (state.rerunRefusals ?? 0)) {
+        record({ op: "RerunRefused", variables: { id: 42 } });
+        fs.writeSync(2, "gh: This workflow is already running (HTTP 403)");
+        process.exit(1);
+      }
       record({ op: "RerunFailedJobs", variables: { id: 42, head: head() } });
       console.log("{}");
     } else {
       // The step's agent also reads it for its workflow's timeout while it goes on (#2968).
+      // `runStatus` is its status and `runAttempt` its attempt, if someone else re-ran it.
       assert.equal(method, "GET");
-      record({ op: "RunAttempt", variables: { id: 42, attempt: reruns + 1 } });
-      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed",
+      const attempt = state.runAttempt ?? reruns + 1;
+      record({ op: "RunAttempt", variables: { id: 42, attempt } });
+      console.log(JSON.stringify({ id: 42, run_attempt: attempt,
+        status: state.runStatus ?? "completed",
         path: ".github/workflows/ci.yml", head_sha: head() }));
     }
     process.exit(0);

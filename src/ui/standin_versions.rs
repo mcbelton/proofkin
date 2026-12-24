@@ -52,7 +52,7 @@ use serde_json::{Value, json};
 
 use super::pages::Page;
 use super::standin::{digest_of, entry_of, queue_of, refused, suggested_of, summarize_digest};
-use super::standin_pages::{Filters, List, summary};
+use super::standin_pages::{Filters, List, open_questions, summary};
 use super::versioned::{Change, Collection, Reading};
 use super::{ApiError, AppState, Shared, internal};
 use crate::profile::Profile;
@@ -82,11 +82,11 @@ pub(super) struct Versions {
 impl Versions {
     /// The three collections, each keeping in folder `dir` the version its next start begins
     /// at (see [`Collection::kept_in`]).
-    pub fn kept_in(dir: &Path) -> Self {
+    pub fn kept_in(dir: &Path, now: u64) -> Self {
         Self {
-            log: Tracked::new(Collection::kept_in(LOG, dir)),
-            queue: Tracked::new(Collection::kept_in(QUEUE, dir)),
-            digest: Tracked::new(Collection::kept_in(DIGEST, dir)),
+            log: Tracked::new(Collection::kept_in(LOG, dir, now)),
+            queue: Tracked::new(Collection::kept_in(QUEUE, dir, now)),
+            digest: Tracked::new(Collection::kept_in(DIGEST, dir, now)),
         }
     }
 }
@@ -269,7 +269,7 @@ pub(super) fn log(
     since: Option<u64>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || log_now(profile);
+    let read = || log_now(profile, s.clock.secs());
     answer(
         s,
         &s.standin_versions.log,
@@ -298,7 +298,7 @@ pub(super) fn log_page(
     (page, filters): (&Page, &Filters),
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || log_now(profile);
+    let read = || log_now(profile, s.clock.secs());
     answer(
         s,
         &s.standin_versions.log,
@@ -317,7 +317,8 @@ pub(super) fn log_page(
 
 /// `GET /api/standin/queue` paged: the page `page` of the list `filters` name, the waiting
 /// messages or the suggested reactions, as row summaries, or its changes since `since` (see
-/// [`super::standin_pages`]).
+/// [`super::standin_pages`]). The waiting messages' says how many of them, whatever the page's
+/// filters and search, have questions for the owner still open (`with_questions`).
 pub(super) fn queue_page(
     s: &Shared,
     profile: &Profile,
@@ -325,7 +326,7 @@ pub(super) fn queue_page(
     (page, filters): (&Page, &Filters),
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || queue_now(profile);
+    let read = || queue_now(profile, s.clock.secs());
     let reactions = filters.list == List::Reactions;
     answer(
         s,
@@ -335,10 +336,15 @@ pub(super) fn queue_page(
         headers,
         read,
         |reading, now| {
-            let items = now
+            let items: Vec<_> = now
                 .items
                 .into_iter()
-                .filter(|(id, _)| id.starts_with(REACTION) == reactions);
+                .filter(|(id, _)| id.starts_with(REACTION) == reactions)
+                .collect();
+            let asking = items
+                .iter()
+                .filter(|(_, entry)| open_questions(entry) > 0)
+                .count();
             let kept = filters.kept(page, items);
             let mut body = page.body(reading, kept, |entry| summary(&entry));
             // A delta's: the first page whole, when more changed than a page holds, has none.
@@ -346,6 +352,9 @@ pub(super) fn queue_page(
                 body["removed"] = json!(own_removed(&body["removed"], reactions));
             }
             body["list"] = json!(if reactions { "reactions" } else { "waiting" });
+            if !reactions {
+                body["with_questions"] = json!(asking);
+            }
             body
         },
     )
@@ -375,7 +384,7 @@ pub(super) fn queue(
     since: Option<u64>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = || queue_now(profile);
+    let read = || queue_now(profile, s.clock.secs());
     answer(
         s,
         &s.standin_versions.queue,
@@ -429,7 +438,7 @@ pub(super) fn digest(
             }
         },
         headers,
-        || digest_now(profile, summary),
+        || digest_now(profile, summary, s.clock.secs()),
         |reading, now| {
             let mut body = reading.body(now.items);
             if since.is_none()
@@ -446,9 +455,8 @@ pub(super) fn digest(
 
 /// The log's entries now, newest first, with its retention period and how long a taken
 /// message waits.
-fn log_now(profile: &Profile) -> Result<Snapshot, ApiError> {
+fn log_now(profile: &Profile, now: u64) -> Result<Snapshot, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
-    let now = crate::runs::unix_now();
     let mut entries = log::entries(profile, now, standin.retention_secs(), None)
         .map_err(|e| internal(format!("{e:#}")))?;
     entries.reverse();
@@ -467,8 +475,7 @@ fn log_now(profile: &Profile) -> Result<Snapshot, ApiError> {
 }
 
 /// The messages waiting for the owner now, then the suggested reactions that wait.
-fn queue_now(profile: &Profile) -> Result<Snapshot, ApiError> {
-    let now = crate::runs::unix_now();
+fn queue_now(profile: &Profile, now: u64) -> Result<Snapshot, ApiError> {
     let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
     let mut items: Vec<(String, Value)> = queue_of(profile, now)?
         .into_iter()
@@ -484,8 +491,8 @@ fn queue_now(profile: &Profile) -> Result<Snapshot, ApiError> {
 
 /// The digest now. Both shapes track the details: a changed answer can leave every count
 /// unchanged. The end moving on while the owner is away is no change, nor is `shown`.
-fn digest_now(profile: &Profile, summary: bool) -> Result<Snapshot, ApiError> {
-    let mut digest = digest_of(profile, None, summary)?;
+fn digest_now(profile: &Profile, summary: bool, now: u64) -> Result<Snapshot, ApiError> {
+    let mut digest = digest_of(profile, None, summary, now as i64)?;
     let shown = digest.as_object_mut().and_then(|d| d.remove("shown"));
     let to = (digest["period"] == "away").then(|| digest["digest"]["to"].take());
     let version_key = key(&digest);
@@ -506,7 +513,7 @@ fn digest_now(profile: &Profile, summary: bool) -> Result<Snapshot, ApiError> {
 }
 
 /// Reads a collection as it is now.
-type Read = fn(&Profile) -> Result<Snapshot, ApiError>;
+type Read = fn(&Profile, u64) -> Result<Snapshot, ApiError>;
 
 /// Reads the three collections again, sending the events of what changed. Says what failed.
 fn refresh(s: &Shared) -> Result<(), String> {
@@ -515,11 +522,13 @@ fn refresh(s: &Shared) -> Result<(), String> {
     let reads: [(&Tracked, Read); 3] = [
         (&versions.log, log_now),
         (&versions.queue, queue_now),
-        (&versions.digest, |profile| digest_now(profile, true)),
+        (&versions.digest, |profile, now| {
+            digest_now(profile, true, now)
+        }),
     ];
     let mut failed = Vec::new();
     for (tracked, read) in reads {
-        match tracked.read(None, || read(&profile)) {
+        match tracked.read(None, || read(&profile, s.clock.secs())) {
             Ok((_, _, Some(event))) => s.send(event),
             Ok(_) => {}
             Err((_, error)) => failed.push(format!(
@@ -1034,6 +1043,72 @@ mod tests {
             log_list(State(s.clone()), Query(query), headers).await
         };
         Ok(read(Ok(res?)).await)
+    }
+
+    /// #3801: a waiting message's row says how many of its questions for the owner are open,
+    /// `questions=open` keeps only the messages with some, and every page of the waiting
+    /// messages says how many messages have some, whatever it keeps. Once the last is
+    /// answered, a page of those with open questions drops the message.
+    #[tokio::test]
+    async fn the_queue_counts_open_questions_and_keeps_only_the_messages_that_have_them() {
+        use crate::standin::drafting::{Answering, save_answers};
+        let f = fixture().await;
+        let s = f.server.shared.clone();
+        let megan = taken(&f.profile, "megan");
+        let adele = taken(&f.profile, "adele");
+        let save = |question: &str, answer: &str| {
+            let given = [Answering {
+                question: question.to_owned(),
+                answer: answer.to_owned(),
+            }];
+            save_answers(&f.profile, &megan, &given, crate::runs::unix_now()).unwrap();
+        };
+        for question in ["Which day?", "Did you move it?"] {
+            save(question, "yes");
+            save(question, "");
+        }
+
+        let open = [("limit", "10"), ("questions", "open")];
+        let (_, _, _, page) = get_page(&s, true, &[("limit", "10")], HeaderMap::new())
+            .await
+            .unwrap();
+        let open_of = |id: &str| {
+            let rows = page["items"].as_array().unwrap();
+            rows.iter().find(|row| row["id"] == id).unwrap()["open_questions"].clone()
+        };
+        assert_eq!((open_of(&megan), open_of(&adele)), (json!(2), json!(0)));
+        assert_eq!(page["with_questions"], 1);
+        let (_, _, _, page) = get_page(&s, true, &open, HeaderMap::new()).await.unwrap();
+        assert_eq!(ids(&page["items"]), [megan.as_str()]);
+        assert_eq!(
+            (&page["total"], &page["with_questions"]),
+            (&json!(1), &json!(1))
+        );
+        let (_, _, _, others) = get_page(&s, true, &[("q", "adele")], HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(ids(&others["items"]), [adele.as_str()]);
+        assert_eq!(others["with_questions"], 1, "whatever the page keeps");
+
+        save("Which day?", "Thursday");
+        save("Did you move it?", "yes");
+        let since = page["version"].to_string();
+        let changes = [open[0], open[1], ("since", since.as_str())];
+        let (_, _, _, delta) = get_page(&s, true, &changes, HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(delta["removed"], json!([megan]), "{delta}");
+        assert_eq!(
+            (&delta["total"], &delta["with_questions"]),
+            (&json!(0), &json!(0))
+        );
+
+        let refused = get_page(&s, true, &[("questions", "all")], HeaderMap::new()).await;
+        let (status, body) = refused.unwrap_err();
+        assert_eq!(
+            (status, &body.0["field"]),
+            (StatusCode::BAD_REQUEST, &json!("questions"))
+        );
     }
 
     /// #3182: with `limit`, the stand-in's log and its queue answer pages of row summaries,

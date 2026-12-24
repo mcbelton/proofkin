@@ -766,6 +766,12 @@ impl Tracker {
                         .collect()
                 })
                 .unwrap_or_default(),
+            has_open_pull: v
+                .pointer("/closedByPullRequestsReferences/nodes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|pr| pr["state"] == "OPEN"),
             labels: labels_of(v),
             children: Vec::new(),
             more_children: 0,
@@ -777,7 +783,7 @@ impl Tracker {
     }
 }
 
-const ITEM_ISSUE: &str = "id number title url state createdAt updatedAt body repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } } labels(first: 20) { nodes { name } }";
+const ITEM_ISSUE: &str = "id number title url state createdAt updatedAt body repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number state } } labels(first: 20) { nodes { name } }";
 
 /// The fields [`Tracker::items`] reads of an issue: with GitHub's blocked-by relationship
 /// (`blocked_by`), or without it where GitHub has none.
@@ -1217,6 +1223,9 @@ pub struct Item {
     pub sub_issues: Option<(u64, u64)>,
     /// Pull requests that close it.
     pub pull_requests: Vec<u64>,
+    /// An open pull request closes this issue, even if another boss opened it.
+    #[serde(skip)]
+    pub has_open_pull: bool,
     /// Its labels (an issue's), so a plan for it can take its kind.
     pub labels: Vec<String>,
     /// An issue's sub-issues, as many levels down as it was read with ([`TREE_DEPTH`]).

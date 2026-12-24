@@ -113,11 +113,11 @@ fn hash_of(value: &impl Hash) -> u64 {
 impl InboxChanges {
     /// The Inbox's version, kept in folder `dir` for its next start, if given (see
     /// [`Collection::kept_in`]).
-    pub fn new(dir: Option<&Path>) -> Self {
+    pub fn new(dir: Option<&Path>, now: u64) -> Self {
         Self {
             collection: dir.map_or_else(
-                || Collection::new(NAME),
-                |dir| Collection::kept_in(NAME, dir),
+                || Collection::at(NAME, now),
+                |dir| Collection::kept_in(NAME, dir, now),
             ),
             turns: AtomicU64::new(0),
             synced: Mutex::default(),
@@ -319,7 +319,7 @@ fn look(s: &AppState, seen: Option<Stamps>, due: bool) -> (Stamps, Option<Result
     let ended = s
         .inbox_changes
         .snooze_ends()
-        .is_some_and(|end| crate::runs::unix_now() >= end);
+        .is_some_and(|end| s.clock.secs() >= end);
     if !due && !ended && seen.as_ref() == Some(&now) {
         return (now, None);
     }
@@ -348,7 +348,7 @@ mod tests {
     /// answers from the newer one and records nothing, so the version never goes back.
     #[test]
     fn each_read_records_the_requests_that_changed_since_the_last_one() {
-        let inbox = InboxChanges::new(None);
+        let inbox = InboxChanges::new(None, 100);
         let first = inbox.sync(
             inbox.turn(),
             listing(&[("a", "hi"), ("b", "yo")], "x"),

@@ -1,7 +1,8 @@
 # Fix main first
 
 When main fails, the repository's workflows open an issue labeled `P0` (#1877): "CI is failing
-on main", "Windows CI is failing on main", "UX check is failing on main". They comment on it
+on main", "Windows CI is failing on main", "UX check is failing on main", "Whole-page clock
+check is failing on main". They comment on it
 when main fails again, and close it once main passes. A job GitHub cancelled on main because it
 ran past its time limit counts as a failure there: its line in the issue says it was
 `cancelled after running past its time limit` in the run's attempt it names, followed by
@@ -228,6 +229,19 @@ still open once that plan has ended, it gets a plan of its own.
 
 If a draft or a start fails (no model signed in, a plan that doesn't check out), the feed says
 why once, and the boss tries again 30 minutes later.
+
+## Known flakes in pull request steps
+
+For [pull request steps](pull-request-steps.md#known-flakes) (#3617), the folder's agent
+reads the *Failing tests* lists on open `flaky` issues, even if another agent took them.
+The issue must name a run in this repository and come from a bot or someone who can push.
+Closing the issue removes that source, and so does a pull request that closes it: its own
+failures of that test get a CI fix. The repository's
+[plan conventions](plan-conventions.md#known-flaky-tests) can name more tests with `flaky:`.
+
+If known flakes explain every failure, the step re-runs the workflow's failed jobs once
+before a CI fix, without spending a round, even once the CI fixes are used up. A mixed failure or a failed re-run goes through
+the usual CI fix, whose prompt names the known flakes to leave alone.
 
 ## What pull requests leave to main
 

@@ -825,6 +825,23 @@ async function routesCases() {
   assert.deepEqual(plain(S.settingsRoute("#settings/github")), { open: true, section: "github" });
   assert.deepEqual(plain(S.settingsRoute("#settings/nothing-here")), { open: true, section: "agent" }, "an unknown section opens the first");
   assert.deepEqual(plain(S.settingsRoute("#t=abc")), { open: false, section: null }, "a sign-in link isn't a setting");
+
+  // The stand-in's address may name the message it shows (#3801): its section opens, the
+  // message follows, and moving between messages leaves focus where it is.
+  assert.deepEqual(plain(S.settingsRoute("#settings/standin/message/a1")), { open: true, section: "standin" });
+  assert.deepEqual(plain(S.settingsRoute("#settings/github/message/a1")), { open: false, section: null });
+  const followed = [];
+  const standinFollow = sandbox.standinFollow;
+  sandbox.standinFollow = (hash) => followed.push(hash);
+  go("#settings/github");
+  go("#settings/standin/message/a1");
+  assert.ok(!$("#settings-standin").hidden && $("#settings-github").hidden);
+  assert.equal(document.activeElement, $("#settings-standin-h"));
+  $("#standin-messages-search").focus();
+  go("#settings/standin");
+  assert.equal(document.activeElement, $("#standin-messages-search"));
+  assert.deepEqual(followed, ["#settings/github", "#settings/standin/message/a1", "#settings/standin"]);
+  sandbox.standinFollow = standinFollow;
   go("#settings/nothing-here");
   assert.ok(!$("#settings-agent").hidden);
 

@@ -21,6 +21,7 @@ use crate::github::{Repeat, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, Waiting};
+use crate::pulls::ci::{CiRerun, FlakeRerun, FlakeReruns, SavedFlakes};
 use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, RetryRound, RetryWait, Stop, WorkFailed, why_failed,
 };
@@ -56,6 +57,31 @@ async fn unless_paused<T>(
         biased;
         true = async { paused.wait_for(|paused| *paused).await.is_ok() } => Err(true),
         done = round => Ok(done),
+    }
+}
+
+/// A person's Retry of a CI fix, kept apart from an ask for another review round until the
+/// step's look gets to CI: one that ends before, as when a round is paused or GitHub can't be
+/// read, doesn't lose it.
+#[derive(Default)]
+struct CiRetry {
+    /// The head whose card last promised a CI fix, which reserves Retry for it. Open review
+    /// threads still have their own Address review comments action.
+    head: Option<String>,
+    /// The head it was asked for on.
+    asked: Option<String>,
+}
+
+impl CiRetry {
+    fn keep(&mut self, requested: &mut bool) {
+        if self.head.is_some() && std::mem::take(requested) {
+            self.asked.clone_from(&self.head);
+        }
+    }
+
+    /// Whether it was asked for on `head`. Once the head moved, nothing is.
+    fn take(&mut self, head: &str) -> bool {
+        self.asked.take().is_some_and(|asked| asked == head)
     }
 }
 
@@ -1220,6 +1246,7 @@ impl Inner {
         // A lessons repair round its owner asked for with Address now is also their ask for
         // another round (#3188), as Retry is: it starts again a CI fix that gave up on its head.
         let mut retry_requested = ask.lessons.as_ref().is_some_and(|lessons| lessons.asked);
+        let mut ci_retry = CiRetry::default();
         // Its owner asked it to address its review comments (#1388), until a review poll
         // takes the ask; and whether its card last offered that. A lessons repair round its
         // owner asked for with Address now asks so from the start (#3188).
@@ -1527,7 +1554,7 @@ impl Inner {
             }
             if unasked_push && rounds.loaded {
                 unasked_push = false;
-                if !rounds.exhausted() {
+                if !rounds.reviews_exhausted() {
                     copilot = self
                         .pull_copilot(pulls, id, task_id, share, opened, Some(&head), boss_copilot)
                         .await;
@@ -1542,6 +1569,7 @@ impl Inner {
             // Whether the review poll is what offers another round (#3188): its open threads
             // the rounds act on were each tried, and a round asked for tries them again.
             let mut review_retry = false;
+            ci_retry.keep(&mut retry_requested);
             // Whether a round ran in this look: what it read before is old by its end.
             let mut round_ran = false;
             // The boss's merge queue asks for the base merged in, though nothing conflicts.
@@ -1735,7 +1763,6 @@ impl Inner {
                 match polled {
                     Ok(ReviewPoll::NoChange) => {}
                     Ok(ReviewPoll::NeedsPerson) => {
-                        can_retry = true;
                         review_retry = true;
                     }
                     Ok(ReviewPoll::Pushed(commit)) => {
@@ -1761,9 +1788,11 @@ impl Inner {
                 last_wait.clear();
             }
             let ci_stalled = rounds.ci_needs_person(&head);
-            // A person's Retry starts a CI fix on a head that waits for one; once the rounds
-            // are used up, one on each head, whatever made it (#1680).
-            let ci_asked = ci_stalled && retry_requested && rounds.can_ask_ci(&head);
+            retry_requested |= ci_retry.take(&head);
+            // A lessons repair has its own Address now action and round limit.
+            let ci_asked = ci_stalled
+                && retry_requested
+                && (rounds.can_ask_ci(&head) || ask.lessons.is_some());
             // What failed checks wait for, when they wait for a person.
             let mut ci_needs_person: Option<String> = None;
             // While the head conflicts, resolving that comes first: CI runs again on the result.
@@ -1773,7 +1802,7 @@ impl Inner {
                 && now.checks_pending_or_failed
                 && (rounds.can_fix_ci(&head) || ci_stalled)
             {
-                // A job the step re-ran for GitHub's reasons runs again until GitHub reports its
+                // A job the step re-ran runs again until GitHub reports its
                 // re-run: the wait for checks names it, and a round fixes the other failed
                 // checks.
                 let rerun_pending = |check: &FailedCheck| {
@@ -1786,13 +1815,84 @@ impl Inner {
                     .await
                     .map(Option::unwrap_or_default);
                 match failed {
+                    Ok(failed) if failed.iter().all(rerun_pending) => ci_note.clear(),
                     // A particular failed check can need a person even while other checks run.
-                    Ok(failed) if !failed.is_empty() && ci_stalled && !ci_asked => {
+                    // Known flakes still get their one re-run, which takes no round (#3617).
+                    Ok(failed) if ci_stalled && !ci_asked => {
                         let names: Vec<String> =
                             failed.iter().map(|check| check.name.clone()).collect();
-                        ci_needs_person = Some(rounds.ci_person_wait(&head, &names));
+                        let queued: Vec<_> = failed
+                            .into_iter()
+                            .filter(|check| !rerun_pending(check))
+                            .collect();
+                        let reran = queued
+                            .iter()
+                            .any(|check| rounds.ci_rerun(&head, &check.name).is_some());
+                        let flakes = rounds.flakes.entry(head.clone()).or_default();
+                        if reran {
+                            flakes.judge(&queued);
+                        }
+                        let mut rerun = FlakeRerun::No;
+                        if !flakes.judged(&queued) {
+                            let work =
+                                self.rerun_known_flakes(pulls, id, share, closes, &queued, flakes);
+                            match unless_paused(&mut paused, work).await {
+                                Ok(Ok(found)) => {
+                                    ci_note.clear();
+                                    rerun = found;
+                                }
+                                Ok(Err(error)) => {
+                                    if Stop::of(&error).is_none() {
+                                        flakes.judge(&queued);
+                                    }
+                                    let note = crate::redact::redact(&format!(
+                                        "couldn't check {} for known flaky tests: {error:#}",
+                                        conflicts_named(&names)
+                                    ))
+                                    .0;
+                                    if ci_note != note {
+                                        last_wait.clear();
+                                    }
+                                    report(&mut ci_note, &note, Waiting::Github);
+                                }
+                                Err(began) => {
+                                    if began {
+                                        report(&mut last_wait, &paused_note(None), Waiting::Person);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let fix = rounds.ci_person_wait(&head, &names);
+                        ci_needs_person = Some(match rerun {
+                            FlakeRerun::No => fix,
+                            FlakeRerun::Person(why) if rounds.can_ask_ci(&head) => {
+                                format!("{why}; or {fix}")
+                            }
+                            FlakeRerun::Person(why) => why,
+                            FlakeRerun::Waiting(note) => {
+                                report(&mut last_wait, &note, Waiting::Github);
+                                continue;
+                            }
+                            FlakeRerun::Reran(jobs) => {
+                                asks.acted.store(true, Ordering::SeqCst);
+                                let note = self.ci_reran(
+                                    pulls,
+                                    id,
+                                    task_id,
+                                    share,
+                                    opened,
+                                    tip,
+                                    jobs,
+                                    &mut rounds,
+                                    &mut statuses,
+                                );
+                                pushed_round = Some((head.clone(), note.await));
+                                last_wait.clear();
+                                continue;
+                            }
+                        });
                     }
-                    Ok(failed) if failed.iter().all(rerun_pending) => ci_note.clear(),
                     Ok(failed) => {
                         // The checks its round is queued for, the one to look at first first.
                         let queued: Vec<_> = failed
@@ -1802,14 +1902,19 @@ impl Inner {
                         let names: Vec<String> =
                             queued.iter().map(|check| check.name.clone()).collect();
                         // Named before its retry record is borrowed from the rounds.
-                        let mut round = rounds.ci_round();
+                        let mut round = rounds.ci_round(&head);
                         let mut has_round = rounds.has_ci_round(&head);
                         let reruns = rounds.ci_reruns_on(&head);
-                        let retry = if ci_stalled {
-                            rounds.ask_ci(&head)
-                        } else {
-                            rounds.ci_retries.entry(head.clone()).or_default()
-                        };
+                        if ci_stalled {
+                            rounds.ask_ci(&head);
+                        }
+                        let rounds = &mut *rounds;
+                        let flakes = rounds.flakes.entry(head.clone()).or_default();
+                        if ci_stalled {
+                            flakes.asked();
+                        }
+                        let still_waits = flakes.waits_for(&queued);
+                        let retry = rounds.ci_retries.entry(head.clone()).or_default();
                         retry_requested = false;
                         if let Some(wait) = retry.waiting() {
                             report_retry(wait, &mut last_wait, &mut poll_after);
@@ -1839,6 +1944,7 @@ impl Inner {
                             has_round,
                             merger,
                             retry,
+                            flakes,
                             &mut statuses,
                         );
                         let fixed = match unless_paused(&mut paused, fixed).await {
@@ -1860,14 +1966,32 @@ impl Inner {
                         let fixing = match fixed {
                             CiRound::Fixed(pushed_now, fixing) => {
                                 pushed = pushed_now;
-                                fixing
+                                Some(fixing)
                             }
-                            CiRound::Reran(name, rerun) => {
+                            CiRound::Reran(jobs) => {
                                 asks.acted.store(true, Ordering::SeqCst);
-                                pushed_round = Some((head.clone(), rerun.note(&name)));
-                                rounds.record_ci_rerun(&head, &name, rerun);
+                                let note = self.ci_reran(
+                                    pulls,
+                                    id,
+                                    task_id,
+                                    share,
+                                    opened,
+                                    tip,
+                                    jobs,
+                                    rounds,
+                                    &mut statuses,
+                                );
+                                pushed_round = Some((head.clone(), note.await));
                                 last_wait.clear();
                                 continue;
+                            }
+                            // No round ran. The next look reads its run again.
+                            CiRound::Person(why) => {
+                                if !still_waits {
+                                    last_wait.clear();
+                                }
+                                ci_needs_person = Some(why);
+                                None
                             }
                             // CI changed while it waited for its slot (#2086): it ran nothing and
                             // used none of the rounds, and the step waits for the checks. One a
@@ -1878,25 +2002,30 @@ impl Inner {
                                 continue;
                             }
                         };
-                        if let Some(commit) = &pushed {
-                            let what = format!("Fix CI: {}", conflicts_named(&fixing));
-                            pushed_round = Some((commit.clone(), what));
+                        if let Some(fixing) = fixing {
+                            if let Some(commit) = &pushed {
+                                let what = format!("Fix CI: {}", conflicts_named(&fixing));
+                                pushed_round = Some((commit.clone(), what));
+                            }
+                            if !retry.done {
+                                report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
+                                continue;
+                            }
+                            let needs_person = retry.needs_person;
+                            let stopped = retry.stops_exhausted();
+                            if !retry.main.waiting() {
+                                rounds.end_ci(&head, stopped);
+                            }
+                            if needs_person {
+                                ci_needs_person = Some(rounds.ci_person_wait(&head, &fixing));
+                            }
+                            last_wait.clear();
                         }
-                        if !retry.done {
-                            report_retry(retry.scheduled(), &mut last_wait, &mut poll_after);
-                            continue;
-                        }
-                        let needs_person = retry.needs_person;
-                        let stopped = retry.stops_exhausted();
-                        if !retry.main.waiting() {
-                            rounds.end_ci(&head, stopped);
-                        }
-                        if needs_person {
-                            ci_needs_person = Some(rounds.ci_person_wait(&head, &fixing));
-                        }
-                        last_wait.clear();
                     }
                     Err(error) => {
+                        if ci_asked {
+                            ci_retry.asked = Some(head.clone());
+                        }
                         let note = crate::redact::redact(&format!(
                             "couldn't read the pull request's required checks: {error:#}"
                         ))
@@ -1908,12 +2037,12 @@ impl Inner {
                     }
                 }
             }
-            // Once the rounds are used up, what it says of the failed check names who acts on
-            // it, and what Retry does (#1680).
-            let ci_used_up = ci_needs_person.is_some() && rounds.exhausted();
-            let ci_names_retry = ci_used_up && rounds.can_ask_ci(&head);
+            let ci_waits_for_person = ci_needs_person.is_some();
+            let ci_names_retry = ci_waits_for_person && rounds.can_ask_ci(&head);
+            can_retry |= review_retry
+                && (ask.lessons.is_some() || (!ci_waits_for_person && rounds.exhausted()));
             if let Some(why) = ci_needs_person {
-                can_retry |= rounds.can_ask_ci(&head);
+                can_retry |= ci_names_retry || ask.lessons.is_some();
                 waiting.push((why, Waiting::Person));
             }
             // A person's ask for another round no round above took.
@@ -1923,7 +2052,7 @@ impl Inner {
                 head = commit;
                 approvals_watch.pushed(&head);
                 if rounds.loaded {
-                    if !rounds.exhausted() {
+                    if !rounds.reviews_exhausted() {
                         copilot = self
                             .pull_copilot(
                                 pulls,
@@ -2102,7 +2231,7 @@ impl Inner {
             if let Some(why) = copilot_wait {
                 waiting.push((why, Waiting::Github));
             }
-            if can_retry && waiting.is_empty() {
+            if (can_retry || review_retry) && waiting.is_empty() {
                 waiting.push((
                     "a person after the last maintenance round".to_owned(),
                     Waiting::Person,
@@ -2404,7 +2533,7 @@ impl Inner {
                     // What it says of the cancelled check says what it waits for (#1717).
                 } else if why == crate::pulls::CHECKS_TO_START && ci_wait.is_some() {
                     // What it says of CI that didn't start says what it waits for.
-                } else if ci_used_up
+                } else if ci_waits_for_person
                     && [
                         crate::pulls::CHECKS_FAILED_WAIT,
                         crate::pulls::CHECKS_TO_PASS_WAIT,
@@ -2467,6 +2596,10 @@ impl Inner {
                 if !reasons.is_empty() {
                     notes.push(format!("waiting for {}", reasons.join("; ")));
                 }
+                if rounds.loaded && !ci_waits_for_person {
+                    notes.push(rounds.budgets());
+                }
+                ci_retry.head = ci_waits_for_person.then(|| head.clone());
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
                 notes.extend(unlinked.clone());
                 let mut note = notes.join("; ");
@@ -2615,6 +2748,11 @@ impl Inner {
             let note = match &unlinked {
                 Some(why) => format!("{note}; {why}"),
                 None => note,
+            };
+            let note = if rounds.loaded {
+                format!("{note}; {}", rounds.budgets())
+            } else {
+                note
             };
             let ready = crate::protocol::ReadyPullRequest {
                 url: opened.url.clone(),
@@ -2781,6 +2919,81 @@ impl Inner {
         );
     }
 
+    /// The free re-run of failed `checks` that failed only on known flakes, on a head no CI
+    /// fix is left for: it needs no round, model or slot.
+    async fn rerun_known_flakes(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        closes: &[String],
+        checks: &[FailedCheck],
+        flakes: &mut FlakeReruns,
+    ) -> Result<FlakeRerun> {
+        self.pull_update_access(id, share)?;
+        let (repo, creds) = pulls.merge_repository(&share.name).await?;
+        if repo.path.canonicalize()? != share.path.canonicalize()? {
+            bail!("the linked clone isn't the shared folder");
+        }
+        flakes.rerun_unasked(&repo, &creds, closes, checks).await
+    }
+
+    /// GitHub re-runs failed `jobs` of `tip` instead of a CI fix: what the step says of it.
+    /// Known flakes are saved on the pull request, so that after a restart a CI fix still
+    /// leaves them alone.
+    #[allow(clippy::too_many_arguments)]
+    async fn ci_reran(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        tip: &PullHead,
+        jobs: Vec<(String, CiRerun)>,
+        rounds: &mut MaintenanceRounds,
+        statuses: &mut PullStatuses<'_>,
+    ) -> String {
+        let redact = |text: &str| crate::redact::redact(text).0;
+        let head = &tip.commit;
+        let notes: Vec<String> = jobs.iter().map(|(name, rerun)| rerun.note(name)).collect();
+        let note = redact(&notes.join("; "));
+        let saved = rounds
+            .flakes
+            .get(head)
+            .and_then(|flakes| SavedFlakes::of(head, &jobs, &flakes.known));
+        let names: Vec<&str> = jobs.iter().map(|(name, _)| name.as_str()).collect();
+        let status = format!("Re-ran CI: {}", names.join(", "));
+        for (name, rerun) in &jobs {
+            rounds.record_ci_rerun(head, name, rerun.clone());
+        }
+        statuses.set(head, CommitStatus::Success, &status).await;
+        if let Some(saved) = saved {
+            let body = saved.comment(&note);
+            let said = retry_transient(Repeat::IfUnsent, || {
+                pulls.comment(&share.name, &tip.id, &body)
+            })
+            .await;
+            if let Err(error) = said {
+                let note = format!(
+                    "{note}, but couldn't say so on the pull request, so after a restart a CI \
+                     fix may not leave its known flakes alone: {error:#}"
+                );
+                self.pull_progress(id, task_id, opened, &redact(&note));
+            }
+        }
+        let wait = format!("{note}; {}", rounds.budgets());
+        self.send_progress(
+            id,
+            task_id,
+            Progress {
+                rerun: Some(note.as_str().into()),
+                ..pull_request_wait(opened, &wait, Waiting::Github)
+            },
+        );
+        note
+    }
+
     /// The GitHub accounts whose review comments the rounds of pull request step `ask`
     /// from `requester` act on, besides Copilot's and this agent's own (#1213): the
     /// requester's, the reviewers the step asked (`asked`) and those folder `share`'s owner
@@ -2887,18 +3100,18 @@ impl Inner {
         } else {
             Waiting::Person
         };
-        let exhausted = rounds.exhausted();
+        let exhausted = rounds.reviews_exhausted();
         let no_model = self
             .executor
             .as_deref()
             .is_none_or(|e| e.providers().is_empty());
         let can_retry =
             !no_model && (!reviews.candidates.is_empty() || !reviews.replied.is_empty());
-        let stalled = pending.is_empty() || exhausted || rounds.review_retry(&pending).done;
         // Address review comments (#1388): a round on every open thread its rounds act on,
         // the declined ones included, even after the automatic rounds stopped.
         let addressing = std::mem::take(address);
-        let manual = *retrying || addressing || (*retry_requested && can_retry && stalled);
+        let manual =
+            *retrying || addressing || (*retry_requested && can_retry && rounds.exhausted());
         if manual && kept.is_none() {
             pending = reviews.candidates.iter().chain(&reviews.replied).collect();
         }
@@ -2924,7 +3137,7 @@ impl Inner {
         let blocked = if goes_on {
             None
         } else if exhausted && !manual {
-            Some("the pull request's maintenance rounds are used up")
+            Some("the pull request's review rounds are used up")
         } else if no_model {
             Some("this agent serves no model provider")
         } else {
@@ -3059,7 +3272,10 @@ impl Inner {
         let summary = format!("{summary}\n\n{basis}");
         let summary = crate::redact::redact(&summary).0;
         let body = if count {
-            format!("{summary}\n\n{}", rounds.start(&pending).marker())
+            format!(
+                "{summary}\n\n{}",
+                rounds.start(&pending, pushed.clone()).marker()
+            )
         } else {
             summary.clone()
         };
@@ -3386,6 +3602,25 @@ mod tests {
     use crate::plan::{Plan, StepState};
     use crate::pulls::{MergedPullRequest, PullRequestCheck};
     use crate::runs::RunRecord;
+
+    #[test]
+    fn a_retry_of_a_ci_fix_outlasts_looks_that_end_before_ci_but_not_its_head() {
+        let mut retry = CiRetry::default();
+        let mut requested = true;
+        retry.keep(&mut requested);
+        assert!(requested, "no card promised a CI fix");
+        retry.head = Some("one".into());
+        retry.keep(&mut requested);
+        assert!(!requested, "the review poll can't take it");
+        // The next look starts without having got to CI.
+        retry.keep(&mut requested);
+        assert!(retry.take("one"));
+        assert!(!retry.take("one"), "one ask starts one CI fix");
+        requested = true;
+        retry.keep(&mut requested);
+        assert!(!retry.take("two"));
+        assert!(!retry.take("one"));
+    }
 
     /// Issue #2853: the work a pull request step ships only deferred its `test` check, which
     /// fails on its worker without the change too, and its requester asked for no CI

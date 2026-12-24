@@ -10,6 +10,8 @@
 //!   waiting for the owner, when not given) or `reactions` (the reactions the stand-in
 //!   suggested that wait). The changes since a version are that list's, `removed` by the
 //!   question's ID.
+//! - `questions`, the queue's only: `open` keeps only the messages waiting with questions for
+//!   the owner still open (#3801).
 //!
 //! `q` searches who asked (their name and ID), where (the place's name and ID) and the
 //! question.
@@ -26,7 +28,7 @@ use super::standin_versions::key;
 /// The log's filters.
 pub(super) const LOG_FILTERS: [&str; 1] = ["decision"];
 /// The queue's filters, and its list.
-pub(super) const QUEUE_FILTERS: [&str; 2] = ["decision", "list"];
+pub(super) const QUEUE_FILTERS: [&str; 3] = ["decision", "list", "questions"];
 const DECISIONS: [&str; 5] = [
     "skip",
     "take-message",
@@ -50,6 +52,8 @@ pub(super) struct Filters {
     decisions: Option<Vec<String>>,
     /// The queue's list.
     pub list: List,
+    /// Only the messages waiting with questions for the owner still open.
+    questions: bool,
 }
 
 impl Filters {
@@ -64,6 +68,7 @@ impl Filters {
         Ok(Self {
             decisions: filter(query, "decision", Some(&DECISIONS))?,
             list,
+            questions: filter(query, "questions", Some(&["open"]))?.is_some(),
         })
     }
 
@@ -80,10 +85,20 @@ impl Filters {
                 keeps(
                     &self.decisions,
                     entry["decision"].as_str().unwrap_or_default(),
-                ) && page.matches(searched(entry))
+                ) && (!self.questions || open_questions(entry) > 0)
+                    && page.matches(searched(entry))
             })
             .collect()
     }
+}
+
+/// How many questions for the owner `entry`, as the API shows it, still has open: 0 once it
+/// doesn't wait.
+pub(super) fn open_questions(entry: &Value) -> usize {
+    if entry["waits"] != true {
+        return 0;
+    }
+    entry["questions"].as_array().map_or(0, Vec::len)
 }
 
 /// The fields of `entry` a search looks in.
@@ -104,7 +119,8 @@ fn searched(entry: &Value) -> Vec<&str> {
 /// [`super::standin::entry_of`]): its `id`, `at_ms`, `asker`, `where`, `chat_name`,
 /// `decision`, `topic`, `waits`, `done_ms` and `mark` as they are; the start of its question on
 /// one line (`preview`); whether it is a practice answer (`practice`) and one not graded yet
-/// (`to_grade`); whether a draft of the stand-in's waits for the owner (`held`); its posting's
+/// (`to_grade`); whether a draft of the stand-in's waits for the owner (`held`); how many
+/// questions for the owner are open while it waits (`open_questions`); its posting's
 /// `result` alone (`posting`); its suggested reaction's emoji and whether it waits
 /// (`reaction`); its revision (`rev`), which changes with anything in the question's own read, so
 /// a page that kept that read reads it again; and in the queue, why the model gives it no draft
@@ -133,6 +149,7 @@ pub(super) fn summary(entry: &Value) -> Value {
         "practice": !practice.is_null(),
         "to_grade": !practice.is_null() && practice["graded"].is_null(),
         "held": !entry["held_draft"].is_null(),
+        "open_questions": open_questions(entry),
         "posting": if posting.is_null() {
             Value::Null
         } else {

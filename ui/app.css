@@ -2737,8 +2737,8 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .tracker-suggest-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
 .tracker-suggest > p { margin: 4px 0 0; }
 #tracker-suggest-status:empty, #tracker-suggest-error:empty { display: none; }
-.tracker-suggestions { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.tracker-suggestion { min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); overflow-wrap: anywhere; }
+.tracker-suggestions { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 30vh; overflow-y: auto; overflow-anchor: none; }
+.tracker-suggestion { flex: none; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); overflow-wrap: anywhere; }
 .tracker-suggestion-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .tracker-suggestion-head > .btn { margin-left: auto; }
 .tracker-suggestion-origin { flex: none; }
@@ -4111,13 +4111,38 @@ details.form-section { display: block; }
 .standin-form .check, .standin-mcp-server .field span { font-weight: 400; }
 /* Topics: the skills search sits above the skills, under the group's legend. */
 .standin-skill-find { margin-bottom: 8px; }
-#standin-skill-search { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
+#standin-skill-search, #standin-drafts-skill-search { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
 .standin-skill-status { margin: 0 0 6px; }
 .standin-skill-status:empty { display: none; }
 #standin-skill-all { margin-bottom: 6px; }
 .standin-mcp { display: flex; flex-direction: column; gap: 8px; }
 .standin-mcp-server { margin: 0; padding: 6px 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .standin-mcp-server legend { padding: 0 4px; font-weight: 600; }
+/* Drafts (#3799): each source with its switch and name on a line, then what it is and why
+   drafts can't use it now. */
+.standin-drafts-problem:empty { display: none; }
+.standin-switches { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.standin-switch { display: flex; flex-direction: column; min-width: 0; font-weight: 400; overflow-wrap: anywhere; }
+.standin-switch label { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 28px; font-weight: 400; cursor: pointer; }
+.standin-switch label span { min-width: 0; }
+.standin-switch > span { margin-left: 50px; }
+.standin-switch input {
+  appearance: none; flex: none; position: relative; width: 40px; height: 24px; margin: 0; padding: 0; box-sizing: border-box;
+  border: 1px solid var(--muted); border-radius: 999px; background: var(--surface-3); cursor: pointer; transition: background-color .15s ease;
+}
+.standin-switch input::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+  background: var(--muted); transition: transform .15s ease;
+}
+.standin-switch input:checked { background: var(--accent); border-color: var(--accent); }
+.standin-switch input:checked::after { transform: translateX(16px); background: var(--on-accent); }
+.standin-switch input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (forced-colors: active) {
+  .standin-switch input { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
+  .standin-switch input::after { background: CanvasText; }
+  .standin-switch input:checked { background: Highlight; border-color: Highlight; }
+  .standin-switch input:checked::after { background: HighlightText; }
+}
 /* Topics: each topic a card, its name and mode, what it covers, what it answers from, then
    Change and Remove. */
 .standin-topics { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
@@ -4186,6 +4211,11 @@ details.form-section { display: block; }
 .standin-messages-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .standin-messages-tools .field { flex: 1 1 200px; min-width: 0; max-width: 360px; }
 .standin-messages-tools input[type="search"] { width: 100%; min-height: 28px; }
+/* Where the three fields fit in one row (200px each and two gaps), the questions' checkbox starts
+   lower, level with the search box and not with its label. */
+@container (min-width: 632px) {
+  #standin-questions-only-field { margin-top: 28px; }
+}
 .standin-messages-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .standin-messages-status p { margin: 0; overflow-wrap: anywhere; }
 #standin-messages-error:empty, #standin-log-error:empty, #standin-queue-error:empty { display: none; }
@@ -4238,6 +4268,17 @@ details.form-section { display: block; }
   display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; padding: 8px 10px;
   border: 1px solid var(--border); border-inline-start: 3px solid var(--accent); border-radius: var(--radius-sm);
 }
+/* The questions the stand-in needs answered (#3801): each with where it comes from, the reason,
+   and the button that opens the reply at the first one. */
+.standin-row-questions { align-self: flex-start; }
+.standin-open-questions {
+  display: flex; flex-direction: column; align-items: stretch; gap: 6px; flex: none; min-width: 0; padding: 8px 10px;
+  border: 1px solid var(--border); border-inline-start: 3px solid var(--warn); border-radius: var(--radius-sm);
+}
+.standin-open-questions h5 { margin: 0; font-size: 13px; }
+.standin-open-questions p { margin: 0; overflow-wrap: anywhere; }
+.standin-open-questions-list { margin: 0; padding-inline-start: 18px; overflow-wrap: anywhere; }
+.standin-open-questions .btn { align-self: flex-start; }
 .standin-response:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .standin-response-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .standin-response-head h5 { margin: 0; font-size: 13px; }
@@ -4382,12 +4423,24 @@ details.form-section { display: block; }
 }
 .standin-quote:empty { display: none; }
 /* A reply written in the reading pane (#2749), under the stand-in's response: a box of its own,
-   Draft and Undo side by side, and Redraft beside How should it change?, under it when the pane
-   is narrow; a notice when its message changed; then where it goes, beside the buttons, which
-   wrap under it when there is no room. Hidden, its start with Resume and Discard. */
+   Draft and the buttons beside it above Your answer, and Redraft beside How should it change?,
+   under it when the pane is narrow; a notice when its message changed; then where it goes, beside
+   the buttons, which wrap under it when there is no room. Hidden, its start with Resume and
+   Discard. */
 .standin-compose {
   min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent);
   border-radius: var(--radius-sm); background: var(--surface);
+}
+/* As it opens (#3803), its start, the buttons that draft and the box to write in show clear of
+   the pane's bars, which wrap where it is narrow; beside the list, the pane is taller meanwhile. */
+.standin-compose, .standin-compose textarea { scroll-margin-top: 54px; }
+.standin-compose-draft-row, .standin-compose textarea { scroll-margin-bottom: 60px; }
+@container (max-width: 640px) {
+  .standin-compose, .standin-compose textarea { scroll-margin-top: 92px; }
+  .standin-compose-draft-row, .standin-compose textarea { scroll-margin-bottom: 120px; }
+}
+@container (min-width: 641px) {
+  .standin-workspace:has(.standin-compose) { max-height: min(80vh, 760px); }
 }
 .standin-compose h5 { margin: 0; font-size: 13px; }
 .standin-compose p { margin: 0; }
@@ -4400,7 +4453,7 @@ details.form-section { display: block; }
 .standin-compose-sources { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .standin-compose-sources p, .standin-compose-sources ul { margin: 0; }
 /* The kind of response a draft suggests (#3044), above Your answer: what it is and why, then its
-   action beside Draft a reply anyway; and the stand-in's questions for you (#3045), each with a
+   action when it sends no text; and the stand-in's questions for you (#3045), each with a
    short box for its answer. */
 .standin-compose-kind, .standin-compose-kind-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .standin-compose-kind {
@@ -4408,6 +4461,7 @@ details.form-section { display: block; }
 }
 .standin-compose-kind-status:empty, .standin-compose-kind-body p:empty { display: none; }
 .standin-compose-questions textarea { min-height: 3em; }
+.standin-compose-saved:empty, .standin-compose-draft-why:empty { display: none; }
 /* What a draft reads (#2826), under Context…: how much changed since the question, the sources
    with their boxes, then the messages of the thread (or mails of the conversation). */
 .standin-compose-context, .standin-compose-context-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -4417,6 +4471,25 @@ details.form-section { display: block; }
 .draft-context-list .check { font-weight: 400; }
 .draft-context-list .check input { flex: none; width: 16px; height: 16px; }
 .draft-context-hint:empty { display: none; }
+.draft-context-allowed { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.draft-context-allowed p, .draft-context-allowed ul { margin: 0; }
+/* Remember for later, beside each question you answered (#3799): its button, or where the answer
+   was saved; then, open, what to save it as and with which labels. In the reading pane too. */
+.standin-answered { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.standin-answered-one { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.standin-answered h5, .standin-answered p { margin: 0; }
+.standin-remember { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; font-weight: 400; overflow-wrap: anywhere; }
+.standin-remember p { margin: 0; }
+.standin-remember p:empty { display: none; }
+.standin-remember-panel {
+  display: flex; flex-direction: column; gap: 10px; align-self: stretch; min-width: 0; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.standin-remember-panel fieldset { min-width: 0; }
+.standin-remember-panel .check { min-height: 24px; font-weight: 400; }
+.standin-remember-panel input[type="text"], .standin-remember-panel select { width: 100%; min-width: 0; }
+.standin-remember-labels { display: flex; flex-wrap: wrap; gap: 2px 14px; min-width: 0; }
+.standin-remember-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .chat-action-used, .inbox-proposal-used { margin: 0; overflow-wrap: anywhere; }
 .standin-compose-notice {
   padding: 6px 8px; color: var(--text); background: var(--warn-soft); border-inline-start: 3px solid var(--warn);

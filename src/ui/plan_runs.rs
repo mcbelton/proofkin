@@ -256,10 +256,10 @@ pub(super) fn start_resumed(
     let plan_run = PlanRunView {
         title: crate::plan::waits::plan_title(&resumed.plan),
         p0_issue: crate::fix_main::hold::issue_of_plan(&s.profile_now(), &resumed.plan),
-        ..PlanRunView::starting(now_ms(), &[])
+        ..PlanRunView::starting(s.clock.ms(), &[])
     };
     for step in &resumed.plan.steps {
-        let mut view = step_view(ids[&step.id], plan_id, step, None);
+        let mut view = step_view_at(ids[&step.id], plan_id, step, None, s.clock.ms());
         view.shape = StepShape::in_plan(step, &resumed.plan, &repos);
         let prepared = ready.steps.iter().find(|r| r.id == step.id);
         let peer = plan_view::named_peer(step, &peers);
@@ -1446,8 +1446,24 @@ async fn run_plan_here(
                 let moved = matches!(state, StepState::Waiting)
                     .then(|| moves.now().get(step).cloned())
                     .flatten();
+                // Keep the actual Closes references alongside the pull, even if the
+                // step ends with it still open and its journal entry goes away.
+                let closes = if let StepState::Running {
+                    progress: Some(p), ..
+                } = state
+                    && p.pull.is_some()
+                    && let Some(sent) = progress.lock().unwrap().sent.get(step)
+                    && let crate::plan::SentWork::Task { task, .. } = &sent.work
+                {
+                    Some(task.issues.clone())
+                } else {
+                    None
+                };
                 shared.update_task(id, |t| {
                     apply_state(&shared, t, state);
+                    if let Some(closes) = closes {
+                        t.card.closes = closes;
+                    }
                     // Its activity log, as kept beside the run's record (#2783).
                     if let Some(view) = activity.view(step) {
                         t.card.activity = Some(view);
@@ -1520,7 +1536,7 @@ async fn run_plan_here(
     shared.starting.lock().unwrap().remove(&plan_id);
     show_pauses(&shared, &step_ids, &crate::plan::Paused::default());
     // When it ended, as the plan view shows it (#1399).
-    let ended = now_ms();
+    let ended = shared.clock.ms();
     for id in step_ids.values() {
         shared.update_task(*id, |t| {
             t.plan_run.ended_ms = Some(ended);
