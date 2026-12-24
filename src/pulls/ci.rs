@@ -787,6 +787,11 @@ pub(crate) fn log_retry_wait() -> Duration {
         .map_or(LOG_RETRY_WAIT, Duration::from_millis)
 }
 
+/// What GitHub says of a job that ran past its `timeout-minutes`. A slow runner can cause it,
+/// but so can a test that hangs, so it counts as GitHub's failure only until the job's re-run
+/// ([`timed_out`]).
+const TIMED_OUT: &str = "exceeded the maximum execution time";
+
 /// Signs in the first marked error, or a check annotation when the job has no log.
 const GITHUB_FAILURES: &[&str] = &[
     "server error",
@@ -795,7 +800,7 @@ const GITHUB_FAILURES: &[&str] = &[
     "gateway timeout",
     "lost communication with the server",
     "received a shutdown signal",
-    "exceeded the maximum execution time",
+    TIMED_OUT,
     "not acquired by runner",
     "failed to download",
     "unable to download",
@@ -807,12 +812,24 @@ const GITHUB_FAILURES: &[&str] = &[
 /// [`GITHUB_FAILURES`] or an HTTP 5xx status. A failed build or test step's first marked error
 /// is its exit code, so its output (even one naming a server error) doesn't count.
 fn github_failure(log: &str) -> Option<String> {
-    let error = log
-        .lines()
-        .find_map(|line| line.split_once("##[error]"))?
-        .1
-        .trim();
-    github_reason(error)
+    github_reason(first_marked_error(log)?)
+}
+
+fn first_marked_error(log: &str) -> Option<&str> {
+    let (_, error) = log.lines().find_map(|line| line.split_once("##[error]"))?;
+    Some(error.trim())
+}
+
+/// Whether `error` says the job ran past its time limit. Ask it of the whole message, since
+/// [`github_reason`] cuts a long one, which can name the runner before the limit.
+fn timed_out(error: &str) -> bool {
+    error.to_ascii_lowercase().contains(TIMED_OUT)
+}
+
+/// [`github_failure`], where `rerun` says the job is a re-run: one that timed out isn't
+/// GitHub's failure then.
+fn github_failure_of(log: &str, rerun: bool) -> Option<String> {
+    github_failure(log).filter(|_| !(rerun && first_marked_error(log).is_some_and(timed_out)))
 }
 
 fn github_reason(error: &str) -> Option<String> {
@@ -982,6 +999,14 @@ impl CiLog {
             kept: None,
             claims: None,
         }
+    }
+
+    /// This log, read of a job that is a re-run if `rerun` (see [`github_failure_of`]).
+    fn of_attempt(mut self, rerun: bool) -> Self {
+        if let Some(log) = &self.whole {
+            self.github_failure = github_failure_of(log, rerun);
+        }
+        self
     }
 
     fn failure_log(&self) -> &str {
@@ -1548,6 +1573,9 @@ impl FailedCheck {
     /// that goes on as tries. Once the run has completed, it reads the failed steps' log, tried
     /// again on a refused or empty answer ([`LOG_TRIES`] times over 10 minutes), else the job's
     /// own log read before (#1096). None if a later attempt passed while we waited (#3674).
+    ///
+    /// A re-run that ran past its time limit again is read as a failure of the code. Without a
+    /// log or a failed test to show for it, the round gets its check run's annotation.
     pub(crate) async fn log(
         &self,
         repo: &Repo,
@@ -1581,6 +1609,9 @@ impl FailedCheck {
         let mut said = String::new();
         let mut gave_up = None;
         let mut completed = false;
+        // Whether the failed job is a re-run, by the run's attempt on the first look: someone
+        // may re-run the run while the round waits, which leaves this job's attempt as it was.
+        let mut is_rerun: Option<bool> = None;
         // The tries in a row for the failed steps' log, or for the run's status, which count
         // toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and starts them
         // again, so GitHub's refusals now and then over a long wait don't end it.
@@ -1597,6 +1628,7 @@ impl FailedCheck {
                 continue;
             };
             let first = view.attempt == 1;
+            let rerun = *is_rerun.get_or_insert(!first);
             if !first {
                 annotation = None;
                 if passed().await {
@@ -1609,7 +1641,9 @@ impl FailedCheck {
                     match own_job_log(creds, &repo.slug, &job).await {
                         JobLog::Read(log) => own = Some(log),
                         JobLog::Missing if first && report.is_some() => {
-                            annotation = self.github_annotation(&api, &repo.slug).await;
+                            annotation = self
+                                .github_annotation(&api, &repo.slug, github_reason)
+                                .await;
                         }
                         _ => {}
                     }
@@ -1638,12 +1672,14 @@ impl FailedCheck {
                     &view.status,
                     own.as_deref(),
                     annotation.as_deref(),
+                    rerun,
                     past,
                     timeout,
                 ) {
                     waiting::WhileRunning::ReadNow => {
                         let log = own.as_deref().unwrap_or_default();
-                        let read = CiLog::read(log, "the failed job's own log", attempt);
+                        let read =
+                            CiLog::read(log, "the failed job's own log", attempt).of_attempt(rerun);
                         return Ok(Some(self.with_claims(read, creds, &target, &run).await));
                     }
                     waiting::WhileRunning::Wait(note) => {
@@ -1690,7 +1726,9 @@ impl FailedCheck {
                     && own.is_none()
                     && (missing_log(&out)
                         || own_job_log(creds, &repo.slug, &job).await == JobLog::Missing)
-                    && let Some(why) = self.github_annotation(&api, &repo.slug).await
+                    && let Some(why) = self
+                        .github_annotation(&api, &repo.slug, github_reason)
+                        .await
                 {
                     return Ok(Some(CiLog::from_annotation(why)));
                 }
@@ -1700,7 +1738,8 @@ impl FailedCheck {
                 &String::from_utf8_lossy(&out.stdout),
                 "the failed job's log",
                 attempt,
-            );
+            )
+            .of_attempt(rerun);
             return Ok(Some(self.with_claims(read, creds, &target, &run).await));
         }
         // The last log request can itself outlast a re-run. There is no next poll then.
@@ -1713,6 +1752,15 @@ impl FailedCheck {
         }
         if let Some(text) = self.evidence_report(creds, &target, &run).await {
             return Ok(Some(CiLog::from_report(&text)));
+        }
+        if is_rerun == Some(true) && report.is_some() {
+            let timeout = |message: &str| github_reason(message).filter(|_| timed_out(message));
+            if let Some(why) = self.github_annotation(&api, &repo.slug, timeout).await {
+                return Ok(Some(CiLog {
+                    github_failure: None,
+                    ..CiLog::from_annotation(why)
+                }));
+            }
         }
         if let Some(why) = gave_up {
             bail!("{why}, and the run's evidence report named no failed tests");
@@ -1730,8 +1778,14 @@ impl FailedCheck {
         );
     }
 
-    /// An unavailable annotation list is no reason to stop trying for the job's log.
-    async fn github_annotation(&self, api: &GhApi, slug: &str) -> Option<String> {
+    /// What `reason` gives for the first of the check run's annotations it takes. An
+    /// unavailable annotation list is no reason to stop trying for the job's log.
+    async fn github_annotation(
+        &self,
+        api: &GhApi,
+        slug: &str,
+        reason: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         let Some(KeptCheck::CheckRun { id, .. }) = &self.kept else {
             return None;
         };
@@ -1739,12 +1793,12 @@ impl FailedCheck {
         let mut page = 1;
         loop {
             let annotations = check_annotations(api, &path, page).await.ok()?;
-            let reason = annotations.iter().find_map(|annotation| {
+            let found = annotations.iter().find_map(|annotation| {
                 let message = text_of(&annotation["message"])?;
-                github_reason(&excerpt::redacted_log(message))
+                reason(&excerpt::redacted_log(message))
             });
-            if reason.is_some() || annotations.len() < ANNOTATIONS {
-                return reason;
+            if found.is_some() || annotations.len() < ANNOTATIONS {
+                return found;
             }
             page += 1;
         }
@@ -2756,6 +2810,7 @@ mod tests {
                 "in_progress",
                 Some(&log),
                 None,
+                false,
                 false,
                 Duration::ZERO
             ),

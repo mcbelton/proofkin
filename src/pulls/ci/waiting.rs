@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{check_run_conclusion, github_failure};
+use super::{check_run_conclusion, github_failure_of};
 use crate::github::jobs::job_timeouts;
 use crate::github::{Repeat, retry_transient};
 use crate::tracker::GhApi;
@@ -155,9 +155,10 @@ pub(super) enum WhileRunning {
 
 /// What a CI-fix round does about failed check `check`, a GitHub Actions job, while its run
 /// goes on with status `status` (any but `completed`), with the job's own log when GitHub gave
-/// it (`own`), else any GitHub failure its annotation named, and whether it waited past
-/// the run's workflow's `timeout` (`past`):
-/// - a log whose failure isn't GitHub's goes to the model at once;
+/// it (`own`), else any GitHub failure its annotation named, whether the job is a re-run
+/// (`rerun`), and whether it waited past the run's workflow's `timeout` (`past`):
+/// - a log whose failure isn't GitHub's goes to the model at once, as does that of a re-run
+///   that ran past its time limit;
 /// - else, while the run's other jobs are queued or running and within the timeout, it waits:
 ///   for the run to complete, to re-run a job that failed for GitHub's reasons, or for the
 ///   job's log;
@@ -168,10 +169,11 @@ pub(super) fn while_running(
     status: &str,
     own: Option<&str>,
     annotation: Option<&str>,
+    rerun: bool,
     past: bool,
     timeout: Duration,
 ) -> WhileRunning {
-    let github = match own.map(github_failure) {
+    let github = match own.map(|log| github_failure_of(log, rerun)) {
         Some(None) => return WhileRunning::ReadNow,
         Some(Some(why)) => Some(why),
         None => annotation.map(str::to_owned),
@@ -285,7 +287,7 @@ mod tests {
             https://bob:hunter2secret@example.com/tool.tar.gz\n";
         let own = super::super::own_log_text(raw.as_bytes()).unwrap();
         let WhileRunning::Wait(note) =
-            while_running("test", "in_progress", Some(&own), None, false, HOUR)
+            while_running("test", "in_progress", Some(&own), None, false, false, HOUR)
         else {
             panic!("a failed download waits for the run");
         };
@@ -314,7 +316,7 @@ mod tests {
         for status in ["in_progress", "queued", "waiting"] {
             for past in [false, true] {
                 assert_eq!(
-                    while_running("test", status, Some(failed_test), None, past, HOUR),
+                    while_running("test", status, Some(failed_test), None, false, past, HOUR),
                     WhileRunning::ReadNow,
                     "{status} {past}"
                 );
@@ -322,7 +324,7 @@ mod tests {
         }
         for status in ["in_progress", "queued", "pending", "requested"] {
             assert_eq!(
-                while_running("test", status, Some(shutdown), None, false, 6 * HOUR),
+                while_running("test", status, Some(shutdown), None, false, false, 6 * HOUR),
                 WhileRunning::Wait(format!(
                     "`test` failed for GitHub's reasons ({why}): waiting for its run's other \
                      jobs to finish before re-running it (up to the workflow's timeout, 6 h)"
@@ -336,6 +338,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     75 * Duration::from_secs(60)
                 ),
                 WhileRunning::Wait(
@@ -347,7 +350,15 @@ mod tests {
             );
         }
         assert_eq!(
-            while_running("test", "in_progress", Some(shutdown), None, true, 6 * HOUR),
+            while_running(
+                "test",
+                "in_progress",
+                Some(shutdown),
+                None,
+                false,
+                true,
+                6 * HOUR
+            ),
             WhileRunning::GiveUp {
                 why: format!(
                     "`test` failed for GitHub's reasons ({why}), but its run didn't complete \
@@ -357,7 +368,7 @@ mod tests {
             }
         );
         assert_eq!(
-            while_running("test", "in_progress", None, None, true, 6 * HOUR),
+            while_running("test", "in_progress", None, None, false, true, 6 * HOUR),
             WhileRunning::GiveUp {
                 why: "the failed job's run didn't complete within its workflow's timeout (6 h), \
                       and GitHub didn't provide the job's log"
@@ -366,7 +377,7 @@ mod tests {
             }
         );
         assert_eq!(
-            while_running("test", "waiting", None, None, false, 6 * HOUR),
+            while_running("test", "waiting", None, None, false, false, 6 * HOUR),
             WhileRunning::GiveUp {
                 why: "the failed job's run waits for a person to approve a deployment, and \
                       GitHub didn't provide the job's log"
@@ -375,8 +386,33 @@ mod tests {
             }
         );
         assert!(matches!(
-            while_running("test", "waiting", Some(shutdown), None, false, 6 * HOUR),
+            while_running(
+                "test",
+                "waiting",
+                Some(shutdown),
+                None,
+                false,
+                false,
+                6 * HOUR
+            ),
             WhileRunning::GiveUp { github: true, .. }
         ));
+    }
+
+    /// A job's first timeout waits for its free re-run; the re-run's goes to the model at once,
+    /// even when a long runner name cuts the limit from the reason. A lost runner still waits.
+    #[test]
+    fn only_a_reruns_timeout_goes_to_the_model_while_its_run_goes_on() {
+        let timeout = format!(
+            "##[error]The job running on runner {} has exceeded the maximum execution time of \
+             30 minutes.",
+            "build-".repeat(9)
+        );
+        let lost = "##[error]The hosted runner lost communication with the server.";
+        let looks =
+            |log, rerun| while_running("test", "in_progress", Some(log), None, rerun, false, HOUR);
+        assert!(matches!(looks(&timeout, false), WhileRunning::Wait(_)));
+        assert_eq!(looks(&timeout, true), WhileRunning::ReadNow);
+        assert!(matches!(looks(lost, true), WhileRunning::Wait(_)));
     }
 }

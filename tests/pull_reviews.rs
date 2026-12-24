@@ -244,6 +244,10 @@ impl Executor for Reviewer {
                     let line = format!("  TEST FAILED            {EVIDENCE_TEST}");
                     assert!(log.contains(&line.as_str()), "{log:?}");
                     assert!(log.contains(&"    assertion failed: old end of stream"));
+                } else if holds.starts_with("The check run's annotation") {
+                    // The annotation stands in for the log, and nothing is saved.
+                    assert!(saved.is_empty(), "{saved:?}");
+                    assert_eq!(holds, "The check run's annotation (no job log):");
                 } else {
                     // The job's log is short enough to be shown whole (#1657).
                     assert_eq!(holds, "Log (all 205 lines):");
@@ -12393,6 +12397,67 @@ fn a_second_lost_runner_without_a_log_gets_no_second_rerun() {
             assert!(comment.contains(LOST_RUNNER), "{comment}");
             f.finish(run, false).await;
             f.shutdown().await;
+        },
+    );
+}
+
+const JOB_TIMEOUT: &str = "The job has exceeded the maximum execution time of 30m0s";
+
+/// The job timed out, and so does its one re-run, job 714, whose run then waits for a person to
+/// approve a deployment. The CI fix's comment and the log its model got.
+async fn fixes_a_second_timeout(gh: &Path, second_log: Option<&[&str]>) -> (String, String) {
+    let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+    f.fail_ci_here();
+    let second_log = second_log.map(|lines| job_log_with(&f, lines));
+    f.state["jobLog"] = json!(format!("##[error]{JOB_TIMEOUT}"));
+    f.state["checkRuns"] = json!({"714": {"annotations": [{"message": JOB_TIMEOUT}]}});
+    f.state["runStatuses"] = json!(["completed", "waiting", "waiting"]);
+    f.state["ownJobLogs"] = json!([second_log]);
+    f.state["rerun"] = json!({
+        "checks": [actions_check(JOB, 42, 714, true, Some("FAILURE"))],
+        "failedJob": "714", "jobLog404": true,
+    });
+    f.save();
+    let run = f.start();
+    wait_for("the round on the second timeout", || {
+        !f.ci_comments().is_empty()
+    })
+    .await;
+    let comment = f.ci_comments()[0].clone();
+    assert!(
+        comment.starts_with(&format!("Fixed CI: `{JOB}`")),
+        "{comment}"
+    );
+    assert!(comment.contains("its re-run failed too"), "{comment}");
+    assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+    assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+    let log = f.reviewer.ci_logs.lock().unwrap()[0].clone();
+    f.finish(run, true).await;
+    f.shutdown().await;
+    (comment, log)
+}
+
+#[test]
+fn a_rerun_that_times_out_again_gets_a_ci_fix_with_its_log() {
+    with_fake_gh(
+        "a_rerun_that_times_out_again_gets_a_ci_fix_with_its_log",
+        async |gh| {
+            let marked = format!("##[error]{JOB_TIMEOUT}");
+            let own = ["test ui::hangs ...", marked.as_str()];
+            let (_, log) = fixes_a_second_timeout(gh, Some(&own)).await;
+            assert!(log.contains("test ui::hangs ..."), "{log}");
+        },
+    );
+}
+
+#[test]
+fn a_rerun_that_times_out_again_without_a_log_gets_a_ci_fix_with_its_annotation() {
+    with_fake_gh(
+        "a_rerun_that_times_out_again_without_a_log_gets_a_ci_fix_with_its_annotation",
+        async |gh| {
+            let (comment, log) = fixes_a_second_timeout(gh, None).await;
+            assert!(comment.contains("the check run's annotation"), "{comment}");
+            assert!(log.contains(JOB_TIMEOUT), "{log}");
         },
     );
 }

@@ -800,7 +800,10 @@ ship after ok pr @alice:shop
   any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
   once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
   re-run fails too, the CI fix gives the model the re-run's log, and its comment and report
-  say the re-run was tried.
+  say the re-run was tried. A job that exceeded its maximum execution time counts as GitHub's
+  failure only the first time, since a test that hangs times out too: when the re-run times out
+  again, the CI fix gets its log without waiting for the rest of the run. If GitHub has no log
+  of it and the evidence report names no failed test, the model gets the check run's annotation.
   A CI fix that waited for a free slot reads the head's checks again
   once it has one, by the latest attempt of each check run, and fixes the checks failing then.
   It doesn't run, and uses none of the rounds, when the head moved or nothing fails any more

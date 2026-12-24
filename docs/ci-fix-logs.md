@@ -67,7 +67,10 @@ time and ask a person (issues #1096, #1267 and #2968):
   re-run failed jobs while their run goes on, so once it completes, the step re-runs the failed
   jobs once. It uses no model round,
   counts no CI round and asks no person. When the re-run passes, the step goes on to be merged;
-  when the re-run fails too, the model gets the re-run's log.
+  when the re-run fails too, the model gets the re-run's log. A re-run that exceeded its maximum
+  execution time again is no longer GitHub's failure (a test may hang), so its log goes to the
+  model at once, or its annotation when there is no log and no failed test in the
+  `evidence-report` artifact.
 - **A failed job someone ran again** (by hand, or by tooling) is a newer attempt. If it passes,
   the step stops waiting for the old job's log, even during the retries after the run completes.
   It uses no CI round, as in
