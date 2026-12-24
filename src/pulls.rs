@@ -735,8 +735,8 @@ pub(crate) enum PullOutcome {
     Open,
     /// It merged, as this commit.
     Merged(String),
-    /// It closed without being merged.
-    Closed,
+    /// It closed without being merged, at this Unix second if GitHub supplied it.
+    Closed(Option<u64>),
 }
 
 /// Whether pull request `number` of `slug` is open, merged (and as which commit), or closed
@@ -747,7 +747,7 @@ pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Resu
         .with_context(|| format!("{slug} isn't owner/name"))?;
     let data = reviews::confirmed(
         api.graphql(
-            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state mergeCommit { oid } } } }",
+            "query MergedPullRequest($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state closedAt mergeCommit { oid } } } }",
             json!({ "owner": owner, "name": name, "number": number }),
         )
         .await?,
@@ -755,7 +755,16 @@ pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Resu
     let pr = &data["repository"]["pullRequest"];
     match pr["state"].as_str() {
         Some("MERGED") => {}
-        Some("CLOSED") => return Ok(PullOutcome::Closed),
+        Some("CLOSED") => {
+            let closed = pr["closedAt"]
+                .as_str()
+                .map(chrono::DateTime::parse_from_rfc3339)
+                .transpose()
+                .context("invalid pull request close time")?
+                .map(|at| at.timestamp().try_into())
+                .transpose()?;
+            return Ok(PullOutcome::Closed(closed));
+        }
         Some(_) => return Ok(PullOutcome::Open),
         None => bail!("GitHub didn't say whether pull request #{number} of {slug} merged"),
     }
@@ -772,7 +781,7 @@ pub(crate) async fn pull_outcome(api: &dyn Api, slug: &str, number: u64) -> Resu
 pub(crate) async fn merge_commit(api: &dyn Api, slug: &str, number: u64) -> Result<Option<String>> {
     Ok(match pull_outcome(api, slug, number).await? {
         PullOutcome::Merged(commit) => Some(commit),
-        PullOutcome::Open | PullOutcome::Closed => None,
+        PullOutcome::Open | PullOutcome::Closed(_) => None,
     })
 }
 

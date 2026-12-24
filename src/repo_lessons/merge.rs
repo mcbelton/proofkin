@@ -1,4 +1,4 @@
-//! Merging a repository's lessons pull request (#2462). [`super::proposals::tend`] follows the
+//! Merging a repository's lessons pull request (#2462). [`super::proposals::tend_scoped`] follows the
 //! open one, on GitHub events, timed looks and after each run, and merges it as it merges a plan's
 //! pull request, once all of these hold:
 //!
@@ -22,6 +22,8 @@
 //! learned from rounds that include a review thread someone other than the owner or a trusted
 //! peer wrote, cited or not, or that another person's peer reported, is treated as `ask`
 //! ([`Lesson::from_untrusted_review`], [`super::Trace::observe`]).
+//! A compaction always needs the owner's approval, even under `auto`. Only the exact
+//! compaction the boss validated and committed can pass its gate.
 //!
 //! A lessons pull request behind its base, or in conflict with it, is updated with it, keeping
 //! its lines; when its branch can't be, the same lessons go in a new lessons pull request and
@@ -89,6 +91,15 @@ pub fn mode_of(profile: &Profile, repo: &Repo) -> Result<MergeMode> {
 }
 
 impl MergeMode {
+    /// The mode for this pull, without changing the repository's setting for new lessons.
+    pub(crate) fn for_pull(self, compaction: bool) -> Self {
+        if compaction && self == Self::Auto {
+            Self::Ask
+        } else {
+            self
+        }
+    }
+
     /// Whether it is `ask`, the default.
     pub(super) fn is_ask(&self) -> bool {
         *self == Self::Ask
@@ -455,6 +466,11 @@ pub(super) async fn follow(
     let Some(pull) = store.pull else {
         return Ok(Followed::default());
     };
+    if pull.compaction && pull.commit.is_empty() {
+        // Found on GitHub rather than validated by this boss: only watch its outcome.
+        return Ok(Followed::default());
+    }
+    let mode = mode.for_pull(pull.compaction);
     // A round sent before a restart goes on, whether or not a repair is still needed (#2848).
     super::repair::recover(profile, repo, &pull, workers, now)?;
     let follow = Follow {
@@ -491,6 +507,13 @@ pub(super) async fn follow(
         followed.said.insert(0, told);
     }
     Ok(followed)
+}
+
+pub(super) async fn merge_base(repo: &Repo, head: &str, base: &str) -> Result<String> {
+    Ok(git(&repo.path, &["merge-base", head, base])
+        .await?
+        .trim()
+        .to_owned())
 }
 
 impl Follow<'_> {
@@ -573,6 +596,11 @@ impl Follow<'_> {
         let (id, ready, passed) = match readiness {
             Readiness::Ready { id, head, passed } => (id, head, passed),
             Readiness::Outdated(_) => return follow.update(&base, &head, &lines).await,
+            Readiness::Repair(_) if pull.compaction => {
+                return follow
+                    .leave(&head, "the compaction needs changes; review it on GitHub")
+                    .await;
+            }
             Readiness::Repair(needs) if needs.head == head => {
                 return super::repair::needed(profile, repo, pull, workers, asked, &needs, now);
             }
@@ -771,8 +799,8 @@ impl Follow<'_> {
     /// section, with lines of its lessons (see the module's docs).
     async fn gate(&self, base: &str, head: &str) -> Result<Gate> {
         let (repo, pull) = (self.repo, self.pull);
-        let fork = git(&repo.path, &["merge-base", head, base]).await?;
-        let fork = fork.trim();
+        let fork = merge_base(repo, head, base).await?;
+        let fork = fork.as_str();
         let changed = git(
             &repo.path,
             &[
@@ -811,6 +839,19 @@ impl Follow<'_> {
         let (outside_after, section_after) = split(&after);
         if outside_before != outside_after {
             return left("it changes the development skill outside its Lessons section");
+        }
+        if pull.compaction {
+            if head != pull.commit || fork != pull.base {
+                return left("the compaction changed since the boss proposed it");
+            }
+            if base != fork
+                && development_skill(&repo.path, base)
+                    .await?
+                    .is_none_or(|skill| skill.file != pull.file || skill.text != before)
+            {
+                return left("the development skill changed on the base during compaction");
+            }
+            return Ok(Gate::Lines(Vec::new()));
         }
         let mut old: HashMap<&str, usize> = HashMap::new();
         for line in &section_before {
@@ -1025,13 +1066,21 @@ impl Follow<'_> {
             .map(|(_, line)| line.clone())
             .filter(|line| !there.contains(line.as_str()))
             .collect();
-        if new.is_empty() {
+        if new.is_empty() && !pull.compaction {
             return self
                 .leave(head, "its base has each of its lines already")
                 .await;
         }
-        let content = with_lessons(&text, &new);
-        let warning = size_warning(&text, &content);
+        let (content, warning) = if pull.compaction {
+            (
+                file_at(&repo.path, head, &pull.file).await?,
+                pull.size_warning.clone(),
+            )
+        } else {
+            let content = with_lessons(&text, &new);
+            let warning = size_warning(&text, &content);
+            (content, warning)
+        };
         if lf_bytes(content.as_bytes()) > MAX_SKILL_BYTES {
             let reason = format!(
                 "adding the lessons to the new base would exceed the skill's limit{warning}. \
@@ -1066,6 +1115,15 @@ impl Follow<'_> {
         .await;
         let merge = match merged {
             Ok(merge) => merge,
+            Err(error) if pull.compaction => {
+                let why = line(&format!("{error:#}"));
+                return self
+                    .leave(
+                        head,
+                        &format!("the compaction branch couldn't be updated: {why}"),
+                    )
+                    .await;
+            }
             Err(error) => {
                 return self
                     .reopen(base, &resolved, &content, lines, &error, &warning)
@@ -1166,6 +1224,7 @@ impl Follow<'_> {
             labels: labels.clone(),
             at_unix: now,
             lessons: kept,
+            compaction: false,
             size_warning: warning.to_owned(),
             commit: resolved.to_owned(),
             following: Following::opened(),
@@ -1315,7 +1374,7 @@ fn short(commit: &str) -> &str {
 
 /// The Lessons section of a skill file's `lines`: its heading's index, and the index past its
 /// end.
-fn section(lines: &[&str]) -> Option<(usize, usize)> {
+pub(super) fn section(lines: &[&str]) -> Option<(usize, usize)> {
     let found = headings(lines);
     let title = SECTION.trim_start_matches('#').trim();
     let n = found.iter().position(|&(at, level)| {

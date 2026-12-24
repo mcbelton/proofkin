@@ -217,7 +217,7 @@ const ADDS_LESSON: &str = "it adds a lesson to the Lessons section: a repair onl
                            drops this pull request's lessons";
 
 /// Whether `line` starts as a lesson's line does, with one of [`BULLETS`].
-fn bullet(line: &str) -> bool {
+pub(super) fn bullet(line: &str) -> bool {
     BULLETS.iter().any(|bullet| line.starts_with(bullet))
 }
 
@@ -242,7 +242,7 @@ fn minus<'a>(lines: &[&'a str], other: &[&str]) -> Vec<&'a str> {
 
 /// Why lesson line `line`, which `whose` names, breaks a line rule: what it says is empty,
 /// longer than [`MAX_LESSON`] characters, or holds hidden or control characters.
-fn invalid(line: &str, whose: impl Fn() -> String) -> Option<Refusal> {
+pub(super) fn invalid(line: &str, whose: impl Fn() -> String) -> Option<Refusal> {
     let said = lesson_said(line);
     if said.is_empty() {
         return Some(Refusal::line(format!(

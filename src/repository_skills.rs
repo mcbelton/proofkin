@@ -110,7 +110,7 @@ pub fn load(root: &Path) -> Loaded {
 }
 
 /// The skill files of the repository at `root`, sorted; none if it has no skills folder.
-fn skill_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn skill_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     for folder in [".proofkin", DIR] {
         match std::fs::symlink_metadata(root.join(folder)) {
             Ok(meta) if meta.is_dir() => {}

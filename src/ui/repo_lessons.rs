@@ -422,12 +422,13 @@ pub(super) async fn lessons_pulls(State(s): State<AppState>) -> Result<Json<Valu
             let next = s
                 .lessons
                 .track(repo, pull.number, &pull.branch, |look| look.next);
+            let merge = listing.merge.for_pull(pull.compaction);
             let mut pull = json!(pull);
             pull["next_look"] = json!(next.to_rfc3339());
             pulls.push(json!({
                 "name": repo.name,
                 "repository": listing.repository,
-                "merge": listing.merge,
+                "merge": merge,
                 "repairs": listing.repairs,
                 "pull_request": pull,
                 "workers": peers,
