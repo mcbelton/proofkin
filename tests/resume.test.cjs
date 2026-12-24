@@ -12,7 +12,7 @@ const { resumeLists, resumeAsk, resumeSendsBack, resumeSendBackText, resumeOnlyA
   vm.runInThisContext(`${code}\n;({ resumeLists, resumeAsk, resumeSendsBack, resumeSendBackText, resumeOnlyAgainText, resumeStaysText, resumeOffer, resumeRunState })`);
 
 // A run where design, impl and docs finished, the review failed and ship didn't run, as
-// GET /api/runs/ID's `resume` says (src/resume.rs Resumed::preview). The review builds on
+// GET /api/runs/ID/resume-preview says (src/resume.rs Resumed::preview). The review builds on
 // impl's committed work, so it can send it back: impl is done again, and docs and the
 // review, which run after it, run again.
 const review = {
@@ -127,19 +127,21 @@ assert.strictEqual(resumeOffer(stopped, stopped, [{ id: "r1", resumed_by: [] }])
 
 // The evidence run dialog: Resume… while it can be resumed, else why not, but not when
 // every step is done, and the runs it resumes and that resume it.
-const details = (resume, summary = {}) => ({ resume, summary: { id: "r1", resumes: null, resumed_by: [], ...summary } });
-assert.deepStrictEqual(resumeRunState(details(preview)), { resumes: null, resumedBy: [], offer: true, why: null });
-assert.deepStrictEqual(resumeRunState(details({ refused: "every step of run r1 is done: there is nothing to resume" })),
+const details = (can_resume, summary = {}) => ({ can_resume, summary: { id: "r1", resumes: null, resumed_by: [], ...summary } });
+assert.deepStrictEqual(resumeRunState(details(true)), { resumes: null, resumedBy: [], offer: true, why: null });
+assert.deepStrictEqual(resumeRunState(details(false)),
   { resumes: null, resumedBy: [], offer: false, why: null });
-const tampered = "step impl of run r1 doesn't check out: its signature doesn't match its record";
-assert.deepStrictEqual(resumeRunState(details({ refused: tampered })), { resumes: null, resumedBy: [], offer: false, why: tampered });
-assert.deepStrictEqual(resumeRunState(details(preview, { resumes: "r0", resumed_by: ["r2"] })),
+assert.deepStrictEqual(resumeRunState(details(false, { resumes: "r0", resumed_by: ["r2"] })),
   { resumes: "r0", resumedBy: ["r2"], offer: false, why: null });
+// Another agent's run, or one being resumed now, says why it offers no Resume….
+const refused = "run r1 is being resumed by run r2, which is still going";
+assert.deepStrictEqual(resumeRunState({ ...details(false), resume_refused: refused }),
+  { resumes: null, resumedBy: [], offer: false, why: refused });
 // A team run this agent led for boss's team step goes on when boss resumes its plan.
 const led = [{ plan: 4, step: "build", status: "failed", run: "r1", for_peer: "boss" }];
-assert.deepStrictEqual(resumeRunState(details(preview), led),
+assert.deepStrictEqual(resumeRunState(details(true), led),
   { resumes: null, resumedBy: [], offer: false, why: "it ran boss's team step, so boss resumes the plan that step is in" });
-assert.strictEqual(resumeRunState(details(preview), [{ ...led[0], for_peer: undefined }]).offer, true);
-assert.strictEqual(resumeRunState(details(preview), [{ ...led[0], run: "r9" }]).offer, true, "another run's");
+assert.strictEqual(resumeRunState(details(true), [{ ...led[0], for_peer: undefined }]).offer, true);
+assert.strictEqual(resumeRunState(details(true), [{ ...led[0], run: "r9" }]).offer, true, "another run's");
 
 console.log("ok: resuming a run");

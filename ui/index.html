@@ -3579,6 +3579,7 @@
   <template>
     <form method="dialog" id="resume-form" novalidate>
       <h2 id="resume-h">Resume run</h2>
+      <p id="resume-loading" role="status" hidden>Loading the resume preview…</p>
       <p class="muted small" id="resume-intro">A new run of the same plan. The steps that finished are reused with their signed results and work, and get no task; the others run in plan order, and so do the steps after any step done again.</p>
       <div class="resume-lists" id="resume-lists" aria-live="polite"></div>
       <div class="resume-failed" id="resume-failed"></div>

@@ -1,0 +1,356 @@
+//! #3887: measure a warm detail read, not profile creation, peer startup or index building.
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::evidence::{CheckResult, Evidence, EvidenceKind, GitCommit, sha256_hex};
+use crate::github::{Repo, RepoStore};
+use crate::plan::conventions;
+use crate::pulls::retry;
+use crate::test_peers::TestPeers;
+use crate::ui::images::tests::Boss;
+
+const HISTORY: usize = 927;
+
+async fn setup(s: &Shared) -> TestPeers {
+    let profile = &s.info.profile;
+    let path = s.info.workspace.join("app");
+    fs::create_dir_all(path.join(".proofkin")).unwrap();
+    fs::write(
+        path.join(conventions::FILE),
+        "---\nsquad: devs\nverify: fmt, clippy\nwait: overlapping\nsteps: 3-8\n---\n",
+    )
+    .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "example/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+            path,
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let linked = conventions::Linked::of(profile);
+    assert_eq!(linked.repos.len(), 1, "{:?}", linked.left_out);
+    let checks = &linked.repos[0].conventions.verify;
+    let names: Vec<_> = (1..=11).map(|i| format!("worker{i}")).collect();
+    let mut squads = SquadStore::default();
+    squads.set("devs", names.clone()).unwrap();
+    squads.set("reviewers", names[5..].to_vec()).unwrap();
+    squads.save(&profile.squads_path()).unwrap();
+    *s.squads.lock().unwrap() = squads;
+
+    let peers: Vec<_> = names
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name, "trust": { "own": true, "can_delegate": true },
+                "hello": { "capabilities": ["copilot"], "shares": [{
+                    "name": "app", "repo": "example/app", "access": "full",
+                    "worktrees": true, "checks": checks, "pull_requests": true
+                }] }
+            })
+        })
+        .collect();
+    let peers: TestPeers = serde_json::from_value(json!({ "peers": peers })).unwrap();
+    peers.allow(profile).unwrap();
+    for peer in peers.trusted().unwrap() {
+        s.agent.allow(peer);
+    }
+    peers.connect(&s.agent).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while s.agent.peers().len() != names.len() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("all eleven workers connected");
+    peers
+}
+
+fn signed_step(boss: &Agent, peer: &crate::test_peers::TestPeer, n: usize) -> StepState {
+    let file = format!("src/report{n}.rs");
+    let patch = format!(
+        "diff --git a/{file} b/{file}\nnew file mode 100644\n--- /dev/null\n+++ b/{file}\n\
+         @@ -0,0 +1,200 @@\n{}",
+        (1..=200)
+            .map(|i| format!("+pub const COLUMN_{i}: &str = \"report_{n}_field_{i}\";\n"))
+            .collect::<String>()
+    );
+    let mut evidence = Evidence::new(
+        EvidenceKind::Task,
+        &peer.name,
+        peer.id(),
+        boss.id(),
+        n as u64,
+    );
+    evidence.share = Some("app".into());
+    evidence.attempts = 1;
+    evidence.git = Some(GitCommit {
+        branch: format!("proofkin/boss/{n}"),
+        base: "a".repeat(40),
+        commit: Some(format!("{n:040x}")),
+        files: vec![file.clone()],
+        patch_sha256: Some(sha256_hex(patch.as_bytes())),
+        merged: None,
+        left_out: vec![],
+    });
+    for name in ["fmt", "clippy"] {
+        evidence.checks.push(CheckResult {
+            name: name.into(),
+            command: format!("cargo {name}"),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1200,
+            output: (1..=32)
+                .map(|i| format!("Checking report component {i} of {file}\n"))
+                .collect(),
+            cost: None,
+        });
+    }
+    let output = format!("Added the report columns in {file} and checked the export.");
+    StepState::Done {
+        peer: peer.name.clone(),
+        evidence: Some(evidence.sign(&output, &peer.key())),
+        output,
+        verified: true,
+        patch: Some(patch),
+        model: None,
+        note: None,
+        pull: None,
+        built_on: None,
+    }
+}
+
+fn save_runs(s: &Shared, peers: &TestPeers) {
+    let dir = s.info.profile.runs_dir();
+    // Sign eight steps once. A saved run's id isn't part of its steps' signatures.
+    let mut states = BTreeMap::new();
+    let mut text = String::from("claim: export The report includes the new export columns\n");
+    for n in 1..=8 {
+        text.push_str(&format!(
+            "work{n} #devs:app verify=fmt,clippy claims=export Add export columns in src/report{n}.rs\n"
+        ));
+        states.insert(
+            format!("work{n}"),
+            signed_step(&s.agent, &peers.peers[n - 1], n),
+        );
+    }
+    let record = |id: &str, text: &str, states: &BTreeMap<String, StepState>| {
+        let plan = Plan::parse(text).unwrap();
+        let mut run = RunRecord::new(
+            "boss",
+            &s.agent.id().to_string(),
+            text,
+            &plan,
+            states,
+            crate::runs::unix_now() - 600,
+        );
+        run.id = id.into();
+        for peer in &peers.peers {
+            run.peer_ids
+                .insert(peer.name.clone(), peer.id().to_string());
+        }
+        run
+    };
+    record("finished", &text, &states).save(&dir).unwrap();
+    let short = text.lines().take(5).collect::<Vec<_>>().join("\n");
+    let cancelled = |peer| StepState::Cancelled {
+        peer,
+        by: "boss".into(),
+        why: None,
+    };
+    states.insert("work4".into(), cancelled(Some("worker4".into())));
+    record("cancelled", &short, &states).save(&dir).unwrap();
+    let earlier = format!(
+        "{}\nship after work1 pr #devs:app",
+        short.lines().take(4).collect::<Vec<_>>().join("\n")
+    );
+    states.insert("ship".into(), cancelled(Some("worker1".into())));
+    let mut history = record("older", &earlier, &states);
+    for n in 1..=HISTORY {
+        history.id = format!("older-{n}");
+        history.started_unix -= 600;
+        history.save(&dir).unwrap();
+    }
+    for state in states.values_mut() {
+        *state = cancelled(None);
+    }
+    record("unstarted", &short, &states).save(&dir).unwrap();
+    assert_eq!(s.runs_index.runs().len(), HISTORY + 3);
+    let older = dir.join("older-1");
+    let record_bytes = fs::metadata(older.join("run.json")).unwrap().len();
+    assert!(record_bytes >= 12 * 1024);
+    for n in 1..=3 {
+        let patch = older.join(format!("work{n}.patch"));
+        assert!(fs::metadata(patch).unwrap().len() >= 8 * 1024);
+    }
+}
+
+fn save_receipts(profile: &Profile) {
+    let dir = profile.pull_retries_dir();
+    fs::create_dir_all(&dir).unwrap();
+    for n in 1..=HISTORY {
+        let receipt = json!({
+            "run": format!("older-{n}"), "step": "ship", "task": n,
+            "pull": { "number": n, "url": format!("https://github.com/example/app/pull/{n}") },
+            "work": {
+                "peer": "worker1", "branch": "proofkin/boss/1", "commit": format!("{:040x}", 1),
+                "repo": { "host": "github.com", "slug": "example/app" }
+            }
+        });
+        fs::write(dir.join(format!("{n}.json")), receipt.to_string()).unwrap();
+    }
+    assert!(
+        retry::for_run(profile, "older-1")
+            .unwrap()
+            .contains_key("ship")
+    );
+}
+
+fn timed<T>(read: impl FnOnce() -> T) -> (T, Duration) {
+    let start = Instant::now();
+    let result = read();
+    (result, start.elapsed())
+}
+
+async fn timed_get(boss: &Boss, path: &str) -> (Value, Duration) {
+    let start = Instant::now();
+    let (status, body) = boss.get(path).await;
+    let elapsed = start.elapsed();
+    assert_eq!(status, 200, "GET {path}: {body}");
+    (body, elapsed)
+}
+
+// Keep the standalone receipt scan as a control even when the preview skips it.
+// The last two columns measure separate requests, not sums of overlapping probes.
+async fn sample(boss: &Boss, id: &str, signed: usize) -> [Duration; 8] {
+    let path = format!("/api/runs/{id}");
+    let (details, total) = timed_get(boss, &path).await;
+    let (preview, resume) = timed_get(boss, &format!("{path}/resume-preview")).await;
+    let s = &boss.server.shared;
+    let profile = &s.info.profile;
+    let dir = profile.runs_dir();
+    let (run, load) = timed(|| RunRecord::load(&dir, id).unwrap());
+    let (report, verify) = timed(|| run.reverified(Some(&dir.join(id))));
+    let (patches, patch) = timed(|| {
+        run.steps
+            .iter()
+            .filter_map(|r| {
+                fs::read_to_string(dir.join(id).join(format!("{}.patch", r.step.id))).ok()
+            })
+            .collect::<Vec<_>>()
+    });
+    let (links, snapshot) = timed(|| resumed_by(s, id));
+    let (pulls, pull) = timed(|| run_pulls_json(s, &report.0));
+    let (receipts, retry) = timed(|| retry::for_run(profile, id).unwrap());
+
+    assert_eq!(details["summary"]["steps_done"], signed);
+    assert!(links.is_some() && receipts.is_empty());
+    assert_eq!(patches.len(), signed);
+    assert_eq!(pulls.len(), signed);
+    let signatures = details["signatures"].as_array().unwrap();
+    assert_eq!(signatures.len(), signed);
+    assert!(
+        signatures
+            .iter()
+            .all(|c| c["ok"] == true && c["text"].as_str().unwrap().contains("patch intact"))
+    );
+    assert!(details.get("resume").is_none());
+    assert_eq!(details["can_resume"], id != "finished");
+    if id == "finished" {
+        assert_eq!(details["summary"]["steps"], 8);
+        assert_eq!(details["summary"]["passed"], true);
+        assert!(preview["refused"].as_str().unwrap().contains("every step"));
+    } else {
+        assert_eq!(details["summary"]["steps"], 4);
+        let verdict = details["verdict"].as_str().unwrap();
+        assert!(verdict.starts_with("CANCELLED:"));
+        assert_eq!(preview["reused"].as_array().unwrap().len(), signed);
+        let failed = preview["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 4 - signed);
+        for step in failed {
+            let places = step["places"].as_array().unwrap();
+            assert_eq!(
+                places
+                    .iter()
+                    .filter(|p| p.as_str().unwrap().starts_with('@'))
+                    .count(),
+                11,
+                "{preview}"
+            );
+            assert!(places.contains(&json!("#reviewers:app")));
+        }
+    }
+    [load, verify, patch, snapshot, retry, pull, resume, total]
+}
+
+async fn row(boss: &Boss, id: &str, signed: usize, receipts: usize) {
+    sample(boss, id, signed).await;
+    let mut samples = [[Duration::ZERO; 8]; 3];
+    for times in &mut samples {
+        *times = sample(boss, id, signed).await;
+    }
+    let mut line = format!("{id:10} {receipts:8}");
+    let mut medians = samples[0];
+    for (col, median) in medians.iter_mut().enumerate() {
+        let mut times = samples.map(|row| row[col]);
+        times.sort();
+        *median = times[1];
+        line.push_str(&format!(" {:9.3}", median.as_secs_f64() * 1000.0));
+    }
+    eprintln!("{line}");
+    let [.., total] = medians;
+    assert!(
+        total < Duration::from_millis(300),
+        "{id} run with {receipts} receipts took {total:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_run_details_among_930_runs_verify_patches_and_offer_other_placements() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    let (_, build) = timed(|| save_runs(s, &peers));
+    eprintln!("Saved and indexed 930 runs in {build:?}");
+    for receipts in [0, HISTORY] {
+        if receipts != 0 {
+            let (_, build) = timed(|| save_receipts(&s.info.profile));
+            eprintln!("Added {HISTORY} receipts in {build:?}");
+        }
+        eprintln!("Warm medians of three (ms); preview and details are independent GETs");
+        eprintln!(
+            "run        receipts      load    verify   patches  snapshot     retry     pulls   preview   details"
+        );
+        row(&boss, "finished", 8, receipts).await;
+        row(&boss, "cancelled", 3, receipts).await;
+        row(&boss, "unstarted", 0, receipts).await;
+    }
+
+    // An unreadable receipt matters only when a PR step could continue a pull.
+    let path = "/api/runs/older-1/resume-preview";
+    let (preview, _) = timed_get(&boss, path).await;
+    assert_eq!(preview["failed"][0]["pull_request"], 1);
+    let receipt = s.info.profile.pull_retries_dir().join("1.json");
+    fs::write(receipt, "{").unwrap();
+    let (preview, _) = timed_get(&boss, path).await;
+    assert!(preview["refused"].as_str().unwrap().contains("1.json"));
+    let (finished, _) = timed_get(&boss, "/api/runs/finished/resume-preview").await;
+    assert!(finished["refused"].as_str().unwrap().contains("every step"));
+    let (cancelled, _) = timed_get(&boss, "/api/runs/cancelled/resume-preview").await;
+    assert_eq!(cancelled["failed"][0]["step"], "work4");
+    let resume = crate::resume::prepare_profile(
+        &s.info.profile,
+        "older-1",
+        &s.agent.id().to_string(),
+        &crate::resume::Ask::default(),
+    );
+    assert!(resume.is_err_and(|e| e.to_string().contains("1.json")));
+    boss.agent.shutdown().await;
+}

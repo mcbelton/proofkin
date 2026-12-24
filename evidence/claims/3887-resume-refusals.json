@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "RUNS-RESUME-PREVIEW-FOLLOWS",
+      "area": "web ui",
+      "claim": "GET /api/runs/{id}/resume-preview refuses a run that a run saved by another process resumes, naming it, and offers the resume again once that run's folder is removed.",
+      "tests": [
+        "lib::ui::runs::a_resume_preview_follows_runs_another_process_saves_and_removes"
+      ]
+    },
+    {
+      "id": "RUNS-DETAIL-RESUME-REFUSED",
+      "area": "web ui",
+      "claim": "GET /api/runs/{id} says in resume_refused, in the preview's words but without computing it, why an unfinished run can't be resumed when it is another agent's or is being resumed now. The evidence run shows that reason where Resume… would be.",
+      "tests": [
+        "lib::ui::runs::a_runs_details_say_when_only_another_agent_can_resume_it",
+        "ui::a_stopped_run_resumes_through_the_api",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on"
+      ]
+    }
+  ]
+}

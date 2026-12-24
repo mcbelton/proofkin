@@ -439,7 +439,7 @@ function planResumeParts(p, plans, offer) {
   const [planId, runId] = [p.id, offer.runId];
   const actions = [];
   if (st.resumedIn) actions.push(planResumedLink(st.resumedIn));
-  else if (st.offer) actions.push(resumeButton(runId, null, planContinuedBy(state.tasks ?? [], runId)));
+  else if (st.offer) actions.push(resumeButton(runId, planContinuedBy(state.tasks ?? [], runId)));
   actions.push(...planFamilyContinued(p, plans).map(planResumedLink));
   const builds = planFamilyBuildsOn(p);
   const basis = builds.length

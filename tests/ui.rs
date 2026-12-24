@@ -4265,17 +4265,64 @@ async fn opening_short_and_long_evidence_runs_among_901_saved_runs() {
             let signatures = details["signatures"].as_array().unwrap();
             assert_eq!(signatures.len(), steps);
             assert!(signatures.iter().all(|check| check["ok"] == true));
-            assert_eq!(
-                details["resume"]["refused"],
-                format!("every step of run {id} is done: there is nothing to resume")
-            );
+            assert_eq!(details["can_resume"], false);
+            assert!(details.get("resume").is_none());
         }
         samples.sort();
         eprintln!(
             "GET {path} ({steps} steps): {samples:?}, median {:?}",
             samples[2]
         );
+        let preview = page
+            .call("GET", &format!("{path}/resume-preview"), None)
+            .await;
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert_eq!(
+            preview.json()["refused"],
+            format!("every step of run {id} is done: there is nothing to resume")
+        );
     }
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn reopening_a_run_rejects_a_signed_record_changed_since_the_first_request() {
+    use proofkin::plan::StepState;
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let (page, profile) = indexed_evidence_runs(home.path(), 1).await;
+    let path = "/api/runs/run-0001";
+    let first = page.call("GET", path, None).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["signatures"][0]["ok"], true);
+
+    // Leave the output, signature, saved verified flag and in-memory index untouched.
+    let dir = profile.runs_dir();
+    let mut run = RunRecord::load(&dir, "run-0001").unwrap();
+    let StepState::Done {
+        evidence: Some(evidence),
+        ..
+    } = &mut run.steps[0].state
+    else {
+        panic!("expected a signed step");
+    };
+    evidence.attempts += 1;
+    std::fs::write(
+        dir.join(&run.id).join("run.json"),
+        serde_json::to_vec_pretty(&run).unwrap(),
+    )
+    .unwrap();
+
+    let next = page.call("GET", path, None).await;
+    assert_eq!(next.status, 200, "{}", next.body);
+    let details = next.json();
+    let checks = details["signatures"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["step"], "work1");
+    assert_eq!(checks[0]["ok"], false);
+    assert_eq!(checks[0]["text"], "invalid signature");
+    assert!(checks[1..].iter().all(|check| check["ok"] == true));
     page.agent.shutdown().await;
 }
 
@@ -4312,8 +4359,12 @@ async fn the_run_report_and_resume_preview_recheck_the_saved_work() {
     assert_eq!(details["summary"]["resumed_by"], json!(expected.resumed_by));
     assert_eq!(details["summary"]["steps_done"], 2);
     assert_eq!(details["signatures"][0]["ok"], false);
+    let preview = page
+        .call("GET", "/api/runs/run-0001/resume-preview", None)
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
     assert!(
-        details["resume"]["refused"]
+        preview.json()["refused"]
             .as_str()
             .unwrap()
             .contains("step work1 of run run-0001 doesn't check out")
@@ -11988,11 +12039,11 @@ async fn plan_and_owner_opt_outs_leave_machine_stops_for_the_owner() {
                 .join("auto-resume.pending")
                 .exists()
         );
-        let detail = page
-            .call("GET", &format!("/api/runs/{id}"), None)
+        let preview = page
+            .call("GET", &format!("/api/runs/{id}/resume-preview"), None)
             .await
             .json();
-        assert_eq!(detail["resume"]["runs"], json!(["work"]));
+        assert_eq!(preview["runs"], json!(["work"]));
     }
     advance_resume_wait(301).await;
     assert_eq!(saved_resume_run(&page, 2).await.len(), 2);
@@ -13626,11 +13677,14 @@ async fn web_pause_controls_refuse_new_work_and_let_a_waiting_step_move() {
     let cancelled = cancelled.json();
     let run = cancelled["run"].as_str().unwrap();
     let path = format!("/api/runs/{run}");
-    let details = page.call("GET", &path, None).await.json();
-    assert_eq!(details["resume"]["reused"], json!(["first"]), "{details}");
-    assert_eq!(details["resume"]["runs"], json!(["work"]), "{details}");
+    let preview = page
+        .call("GET", &format!("{path}/resume-preview"), None)
+        .await
+        .json();
+    assert_eq!(preview["reused"], json!(["first"]), "{preview}");
+    assert_eq!(preview["runs"], json!(["work"]), "{preview}");
     assert!(
-        details["resume"]["failed"][0]["places"]
+        preview["failed"][0]["places"]
             .as_array()
             .unwrap()
             .contains(&json!("@other:app"))
@@ -13731,9 +13785,18 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
     assert_eq!(detail["output"], "Cancelled by you.");
     let path = format!("/api/runs/{id}");
     let details = page.call("GET", &path, None).await.json();
-    assert_eq!(details["resume"]["reused"], json!(["first"]), "{details}");
-    assert_eq!(details["resume"]["runs"], json!(["second"]), "{details}");
-    assert_eq!(details["resume"]["steps"][1]["status"], "cancelled");
+    assert!(details.get("resume").is_none());
+    assert_eq!(details["can_resume"], true);
+    let preview = page
+        .call("GET", &format!("{path}/resume-preview"), None)
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert!(preview.headers.contains("cache-control: no-store"));
+    assert!(!preview.headers.contains("etag:"));
+    let preview = preview.json();
+    assert_eq!(preview["reused"], json!(["first"]), "{preview}");
+    assert_eq!(preview["runs"], json!(["second"]), "{preview}");
+    assert_eq!(preview["steps"][1]["status"], "cancelled");
     assert_eq!(
         details["verdict"],
         "CANCELLED: 1/2 claims proven, 1/2 steps done"
@@ -13997,7 +14060,7 @@ async fn a_peer_reply_racing_cancellation_only_saves_the_plan_once() {
     worker.shutdown().await;
 }
 
-/// A run that stopped resumes through the API: its details say what resuming it reuses and
+/// A run that stopped resumes through the API: its preview says what resuming it reuses and
 /// runs, each step as it ended and the steps it runs after, which step its failed review can
 /// send its work back to and what would run then, and the other folders the plan check
 /// accepts for the review to run on again (one that can't take applied work isn't one); a
@@ -14142,40 +14205,40 @@ async fn a_stopped_run_resumes_through_the_api() {
         "{details}"
     );
     assert_eq!(graph[1]["after"], json!(["impl"]), "{details}");
-    let resume = &details["resume"];
-    assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{details}");
-    assert_eq!(resume["runs"], serde_json::json!(["review"]), "{details}");
+    assert!(details.get("resume").is_none());
+    assert_eq!(details["can_resume"], true);
+    assert_eq!(details["resume_refused"], Value::Null);
+    let preview = format!("/api/runs/{id}/resume-preview");
+    let resume = get(preview.clone()).await;
+    assert_eq!(resume["reused"], serde_json::json!(["impl"]), "{resume}");
+    assert_eq!(resume["runs"], serde_json::json!(["review"]), "{resume}");
     let failed = &resume["failed"][0];
-    assert_eq!(failed["step"], "review", "{details}");
-    assert_eq!(failed["peer"], "worker", "{details}");
-    assert_eq!(
-        failed["send_back"],
-        serde_json::json!(["impl"]),
-        "{details}"
-    );
+    assert_eq!(failed["step"], "review", "{resume}");
+    assert_eq!(failed["peer"], "worker", "{resume}");
+    assert_eq!(failed["send_back"], serde_json::json!(["impl"]), "{resume}");
     assert_eq!(
         resume["steps"],
         serde_json::json!([
             { "step": "impl", "status": "done", "after": [] },
             { "step": "review", "status": "failed", "after": ["impl"] },
         ]),
-        "{details}"
+        "{resume}"
     );
     assert_eq!(
         failed["runs_if_sent_back"],
         serde_json::json!(["impl", "review"]),
-        "{details}"
+        "{resume}"
     );
-    assert_eq!(failed["on"], "@worker:app", "{details}");
-    assert_eq!(failed["movable"], true, "{details}");
+    assert_eq!(failed["on"], "@worker:app", "{resume}");
+    assert_eq!(failed["movable"], true, "{resume}");
     assert_eq!(
         failed["places"],
         serde_json::json!(["@worker:web", "#any:app", "#any:web"]),
-        "{details}"
+        "{resume}"
     );
 
-    // impl's work no longer matches its signed record: its details and resuming it say so,
-    // naming the step.
+    // Change the patch after a good preview. Starting from that dialog must recheck it
+    // even before another report or preview has seen the change.
     let patch = Profile::open_in(home.path(), "boss")
         .unwrap()
         .runs_dir()
@@ -14184,9 +14247,6 @@ async fn a_stopped_run_resumes_through_the_api() {
     let work = std::fs::read_to_string(&patch).unwrap();
     std::fs::write(&patch, format!("{work}\n")).unwrap();
     let tampered = format!("step impl of run {id} doesn't check out: ");
-    let details = get(format!("/api/runs/{id}")).await;
-    let why = details["resume"]["refused"].as_str().unwrap_or_default();
-    assert!(why.starts_with(&tampered), "{details}");
     let refused = post(format!("/api/runs/{id}/resume"), serde_json::json!({})).await;
     assert_eq!(refused.status, 400, "{}", refused.body);
     let why = refused.json()["error"]
@@ -14194,6 +14254,10 @@ async fn a_stopped_run_resumes_through_the_api() {
         .unwrap_or_default()
         .to_owned();
     assert!(why.starts_with(&tampered), "{why}");
+    let changed = get(format!("/api/runs/{id}")).await;
+    assert_eq!(changed["signatures"][0]["step"], "impl");
+    assert_eq!(changed["signatures"][0]["ok"], false);
+    assert_eq!(get(preview.clone()).await["refused"], why);
     std::fs::write(&patch, work).unwrap();
 
     // What can't be resumed is refused, saying why.
@@ -14250,6 +14314,10 @@ async fn a_stopped_run_resumes_through_the_api() {
     assert_eq!(next["resumes"], id.as_str(), "{active}");
     assert_eq!(next["plan"], started["plan"], "{active}");
     assert_eq!(next["step_outcomes"]["review"], Value::Null, "{active}");
+    assert_eq!(get(preview.clone()).await["refused"], why);
+    let details = get(format!("/api/runs/{id}")).await;
+    assert_eq!(details["can_resume"], false);
+    assert_eq!(details["resume_refused"], why);
 
     // impl writes the changelog; the review passes on its new work.
     gate.add_permits(1);
@@ -14266,12 +14334,14 @@ async fn a_stopped_run_resumes_through_the_api() {
     let why = response["error"].as_str().unwrap();
     assert!(why.contains(&format!("run {id}")), "{why}");
     assert!(why.contains(new["id"].as_str().unwrap()), "{why}");
+    assert_eq!(get(preview).await["refused"], why);
     assert_eq!(
         old["resumed_by"],
         Value::Array(vec![new["id"].clone()]),
         "{runs:?}"
     );
     let details = get(format!("/api/runs/{id}")).await;
+    assert_eq!(details["can_resume"], false);
     assert_eq!(
         details["summary"]["resumed_by"],
         Value::Array(vec![new["id"].clone()]),
@@ -14384,6 +14454,80 @@ async fn squad_page(
         .await;
     assert_eq!(made.status, 200, "{}", made.body);
     (page, members)
+}
+
+#[tokio::test]
+async fn a_resume_rechecks_squads_changed_since_its_preview() {
+    use proofkin::plan::{Plan, StepState};
+    use proofkin::runs::RunRecord;
+
+    let home = tempfile::tempdir().unwrap();
+    let (page, members) = squad_page(home.path(), 100, None).await;
+    let dir = Profile::open_in(home.path(), "boss").unwrap().runs_dir();
+    let path = "/api/runs/stopped/resume-preview";
+    let missing = page.call("GET", path, None).await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    assert!(
+        missing.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("stopped")
+    );
+
+    let text = "retro: off\nwork @m1:data Count the files";
+    let cancelled = StepState::Cancelled {
+        peer: Some("m1".into()),
+        by: "boss".into(),
+        why: None,
+    };
+    let mut run = RunRecord::new(
+        "boss",
+        &page.id(),
+        text,
+        &Plan::parse(text).unwrap(),
+        &[("work".into(), cancelled)].into(),
+        proofkin::runs::unix_now(),
+    );
+    run.id = "stopped".into();
+    run.save(&dir).unwrap();
+    let offered = |preview: &Value, place: &str| {
+        preview["failed"][0]["places"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(place))
+    };
+    let preview = page.call("GET", path, None).await.json();
+    assert!(offered(&preview, "#devs:data"), "{preview}");
+    let removed = page.call("DELETE", "/api/squads/devs", None).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+
+    let start = "/api/runs/stopped/resume";
+    let ask = |on: &str| Some(json!({ "steps": { "work": { "how": "again", "on": on } } }));
+    let stale = page.call("POST", start, ask("#devs:data")).await;
+    assert_eq!(stale.status, 400, "{}", stale.body);
+    assert!(stale.body.contains("devs"), "{}", stale.body);
+    let preview = page.call("GET", path, None).await.json();
+    assert!(!offered(&preview, "#devs:data"));
+    assert!(!offered(&preview, "#new:data"));
+
+    // Without another preview, a placement that didn't exist then works now.
+    let made = page
+        .call(
+            "POST",
+            "/api/squads",
+            Some(json!({ "name": "new", "members": ["m2"] })),
+        )
+        .await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let started = page.call("POST", start, ask("#new:data")).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    runs_listed(page.port, &page.token, 2).await;
+    let resumed = RunRecord::load(&dir, started.json()["run"].as_str().unwrap()).unwrap();
+    assert!(matches!(&resumed.steps[0].state, StepState::Done { peer, .. } if peer == "m2"));
+    page.agent.shutdown().await;
+    for (member, _) in members {
+        member.shutdown().await;
+    }
 }
 
 /// What `page` answers when asked to run `prompt` with `provider` on `target`.
