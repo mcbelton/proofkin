@@ -606,3 +606,8 @@ ordinary tasks wait for a peer that dropped off to come back (default 60, see
 only a loopback address such as `http://127.0.0.1:8080` and refuse anything else, so no token
 can go elsewhere. Each setting also works under its
 name from before the rename (`P2PAGENTS_HOME`, ...).
+
+The [whole-page tests](web-ui.md) use `PROOFKIN_TEST_NOW=1738324800000` (Unix milliseconds,
+noon UTC on 31 January 2025) for the fixture, page and test agent. The command ignores this
+setting unless built with `test-peers` and running with stand-in peers, `--network local`
+and both the agent and web UI listening on loopback.

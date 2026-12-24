@@ -950,10 +950,17 @@ each job does to stay short (issue #1120):
   `ci.yml`; for other pull requests it shows as skipped. It builds with buildx and keeps its
   layers in GitHub Actions' cache, and the Dockerfile builds the dependencies in a layer of
   their own, so they compile again only when the manifest or lock file changes.
-- **The strict latency gate in a job of its own** (#2324). The `latency` job builds the
-  library's tests in release mode and runs only the chat memory's strict latency gate (a
-  context built in under 150 ms at p95), alongside `test`, so the suite never slows it. Its
-  release build has a cache of its own, saved from `main`. In the test parts that p95 is report-only.
+- **The strict latency gate in a job of its own** (#2324). The `latency` job runs the chat
+  memory's strict latency gate (a context built in under 150 ms at p95) and the web UI's
+  strict load budget in a release build, alongside `test`, so the suite never slows them.
+  Its build has a cache of its own, saved from `main`. In the test parts that p95 is report-only.
+- **The whole-page tests at two times of day, off pull requests** (#3612). `whole-page.yml`
+  runs the web UI's whole-page tests at both 00:30 and 12:00 UTC, on pushes to `main`,
+  nightly at 05:00 UTC and by hand, never on a pull request or a batch branch, so their CI
+  takes no longer. Only the tests and their child processes see the shifted clock. The
+  fixture, page and loopback test agent still start at noon UTC on 31 January 2025
+  (`PROOFKIN_TEST_NOW=1738324800000`), in every run, so both must show the same cards and
+  counts.
 - **One run per push.** Pull requests run the Windows tests inside the `ci` run, as its
   `windows` job (a call of `windows.yml`), only when the pull request has the `windows`
   label; without it the job shows as skipped. Adding the `windows` label starts a
@@ -1036,7 +1043,8 @@ run or one by hand) and its commit, and closes it; runs for pull requests and on
 branches leave it open. A pass on a commit that is no longer `main`'s head, as when runs on
 consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
 The `ci` workflow does the same for its Linux tests and image with **CI is failing on main**,
-and `ux.yml` with **UX check is failing on main**. All three issues open labeled `P0`. On
+`ux.yml` with **UX check is failing on main**, and `whole-page.yml` with **Whole-page clock
+check is failing on main**. All four issues open labeled `P0`. On
 `main`, each also reports a job GitHub cancelled after it ran past its time limit (a lost
 runner): the issue gets a line `` Job `test` was cancelled after running past its time limit in
 attempt 1. `` and then `GitHub kept its log: yes` or `no`, and `No other job failed.` when none

@@ -1427,6 +1427,7 @@ struct Inner {
     /// When this agent started: a step a kept run sent again that its peer stopped soon after
     /// is sent again (see [`Agent::restarted_within`]).
     started: tokio::time::Instant,
+    loopback_only: bool,
     step_task_grace: Duration,
     /// The connection whose loss started each peer's grace. Updated with `peers` locked
     /// first. Grace timers hold this lock through their effects so a reconnect cannot
@@ -1715,6 +1716,8 @@ impl Agent {
                     .collect(),
             ),
             started: tokio::time::Instant::now(),
+            loopback_only: config.network == Network::Local
+                && config.bind.is_some_and(|addr| addr.ip().is_loopback()),
             step_task_grace: config.step_task_grace,
             left: Mutex::new(HashMap::new()),
             departed: Mutex::new(HashMap::new()),
@@ -2490,6 +2493,11 @@ impl Agent {
     /// that its peer stopped meanwhile is sent again within it (#1991).
     pub fn restarted_within(&self, window: Duration) -> bool {
         self.inner.started.elapsed() < window
+    }
+
+    /// The UI's test clock can run only on a local agent bound to loopback.
+    pub(crate) fn loopback_only(&self) -> bool {
+        self.inner.loopback_only
     }
 
     /// Lets go of plan steps this agent named to their peers as its kept runs' (see

@@ -9,14 +9,16 @@
 // The agent is `answer(key, value)`: each request the page sends is in `requests`, with what
 // its answer's body weighs (`bytes`, 0 for a 304), its status and the real performance.now()
 // when the body arrived (`answeredAt`), even on the virtual clock. serveFrom() sends the others
-// to a real agent instead, and idle() waits for its answers. Its timers run on the real
-// clock, and its intervals are only recorded in `intervals`, unless the test calls
-// useVirtualClock() before load(): then they all run on a clock that advance() moves.
+// to a real agent instead, and idle() waits for its answers. The page starts on the
+// fixture clock unless the test sets its own virtual clock before load().
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { testNow } = require("../e2e/perf/clock.cjs");
+// Tasks groups by local midnight, so fix the page's zone as well as its instant.
+process.env.TZ = "UTC";
 const page = require("./fake-page.cjs");
 
 const { Element, Node, Text, document, body, $ } = page;
@@ -488,12 +490,12 @@ async function forward(p, options, method) {
 /// Waits until the page has sent nothing to the real agent for a few rounds of its timers, and
 /// each request it sent is answered: fails after `limitMs`.
 async function idle(limitMs = 120000) {
-  const until = Date.now() + limitMs;
+  const until = performance.now() + limitMs;
   for (let quiet = 0; quiet < 5;) {
     await settle();
     await new Promise((resolve) => setTimeout(resolve, 20));
     quiet = forwarding ? 0 : quiet + 1;
-    if (Date.now() > until) throw new Error(`the page's requests didn't end in ${limitMs} ms`);
+    if (performance.now() > until) throw new Error(`the page's requests didn't end in ${limitMs} ms`);
   }
 }
 /// An answer of a collection the agent versions (#3181): its status (304 for nothing changed),
@@ -581,7 +583,7 @@ const win = Object.assign(Object.create(listenerHost), {
     return clock ? later(fn, ms, [], Math.max(1, Number(ms) || 0)) : intervals.length;
   },
   clearInterval: (id) => clock?.timers.delete(id),
-  requestAnimationFrame: (fn) => unref(setTimeout(() => fn(Date.now()), 0)),
+  requestAnimationFrame: (fn) => unref(setTimeout(() => fn(clock.now), 0)),
   cancelAnimationFrame: clearTimeout,
   requestIdleCallback: (fn) => unref(setTimeout(() => fn({ timeRemaining: () => 50, didTimeout: false }), 0)),
   cancelIdleCallback: clearTimeout,
@@ -675,6 +677,7 @@ async function advance(ms) {
 
 // ---------- loading the page as the browser does ----------
 async function load() {
+  if (!clock) useVirtualClock(testNow());
   document.readyState = "interactive";
   for (const { src, source } of scripts) {
     try {

@@ -1291,9 +1291,9 @@ fn peers(s: &Shared) -> Value {
 /// from the evidence runs and the last hour of its machine.
 fn capacities(s: &Shared, peers: &[crate::agent::PeerInfo]) -> Vec<crate::capacity::Capacity> {
     let history = s.agent.machine_history();
-    let now = crate::check_history::now_ms();
+    let now = s.clock.millis();
     let mut times = s.check_times.lock().unwrap();
-    let checks = times.now(&s.info.profile.runs_dir());
+    let checks = times.now(&s.info.profile.runs_dir(), s.clock.secs());
     peers
         .iter()
         .map(|peer| crate::capacity::of(peer, peers, &history, checks.costs(&peer.name), now))

@@ -68,7 +68,7 @@ fn no_state_yet() -> Value {
 fn ops_json(s: &Shared) -> Result<Value, String> {
     use crate::ops::{MonitorStore, monitor_stats, task_stats};
     let profile = &s.info.profile;
-    let since = crate::runs::unix_now().saturating_sub(24 * 3600);
+    let since = s.clock.secs().saturating_sub(24 * 3600);
     let monitors = MonitorStore::load(&profile.monitors_path())
         .map_err(|e| e.to_string())?
         .monitors;

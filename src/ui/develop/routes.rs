@@ -220,7 +220,7 @@ pub(super) fn view(s: &Shared, session: &Session) -> Value {
 /// session keeping watch (`watching`, see [`watch`]).
 pub(in crate::ui) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
-    let kept = store.kept(now()).map_err(internal)?;
+    let kept = store.kept(s.clock.millis()).map_err(internal)?;
     let sessions = store.list().map_err(internal)?;
     let running = running(&s);
     let listed: Vec<Value> = sessions
@@ -340,7 +340,7 @@ pub(in crate::ui) async fn create(
                 peer,
                 project,
             },
-            now(),
+            s.clock.millis(),
             |id| running.contains(id),
         )
         .map_err(|e| bad_request(format!("{e:#}")))?;
@@ -894,10 +894,10 @@ pub(in crate::ui) async fn set_mode(
     Ok(Json(view(&s, &session)))
 }
 
-fn settings_view(store: &Sessions, settings: Settings) -> Result<Value, ApiError> {
+fn settings_view(store: &Sessions, settings: Settings, now: u64) -> Result<Value, ApiError> {
     Ok(json!({
         "settings": settings,
-        "turns_today": store.turns_today(now()).map_err(internal)?,
+        "turns_today": store.turns_today(now).map_err(internal)?,
         "limits": {
             "turns_per_day": Settings::MAX_TURNS_PER_DAY,
             "turn_minutes": Settings::MAX_TURN_MINUTES,
@@ -911,7 +911,7 @@ fn settings_view(store: &Sessions, settings: Settings) -> Result<Value, ApiError
 pub(in crate::ui) async fn settings(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let store = Sessions::of(&s.info.profile);
     let settings = store.settings().map_err(internal)?;
-    settings_view(&store, settings).map(Json)
+    settings_view(&store, settings, s.clock.millis()).map(Json)
 }
 
 /// `POST /api/develop/settings`: changes the lead's budgets.
@@ -924,7 +924,7 @@ pub(in crate::ui) async fn set_settings(
         .set_settings(body)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     s.send(json!({ "type": "develop" }));
-    settings_view(&store, settings).map(Json)
+    settings_view(&store, settings, s.clock.millis()).map(Json)
 }
 
 /// `POST /api/develop/sessions/{id}/messages`: the owner's message, and the lead's turn

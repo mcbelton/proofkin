@@ -1190,6 +1190,8 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   steps run by `proofkin`'s own agent, against the fakes. The test-only settings
   `PROOFKIN_TEST_WORKIQ_URL` and `PROOFKIN_TEST_ENTRA_URL` point it at them; they take only a
   loopback address. The CLI connection is tested the same way with `--cli-path`.
+  Separately, the [whole-page tests](web-ui.md) use `PROOFKIN_TEST_NOW=1738324800000`
+  (noon UTC on 31 January 2025) for the loopback test agent's usage day, fixture and page.
 - A `WIQ-*` claim in `evidence/claims.json` for each behavior on this page.
 - A live check behind `PROOFKIN_LIVE_WORKIQ=hosted|cli` (`scripts/live_workiq.py`; for
   `hosted`, also `PROOFKIN_LIVE_WORKIQ_TENANT` and `PROOFKIN_LIVE_WORKIQ_CLIENT_ID`), for a

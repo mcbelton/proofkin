@@ -147,7 +147,7 @@ impl From<&TaskView> for StoredTask {
 impl StoredTask {
     /// The task as the page shows it. One that was running or waiting when the agent
     /// stopped is cancelled: its work stopped with the agent.
-    fn into_view(self) -> TaskView {
+    fn into_view(self, now: u128) -> TaskView {
         fn known(value: Option<&str>, all: &[&'static str]) -> Option<&'static str> {
             value.and_then(|v| all.iter().copied().find(|known| *known == v))
         }
@@ -158,7 +158,7 @@ impl StoredTask {
         // What it waited for when its work stopped with the agent ends now.
         let mut card = self.card;
         if finished.is_none() {
-            card.stopped(now_ms());
+            card.stopped(now);
         }
         TaskView {
             id: self.id,
@@ -302,7 +302,10 @@ impl Stopped {
 
 /// The tasks kept from before the agent last stopped (none if there are none or the
 /// file can't be read), those of them it stopped, and the next ID it kept.
-pub(super) fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, Stopped, u64) {
+pub(super) fn load_tasks(
+    path: &std::path::Path,
+    clock: clock::Clock,
+) -> (Vec<TaskView>, Stopped, u64) {
     let file = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<TaskFile>(&bytes)
             .with_context(|| format!("parsing {}", path.display())),
@@ -326,7 +329,8 @@ pub(super) fn load_tasks(path: &std::path::Path) -> (Vec<TaskView>, Stopped, u64
                     stopped.others += 1;
                 }
             }
-            let tasks = file.tasks.into_iter().map(StoredTask::into_view).collect();
+            let now = clock.ms();
+            let tasks = file.tasks.into_iter().map(|t| t.into_view(now)).collect();
             (tasks, stopped, file.next_id)
         }
         Err(e) => {
@@ -413,7 +417,7 @@ mod tests {
             }
             let view = serde_json::from_value::<StoredTask>(saved)
                 .unwrap()
-                .into_view();
+                .into_view(now_ms());
             serde_json::to_value(&view).unwrap()["state"].clone()
         };
         let mut gone = super::super::tasks::standalone_task(
@@ -422,6 +426,7 @@ mod tests {
             "Build it".into(),
             "w1".into(),
             None,
+            now_ms(),
         );
         gone.status = "failed";
         gone.output = Some("w1 is not connected".into());
@@ -464,6 +469,7 @@ mod tests {
             "When does Osprey launch?".into(),
             "this agent".into(),
             None,
+            now_ms(),
         );
         task.chat = Some(asked.clone());
         task.asked_again = Some(9);
@@ -474,7 +480,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tasks.json");
         std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        let (tasks, stopped, _) = load_tasks(&path);
+        let (tasks, stopped, _) = load_tasks(&path, clock::Clock::default());
         assert_eq!(
             stopped,
             Stopped {
@@ -495,7 +501,7 @@ mod tests {
             next_id: 10,
         };
         std::fs::write(&path, serde_json::to_vec(&quoted).unwrap()).unwrap();
-        let (tasks, stopped, _) = load_tasks(&path);
+        let (tasks, stopped, _) = load_tasks(&path, clock::Clock::default());
         assert_eq!(
             tasks[0].chat.as_ref().unwrap().quote_labels,
             ["Confidential"]
@@ -562,7 +568,7 @@ mod tests {
             let saved = serde_json::to_value(StoredTask::from(card)).unwrap();
             let restored = serde_json::from_value::<StoredTask>(saved)
                 .unwrap()
-                .into_view();
+                .into_view(now_ms());
             assert_eq!(restored.shape, card.shape);
         }
         let views: Vec<Value> = cards
@@ -600,7 +606,7 @@ mod tests {
         let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
         let restored = serde_json::from_value::<StoredTask>(saved)
             .unwrap()
-            .into_view();
+            .into_view(now_ms());
         assert_eq!(restored.shape.apply, ["docs", "core"]);
     }
 
@@ -625,7 +631,7 @@ mod tests {
             let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
             let restored = serde_json::from_value::<StoredTask>(saved)
                 .unwrap()
-                .into_view();
+                .into_view(now_ms());
             assert_eq!(restored.shape.base.as_deref(), Some(base), "{text}");
         }
     }
@@ -653,7 +659,7 @@ mod tests {
             let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
             let restored = serde_json::from_value::<StoredTask>(saved)
                 .unwrap()
-                .into_view();
+                .into_view(now_ms());
             assert_eq!(restored.shape.changes_nothing, says, "{step}");
         }
     }
@@ -667,7 +673,7 @@ mod tests {
         let saved = serde_json::to_value(StoredTask::from(&card)).unwrap();
         let restored = serde_json::from_value::<StoredTask>(saved)
             .unwrap()
-            .into_view();
+            .into_view(now_ms());
         for card in [card, restored] {
             let view = serde_json::to_value(card).unwrap();
             assert_eq!(view["target"], "belton-devbox");
@@ -697,7 +703,7 @@ mod tests {
         let saved = serde_json::to_value(StoredTask::from(&task)).unwrap();
         let restored = serde_json::from_value::<StoredTask>(saved)
             .unwrap()
-            .into_view();
+            .into_view(now_ms());
         assert_eq!(restored.plan_run, task.plan_run);
         assert_eq!(restored.plan_run.title, "Build it");
         assert_eq!(restored.plan_run.waits.len(), 1);
@@ -731,7 +737,7 @@ mod tests {
             saved["via"] = json!(via);
             serde_json::from_value::<StoredTask>(saved)
                 .unwrap()
-                .into_view()
+                .into_view(now_ms())
                 .via
         };
         assert_eq!(restored("Inbox"), Some(inbox::VIA));
