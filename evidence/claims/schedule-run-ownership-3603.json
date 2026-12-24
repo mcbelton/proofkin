@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "SCH-OWN-ID-3603",
+      "area": "squads",
+      "claim": "A schedule removed and added again under its name is another even within the same second, by an id kept with it and with its run's link: the old one's run doesn't hold it, isn't recorded on it and can't start in its place. A schedule and a link an older release kept without ids still go together by their creation time.",
+      "tests": [
+        "lib::schedule::a_schedule_replaced_within_a_second_is_another_and_older_links_still_match"
+      ]
+    },
+    {
+      "id": "SCH-START-SAVED-3603",
+      "area": "squads",
+      "claim": "A schedule is saved as running before its run is launched, and nothing is launched when that can't be saved. A tick that loses a due schedule to Run now is skipped and leaves the live run's record as it was, and a failed start is recorded while its schedule is still held, so it never overwrites a run started meanwhile.",
+      "tests": [
+        "lib::schedule::a_start_is_saved_before_it_launches_and_never_overwrites_a_live_run"
+      ]
+    },
+    {
+      "id": "SCH-VERDICT-KEPT-3603",
+      "area": "squads",
+      "claim": "A scheduled run's verdict and evidence run are recorded on its schedule before the file kept for a restart is removed, while its retrospective is still drawn, so an agent that stops then keeps them at its next start. The schedule is held as running until the run ends.",
+      "tests": [
+        "lib::ui::plan_runs::a_scheduled_runs_verdict_is_kept_when_the_agent_stops_during_its_retrospective"
+      ]
+    }
+  ]
+}

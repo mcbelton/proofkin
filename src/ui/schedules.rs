@@ -3,14 +3,19 @@ use super::*;
 fn schedules_json(s: &Shared) -> Result<Value, ApiError> {
     let store = crate::schedule::ScheduleStore::load(&s.info.profile.schedules_path())
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let running = |name: &str| s.scheduler.get().is_some_and(|x| x.is_running(name));
+    let running = |sch: &crate::schedule::Schedule| {
+        s.scheduler
+            .get()
+            .is_some_and(|x| x.is_running_schedule(sch))
+    };
     Ok(json!(
         store
             .schedules
             .iter()
             .map(|sch| {
-                let running = running(&sch.name);
-                // A run recorded as running that isn't (the agent stopped mid-run).
+                let running = running(sch);
+                // A run recorded as running that isn't (the agent stopped mid-run and the run
+                // didn't go on as this schedule's), or a run of one it replaced: not this one's.
                 let status = match sch.last_status() {
                     _ if running => Some("running"),
                     Some("running") => Some("cancelled"),

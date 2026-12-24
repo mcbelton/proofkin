@@ -993,6 +993,7 @@ async fn run_plan_here(
     let step_ids = progress.steps.clone();
     let by_watch = progress.by_watch;
     let via = progress.via.clone();
+    let schedule = progress.schedule.clone();
     let squads = shared.squads.lock().unwrap().clone();
     let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
@@ -1562,13 +1563,42 @@ async fn run_plan_here(
             ..Default::default()
         });
     }
+    let let_go = || {
+        let path = PlanProgress::path(&dir, plan_id);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            shared.system("warn", format!("Could not remove {}: {e}", path.display()));
+        }
+    };
+    // The schedule that started it has its verdict before the file kept for a restart goes: the
+    // agent may stop while its lessons are drawn, and nothing else ties the two together then.
+    let on_schedule = |run: &RunRecord| {
+        let Some(link) = &schedule else {
+            return true;
+        };
+        let outcome = crate::schedule::Outcome {
+            verdict: run.verdict_line(),
+            run_id: Some(run.id.clone()),
+        };
+        link.record(&shared.info.profile.schedules_path(), &outcome)
+            .inspect_err(|e| {
+                shared.system(
+                    "warn",
+                    format!(
+                        "Could not record run {} on schedule '{}': {e:#}",
+                        run.id, link.name
+                    ),
+                );
+            })
+            .is_ok()
+    };
+    let mut recorded = true;
     let saved_run = match run.save(&runs_dir) {
         Ok(_) => {
-            let path = PlanProgress::path(&dir, plan_id);
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                shared.system("warn", format!("Could not remove {}: {e}", path.display()));
+            recorded = on_schedule(&run);
+            if recorded {
+                let_go();
             }
             let level = if run.passed() || run.checked_pull_request().is_some() {
                 "info"
@@ -1654,6 +1684,10 @@ async fn run_plan_here(
         |line| shared.system("info", line),
     )
     .await;
+    // Still not recorded: the file stays, and the next start records it.
+    if !recorded && on_schedule(&run) {
+        let_go();
+    }
     crate::schedule::Outcome {
         verdict: run.verdict_line(),
         run_id: saved_run.ok(),
@@ -1689,13 +1723,14 @@ async fn wait_for_peers(shared: &Shared, plan: &Plan, ended: &std::collections::
 }
 
 /// Goes on with the plan runs this agent stopped in the middle of (see
-/// [`PlanProgress`]): their steps' tasks are taken up again. How many tasks it took up.
-pub(super) fn resume_plans(shared: &AppState) -> usize {
+/// [`PlanProgress`]): their steps' tasks are taken up again. What it took up: how many tasks,
+/// and the runs schedules started, for [`start_scheduler`] to hold their schedules.
+pub(super) fn resume_plans(shared: &AppState) -> Resumed {
     let dir = shared.info.profile.runs_in_progress_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 0;
+        return Resumed::default();
     };
-    let mut taken = 0;
+    let mut taken = Resumed::default();
     for path in entries
         .flatten()
         .map(|e| e.path())
@@ -1716,8 +1751,12 @@ pub(super) fn resume_plans(shared: &AppState) -> usize {
         };
         let run_id = progress.run_id.clone();
         let (kept, steps) = (progress.kept_steps(), progress.steps.clone());
+        let schedule = progress.schedule.clone();
         match resume_plan(shared, progress) {
-            Ok(n) => taken += n,
+            Ok(resumed) => {
+                taken.tasks += resumed.tasks;
+                taken.scheduled.extend(resumed.scheduled);
+            }
             Err(e) => {
                 shared.system(
                     "warn",
@@ -1725,6 +1764,7 @@ pub(super) fn resume_plans(shared: &AppState) -> usize {
                 );
                 let_go_of_kept_steps(shared, &run_id, &kept, &steps);
                 let _ = std::fs::remove_file(&path);
+                taken.lost.extend(schedule.map(|link| (link, e)));
             }
         }
     }
@@ -1761,8 +1801,9 @@ fn restart_line(run_id: &str, step: &str, restart: &crate::plan::StepRestart) ->
     format!("Plan run {run_id}: step {step} {}", restart.text)
 }
 
-/// Goes on with one plan run (see [`resume_plans`]); how many tasks it took up.
-fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, String> {
+/// Goes on with one plan run (see [`resume_plans`]); the tasks it took up, and the run if a
+/// schedule started it.
+fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, String> {
     let profile = &shared.info.profile;
     let mut plan = Plan::parse(&progress.text).map_err(|e| format!("{e:#}"))?;
     // A run that resumes a stopped one: its steps run where it moved them, with the timeouts
@@ -1821,7 +1862,8 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
         progress.finished.len(),
         progress.steps.len(),
     );
-    spawn_plan(
+    let schedule = progress.schedule.clone();
+    let done = spawn_plan(
         shared,
         plan,
         ready,
@@ -1834,21 +1876,65 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<usize, Strin
         "task",
         format!("Plan run {run_id} goes on after the restart: {ended} of {all} steps had ended"),
     );
-    Ok(open)
+    Ok(Resumed {
+        tasks: open,
+        scheduled: schedule
+            .map(|link| ScheduledRun { link, run_id, done })
+            .into_iter()
+            .collect(),
+        lost: Vec::new(),
+    })
+}
+
+/// A run a schedule started that went on after the restart, with what ends it: the scheduler
+/// takes it up (see [`start_scheduler`]).
+pub(super) struct ScheduledRun {
+    link: crate::schedule::ScheduleLink,
+    run_id: String,
+    done: tokio::task::JoinHandle<crate::schedule::Outcome>,
+}
+
+/// What [`resume_plans`] took up: how many tasks, and the runs schedules started; and the
+/// runs schedules started that couldn't go on, with why.
+#[derive(Default)]
+pub(super) struct Resumed {
+    pub(super) tasks: usize,
+    pub(super) scheduled: Vec<ScheduledRun>,
+    pub(super) lost: Vec<(crate::schedule::ScheduleLink, String)>,
+}
+
+/// The outcome of a scheduled plan run when `done` ends, or a cancellation if its task stopped.
+fn scheduled_outcome(
+    done: tokio::task::JoinHandle<crate::schedule::Outcome>,
+) -> crate::schedule::Run {
+    Box::pin(async move {
+        done.await.unwrap_or_else(|_| crate::schedule::Outcome {
+            verdict: "cancelled: the run was stopped".to_owned(),
+            run_id: None,
+        })
+    })
 }
 
 /// How the plans a schedule starts say who started them: Tasks can show and filter them.
 pub(super) const SCHEDULE_VIA: &str = "Schedule";
 
 /// Runs the profile's scheduled plans like plans started here, so their steps show
-/// up as tasks. Checks every 30 seconds (`PROOFKIN_SCHEDULE_TICK_SECS` overrides it).
-pub(super) fn start_scheduler(shared: &AppState) {
-    use crate::schedule::{Launch, Outcome, Schedule, Scheduler};
+/// up as tasks. Checks every 30 seconds (`PROOFKIN_SCHEDULE_TICK_SECS` overrides it). The
+/// runs schedules started that went on after a restart (`resumed`) hold their schedules first,
+/// before a tick or Run now can start them again; a schedule still recorded as running that
+/// none holds is released, with why when its run is `lost`.
+pub(super) fn start_scheduler(
+    shared: &AppState,
+    resumed: Vec<ScheduledRun>,
+    lost: Vec<(crate::schedule::ScheduleLink, String)>,
+) {
+    use crate::schedule::{Launch, Schedule, ScheduleLink, Scheduler};
     let weak = Arc::downgrade(shared);
     let launch: Launch = Arc::new(move |schedule: Schedule| {
         let s = weak.upgrade().context("the agent stopped")?;
-        let started = start_plan_now(&s, schedule.plan.clone(), Some(SCHEDULE_VIA), None)
-            .map_err(|e| anyhow!(e))?;
+        let link = ScheduleLink::of(&schedule);
+        let started =
+            start_scheduled_plan(&s, schedule.plan.clone(), link).map_err(|e| anyhow!(e))?;
         s.system(
             "task",
             format!(
@@ -1856,12 +1942,7 @@ pub(super) fn start_scheduler(shared: &AppState) {
                 schedule.name, schedule.when
             ),
         );
-        Ok(Box::pin(async move {
-            started.done.await.unwrap_or_else(|_| Outcome {
-                verdict: "cancelled: the run was stopped".to_owned(),
-                run_id: None,
-            })
-        }))
+        Ok(scheduled_outcome(started.done))
     });
     let weak = Arc::downgrade(shared);
     let scheduler = Scheduler::new(shared.info.profile.schedules_path(), launch).on_change(
@@ -1871,10 +1952,30 @@ pub(super) fn start_scheduler(shared: &AppState) {
             }
         }),
     );
+    for run in resumed {
+        let name = run.link.name.clone();
+        if let Err(e) = scheduler.adopt(&run.link, scheduled_outcome(run.done)) {
+            shared.system(
+                "warn",
+                format!(
+                    "Plan run {} went on after the restart, but isn't recorded on schedule \
+                     '{name}': {e:#}",
+                    run.run_id
+                ),
+            );
+        }
+    }
+    scheduler.release_unheld(&lost);
     let tick = crate::profile::env_setting("SCHEDULE_TICK_SECS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(30);
-    scheduler.spawn(Duration::from_secs(tick));
+    let ticks = scheduler.spawn(Duration::from_secs(tick));
+    // A stopped agent starts nothing more: its runs go on as the next start's.
+    let agent = shared.agent.clone();
+    tokio::spawn(async move {
+        agent.wait_stopped().await;
+        ticks.abort();
+    });
     let _ = shared.scheduler.set(scheduler);
 }
 
@@ -2126,6 +2227,237 @@ mod tests {
         assert!(agent.release_kept_steps(&[7, 8]).is_empty());
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// A scheduled run that goes on after the boss restarts holds its own schedule from the
+    /// start, not another one running the same plan: Schedules shows it running and Run now
+    /// refuses it, and when it is cancelled its verdict and saved run go on that schedule and
+    /// free it. A run an older release kept without its schedule's link, though its origin is a
+    /// schedule, is no schedule's: that schedule's record says its run didn't go on after the
+    /// restart and it isn't held. Nor is a schedule whose run couldn't go on (its plan no
+    /// longer reads): its record says why.
+    #[tokio::test]
+    async fn a_scheduled_run_that_goes_on_after_a_restart_stays_its_own_schedules() {
+        use crate::schedule::{NOT_RESUMED, Schedule, ScheduleLink, ScheduleStore};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let text = "check @worker Report the health of the service";
+        let ran_unix = chrono::Local::now().timestamp() - 3600;
+        let mut store = ScheduleStore::default();
+        for name in ["nightly", "hourly", "weekly"] {
+            let mut s = Schedule::new(name, "every 1d", text, "").unwrap();
+            s.created_unix -= 3 * 3600;
+            s.last_run_unix = Some(ran_unix);
+            s.last_result = Some("running".into());
+            store.add(s);
+        }
+        store.save(&profile.schedules_path()).unwrap();
+        let dir = profile.runs_in_progress_dir();
+        // Its plan doesn't read any more: it can't go on.
+        let broken = "ui after missing @worker Build the ui";
+        for (plan, step, run, link, text) in [
+            (
+                4,
+                5,
+                "run-nightly",
+                Some(ScheduleLink::of(store.get("nightly").unwrap())),
+                text,
+            ),
+            (6, 7, "run-hourly", None, text),
+            (
+                8,
+                9,
+                "run-weekly",
+                Some(ScheduleLink::of(store.get("weekly").unwrap())),
+                broken,
+            ),
+        ] {
+            PlanProgress {
+                run_id: run.into(),
+                text: text.into(),
+                started: crate::runs::unix_now(),
+                plan,
+                steps: HashMap::from([("check".to_owned(), step)]),
+                via: Some(SCHEDULE_VIA.into()),
+                schedule: link,
+                ..PlanProgress::default()
+            }
+            .keep(&dir)
+            .unwrap();
+        }
+        let card = |id, plan| {
+            json!({
+                "id": id, "provider": Provider::Copilot, "prompt": "Report", "target": "worker",
+                "status": "waiting", "started_ms": 1, "plan": plan, "step": "check",
+                "via": SCHEDULE_VIA,
+            })
+        };
+        let tasks = json!({ "tasks": [card(5, 4), card(7, 6)], "next_id": 10 });
+        std::fs::write(profile.tasks_path(), tasks.to_string()).unwrap();
+
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let scheduler = s.scheduler.get().unwrap().clone();
+        let path = profile.schedules_path();
+        let saved = |name: &str| {
+            ScheduleStore::load(&path)
+                .unwrap()
+                .get(name)
+                .unwrap()
+                .clone()
+        };
+        assert!(scheduler.is_running_schedule(&saved("nightly")));
+        assert!(!scheduler.is_running_schedule(&saved("hourly")));
+        assert!(!scheduler.is_running_schedule(&saved("weekly")));
+        let hourly = saved("hourly");
+        assert_eq!(
+            (hourly.last_result.as_deref(), hourly.last_run_id),
+            (Some(NOT_RESUMED), None),
+            "an older release's run is no schedule's"
+        );
+        let weekly = saved("weekly").last_result.unwrap();
+        assert!(
+            weekly.starts_with(&format!("{NOT_RESUMED}: ")) && weekly.len() > NOT_RESUMED.len() + 2,
+            "says why: {weekly}"
+        );
+        let Json(listed) = list_schedules(State(s.clone())).await.unwrap();
+        let shown = |name: &str| {
+            let all = listed["schedules"].as_array().unwrap();
+            let one = all.iter().find(|x| x["name"] == name).unwrap();
+            (one["running"].clone(), one["last_status"].clone())
+        };
+        assert_eq!(shown("nightly"), (json!(true), json!("running")));
+        assert_eq!(shown("hourly"), (json!(false), json!("cancelled")));
+        assert_eq!(shown("weekly"), (json!(false), json!("cancelled")));
+        let refused = scheduler.trigger("nightly").unwrap_err().to_string();
+        assert!(refused.contains("already running"), "{refused}");
+
+        assert_eq!(cancel_running(&s, 5, "boss", None).await, Ok(true));
+        until("the schedule is free", || !scheduler.is_running("nightly")).await;
+        let nightly = saved("nightly");
+        assert_eq!(nightly.last_status(), Some("cancelled"), "{nightly:?}");
+        assert_eq!(nightly.last_run_id.as_deref(), Some("run-nightly"));
+        assert_eq!(nightly.last_run_unix, Some(ran_unix));
+
+        assert_eq!(cancel_running(&s, 7, "boss", None).await, Ok(true));
+        let hourly = saved("hourly");
+        assert_eq!(
+            (hourly.last_result.as_deref(), hourly.last_run_id),
+            (Some(NOT_RESUMED), None),
+            "the unlinked run's end isn't recorded on a schedule"
+        );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// The boss's model, which answers once the test lets it.
+    struct HeldModel {
+        asked: std::sync::atomic::AtomicBool,
+        go: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for HeldModel {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(
+            &self,
+            _: &crate::llm::LlmTask,
+            _: &crate::llm::TaskContext,
+        ) -> anyhow::Result<crate::llm::Ran> {
+            self.asked.store(true, Ordering::Relaxed);
+            self.go.acquire().await?.forget();
+            Ok(crate::llm::Ran::new("[]", None))
+        }
+    }
+
+    /// A scheduled run's verdict and evidence run are on its schedule before the file kept for
+    /// a restart goes, while its retrospective is still drawn: an agent that stops then keeps
+    /// them at its next start, instead of saying the run didn't go on. The schedule is held
+    /// until the run ends.
+    #[tokio::test]
+    async fn a_scheduled_runs_verdict_is_kept_when_the_agent_stops_during_its_retrospective() {
+        use super::super::images::tests::{Recorder, boss_with, model};
+        use crate::schedule::{Launch, ScheduleStore, Scheduler};
+
+        let held = Arc::new(HeldModel {
+            asked: Default::default(),
+            go: tokio::sync::Semaphore::new(0),
+        });
+        let boss = boss_with(Some(held.clone())).await;
+        let s = boss.server.shared.clone();
+        let mut profile = s.info.profile.clone();
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token {
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let worker = boss
+            .peer(
+                "worker",
+                Arc::new(Recorder::default()),
+                vec![model("sees", false)],
+            )
+            .await;
+        let body = json!({
+            "name": "nightly", "when": "every 1h", "plan": "check @worker model=sees Say hello",
+        });
+        let (status, added) = boss.post("/api/schedules", body).await;
+        assert_eq!(status, 200, "{added}");
+        let (status, ran) = boss.post("/api/schedules/nightly/run", Value::Null).await;
+        assert_eq!(status, 200, "{ran}");
+        until("the retrospective is asked for", || {
+            held.asked.load(Ordering::Relaxed)
+        })
+        .await;
+
+        let path = profile.schedules_path();
+        let saved = || {
+            let store = ScheduleStore::load(&path).unwrap();
+            store.get("nightly").unwrap().clone()
+        };
+        let kept = std::fs::read_dir(profile.runs_in_progress_dir()).unwrap();
+        assert_eq!(kept.count(), 0, "nothing goes on after a restart");
+        let ended = saved();
+        let run = ended.last_run_id.as_deref().expect("its evidence run");
+        let run = RunRecord::load(&profile.runs_dir(), run).unwrap();
+        assert_eq!(ended.last_result, Some(run.verdict_line()));
+        let scheduler = s.scheduler.get().unwrap();
+        assert!(scheduler.is_running_schedule(&ended), "held until it ends");
+
+        // The next start, after the agent stopped here.
+        let launch: Launch = Arc::new(|_| bail!("nothing is due"));
+        Scheduler::new(path.clone(), launch).release_unheld(&[]);
+        assert_eq!(saved(), ended);
+
+        held.go.add_permits(100);
+        until("the run ends", || !scheduler.is_running("nightly")).await;
+        assert_eq!(saved(), ended);
+        worker.agent.shutdown().await;
+        boss.agent.shutdown().await;
     }
 
     /// The release of the owner's factory agent the plan tests below recommend.
