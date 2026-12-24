@@ -13,7 +13,7 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   it and pass before the boss merges it.
 - A plan waits (`wait:`) for the running plans and open pull requests that change the same
   files.
-- Each step runs only the tests it adds or changes, by name, never the whole suite.
+- Implementation steps run only the tests they add or change, by name, never the whole suite.
 - A change gets steps that each change one area (the Rust code in `src/`, the web UI in
   `ui/`, the docs), then an independent review against its issue's **Done when**, on
   another peer than the one that did the work, then its pull request.
@@ -33,6 +33,10 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
 - A review step fixes what it finds and reports what it changed. One told to change nothing can't
   get past a check that fails on the work it reviews, so the plan ends there and its findings go
   nowhere (#2531).
+- Put this in every review step's prompt: Make all edits first. Check once after your last edit:
+  name the claims' tests and the tests of the files you changed in one `run_check` call, across
+  all targets. Skip tests earlier steps already passed on files you didn't change. The runtime
+  checks the final tree after you, and the pull request's CI runs the whole suite (#3800).
 - Combine related work: before planning an issue, check the open issues that no running plan
   works on, and put those that change the same area or files, or that build on each other,
   in the same plan and pull request (for example #2187 with #1847). Each step names the issue

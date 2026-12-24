@@ -1,4 +1,5 @@
-//! Checks run on demand (#1038): a requester asks this worker to run some of a shared
+//! Verification after a model step, and checks run on demand (#1038). For the latter,
+//! a requester asks this worker to run some of a shared
 //! folder's checks now, with no model, on the folder as it is or on a branch (a pull
 //! request's). The output goes to the requester as it comes, in progress messages; the
 //! result is signed evidence like a step's checks, with what an `e2e` check's Playwright
@@ -13,8 +14,10 @@ use iroh::EndpointId;
 use tokio::sync::mpsc;
 
 use super::{Event, Inner, Served, TaskRun};
+use crate::checks_mcp::{TaskRuns, ToolCheck};
 use crate::evidence::{
-    CHECK_TIMEOUT, CheckProgress, Evidence, EvidenceKind, run_built_in_reporting, sha256_hex,
+    CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, run_built_in_reporting,
+    run_check_reporting, sha256_hex,
 };
 use crate::llm::LlmTask;
 use crate::protocol::{Origin, Phase, Progress};
@@ -25,6 +28,50 @@ use crate::worktree::Worktree;
 const OUTPUT_EVERY: Duration = Duration::from_millis(400);
 /// Most output one progress message carries: the rest of a burst is left out.
 const MAX_CHUNK: usize = 32 * 1024;
+
+/// A step can use only its own tool's records. Look again immediately before each
+/// check, since even another check (notably deps) may have changed the workspace.
+pub(super) struct StepChecks<'a> {
+    pub(super) runs: Option<&'a TaskRuns>,
+    pub(super) dir: &'a Path,
+    pub(super) timeout: Duration,
+}
+
+impl StepChecks<'_> {
+    pub(super) async fn command(
+        &self,
+        name: &str,
+        command: &str,
+        report: impl FnMut(CheckProgress),
+    ) -> CheckResult {
+        if let Some(runs) = self.runs
+            && self.timeout == crate::checks_mcp::RUN_TIMEOUT
+            && let Some(result) = runs
+                .reuse(self.dir, ToolCheck::Command(name, command))
+                .await
+        {
+            return result;
+        }
+        run_check_reporting(name, command, self.dir, self.timeout, report)
+            .await
+            .0
+    }
+
+    pub(super) async fn changed(
+        &self,
+        start: Option<crate::changed_tests::Start<'_>>,
+        ci: Option<crate::changed_tests::PullRequestCi>,
+        report: impl FnMut(CheckProgress),
+    ) -> CheckResult {
+        if let (Some(runs), Some(base)) = (self.runs, &start)
+            && self.timeout == crate::checks_mcp::RUN_TIMEOUT
+            && let Some(result) = runs.reuse(self.dir, ToolCheck::Changed(base, ci)).await
+        {
+            return result;
+        }
+        crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report).await
+    }
+}
 
 impl Inner {
     /// Runs the checks of `task` (a [`LlmTask::check_run`]) from peer `id` in its folder.

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::evidence::{CheckCost, CheckResult};
 use crate::protocol::{
     Bounds, LimitRanges, MachineInfo, MachineResources, MachineSample, OwnerLimits, ResourceLimits,
 };
@@ -23,6 +24,7 @@ use crate::worktree::NumberedWorktree;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HISTORY_LEN: usize = 5;
 const DEFAULT_QUICK_SECS: u64 = 30;
+const QUICK_MEMORY_LIMIT: u64 = 1 << 30;
 const QUICK_OVERRUN: Duration = Duration::from_secs(60);
 pub(crate) const SLOTS_ENV: &str = "PROOFKIN_CHECK_SLOTS";
 pub(crate) const QUICK_SECS_ENV: &str = "PROOFKIN_CHECK_SLOTS_QUICK_SECS";
@@ -470,6 +472,9 @@ struct RunDuration {
     finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overrun: Option<String>,
+    // Older records have only wall time. Missing measurements never count as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost: Option<CheckCost>,
 }
 
 type Durations = BTreeMap<String, Vec<RunDuration>>;
@@ -689,20 +694,30 @@ impl CheckHistory {
             return false;
         }
         // Writers replace the file atomically, so a quick check need not take the queue lock.
-        match read_durations(&self.dir.join("durations.json")) {
-            Ok(durations) => durations.get(&self.check_id).is_some_and(|runs| {
-                runs.len() == HISTORY_LEN
-                    && runs.iter().all(|run| {
-                        run.finished
-                            && run.overrun.is_none()
-                            && Duration::from_millis(run.millis) < self.quick_limit
-                    })
-            }),
+        let durations = match read_durations(&self.dir.join("durations.json")) {
+            Ok(durations) => durations,
             Err(error) => {
                 eprintln!("could not read check durations: {error:#}");
-                false
+                return false;
             }
+        };
+        let Some(runs) = durations.get(&self.check_id) else {
+            return false;
+        };
+        if runs.len() != HISTORY_LEN || runs.iter().any(|r| !r.finished || r.overrun.is_some()) {
+            return false;
         }
+        // For five samples a median below the cutoff means a majority below it.
+        // A busy machine can stretch wall time without raising the check's own cost.
+        let under = |ms| Duration::from_millis(ms) < self.quick_limit;
+        let light = |cost: &CheckCost| {
+            cost.cpu_millis.is_some_and(under)
+                && cost
+                    .peak_memory
+                    .is_some_and(|bytes| bytes < QUICK_MEMORY_LIMIT)
+        };
+        runs.iter().filter(|r| under(r.millis)).count() > HISTORY_LEN / 2
+            || runs.iter().filter_map(|r| r.cost).filter(light).count() > HISTORY_LEN / 2
     }
 
     /// The median time of the check's last finished runs on this machine, in milliseconds.
@@ -729,21 +744,29 @@ impl CheckHistory {
                 // Publish a lower bound while the command is still running, even if it is
                 // later cancelled. Its final timing replaces this sample, not another run's.
                 let overrun = Some(overrun_id());
-                let (result, ()) = tokio::join!(
-                    work,
-                    self.record(QUICK_OVERRUN.as_millis() as u64, false, overrun.clone()),
-                );
+                let pending = RunDuration {
+                    millis: QUICK_OVERRUN.as_millis() as u64,
+                    finished: false,
+                    overrun: overrun.clone(),
+                    cost: None,
+                };
+                let (result, ()) = tokio::join!(work, self.record(pending));
                 (result, overrun)
             }
         }
     }
 
-    pub async fn record(&self, millis: u64, finished: bool, overrun: Option<String>) {
-        let sample = RunDuration {
-            millis,
-            finished,
+    pub async fn record_result(&self, result: &CheckResult, overrun: Option<String>) {
+        self.record(RunDuration {
+            millis: result.millis,
+            finished: result.exit_code.is_some(),
             overrun,
-        };
+            cost: result.cost,
+        })
+        .await;
+    }
+
+    async fn record(&self, sample: RunDuration) {
         if let Err(error) = self.save(sample).await {
             eprintln!("could not record check duration: {error:#}");
         }
@@ -1389,7 +1412,30 @@ mod tests {
 
     async fn record_runs(history: &CheckHistory, millis: [u64; HISTORY_LEN]) {
         for millis in millis {
-            history.record(millis, true, None).await;
+            history.record(unmeasured(millis)).await;
+        }
+    }
+
+    fn unmeasured(millis: u64) -> RunDuration {
+        RunDuration {
+            millis,
+            finished: true,
+            overrun: None,
+            cost: None,
+        }
+    }
+
+    fn measured_result(millis: u64, cost: CheckCost) -> CheckResult {
+        CheckResult {
+            name: "test".into(),
+            command: "simulated check".into(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis,
+            output: String::new(),
+            cost: Some(cost),
         }
     }
 
@@ -1403,7 +1449,7 @@ mod tests {
             &queue.home,
             Duration::from_secs(5),
             |state| {
-                assert!(matches!(state, CheckProgress::Waiting(1)));
+                assert!(matches!(state, CheckProgress::Waiting(n) if n == queue.limit.get()));
                 report.take().unwrap().send(()).unwrap();
             },
         );
@@ -1421,11 +1467,13 @@ mod tests {
         let slots = one_slot(home.path());
         let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
         let history = slots.history("test", "echo ready");
-        record_runs(&history, [30_000, 1_000, 1_000, 1_000, 1_000]).await;
+        record_runs(&history, [45_000, 31_000, 1_000, 32_000, 1_000]).await;
         assert_waits(&slots, "test", "echo ready").await;
 
-        history.record(29_999, true, None).await;
-        assert!(history.is_quick(), "the slow run has aged out");
+        history.record(unmeasured(30_000)).await;
+        assert_waits(&slots, "test", "echo ready").await;
+        history.record(unmeasured(29_999)).await;
+        assert!(history.is_quick(), "three runs are now under the cutoff");
     }
 
     #[tokio::test]
@@ -1437,8 +1485,15 @@ mod tests {
 
         let history = slots.history("test", "echo ready");
         for _ in 0..4 {
-            history.record(1_000, true, None).await;
+            history.record(unmeasured(1_000)).await;
         }
+        assert_waits(&slots, "test", "echo ready").await;
+        history
+            .record(RunDuration {
+                finished: false,
+                ..unmeasured(1_000)
+            })
+            .await;
         assert_waits(&slots, "test", "echo ready").await;
     }
 
@@ -1450,9 +1505,37 @@ mod tests {
         let history = slots.history("test", "echo ready");
         record_runs(&history, [1_000; 5]).await;
         assert!(history.is_quick());
-
         assert_waits(&slots, "test", "echo changed").await;
         assert_waits(&slots, "different name", "echo ready").await;
+    }
+
+    #[tokio::test]
+    async fn fmt_with_one_slow_run_starts_while_builds_hold_every_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = CheckSlots {
+            limit: NonZeroUsize::new(2).unwrap(),
+            ..one_slot(home.path())
+        };
+        let _build = slots.acquire(|_| panic!("a slot is free")).await.unwrap();
+        let _other_build = slots.acquire(|_| panic!("a slot is free")).await.unwrap();
+        let history = slots.history("fmt", "echo ready");
+        record_runs(&history, [14_000, 23_000, 18_000, 25_000, 45_000]).await;
+        assert!(history.is_quick());
+
+        let (result, waited) = run_check_in(
+            Ok(&slots),
+            "fmt",
+            "echo ready",
+            home.path(),
+            Duration::from_secs(30),
+            |state| assert!(matches!(state, CheckProgress::Starting)),
+        )
+        .await;
+        assert!(
+            result.passed && result.output.trim() == "ready",
+            "{result:?}"
+        );
+        assert_eq!(waited, None);
     }
 
     #[tokio::test]
@@ -1468,6 +1551,41 @@ mod tests {
         assert_waits(&slots, "test", "echo ready").await;
     }
 
+    #[tokio::test]
+    async fn light_slotted_runs_make_a_check_quick_even_with_a_slow_median() {
+        let home = tempfile::tempdir().unwrap();
+        let mut slots = one_slot(home.path());
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let history = slots.history("test", "simulated check");
+        let light = CheckCost {
+            cpu_millis: Some(14_000),
+            peak_memory: Some(540 << 20),
+        };
+        for (cpu_millis, peak_memory, stays_quick) in [
+            (Some(30_000), light.peak_memory, false),
+            (light.cpu_millis, Some(1 << 30), false),
+            (None, light.peak_memory, false),
+            (light.cpu_millis, None, false),
+            (light.cpu_millis, light.peak_memory, true),
+        ] {
+            let cost = CheckCost {
+                cpu_millis,
+                peak_memory,
+            };
+            record_runs(&history, [45_000; 5]).await;
+            for _ in 0..3 {
+                assert!(!history.is_quick());
+                history
+                    .record_result(&measured_result(45_000, cost), None)
+                    .await;
+            }
+            assert_eq!(history.is_quick(), stays_quick, "{cost:?}");
+        }
+
+        slots.quick_secs = 0;
+        assert_waits(&slots, "test", "simulated check").await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_overrunning_quick_check_makes_the_next_run_wait() {
         let home = tempfile::tempdir().unwrap();
@@ -1480,7 +1598,16 @@ mod tests {
         record_runs(&history, [90_000; 5]).await;
         assert!(history.is_quick());
 
-        let first = history.watch_quick(tokio::time::sleep(Duration::from_secs(70)));
+        let first = history.watch_quick(async {
+            tokio::time::sleep(Duration::from_secs(70)).await;
+            measured_result(
+                70_000,
+                CheckCost {
+                    cpu_millis: Some(14_000),
+                    peak_memory: Some(540 << 20),
+                },
+            )
+        });
         tokio::pin!(first);
         tokio::select! {
             _ = &mut first => panic!("the check is still running"),
@@ -1493,9 +1620,10 @@ mod tests {
         }
         assert_waits(&slots, "test", "simulated check").await;
 
-        let ((), overrun) = first.await;
+        let (result, overrun) = first.await;
         assert!(overrun.is_some());
-        history.record(70_000, true, overrun).await;
+        history.record_result(&result, overrun).await;
+        assert_waits(&slots, "test", "simulated check").await;
         let durations = read_durations(&history.dir.join("durations.json")).unwrap();
         let runs = &durations[&history.check_id];
         assert_eq!(

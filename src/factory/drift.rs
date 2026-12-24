@@ -495,7 +495,7 @@ pub fn record(
             ok: ran.outcome == DriftOutcome::Passed,
             ms: secs,
             exit: None,
-            pass_rate: (ran.own.total > 0).then(|| ran.own.passed as f64 / ran.own.total as f64),
+            pass_rate: (ran.own.total > 0).then_some(ran.own.passed as f64 / ran.own.total as f64),
         })?;
     }
     let mut event = None;
