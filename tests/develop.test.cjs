@@ -1375,6 +1375,8 @@ async function modeSwitchCases() {
   form.id = "composer";
   form.dataset.mode = "chat";
   document.body.append(form);
+  // Entering or leaving Plan schedules or retires its check, shown here (#3690).
+  mount(index, "div", 'id="plan-problems"');
   mount(index, "div", 'class="segmented" role="radiogroup" aria-label="Edit with"');
   const modes = $(".segmented").querySelectorAll('[role="radio"]');
   const factory = $("#factory-edit-mode").querySelectorAll('[role="radio"]');
@@ -1392,6 +1394,8 @@ async function modeSwitchCases() {
   assert.deepEqual([form.getAttribute("aria-checked"), form.getAttribute("tabindex")], [null, null], "the box is no radio");
   assert.deepEqual(marks(factory), theirs, "the factory's Form and JSON keep theirs");
   assert.equal(document.activeElement, $("#composer-input"), "a click goes on to the text box");
+  // Leaving Plan retires its scheduled check, so its request can't land in a later case.
+  sandbox.setComposerMode("chat");
 }
 
 async function peerCases() {

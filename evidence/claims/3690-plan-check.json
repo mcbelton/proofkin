@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CURRENT-CHECK-3690",
+      "area": "plans",
+      "claim": "In Plan mode and the editor's Text and Builder views, a pending check shows Checking the plan… and marks the panel busy until it answers, fails or the plan is cleared. A late answer for earlier text changes neither the current result and fixes nor the underlines and note at the caret or the builder's card. Run plan uses its own check, independent of the preview.",
+      "tests": [
+        "ui::plan_mode_keeps_the_current_checks_problems_underlines_and_note",
+        "ui::the_plan_editors_text_view_keeps_the_current_checks_problems_underlines_and_note",
+        "ui::the_plan_builder_keeps_the_current_checks_summary_and_card_fixes",
+        "ui::run_plan_uses_its_own_check_even_when_a_preview_answers_first"
+      ]
+    }
+  ]
+}
